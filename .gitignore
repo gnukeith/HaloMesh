@@ -1,0 +1,20 @@
+# Personal local agent instructions (hardware, dev PC, home network)
+AGENTS.local.md
+**/AGENTS.local.md
+
+# Build artifacts & Lean cache
+/target/
+/build/
+.lake/
+
+# Model weights (never commit)
+models/
+*.gguf
+*.safetensors
+
+# Local databases, logs, metrics & secrets
+keys.db
+logs/
+metrics/
+*.env
+.env.*
