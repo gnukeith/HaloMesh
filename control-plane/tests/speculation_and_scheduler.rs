@@ -1,0 +1,521 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use halomesh_control_plane::scheduler::{DrrPlanner, FabricGate, PendingUserWork, adaptive_k_star};
+use halomesh_control_plane::speculation::{
+    DraftNode, EcoSpecConfig, SpecConfig, SpecScope, SuffixSpeculator, eco_spec_select,
+};
+
+fn scope(user_id: u32) -> SpecScope {
+    SpecScope {
+        user_id,
+        model_id: 7,
+        tokenizer_hash: [1; 32],
+    }
+}
+
+#[test]
+fn suffix_speculator_is_per_user_model_tokenizer_and_purges() {
+    let mut spec = SuffixSpeculator::new(SpecConfig::default());
+    let mut tokens: Vec<u32> = (1..=8).collect();
+    tokens.extend([42, 43, 44]);
+    spec.commit_tokens(scope(1), &tokens);
+    let plan = spec
+        .query(scope(1), &(1..=8).collect::<Vec<_>>())
+        .expect("match");
+    assert_eq!(plan.match_len, 8);
+    assert_eq!(plan.draft_tokens, vec![42, 43, 44]);
+    assert_eq!(plan.k_star, 3);
+    assert!(plan.score >= 24);
+
+    // Same tokens for another user, another model, or another tokenizer never match.
+    assert!(spec.query(scope(2), &(1..=8).collect::<Vec<_>>()).is_none());
+    let other_model = SpecScope {
+        model_id: 8,
+        ..scope(1)
+    };
+    assert!(
+        spec.query(other_model, &(1..=8).collect::<Vec<_>>())
+            .is_none()
+    );
+    let other_tokenizer = SpecScope {
+        tokenizer_hash: [2; 32],
+        ..scope(1)
+    };
+    assert!(
+        spec.query(other_tokenizer, &(1..=8).collect::<Vec<_>>())
+            .is_none()
+    );
+    assert_eq!(spec.purge_user(1), 1);
+    assert!(spec.query(scope(1), &(1..=8).collect::<Vec<_>>()).is_none());
+    assert_eq!(spec.store_count(), 0);
+}
+
+#[test]
+fn suffix_round_is_committed_only_and_rollback_is_zero_mutation() {
+    let mut spec = SuffixSpeculator::new(SpecConfig::default());
+    let mut base: Vec<u32> = (1..=8).collect();
+    base.push(50);
+    spec.commit_tokens(scope(1), &base);
+    let context: Vec<u32> = (1..=8).collect();
+
+    let round = spec.begin_round(scope(1), &context, 4);
+    let draft = round.draft().to_vec();
+    assert_eq!(draft, vec![50]);
+    round.rollback();
+    assert_eq!(
+        spec.query(scope(1), &context)
+            .expect("still there")
+            .draft_tokens,
+        vec![50]
+    );
+
+    let round = spec.begin_round(scope(1), &context, 4);
+    let draft = round.draft().to_vec();
+    // Accepted committed tokens are appended; the speculative draft itself was never indexed.
+    round.commit(&[60]);
+    assert_eq!(draft, vec![50]);
+    let after = spec.query(scope(1), &context).expect("continuation");
+    assert_eq!(after.draft_tokens, vec![50, 60]);
+
+    let round = spec.begin_round(scope(1), &context, 2);
+    assert!(round.draft().len() <= 2);
+    round.rollback();
+}
+
+#[test]
+fn suffix_store_is_bounded() {
+    let mut spec = SuffixSpeculator::new(SpecConfig {
+        capacity_tokens: 32,
+        max_spec: 8,
+        scan_cap: 4,
+    });
+    let tokens: Vec<u32> = (0..200).collect();
+    spec.commit_tokens(scope(3), &tokens);
+    // Old tokens were evicted from the bounded ring.
+    let old: Vec<u32> = (0..8).collect();
+    assert!(spec.query(scope(3), &old).is_none());
+    let recent: Vec<u32> = (184..192).collect();
+    let plan = spec.query(scope(3), &recent).expect("recent match");
+    assert_eq!(plan.draft_tokens, (192..200).collect::<Vec<_>>());
+    assert!(spec.store_count() <= 1);
+}
+
+#[test]
+fn eco_spec_prefers_warm_expert_branches_and_keeps_tree_connected() {
+    let config = EcoSpecConfig {
+        max_nodes: 8,
+        max_depth: 8,
+        min_survival_permille: 100,
+        lambda_milli: 14_000,
+        c_expert_milli: 10,
+        c_row_milli: 10,
+        predictor_acc_pct: 100,
+        fallback_new_experts: 3,
+    };
+    let warm: HashSet<u16> = (1..=6).collect();
+    let nodes = vec![
+        DraftNode {
+            token: 100,
+            parent: None,
+            depth: 1,
+            survival_permille: 900,
+            experts: (1..=6).collect(),
+        },
+        DraftNode {
+            token: 200,
+            parent: None,
+            depth: 1,
+            survival_permille: 900,
+            experts: (50..=55).collect(),
+        },
+        DraftNode {
+            token: 101,
+            parent: Some(0),
+            depth: 2,
+            survival_permille: 900,
+            experts: (1..=6).collect(),
+        },
+        DraftNode {
+            token: 201,
+            parent: Some(1),
+            depth: 2,
+            survival_permille: 900,
+            experts: (50..=55).collect(),
+        },
+    ];
+    let scored = eco_spec_select(&nodes, &warm, &config);
+    assert!(scored.selected_indices.contains(&0));
+    assert!(scored.selected_indices.contains(&2));
+    assert!(!scored.selected_indices.contains(&1));
+    assert!(!scored.selected_indices.contains(&3));
+    assert_eq!(scored.draft_tokens, vec![100, 101]);
+    assert!(scored.estimated_survival >= 1800);
+}
+
+#[test]
+fn drr_fairness_and_ragged_k_star_and_free_ride_along() {
+    assert_eq!(adaptive_k_star(0, 16), 0);
+    assert_eq!(adaptive_k_star(1000, 16), 16);
+    assert_eq!(adaptive_k_star(500, 16), 8);
+
+    let mut planner = DrrPlanner::new(100);
+    let work = vec![
+        PendingUserWork {
+            user_id: 1,
+            pending_prefill_tokens: 400,
+            active_decodes: 0,
+            acceptance_permille: 0,
+            coalesced_tool_prefill: false,
+        },
+        PendingUserWork {
+            user_id: 2,
+            pending_prefill_tokens: 400,
+            active_decodes: 0,
+            acceptance_permille: 0,
+            coalesced_tool_prefill: false,
+        },
+    ];
+    let mut total: HashMap<u32, u32> = HashMap::new();
+    for _ in 0..4 {
+        let plan = planner.plan(&work, 250, 200, 0);
+        let sum: u32 = plan.iter().map(|entry| entry.prefill_tokens).sum();
+        assert!(sum <= 250);
+        let max = plan
+            .iter()
+            .map(|entry| entry.prefill_tokens)
+            .max()
+            .unwrap_or(0);
+        let min = plan
+            .iter()
+            .map(|entry| entry.prefill_tokens)
+            .min()
+            .unwrap_or(0);
+        assert!(max - min <= 100);
+        for entry in plan {
+            *total.entry(entry.user_id).or_insert(0) += entry.prefill_tokens;
+        }
+    }
+    let one = *total.get(&1).unwrap_or(&0);
+    let two = *total.get(&2).unwrap_or(&0);
+    assert!(one.abs_diff(two) <= 100, "DRR drift {one} vs {two}");
+
+    // Ragged K* across users plus coalesced free decode ride-along.
+    let ragged = vec![
+        PendingUserWork {
+            user_id: 10,
+            pending_prefill_tokens: 300,
+            active_decodes: 2,
+            acceptance_permille: 900,
+            coalesced_tool_prefill: true,
+        },
+        PendingUserWork {
+            user_id: 20,
+            pending_prefill_tokens: 300,
+            active_decodes: 1,
+            acceptance_permille: 200,
+            coalesced_tool_prefill: false,
+        },
+    ];
+    let mut planner2 = DrrPlanner::new(256);
+    let plan = planner2.plan(&ragged, 4096, 512, 10);
+    let by_user: HashMap<u32, _> = plan.iter().map(|entry| (entry.user_id, entry)).collect();
+    let u10 = by_user[&10];
+    let u20 = by_user[&20];
+    // ABI caps verify width at 8 tokens per slot; 900 permille of 8 rounds to 7.
+    assert_eq!(u10.k_star, 7);
+    assert_eq!(u20.k_star, 1);
+    assert!(u10.k_star <= 8 && u20.k_star <= 8);
+    assert!(u10.decode_rows > u20.decode_rows);
+    assert_eq!(u10.free_decode_ride_along, 2);
+    assert_eq!(u20.free_decode_ride_along, 0);
+    let used: u32 = plan
+        .iter()
+        .map(|entry| entry.decode_rows + entry.prefill_tokens)
+        .sum();
+    assert!(used <= 4096);
+    assert!(plan.iter().all(|entry| entry.prefill_tokens > 0));
+
+    // Decode-first: when decode rows consume the entire step, prefill is zero.
+    let decode_heavy = vec![PendingUserWork {
+        user_id: 30,
+        pending_prefill_tokens: 300,
+        active_decodes: 4,
+        acceptance_permille: 1000,
+        coalesced_tool_prefill: false,
+    }];
+    let mut planner3 = DrrPlanner::new(256);
+    let plan = planner3.plan(&decode_heavy, 64, 512, 16);
+    assert!(plan[0].decode_rows <= 64);
+    assert_eq!(
+        plan[0].prefill_tokens + plan[0].decode_rows,
+        64,
+        "mandatory decodes and verify rows are reserved before prefill"
+    );
+    assert!(plan[0].k_star <= 8);
+}
+
+#[test]
+fn fabric_gate_prevents_gpu_decode_and_burst_overlap() {
+    let gate = Arc::new(FabricGate::new());
+    let decode = gate.try_enter_decode().expect("decode");
+    assert!(gate.try_acquire_burst().is_none());
+    assert!(
+        gate.acquire_burst_timeout(Duration::from_millis(10))
+            .is_none()
+    );
+    let gate_for_thread = gate.clone();
+    let waiter = std::thread::spawn(move || {
+        gate_for_thread
+            .acquire_burst_timeout(Duration::from_millis(500))
+            .is_some()
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    drop(decode);
+    assert!(waiter.join().expect("join"));
+    // Waiter dropped its burst guard when the closure returned.
+    assert!(!gate.burst_active());
+    let burst = gate.try_acquire_burst().expect("burst");
+    assert!(gate.try_enter_decode().is_none());
+    drop(burst);
+    let _decode = gate.try_enter_decode().expect("decode again");
+}
+
+#[test]
+fn drr_never_exceeds_row_budget_and_reserves_mandatory_decodes() {
+    let work = vec![
+        PendingUserWork {
+            user_id: 1,
+            pending_prefill_tokens: 0,
+            active_decodes: 1,
+            acceptance_permille: 1000,
+            coalesced_tool_prefill: false,
+        },
+        PendingUserWork {
+            user_id: 2,
+            pending_prefill_tokens: 0,
+            active_decodes: 1,
+            acceptance_permille: 1000,
+            coalesced_tool_prefill: false,
+        },
+    ];
+    let mut planner = DrrPlanner::new(256);
+    let plan = planner.plan(&work, 8, 512, 16);
+    let total: u32 = plan.iter().map(|entry| entry.decode_rows).sum();
+    assert!(total <= 8, "planned {total} rows for an 8-row budget");
+    for entry in &plan {
+        assert!(entry.k_star <= 8, "verify width exceeds ABI slot width");
+    }
+    // Both users must get their mandatory decode row before any verify rows.
+    assert!(plan.iter().all(|entry| entry.decode_rows >= 1));
+    assert_eq!(
+        plan.iter().map(|entry| entry.user_id).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+
+    // Mandatory decodes themselves exceeding the budget are fairly deferred.
+    let overload = vec![
+        PendingUserWork {
+            user_id: 3,
+            pending_prefill_tokens: 100,
+            active_decodes: 8,
+            acceptance_permille: 1000,
+            coalesced_tool_prefill: false,
+        },
+        PendingUserWork {
+            user_id: 4,
+            pending_prefill_tokens: 100,
+            active_decodes: 8,
+            acceptance_permille: 1000,
+            coalesced_tool_prefill: false,
+        },
+    ];
+    let mut planner2 = DrrPlanner::new(256);
+    let plan = planner2.plan(&overload, 8, 512, 16);
+    let decode_total: u32 = plan.iter().map(|entry| entry.decode_rows).sum();
+    assert!(decode_total <= 8);
+    assert!(plan.iter().all(|entry| entry.prefill_tokens == 0));
+    assert_eq!(plan[0].decode_rows, 4);
+    assert_eq!(plan[1].decode_rows, 4);
+}
+
+#[test]
+fn drr_partial_round_384_rotates_cursor_and_equalizes_service() {
+    let work = vec![
+        PendingUserWork {
+            user_id: 1,
+            pending_prefill_tokens: 8192,
+            active_decodes: 0,
+            acceptance_permille: 0,
+            coalesced_tool_prefill: false,
+        },
+        PendingUserWork {
+            user_id: 2,
+            pending_prefill_tokens: 8192,
+            active_decodes: 0,
+            acceptance_permille: 0,
+            coalesced_tool_prefill: false,
+        },
+    ];
+    let mut planner = DrrPlanner::new(256);
+    let mut totals: HashMap<u32, u32> = HashMap::new();
+    let mut first_rounds = Vec::new();
+    for _ in 0..4 {
+        let plan = planner.plan(&work, 384, 2048, 0);
+        let used: u32 = plan.iter().map(|entry| entry.prefill_tokens).sum();
+        assert_eq!(used, 384);
+        let g1 = plan
+            .iter()
+            .find(|e| e.user_id == 1)
+            .expect("u1")
+            .prefill_tokens;
+        let g2 = plan
+            .iter()
+            .find(|e| e.user_id == 2)
+            .expect("u2")
+            .prefill_tokens;
+        first_rounds.push((g1, g2));
+        assert!(
+            g1.abs_diff(g2) <= 128,
+            "partial-round order bias: {g1} vs {g2}"
+        );
+        for entry in plan {
+            *totals.entry(entry.user_id).or_insert(0) += entry.prefill_tokens;
+        }
+    }
+    assert_eq!(totals[&1], totals[&2], "rounds: {first_rounds:?}");
+    assert_eq!(totals[&1], 768);
+}
+
+#[test]
+fn drr_enforces_per_call_chunk_cap_for_million_token_prompt() {
+    let work = vec![PendingUserWork {
+        user_id: 9,
+        pending_prefill_tokens: 1_000_000,
+        active_decodes: 0,
+        acceptance_permille: 0,
+        coalesced_tool_prefill: false,
+    }];
+    let mut planner = DrrPlanner::new(256);
+    let plan = planner.plan(&work, 8192, 2048, 0);
+    assert_eq!(
+        plan[0].prefill_tokens, 2048,
+        "per-call chunk cap must bound one plan"
+    );
+}
+
+#[test]
+fn suffix_ranking_and_posting_index_stay_bounded_across_wraps() {
+    let mut spec = SuffixSpeculator::new(SpecConfig {
+        capacity_tokens: 64,
+        max_spec: 8,
+        scan_cap: 4,
+    });
+    let mut base: Vec<u32> = (1..=16).collect();
+    base.extend([5, 6, 7, 8, 42]);
+    spec.commit_tokens(scope(1), &base);
+    let plan = spec
+        .query(scope(1), &(1..=8).collect::<Vec<_>>())
+        .expect("match");
+    assert_eq!(plan.match_len, 8);
+    assert_eq!(plan.score, 64);
+    assert_eq!(plan.draft_tokens, (9..=16).collect::<Vec<_>>());
+
+    let mut wrapped = SuffixSpeculator::new(SpecConfig {
+        capacity_tokens: 64,
+        max_spec: 8,
+        scan_cap: 4,
+    });
+    for token in 0..65_536u32 {
+        wrapped.commit_tokens(scope(2), &[token]);
+    }
+    let keys = wrapped.posting_key_count(&scope(2));
+    assert!(
+        keys <= 128,
+        "posting index leaked {keys} keys after ring wraps"
+    );
+    let recent: Vec<u32> = (65_520..65_528).collect();
+    let tail: Vec<u32> = (65_528..65_536).collect();
+    let plan = wrapped
+        .query(scope(2), &recent)
+        .expect("recent continuation");
+    assert_eq!(plan.draft_tokens, tail);
+}
+
+#[test]
+fn eco_spec_validates_survival_topology_and_dedupes_experts() {
+    let config = EcoSpecConfig {
+        max_nodes: 4,
+        max_depth: 8,
+        min_survival_permille: 100,
+        lambda_milli: 1000,
+        c_expert_milli: 100,
+        c_row_milli: 10,
+        predictor_acc_pct: 100,
+        fallback_new_experts: 1,
+    };
+    let warm = HashSet::new();
+    let nodes = vec![
+        // Duplicate expert IDs must be priced once, not six times.
+        DraftNode {
+            token: 1,
+            parent: None,
+            depth: 1,
+            survival_permille: 900,
+            experts: vec![7, 7, 7, 7, 7, 7],
+        },
+        // Survival > 1000 fails closed.
+        DraftNode {
+            token: 2,
+            parent: None,
+            depth: 1,
+            survival_permille: 1001,
+            experts: vec![1],
+        },
+        // Invalid parent index (future node) fails closed.
+        DraftNode {
+            token: 3,
+            parent: Some(3),
+            depth: 2,
+            survival_permille: 900,
+            experts: vec![1],
+        },
+        // Depth inconsistent with parent fails closed.
+        DraftNode {
+            token: 4,
+            parent: Some(0),
+            depth: 5,
+            survival_permille: 900,
+            experts: vec![1],
+        },
+    ];
+    let scored = eco_spec_select(&nodes, &warm, &config);
+    assert_eq!(scored.selected_indices, vec![0]);
+    assert_eq!(scored.draft_tokens, vec![1]);
+}
+
+#[test]
+fn fabric_gate_blocks_new_decodes_while_armor_waits() {
+    let gate = Arc::new(FabricGate::new());
+    let decode = gate.try_enter_decode().expect("decode");
+    let gate_wait = gate.clone();
+    let waiter = std::thread::spawn(move || {
+        gate_wait
+            .acquire_burst_timeout(Duration::from_millis(500))
+            .is_some()
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while gate.burst_waiting() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "armor waiter never registered"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // New decodes are refused while the Armor burst is waiting.
+    assert!(gate.try_enter_decode().is_none());
+    drop(decode);
+    assert!(waiter.join().expect("join"));
+    assert!(!gate.burst_active());
+}

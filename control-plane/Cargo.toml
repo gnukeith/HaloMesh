@@ -1,0 +1,37 @@
+[package]
+name = "halomesh-control-plane"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Single front-door HaloMesh control plane gateway"
+
+[lib]
+name = "halomesh_control_plane"
+path = "src/lib.rs"
+
+[[bin]]
+name = "halomesh-control-plane"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["http2"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time", "sync", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+blake3 = "1"
+subtle = "2"
+sha2 = "0.10"
+arc-swap = "1"
+bytes = "1"
+futures-util = "0.3"
+base64 = "0.22"
+tokenizers = { version = "1.0.0", features = ["regex"] }
+halomesh_core = { path = "core" }
+
+# Pin release profile to match the Anneal receipt configuration
+# (`panic = "unwind"`, `overflow_checks = false`, `debug_assertions = false`).
+[profile.release]
+opt-level = 3
+panic = "unwind"
+overflow-checks = false
+debug-assertions = false

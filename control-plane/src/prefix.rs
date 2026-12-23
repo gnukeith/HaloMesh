@@ -1,0 +1,1308 @@
+//! Per-user Radix Prefix Tree with exact token-boundary checkpoints, per-user
+//! soft KV quotas, warm tool-lease pinning, LRU eviction, and same-user
+//! single-flight prefix coalescing.
+//!
+//! Every access and eviction decision goes through `halomesh_core` scalar
+//! guards (`page_access_allowed`, `prefix_match_allowed`, `kv_quota_admit`,
+//! `kv_evict_allowed`, and the verified budget guards).
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use halomesh_core::{REJECT_U64, budget_release, budget_try_reserve};
+use tokio::sync::Notify;
+
+pub const PAGE_TOKENS: usize = 128;
+pub const PAGE_PAYLOAD_BYTES: u64 = 113_920;
+/// Sliding-window ring payload from THEORY.md: `528 B/token/layer * 40 layers * 128 slots`.
+pub const RING_STATE_BYTES: u64 = 528 * 40 * 128;
+/// Explicit alignment/compressor scratch reserved alongside the ring payload.
+pub const RING_ALIGNMENT_BYTES: u64 = 1_966;
+/// ≈ 2.58 MiB per active request window ring (payload + explicit padding).
+pub const ACTIVE_WINDOW_RING_BYTES: u64 = RING_STATE_BYTES + RING_ALIGNMENT_BYTES;
+/// 24 KiB compressor state (3 pooling layers x 2 x 2 x head_dim x 4 bytes = 24,576).
+pub const COMPRESSOR_STATE_BYTES: u64 = 24_576;
+/// Exact recurrent-state checkpoint at any token boundary (~2.60 MiB).
+pub const CHECKPOINT_BYTES: u64 = ACTIVE_WINDOW_RING_BYTES + COMPRESSOR_STATE_BYTES;
+pub const WARM_TOOL_PIN_LIMIT: usize = 32;
+pub const POOL_KV: u32 = 0;
+pub const POOL_ENGRAM: u32 = 1;
+pub const IMAGE_TOKEN_ID: u32 = 129_264;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BudgetError {
+    InvalidRequest,
+    Exhausted,
+    Underflow,
+    BrokenInvariant,
+}
+
+impl std::fmt::Display for BudgetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidRequest => write!(f, "invalid budget request"),
+            Self::Exhausted => write!(f, "memory budget exhausted"),
+            Self::Underflow => write!(f, "memory budget underflow"),
+            Self::BrokenInvariant => write!(f, "broken memory budget invariant"),
+        }
+    }
+}
+
+impl std::error::Error for BudgetError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryBudget {
+    node_budget: u64,
+    backbone: u64,
+    drafter: u64,
+    kv_used: u64,
+    engram_used: u64,
+}
+
+impl MemoryBudget {
+    pub fn new(node_budget: u64, backbone: u64, drafter: u64) -> Result<Self, BudgetError> {
+        if backbone as u128 + drafter as u128 > node_budget as u128 {
+            return Err(BudgetError::BrokenInvariant);
+        }
+        Ok(Self {
+            node_budget,
+            backbone,
+            drafter,
+            kv_used: 0,
+            engram_used: 0,
+        })
+    }
+
+    pub fn try_reserve(&mut self, pool: u32, delta: u64) -> Result<u64, BudgetError> {
+        if delta == 0 || pool > 1 {
+            return Err(BudgetError::InvalidRequest);
+        }
+        if self.total_used() > u128::from(self.node_budget) {
+            return Err(BudgetError::BrokenInvariant);
+        }
+        let next = budget_try_reserve(
+            self.backbone,
+            self.drafter,
+            self.kv_used,
+            self.engram_used,
+            self.node_budget,
+            delta,
+            pool,
+        );
+        if next == REJECT_U64 {
+            return Err(BudgetError::Exhausted);
+        }
+        match pool {
+            0 => self.kv_used = next,
+            1 => self.engram_used = next,
+            _ => return Err(BudgetError::InvalidRequest),
+        }
+        Ok(next)
+    }
+
+    pub fn release(&mut self, pool: u32, delta: u64) -> Result<u64, BudgetError> {
+        if delta == 0 || pool > 1 {
+            return Err(BudgetError::InvalidRequest);
+        }
+        let next = budget_release(self.kv_used, self.engram_used, delta, pool);
+        if next == REJECT_U64 {
+            return Err(BudgetError::Underflow);
+        }
+        match pool {
+            0 => self.kv_used = next,
+            1 => self.engram_used = next,
+            _ => return Err(BudgetError::InvalidRequest),
+        }
+        Ok(next)
+    }
+
+    pub fn node_budget(&self) -> u64 {
+        self.node_budget
+    }
+
+    pub fn backbone(&self) -> u64 {
+        self.backbone
+    }
+
+    pub fn drafter(&self) -> u64 {
+        self.drafter
+    }
+
+    pub fn kv_used(&self) -> u64 {
+        self.kv_used
+    }
+
+    pub fn engram_used(&self) -> u64 {
+        self.engram_used
+    }
+
+    pub fn total_used(&self) -> u128 {
+        self.backbone as u128
+            + self.drafter as u128
+            + self.kv_used as u128
+            + self.engram_used as u128
+    }
+
+    /// KV headroom available after resident weights and live Engram cache usage.
+    pub fn kv_limit(&self) -> u64 {
+        self.node_budget
+            .saturating_sub(self.backbone)
+            .saturating_sub(self.drafter)
+            .saturating_sub(self.engram_used)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefixError {
+    Budget(BudgetError),
+    QuotaExceeded,
+    InvalidPage,
+    IncompletePage,
+    PageNotFound,
+    PendingNotFound,
+    AccessDenied,
+    ModelMismatch,
+    SlotExhausted,
+}
+
+impl From<BudgetError> for PrefixError {
+    fn from(value: BudgetError) -> Self {
+        Self::Budget(value)
+    }
+}
+
+impl fmt::Display for PrefixError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Budget(err) => write!(f, "budget error: {err:?}"),
+            Self::QuotaExceeded => write!(f, "per-user KV quota exceeded"),
+            Self::InvalidPage => write!(f, "invalid page"),
+            Self::IncompletePage => write!(f, "page is not complete"),
+            Self::PageNotFound => write!(f, "page not found"),
+            Self::PendingNotFound => write!(f, "pending speculative page not found"),
+            Self::AccessDenied => write!(f, "page access denied"),
+            Self::ModelMismatch => write!(f, "page model mismatch"),
+            Self::SlotExhausted => write!(f, "page slot space exhausted"),
+        }
+    }
+}
+
+impl std::error::Error for PrefixError {}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CacheScope {
+    pub owner: u32,
+    pub model: u64,
+    pub tokenizer: [u8; 32],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct TreeKey {
+    scope: CacheScope,
+    image_fingerprint: [u8; 32],
+}
+
+fn image_fingerprint(image_digests: &[[u8; 32]]) -> [u8; 32] {
+    if image_digests.is_empty() {
+        return [0u8; 32];
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(image_digests.len() as u64).to_le_bytes());
+    for digest in image_digests {
+        hasher.update(digest);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PageKey {
+    owner: u32,
+    model: u64,
+    tokenizer: [u8; 32],
+    parent_page_id: u64,
+    block_index: u32,
+    tokens: Vec<u32>,
+    image_digest: [u8; 32],
+}
+
+#[derive(Clone)]
+struct Page {
+    id: u64,
+    owner: u32,
+    model: u64,
+    block_index: u32,
+    tokens: Vec<u32>,
+    key: PageKey,
+    refcount: u32,
+    live: bool,
+}
+
+#[derive(Clone)]
+struct Checkpoint {
+    id: u64,
+    owner: u32,
+    model: u64,
+    tokenizer: [u8; 32],
+    token_len: usize,
+    tokens: Vec<u32>,
+    pages: Vec<u64>,
+    image_fingerprint: [u8; 32],
+    refcount: u32,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct RadixNode {
+    edge: Vec<u32>,
+    children: HashMap<u32, RadixNode>,
+    checkpoint: Option<u64>,
+}
+
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn insert_path<'a>(node: &'a mut RadixNode, tokens: &[u32]) -> &'a mut RadixNode {
+    if tokens.is_empty() {
+        return node;
+    }
+    let first = tokens[0];
+    if node.children.contains_key(&first) {
+        let k = {
+            let child = &node.children[&first];
+            common_prefix_len(&child.edge, tokens)
+        };
+        let edge_len = node.children[&first].edge.len();
+        if k == edge_len {
+            let child = node.children.get_mut(&first).expect("checked child");
+            return insert_path(child, &tokens[k..]);
+        }
+        let old = node.children.remove(&first).expect("checked child");
+        let old_prefix = old.edge[..k].to_vec();
+        let old_suffix = old.edge[k..].to_vec();
+        let old_first = old_suffix[0];
+        let mut old_child = old;
+        old_child.edge = old_suffix;
+        let mut mid = RadixNode {
+            edge: old_prefix,
+            children: HashMap::new(),
+            checkpoint: None,
+        };
+        mid.children.insert(old_first, old_child);
+        if k == tokens.len() {
+            node.children.insert(first, mid);
+            return node.children.get_mut(&first).expect("inserted mid");
+        }
+        let new_first = tokens[k];
+        mid.children.insert(
+            new_first,
+            RadixNode {
+                edge: tokens[k..].to_vec(),
+                children: HashMap::new(),
+                checkpoint: None,
+            },
+        );
+        node.children.insert(first, mid);
+        return node
+            .children
+            .get_mut(&first)
+            .expect("inserted mid")
+            .children
+            .get_mut(&new_first)
+            .expect("inserted leaf");
+    }
+    node.children.insert(
+        first,
+        RadixNode {
+            edge: tokens.to_vec(),
+            children: HashMap::new(),
+            checkpoint: None,
+        },
+    );
+    node.children.get_mut(&first).expect("inserted leaf")
+}
+
+fn find_longest_checkpoint(root: &RadixNode, tokens: &[u32]) -> Option<(u64, usize)> {
+    let mut node = root;
+    let mut pos = 0usize;
+    let mut best = node.checkpoint.map(|id| (id, 0usize));
+    while pos < tokens.len() {
+        let Some(child) = node.children.get(&tokens[pos]) else {
+            break;
+        };
+        let edge = &child.edge;
+        let avail = tokens.len() - pos;
+        let k = common_prefix_len(edge, &tokens[pos..pos + avail.min(edge.len())]);
+        if k != edge.len() {
+            break;
+        }
+        pos += k;
+        node = child;
+        if let Some(id) = node.checkpoint {
+            best = Some((id, pos));
+        }
+    }
+    best
+}
+
+fn remove_checkpoint_tokens(root: &mut RadixNode, tokens: &[u32]) -> Option<u64> {
+    fn go(node: &mut RadixNode, tokens: &[u32], pos: usize) -> (Option<u64>, bool) {
+        if pos == tokens.len() {
+            let removed = node.checkpoint.take();
+            return (
+                removed,
+                node.checkpoint.is_none() && node.children.is_empty(),
+            );
+        }
+        let first = tokens[pos];
+        let Some(child) = node.children.get_mut(&first) else {
+            return (None, false);
+        };
+        let edge_len = child.edge.len();
+        if tokens.len() - pos < edge_len || tokens[pos..pos + edge_len] != child.edge[..] {
+            return (None, false);
+        }
+        let (removed, prune) = go(child, tokens, pos + edge_len);
+        if prune {
+            node.children.remove(&first);
+        }
+        let parent_prune = node.checkpoint.is_none() && node.children.is_empty();
+        (removed, parent_prune)
+    }
+    go(root, tokens, 0).0
+}
+
+fn page_image_digests(tokens: &[u32], image_digests: &[[u8; 32]]) -> Vec<[u8; 32]> {
+    let full_blocks = tokens.len() / PAGE_TOKENS;
+    let mut out = Vec::with_capacity(full_blocks);
+    let mut occurrence = 0usize;
+    for block_index in 0..full_blocks {
+        let block = &tokens[block_index * PAGE_TOKENS..(block_index + 1) * PAGE_TOKENS];
+        let mut hasher = blake3::Hasher::new();
+        let mut any = false;
+        for token in block {
+            if *token == IMAGE_TOKEN_ID {
+                any = true;
+                match image_digests.get(occurrence) {
+                    Some(digest) => {
+                        hasher.update(digest);
+                    }
+                    None => {
+                        hasher.update(b"missing-image");
+                    }
+                }
+                occurrence += 1;
+            }
+        }
+        out.push(if any {
+            *hasher.finalize().as_bytes()
+        } else {
+            [0u8; 32]
+        });
+    }
+    out
+}
+
+pub struct PrefixCache {
+    budget: Arc<Mutex<MemoryBudget>>,
+    user_quota: u64,
+    pages: HashMap<u64, Page>,
+    page_index: HashMap<PageKey, u64>,
+    checkpoints: HashMap<u64, Checkpoint>,
+    trees: HashMap<TreeKey, RadixNode>,
+    user_kv_used: HashMap<u32, u64>,
+    warm_pins: HashMap<u32, VecDeque<u64>>,
+    pending_purge: HashSet<u32>,
+    next_page_slot: u32,
+    next_checkpoint_id: u64,
+    clock: u64,
+}
+
+impl PrefixCache {
+    pub fn new(budget: Arc<Mutex<MemoryBudget>>) -> Self {
+        let quota = budget
+            .lock()
+            .map(|guard| (guard.kv_limit() / 4).max(1))
+            .unwrap_or(1);
+        Self::with_user_quota(budget, quota)
+    }
+
+    pub fn with_user_quota(budget: Arc<Mutex<MemoryBudget>>, user_quota: u64) -> Self {
+        Self {
+            budget,
+            user_quota,
+            pages: HashMap::new(),
+            page_index: HashMap::new(),
+            checkpoints: HashMap::new(),
+            trees: HashMap::new(),
+            user_kv_used: HashMap::new(),
+            warm_pins: HashMap::new(),
+            pending_purge: HashSet::new(),
+            next_page_slot: 1,
+            next_checkpoint_id: 1,
+            clock: 0,
+        }
+    }
+
+    pub fn budget(&self) -> &Arc<Mutex<MemoryBudget>> {
+        &self.budget
+    }
+
+    pub fn user_quota(&self) -> u64 {
+        self.user_quota
+    }
+
+    pub fn set_user_quota(&mut self, quota: u64) {
+        self.user_quota = quota;
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.saturating_add(1);
+        self.clock
+    }
+
+    fn user_used(&self, owner: u32) -> u64 {
+        self.user_kv_used.get(&owner).copied().unwrap_or(0)
+    }
+
+    /// Single-transaction reservation of `delta` bytes for `owner`.
+    fn reserve_bytes(&mut self, owner: u32, delta: u64) -> Result<(), PrefixError> {
+        if delta == 0 {
+            return Ok(());
+        }
+        let global_kv_used;
+        let kv_limit;
+        {
+            let guard = self
+                .budget
+                .lock()
+                .map_err(|_| PrefixError::Budget(BudgetError::BrokenInvariant))?;
+            global_kv_used = guard.kv_used();
+            kv_limit = guard.kv_limit();
+        }
+        let user_used = self.user_used(owner);
+        if !halomesh_core::kv_quota_admit(
+            user_used,
+            self.user_quota,
+            global_kv_used,
+            kv_limit,
+            delta,
+        ) {
+            return Err(PrefixError::QuotaExceeded);
+        }
+        {
+            let mut guard = self
+                .budget
+                .lock()
+                .map_err(|_| PrefixError::Budget(BudgetError::BrokenInvariant))?;
+            guard.try_reserve(POOL_KV, delta)?;
+        }
+        *self.user_kv_used.entry(owner).or_insert(0) += delta;
+        Ok(())
+    }
+
+    fn release_bytes(&mut self, owner: u32, delta: u64) -> Result<(), PrefixError> {
+        if delta == 0 {
+            return Ok(());
+        }
+        {
+            let mut guard = self
+                .budget
+                .lock()
+                .map_err(|_| PrefixError::Budget(BudgetError::BrokenInvariant))?;
+            guard.release(POOL_KV, delta)?;
+        }
+        if let Some(used) = self.user_kv_used.get_mut(&owner) {
+            *used = used.saturating_sub(delta);
+            if *used == 0 {
+                self.user_kv_used.remove(&owner);
+            }
+        }
+        Ok(())
+    }
+
+    fn allocate_page_id(&mut self, owner: u32) -> Result<u64, PrefixError> {
+        let slot = self.next_page_slot;
+        if slot == u32::MAX {
+            return Err(PrefixError::SlotExhausted);
+        }
+        self.next_page_slot += 1;
+        Ok(halomesh_core::page_id_make(owner, slot))
+    }
+
+    fn allocate_checkpoint_id(&mut self) -> Result<u64, PrefixError> {
+        let id = self.next_checkpoint_id;
+        if id == u64::MAX {
+            return Err(PrefixError::SlotExhausted);
+        }
+        self.next_checkpoint_id += 1;
+        Ok(id)
+    }
+
+    /// Insert (or reuse) an exact token-boundary checkpoint for `scope`.
+    pub fn insert_checkpoint(
+        &mut self,
+        owner: u32,
+        model: u64,
+        tokenizer: [u8; 32],
+        tokens: Vec<u32>,
+    ) -> Result<u64, PrefixError> {
+        self.insert_checkpoint_with_images(owner, model, tokenizer, tokens, &[])
+    }
+
+    /// Insert a checkpoint whose image positions are bound to content digests.
+    ///
+    /// `image_digests` is ordered to match occurrences of [`IMAGE_TOKEN_ID`] in `tokens`.
+    pub fn insert_checkpoint_with_images(
+        &mut self,
+        owner: u32,
+        model: u64,
+        tokenizer: [u8; 32],
+        tokens: Vec<u32>,
+        image_digests: &[[u8; 32]],
+    ) -> Result<u64, PrefixError> {
+        if tokens.is_empty() {
+            return Err(PrefixError::InvalidPage);
+        }
+        let scope = CacheScope {
+            owner,
+            model,
+            tokenizer,
+        };
+        let tree_key = TreeKey {
+            scope,
+            image_fingerprint: image_fingerprint(image_digests),
+        };
+        if let Some((existing, matched)) = self
+            .trees
+            .get(&tree_key)
+            .and_then(|root| find_longest_checkpoint(root, &tokens))
+            && matched == tokens.len()
+        {
+            let now = self.tick();
+            if let Some(cp) = self.checkpoints.get_mut(&existing) {
+                cp.last_used = now;
+            }
+            return Ok(existing);
+        }
+        let full_blocks = tokens.len() / PAGE_TOKENS;
+        let block_image_digests = page_image_digests(&tokens, image_digests);
+
+        // Preflight every page identity in parent order. Once a page misses,
+        // its fresh parent id makes every later page miss as well.
+        let mut plan: Vec<(PageKey, Option<u64>)> = Vec::with_capacity(full_blocks);
+        let mut parent_page_id = 0u64;
+        let mut reuse_count = 0usize;
+        for block_index in 0..full_blocks {
+            let block = tokens[block_index * PAGE_TOKENS..(block_index + 1) * PAGE_TOKENS].to_vec();
+            let key = PageKey {
+                owner,
+                model,
+                tokenizer,
+                parent_page_id,
+                block_index: block_index as u32,
+                tokens: block,
+                image_digest: block_image_digests[block_index],
+            };
+            if plan.len() == reuse_count
+                && let Some(existing) = self.page_index.get(&key).copied()
+                && self.pages.get(&existing).is_some_and(|page| page.live)
+            {
+                plan.push((key, Some(existing)));
+                reuse_count += 1;
+                parent_page_id = existing;
+            } else {
+                plan.push((key, None));
+                // A fresh page ID is unknown; mark subsequent parents as fresh
+                // with a unique sentinel resolved after allocation.
+                parent_page_id = 0;
+            }
+        }
+        let new_page_count = full_blocks - reuse_count;
+        let delta = CHECKPOINT_BYTES
+            .saturating_add((new_page_count as u64).saturating_mul(PAGE_PAYLOAD_BYTES));
+        let slots_needed = u32::try_from(new_page_count).map_err(|_| PrefixError::SlotExhausted)?;
+        if self.next_page_slot.checked_add(slots_needed).is_none()
+            || self.next_checkpoint_id == u64::MAX
+        {
+            return Err(PrefixError::SlotExhausted);
+        }
+        self.reserve_bytes(owner, delta)?;
+        let checkpoint_id = match self.allocate_checkpoint_id() {
+            Ok(id) => id,
+            Err(err) => {
+                let _ = self.release_bytes(owner, delta);
+                return Err(err);
+            }
+        };
+
+        // Materialize pages. Reused pages pin; new pages get fresh IDs whose
+        // parent pointer is the immediately preceding page.
+        let mut page_ids = Vec::with_capacity(full_blocks);
+        let mut parent_page_id = 0u64;
+        for (index, (mut key, existing)) in plan.into_iter().enumerate() {
+            if let Some(page_id) = existing {
+                if let Some(page) = self.pages.get_mut(&page_id) {
+                    page.refcount = page.refcount.saturating_add(1);
+                }
+                page_ids.push(page_id);
+                parent_page_id = page_id;
+            } else {
+                // The preflight key stored parent_page_id=0 for fresh pages;
+                // bind the true parent chain before indexing.
+                key.parent_page_id = parent_page_id;
+                let page_id = self.allocate_page_id(owner).expect("preflighted slot");
+                let page = Page {
+                    id: page_id,
+                    owner,
+                    model,
+                    block_index: index as u32,
+                    tokens: key.tokens.clone(),
+                    key: key.clone(),
+                    refcount: 1,
+                    live: true,
+                };
+                self.page_index.insert(key, page_id);
+                self.pages.insert(page_id, page);
+                page_ids.push(page_id);
+                parent_page_id = page_id;
+            }
+        }
+        let now = self.tick();
+        self.checkpoints.insert(
+            checkpoint_id,
+            Checkpoint {
+                id: checkpoint_id,
+                owner,
+                model,
+                tokenizer,
+                token_len: tokens.len(),
+                tokens: tokens.clone(),
+                pages: page_ids,
+                image_fingerprint: tree_key.image_fingerprint,
+                refcount: 0,
+                last_used: now,
+            },
+        );
+        let root = self.trees.entry(tree_key).or_default();
+        let node = insert_path(root, &tokens);
+        node.checkpoint = Some(checkpoint_id);
+        Ok(checkpoint_id)
+    }
+
+    /// Look up the longest checkpoint prefix owned by `requester` and pin it.
+    pub fn acquire_prefix(
+        &mut self,
+        requester: u32,
+        model: u64,
+        tokenizer: [u8; 32],
+        tokens: &[u32],
+    ) -> Result<Option<PrefixHit>, PrefixError> {
+        self.acquire_prefix_with_images(requester, model, tokenizer, tokens, &[])
+    }
+
+    /// Look up a checkpoint bound to the same ordered image content digests.
+    pub fn acquire_prefix_with_images(
+        &mut self,
+        requester: u32,
+        model: u64,
+        tokenizer: [u8; 32],
+        tokens: &[u32],
+        image_digests: &[[u8; 32]],
+    ) -> Result<Option<PrefixHit>, PrefixError> {
+        let scope = CacheScope {
+            owner: requester,
+            model,
+            tokenizer,
+        };
+        let tree_key = TreeKey {
+            scope,
+            image_fingerprint: image_fingerprint(image_digests),
+        };
+        let Some((checkpoint_id, matched)) = self
+            .trees
+            .get(&tree_key)
+            .and_then(|root| find_longest_checkpoint(root, tokens))
+        else {
+            return Ok(None);
+        };
+        let Some(cp) = self.checkpoints.get(&checkpoint_id) else {
+            return Ok(None);
+        };
+        let prefix_ok = halomesh_core::prefix_match_allowed(
+            requester,
+            cp.owner,
+            cp.model,
+            model,
+            cp.tokens[..matched.min(cp.tokens.len())] == tokens[..matched.min(tokens.len())],
+            cp.tokenizer == tokenizer,
+        );
+        if !prefix_ok {
+            return Err(PrefixError::AccessDenied);
+        }
+        for page_id in &cp.pages {
+            let Some(page) = self.pages.get(page_id) else {
+                return Err(PrefixError::AccessDenied);
+            };
+            let start = page.block_index as usize * PAGE_TOKENS;
+            let hash_match = start + PAGE_TOKENS <= matched
+                && tokens[start..start + PAGE_TOKENS] == page.tokens[..]
+                && page.key.owner == requester
+                && page.key.model == model
+                && page.key.tokenizer == tokenizer;
+            if !halomesh_core::page_access_allowed(
+                requester, page.id, page.owner, page.model, model, page.live, hash_match,
+            ) {
+                return Err(PrefixError::AccessDenied);
+            }
+        }
+        let page_ids = cp.pages.clone();
+        let token_len = cp.token_len;
+        let now = self.tick();
+        let cp = self
+            .checkpoints
+            .get_mut(&checkpoint_id)
+            .expect("checked cp");
+        cp.refcount = cp.refcount.saturating_add(1);
+        cp.last_used = now;
+        Ok(Some(PrefixHit {
+            checkpoint_id,
+            matched_tokens: token_len,
+            cache_hit_tokens: token_len,
+            page_ids,
+        }))
+    }
+
+    pub fn release_checkpoint(
+        &mut self,
+        requester: u32,
+        checkpoint_id: u64,
+    ) -> Result<bool, PrefixError> {
+        let Some(cp) = self.checkpoints.get(&checkpoint_id) else {
+            return Err(PrefixError::PageNotFound);
+        };
+        if cp.owner != requester {
+            return Err(PrefixError::AccessDenied);
+        }
+        let owner = cp.owner;
+        let now = self.tick();
+        let cp = self
+            .checkpoints
+            .get_mut(&checkpoint_id)
+            .expect("checked cp");
+        if cp.refcount == 0 {
+            return Ok(false);
+        }
+        cp.refcount -= 1;
+        cp.last_used = now;
+        if cp.refcount == 0 && self.pending_purge.contains(&owner) {
+            self.reclaim_purged_owner(owner)?;
+        }
+        Ok(true)
+    }
+
+    /// Pin a user's hot checkpoint across short tool round-trips (max 32 per user).
+    pub fn pin_warm(&mut self, requester: u32, checkpoint_id: u64) -> Result<u64, PrefixError> {
+        let Some(cp) = self.checkpoints.get(&checkpoint_id) else {
+            return Err(PrefixError::PageNotFound);
+        };
+        if cp.owner != requester {
+            return Err(PrefixError::AccessDenied);
+        }
+        let (already_pinned, popped) = {
+            let pins = self.warm_pins.entry(requester).or_default();
+            if let Some(pos) = pins.iter().position(|id| *id == checkpoint_id) {
+                pins.remove(pos);
+                (true, None)
+            } else if pins.len() >= WARM_TOOL_PIN_LIMIT {
+                (false, pins.pop_front())
+            } else {
+                (false, None)
+            }
+        };
+        if let Some(old) = popped
+            && let Some(old_cp) = self.checkpoints.get_mut(&old)
+        {
+            old_cp.refcount = old_cp.refcount.saturating_sub(1);
+        }
+        let now = self.tick();
+        if let Some(cp) = self.checkpoints.get_mut(&checkpoint_id) {
+            if !already_pinned {
+                cp.refcount = cp.refcount.saturating_add(1);
+            }
+            cp.last_used = now;
+        }
+        self.warm_pins
+            .entry(requester)
+            .or_default()
+            .push_back(checkpoint_id);
+        Ok(checkpoint_id)
+    }
+
+    pub fn release_warm(
+        &mut self,
+        requester: u32,
+        checkpoint_id: u64,
+    ) -> Result<bool, PrefixError> {
+        let Some(pins) = self.warm_pins.get_mut(&requester) else {
+            return Ok(false);
+        };
+        let Some(pos) = pins.iter().position(|id| *id == checkpoint_id) else {
+            return Ok(false);
+        };
+        pins.remove(pos);
+        let owner = requester;
+        if let Some(cp) = self.checkpoints.get_mut(&checkpoint_id) {
+            cp.refcount = cp.refcount.saturating_sub(1);
+            let now_zero = cp.refcount == 0;
+            if now_zero && self.pending_purge.contains(&owner) {
+                self.reclaim_purged_owner(owner)?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn evict_checkpoint(&mut self, checkpoint_id: u64) -> Result<bool, PrefixError> {
+        let Some(cp) = self.checkpoints.get(&checkpoint_id).cloned() else {
+            return Ok(false);
+        };
+        if cp.refcount > 0 {
+            return Ok(false);
+        }
+        let tree_key = TreeKey {
+            scope: CacheScope {
+                owner: cp.owner,
+                model: cp.model,
+                tokenizer: cp.tokenizer,
+            },
+            image_fingerprint: cp.image_fingerprint,
+        };
+        if let Some(root) = self.trees.get_mut(&tree_key) {
+            let _ = remove_checkpoint_tokens(root, &cp.tokens);
+            if root.checkpoint.is_none() && root.children.is_empty() {
+                self.trees.remove(&tree_key);
+            }
+        }
+        self.checkpoints.remove(&checkpoint_id);
+        self.release_bytes(cp.owner, CHECKPOINT_BYTES)?;
+        for page_id in cp.pages {
+            let remove = if let Some(page) = self.pages.get_mut(&page_id) {
+                page.refcount = page.refcount.saturating_sub(1);
+                page.refcount == 0
+            } else {
+                false
+            };
+            if remove {
+                if let Some(page) = self.pages.remove(&page_id) {
+                    self.page_index.remove(&page.key);
+                }
+                self.release_bytes(cp.owner, PAGE_PAYLOAD_BYTES)?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Evict the requester's own oldest unpinned checkpoint first; only evict
+    /// another user's checkpoint when that user is over its soft quota.
+    pub fn evict_lru_for(&mut self, requester: u32) -> Result<Option<u64>, PrefixError> {
+        let own = self
+            .checkpoints
+            .values()
+            .filter(|cp| cp.refcount == 0 && cp.owner == requester)
+            .min_by_key(|cp| (cp.last_used, cp.id))
+            .map(|cp| cp.id);
+        let candidate = own.or_else(|| {
+            self.checkpoints
+                .values()
+                .filter(|cp| cp.refcount == 0)
+                .filter(|cp| {
+                    let same_user = cp.owner == requester;
+                    let victim_over_quota = self.user_used(cp.owner) > self.user_quota;
+                    let victim_pinned = self
+                        .warm_pins
+                        .get(&cp.owner)
+                        .is_some_and(|pins| pins.contains(&cp.id));
+                    halomesh_core::kv_evict_allowed(same_user, victim_over_quota, victim_pinned)
+                })
+                .min_by_key(|cp| (cp.last_used, cp.id))
+                .map(|cp| cp.id)
+        });
+        let Some(id) = candidate else {
+            return Ok(None);
+        };
+        self.evict_checkpoint(id)?;
+        Ok(Some(id))
+    }
+
+    /// Global LRU eviction reserved for internal maintenance only.
+    #[allow(dead_code)]
+    fn evict_lru(&mut self) -> Result<Option<u64>, PrefixError> {
+        let candidate = self
+            .checkpoints
+            .values()
+            .filter(|cp| cp.refcount == 0)
+            .min_by_key(|cp| (cp.last_used, cp.id))
+            .map(|cp| cp.id);
+        let Some(id) = candidate else {
+            return Ok(None);
+        };
+        self.evict_checkpoint(id)?;
+        Ok(Some(id))
+    }
+
+    fn reclaim_purged_owner(&mut self, owner: u32) -> Result<(), PrefixError> {
+        let removable: Vec<u64> = self
+            .checkpoints
+            .values()
+            .filter(|cp| cp.owner == owner && cp.refcount == 0)
+            .map(|cp| cp.id)
+            .collect();
+        for id in removable {
+            self.evict_checkpoint(id)?;
+        }
+        let scopes: Vec<TreeKey> = self
+            .trees
+            .keys()
+            .filter(|key| key.scope.owner == owner)
+            .copied()
+            .collect();
+        for scope in scopes {
+            if let Some(root) = self.trees.get(&scope)
+                && root.checkpoint.is_none()
+                && root.children.is_empty()
+            {
+                self.trees.remove(&scope);
+            }
+        }
+        if !self.checkpoints.values().any(|cp| cp.owner == owner) {
+            self.pending_purge.remove(&owner);
+        }
+        Ok(())
+    }
+
+    /// Remove all unreferenced checkpoints, pages, and warm pins for `owner`.
+    /// Checkpoints with live readers are reclaimed when their last lease drops.
+    pub fn purge_user(&mut self, owner: u32) -> Result<usize, PrefixError> {
+        if let Some(pins) = self.warm_pins.remove(&owner) {
+            for checkpoint_id in pins {
+                if let Some(cp) = self.checkpoints.get_mut(&checkpoint_id) {
+                    cp.refcount = cp.refcount.saturating_sub(1);
+                }
+            }
+        }
+        let removable: Vec<u64> = self
+            .checkpoints
+            .values()
+            .filter(|cp| cp.owner == owner && cp.refcount == 0)
+            .map(|cp| cp.id)
+            .collect();
+        let mut removed = 0usize;
+        for id in removable {
+            if self.evict_checkpoint(id)? {
+                removed += 1;
+            }
+        }
+        if self.checkpoints.values().any(|cp| cp.owner == owner) {
+            self.pending_purge.insert(owner);
+        } else {
+            self.pending_purge.remove(&owner);
+        }
+        self.reclaim_purged_owner(owner)?;
+        Ok(removed)
+    }
+
+    pub fn contains_complete(
+        &self,
+        owner: u32,
+        model: u64,
+        tokenizer: [u8; 32],
+        tokens: &[u32],
+    ) -> bool {
+        let tree_key = TreeKey {
+            scope: CacheScope {
+                owner,
+                model,
+                tokenizer,
+            },
+            image_fingerprint: [0u8; 32],
+        };
+        self.trees
+            .get(&tree_key)
+            .and_then(|root| find_longest_checkpoint(root, tokens))
+            .is_some_and(|(_, matched)| matched == tokens.len())
+    }
+
+    pub fn checkpoint_count(&self) -> usize {
+        self.checkpoints.len()
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    pub fn page_owner(&self, page_id: u64) -> Option<u32> {
+        self.pages.get(&page_id).map(|page| page.owner)
+    }
+
+    pub fn page_refcount(&self, page_id: u64) -> Option<u32> {
+        self.pages.get(&page_id).map(|page| page.refcount)
+    }
+
+    pub fn checkpoint_refcount(&self, checkpoint_id: u64) -> Option<u32> {
+        self.checkpoints.get(&checkpoint_id).map(|cp| cp.refcount)
+    }
+
+    pub fn checkpoint_len(&self, checkpoint_id: u64) -> Option<usize> {
+        self.checkpoints.get(&checkpoint_id).map(|cp| cp.token_len)
+    }
+
+    pub fn all_live_page_ids(&self) -> HashSet<u64> {
+        self.pages.keys().copied().collect()
+    }
+
+    pub fn user_used_bytes(&self, owner: u32) -> u64 {
+        self.user_used(owner)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrefixHit {
+    pub checkpoint_id: u64,
+    pub matched_tokens: usize,
+    pub cache_hit_tokens: usize,
+    pub page_ids: Vec<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CoalesceKey {
+    pub owner: u32,
+    pub model: u64,
+    pub tokenizer: [u8; 32],
+    pub prefix_hash: [u8; 32],
+}
+
+struct InflightState {
+    ready: bool,
+    failed: bool,
+    cancelled: bool,
+}
+
+struct Inflight {
+    state: Mutex<InflightState>,
+    notify: Notify,
+}
+
+struct CoalescerInner {
+    map: Mutex<HashMap<CoalesceKey, Arc<Inflight>>>,
+}
+
+pub struct PrefixCoalescer {
+    inner: Arc<CoalescerInner>,
+}
+
+pub struct LeaderGuard {
+    inner: Arc<CoalescerInner>,
+    key: Option<CoalesceKey>,
+    inflight: Arc<Inflight>,
+}
+
+impl LeaderGuard {
+    pub fn finish(mut self, success: bool) {
+        if let Some(key) = self.key.take() {
+            if let Ok(mut map) = self.inner.map.lock() {
+                let is_current = map
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &self.inflight));
+                if is_current {
+                    map.remove(&key);
+                }
+            }
+            self.signal(success);
+        }
+    }
+
+    fn signal(&self, success: bool) {
+        if let Ok(mut state) = self.inflight.state.lock() {
+            if state.cancelled {
+                // Cancellation is terminal: a late leader result must never
+                // resurrect or overwrite a purged generation.
+                self.inflight.notify.notify_waiters();
+                return;
+            }
+            state.ready = success;
+            state.failed = !success;
+        }
+        self.inflight.notify.notify_waiters();
+    }
+}
+
+impl Drop for LeaderGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            if let Ok(mut map) = self.inner.map.lock() {
+                let is_current = map
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &self.inflight));
+                if is_current {
+                    map.remove(&key);
+                }
+            }
+            self.signal(false);
+        }
+    }
+}
+
+pub struct Waiter {
+    inflight: Arc<Inflight>,
+}
+
+impl Waiter {
+    /// Wait asynchronously for the same-user leader to publish the shared prefix.
+    /// Returns `true` only for a successful, non-cancelled publication.
+    pub async fn wait(self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            {
+                let state = match self.inflight.state.lock() {
+                    Ok(state) => state,
+                    Err(_) => return false,
+                };
+                if state.cancelled || state.failed {
+                    return false;
+                }
+                if state.ready {
+                    return true;
+                }
+            }
+            let notified = self.inflight.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = match self.inflight.state.lock() {
+                    Ok(state) => state,
+                    Err(_) => return false,
+                };
+                if state.cancelled || state.failed {
+                    return false;
+                }
+                if state.ready {
+                    return true;
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return false;
+            }
+        }
+    }
+}
+
+pub enum Claim {
+    Leader(LeaderGuard),
+    Waiter(Waiter),
+}
+
+impl PrefixCoalescer {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(CoalescerInner {
+                map: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    pub fn claim(&self, key: CoalesceKey) -> Claim {
+        let mut map = self.inner.map.lock().expect("coalescer lock");
+        if let Some(inflight) = map.get(&key).cloned() {
+            return Claim::Waiter(Waiter { inflight });
+        }
+        let inflight = Arc::new(Inflight {
+            state: Mutex::new(InflightState {
+                ready: false,
+                failed: false,
+                cancelled: false,
+            }),
+            notify: Notify::new(),
+        });
+        map.insert(key, inflight.clone());
+        Claim::Leader(LeaderGuard {
+            inner: self.inner.clone(),
+            key: Some(key),
+            inflight,
+        })
+    }
+
+    pub fn purge_user(&self, owner: u32) {
+        if let Ok(mut map) = self.inner.map.lock() {
+            let keys: Vec<CoalesceKey> = map
+                .keys()
+                .filter(|key| key.owner == owner)
+                .copied()
+                .collect();
+            for key in keys {
+                if let Some(inflight) = map.remove(&key) {
+                    if let Ok(mut state) = inflight.state.lock() {
+                        state.cancelled = true;
+                        state.failed = true;
+                        state.ready = false;
+                    }
+                    inflight.notify.notify_waiters();
+                }
+            }
+        }
+    }
+}
+
+impl Default for PrefixCoalescer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Stable same-user single-flight token prefix digest.
+///
+/// Packs 1024 little-endian `u32` tokens into one 4 KiB stack buffer per
+/// BLAKE3 update so a 1M-token digest is ~2.8x faster than per-token updates.
+pub fn prefix_digest(tokens: &[u32], tokenizer: [u8; 32], model: u64, owner: u32) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&owner.to_le_bytes());
+    hasher.update(&model.to_le_bytes());
+    hasher.update(&tokenizer);
+    let mut buf = [0u8; 4096];
+    for chunk in tokens.chunks(1024) {
+        for (token, dst) in chunk.iter().zip(buf.as_chunks_mut::<4>().0) {
+            *dst = token.to_le_bytes();
+        }
+        hasher.update(&buf[..4 * chunk.len()]);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budget_exhaustion_and_underflow_fail_closed() {
+        let mut b = MemoryBudget::new(1_000_000, 500_000, 100_000).expect("budget");
+        assert_eq!(b.try_reserve(POOL_KV, 400_000), Ok(400_000));
+        assert_eq!(b.try_reserve(POOL_KV, 1), Err(BudgetError::Exhausted));
+        assert_eq!(b.try_reserve(2, 1), Err(BudgetError::InvalidRequest));
+        assert_eq!(b.release(POOL_KV, 900_000), Err(BudgetError::Underflow));
+        assert_eq!(b.try_reserve(POOL_KV, 0), Err(BudgetError::InvalidRequest));
+        assert!(b.total_used() <= b.node_budget() as u128);
+    }
+
+    #[test]
+    fn kv_limit_and_ring_accounting_match_theory() {
+        assert_eq!(RING_STATE_BYTES, 2_703_360);
+        assert_eq!(RING_ALIGNMENT_BYTES, 1_966);
+        assert_eq!(ACTIVE_WINDOW_RING_BYTES, 2_705_326);
+        let mut b = MemoryBudget::new(10_000_000, 1_000_000, 500_000).expect("budget");
+        assert_eq!(b.kv_limit(), 8_500_000);
+        b.try_reserve(POOL_ENGRAM, 2_000_000).expect("engram");
+        assert_eq!(b.kv_limit(), 6_500_000);
+    }
+}

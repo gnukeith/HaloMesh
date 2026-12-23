@@ -1,0 +1,40 @@
+//! Pointer-free scalar core for the HaloMesh control plane.
+//!
+//! Every function here is a pure decision predicate or arithmetic guard over
+//! `u32`, `u64`, `bool`, and `u128` intermediates so the Anneal verification
+//! pipeline can prove all three mandatory HaloMesh invariants:
+//!
+//! 1. Strict user isolation: page IDs encode their owner, every cache reuse
+//!    re-checks ownership + model + liveness, and Armor opt-out state is
+//!    decided per request without mutating the key default.
+//! 2. Revoked API keys never enter the scheduler or model hardware.
+//! 3. Total memory and batch bounds: reservations fail closed if the live
+//!    accounting is already broken, and decode/speculative-verify tokens are
+//!    reserved before any prefill chunk is chosen.
+//!
+//! This crate has zero dependencies, forbids `unsafe`, and never allocates.
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+/// Tenancy and per-user cache isolation guards.
+pub mod tenancy;
+/// API key admission and scheduler dispatch guards.
+pub mod auth;
+/// Memory budget and batch admission guards.
+pub mod budget;
+/// RDMA control-ring receive guards.
+pub mod rdma;
+
+pub use auth::{dispatch_gate, key_admit};
+pub use budget::{
+    REJECT_U32, REJECT_U64, budget_release, budget_try_reserve, choose_prefill_chunk,
+    kv_evict_allowed, kv_quota_admit, seq_try_admit,
+};
+pub use rdma::{
+    RDMA_REJECT_U64, rdma_credit_allowed, rdma_seq_advance, rdma_slot_allowed, rdma_tag_allowed,
+};
+pub use tenancy::{
+    armor_decision, page_access_allowed, page_id_make, page_id_owner, prefix_match_allowed,
+};

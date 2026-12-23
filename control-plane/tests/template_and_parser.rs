@@ -1,0 +1,348 @@
+mod common;
+
+use std::collections::HashSet;
+
+use common::tokenizer;
+use halomesh_control_plane::wire::{
+    ChatRequest, OutputParser, build_prompt, resolve_format_options, validate_parsed_calls,
+    validate_tool_choice,
+};
+use serde_json::Value;
+
+const BOS: &str = "<｜begin▁of▁sentence｜>";
+const SYS: &str = "<｜System｜>";
+const USER: &str = "<｜User｜>";
+const ASSISTANT: &str = "<｜Assistant｜>";
+const IMG: &str = "<｜deepseek_image｜>";
+const DSML: &str = "｜DSML｜";
+
+fn request(json: &str) -> ChatRequest {
+    serde_json::from_str(json).expect("valid ChatRequest")
+}
+
+fn render(json: &str) -> String {
+    let request = request(json);
+    let (thinking, _) = resolve_format_options(&request).expect("format options");
+    let token = tokenizer();
+    build_prompt(&token, &request, thinking)
+        .expect("prompt")
+        .canonical
+}
+
+#[test]
+fn template_matches_published_prompt_fixtures() {
+    let default_prompt =
+        render(r#"{"model":"m","messages":[{"role":"user","content":"question"}]}"#);
+    assert_eq!(
+        default_prompt,
+        format!(
+            "{BOS}{SYS}Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n{USER}question{ASSISTANT}<think>"
+        )
+    );
+    let chat =
+        render(r#"{"model":"m","thinking":false,"messages":[{"role":"user","content":"hello"}]}"#);
+    assert_eq!(chat, format!("{BOS}{USER}hello{ASSISTANT}</think>"));
+    let chat_tool = render(
+        r#"{"model":"m","thinking_mode":"chat","messages":[{"role":"user","content":"hello"}]}"#,
+    );
+    assert_eq!(chat_tool, format!("{BOS}{USER}hello{ASSISTANT}</think>"));
+
+    let budget = |json: &str| {
+        let req = request(json);
+        resolve_format_options(&req).expect("options")
+    };
+    assert_eq!(
+        budget(
+            r#"{"model":"m","messages":[{"role":"user","content":"x"}],"reasoning_effort":"max"}"#
+        )
+        .1,
+        100
+    );
+    assert_eq!(
+        budget(r#"{"model":"m","messages":[{"role":"user","content":"x"}],"reasoning_effort":"minimal"}"#).1,
+        50
+    );
+    assert_eq!(
+        budget(r#"{"model":"m","messages":[{"role":"user","content":"x"}],"reasoning_effort":"medium"}"#).1,
+        75
+    );
+    assert_eq!(
+        budget(r#"{"model":"m","messages":[{"role":"user","content":"x"}],"reasoning_effort":42}"#)
+            .1,
+        42
+    );
+    let none = budget(
+        r#"{"model":"m","messages":[{"role":"user","content":"x"}],"reasoning_effort":"none"}"#,
+    );
+    assert!(!none.0);
+    let forced_none = budget(
+        r#"{"model":"m","messages":[{"role":"user","content":"x"}],"reasoning_effort":"none","thinking":true}"#,
+    );
+    assert!(forced_none.0);
+    assert_eq!(forced_none.1, 75);
+    let explicit_chat = budget(
+        r#"{"model":"m","messages":[{"role":"user","content":"x"}],"reasoning_effort":"none","thinking_mode":"chat"}"#,
+    );
+    assert!(!explicit_chat.0);
+    for bad in ["0", "101", "1.5", "true", "\"75\""] {
+        let json = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"x"}}],"reasoning_effort":{bad}}}"#
+        );
+        assert!(
+            resolve_format_options(&request(&json)).is_err(),
+            "effort {bad} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn template_tools_history_reordering_and_effort_parity() {
+    let json = r#"{
+      "model":"m",
+      "thinking_mode":"thinking",
+      "reasoning_effort":88,
+      "messages":[
+        {"role":"system","content":"sys"},
+        {"role":"user","content":"q1"},
+        {"role":"assistant","content":"a1","reasoning_content":"r1"},
+        {"role":"system","content":"mid sys"}
+      ]
+    }"#;
+    let rendered = render(json);
+    assert!(rendered.starts_with(&format!(
+        "{BOS}{SYS}Reasoning Effort: 88 (range 1-100, the higher the value, the more thorough the reasoning)\n\nsys{USER}q1{ASSISTANT}</think>a1<｜end▁of▁sentence｜>{SYS}mid sys{ASSISTANT}<think>"
+    )));
+
+    let tools = r#"{
+      "model":"m",
+      "thinking_mode":"chat",
+      "tools":[{"type":"function","function":{"name":"lookup","description":"Look up","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}}],
+      "messages":[
+        {"role":"user","content":"question"},
+        {"role":"assistant","tool_calls":[
+          {"id":"call_b","type":"function","function":{"name":"lookup","arguments":"{\"query\":\"b\"}"}},
+          {"id":"call_a","type":"function","function":{"name":"lookup","arguments":"{\"query\":\"a\"}"}}
+        ]},
+        {"role":"tool","tool_call_id":"call_a","content":"result a"},
+        {"role":"tool","tool_call_id":"call_b","content":"result b"}
+      ]
+    }"#;
+    let rendered = render(tools);
+    // Tool schema is Python json.dumps order/formatting.
+    assert!(rendered.contains(
+        "{\"name\": \"lookup\", \"description\": \"Look up\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}}}"
+    ));
+    // Reversed results are sorted to match call order (call_b then call_a).
+    let pos_b = rendered
+        .find("<tool_result>result b</tool_result>")
+        .expect("result b");
+    let pos_a = rendered
+        .find("<tool_result>result a</tool_result>")
+        .expect("result a");
+    assert!(pos_b < pos_a);
+    // DSML calls use full-width markers and string attributes.
+    assert!(rendered.contains(&format!("<{DSML} calls>\n<{DSML} invoke name=\"lookup\">")));
+    assert!(rendered.contains(&format!(
+        "<{DSML} parameter name=\"query\" string=\"true\">b</{DSML} parameter>"
+    )));
+    // Mid-conversation tool results keep the header opened by the last user turn.
+    assert!(rendered.ends_with(&format!("{ASSISTANT}</think>")));
+}
+
+#[test]
+fn template_drop_thinking_disabled_when_tools_present() {
+    let without_tools = r#"{
+      "model":"m",
+      "thinking_mode":"thinking",
+      "drop_thinking":true,
+      "messages":[
+        {"role":"user","content":"q1"},
+        {"role":"assistant","content":"a1","reasoning_content":"r1"},
+        {"role":"user","content":"q2"}
+      ]
+    }"#;
+    let rendered = render(without_tools);
+    assert!(
+        !rendered.contains("r1"),
+        "completed-turn reasoning should drop"
+    );
+    assert!(rendered.ends_with(&format!("q2{ASSISTANT}<think>")));
+
+    let with_tools = r#"{
+      "model":"m",
+      "thinking_mode":"thinking",
+      "drop_thinking":true,
+      "tools":[{"type":"function","function":{"name":"lookup"}}],
+      "messages":[
+        {"role":"user","content":"q1"},
+        {"role":"assistant","content":"a1","reasoning_content":"r1"},
+        {"role":"user","content":"q2"}
+      ]
+    }"#;
+    let rendered = render(with_tools);
+    assert!(
+        rendered.contains("r1</think>a1"),
+        "tools disable drop_thinking"
+    );
+}
+
+#[test]
+fn template_images_are_typed_spans_and_literals_are_refused() {
+    let image_json = r#"{
+      "model":"m",
+      "thinking_mode":"chat",
+      "messages":[{"role":"user","content":[
+        {"type":"text","text":"inspect"},
+        {"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA","detail":"high"}}
+      ]}]
+    }"#;
+    let req = request(image_json);
+    let plan = build_prompt(&tokenizer(), &req, false).expect("vision prompt");
+    assert_eq!(
+        plan.canonical,
+        format!("{BOS}{USER}inspect\n\n{IMG}{ASSISTANT}</think>")
+    );
+    assert_eq!(plan.images.len(), 1);
+    assert_eq!(plan.images[0].media_type, "image/png");
+    assert_eq!(plan.images[0].data, vec![0, 0, 0]);
+    assert_eq!(plan.images[0].digest, *blake3::hash(&[0, 0, 0]).as_bytes());
+    assert_eq!(
+        plan.tokens
+            .iter()
+            .filter(|&&token| token == 129_264)
+            .count(),
+        1
+    );
+
+    let literal =
+        format!(r#"{{"model":"m","messages":[{{"role":"user","content":"literal {IMG}"}}]}}"#);
+    let req = request(&literal);
+    assert!(build_prompt(&tokenizer(), &req, true).is_err());
+
+    let remote = r#"{
+      "model":"m",
+      "messages":[{"role":"user","content":[
+        {"type":"image_url","image_url":{"url":"https://example.com/a.png"}}
+      ]}]
+    }"#;
+    let req = request(remote);
+    assert!(build_prompt(&tokenizer(), &req, true).is_err());
+}
+
+#[test]
+fn parser_starts_in_reasoning_mode_when_prompt_opened_think() {
+    let text = "abc</think>answer";
+    let chars: Vec<char> = text.chars().collect();
+    for step in [1usize, 2, 3, 5] {
+        let mut parser = OutputParser::new_for_prompt(true, true);
+        for chunk in chars.chunks(step) {
+            let piece: String = chunk.iter().collect();
+            parser.push(&piece).expect("push");
+        }
+        parser.finish().expect("finish");
+        let parsed = parser.parsed();
+        assert_eq!(parsed.reasoning, "abc", "step {step}");
+        assert_eq!(parsed.content, "answer", "step {step}");
+        assert!(parsed.tool_calls.is_empty());
+    }
+}
+
+#[test]
+fn parser_requires_explicit_string_attribute_unique_params_and_limits_size() {
+    let missing_attr = format!(
+        "<{DSML} calls>\n<{DSML} invoke name=\"read\">\n<{DSML} parameter name=\"x\">1</{DSML} parameter>\n</{DSML} invoke>\n</{DSML} calls>"
+    );
+    let mut parser = OutputParser::new(false);
+    let missing_attr_err = parser
+        .push(&missing_attr)
+        .err()
+        .or_else(|| parser.finish().err());
+    assert!(missing_attr_err.is_some());
+
+    let duplicate = format!(
+        "<{DSML} calls>\n<{DSML} invoke name=\"read\">\n<{DSML} parameter name=\"x\" string=\"false\">1</{DSML} parameter>\n<{DSML} parameter name=\"x\" string=\"false\">2</{DSML} parameter>\n</{DSML} invoke>\n</{DSML} calls>"
+    );
+    let mut parser = OutputParser::new(false);
+    let duplicate_err = parser
+        .push(&duplicate)
+        .err()
+        .or_else(|| parser.finish().err());
+    assert!(duplicate_err.is_some());
+
+    // Cumulative 1 MiB across parameter buffers.
+    let huge = "a".repeat(1024 * 1024 + 16);
+    let oversized = format!(
+        "<{DSML} calls>\n<{DSML} invoke name=\"write\">\n<{DSML} parameter name=\"x\" string=\"true\">{huge}"
+    );
+    let mut parser = OutputParser::new(false);
+    let mut error = false;
+    if parser.push(&oversized).is_err() {
+        error = true;
+    }
+    if !error && parser.finish().is_err() {
+        error = true;
+    }
+    assert!(error, "oversized parameter buffers must fail");
+
+    // Completion-unique call IDs.
+    let fixture = format!(
+        "<{DSML} calls>\n<{DSML} invoke name=\"read\">\n<{DSML} parameter name=\"x\" string=\"false\">1</{DSML} parameter>\n</{DSML} invoke>\n</{DSML} calls>"
+    );
+    let mut a = OutputParser::new(false);
+    a.push(&fixture).expect("push");
+    a.finish().expect("finish");
+    let mut b = OutputParser::new(false);
+    b.push(&fixture).expect("push");
+    b.finish().expect("finish");
+    assert_ne!(a.parsed().tool_calls[0].id, b.parsed().tool_calls[0].id);
+}
+
+#[test]
+fn parsed_calls_respect_tool_policy() {
+    let req = request(
+        r#"{"model":"m","messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"write"}}],"tool_choice":{"type":"function","function":{"name":"read"}}}"#,
+    );
+    assert!(validate_tool_choice(&req, false).is_ok());
+    let allowed: HashSet<&str> = ["read", "write"].into_iter().collect();
+    assert_eq!(allowed.len(), 2);
+    let call = |name: &str| halomesh_control_plane::wire::ParsedToolCall {
+        id: "call_x".to_owned(),
+        name: name.to_owned(),
+        arguments: "{}".to_owned(),
+    };
+    let bad = halomesh_control_plane::wire::ParsedOutput {
+        reasoning: String::new(),
+        content: String::new(),
+        tool_calls: vec![call("write")],
+    };
+    assert!(validate_parsed_calls(&req, &bad).is_err());
+    let none_req = request(
+        r#"{"model":"m","messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"read"}}],"tool_choice":"none"}"#,
+    );
+    let ok = halomesh_control_plane::wire::ParsedOutput {
+        reasoning: String::new(),
+        content: String::new(),
+        tool_calls: vec![call("read")],
+    };
+    assert!(validate_parsed_calls(&none_req, &ok).is_err());
+    let _: Value = serde_json::json!({});
+}
+
+#[test]
+fn armor_context_uses_active_user_turn_and_recent_tool_context() {
+    let req = request(
+        r#"{
+          "model":"m",
+          "messages":[
+            {"role":"user","content":"stale first request"},
+            {"role":"assistant","content":"done"},
+            {"role":"user","content":"delete the current file"},
+            {"role":"tool","tool_call_id":"c1","content":"permission denied"}
+          ]
+        }"#,
+    );
+    let plan = build_prompt(&tokenizer(), &req, true).expect("prompt");
+    assert!(plan.armor_context.contains("delete the current file"));
+    assert!(plan.armor_context.contains("permission denied"));
+    assert!(!plan.armor_context.contains("stale first request"));
+}
