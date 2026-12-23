@@ -1,0 +1,100 @@
+#ifndef HALOMESH_RUNTIME_H
+#define HALOMESH_RUNTIME_H
+
+/* HaloMesh runtime ABI v2: fabric, vision, sampling and worker loop on top of
+ * kernels/include/halomesh_engine.h. Every symbol is plain C and returns an
+ * explicit hm_engine_status_t; no exception crosses this boundary. */
+
+#include <stdint.h>
+#include "halomesh_engine.h"
+
+#ifdef __cplusplus
+#define HM_RUNTIME_ASSERT static_assert
+#else
+#define HM_RUNTIME_ASSERT _Static_assert
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define HM_RUNTIME_API __attribute__((visibility("default")))
+#else
+#define HM_RUNTIME_API
+#endif
+
+#define HM_RUNTIME_ABI_VERSION 2u
+
+typedef struct {
+    const char *dev_name;
+    const char *netdev;
+    const char *local_ip;
+    const char *peer_ip;
+    uint32_t peer_id;
+    uint8_t gid_index;
+    uint8_t port_num;
+    uint16_t reserved;
+} hm_runtime_link_cfg_t;
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t node_id;      /* 0, 1, 2 */
+    uint32_t qps_per_peer; /* 1, 2, or 4 */
+    uint32_t timeout_ms;
+    const char *key_path;
+    hm_runtime_link_cfg_t links[2];
+    const char *engram_layer1_path;
+    const char *engram_layer14_path;
+    const char *engram_token_map_path;
+    uint64_t engram_hot_bytes;
+} hm_runtime_fabric_config_t;
+
+typedef struct {
+    const uint8_t *bytes;
+    uint64_t byte_len;
+    const char *media_type; /* "image/png", "image/jpeg", "image/webp" */
+    uint32_t seq_id;
+    uint32_t image_index;
+} hm_runtime_image_t;
+
+typedef struct {
+    uint32_t seq_id;
+    float temperature;
+    float top_p;
+    uint32_t top_k;
+    uint64_t seed;
+    uint32_t max_tokens;
+    uint32_t eos_token_id;
+    uint32_t flags; /* bit0: enable_speculation */
+} hm_runtime_sample_params_t;
+
+HM_RUNTIME_ASSERT(sizeof(hm_runtime_link_cfg_t) == 40, "link cfg");
+HM_RUNTIME_ASSERT(sizeof(hm_runtime_fabric_config_t) == 136, "fabric cfg");
+HM_RUNTIME_ASSERT(sizeof(hm_runtime_image_t) == 32, "image");
+HM_RUNTIME_ASSERT(sizeof(hm_runtime_sample_params_t) == 40, "sample params");
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+HM_RUNTIME_API hm_engine_status_t hm_engine_connect_fabric(
+    hm_engine_t *eng, const hm_runtime_fabric_config_t *cfg);
+/* Optional, rank zero, text only. Call once before the first prefill, including on a miss.
+ * The caller derives scope_hash from authenticated identity, model and tokenizer.
+ * Stage only tokens[matched..] with FIRST_PREFILL and pos=matched. A hit always
+ * leaves a tail token. Cancel unused sequence IDs through the normal step API. */
+HM_RUNTIME_API hm_engine_status_t hm_engine_attach_prefix(
+    hm_engine_t *eng, uint32_t seq_id, uint64_t scope_hash, const uint32_t *tokens,
+    uint32_t token_count, uint32_t *out_matched_tokens);
+HM_RUNTIME_API hm_engine_status_t hm_engine_stage_prefill_tokens(
+    hm_engine_t *eng, uint32_t ring_slot, const uint32_t *tokens, uint32_t count);
+HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_images(
+    hm_engine_t *eng, uint32_t seq_id, const hm_runtime_image_t *images, uint32_t n_images);
+HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_sampling(
+    hm_engine_t *eng, const hm_runtime_sample_params_t *params);
+HM_RUNTIME_API hm_engine_status_t hm_engine_run_worker_loop(hm_engine_t *eng);
+
+#ifdef __cplusplus
+}
+#endif
+
+HM_RUNTIME_ASSERT(HM_RUNTIME_ABI_VERSION == HM_ENGINE_ABI_VERSION, "abi versions");
+
+#endif
