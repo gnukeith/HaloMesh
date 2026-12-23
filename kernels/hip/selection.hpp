@@ -1,0 +1,67 @@
+#pragma once
+#include "formats.hpp"
+#include "halomesh_kernels.h"
+
+namespace hm {
+#ifdef __HIPCC__
+#define HM_SELECT __host__ __device__ __forceinline__
+#else
+#define HM_SELECT inline
+#endif
+constexpr unsigned tile = 1024;
+HM_SELECT unsigned score_width(unsigned n, bool compact) {
+    return compact && n > HM_CANDIDATE_KEYS ? unsigned(HM_CANDIDATE_KEYS) : n;
+}
+HM_SELECT unsigned position(const unsigned *blocks, unsigned i) {
+    if (!blocks) return i;
+    unsigned b = blocks[i / 8];
+    return b < HM_CONTEXT_MAX / 8 ? b * 8 + i % 8 : UINT32_MAX;
+}
+// Zero excludes a position. UINT32_MAX denotes an invalid token score
+// or, after validation, the pinned block. Canonicalize both signs of zero.
+HM_SELECT unsigned score_key(float x) {
+    unsigned u = bits(x), mag = u & 0x7fffffffu;
+    if (u == 0xff800000u) return 0;
+    if (mag >= 0x7f800000u) return UINT32_MAX;
+    if (!mag) return 0x80000000u;
+    return u >> 31 ? ~u : u ^ 0x80000000u;
+}
+HM_SELECT bool matches(unsigned key, unsigned prefix, unsigned shift) {
+    return key && (key & (0xffffff00u << shift)) == prefix;
+}
+// A local pass has at most 16384 scores, so both counts fit in one word.
+HM_SELECT unsigned winner_count(unsigned key, unsigned cutoff) {
+    return key > cutoff ? 1u : (key && key == cutoff ? 1u << 16 : 0u);
+}
+HM_SELECT unsigned kept_before(unsigned count, unsigned rank) {
+    unsigned ties = count >> 16;
+    return (count & 65535u) + (ties < rank ? ties : rank);
+}
+HM_SELECT unsigned block_key(const float *x, unsigned i, unsigned len) {
+    if (len && i == (len - 1) / 8) return UINT32_MAX;
+    unsigned high = 0;
+    for (unsigned j = 8 * i; j < 8 * i + 8 && j < len; ++j) {
+        unsigned key = score_key(x[j]);
+        if (high < key) high = key;
+    }
+    return high;
+}
+// Pack 3-bit route slots in ascending expert ID order. Failing to
+// select topk distinct IDs rejects duplicates and out-of-range entries.
+HM_SELECT unsigned expert_order(const unsigned *ids, unsigned experts, unsigned topk = 6) {
+    unsigned order = 0, next = 0;
+    for (unsigned i = 0; i < topk; i++) {
+        unsigned id = experts, slot = 0;
+        for (unsigned j = 0; j < topk; j++)
+            if (ids[j] >= next && ids[j] < id) {
+                id = ids[j];
+                slot = j;
+            }
+        if (id == experts) return UINT32_MAX;
+        order |= slot << (3 * i);
+        next = id + 1;
+    }
+    return order;
+}
+#undef HM_SELECT
+} // namespace hm
