@@ -12,7 +12,7 @@ Master rules for HaloMesh, an open-source, ultra-fast, verifiable, low-LOC distr
 - `kernels/` — GPU inference kernels, high-speed RDMA (`libibverbs`) transport, Tensor Parallelism, inference math, and Engram async I/O + hot-row cache
 - `armor/` — CPU `decision-model` tool-call guardrail (OpenRouter Armor style)
 - `ops/` — Cross-compile deploy loop, headless Linux tuning, dedicated Engram NVMe setup, and RDMA/network configs
-- `audio/` *(future)* — Dedicated folder for NPU / auxiliary-accelerator `audio models` (STT + TTS), kept completely separate from `kernels/`
+- `audio/` *(future)* — Dedicated folder for NPU / auxiliary-accelerator `audio models` (STT, with TTS planned in the architecture for later), kept completely separate from `kernels/`
 
 ## Always / Never Rules
 - **Target Cluster Architecture:** Clustered headless Linux compute nodes (`multi-user.target`, ZRAM off) with unified-memory GPUs/APUs linked over a high-speed RDMA fabric (`libibverbs`). Keep public code configurable by target GPU arch, node count, and RAM budget—never hardcode one owner's specific hardware or model names.

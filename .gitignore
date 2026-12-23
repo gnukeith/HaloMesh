@@ -3,9 +3,11 @@ AGENTS.local.md
 **/AGENTS.local.md
 
 # Build artifacts & Lean cache
-/target/
-/build/
+target/
+build/
 .lake/
+__pycache__/
+*.pyc
 
 # Model weights (never commit)
 models/
