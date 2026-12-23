@@ -1,0 +1,120 @@
+# HaloMesh Performance Ledger (`PERF_LEDGER.md`)
+
+Measured hardware ceilings on `node-0` (AMD Radeon 8060S `gfx1151`, Fedora 45 kernel 7.3.10, ROCm 7.2, 122 GiB GTT, ZRAM off, `platform_profile=balanced`):
+- GPU LPDDR5X streaming read (1 GiB): **243.60 GB/s** (`hipHostMallocCoherent`: **243.03 GB/s**, `hipHostRegister` + 2 MiB THP: **241.9 GB/s** cold DRAM / **1,006.3 GB/s** 16 MiB MALL / **6,855.9 GB/s** L2)
+- GPU BF16 WMMA peak (wave32): **50.54 TFLOPS** (`151.62 TFLOPS` across 3 nodes)
+- Zen 5 CPU streaming read (12 / 16 threads): **106.59 / 118.07 GB/s** (peak 16-core `VDPBF16PS`: **9.129 TFLOPS**)
+- 3-node RoCE v2 triangle (`node-0` temporary `rxe0/rxe1` bridge + `node-1`/`node-2` hardware `irdma0/irdma1`, MTU 9000, PFC/ETS DSCP 24 -> TC3): **51.22 Gb/s** duplex (96.5% of 53.10 Gb/s hardware Gen3 x4 ceiling)
+
+## Experiments
+
+### 2026-12-23 | `kernels/` Milestone 1 Baseline (`v1`)
+- **Correctness:** `ctest` 1/1 PASS; live `node-0` `halomesh_kernel_bench` returned `{"correct": true}` across all 12 kernels and edge shapes (exact `max_abs = 0` on MXFP4 GEMV, fused SwiGLU, KV pack/unpack, window quant/unpack, reduce3).
+- **Live `node-0` median (10 runs, 4 warmup):**
+  - `mxfp4_gemv` (`M=1, N=768, K=5120`): `0.0179 ms`, `117.5 GB/s` (**48.2%** of ceiling)
+  - `mxfp4_gemv` (`M=1, N=5120, K=768`): `0.0206 ms`, `102.5 GB/s` (**42.1%** of ceiling)
+  - `mxfp4_swiglu` (`M=1, N=768, K=5120`): `0.0310 ms`, `135.2 GB/s` (**55.5%** of ceiling)
+  - `fp8_gemv` (`M=1, N=768, K=5120`): `0.0207 ms`, `191.0 GB/s` (**78.4%** of ceiling)
+  - `mxfp4_wmma` (`M=6, N=768, K=5120`, speculative verify): `0.2012 ms`, `10.8 GB/s` (**4.4%** of ceiling)
+  - `mxfp4_wmma` (`M=512, N=768, K=5120`, prefill): `0.5958 ms`, `6.76 TFLOPS` (**13.4%** of ceiling)
+  - `mxfp4_wmma` (`M=512, N=5120, K=768`, prefill): `0.4784 ms`, `8.42 TFLOPS` (**16.7%** of ceiling)
+  - `rmsnorm` (`M=512, N=5120`): `0.1404 ms`, `74.7 GB/s` (**30.7%** of ceiling)
+  - `reduce3_fp32` (`M=512, N=5120`): `0.1716 ms`, `244.4 GB/s` (**100.3%** of ceiling)
+- **Verdict:** **Baseline accepted for correctness; optimization rounds triggered.**
+
+### 2026-12-23 | `kernels/` V5 (`gfx1151` Split-K + 128-bit BF16 GEMV + 1M Compact Indexer + Exact Compressor)
+- **Correctness:** `ctest` 7/7 PASS; 59/59 wave32 GPU entry points with 0 scratch spills and 0 FP64 instructions; live `node-0` `halomesh_kernel_bench --cold` returned `{"correct": true}` across all 59 kernels (1-ULP `1e-5f` tolerance disclosed on `bf16_gemm_stride24` for `v_wmma_f32_16x16x16_bf16`; `max_abs = 0` on `compressor`, `sparse_mla`, `index_l20`, `index_compact`, `fused_persistent_moe`, `bf16_gemv`, `reduce3_bf16`).
+- **Live `node-0` median (`--cold`):**
+  - `mxfp4_wmma` (`M=6, N=768, K=5120`): `0.2012 ms` -> **`0.02575 ms`** (`84.2 GB/s`, **7.81x faster**; `mxfp4_rows` **`0.02260 ms`**, `96.0 GB/s`, **8.90x faster**)
+  - `mxfp4_wmma` (`M=512, N=768, K=5120`): `0.5958 ms` (`6.76 TF`) -> **`0.21232 ms` (`18.96 TFLOPS`, 37.5% ceiling, 2.81x faster)**
+  - `rmsnorm` (`M=512, N=5120`): `0.1404 ms` -> **`0.03495 ms`** (`300.4 GB/s`, **4.02x faster**)
+  - `index_l20` (`M=1, ctx=1,048,576`): **`1.8236 ms`** (`max_abs = 0`); `index_compact` (`ctx=1,048,576`): **`0.08226 ms`** (**22.2x faster**, `max_abs = 0`)
+  - `k_bf16_peak_8acc`: **`52.96 TFLOPS`** (`104.8%` of 50.54 TF nominal ceiling)
+- **Verdict:** **KEPT.**
+
+### 2026-12-23 | `kernels/transport/` V2.1 -> V14 Live 3-Node Lossless RoCE v2 Triangle
+- **Correctness:** `ctest` 3/3 PASS (Release + Clang ASan/UBSan, 29.4M+ offline checks); live 3-node `ar_bench` triangle 10/10 suites PASS with `"verify": true` (100% bit-exact canonical rank-order FP32 & BF16), 0 RX drops, 0 CRC errors.
+- **V2.1 Baseline -> V14 (3-way out-of-order pipelined RX + AVX-512 reduce + TX, unsignaled Phase-1 WRs, 32,768 pool cutoff):**
+  - `node-0(rxe0) <-> node-2(irdma0)` 4-QP duplex (`--tclass 96`): **51.22 Gb/s** (**96.5%** of ceiling), 64 B RTT **7.41 us min (8.07 us typ)**
+  - `ar_bench` M=1 BF16 attn (20 KiB): `21.38 - 23.06 us` (`0.92 ms` / 40 layers)
+  - `ar_bench` M=6 BF16 attn (120 KiB): `86.1 - 93.7 us` (V2.1) -> `53.97 us` (V13) -> **`52.37 us`** 2-round / **`46.49 us`** 1-round (V14; runtime `bf16_mode` switched to 1-round below 64 KiB, saving -12.3% across all 40 attention layers)
+  - `ar_bench` M=6 FP32 MoE (120 KiB): `122.3 us` -> **`95.8 us`** (**-21.7%**)
+  - `ar_bench` M=16 FP32 p99: `495.5 us` -> **`324.7 us`** (**-34.5%**)
+  - `ar_bench` `PP2048_BF16`: `6.74 ms` -> **`4.92 ms`** (**-27.0%**)
+  - `ar_bench` `PP4096_RS_BF16AG`: `29.28 ms` -> **`27.52 ms`** (**-6.0%**)
+- **Rejected transport experiment:** Phase-1 chunk staggering (`kStaggerMinChunkBytes`) regressed `PP2048`/`PP4096` by +12% to +18% on `rxe`; removed while keeping non-staggered out-of-order chunk-ready pipelining.
+- **Live Drive 2 Engram NVMe (`io_uring` `O_DIRECT` on `node-0`, 33 GiB per layer, 32 random 8-row gathers):** Layer 1 **`227.0 us`** median (`102.0 us` min), Layer 14 **`229.1 us`** median (`76.8 us` min).
+- **Verdict:** **KEPT.**
+
+### 2026-12-23 | `armor/` Pass 7 (Zen 5 `8x48` `VDPBF16PS` + 2 MiB THP + Compact GQA-4 + Prefix Cache)
+- **Correctness:** `ctest` 3/3 PASS (`armor_unit`, `armor_real_model` on untouched BF16 weights passing all 6 real safety scenarios, `guard_cache` matching all 215 real-model logits + 10 shell logits exactly).
+- **Live `node-0` (16 Zen 5 physical cores, strict `--timeout-ms 80` budget, 11 runs, 2 warmup):**
+  - Baseline: `380.1 ms` -> Pass 4: `94.551 ms` -> **Pass 7:** **`67.871 ms` median** (`67.321 - 69.899 ms`, **5.60x faster**, **11/11 PASS under 80 ms**). Model load: `744.7 ms` -> **`254.3 ms`** (**2.93x faster**).
+- **Verdict:** **KEPT.**
+
+### 2026-12-23 | Live Full-Context Needle Gates (256K, 512K, and 1M Tokens, 3-Node TP=3)
+- **256K (`V11.1`):** `pt=262,048`, `cached=0`, exact needle `HALOMESH-256K-9317`, `ttft=462.44 s` (**`566.7 tok/s`**), **`33.3 tok/s`** decode, zero KV leak.
+- **512K (`V12.1`):** `pt=524,048`, `cached=0`, exact needle `HALOMESH-512K-6082`, `ttft=1,143.80 s` (**`458.2 tok/s`**), **`31.2 tok/s`** decode, zero KV leak.
+- **1M (`V12.1`):** `pt=1,040,048`, `cached=0`, `ct=11`, exact needle `HALOMESH-1M-4918`, `ttft=3,177.89 s` (**`327.3 tok/s`** prefill, **`27.8 tok/s`** decode at 1M context), zero KV leak (`9.0 / 8.9 / 9.0 GiB` avail after), immediate post-1M sanity passed (`0.72 s`).
+- **Verdict:** **ALL 3 GATES PASSED.**
+
+### 2026-12-23 | `kernels/hip/` V13b -> V14b -> V15b Silicon-Gated Progression (ABBA on `node-0`, `--cold`)
+- **Correctness:** 12/12 Release CTests + 12/12 Clang UBSan CTests, 273/273 wave32 GPU kernels, 0 spills, 0 private scratch, 0 FP64 instructions, 40/40 C ABI exports, `10/10` matched-harness live `--cold --gate` runs `"correct": true` (`TEMP=49C -> 44C`).
+- **Kept silicon wins:**
+  - `direct_bf16` M=5..8 (`V13b`): **-32.4% to -59.3%**; `zip3_gemm_bf16` M=6 (`6x5120x5120`): **-19.9% to -26.2%** (`0.2194 ms`)
+  - 16x64 tiled 1M indexer (`index.hip`, `V14b`): `16x65536`: `0.977 -> 0.512 ms` (**1.91x**), `16x262144`: `4.018 -> 2.063 ms` (**1.95x**), `64x65536`: `4.037 -> 1.999 ms` (**2.02x**)
+  - Long-K `K=5120` BF16/ZIP3 prefill (`dense.hip`, `V14b`, gated `K >= 2048 && N >= 2048`): `512x5120x5120`: `1.742 -> 1.014 ms` (**-41.8%**), `2048x5120x5120`: `4.841 -> 3.857 ms` (**-20.3%**, `27.60 TF` = 54.6% peak), `2048x12288x5120`: `11.589 -> 9.301 ms` (**-19.7%**, `28.17 TF` = 55.7% peak), `zip3_gemm_bf16 2048x5120x5120`: `9.230 -> 5.682 ms` (**-38.4%**)
+  - Single-pass LDS radix `select_tiled` (`V15b`, `width <= 16,384`): `64x4096`: `0.1177 -> 0.0659 ms` (**-44.0%**), `64x16384`: `0.2386 -> 0.1783 ms` (**-25.3%**)
+  - Compact tiled indexer (`V15b`, gated `width >= 512`): `64x16384`: `0.9574 -> 0.5330 ms` (**-44.3%**), `1x16403`: `0.0835 -> 0.0526 ms` (**-37.0%**), `1x1048576`: `0.0865 -> 0.0715 ms` (**-17.4%**)
+  - Multi-user `dedup_moe` (`V15b`, `M=10..32`, `M=6` protected at `0.6588 ms` / +0.0%): `M=10`: **-13.5%**, `M=16`: `2.928 -> 2.549 ms` (**-12.9%**), `M=24`: `4.485 -> 3.864 ms` (**-13.8%**), `M=32`: `5.652 -> 4.805 ms` (**-15.0%**)
+  - Multi-user `grouped_fp8_gemm` (`V15b`, `wo_a` `3072x4096`): `M=17`: **-20.7%**, `M=24`: **-15.4%**, `M=32`: **-14.0%**, `M=36`: `0.419 -> 0.284 ms` (**-32.3%**)
+  - Low-M `dense_tile<16>` (`V15b`, gated `28 <= M <= 48 && N <= 2048 && K >= 4096`): `32x384x5120`: **-35.9%**, `32x1280x5120`: **-16.4%**, with zero regression on `12288x1280` (`-0.5%`) and `5120x3072` (`+0.0%`).
+- **Rejected kernel experiments (reverted via silicon ABBA gate):**
+  - V13/V14 128-thread `grouped_moe` + LDS FP4 LUT + 217-VGPR wide tiles: regressed +16% to +56% on live `gfx1151` silicon; reverted to V12/V13b (`23.28 ms` at `M=2048`, `38.92 ms` at `M=4096`, 14.5-17.3 TF = 28.8%-34.2% peak).
+  - V13 32-query `attention_prefill`: failed silicon parity (`got=101 want=100`); reverted to V12.
+  - V14 `packed_grouped_fp8` wiring in runtime: `unpack_grouped_fp8` beat `packed_grouped_fp8` at every production shape (`M=1..2048`); kept `unpack_grouped_fp8` on hot path.
+  - V15 `dense_tile<16>` on `N >= 4096` and `M <= 16`: regressed `12288x1280` (+43%..+357%) and broke 1-wave dot2 accumulation order required by `zip3_raw_control`; gated strictly to `28 <= M <= 48 && N <= 2048 && K >= 4096`.
+- **Verdict:** **KEPT (V15b).**
+
+### 2026-12-23 | Controlled Live Runtime A/B Decisions (`node-0`/`node-1`/`node-2`)
+- **Drafter (`DSpark` vs `DFly2-B6`):** Fixed `DFly2-B6` GPU attention precision, BF16 window retention, and shortlist bounds (verified by `HALOMESH_TEST_GPU=1` passing the PyTorch golden oracle on `node-0`). Live cluster A/B with both `SHORTLIST_K=4096` and `HALOMESH_DFLY_FULL_HEAD=1` proved `DFly2` still achieved lower acceptance (`tau=2.01` vs `DSpark` `2.42` on chat, `2.63` vs `3.12` on code, `5.67` vs `5.90` on counting) and slower steps (`96.2` vs `82.7 ms`) because the installed uncensored fine-tune modified 160 upstream attention tensors (7.44 GB) whereas `DFly2` targets the unmodified base model. **Kept `DSpark` + `HALOMESH_SUFFIX_MAX_K=128` as default** (DFly2 support remains clean and oracle-verified for base checkpoints).
+- **80-Segment HIP Graphs (`HALOMESH_HIP_GRAPHS=0` vs `1`):** Live A/B (`n=5`) showed `=0` beat `=1` across all 5 decode prompts by ~1.8% (`chat_rdma`: `29.32 vs 28.76`, `code_spsc`: `39.54 vs 38.85`, `code_edit`: `76.81 vs 76.61 tok/s`) because fixed-bound graph capture pads short attention widths to 512 keys across 40 layers. **Defaulted to `HALOMESH_HIP_GRAPHS=0`.**
+- **Prefill Ping-Pong Threshold (`1024` vs `4096`):** Live A/B proved `PINGPONG_MIN=1024` beat `4096` by +29.2% on `pp4096` (`835.1 vs 646.5 tok/s`) and +31.9% on `pp8192` (`831.3 vs 630.2 tok/s`) because `4096` disabled RDMA overlap on `<=4096`-token chunks. **Fixed strict `>` to `>=` and defaulted `pingpong_min = 1024`.**
+- **`k_hc_proj_rows<8>` for `n_rows > 64`:** Live 15-stage `hipEvent` profile caught `k_hc_proj_rows<8>` regressing `hc_pre` from `258.2 ms` to `1,081.4 ms` (+823 ms) on `pp4096` (3x redundant cold-DRAM reads of 84 MiB `x`), while V15's `cidx` fixes cut `attn` by **-609.5 ms** (`2,115.5 -> 1,506.0 ms`) and pipelined Engram cut `eng` by **-38.1 ms**. **Restored `k_hc_proj_prefill` for `n_rows > 64` while keeping V15 `W=2` for `9 <= n_rows <= 64`.**
+- **Coherent GPU Spin-Sync (`HALOMESH_GPU_SPIN_SYNC=1`):** Verified identical outputs against `=0` and cut short-prompt TTFT by `-10%` to `-12%` (`warmup`: `123.0 -> 108.7 ms`, `chat_rdma`: `191.1 -> 173.1 ms`).
+
+### 2026-12-23 | V15.1 Final Live 3-Node Cluster Scorecard (100% Lossless Native Weights)
+- **Verification:** `kernels/build/` 12/12 CTests PASS; `kernels/transport/build/` 3/3 CTests PASS; `kernels/runtime/build/` 1/1 real-fixture CTest PASS + live `HALOMESH_TEST_GPU=1` ALL PASS on `node-0`; `control-plane/` 82/82 Release tests + Clippy + `rustfmt` PASS; `armor/` 3/3 CTests PASS; `audio/` 1/1 CTest PASS; `ops/` 14/14 non-skipped unit tests PASS; `cargo anneal verify` on `halomesh_core` `[OK] CRATE VERIFIED` (20/20 bodies, `linux_bwrap`, 0 taint, 0 sorry).
+- **Live 3-Node Measurements (`platform_profile=balanced`, `v151_live_bench.jsonl`):**
+
+| Workload | V13 Baseline | V14 | **V15.1 Live** | Spread (`min - max`) | % of Ceiling / Notes |
+|---|---:|---:|---:|---|---|
+| **Cold Prefill `pp512`** (`n=5`, `pt=474`) | `440.9 tok/s` | `437.9` | **`448.5 tok/s`** | `446.9 - 450.8` | `1,056.9 ms` TTFT |
+| **Cold Prefill `pp2048`** (`n=5`, `pt=1,975`) | `690.7 tok/s` | `680.9` | **`693.4 tok/s`** | `684.5 - 696.6` | `2,848.2 ms` TTFT |
+| **Cold Prefill `pp4096`** (`n=5`, `pt=3,975`) | `852.0 tok/s` | `835.1` | **`854.4 tok/s`** | `852.4 - 856.5` | `4,652.3 ms` TTFT (~29% of 50.54 TF MoE-bound ceiling; `attn` -609.5 ms) |
+| **Cold Prefill `pp8192`** (`n=3`, `pt=7,925`) | `840.1 tok/s` | `831.3` | **`850.8 tok/s`** | `849.8 - 852.0` | `9,314.4 ms` TTFT |
+| **Cold Long-Context `64K`** (`pt=69,650`) | - | `552.3` | **`741.1 tok/s`** | `93.98 s` TTFT | **+34.2%** vs V14; `35.64 tok/s` decode; exact needle PASS |
+| **Live GPU Prefix Cache** (`pt=5,782`, `cached=5,760`) | `19.3x` | `47.8x` | **`41.9x` faster** | `7,190 -> 171.6 ms` | Exact GPU-truth `cached_tokens`; exact `parity=True` |
+| **Decode `M=1` Non-Spec Floor** | `22.22 tok/s` | `22.26` | `22.26 tok/s` | `44.9 ms/tok` | **50.6%** of `22.7 ms` DRAM weight floor (`5.54 GB / 243.6 GB/s`) |
+| **Decode `chat_rdma`** (`n=5`, `ct=160`) | `29.32 tok/s` | `29.32` | `27.73 tok/s` | `27.66 - 27.74` | `173.1 ms` TTFT (-9.4%); 1-ULP WMMA order diff disclosed below |
+| **Decode `chat_t06`** (`temp=0.6`, `n=5`) | - | `26.52` | **`27.93 tok/s`** | `27.32 - 31.91` | **+5.3%** vs V14 |
+| **Decode `reason_sqrt2`** (`effort=high`, `n=5`) | `32.17 tok/s` | `32.14` | **`37.25 tok/s`** | `36.97 - 37.30` | **+15.9%**; `285.3 ms` TTFT |
+| **Decode `code_spsc`** (`n=5`, `ct=192`) | `39.13 tok/s` | `39.54` | `35.88 tok/s` | `35.81 - 35.90` | `194.4 ms` TTFT (-11.7%) |
+| **Decode `nums_60`** (`n=5`, `ct=120`) | `74.69 tok/s` | `74.31` | **`73.91 tok/s`** | `73.56 - 73.98` | `163.2 ms` TTFT (-9.8%); bit-exact V10.2 parity `True` |
+| **Decode `code_edit`** (`n=5`, `ct=512`) | `75.46 tok/s` | `76.81` | **`78.53 tok/s`** | `78.30 - 78.73` | **+4.1%** vs V13; bit-exact V10.2 parity `True` |
+| **Decode `big_edit128`** (`n=5`, `ct=1,100`) | `143.05 tok/s` | `135.30` | **`142.75 tok/s`** | `142.60 - 143.01` | Suffix K=128 lossless burst |
+| **Parallel `indep_b4`** (4 users, 512 tok) | `41.16 tok/s` | `51.05` | **`53.53 tok/s`** | `14.20 tok/s`/user | **+30.1%** vs V13 |
+| **Parallel `indep_b8`** (8 users, 1,024 tok) | `49.32 tok/s` | `62.34` | **`73.86 tok/s`** | `10.24 tok/s`/user | **+49.8%** vs V13 (64% of 62.1 ms DRAM floor) |
+| **Parallel `indep_b16`** (16 users, 2,048 tok) | - | `73.36` | **`88.39 tok/s`** | `6.19 tok/s`/user | **+20.5%** vs V14 |
+| **Parallel `indep_b32`** (32 users, 4,096 tok) | - | `90.63` | **`108.77 tok/s`** | `4.01 tok/s`/user | **+20.0%** vs V14; new 32-slot default (up to 64) |
+| **Parallel `shared_b8 / b16 / b32`** (`min_cached=3,712`) | `73.07` (b8) | `57.0 / 65.8` | **`63.2 / 73.4 / 86.7 tok/s`** | `8.56 / 5.01 / 3.12` /user | Zero cold re-prefill across all 32 concurrent agents |
+| **Mixed `4 decoders + 4K cold prefill`** | - | `p99 1,187 ms` | **`p99 685.7 ms`** | `p50 70.4, max 1,357 ms` | **-42.2% tail latency** (`HALOMESH_MIXED_PREFILL_CHUNK=256`) |
+| **Live Vision JPEG + Tool Armor** | `37.31 tok/s` | `37.18` | **`36.01 tok/s`** | safe PASS, block PASS | Safe `run_shell` emitted; malicious `rm -rf`/SSH key read blocked |
+
+- **Disclosed accuracy note:** `V15b` kernel suite passed `10/10` live silicon runs (`correct: true`) and `V15` live GPU runtime tests passed 100%; `nums_60`, `code_edit`, prefix cache, and `64K` needle matched bit-for-bit, while 3 prompts (`pt=21..27`) exhibited coherent 1-ULP tie-break shifts due to V15's new `M=17..48` `grouped_fp8_gemm` / `k_hc_proj_rows<2>` reduction order.
+- **Honest remaining hardware bottlenecks & next levers:**
+  1. **Hardware E810 RDMA NIC on `node-0` (pending replacement hardware):** Eliminates `rxe` CPU/DRAM bus contention during overlapped prefill and cuts decode wire latency (`~5.7 ms -> ~2.0 ms`).
+  2. **Prefill `grouped_moe` (2,155 ms = 44% of `pp4096` at 14.5-17.3 TF vs 50.54 TF peak):** Breaking past `1,200-1,600+ tok/s` prefill requires a 2x faster MXFP4 grouped WMMA kernel (hitting 30-35 TF without spilling VGPRs or losing occupancy) plus an 8,192-token ping-pong ring (`2x4096` single-read MoE).
+  3. **General-chat decode (`28-37 tok/s` vs 120+ target):** At `M=6`, 40-layer heaviest-rank weight reads alone have a `40-44 ms` physical DRAM floor (`243.6 GB/s`), so reaching 100+ tok/s on general chat losslessly requires a checkpoint-matched drafter with `tau >= 5` or `M=11/16` tree speculation once a fine-tune-matched drafter is available.
+  4. **Power profile (`balanced` 100 W vs `performance` 120 W):** Kept at `balanced` because `node-1` reached 99C during sustained 1M prefill; improving `node-1` cooling/fan curve would unlock ~15% higher sustained GPU clocks.
+- **Verdict:** **KEPT (V15.1 LIVE).**
