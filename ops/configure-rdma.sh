@@ -18,6 +18,10 @@ PEER_IPS=()
 PEER_MACS=()
 LAN_IFACE=""
 API_PORT=""
+ROLE="gateway"
+IRQ_CPUS=""
+DISABLE_IRQBALANCE=0
+RXE_LOW_LATENCY=0
 SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
 STATE_DIR="/var/lib/halomesh/rdma"
 UNIT_FILE="/etc/systemd/system/halomesh-rdma.service"
@@ -27,7 +31,9 @@ usage() {
 Usage: configure-rdma.sh --iface <netdev> [--iface <netdev> ...]
                          [--peer-ip <ip> ...] [--peer-mac <mac> ...]
                          [--lan-iface <netdev>] [--bootstrap-port N]
-                         [--service <systemd-unit>] [--rollback] [--apply]
+                         [--service <systemd-unit>] [--role gateway|worker]
+                         [--irq-cpus LIST] [--disable-irqbalance]
+                         [--rxe-low-latency] [--rollback] [--apply]
                          [--no-stop-service]
 
 Options:
@@ -38,13 +44,20 @@ Options:
   --bootstrap-port <N>   Authenticated bootstrap TCP port (default 29500)
   --api-port <N>         LAN API port to explicitly preserve (never blocked)
   --service <unit>       Inference systemd unit for LimitMEMLOCK + ordering
+  --role <role>          gateway (default): pin NIC IRQs to Core 0 + SMT sibling;
+                         worker: Cores 0-1 + their SMT siblings
+  --irq-cpus LIST        Explicit comma-separated IRQ housekeeping CPUs (overrides role default)
+  --disable-irqbalance   Stop and disable irqbalance so IRQ affinity pinning sticks
+  --rxe-low-latency      Soft-RoCE (rxe) only: apply ethtool -C <iface> adaptive-rx off
+                         rx-usecs 0 (no effect on hardware irdma polling)
   --no-stop-service      Boot mode: do not stop the inference unit
   --rollback             Show/execute the rollback plan instead of apply
   --apply                Execute the commands (default is dry-run only)
   -h, --help             Show this help
 
-No IP addresses or MACs are hardcoded. Preflight refuses non-ice devices,
-loopback, and any netdev that owns a default route.
+No IP addresses or MACs are hardcoded. Preflight refuses non-ice devices
+(unless --rxe-low-latency is used with an rxe Soft-RoCE link), loopback,
+and any netdev that owns a default route.
 EOF
 }
 
@@ -85,6 +98,24 @@ while [[ $# -gt 0 ]]; do
       SERVICE="$2"
       shift 2
       ;;
+    --role)
+      [[ $# -ge 2 ]] || { echo "Error: --role needs a value" >&2; exit 2; }
+      ROLE="$2"
+      shift 2
+      ;;
+    --irq-cpus)
+      [[ $# -ge 2 ]] || { echo "Error: --irq-cpus needs a value" >&2; exit 2; }
+      IRQ_CPUS="$2"
+      shift 2
+      ;;
+    --disable-irqbalance)
+      DISABLE_IRQBALANCE=1
+      shift
+      ;;
+    --rxe-low-latency)
+      RXE_LOW_LATENCY=1
+      shift
+      ;;
     --no-stop-service)
       NO_STOP_SERVICE=1
       shift
@@ -117,6 +148,14 @@ fi
 
 if [[ ! "$SERVICE" =~ ^[A-Za-z0-9][A-Za-z0-9_.@-]*$ ]]; then
   echo "Error: invalid service name: $SERVICE" >&2
+  exit 2
+fi
+if [[ "$ROLE" != "gateway" && "$ROLE" != "worker" ]]; then
+  echo "Error: --role must be 'gateway' or 'worker'." >&2
+  exit 2
+fi
+if [[ -n "$IRQ_CPUS" && ! "$IRQ_CPUS" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]]; then
+  echo "Error: invalid --irq-cpus list: $IRQ_CPUS" >&2
   exit 2
 fi
 
@@ -200,6 +239,143 @@ disable_if_unit() {
   fi
 }
 
+expand_cpus() {
+  local token a b c parts
+  IFS=',' read -r -a parts <<< "$1"
+  for token in "${parts[@]}"; do
+    if [[ "$token" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      a="${token%-*}"
+      b="${token#*-}"
+      for ((c=a; c<=b; c++)); do echo "$c"; done
+    elif [[ "$token" =~ ^[0-9]+$ ]]; then
+      echo "$token"
+    fi
+  done
+}
+
+driver_of() {
+  local iface="$1"
+  if [[ -L "/sys/class/net/${iface}/device/driver" ]]; then
+    basename "$(readlink -f "/sys/class/net/${iface}/device/driver")"
+  fi
+}
+
+is_rxe_over_iface() {
+  local iface="$1" drv
+  drv="$(driver_of "$iface" || true)"
+  [[ "$drv" == "rxe" ]] && return 0
+  rdma link show 2>/dev/null | awk -v n="$iface" '
+    /rxe/ && $0 ~ ("netdev " n "($| )") { found = 1 }
+    END { exit found ? 0 : 1 }
+  '
+}
+
+iface_bdf() {
+  local iface="$1" dev
+  [[ -e "/sys/class/net/${iface}/device" ]] || return 1
+  dev="$(readlink -f "/sys/class/net/${iface}/device" 2>/dev/null || true)"
+  [[ -n "$dev" ]] || return 1
+  basename "$dev"
+}
+
+resolve_irq_cpus() {
+  local base="$1" cpu sibtext sibfile
+  for cpu in $(expand_cpus "$base"); do
+    sibfile="/sys/devices/system/cpu/cpu${cpu}/topology/thread_siblings_list"
+    if [[ -r "$sibfile" ]]; then
+      sibtext="$(cat "$sibfile" 2>/dev/null || true)"
+      if [[ -n "$sibtext" ]]; then
+        expand_cpus "$sibtext"
+      else
+        printf '%s\n' "$cpu"
+      fi
+    else
+      printf '%s\n' "$cpu"
+    fi
+  done | sort -n -u
+}
+
+in_csv() {
+  [[ ",${2}," == *",${1},"* ]]
+}
+
+recommend_pins() {
+  local irq_csv="$1" online c sibfile sib sc picked=0 selected_all=" "
+  RECOMMENDED_RDMA_CPU=""
+  RECOMMENDED_PIN_CPUS=""
+  online="$(cat /sys/devices/system/cpu/online 2>/dev/null || echo 0)"
+  for c in $(expand_cpus "$online" | sort -n -u); do
+    in_csv "$c" "$irq_csv" && continue
+    case " ${selected_all} " in *" ${c} "*) continue ;; esac
+    if [[ -z "$RECOMMENDED_RDMA_CPU" ]]; then RECOMMENDED_RDMA_CPU="$c"; fi
+    RECOMMENDED_PIN_CPUS="${RECOMMENDED_PIN_CPUS:+${RECOMMENDED_PIN_CPUS},}${c}"
+    selected_all="${selected_all}${c} "
+    sibfile="/sys/devices/system/cpu/cpu${c}/topology/thread_siblings_list"
+    if [[ -r "$sibfile" ]]; then
+      sib="$(cat "$sibfile" 2>/dev/null || true)"
+      if [[ -n "$sib" ]]; then
+        for sc in $(expand_cpus "$sib"); do selected_all="${selected_all}${sc} "; done
+      fi
+    fi
+    picked=$((picked + 1))
+    (( picked >= 3 )) && break
+  done
+}
+
+IRQ_CPUS_BASE="$IRQ_CPUS"
+if [[ -z "$IRQ_CPUS_BASE" ]]; then
+  if [[ "$ROLE" == "worker" ]]; then
+    IRQ_CPUS_BASE="0,1"
+  else
+    IRQ_CPUS_BASE="0"
+  fi
+  IRQ_CPUS_RESOLVED="$(resolve_irq_cpus "$IRQ_CPUS_BASE" | paste -sd, -)"
+else
+  IRQ_CPUS_RESOLVED="$(expand_cpus "$IRQ_CPUS" | sort -n -u | paste -sd, -)"
+fi
+
+pin_nic_irqs() {
+  local iface bdf irqdir irq found
+  echo "# NIC MSI-X IRQ pinning: role=${ROLE}, housekeeping CPUs=${IRQ_CPUS_RESOLVED}"
+  for iface in "${INTERFACES[@]}"; do
+    if [[ ! -e "/sys/class/net/${iface}" ]]; then
+      print_note "preflight: ${iface} not present; apply will pin /sys/bus/pci/devices/<BDF>/msi_irqs/* to ${IRQ_CPUS_RESOLVED}"
+      continue
+    fi
+    bdf="$(iface_bdf "$iface" || true)"
+    if [[ -z "$bdf" || ! -d "/sys/bus/pci/devices/${bdf}/msi_irqs" ]]; then
+      if [[ "$RXE_LOW_LATENCY" -eq 1 && -z "$bdf" ]]; then
+        print_note "Interface ${iface}: soft-rxe netdev has no PCI MSI-X IRQs; skipping IRQ pinning."
+        continue
+      fi
+      if [[ "$APPLY" -eq 1 ]]; then
+        echo "Error: no MSI-X irq directory for ${iface} (bdf=${bdf:-unknown})." >&2
+        exit 1
+      fi
+      print_note "preflight: no MSI-X irq directory for ${iface} (bdf=${bdf:-unknown})"
+      continue
+    fi
+    found=0
+    for irqdir in "/sys/bus/pci/devices/${bdf}/msi_irqs"/*; do
+      [[ -e "$irqdir" ]] || continue
+      irq="$(basename "$irqdir")"
+      [[ "$irq" =~ ^[0-9]+$ ]] || continue
+      found=$((found + 1))
+      run_shell "if [ ! -e '${STATE_DIR}/irq_${irq}.affinity' ] && [ -r '/proc/irq/${irq}/smp_affinity_list' ]; then cat '/proc/irq/${irq}/smp_affinity_list' > '${STATE_DIR}/irq_${irq}.affinity'; fi"
+      run_cmd sudo sh -c "echo '${IRQ_CPUS_RESOLVED}' > '/proc/irq/${irq}/smp_affinity_list'"
+    done
+    if [[ "$found" -eq 0 ]]; then
+      if [[ "$APPLY" -eq 1 ]]; then
+        echo "Error: no MSI-X IRQs found for ${iface} (${bdf})." >&2
+        exit 1
+      fi
+      print_note "preflight: no MSI-X IRQs found for ${iface} (${bdf}) on this host"
+    else
+      print_note "Pinned ${found} MSI-X IRQs for ${iface} (${bdf}) to CPUs ${IRQ_CPUS_RESOLVED}"
+    fi
+  done
+}
+
 preflight() {
   local failed=0
   for iface in "${INTERFACES[@]}"; do
@@ -208,7 +384,11 @@ preflight() {
         echo "Error: interface ${iface} does not exist on this host." >&2
         failed=1
       else
-        print_note "preflight: ${iface} not present on this host; apply will require driver=ice and no default route"
+        if [[ "$RXE_LOW_LATENCY" -eq 1 ]]; then
+          print_note "preflight: ${iface} not present on this host; apply will require an rxe Soft-RoCE link and no default route"
+        else
+          print_note "preflight: ${iface} not present on this host; apply will require driver=ice and no default route"
+        fi
       fi
       continue
     fi
@@ -216,7 +396,19 @@ preflight() {
     if [[ -L "/sys/class/net/${iface}/device/driver" ]]; then
       driver=$(basename "$(readlink -f "/sys/class/net/${iface}/device/driver")")
     fi
-    if [[ "$driver" != "ice" ]]; then
+    if [[ "$RXE_LOW_LATENCY" -eq 1 ]]; then
+      if [[ "$driver" == "ice" ]]; then
+        if ! is_rxe_over_iface "$iface"; then
+          echo "Error: ${iface} is hardware ice without an rxe Soft-RoCE link; --rxe-low-latency is rxe-only and does not affect irdma polling." >&2
+          failed=1
+        fi
+      elif [[ "$driver" == "rxe" ]] || is_rxe_over_iface "$iface"; then
+        :
+      else
+        echo "Error: ${iface} driver is '${driver:-none}' with no rxe Soft-RoCE link; required 'ice' or rxe." >&2
+        failed=1
+      fi
+    elif [[ "$driver" != "ice" ]]; then
       echo "Error: ${iface} driver is '${driver:-none}', required 'ice'." >&2
       failed=1
     fi
@@ -233,7 +425,10 @@ preflight() {
 }
 
 apply_plan() {
-  echo "HaloMesh RoCE v2 host setup (mode=${MODE}, dscp=24, tos=96, prio=3, mtu=9000)"
+  echo "HaloMesh RoCE v2 host setup (mode=${MODE}, dscp=24, tos=96, prio=3, mtu=9000, role=${ROLE}, irq_cpus=${IRQ_CPUS_RESOLVED})"
+  if [[ "$RXE_LOW_LATENCY" -eq 1 ]]; then
+    print_note "rxe low-latency mode: ethtool -C affects only Soft-RoCE NAPI RX, never hardware irdma polling."
+  fi
   preflight
   print_note "Stop consumers; unload irdma before changing DCB/MTU."
   local stopped=0
@@ -280,18 +475,33 @@ apply_plan() {
         run_shell "printf '%s\n' '${saved_mtu}' > '${STATE_DIR}/${iface}.mtu'"
       fi
     fi
-    print_note "Interface ${iface}: idempotent order fw-lldp off -> PFC off -> LFC off -> DSCP/PFC/ETS."
+    iface_driver="$(driver_of "$iface" || true)"
+    do_ice_config=1
+    if [[ "$RXE_LOW_LATENCY" -eq 1 ]]; then
+      if [[ ! -e "/sys/class/net/${iface}" || "$iface_driver" != "ice" ]]; then
+        do_ice_config=0
+      fi
+    fi
     run_cmd sudo ip link set dev "$iface" mtu 9000 up
-    run_cmd sudo ethtool --set-priv-flags "$iface" fw-lldp-agent off
-    run_cmd sudo dcb pfc set dev "$iface" prio-pfc 0:off 1:off 2:off 3:off 4:off 5:off 6:off 7:off
-    run_cmd sudo ethtool -A "$iface" rx off tx off
-    run_cmd sudo dcb app flush dev "$iface" dscp-prio
-    run_cmd sudo dcb app add dev "$iface" dscp-prio 24:3
-    run_cmd sudo dcb ets set dev "$iface" willing off \
-      tc-tsa 0:ets 1:ets 2:ets 3:ets 4:strict 5:strict 6:strict 7:strict \
-      tc-bw 0:1 1:0 2:0 3:99 4:0 5:0 6:0 7:0 \
-      reco-tc-bw 0:1 1:0 2:0 3:99 4:0 5:0 6:0 7:0
-    run_cmd sudo dcb pfc set dev "$iface" prio-pfc 0:off 1:off 2:off 3:on 4:off 5:off 6:off 7:off
+    if [[ "$do_ice_config" -eq 1 ]]; then
+      print_note "Interface ${iface}: idempotent order fw-lldp off -> PFC off -> LFC off -> DSCP/PFC/ETS."
+      run_cmd sudo ethtool --set-priv-flags "$iface" fw-lldp-agent off
+      run_cmd sudo dcb pfc set dev "$iface" prio-pfc 0:off 1:off 2:off 3:off 4:off 5:off 6:off 7:off
+      run_cmd sudo ethtool -A "$iface" rx off tx off
+      run_cmd sudo dcb app flush dev "$iface" dscp-prio
+      run_cmd sudo dcb app add dev "$iface" dscp-prio 24:3
+      run_cmd sudo dcb ets set dev "$iface" willing off \
+        tc-tsa 0:ets 1:ets 2:ets 3:ets 4:strict 5:strict 6:strict 7:strict \
+        tc-bw 0:1 1:0 2:0 3:99 4:0 5:0 6:0 7:0 \
+        reco-tc-bw 0:1 1:0 2:0 3:99 4:0 5:0 6:0 7:0
+      run_cmd sudo dcb pfc set dev "$iface" prio-pfc 0:off 1:off 2:off 3:on 4:off 5:off 6:off 7:off
+    else
+      print_note "Interface ${iface}: non-ice rxe Soft-RoCE path; skipping ice DCB/LLDP configuration."
+    fi
+    if [[ "$RXE_LOW_LATENCY" -eq 1 ]]; then
+      print_note "Interface ${iface}: rxe only: ethtool -C adaptive-rx off rx-usecs 0 (does not affect hardware irdma polling)."
+      run_cmd sudo ethtool -C "$iface" adaptive-rx off rx-usecs 0
+    fi
     if [[ ${#PEER_IPS[@]} -gt 0 ]]; then
       print_note "Interface ${iface}: permanent neighbor ${PEER_IPS[$idx]} -> ${PEER_MACS[$idx]}."
       run_cmd sudo ip neigh replace "${PEER_IPS[$idx]}" dev "$iface" lladdr "${PEER_MACS[$idx]}" nud permanent
@@ -302,7 +512,17 @@ apply_plan() {
     run_cmd sudo install -d -m 0755 "$DROPIN_DIR"
     run_shell "printf '[Service]\nLimitMEMLOCK=infinity\n' > '${DROPIN_FILE}' && chmod 0644 '${DROPIN_FILE}'"
     print_note "Install reboot-persistent oneshot unit ${UNIT_FILE}."
-    local unit_ifaces="" unit_never=" --no-stop-service"
+    local unit_ifaces="" unit_never=" --no-stop-service" unit_extra=""
+    unit_extra+=" --role ${ROLE}"
+    if [[ -n "$IRQ_CPUS" ]]; then
+      unit_extra+=" --irq-cpus ${IRQ_CPUS}"
+    fi
+    if [[ "$DISABLE_IRQBALANCE" -eq 1 ]]; then
+      unit_extra+=" --disable-irqbalance"
+    fi
+    if [[ "$RXE_LOW_LATENCY" -eq 1 ]]; then
+      unit_extra+=" --rxe-low-latency"
+    fi
     for iface in "${INTERFACES[@]}"; do
       unit_ifaces+=" --iface ${iface}"
     done
@@ -319,7 +539,7 @@ Before=${SERVICE}
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=${SCRIPT_PATH} --apply${unit_never} --service ${SERVICE}${unit_ifaces}
+ExecStart=${SCRIPT_PATH} --apply${unit_never} --service ${SERVICE}${unit_extra}${unit_ifaces}
 
 [Install]
 WantedBy=multi-user.target
@@ -365,17 +585,45 @@ chmod 0644 '${UNIT_FILE}'"
   fi
   print_note "Reload irdma; E810 exposes RoCEv2 through ice.roce by default."
   run_cmd sudo modprobe irdma
+  echo "# NIC MSI-X IRQ pinning"
+  if [[ "$DISABLE_IRQBALANCE" -eq 1 ]]; then
+    print_note "Stop and disable irqbalance so NIC IRQ affinity pinning persists."
+    run_shell "if [ ! -f '${STATE_DIR}/irqbalance.was_enabled' ]; then if systemctl is-enabled --quiet irqbalance.service 2>/dev/null; then echo yes > '${STATE_DIR}/irqbalance.was_enabled'; else echo no > '${STATE_DIR}/irqbalance.was_enabled'; fi; fi"
+    if systemctl list-unit-files --no-legend irqbalance.service 2>/dev/null | grep -q '^irqbalance.service'; then
+      run_cmd sudo systemctl disable --now irqbalance.service
+    else
+      print_note "unit irqbalance.service not installed; skip"
+    fi
+  else
+    if systemctl is-active --quiet irqbalance.service 2>/dev/null; then
+      print_note "WARNING: irqbalance is active and may override pinned NIC IRQ affinity; pass --disable-irqbalance."
+    fi
+  fi
+  pin_nic_irqs
+  recommend_pins "$IRQ_CPUS_RESOLVED"
+  print_note "Recommended disjoint inference pinning (excludes NIC IRQ CPUs ${IRQ_CPUS_RESOLVED}):"
+  print_note "  export HALOMESH_RDMA_CPU=${RECOMMENDED_RDMA_CPU}"
+  print_note "  export HALOMESH_PIN_CPUS=${RECOMMENDED_PIN_CPUS}"
   if [[ "$APPLY" -eq 1 ]]; then
     echo "Verifying applied state..."
     for vidx in "${!INTERFACES[@]}"; do
       iface="${INTERFACES[$vidx]}"
       [[ -e "/sys/class/net/${iface}" ]] || { echo "Error: ${iface} disappeared" >&2; exit 1; }
       [[ "$(cat "/sys/class/net/${iface}/mtu")" == "9000" ]] || { echo "Error: ${iface} MTU not 9000" >&2; exit 1; }
-      ethtool -a "$iface" | grep -Eqi 'rx: *off' || { echo "Error: ${iface} LFC not off" >&2; exit 1; }
-      ethtool --show-priv-flags "$iface" | grep -Eqi 'fw-lldp-agent: *off' || { echo "Error: ${iface} fw-lldp-agent not off" >&2; exit 1; }
-      dcb -N app show dev "$iface" dscp-prio | grep -q '24:3' || { echo "Error: ${iface} DSCP 24:3 missing" >&2; exit 1; }
-      dcb pfc show dev "$iface" | grep -Eq '3:on|prio 3[^:]*on' || { echo "Error: ${iface} PFC priority 3 not on" >&2; exit 1; }
-      dcb ets show dev "$iface" | grep -Eqi 'willing[: ]+off' || { echo "Error: ${iface} ETS not unwilling" >&2; exit 1; }
+      iface_driver="$(driver_of "$iface" || true)"
+      if [[ "$iface_driver" == "ice" ]]; then
+        ethtool -a "$iface" | grep -Eqi 'rx: *off' || { echo "Error: ${iface} LFC not off" >&2; exit 1; }
+        ethtool --show-priv-flags "$iface" | grep -Eqi 'fw-lldp-agent: *off' || { echo "Error: ${iface} fw-lldp-agent not off" >&2; exit 1; }
+        dcb -N app show dev "$iface" dscp-prio | grep -q '24:3' || { echo "Error: ${iface} DSCP 24:3 missing" >&2; exit 1; }
+        dcb pfc show dev "$iface" | grep -Eq '3:on|prio 3[^:]*on' || { echo "Error: ${iface} PFC priority 3 not on" >&2; exit 1; }
+        dcb ets show dev "$iface" | grep -Eqi 'willing[: ]+off' || { echo "Error: ${iface} ETS not unwilling" >&2; exit 1; }
+      else
+        echo "Skipping ice DCB/LFC checks for non-ice rxe interface ${iface} (driver=${iface_driver:-none})."
+      fi
+      if [[ "$RXE_LOW_LATENCY" -eq 1 ]]; then
+        ethtool -c "$iface" | grep -Eqi 'adaptive-rx: *off' || { echo "Error: ${iface} adaptive-rx not off" >&2; exit 1; }
+        ethtool -c "$iface" | grep -Eqi 'rx-usecs: *0([^0-9]|$)' || { echo "Error: ${iface} rx-usecs not 0" >&2; exit 1; }
+      fi
       if [[ ${#PEER_IPS[@]} -gt 0 ]]; then
         ip neigh show "${PEER_IPS[$vidx]}" dev "$iface" | grep -q 'PERMANENT' || { echo "Error: ${iface} ARP pin missing" >&2; exit 1; }
       fi
@@ -399,14 +647,43 @@ rollback_plan() {
   run_cmd sudo rm -f "$UNIT_FILE"
   run_cmd sudo systemctl daemon-reload
   run_cmd sudo systemctl disable halomesh-rdma.service 2>/dev/null || true
+  print_note "Restore saved NIC MSI-X IRQ affinities and irqbalance state."
+  if [[ -d "$STATE_DIR" ]]; then
+    for f in "${STATE_DIR}"/irq_*.affinity; do
+      [[ -e "$f" ]] || continue
+      irq="${f##*/irq_}"
+      irq="${irq%.affinity}"
+      [[ "$irq" =~ ^[0-9]+$ ]] || continue
+      saved_aff="$(cat "$f" 2>/dev/null || true)"
+      if [[ "$saved_aff" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]]; then
+        run_cmd sudo sh -c "echo '${saved_aff}' > '/proc/irq/${irq}/smp_affinity_list'"
+      fi
+      run_cmd sudo rm -f "$f"
+    done
+    if [[ -f "${STATE_DIR}/irqbalance.was_enabled" ]]; then
+      if [[ "$(cat "${STATE_DIR}/irqbalance.was_enabled")" == "yes" ]]; then
+        run_cmd sudo systemctl enable --now irqbalance.service
+      fi
+      run_cmd sudo rm -f "${STATE_DIR}/irqbalance.was_enabled"
+    fi
+  fi
   for idx in "${!INTERFACES[@]}"; do
     iface="${INTERFACES[$idx]}"
-    print_note "Interface ${iface}: flush DSCP mapping, disable PFC, make ETS willing, restore MTU."
-    run_cmd sudo dcb pfc set dev "$iface" prio-pfc 0:off 1:off 2:off 3:off 4:off 5:off 6:off 7:off
-    run_cmd sudo ethtool -A "$iface" rx off tx off
-    run_cmd sudo dcb app flush dev "$iface" dscp-prio
-    run_cmd sudo dcb ets set dev "$iface" willing on
-    run_cmd sudo ethtool --set-priv-flags "$iface" fw-lldp-agent on
+    iface_driver="$(driver_of "$iface" || true)"
+    do_ice_rollback=1
+    if [[ "$RXE_LOW_LATENCY" -eq 1 && -e "/sys/class/net/${iface}" && "$iface_driver" != "ice" ]]; then
+      do_ice_rollback=0
+    fi
+    if [[ "$do_ice_rollback" -eq 1 ]]; then
+      print_note "Interface ${iface}: flush DSCP mapping, disable PFC, make ETS willing, restore MTU."
+      run_cmd sudo dcb pfc set dev "$iface" prio-pfc 0:off 1:off 2:off 3:off 4:off 5:off 6:off 7:off
+      run_cmd sudo ethtool -A "$iface" rx off tx off
+      run_cmd sudo dcb app flush dev "$iface" dscp-prio
+      run_cmd sudo dcb ets set dev "$iface" willing on
+      run_cmd sudo ethtool --set-priv-flags "$iface" fw-lldp-agent on
+    else
+      print_note "Interface ${iface}: non-ice rxe interface; restore MTU and ARP only."
+    fi
     if [[ -f "${STATE_DIR}/${iface}.mtu" ]]; then
       local mtu
       mtu=$(cat "${STATE_DIR}/${iface}.mtu")

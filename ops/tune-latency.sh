@@ -4,6 +4,7 @@
 # Dry-run by default. --apply applies runtime knobs; --rollback --apply restores
 # saved values. Covers only:
 #   * per-CPU pm_qos_resume_latency_us = C1 latency + 1 on hot RDMA/gateway CPUs
+#     (runtime now, plus persistent systemd oneshot halomesh-latency-tune.service)
 #   * transparent_hugepage = madvise
 #   * service-scoped GPU DPM (high on ExecStartPre, saved value on ExecStopPost)
 set -euo pipefail
@@ -16,6 +17,12 @@ GPU_MODE="high"
 STATE_DIR="/var/lib/halomesh-latency"
 HELPER="/usr/local/sbin/halomesh-gpu-dpm"
 DROPIN_DIR=""
+SCRIPT_PATH=$(readlink -f "${BASH_SOURCE[0]}")
+SCRIPT_DIR=$(dirname "$SCRIPT_PATH")
+SYSTEMD_SRC_DIR="${SCRIPT_DIR}/systemd"
+LATENCY_HELPER="/usr/local/sbin/halomesh-latency-tune"
+LATENCY_UNIT="/etc/systemd/system/halomesh-latency-tune.service"
+LATENCY_DEFAULTS="/etc/default/halomesh-latency"
 
 usage() {
   cat <<'EOF'
@@ -137,6 +144,19 @@ apply_plan() {
     echo "# cpu${cpu}: pm_qos_resume_latency_us=${lat} (C1=${c1}us)"
   done
 
+  echo "# Persistent per-CPU PM QoS systemd oneshot"
+  if [[ ! -f "${SYSTEMD_SRC_DIR}/halomesh-latency-tune.sh" ||
+        ! -f "${SYSTEMD_SRC_DIR}/halomesh-latency-tune.service" ]]; then
+    echo "Error: missing systemd sources under ${SYSTEMD_SRC_DIR}" >&2
+    exit 1
+  fi
+  run_cmd sudo install -m 0755 "${SYSTEMD_SRC_DIR}/halomesh-latency-tune.sh" "$LATENCY_HELPER"
+  run_cmd sudo install -m 0644 "${SYSTEMD_SRC_DIR}/halomesh-latency-tune.service" "$LATENCY_UNIT"
+  run_shell "printf 'HALOMESH_HOT_CPUS=%s\n' '${HOT_CPUS}' > '${LATENCY_DEFAULTS}' && chmod 0644 '${LATENCY_DEFAULTS}'"
+  run_cmd sudo systemctl daemon-reload
+  run_cmd sudo systemctl enable halomesh-latency-tune.service
+  run_cmd sudo systemctl restart halomesh-latency-tune.service
+
   echo "# Service-scoped GPU DPM"
   local gpu="" original=""
   gpu=$(find_gpu || true)
@@ -180,6 +200,14 @@ chmod 0644 '${DROPIN_DIR}/20-latency-gpu.conf'"
 
 rollback_plan() {
   echo "HaloMesh latency rollback (mode=${MODE})"
+  echo "# Disable and remove persistent PM QoS oneshot"
+  run_cmd sudo systemctl disable --now halomesh-latency-tune.service 2>/dev/null || true
+  run_cmd sudo rm -f "$LATENCY_UNIT" "$LATENCY_HELPER" "$LATENCY_DEFAULTS"
+  if [[ "$APPLY" -eq 1 ]]; then
+    sudo systemctl daemon-reload
+  else
+    echo "+ sudo systemctl daemon-reload"
+  fi
   echo "# Restore per-CPU PM QoS"
   local cpu pmfile
   for cpu in $(expand_cpus "$HOT_CPUS"); do

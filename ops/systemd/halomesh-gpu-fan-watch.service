@@ -1,0 +1,14 @@
+[Unit]
+Description=HaloMesh GPU workload fan and platform-profile watcher
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/halomesh-gpu-fan-watch --set-profile --thermal-cap-c 90
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

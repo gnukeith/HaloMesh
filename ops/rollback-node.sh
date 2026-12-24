@@ -58,12 +58,18 @@ else
   run_cmd sudo rm -f /etc/systemd/zram-generator.conf
 fi
 
-run_cmd sudo grubby --update-kernel=ALL --remove-args="ttm.pages_limit ttm.page_pool_size"
+run_cmd sudo grubby --update-kernel=ALL --remove-args="ttm.pages_limit ttm.page_pool_size iommu=pt pci=realloc pcie_aspm=off amdgpu.wbrf=0"
 if [[ -f "${STATE_DIR}/ttm_args" ]]; then
   saved_ttm="$(cat "${STATE_DIR}/ttm_args")"
   if [[ -n "$saved_ttm" ]]; then
     run_cmd sudo grubby --update-kernel=ALL --args="$saved_ttm"
   fi
+fi
+run_cmd sudo rm -f /etc/sysctl.d/99-halomesh-vm.conf
+run_cmd sudo rm -f /etc/tmpfiles.d/halomesh-thp.conf
+run_cmd sudo rm -f /etc/udev/rules.d/60-halomesh-engram-nvme.rules
+if [[ "$APPLY" -eq 1 ]]; then
+  sudo udevadm control --reload-rules 2>/dev/null || true
 fi
 run_cmd sudo rm -rf "$STATE_DIR"
 
