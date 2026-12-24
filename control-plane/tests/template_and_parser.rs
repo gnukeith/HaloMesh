@@ -349,6 +349,21 @@ fn armor_context_uses_active_user_turn_and_recent_tool_context() {
 }
 
 #[test]
+fn armor_context_stays_under_8kb_armor_cap_and_preserves_trailing_user_request() {
+    let prefix = "skill catalog boilerplate ".repeat(800);
+    let body = serde_json::json!({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": format!("{prefix}\nAnalyze this repository now.")}
+        ]
+    });
+    let req = request(&body.to_string());
+    let plan = build_prompt(&tokenizer(), &req, true).expect("prompt");
+    assert!(plan.armor_context.len() <= 7 * 1024);
+    assert!(plan.armor_context.ends_with("Analyze this repository now."));
+}
+
+#[test]
 fn dsml_template_plan_builds_aligned_markers_and_matches_tail() {
     let token = tokenizer();
     let tools = r#"[
