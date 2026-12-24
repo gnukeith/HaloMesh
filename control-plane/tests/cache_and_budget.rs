@@ -33,25 +33,31 @@ fn boundary_checkpoints_match_any_token_boundary_and_share_pages() {
         .expect("lookup")
         .expect("hit at exact non-page boundary");
     assert_eq!(hit.checkpoint_id, cp_short);
-    assert_eq!(hit.matched_tokens, 37);
-    assert_eq!(hit.cache_hit_tokens, 37);
+    // A 37-token prompt materializes no 128-token pages; only the aligned
+    // materialized prefix counts as a cache hit and the tail is re-prefilled.
+    assert_eq!(hit.matched_tokens, 0);
+    assert_eq!(hit.cache_hit_tokens, 0);
+    assert_eq!(hit.tail_len, 37);
     assert!(hit.page_ids.is_empty());
-    assert_eq!(cache.checkpoint_len(cp_short), Some(37));
+    assert_eq!(cache.checkpoint_len(cp_short), Some(0));
     assert_eq!(cache.checkpoint_refcount(cp_short), Some(1));
     assert!(cache.release_checkpoint(11, cp_short).expect("release"));
     assert_eq!(cache.checkpoint_refcount(cp_short), Some(0));
 
-    // 300-token checkpoint has two full 128-token pages plus a partial tail.
+    // 300-token checkpoint has two full 128-token pages plus a 44-token tail
+    // that must never be reported as materialized cache.
     let long: Vec<u32> = (1000..1300).collect();
     let cp_long = cache
         .insert_checkpoint(11, 7, TOK, long.clone())
         .expect("insert long");
-    assert_eq!(cache.checkpoint_len(cp_long), Some(300));
+    assert_eq!(cache.checkpoint_len(cp_long), Some(256));
     let hit = cache
         .acquire_prefix(11, 7, TOK, &long)
         .expect("lookup")
         .expect("hit");
-    assert_eq!(hit.matched_tokens, 300);
+    assert_eq!(hit.matched_tokens, 256);
+    assert_eq!(hit.cache_hit_tokens, 256);
+    assert_eq!(hit.tail_len, 44);
     assert_eq!(hit.page_ids.len(), 2);
     assert!(cache.release_checkpoint(11, cp_long).expect("release"));
 

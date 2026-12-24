@@ -6,16 +6,25 @@ use std::sync::{Arc, Mutex};
 
 use axum::serve::ListenerExt;
 use halomesh_control_plane::ffi::{
-    ArmorGuard, AudioBackend, Backend, DEFAULT_MAX_BATCH_SEQS, DEFAULT_MIXED_PREFILL_CHUNK,
-    HM_MIXED_PREFILL_CHUNK_MIN, HM_PREFILL_RING_CHUNK, LiveArmorConfig, LiveArmorGuard,
-    LiveAudioBackend, LiveAudioConfig, LiveFabricConfig, LiveFabricLink, LiveRuntimeBackend,
-    LiveRuntimeConfig, UnavailableArmor, UnavailableAudio, UnavailableBackend,
+    ArmorGuard, AudioBackend, Backend, DEFAULT_MAX_BATCH_SEQS, DEFAULT_MIXED_PREFILL_CHUNK_MIN,
+    DEFAULT_SOLO_PREFILL_CHUNK, DEFAULT_STEP_BUDGET_MS, HM_MAX_BATCH_SEQS,
+    HM_MIXED_PREFILL_CHUNK_MAX, HM_MIXED_PREFILL_CHUNK_MIN, HM_STEP_PREFILL_RING_TOKENS,
+    LatencyBudget, LiveArmorConfig, LiveArmorGuard, LiveAudioBackend, LiveAudioConfig,
+    LiveFabricConfig, LiveFabricLink, LiveRuntimeBackend, LiveRuntimeConfig, MAX_STEP_BUDGET_MS,
+    MIN_SOLO_PREFILL_CHUNK, MIN_STEP_BUDGET_MS, UnavailableArmor, UnavailableAudio,
+    UnavailableBackend,
 };
 use halomesh_control_plane::http::{AppConfig, AppState, build_router};
 use halomesh_control_plane::keys::KeyStore;
 use halomesh_control_plane::metrics::Metrics;
 use halomesh_control_plane::prefix::{MemoryBudget, PrefixCache, PrefixCoalescer};
-use halomesh_control_plane::scheduler::{Scheduler, SchedulerConfig};
+use halomesh_control_plane::scheduler::{
+    DEFAULT_SUFFIX_MAX_K, MAX_SUFFIX_K, Scheduler, SchedulerConfig,
+};
+use halomesh_control_plane::session::{
+    DEFAULT_MAX_PARKED_SESSIONS, DEFAULT_SESSION_TTL_SECS, MAX_PARKED_SESSION_CEILING,
+    MAX_SESSION_TTL_SECS, session_ttl,
+};
 use halomesh_control_plane::tokenizer::HfTokenizer;
 
 const DEFAULT_KV_POOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -95,24 +104,118 @@ fn parse_max_batch_seqs_env() -> Result<usize, Box<dyn Error>> {
     let Some(value) = parse_optional_u64_env("HALOMESH_MAX_BATCH_SEQS")? else {
         return Ok(DEFAULT_MAX_BATCH_SEQS);
     };
-    if !(1..=64).contains(&value) {
-        return Err(format!("HALOMESH_MAX_BATCH_SEQS must be in 1..=64, got {value}").into());
+    if !(1..=HM_MAX_BATCH_SEQS as u64).contains(&value) {
+        return Err(format!(
+            "HALOMESH_MAX_BATCH_SEQS must be in 1..={HM_MAX_BATCH_SEQS}, got {value}"
+        )
+        .into());
     }
     Ok(value as usize)
 }
 
-fn parse_mixed_prefill_chunk_env() -> Result<usize, Box<dyn Error>> {
-    let Some(value) = parse_optional_u64_env("HALOMESH_MIXED_PREFILL_CHUNK")? else {
-        return Ok(DEFAULT_MIXED_PREFILL_CHUNK);
+fn parse_latency_budget_env() -> Result<LatencyBudget, Box<dyn Error>> {
+    let step_budget_ms = match parse_optional_u64_env("HALOMESH_STEP_BUDGET_MS")? {
+        Some(value) => {
+            let value = value as f64;
+            if !(MIN_STEP_BUDGET_MS..=MAX_STEP_BUDGET_MS).contains(&value) {
+                return Err(format!(
+                    "HALOMESH_STEP_BUDGET_MS must be in {MIN_STEP_BUDGET_MS}..={MAX_STEP_BUDGET_MS}, got {value}"
+                )
+                .into());
+            }
+            value
+        }
+        None => DEFAULT_STEP_BUDGET_MS,
     };
-    let min = HM_MIXED_PREFILL_CHUNK_MIN as u64;
-    let max = HM_PREFILL_RING_CHUNK as u64;
+    let hard_min = HM_MIXED_PREFILL_CHUNK_MIN as u64;
+    let hard_max = HM_MIXED_PREFILL_CHUNK_MAX as u64;
+    let legacy_max = parse_optional_u64_env("HALOMESH_MIXED_PREFILL_CHUNK")?;
+    let min = match parse_optional_u64_env("HALOMESH_MIXED_PREFILL_CHUNK_MIN")? {
+        Some(value) => value,
+        None => legacy_max
+            .map(|value| {
+                value
+                    .min(DEFAULT_MIXED_PREFILL_CHUNK_MIN as u64)
+                    .max(hard_min)
+            })
+            .unwrap_or(DEFAULT_MIXED_PREFILL_CHUNK_MIN as u64),
+    };
+    let max = match parse_optional_u64_env("HALOMESH_MIXED_PREFILL_CHUNK_MAX")? {
+        Some(value) => value,
+        None => legacy_max.unwrap_or(hard_max),
+    };
+    if !(hard_min..=hard_max).contains(&min) {
+        return Err(format!(
+            "HALOMESH_MIXED_PREFILL_CHUNK_MIN must be in {hard_min}..={hard_max}, got {min}"
+        )
+        .into());
+    }
+    if !(min..=hard_max).contains(&max) {
+        return Err(format!(
+            "HALOMESH_MIXED_PREFILL_CHUNK_MAX must be in {min}..={hard_max}, got {max}"
+        )
+        .into());
+    }
+    Ok(LatencyBudget {
+        step_budget_ms,
+        min_chunk: min as usize,
+        max_chunk: max as usize,
+    }
+    .clamped())
+}
+
+fn parse_solo_prefill_chunk_env() -> Result<usize, Box<dyn Error>> {
+    let Some(value) = parse_optional_u64_env("HALOMESH_SOLO_PREFILL_CHUNK")? else {
+        return Ok(DEFAULT_SOLO_PREFILL_CHUNK);
+    };
+    let min = MIN_SOLO_PREFILL_CHUNK as u64;
+    let max = HM_STEP_PREFILL_RING_TOKENS as u64;
     if !(min..=max).contains(&value) {
         return Err(
-            format!("HALOMESH_MIXED_PREFILL_CHUNK must be in {min}..={max}, got {value}").into(),
+            format!("HALOMESH_SOLO_PREFILL_CHUNK must be in {min}..={max}, got {value}").into(),
         );
     }
     Ok(value as usize)
+}
+
+fn parse_suffix_max_k_env() -> Result<u32, Box<dyn Error>> {
+    let Some(value) = parse_optional_u64_env("HALOMESH_CP_SUFFIX_MAX_K")? else {
+        return Ok(DEFAULT_SUFFIX_MAX_K);
+    };
+    if !(1..=MAX_SUFFIX_K as u64).contains(&value) {
+        return Err(
+            format!("HALOMESH_CP_SUFFIX_MAX_K must be in 1..={MAX_SUFFIX_K}, got {value}").into(),
+        );
+    }
+    Ok(value as u32)
+}
+
+fn parse_session_config_env() -> Result<(usize, std::time::Duration), Box<dyn Error>> {
+    let max_parked = match parse_optional_u64_env("HALOMESH_MAX_PARKED_SESSIONS")? {
+        Some(value) => {
+            if !(1..=MAX_PARKED_SESSION_CEILING as u64).contains(&value) {
+                return Err(format!(
+                    "HALOMESH_MAX_PARKED_SESSIONS must be in 1..={MAX_PARKED_SESSION_CEILING}, got {value}"
+                )
+                .into());
+            }
+            value as usize
+        }
+        None => DEFAULT_MAX_PARKED_SESSIONS,
+    };
+    let ttl_secs = match parse_optional_u64_env("HALOMESH_SESSION_TTL_SECS")? {
+        Some(value) => {
+            if !(1..=MAX_SESSION_TTL_SECS).contains(&value) {
+                return Err(format!(
+                    "HALOMESH_SESSION_TTL_SECS must be in 1..={MAX_SESSION_TTL_SECS}, got {value}"
+                )
+                .into());
+            }
+            value
+        }
+        None => DEFAULT_SESSION_TTL_SECS,
+    };
+    Ok((max_parked, session_ttl(ttl_secs)))
 }
 
 fn parse_context_env() -> Result<usize, Box<dyn Error>> {
@@ -166,9 +269,13 @@ fn build_backend(tokenizer_path: &str) -> Result<Arc<dyn Backend>, Box<dyn Error
     };
     let verify_shards = parse_bool_env("HALOMESH_VERIFY_SHARDS")?.unwrap_or(false);
     let spec_enabled = parse_bool_env("HALOMESH_SPEC_ENABLED")?.unwrap_or(false);
-    let mixed_batch = parse_bool_env("HALOMESH_MIXED_BATCH")?.unwrap_or(false);
+    // Mixed batching is the default; the worker only takes the mixed path when
+    // the loaded runtime exposes `hm_engine_stage_prefill_tokens`.
+    let mixed_batch = parse_bool_env("HALOMESH_MIXED_BATCH")?.unwrap_or(true);
     let max_batch_seqs = parse_max_batch_seqs_env()?;
-    let mixed_prefill_chunk = parse_mixed_prefill_chunk_env()?;
+    let latency_budget = parse_latency_budget_env()?;
+    let solo_prefill_chunk = parse_solo_prefill_chunk_env()?;
+    let (session_max_parked, session_ttl) = parse_session_config_env()?;
     let fabric = LiveFabricConfig {
         node_id: 0,
         qps_per_peer,
@@ -194,7 +301,10 @@ fn build_backend(tokenizer_path: &str) -> Result<Arc<dyn Backend>, Box<dyn Error
         spec_enabled,
         mixed_batch,
         max_batch_seqs,
-        mixed_prefill_chunk,
+        latency_budget,
+        solo_prefill_chunk,
+        session_max_parked,
+        session_ttl,
         fabric,
     };
     LiveRuntimeBackend::open(&config)
@@ -249,6 +359,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let tokenizer_path = required_env("HALOMESH_TOKENIZER_PATH")?;
     let user_quota = parse_optional_u64_env("HALOMESH_USER_KV_QUOTA_BYTES")?;
     let max_context_tokens = parse_context_env()?;
+    let suffix_max_k = parse_suffix_max_k_env()?;
     let backend_timeout_secs = parse_optional_u64_env("HALOMESH_BACKEND_TIMEOUT_SECS")?;
     let served_model =
         configured_env("HALOMESH_MODEL_ID")?.unwrap_or_else(|| DEFAULT_MODEL_ID.to_owned());
@@ -286,6 +397,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         SchedulerConfig {
             max_context_tokens,
             tokenizer_fingerprint: tokenizer.hash(),
+            suffix_max_k,
             ..SchedulerConfig::default()
         },
     ));

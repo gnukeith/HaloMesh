@@ -14,23 +14,25 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
 
 use crate::ffi::{
     ArmorCall, ArmorError, ArmorGuard, ArmorJob, ArmorVerdict, AudioBackend, AudioError,
-    BackendError, FinishReason, PrefixAttach, StringSink, TokenPipe,
+    BackendError, FinishReason, PrefixAttach, RingSink, StringSink, TokenRing, TokenRingEntry,
+    TokenSlot,
 };
 use crate::keys::{AuthContext, KeyError, KeyStore};
 use crate::metrics::Metrics;
 use crate::prefix::{
     Claim, CoalesceKey, LeaderGuard, PrefixCache, PrefixCoalescer, PrefixError, prefix_digest,
 };
-use crate::scheduler::{Scheduler, SchedulerError};
-use crate::tokenizer::HfTokenizer;
+use crate::scheduler::{Scheduler, SchedulerCompletion, SchedulerError};
+use crate::session::{SESSION_HEADER, SessionKey, SessionRequest, parse_session_id};
+use crate::template::DsmlTemplatePlan;
+use crate::tokenizer::{HfTokenizer, IncrementalDetokenizer};
 use crate::wire::{
     ChatRequest, ChunkMeta, OutputEvent, OutputParser, ParsedOutput, ParsedToolCall, build_prompt,
     content_chunk, finish_chunk, reasoning_chunk, resolve_format_options, resolve_max_tokens,
@@ -276,6 +278,36 @@ fn parse_armor_opt_out(headers: &HeaderMap) -> Result<bool, ApiError> {
         parsed = Some(current);
     }
     Ok(parsed.unwrap_or(false))
+}
+
+fn parse_session_request(
+    headers: &HeaderMap,
+    auth: &AuthContext,
+    model_id: u64,
+    tokenizer_hash: [u8; 32],
+) -> Result<Option<SessionRequest>, ApiError> {
+    let mut values = headers.get_all(SESSION_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(ApiError::bad_request(format!(
+            "duplicate {SESSION_HEADER} header"
+        )));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| ApiError::bad_request(format!("{SESSION_HEADER} must be ASCII")))?;
+    let session_id = parse_session_id(raw).ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "{SESSION_HEADER} must be exactly 32 hexadecimal characters"
+        ))
+    })?;
+    // The key uses the authenticated principal, never `target_user`.
+    Ok(Some(SessionRequest {
+        key: SessionKey::new(auth.user_id, model_id, tokenizer_hash, session_id),
+        park_on_finish: true,
+    }))
 }
 
 fn model_key(model: &str) -> u64 {
@@ -708,6 +740,8 @@ async fn chat_completions(
     let prompt_tokens = prompt_len as u64;
     let model_id = model_key(&request.model);
     let tok_hash = state.tokenizer.hash();
+    let session_request = parse_session_request(&headers, &auth, model_id, tok_hash)?;
+    let template_plan = DsmlTemplatePlan::build(&request, &state.tokenizer).map(Arc::new);
 
     let use_prefix_cache = state.scheduler.supports_prefix_cache();
     let outcome = if use_prefix_cache {
@@ -753,31 +787,12 @@ async fn chat_completions(
         let sink = Arc::new(StringSink::default());
         let state_for_task = state.clone();
         let auth_task = auth.clone();
-        let model_name = request.model.clone();
         let tokens_for_task = plan.tokens.clone();
         let image_digests = plan.image_hashes.clone();
-        let images_for_task = plan.images.clone();
-        let sink_for_task = sink.clone();
-        let cancel_for_task = cancel.clone();
-        let seed = request.seed;
-        let prefix_for_task = prefix_attach.clone();
         let leader = leader_guard;
         let lease = prefix_lease;
-        let blocking = tokio::task::spawn_blocking(move || {
-            let result = state_for_task.scheduler.submit_batch_with_images(
-                &auth_task,
-                target_user,
-                &model_name,
-                tokens_for_task.clone(),
-                max_tokens,
-                sampling,
-                armor_enforced,
-                prefix_for_task,
-                seed,
-                cancel_for_task,
-                images_for_task,
-                &*sink_for_task,
-            );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let on_complete: SchedulerCompletion = Box::new(move |result| {
             let success = result.is_ok();
             if success
                 && use_prefix_cache
@@ -796,9 +811,29 @@ async fn chat_completions(
             if let Some(leader) = leader {
                 leader.finish(success);
             }
-            result
+            let _ = tx.send(result);
         });
-        let joined = tokio::time::timeout(state.config.backend_timeout, blocking)
+        state
+            .scheduler
+            .submit_async_with_images(
+                &auth,
+                target_user,
+                &request.model,
+                plan.tokens.clone(),
+                max_tokens,
+                sampling,
+                armor_enforced,
+                prefix_attach,
+                request.seed,
+                cancel.clone(),
+                plan.images.clone(),
+                session_request,
+                template_plan,
+                sink.clone(),
+                on_complete,
+            )
+            .map_err(map_scheduler_error)?;
+        let joined = tokio::time::timeout(state.config.backend_timeout, rx)
             .await
             .map_err(|_| {
                 cancel.store(true, Ordering::Release);
@@ -815,7 +850,26 @@ async fn chat_completions(
             .map(|guard| guard.clone())
             .unwrap_or_default();
         let output_text = if text.is_empty() {
-            result.output_text.clone()
+            if !state.scheduler.backend_emits_text() {
+                let ids = sink
+                    .token_ids
+                    .lock()
+                    .map(|guard| guard.clone())
+                    .unwrap_or_default();
+                let mut detok = state.tokenizer.incremental();
+                let mut streamed = String::new();
+                for id in ids {
+                    streamed.push_str(&detok.push(id));
+                }
+                streamed.push_str(&detok.finish());
+                if streamed.is_empty() {
+                    result.output_text.clone()
+                } else {
+                    streamed
+                }
+            } else {
+                result.output_text.clone()
+            }
         } else {
             text
         };
@@ -892,39 +946,20 @@ async fn chat_completions(
         );
         Ok(Json(body).into_response())
     } else {
-        let pipe = TokenPipe::new();
+        let use_engine_text = state.scheduler.backend_emits_text();
+        let ring = if use_engine_text {
+            TokenRing::with_text(true)
+        } else {
+            TokenRing::new()
+        };
         let state_for_task = state.clone();
         let auth_task = auth.clone();
-        let model_name = request.model.clone();
         let tokens_for_task = plan.tokens.clone();
         let image_digests = plan.image_hashes.clone();
-        let images_for_task = plan.images.clone();
-        let cancel_for_task = cancel.clone();
-        let seed = request.seed;
-        let prefix_for_task = prefix_attach.clone();
         let leader = leader_guard;
         let lease = prefix_lease;
-        let pipe_for_task = pipe.clone();
-        let pipe_watch = pipe.clone();
-        let handle = tokio::task::spawn_blocking(move || {
-            let sink = crate::ffi::PipeSink {
-                pipe: pipe_for_task.clone(),
-                seq_id: 1,
-            };
-            let result = state_for_task.scheduler.submit_batch_with_images(
-                &auth_task,
-                target_user,
-                &model_name,
-                tokens_for_task.clone(),
-                max_tokens,
-                sampling,
-                armor_enforced,
-                prefix_for_task,
-                seed,
-                cancel_for_task,
-                images_for_task,
-                &sink,
-            );
+        let ring_for_task = ring.clone();
+        let on_complete: SchedulerCompletion = Box::new(move |result| {
             let success = result.is_ok();
             if success
                 && use_prefix_cache
@@ -943,32 +978,44 @@ async fn chat_completions(
             if let Some(leader) = leader {
                 leader.finish(success);
             }
-            let pipe_result = match result {
+            let ring_result = match result {
                 Ok(value) => Ok(value),
                 Err(SchedulerError::Backend(err)) => Err(err),
                 Err(other) => Err(BackendError::Rejected(other.to_string())),
             };
-            pipe_for_task.finish(pipe_result);
+            ring_for_task.finish(ring_result);
         });
-        tokio::spawn(async move {
-            if handle.await.is_err() {
-                pipe_watch.finish(Err(BackendError::Rejected(
-                    "backend worker panicked".to_owned(),
-                )));
-            }
-        });
+        state
+            .scheduler
+            .submit_async_with_images(
+                &auth,
+                target_user,
+                &request.model,
+                plan.tokens.clone(),
+                max_tokens,
+                sampling,
+                armor_enforced,
+                prefix_attach,
+                request.seed,
+                cancel.clone(),
+                plan.images.clone(),
+                session_request,
+                template_plan,
+                Arc::new(RingSink {
+                    ring: ring.clone(),
+                    seq_id: 1,
+                }),
+                on_complete,
+            )
+            .map_err(map_scheduler_error)?;
         let meta = ChunkMeta {
             id: completion_id(),
             created: unix_secs(),
             model: request.model.clone(),
             include_usage,
         };
-        let receiver = pipe
-            .take_receiver()
-            .ok_or_else(|| ApiError::internal("token channel unavailable"))?;
         let sse = SseState::new(
-            pipe,
-            receiver,
+            ring,
             meta,
             started,
             plan.thinking_enabled,
@@ -991,6 +1038,7 @@ async fn chat_completions(
             request.clone(),
             state.config.stream_idle_timeout,
             state.config.stream_keepalive,
+            use_engine_text,
         );
         let byte_stream = stream::unfold(sse, |mut sse| async move {
             sse.next_bytes().await.map(|bytes| (bytes, sse))
@@ -1013,8 +1061,11 @@ async fn chat_completions(
 }
 
 struct SseState {
-    pipe: Arc<TokenPipe>,
-    receiver: mpsc::Receiver<crate::ffi::TokenFrame>,
+    ring: Arc<TokenRing>,
+    use_engine_text: bool,
+    detokenizer: Option<IncrementalDetokenizer>,
+    slots: Vec<TokenSlot>,
+    entries: Vec<TokenRingEntry>,
     parser: OutputParser,
     meta: ChunkMeta,
     queue: VecDeque<Bytes>,
@@ -1052,8 +1103,7 @@ impl Drop for SseState {
 impl SseState {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        pipe: Arc<TokenPipe>,
-        receiver: mpsc::Receiver<crate::ffi::TokenFrame>,
+        ring: Arc<TokenRing>,
         meta: ChunkMeta,
         started: Instant,
         thinking: bool,
@@ -1076,12 +1126,21 @@ impl SseState {
         request: ChatRequest,
         idle_timeout: Duration,
         keepalive: Duration,
+        use_engine_text: bool,
     ) -> Self {
         let mut queue = VecDeque::new();
         queue.push_back(Bytes::from(sse_frame(&role_chunk(&meta))));
+        let detokenizer = if use_engine_text {
+            None
+        } else {
+            Some(tokenizer.incremental())
+        };
         Self {
-            pipe,
-            receiver,
+            ring,
+            use_engine_text,
+            detokenizer,
+            slots: Vec::with_capacity(16),
+            entries: Vec::with_capacity(16),
             parser: OutputParser::new_for_prompt(thinking, prompt_opens_think),
             meta,
             queue,
@@ -1168,12 +1227,19 @@ impl SseState {
         self.finalized = true;
     }
 
-    fn consume_frame(&mut self, frame: crate::ffi::TokenFrame) {
+    fn consume_slot(&mut self, slot: TokenSlot, text: &str) {
         self.last_activity = Instant::now();
-        if frame.text_len > 0 && self.first_token_at.is_none() {
+        let rendered = match &mut self.detokenizer {
+            Some(detok) => detok.push(slot.token_id),
+            None => text.to_owned(),
+        };
+        if rendered.is_empty() {
+            return;
+        }
+        if self.first_token_at.is_none() {
             self.first_token_at = Some(Instant::now());
         }
-        match self.parser.push(frame.text()) {
+        match self.parser.push(&rendered) {
             Ok(events) => self.process_events(events),
             Err(err) => self.fail(
                 &format!("malformed model output: {err}"),
@@ -1184,12 +1250,31 @@ impl SseState {
     }
 
     fn drain_ready(&mut self) {
-        while !self.finalized {
-            match self.receiver.try_recv() {
-                Ok(frame) => self.consume_frame(frame),
-                Err(mpsc::error::TryRecvError::Empty)
-                | Err(mpsc::error::TryRecvError::Disconnected) => break,
+        if self.finalized {
+            return;
+        }
+        if self.use_engine_text {
+            let mut entries = std::mem::take(&mut self.entries);
+            entries.clear();
+            self.ring.drain_entries(&mut entries);
+            for entry in &entries {
+                self.consume_slot(entry.slot, &entry.text);
+                if self.finalized {
+                    break;
+                }
             }
+            self.entries = entries;
+        } else {
+            let mut slots = std::mem::take(&mut self.slots);
+            slots.clear();
+            self.ring.drain(&mut slots);
+            for slot in &slots {
+                self.consume_slot(*slot, "");
+                if self.finalized {
+                    break;
+                }
+            }
+            self.slots = slots;
         }
     }
 
@@ -1197,11 +1282,12 @@ impl SseState {
         if self.finalized {
             return;
         }
-        if self.pipe.overflow.load(Ordering::Acquire) {
+        if self.ring.overflow.load(Ordering::Acquire) {
             self.fail("token stream backpressure overflow", "server_error", 500);
             return;
         }
-        let result = match self.pipe.take_result() {
+        self.drain_ready();
+        let result = match self.ring.take_result() {
             Some(Ok(result)) => result,
             Some(Err(err)) => {
                 if let BackendError::Rejected(message) = &err {
@@ -1225,6 +1311,24 @@ impl SseState {
                 return;
             }
         };
+        let tail = self
+            .detokenizer
+            .as_mut()
+            .map(IncrementalDetokenizer::finish)
+            .unwrap_or_default();
+        if !tail.is_empty() {
+            match self.parser.push(&tail) {
+                Ok(events) => self.process_events(events),
+                Err(err) => {
+                    self.fail(
+                        &format!("malformed model output: {err}"),
+                        "server_error",
+                        500,
+                    );
+                    return;
+                }
+            }
+        }
         match self.parser.finish() {
             Ok(events) => self.process_events(events),
             Err(err) => {
@@ -1327,27 +1431,38 @@ impl SseState {
         self.finalized = true;
     }
 
+    fn flush_queue(&mut self) -> Bytes {
+        if self.queue.len() == 1 {
+            return self.queue.pop_front().expect("single queued SSE frame");
+        }
+        let mut out = BytesMut::new();
+        while let Some(chunk) = self.queue.pop_front() {
+            out.extend_from_slice(&chunk);
+        }
+        out.freeze()
+    }
+
     async fn next_bytes(&mut self) -> Option<Result<Bytes, Infallible>> {
         loop {
-            if let Some(bytes) = self.queue.pop_front() {
-                return Some(Ok(bytes));
+            if !self.queue.is_empty() {
+                return Some(Ok(self.flush_queue()));
             }
             if self.finalized {
                 return None;
             }
             self.drain_ready();
-            if let Some(bytes) = self.queue.pop_front() {
-                return Some(Ok(bytes));
+            if !self.queue.is_empty() {
+                return Some(Ok(self.flush_queue()));
             }
             if self.finalized {
                 continue;
             }
-            if self.pipe.done.load(Ordering::Acquire) {
-                // Producer finished: drain frames pushed before the done store
+            if self.ring.done.load(Ordering::Acquire) {
+                // Producer finished: drain slots pushed before the done store
                 // was observed, then finalize exactly once.
                 self.drain_ready();
-                if let Some(bytes) = self.queue.pop_front() {
-                    return Some(Ok(bytes));
+                if !self.queue.is_empty() {
+                    return Some(Ok(self.flush_queue()));
                 }
                 if self.finalized {
                     continue;
@@ -1355,12 +1470,14 @@ impl SseState {
                 self.finalize().await;
                 continue;
             }
-            let pipe = self.pipe.clone();
-            let notified = pipe.wake.notified();
+            let ring = self.ring.clone();
+            let notified = ring.wake.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            ring.begin_wait();
             self.drain_ready();
-            if self.pipe.done.load(Ordering::Acquire) || !self.queue.is_empty() || self.finalized {
+            if self.ring.done.load(Ordering::Acquire) || !self.queue.is_empty() || self.finalized {
+                ring.end_wait();
                 continue;
             }
             let wait = self.keepalive.min(
@@ -1370,6 +1487,7 @@ impl SseState {
             match tokio::time::timeout(wait, notified).await {
                 Ok(()) => continue,
                 Err(_) => {
+                    ring.end_wait();
                     if self.last_activity.elapsed() >= self.idle_timeout {
                         self.fail("stream idle timeout", "timeout", 504);
                     } else {
@@ -1671,9 +1789,8 @@ async fn admin_delete_key(
             let _ = cache.purge_user(deleted_user_id);
         }
         state.coalescer.purge_user(deleted_user_id);
-        if let Ok(mut speculator) = state.scheduler.speculator().lock() {
-            speculator.purge_user(deleted_user_id);
-        }
+        let scheduler = state.scheduler.clone();
+        let _ = tokio::task::spawn_blocking(move || scheduler.purge_user(deleted_user_id)).await;
     }
     Ok(Json(json!({"deleted": id})).into_response())
 }
@@ -1689,14 +1806,25 @@ async fn admin_revoke_key(
     }
     let revoked = state
         .keys
-        .revoke(id)
+        .revoke_with_user_status(id)
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    if !revoked {
+    let Some((revoked_user_id, has_remaining_keys)) = revoked else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "not_found",
             "key id not found",
         ));
+    };
+    // Revocation hard-purges speculation memory and parked engine sequences for
+    // the revoked user immediately, even if another key for that user remains.
+    // The worker ack can wait for one engine step, so keep it off the reactor.
+    let scheduler = state.scheduler.clone();
+    let _ = tokio::task::spawn_blocking(move || scheduler.purge_user(revoked_user_id)).await;
+    if !has_remaining_keys {
+        if let Ok(mut cache) = state.cache.lock() {
+            let _ = cache.purge_user(revoked_user_id);
+        }
+        state.coalescer.purge_user(revoked_user_id);
     }
     Ok(Json(json!({"revoked": id})).into_response())
 }

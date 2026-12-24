@@ -1,8 +1,8 @@
 #ifndef HALOMESH_RUNTIME_H
 #define HALOMESH_RUNTIME_H
 
-/* HaloMesh runtime ABI v2: fabric, vision, sampling and worker loop on top of
- * kernels/include/halomesh_engine.h. Every symbol is plain C and returns an
+/* HaloMesh runtime ABI v3: fabric, vision, sampling, draft seeding and worker loop
+ * on top of kernels/include/halomesh_engine.h. Every symbol is plain C and returns an
  * explicit hm_engine_status_t; no exception crosses this boundary. */
 
 #include <stdint.h>
@@ -20,7 +20,10 @@
 #define HM_RUNTIME_API
 #endif
 
-#define HM_RUNTIME_ABI_VERSION 2u
+#define HM_RUNTIME_ABI_VERSION 3u
+#define HM_DRAFT_SOURCE_SUFFIX 1u
+#define HM_DRAFT_SOURCE_TEMPLATE 2u
+#define HM_DRAFT_SOURCE_POOL 3u
 
 typedef struct {
     const char *dev_name;
@@ -89,6 +92,16 @@ HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_images(
     hm_engine_t *eng, uint32_t seq_id, const hm_runtime_image_t *images, uint32_t n_images);
 HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_sampling(
     hm_engine_t *eng, const hm_runtime_sample_params_t *params);
+/* Optional, rank zero. Seed external speculative draft tokens (suffix/template/pool)
+ * for a sequence before its next decode step. Overwrites any unconsumed seed for seq_id.
+ * Pass count == 0 to clear. */
+HM_RUNTIME_API hm_engine_status_t hm_engine_seed_drafts(
+    hm_engine_t *eng, uint32_t seq_id, const uint32_t *tokens, uint32_t count,
+    uint32_t source);
+/* Optional, rank zero. mode == 0: engine detokenizes UTF-8 into event.text (default);
+ * mode == 1: engine omits event.text (NULL, len 0) for API-side detokenization. */
+HM_RUNTIME_API hm_engine_status_t hm_engine_set_text_mode(
+    hm_engine_t *eng, uint32_t mode);
 HM_RUNTIME_API hm_engine_status_t hm_engine_run_worker_loop(hm_engine_t *eng);
 
 #ifdef __cplusplus

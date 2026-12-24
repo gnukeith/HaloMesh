@@ -7,22 +7,31 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use common::temp_dir;
+use common::{temp_dir, tokenizer as test_tokenizer};
 use halomesh_control_plane::ffi::{
     ArmorCall, ArmorGuard, ArmorJob, ArmorVerdict, AudioBackend, AudioError, Backend, BackendError,
     DEFAULT_MAX_BATCH_SEQS, DEFAULT_MIXED_PREFILL_CHUNK, FfiBackend, FfiExtensions, FinishReason,
-    HM_BATCH_FLAG_PREFILL_RING, HM_ENGINE_ABI_VERSION, HM_LIVE_PREFIX_GRANULARITY,
+    HM_BATCH_FLAG_PREFILL_RING, HM_DRAFT_SOURCE_SUFFIX, HM_DRAFT_SOURCE_TEMPLATE,
+    HM_ENGINE_ABI_VERSION, HM_LIVE_PREFIX_GRANULARITY, HM_MIXED_PREFILL_CHUNK_MAX,
     HM_PREFILL_RING_CHUNK_SOLO, HM_PREFILL_RING_SLOT, HM_STEP_FLAG_EMIT,
     HM_STEP_FLAG_FIRST_PREFILL, HM_STEP_FLAG_LAST_CHUNK, HM_STEP_INLINE_TOKENS,
-    HM_STEP_KIND_CANCEL, HM_STEP_KIND_DECODE, HM_STEP_KIND_PREFILL, HM_TOKEN_FLAG_FINAL,
-    HmRuntimeImage, HmRuntimeSampleParams, HmStepBatch, HmTokenCb, HmTokenEvent, ImageRecord,
-    LiveArmorConfig, LiveArmorGuard, LiveAudioBackend, LiveAudioConfig, PrefixAttach,
-    SamplingParams, StringSink, TokenSink, UnavailableArmor, UnavailableAudio,
+    HM_STEP_KIND_CANCEL, HM_STEP_KIND_DECODE, HM_STEP_KIND_PREFILL,
+    HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS, HM_STEP_MAX_SLOTS, HM_TOKEN_FLAG_FINAL, HmRuntimeImage,
+    HmRuntimeSampleParams, HmStepBatch, HmTokenCb, HmTokenEvent, ImageRecord, LiveArmorConfig,
+    LiveArmorGuard, LiveAudioBackend, LiveAudioConfig, PrefixAttach, SamplingParams, StringSink,
+    TokenSink, UnavailableArmor, UnavailableAudio, model_scope_id,
 };
 use halomesh_control_plane::http::{AppConfig, build_router};
 use halomesh_control_plane::keys::{AuthContext, KeyStore};
 use halomesh_control_plane::prefix::MemoryBudget;
-use halomesh_control_plane::scheduler::{Scheduler, SchedulerConfig, SchedulerError};
+use halomesh_control_plane::scheduler::{
+    DEFAULT_MAX_SEQS, DEFAULT_SUFFIX_MAX_K, MAX_SUFFIX_K, MAX_VERIFY_TOKENS_PER_BATCH, Scheduler,
+    SchedulerConfig, SchedulerError,
+};
+use halomesh_control_plane::session::{SessionKey, SessionRequest};
+use halomesh_control_plane::speculation::SpecScope;
+use halomesh_control_plane::template::DsmlTemplatePlan;
+use halomesh_control_plane::wire::ChatRequest;
 
 struct ScriptedToken {
     token_id: u32,
@@ -133,7 +142,7 @@ impl MockEngine {
             step_id,
             text: token.text.as_ptr(),
             text_len: token.text.len() as u32,
-            reserved: 0,
+            slot_index: 0,
         };
         // SAFETY: `cb` and `cb_ctx` were supplied by `FfiBackend` for this step
         // and `token.text` is a static string.
@@ -358,6 +367,20 @@ fn scheduler_with_users(
     backend: Arc<dyn Backend>,
     users: &[u32],
 ) -> (PathBuf, Vec<AuthContext>, Arc<Scheduler>) {
+    scheduler_with_budget(
+        backend,
+        users,
+        512 * 1024 * 1024,
+        SchedulerConfig::default(),
+    )
+}
+
+fn scheduler_with_budget(
+    backend: Arc<dyn Backend>,
+    users: &[u32],
+    node_budget: u64,
+    config: SchedulerConfig,
+) -> (PathBuf, Vec<AuthContext>, Arc<Scheduler>) {
     let dir = temp_dir("live-ffi");
     let keys =
         Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
@@ -369,14 +392,9 @@ fn scheduler_with_users(
         })
         .collect();
     let budget = Arc::new(Mutex::new(
-        MemoryBudget::new(512 * 1024 * 1024, 500_000, 100_000).expect("budget"),
+        MemoryBudget::new(node_budget, 500_000, 100_000).expect("budget"),
     ));
-    let scheduler = Arc::new(Scheduler::new(
-        keys,
-        budget,
-        backend,
-        SchedulerConfig::default(),
-    ));
+    let scheduler = Arc::new(Scheduler::new(keys, budget, backend, config));
     (dir, auths, scheduler)
 }
 
@@ -420,6 +438,8 @@ fn ffi_ring_prefill_decode_sampling_and_eos() {
         set_seq_images: Some(mock_set_images),
         set_seq_sampling: Some(mock_sampling),
         attach_prefix: None,
+        seed_drafts: None,
+        set_text_mode: None,
     };
     let backend = mock_backend(&engine, ext);
     let (dir, auth, scheduler) = scheduler_for(backend);
@@ -543,7 +563,7 @@ fn ffi_inline_prefill_fallback_chunks_and_stops_on_final() {
             &auth,
             7,
             "deepseek-v4.1-flash-1214",
-            (0..130u32).collect(),
+            (0..300u32).collect(),
             4,
             false,
             None,
@@ -557,35 +577,35 @@ fn ffi_inline_prefill_fallback_chunks_and_stops_on_final() {
     assert_eq!(sink.text.lock().expect("text").as_str(), "ok");
 
     let steps = engine.steps.lock().expect("steps");
-    assert_eq!(steps.len(), 4);
+    assert_eq!(steps.len(), 3);
     assert!(
         steps
             .iter()
-            .take(3)
+            .take(2)
             .all(|step| step.kind == HM_STEP_KIND_PREFILL)
     );
-    assert_eq!(steps[3].kind, HM_STEP_KIND_CANCEL);
+    assert_eq!(steps[2].kind, HM_STEP_KIND_CANCEL);
     assert!(
         steps
             .iter()
-            .take(3)
+            .take(2)
             .all(|step| step.batch_flags & HM_BATCH_FLAG_PREFILL_RING == 0)
     );
     assert_eq!(
         steps
             .iter()
-            .take(3)
+            .take(2)
             .map(|step| step.n_inline_tokens)
             .collect::<Vec<_>>(),
-        vec![64, 64, 2]
+        vec![256, 44]
     );
     assert_eq!(
         steps
             .iter()
-            .take(3)
+            .take(2)
             .map(|step| u32::from(step.token_count))
             .collect::<Vec<_>>(),
-        vec![64, 64, 2]
+        vec![256, 44]
     );
     assert!(engine.staged.lock().expect("staged").is_empty());
     let _ = std::fs::remove_dir_all(&dir);
@@ -744,6 +764,8 @@ fn ffi_vision_images_are_passed_before_prefill_and_rejected_without_abi() {
         set_seq_images: Some(mock_set_images),
         set_seq_sampling: Some(mock_sampling),
         attach_prefix: None,
+        seed_drafts: None,
+        set_text_mode: None,
     };
     let backend = mock_backend(&engine, ext);
     let (dir, auth, scheduler) = scheduler_for(backend);
@@ -981,6 +1003,8 @@ fn ffi_releases_slots_over_66_requests_and_handles_128_byte_tokens() {
         set_seq_images: Some(mock_set_images),
         set_seq_sampling: Some(mock_sampling),
         attach_prefix: None,
+        seed_drafts: None,
+        set_text_mode: None,
     };
     let ctx = &engine as *const MockEngine as *mut c_void;
     // SAFETY: `engine` stays alive for the test and callbacks never unwind.
@@ -1038,6 +1062,15 @@ struct BatchSlotRecord {
     token_offset: u16,
     token_count: u16,
     flags: u8,
+    total_prompt_tokens: u32,
+    late_flags: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SeedRecord {
+    seq_id: u32,
+    tokens: Vec<u32>,
+    source: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -1074,6 +1107,8 @@ struct BatchMockEngine {
     cancel_trigger: Mutex<Option<CancelTrigger>>,
     watch: Mutex<BatchWatch>,
     cv: Condvar,
+    seeded: Mutex<Vec<SeedRecord>>,
+    emit_override: Mutex<Option<Vec<u32>>>,
 }
 
 impl BatchMockEngine {
@@ -1091,7 +1126,18 @@ impl BatchMockEngine {
             cancel_trigger: Mutex::new(None),
             watch: Mutex::new(BatchWatch { step_count: 0 }),
             cv: Condvar::new(),
+            seeded: Mutex::new(Vec::new()),
+            emit_override: Mutex::new(None),
         }
+    }
+
+    fn with_emit_tokens(self, tokens: Vec<u32>) -> Self {
+        *self.emit_override.lock().expect("emit_override") = Some(tokens);
+        self
+    }
+
+    fn seeds(&self) -> Vec<SeedRecord> {
+        self.seeded.lock().expect("seeded").clone()
     }
 
     fn with_first_step_delay(mut self, delay: Duration) -> Self {
@@ -1129,6 +1175,7 @@ impl BatchMockEngine {
         seq_id: u32,
         step_id: u64,
         n_slots: u32,
+        slot_index: u32,
         cb: HmTokenCb,
         cb_ctx: *mut c_void,
     ) -> i32 {
@@ -1151,15 +1198,22 @@ impl BatchMockEngine {
             "r", "s", "t", "u", "v", "w", "x", "y", "z", "A", "B", "C", "D", "E", "F",
         ];
         let text = texts[((seq_id as usize).saturating_sub(1)) % texts.len()];
+        let token_id = self
+            .emit_override
+            .lock()
+            .expect("emit_override")
+            .as_ref()
+            .and_then(|tokens| tokens.get(index as usize).copied())
+            .unwrap_or_else(|| seq_id.saturating_mul(1000).saturating_add(index));
         let event = HmTokenEvent {
             seq_id,
-            token_id: seq_id.saturating_mul(1000).saturating_add(index),
+            token_id,
             index,
             flags,
             step_id,
             text: text.as_ptr(),
             text_len: text.len() as u32,
-            reserved: 0,
+            slot_index,
         };
         // SAFETY: `cb` and `cb_ctx` were supplied by `FfiBackend` for this step
         // and `text` is a static string.
@@ -1192,7 +1246,7 @@ unsafe extern "C" fn batch_mock_step(
     assert_eq!(batch.abi_version, HM_ENGINE_ABI_VERSION);
     assert_eq!(batch.world_size, 3);
     assert!(
-        (1..=64).contains(&batch.n_slots),
+        (1..=HM_STEP_MAX_SLOTS as u32).contains(&batch.n_slots),
         "unexpected n_slots {}",
         batch.n_slots
     );
@@ -1207,6 +1261,8 @@ unsafe extern "C" fn batch_mock_step(
                 token_offset: slot.token_offset,
                 token_count: slot.token_count,
                 flags: slot.flags,
+                total_prompt_tokens: slot.total_prompt_tokens,
+                late_flags: slot.late_flags,
             }
         })
         .collect();
@@ -1251,16 +1307,28 @@ unsafe extern "C" fn batch_mock_step(
             HM_STEP_KIND_PREFILL => {
                 if slot.flags & HM_STEP_FLAG_LAST_CHUNK != 0 && slot.flags & HM_STEP_FLAG_EMIT != 0
                 {
-                    let status =
-                        engine.emit_for_seq(slot.seq_id, batch.step_id, batch.n_slots, cb, cb_ctx);
+                    let status = engine.emit_for_seq(
+                        slot.seq_id,
+                        batch.step_id,
+                        batch.n_slots,
+                        slot_index as u32,
+                        cb,
+                        cb_ctx,
+                    );
                     if status != 0 {
                         return status;
                     }
                 }
             }
             HM_STEP_KIND_DECODE => {
-                let status =
-                    engine.emit_for_seq(slot.seq_id, batch.step_id, batch.n_slots, cb, cb_ctx);
+                let status = engine.emit_for_seq(
+                    slot.seq_id,
+                    batch.step_id,
+                    batch.n_slots,
+                    slot_index as u32,
+                    cb,
+                    cb_ctx,
+                );
                 if status != 0 {
                     return status;
                 }
@@ -1269,6 +1337,29 @@ unsafe extern "C" fn batch_mock_step(
             other => panic!("unexpected step kind {other}"),
         }
     }
+    0
+}
+
+unsafe extern "C" fn batch_mock_seed_drafts(
+    ctx: *mut c_void,
+    seq_id: u32,
+    tokens: *const u32,
+    count: u32,
+    source: u32,
+) -> i32 {
+    // SAFETY: `ctx` is a live `BatchMockEngine` borrowed by the test for the call.
+    let engine = unsafe { &*(ctx as *const BatchMockEngine) };
+    let slice = if tokens.is_null() || count == 0 {
+        &[][..]
+    } else {
+        // SAFETY: engine passes `count` readable draft tokens for this call.
+        unsafe { std::slice::from_raw_parts(tokens, count as usize) }
+    };
+    engine.seeded.lock().expect("seeded").push(SeedRecord {
+        seq_id,
+        tokens: slice.to_vec(),
+        source,
+    });
     0
 }
 
@@ -1323,7 +1414,54 @@ fn batch_ext() -> FfiExtensions {
         set_seq_images: None,
         set_seq_sampling: Some(batch_mock_sampling),
         attach_prefix: None,
+        seed_drafts: None,
+        set_text_mode: None,
     }
+}
+
+fn batch_ext_with_seed_drafts() -> FfiExtensions {
+    FfiExtensions {
+        seed_drafts: Some(batch_mock_seed_drafts),
+        ..batch_ext()
+    }
+}
+
+fn submit_async_request(
+    scheduler: &Arc<Scheduler>,
+    auth: &AuthContext,
+    owner: u32,
+    prompt: Vec<u32>,
+    max_tokens: u32,
+    session: Option<SessionRequest>,
+    template: Option<Arc<DsmlTemplatePlan>>,
+) -> (
+    Arc<StringSink>,
+    std::sync::mpsc::Receiver<Result<halomesh_control_plane::ffi::BatchResult, SchedulerError>>,
+) {
+    let sink = Arc::new(StringSink::default());
+    let (tx, rx) = std::sync::mpsc::channel();
+    scheduler
+        .submit_async_with_images(
+            auth,
+            owner,
+            "halomesh-model",
+            prompt,
+            max_tokens,
+            SamplingParams::default(),
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Vec::new(),
+            session,
+            template,
+            sink.clone(),
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        )
+        .expect("async submit");
+    (sink, rx)
 }
 
 fn batch_backend(engine: &BatchMockEngine, ext: FfiExtensions) -> Arc<dyn Backend> {
@@ -1491,25 +1629,38 @@ fn ffi_long_prefill_interleaves_with_active_decode() {
         .iter()
         .enumerate()
         .filter(|(_, record)| {
-            record.slots[0].kind == HM_STEP_KIND_PREFILL && record.token_ring_count == 512
+            record.slots[0].kind == HM_STEP_KIND_PREFILL && record.slots[0].token_count > 4
         })
         .map(|(index, record)| (index, record.slots[0].seq_id))
         .collect();
-    assert_eq!(
-        long_prefills.len(),
-        2,
-        "1024-token prefill must be staged as two 512-token chunks"
+    assert!(
+        long_prefills.len() >= 2,
+        "1024-token non-solo prefill must be latency-budgeted into multiple chunks"
     );
     let first = long_prefills[0];
     let second = long_prefills[1];
     assert_eq!(first.1, second.1);
     let long_seq = first.1;
+    let long_chunks: Vec<&BatchRecord> = long_prefills
+        .iter()
+        .map(|(index, _)| &records[*index])
+        .collect();
+    assert!(long_chunks.iter().all(|record| {
+        (1..=HM_MIXED_PREFILL_CHUNK_MAX).contains(&usize::from(record.slots[0].token_count))
+    }));
+    assert_eq!(
+        long_chunks
+            .iter()
+            .map(|record| usize::from(record.slots[0].token_count))
+            .sum::<usize>(),
+        1024
+    );
     let staged: usize = engine
         .staged
         .lock()
         .expect("staged")
         .iter()
-        .filter(|(_, tokens)| tokens.len() == 512)
+        .filter(|(_, tokens)| !tokens.is_empty() && tokens.len() != 4)
         .map(|(_, tokens)| tokens.len())
         .sum();
     assert_eq!(staged, 1024);
@@ -1589,6 +1740,8 @@ fn ffi_attach_prefix_skips_matched_prefix_and_isolates_user_scope() {
         set_seq_images: Some(mock_set_images),
         set_seq_sampling: Some(mock_sampling),
         attach_prefix: Some(mock_attach),
+        seed_drafts: None,
+        set_text_mode: None,
     };
     let backend = mock_backend(&engine, ext);
     let (dir, auths, scheduler) = scheduler_with_users(backend, &[7, 8]);
@@ -1753,6 +1906,8 @@ fn ffi_full_software_prefix_match_still_prefills_last_token() {
         set_seq_images: None,
         set_seq_sampling: None,
         attach_prefix: None,
+        seed_drafts: None,
+        set_text_mode: None,
     };
     let backend = mock_backend(&engine, ext);
     let (dir, auth, scheduler) = scheduler_for(backend);
@@ -1998,10 +2153,10 @@ fn ffi_eight_concurrent_decodes_interleave_with_long_prefill() {
             record
                 .slots
                 .iter()
-                .find(|slot| slot.kind == HM_STEP_KIND_PREFILL && record.token_ring_count == 512)
+                .find(|slot| slot.kind == HM_STEP_KIND_PREFILL && slot.token_count > 4)
                 .map(|slot| slot.seq_id)
         })
-        .expect("long prefill must be chunked at the concurrent cap");
+        .expect("long prefill must be latency-budgeted under load");
     let long_prefills: Vec<usize> = records
         .iter()
         .enumerate()
@@ -2013,17 +2168,24 @@ fn ffi_eight_concurrent_decodes_interleave_with_long_prefill() {
         })
         .map(|(index, _)| index)
         .collect();
-    assert_eq!(
-        long_prefills.len(),
-        8,
-        "4096 tokens must prefill as eight 512-token chunks under load"
+    assert!(
+        long_prefills.len() >= 8,
+        "4096 tokens must prefill as multiple budgeted chunks under load"
     );
-    assert!(long_prefills.iter().all(|&index| {
-        records[index]
+    let mut prefilled_total = 0usize;
+    for &index in &long_prefills {
+        let record = &records[index];
+        let prefill = record
             .slots
             .iter()
-            .all(|slot| slot.kind != HM_STEP_KIND_PREFILL || records[index].token_ring_count == 512)
-    }));
+            .find(|slot| slot.kind == HM_STEP_KIND_PREFILL)
+            .expect("prefill slot");
+        let chunk = usize::from(prefill.token_count);
+        assert!((1..=HM_MIXED_PREFILL_CHUNK_MAX).contains(&chunk));
+        assert_eq!(record.token_ring_count as usize, chunk);
+        prefilled_total += chunk;
+    }
+    assert_eq!(prefilled_total, 4096);
     for window in long_prefills.windows(2) {
         assert!(
             records[window[0] + 1..window[1]].iter().any(|record| {
@@ -2074,6 +2236,8 @@ fn ffi_1m_context_admission_and_chunked_prefill_math() {
         set_seq_images: Some(mock_set_images),
         set_seq_sampling: Some(mock_sampling),
         attach_prefix: None,
+        seed_drafts: None,
+        set_text_mode: None,
     };
     let backend = mock_backend(&engine, ext);
     let (dir, auth, scheduler) = scheduler_for(backend);
@@ -2246,7 +2410,7 @@ unsafe extern "C" fn multi_spec_step(
                 step_id: batch.step_id,
                 text: text.as_ptr(),
                 text_len: 1,
-                reserved: 0,
+                slot_index: idx as u32,
             };
             if unsafe { cb(cb_ctx, &ev) } != 0 {
                 engine.cb_errors.fetch_add(1, Ordering::SeqCst);
@@ -2264,7 +2428,7 @@ unsafe extern "C" fn multi_spec_step(
                     step_id: batch.step_id,
                     text: text.as_ptr(),
                     text_len: 1,
-                    reserved: 0,
+                    slot_index: idx as u32,
                 };
                 if unsafe { cb(cb_ctx, &ev) } != 0 {
                     engine.cb_errors.fetch_add(1, Ordering::SeqCst);
@@ -2355,6 +2519,8 @@ fn ffi_live_attach_prefix_ignores_software_match_for_short_prompt() {
         set_seq_images: Some(mock_set_images),
         set_seq_sampling: Some(mock_sampling),
         attach_prefix: Some(mock_attach),
+        seed_drafts: None,
+        set_text_mode: None,
     };
     let backend = mock_backend(&engine, ext);
     let (dir, auth, scheduler) = scheduler_for(backend);
@@ -2554,12 +2720,22 @@ fn ffi_mixed_batch_packs_prefill_decode_and_cancel_in_one_step() {
         }
         let chunk = usize::from(prefill.token_count);
         assert_eq!(prefill.token_offset, 0);
-        assert!((1..=DEFAULT_MIXED_PREFILL_CHUNK).contains(&chunk));
+        assert!((1..=HM_MIXED_PREFILL_CHUNK_MAX).contains(&chunk));
         let decode_count = record
             .slots
             .iter()
             .filter(|slot| slot.kind == HM_STEP_KIND_DECODE)
             .count();
+        if decode_count > 0 {
+            assert_eq!(
+                prefill.total_prompt_tokens, 0,
+                "mixed prefill cannot skip late layers"
+            );
+            assert_eq!(
+                prefill.late_flags, 0,
+                "mixed prefill cannot skip late layers"
+            );
+        }
         let cancel_count = record
             .slots
             .iter()
@@ -2612,9 +2788,9 @@ fn ffi_mixed_batch_packs_prefill_decode_and_cancel_in_one_step() {
                     .any(|slot| slot.kind == HM_STEP_KIND_CANCEL)
         })
         .expect("mixed prefill+decode step must piggyback the pending cancel");
-    let mixed_chunk = DEFAULT_MIXED_PREFILL_CHUNK;
+    let mixed_chunk = usize::from(mixed_cancel.slots[0].token_count);
     assert_eq!(mixed_cancel.slots[0].seq_id, long_seq);
-    assert_eq!(mixed_cancel.slots[0].token_count as usize, mixed_chunk);
+    assert!((1..=HM_MIXED_PREFILL_CHUNK_MAX).contains(&mixed_chunk));
     let mixed_decodes = mixed_cancel
         .slots
         .iter()
@@ -2645,33 +2821,29 @@ fn ffi_mixed_batch_packs_prefill_decode_and_cancel_in_one_step() {
                 .is_some_and(|slot| slot.kind == HM_STEP_KIND_PREFILL && slot.seq_id == long_seq)
         })
         .collect();
-    let mixed_chunks = 4096 / mixed_chunk;
-    assert_eq!(
-        long_prefills.len(),
-        mixed_chunks,
-        "4096 tokens must prefill as sixteen mixed 256-token chunks"
-    );
+    let mut expected_pos = 0usize;
     for (index, record) in long_prefills.iter().enumerate() {
         let slot = record.slots[0];
-        assert_eq!(slot.pos, (index * mixed_chunk) as u32);
-        assert_eq!(slot.token_count as usize, mixed_chunk);
+        let chunk = usize::from(slot.token_count);
+        assert!((1..=HM_MIXED_PREFILL_CHUNK_MAX).contains(&chunk));
+        assert_eq!(slot.pos, expected_pos as u32);
+        expected_pos += chunk;
+        let is_last = expected_pos == 4096;
         assert_eq!(slot.flags & HM_STEP_FLAG_FIRST_PREFILL != 0, index == 0);
-        assert_eq!(
-            slot.flags & HM_STEP_FLAG_LAST_CHUNK != 0,
-            index == mixed_chunks - 1
-        );
-        assert_eq!(
-            slot.flags & HM_STEP_FLAG_EMIT != 0,
-            index == mixed_chunks - 1
-        );
+        assert_eq!(slot.flags & HM_STEP_FLAG_LAST_CHUNK != 0, is_last);
+        assert_eq!(slot.flags & HM_STEP_FLAG_EMIT != 0, is_last);
         assert!(
             record
                 .ring_tokens
                 .iter()
-                .take(mixed_chunk)
+                .take(chunk)
                 .all(|&token| token == 9)
         );
     }
+    assert_eq!(
+        expected_pos, 4096,
+        "latency-budgeted mixed chunks must cover the whole prompt"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2725,6 +2897,16 @@ fn ffi_mixed_prefill_chunk_256_keeps_solo_prefill_at_full_4096() {
     assert_eq!(
         prefills[0].ring_tokens,
         vec![5u32; HM_PREFILL_RING_CHUNK_SOLO]
+    );
+    // Solo text prefill advertises its absolute prompt length and asks the
+    // engine to skip late layers (YCOS) for the final prompt chunk.
+    assert_eq!(
+        prefills[0].slots[0].total_prompt_tokens,
+        HM_PREFILL_RING_CHUNK_SOLO as u32
+    );
+    assert_eq!(
+        prefills[0].slots[0].late_flags,
+        HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2802,7 +2984,7 @@ fn ffi_sixteen_concurrent_decodes_complete_without_leaks() {
 
 #[test]
 fn ffi_default_batch_seqs_runs_32_concurrent_decodes_without_leaks() {
-    assert_eq!(DEFAULT_MAX_BATCH_SEQS, 32);
+    assert_eq!(DEFAULT_MAX_BATCH_SEQS, 64);
     let engine = BatchMockEngine::new(40).with_first_step_delay(Duration::from_millis(250));
     let backend = batch_backend_default(&engine, batch_ext(), false);
     let (dir, auth, scheduler) = scheduler_for(backend);
@@ -2944,6 +3126,570 @@ fn ffi_max_batch_seqs_runs_64_concurrent_decodes_without_leaks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn ffi_limits_cover_256_agents_and_batch_verify_cap() {
+    assert_eq!(HM_STEP_MAX_SLOTS, 256);
+    assert_eq!(DEFAULT_MAX_SEQS, 256);
+    assert_eq!(DEFAULT_MAX_BATCH_SEQS, 64);
+    assert_eq!(DEFAULT_SUFFIX_MAX_K, 128);
+    assert_eq!(MAX_SUFFIX_K, 512);
+    assert_eq!(MAX_VERIFY_TOKENS_PER_BATCH, 512);
+}
+
+#[test]
+fn ffi_session_park_restore_is_tenant_scoped_and_purged_on_revoke() {
+    let engine = BatchMockEngine::new(100);
+    let backend = batch_backend(&engine, batch_ext());
+    let (dir, auths, scheduler) = scheduler_with_users(backend, &[7, 8]);
+    let auth7 = auths[0].clone();
+    let auth8 = auths[1].clone();
+    let model_id = model_scope_id("halomesh-model");
+    let tok_hash = scheduler.config().tokenizer_fingerprint;
+    let session_id = [0xAB; 16];
+    let key7 = SessionKey::new(7, model_id, tok_hash, session_id);
+    let key8 = SessionKey::new(8, model_id, tok_hash, session_id);
+    let park = |key: SessionKey| SessionRequest {
+        key,
+        park_on_finish: true,
+    };
+
+    // Turn 1: user 7 parks seq 1 instead of cancelling its KV.
+    let sink1 = StringSink::default();
+    let result1 = scheduler
+        .submit_batch_with_session(
+            &auth7,
+            7,
+            "halomesh-model",
+            vec![1, 2, 3, 4],
+            2,
+            park(key7),
+            &sink1,
+        )
+        .expect("turn 1");
+    assert_eq!(result1.finish_reason, FinishReason::Length);
+    assert_eq!(result1.output_tokens, 2);
+    let records = engine.records();
+    let cancels_seq1 = records
+        .iter()
+        .flat_map(|record| record.slots.iter())
+        .filter(|slot| slot.kind == HM_STEP_KIND_CANCEL && slot.seq_id == 1)
+        .count();
+    assert_eq!(cancels_seq1, 0, "parked sequence must not be cancelled");
+
+    // Turn 2: matching continuation resumes seq 1 at pos 6 without FIRST_PREFILL.
+    let prompt2 = vec![1, 2, 3, 4, 1000, 1001, 9, 9];
+    let sink2 = StringSink::default();
+    let result2 = scheduler
+        .submit_batch_with_session(
+            &auth7,
+            7,
+            "halomesh-model",
+            prompt2.clone(),
+            2,
+            park(key7),
+            &sink2,
+        )
+        .expect("turn 2");
+    assert_eq!(result2.output_tokens, 2);
+    let records = engine.records();
+    let resumed = records
+        .iter()
+        .find(|record| {
+            record
+                .slots
+                .iter()
+                .any(|slot| slot.seq_id == 1 && slot.kind == HM_STEP_KIND_PREFILL && slot.pos == 6)
+        })
+        .expect("continuation must resume at parked position");
+    assert_eq!(resumed.slots[0].pos, 6);
+    assert_eq!(resumed.slots[0].token_count, 2);
+    assert_eq!(resumed.slots[0].flags & HM_STEP_FLAG_FIRST_PREFILL, 0);
+    assert_eq!(resumed.ring_tokens, vec![9, 9]);
+
+    // Turn 3: user 8 reuses the same session id bytes but must get a fresh seq.
+    let sink3 = StringSink::default();
+    let result3 = scheduler
+        .submit_batch_with_session(
+            &auth8,
+            8,
+            "halomesh-model",
+            vec![7, 7, 7, 7],
+            2,
+            park(key8),
+            &sink3,
+        )
+        .expect("turn 3");
+    assert_eq!(result3.output_tokens, 2);
+    let records = engine.records();
+    assert!(
+        records
+            .iter()
+            .flat_map(|record| record.slots.iter())
+            .any(|slot| slot.kind == HM_STEP_KIND_PREFILL
+                && slot.seq_id == 2
+                && slot.pos == 0
+                && slot.flags & HM_STEP_FLAG_FIRST_PREFILL != 0)
+    );
+    assert!(
+        !records
+            .iter()
+            .flat_map(|record| record.slots.iter())
+            .any(|slot| slot.kind == HM_STEP_KIND_CANCEL && slot.seq_id == 1),
+        "another tenant's session must never evict user 7's parked state"
+    );
+
+    // Revocation purge cancels user 7's parked engine sequence immediately.
+    let removed = scheduler.purge_user(7);
+    assert!(removed >= 1, "purge must remove parked/speculation state");
+    let records = engine.records();
+    assert!(
+        records
+            .iter()
+            .flat_map(|record| record.slots.iter())
+            .any(|slot| slot.kind == HM_STEP_KIND_CANCEL && slot.seq_id == 1),
+        "purged parked state must cancel its engine sequence"
+    );
+
+    // Turn 4: user 7's purged state cannot resume; a fresh seq 3 is prefilled.
+    let sink4 = StringSink::default();
+    let result4 = scheduler
+        .submit_batch_with_session(
+            &auth7,
+            7,
+            "halomesh-model",
+            vec![1, 2, 3, 4, 1000, 1001, 9, 9, 1002, 1003, 5],
+            2,
+            SessionRequest {
+                key: key7,
+                park_on_finish: false,
+            },
+            &sink4,
+        )
+        .expect("turn 4");
+    assert_eq!(result4.output_tokens, 2);
+    let records = engine.records();
+    let fresh = records
+        .iter()
+        .find(|record| record.slots[0].kind == HM_STEP_KIND_PREFILL && record.slots[0].seq_id == 3)
+        .expect("post-purge request must use a fresh sequence");
+    assert_eq!(fresh.slots[0].pos, 0);
+    assert_ne!(fresh.slots[0].flags & HM_STEP_FLAG_FIRST_PREFILL, 0);
+
+    // Turn 5: user 8's parked state survived user 7's purge and resumes.
+    let sink5 = StringSink::default();
+    let result5 = scheduler
+        .submit_batch_with_session(
+            &auth8,
+            8,
+            "halomesh-model",
+            vec![7, 7, 7, 7, 2000, 2001, 8],
+            2,
+            park(key8),
+            &sink5,
+        )
+        .expect("turn 5");
+    assert_eq!(result5.output_tokens, 2);
+    let records = engine.records();
+    let resumed8 = records
+        .iter()
+        .find(|record| {
+            record
+                .slots
+                .iter()
+                .any(|slot| slot.seq_id == 2 && slot.kind == HM_STEP_KIND_PREFILL && slot.pos == 6)
+        })
+        .expect("user 8 session must survive user 7 purge");
+    assert_eq!(resumed8.slots[0].flags & HM_STEP_FLAG_FIRST_PREFILL, 0);
+    assert_eq!(resumed8.ring_tokens, vec![8]);
+
+    // Turn 6: a prefix mismatch cancels the stale parked seq 2 and opens seq 4.
+    let sink6 = StringSink::default();
+    let result6 = scheduler
+        .submit_batch_with_session(
+            &auth8,
+            8,
+            "halomesh-model",
+            vec![5u32; 8],
+            2,
+            SessionRequest {
+                key: key8,
+                park_on_finish: false,
+            },
+            &sink6,
+        )
+        .expect("turn 6");
+    assert_eq!(result6.output_tokens, 2);
+    let records = engine.records();
+    assert!(
+        records
+            .iter()
+            .flat_map(|record| record.slots.iter())
+            .any(|slot| slot.kind == HM_STEP_KIND_CANCEL && slot.seq_id == 2)
+    );
+    assert!(records.iter().any(|record| {
+        record.slots[0].kind == HM_STEP_KIND_PREFILL && record.slots[0].seq_id == 4
+    }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi_seed_drafts_suffix_and_commit_steps() {
+    let engine = BatchMockEngine::new(100);
+    let backend = batch_backend_with(&engine, batch_ext_with_seed_drafts(), false, Some(16), None);
+    let config = SchedulerConfig {
+        suffix_max_k: 3,
+        ..SchedulerConfig::default()
+    };
+    let (dir, auths, scheduler) = scheduler_with_budget(backend, &[7], 512 * 1024 * 1024, config);
+    let auth = &auths[0];
+    let scope = SpecScope {
+        user_id: 7,
+        model_id: model_scope_id("halomesh-model"),
+        tokenizer_hash: scheduler.config().tokenizer_fingerprint,
+    };
+    {
+        let mut speculator = scheduler.speculator().lock().expect("speculator");
+        speculator.commit_tokens(scope, &[9, 9, 9, 9, 1000, 42, 43, 44]);
+    }
+    let sink = StringSink::default();
+    let result = scheduler
+        .submit_batch(
+            auth,
+            7,
+            "halomesh-model",
+            vec![9, 9, 9, 9],
+            3,
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &sink,
+        )
+        .expect("seeded request");
+    assert_eq!(result.finish_reason, FinishReason::Length);
+    assert_eq!(result.output_tokens, 3);
+
+    let seeds = engine.seeds();
+    assert!(
+        seeds.iter().any(|seed| {
+            seed.source == HM_DRAFT_SOURCE_SUFFIX
+                && seed.seq_id == 1
+                && seed.tokens == vec![42, 43, 44]
+        }),
+        "suffix speculator draft must reach hm_engine_seed_drafts: {seeds:?}"
+    );
+    // Emitted tokens were committed after each engine step.
+    let plan = scheduler
+        .speculator()
+        .lock()
+        .expect("speculator")
+        .query(scope, &[42, 43, 44, 9, 9, 9, 9, 1000])
+        .expect("step commits visible");
+    assert_eq!(plan.draft_tokens, vec![1001, 1002]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi_seed_drafts_prefers_dsml_template_over_suffix() {
+    let tokenizer = test_tokenizer();
+    let request: ChatRequest = serde_json::from_str(
+        r#"{"model":"halomesh-model","messages":[{"role":"user","content":"read a.rs"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]}"#,
+    )
+    .expect("request");
+    let plan = Arc::new(DsmlTemplatePlan::build(&request, &tokenizer).expect("template plan"));
+    let draft = plan
+        .drafts()
+        .iter()
+        .find(|draft| draft.marker_tokens.len() > 1)
+        .expect("multi-token marker");
+    let marker = draft.marker_tokens.clone();
+    let expected = draft.draft_tokens.clone();
+    let prompt = marker[..marker.len() - 1].to_vec();
+    let marker_last = *marker.last().expect("marker tail");
+
+    // Pre-seed a suffix that also matches the marker; the template must win.
+    let engine = BatchMockEngine::new(100).with_emit_tokens(vec![marker_last, 999_999]);
+    let backend = batch_backend_with(&engine, batch_ext_with_seed_drafts(), false, Some(16), None);
+    let (dir, auths, scheduler) =
+        scheduler_with_budget(backend, &[7], 512 * 1024 * 1024, SchedulerConfig::default());
+    let scope = SpecScope {
+        user_id: 7,
+        model_id: model_scope_id("halomesh-model"),
+        tokenizer_hash: scheduler.config().tokenizer_fingerprint,
+    };
+    let mut preseed = marker.clone();
+    preseed.extend([555, 556]);
+    scheduler
+        .speculator()
+        .lock()
+        .expect("speculator")
+        .commit_tokens(scope, &preseed);
+
+    let (sink, rx) = submit_async_request(&scheduler, &auths[0], 7, prompt, 2, None, Some(plan));
+    let result = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("template request completion")
+        .expect("template request");
+    assert_eq!(result.output_tokens, 2);
+    assert_eq!(sink.tokens.load(Ordering::Relaxed), 2);
+
+    let seeds = engine.seeds();
+    assert_eq!(
+        seeds.len(),
+        1,
+        "only the first decode step seeds: {seeds:?}"
+    );
+    assert_eq!(seeds[0].seq_id, 1);
+    assert_eq!(seeds[0].source, HM_DRAFT_SOURCE_TEMPLATE);
+    assert_eq!(seeds[0].tokens, expected);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn decode_step_with_slots(engine: &BatchMockEngine, slots: usize) -> Option<BatchRecord> {
+    engine.records().into_iter().find(|record| {
+        record.slots.len() == slots
+            && record
+                .slots
+                .iter()
+                .all(|slot| slot.kind == HM_STEP_KIND_DECODE)
+    })
+}
+
+#[test]
+fn ffi_decode_slots_group_shared_prefix_cohorts() {
+    let engine = BatchMockEngine::new(10).with_first_step_delay(Duration::from_millis(200));
+    let backend = batch_backend_opts(&engine, batch_ext(), false, 16);
+    let (dir, auth, scheduler) = scheduler_for(backend);
+    let common_a: Vec<u32> = (1..=128).collect();
+    let common_b: Vec<u32> = (1001..=1128).collect();
+    let prompt_a1 = common_a.clone();
+    let mut prompt_a2 = common_a.clone();
+    prompt_a2.push(501);
+    let prompt_b1 = common_b.clone();
+    let mut prompt_b2 = common_b.clone();
+    prompt_b2.push(502);
+
+    let (_sink_a1, rx_a1) = submit_async_request(&scheduler, &auth, 7, prompt_a1, 12, None, None);
+    engine.wait_for_steps(1);
+    let (_sink_b1, rx_b1) = submit_async_request(&scheduler, &auth, 7, prompt_b1, 12, None, None);
+    let (_sink_a2, rx_a2) = submit_async_request(&scheduler, &auth, 7, prompt_a2, 12, None, None);
+    let (_sink_b2, rx_b2) = submit_async_request(&scheduler, &auth, 7, prompt_b2, 12, None, None);
+    for rx in [rx_a1, rx_b1, rx_a2, rx_b2] {
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("cohort request completion")
+            .expect("cohort request");
+    }
+    let record = decode_step_with_slots(&engine, 4).expect("four-sequence decode step");
+    let order: Vec<u32> = record.slots.iter().map(|slot| slot.seq_id).collect();
+    // Admission order A1, B1, A2, B2; same-prefix cohorts become contiguous.
+    assert_ne!(order, vec![1, 2, 3, 4], "cohorts must be reordered");
+    let pos1 = order.iter().position(|&id| id == 1).expect("seq 1");
+    let pos2 = order.iter().position(|&id| id == 2).expect("seq 2");
+    let pos3 = order.iter().position(|&id| id == 3).expect("seq 3");
+    let pos4 = order.iter().position(|&id| id == 4).expect("seq 4");
+    assert_eq!(
+        pos1.abs_diff(pos3),
+        1,
+        "cohort A must be contiguous: {order:?}"
+    );
+    assert_eq!(
+        pos2.abs_diff(pos4),
+        1,
+        "cohort B must be contiguous: {order:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi_decode_slots_never_mix_tenants_in_one_cohort() {
+    let engine = BatchMockEngine::new(10).with_first_step_delay(Duration::from_millis(200));
+    let backend = batch_backend_opts(&engine, batch_ext(), false, 16);
+    let (dir, auths, scheduler) = scheduler_with_users(backend, &[7, 8]);
+    let prompt: Vec<u32> = (1..=128).collect();
+    let (_s1, rx1) = submit_async_request(&scheduler, &auths[0], 7, prompt.clone(), 12, None, None);
+    engine.wait_for_steps(1);
+    let (_s2, rx2) = submit_async_request(&scheduler, &auths[1], 8, prompt.clone(), 12, None, None);
+    let (_s3, rx3) = submit_async_request(&scheduler, &auths[0], 7, prompt, 12, None, None);
+    for rx in [rx1, rx2, rx3] {
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("tenant cohort completion")
+            .expect("tenant cohort request");
+    }
+    let record = decode_step_with_slots(&engine, 3).expect("three-sequence decode step");
+    let order: Vec<u32> = record.slots.iter().map(|slot| slot.seq_id).collect();
+    let pos1 = order.iter().position(|&id| id == 1).expect("seq 1");
+    let pos2 = order.iter().position(|&id| id == 2).expect("seq 2");
+    let pos3 = order.iter().position(|&id| id == 3).expect("seq 3");
+    assert_eq!(
+        pos1.abs_diff(pos3),
+        1,
+        "same-tenant shared-prefix sequences stay adjacent: {order:?}"
+    );
+    assert!(
+        pos2 == 0 || pos2 == 2,
+        "other tenant must not sit inside the cohort: {order:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi_256_agents_share_one_decode_step() {
+    let engine = BatchMockEngine::new(270).with_first_step_delay(Duration::from_millis(400));
+    let backend = batch_backend_opts(&engine, batch_ext(), false, 256);
+    let (dir, auths, scheduler) = scheduler_with_budget(
+        backend,
+        &[7],
+        2 * 1024 * 1024 * 1024,
+        SchedulerConfig::default(),
+    );
+    let auth = auths[0].clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let barrier = Arc::new(std::sync::Barrier::new(256));
+    let mut handles = Vec::new();
+    for _ in 0..256 {
+        let scheduler = scheduler.clone();
+        let auth = auth.clone();
+        let barrier = barrier.clone();
+        let tx = tx.clone();
+        handles.push(std::thread::spawn(move || {
+            let sink = StringSink::default();
+            barrier.wait();
+            let result = scheduler.submit_batch(
+                &auth,
+                7,
+                "halomesh-model",
+                vec![1, 2, 3, 4],
+                270,
+                false,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &sink,
+            );
+            let tokens = sink.tokens.load(Ordering::Relaxed);
+            let _ = tx.send((result, tokens));
+        }));
+    }
+    drop(tx);
+    for _ in 0..256 {
+        let (result, tokens) = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("256-agent decode must not deadlock");
+        let result = result.expect("256-agent decode must succeed");
+        assert_eq!(result.finish_reason, FinishReason::Stop);
+        assert_eq!(result.output_tokens, 270);
+        assert_eq!(tokens, 270);
+    }
+    for handle in handles {
+        handle.join().expect("join");
+    }
+    assert_eq!(
+        engine.max_batch_n_slots.load(Ordering::Relaxed),
+        256,
+        "all 256 agents must share one decode step"
+    );
+    assert_eq!(scheduler.running(), 0, "no sequence lease leaked");
+    let cancels = engine
+        .records()
+        .iter()
+        .flat_map(|record| record.slots.iter())
+        .filter(|slot| slot.kind == HM_STEP_KIND_CANCEL)
+        .count();
+    assert_eq!(cancels, 256, "every finished sequence must release its KV");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+static TEXT_MODE: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "C" fn mock_set_text_mode(_ctx: *mut c_void, mode: u32) -> i32 {
+    TEXT_MODE.store(mode, Ordering::Relaxed);
+    0
+}
+
+#[tokio::test]
+async fn http_streams_engine_token_ids_through_incremental_detokenizer() {
+    let dir = temp_dir("token-id-http");
+    let keys =
+        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
+    let user = keys.add_key(Some(52), true, false).expect("user key");
+    let raw_key = user.raw_key.clone();
+    let expected = "Hello world";
+    let ids = test_tokenizer().encode(expected).expect("encode");
+    assert!(ids.len() > 1);
+    let last = ids.len() - 1;
+    let script: Vec<ScriptedToken> = ids
+        .iter()
+        .enumerate()
+        .map(|(index, &token_id)| ScriptedToken {
+            token_id,
+            text: "",
+            flags: if index == last { 2 } else { 0 },
+        })
+        .collect();
+    let engine = MockEngine::new(script, None, 0);
+    TEXT_MODE.store(0, Ordering::Relaxed);
+    let ext = FfiExtensions {
+        stage_prefill_tokens: Some(mock_stage),
+        set_seq_images: None,
+        set_seq_sampling: None,
+        attach_prefix: Some(mock_attach),
+        seed_drafts: None,
+        set_text_mode: Some(mock_set_text_mode),
+    };
+    let ctx = &engine as *const MockEngine as *mut c_void;
+    // SAFETY: `engine` outlives the backend within this test; mock callbacks
+    // never unwind and only touch `MockEngine` fields.
+    let backend: Arc<dyn Backend> = Arc::new(
+        unsafe { FfiBackend::new(ctx, mock_step) }
+            .with_extensions(ext)
+            .with_text_mode(true),
+    );
+    assert!(
+        !backend.emits_token_text(),
+        "token-id mode must disable engine text"
+    );
+    let state = common::make_state(
+        keys,
+        backend,
+        Arc::new(UnavailableArmor),
+        Arc::new(UnavailableAudio),
+        AppConfig::default(),
+    );
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let body = r#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":8}"#;
+    let (status, _, response) = post_chat(addr, &raw_key, body).await;
+    assert_eq!(status, 200);
+    assert_eq!(TEXT_MODE.load(Ordering::Relaxed), 1);
+    let mut content = String::new();
+    for line in response.lines() {
+        let Some(rest) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if rest == "[DONE]" {
+            continue;
+        }
+        let json: serde_json::Value = serde_json::from_str(rest).expect("sse json");
+        for field in ["content", "reasoning_content"] {
+            if let Some(text) = json["choices"][0]["delta"][field].as_str() {
+                content.push_str(text);
+            }
+        }
+    }
+    assert_eq!(
+        content, expected,
+        "API-side detokenizer must match tokenizer decode"
+    );
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 async fn post_chat(addr: std::net::SocketAddr, bearer: &str, body: &str) -> (u16, String, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
@@ -3028,6 +3774,8 @@ async fn http_reports_live_prefix_cache_ground_truth_cached_tokens() {
         set_seq_images: None,
         set_seq_sampling: None,
         attach_prefix: Some(mock_attach),
+        seed_drafts: None,
+        set_text_mode: None,
     };
     let backend = mock_backend(&engine, ext);
     assert!(backend.uses_live_prefix_cache());

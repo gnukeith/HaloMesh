@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use halomesh_control_plane::ffi::{
     Backend, DispatchTicket, FfiBackend, FinishReason, HM_ENGINE_ABI_VERSION, HM_KV_PAGE_BYTES,
-    HM_KV_PAGE_SLOTS, HmStepBatch, HmStepSlot, HmTokenCb, HmTokenEvent, MockBackend, PipeSink,
-    StringSink, TokenPipe,
+    HM_KV_PAGE_SLOTS, HmStepBatch, HmStepSlot, HmTokenCb, HmTokenEvent, MockBackend, RingSink,
+    StringSink, TOKEN_RING_CAP, TokenRing,
 };
 use halomesh_control_plane::keys::{KeyError, KeyStore};
 use halomesh_control_plane::prefix::{MemoryBudget, PrefixCache, PrefixError};
@@ -216,7 +216,7 @@ unsafe extern "C" fn fake_step(
         step_id: batch.step_id,
         text: text.as_ptr(),
         text_len: text.len() as u32,
-        reserved: 0,
+        slot_index: 0,
     };
     // SAFETY: callback pointer and context came from the caller.
     if unsafe { cb(cb_ctx, &event) } != 0 {
@@ -226,32 +226,54 @@ unsafe extern "C" fn fake_step(
 }
 
 #[test]
-fn ffi_abi_v2_layout_and_streaming_callback() {
+fn ffi_abi_v3_layout_and_streaming_callback() {
     assert_eq!(std::mem::size_of::<HmStepSlot>(), 48);
     assert_eq!(std::mem::offset_of!(HmStepSlot, new_pages), 24);
-    assert_eq!(std::mem::size_of::<HmStepBatch>(), 3576);
+    assert_eq!(std::mem::offset_of!(HmStepSlot, total_prompt_tokens), 40);
+    assert_eq!(std::mem::offset_of!(HmStepSlot, late_flags), 44);
+    assert_eq!(std::mem::size_of::<HmStepBatch>(), 13560);
     assert_eq!(std::mem::offset_of!(HmStepBatch, reserved0), 20);
     assert_eq!(std::mem::offset_of!(HmStepBatch, kv_generation), 24);
     assert_eq!(std::mem::offset_of!(HmStepBatch, slots), 248);
     let batch = HmStepBatch::empty(1);
     assert_eq!(batch.reserved0, 0);
-    assert_eq!(std::mem::offset_of!(HmStepBatch, inline_tokens), 3320);
+    assert_eq!(std::mem::offset_of!(HmStepBatch, inline_tokens), 12536);
     assert_eq!(std::mem::size_of::<HmTokenEvent>(), 40);
+    assert_eq!(std::mem::offset_of!(HmTokenEvent, slot_index), 36);
     assert!(HM_KV_PAGE_SLOTS as u64 * HM_KV_PAGE_BYTES as u64 <= 4u64 * 1024 * 1024 * 1024);
 
-    let pipe = TokenPipe::new();
-    let mut receiver = pipe.take_receiver().expect("receiver");
-    assert!(receiver.try_recv().is_err());
-    let pipe_sink = PipeSink {
-        pipe: pipe.clone(),
+    let ring = TokenRing::with_text(true);
+    let sink = RingSink {
+        ring: ring.clone(),
         seq_id: 1,
     };
     assert!(halomesh_control_plane::ffi::TokenSink::emit(
-        &pipe_sink, 4, "abc", 0, 0
+        &sink, 4, "abc", 0, 0
     ));
-    let frame = receiver.try_recv().expect("frame");
-    assert_eq!(frame.text(), "abc");
-    assert_eq!(frame.token_id, 4);
+    halomesh_control_plane::ffi::TokenSink::flush(&sink);
+    let mut entries = Vec::new();
+    assert_eq!(ring.drain_entries(&mut entries), 1);
+    assert_eq!(entries[0].slot.token_id, 4);
+    assert_eq!(entries[0].text, "abc");
+
+    // Overflow fails closed without blocking; order is preserved on drain.
+    let small = TokenRing::new();
+    for index in 0..(TOKEN_RING_CAP as u32 + 1) {
+        let _ = small.push_slot(halomesh_control_plane::ffi::TokenSlot {
+            seq_id: 9,
+            token_id: index,
+            index,
+            flags: 0,
+        });
+    }
+    assert!(small.overflow.load(Ordering::Acquire));
+    let mut drained = Vec::new();
+    assert_eq!(small.drain(&mut drained), TOKEN_RING_CAP);
+    assert_eq!(drained[0].token_id, 0);
+    assert_eq!(
+        drained[TOKEN_RING_CAP - 1].token_id,
+        TOKEN_RING_CAP as u32 - 1
+    );
 
     let dir = temp_dir("ffi-real");
     let keys =
@@ -377,5 +399,27 @@ fn key_epoch_advances_on_credential_mutations() {
     assert!(keys.revoke(created.info.id).expect("revoke"));
     let after_revoke = keys.epoch();
     assert!(after_revoke > after_add);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn revoke_with_user_status_reports_remaining_active_keys() {
+    let dir = temp_dir("revoke-status");
+    let keys = KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys");
+    let first = keys.add_key(Some(92), false, false).expect("first key");
+    let second = keys.add_key(Some(92), false, false).expect("second key");
+    assert_eq!(
+        keys.revoke_with_user_status(first.info.id).expect("revoke"),
+        Some((92, true))
+    );
+    assert_eq!(
+        keys.revoke_with_user_status(second.info.id)
+            .expect("revoke"),
+        Some((92, false))
+    );
+    assert_eq!(
+        keys.revoke_with_user_status(u64::MAX).expect("missing"),
+        None
+    );
     let _ = fs::remove_dir_all(&dir);
 }

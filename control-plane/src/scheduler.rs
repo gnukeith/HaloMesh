@@ -10,28 +10,34 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::ffi::{
-    Backend, BackendError, BatchRequest, BatchResult, DispatchTicket, ImageRecord, PrefixAttach,
-    SamplingParams, TokenSink,
+    Backend, BackendCompletion, BackendCompletionFn, BackendError, BatchRequest, BatchResult,
+    DispatchTicket, ImageRecord, PrefixAttach, SamplingParams, TokenSink,
 };
 use crate::keys::{AuthContext, KeyStore};
 use crate::prefix::{
     ACTIVE_WINDOW_RING_BYTES, BudgetError, COMPRESSOR_STATE_BYTES, MemoryBudget, POOL_ENGRAM,
     POOL_KV,
 };
-use crate::speculation::SuffixSpeculator;
+use crate::session::SessionRequest;
+use crate::speculation::{SpecConfig, SuffixSpeculator};
+use crate::template::DsmlTemplatePlan;
 
 /// Per-active-sequence resident state (sliding-window ring + compressor state).
 pub const ACTIVE_SEQ_STATE_BYTES: u64 = ACTIVE_WINDOW_RING_BYTES + COMPRESSOR_STATE_BYTES;
 pub const DRR_QUANTUM_TOKENS: u32 = 256;
 /// ABI `hm_step_slot_t::token_count` for verify slots is at most 8.
 pub const MAX_VERIFY_TOKENS_PER_SLOT: u32 = 8;
+pub const MAX_VERIFY_TOKENS_PER_BATCH: u32 = 512;
 pub const MAX_SPEC_K: u32 = MAX_VERIFY_TOKENS_PER_SLOT;
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 1_048_576;
+pub const DEFAULT_MAX_SEQS: u32 = 256;
+pub const DEFAULT_SUFFIX_MAX_K: u32 = 128;
+pub const MAX_SUFFIX_K: u32 = 512;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerConfig {
@@ -40,16 +46,18 @@ pub struct SchedulerConfig {
     pub prefill_chunk_cap: u32,
     pub max_context_tokens: usize,
     pub tokenizer_fingerprint: [u8; 32],
+    pub suffix_max_k: u32,
 }
 
 impl Default for SchedulerConfig {
     fn default() -> Self {
         Self {
-            max_seqs: 64,
+            max_seqs: DEFAULT_MAX_SEQS,
             max_batch_tokens: 8192,
-            prefill_chunk_cap: 2048,
+            prefill_chunk_cap: 512,
             max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
             tokenizer_fingerprint: [0; 32],
+            suffix_max_k: DEFAULT_SUFFIX_MAX_K,
         }
     }
 }
@@ -104,6 +112,12 @@ pub struct BurstGuard<'a> {
     gate: &'a FabricGate,
 }
 
+/// One engine step's short-lived GPU-decode lease. Released between steps so
+/// Tool Armor bursts get a clean pause boundary instead of timing out.
+pub struct StepGuard<'a> {
+    gate: &'a FabricGate,
+}
+
 impl FabricGate {
     pub fn new() -> Self {
         Self {
@@ -134,6 +148,36 @@ impl FabricGate {
         Some(BurstGuard { gate: self })
     }
 
+    /// Acquire the fabric for a single engine step. Waiting bursts are handed
+    /// the fabric at the next step boundary.
+    pub fn begin_step(&self) -> StepGuard<'_> {
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            if state.burst_active {
+                state = match self.cv.wait(state) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                continue;
+            }
+            if state.burst_waiting > 0 {
+                if state.decode_active == 0 {
+                    self.cv.notify_all();
+                }
+                state = match self.cv.wait(state) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                continue;
+            }
+            state.decode_active = state.decode_active.saturating_add(1);
+            return StepGuard { gate: self };
+        }
+    }
+
     /// Wait for a quiet GPU window within `timeout`, then take a burst lease.
     /// A waiting burst blocks new decodes so continuous load cannot starve Armor.
     pub fn acquire_burst_timeout(&self, timeout: Duration) -> Option<BurstGuard<'_>> {
@@ -152,6 +196,7 @@ impl FabricGate {
             let now = Instant::now();
             if now >= deadline {
                 state.burst_waiting = state.burst_waiting.saturating_sub(1);
+                self.cv.notify_all();
                 return None;
             }
             state = match self.cv.wait_timeout(state, deadline - now) {
@@ -195,6 +240,17 @@ impl Drop for DecodeGuard<'_> {
             state.decode_active = state.decode_active.saturating_sub(1);
             self.gate.cv.notify_all();
         }
+    }
+}
+
+impl Drop for StepGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = match self.gate.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.decode_active = state.decode_active.saturating_sub(1);
+        self.gate.cv.notify_all();
     }
 }
 
@@ -370,10 +426,11 @@ impl DrrPlanner {
         }
         let mut verify_allocated: HashMap<u32, u32> = HashMap::new();
         let mut verify_left: HashMap<u32, u32> = verify_desired.clone();
-        while rows_left > 0 {
+        let mut verify_batch_left = MAX_VERIFY_TOKENS_PER_BATCH;
+        while rows_left > 0 && verify_batch_left > 0 {
             let mut progressed = false;
             for &user in &rotating {
-                if rows_left == 0 {
+                if rows_left == 0 || verify_batch_left == 0 {
                     break;
                 }
                 let remaining = verify_left.entry(user).or_insert(0);
@@ -382,6 +439,7 @@ impl DrrPlanner {
                 }
                 *remaining -= 1;
                 rows_left -= 1;
+                verify_batch_left -= 1;
                 *verify_allocated.entry(user).or_insert(0) += 1;
                 entries.get_mut(&user).expect("entry").decode_rows += 1;
                 progressed = true;
@@ -465,45 +523,120 @@ impl DrrPlanner {
     }
 }
 
-/// RAII guard releasing reserved budget bytes on normal return or unwind.
-struct BudgetLease {
+/// Shared admission reservation released when a request completes, fails, or
+/// its parked session is evicted/revoked.
+pub struct AdmissionLease {
+    running: Arc<Mutex<u32>>,
     budget: Arc<Mutex<MemoryBudget>>,
-    pool: u32,
-    delta: u64,
+    kv_bytes: Mutex<Option<u64>>,
+    running_held: AtomicBool,
 }
 
-impl Drop for BudgetLease {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.budget.lock() {
-            let _ = guard.release(self.pool, self.delta);
+impl fmt::Debug for AdmissionLease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AdmissionLease")
+            .field("running_held", &self.running_held.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+impl AdmissionLease {
+    pub(crate) fn new(running: Arc<Mutex<u32>>, budget: Arc<Mutex<MemoryBudget>>) -> Self {
+        Self {
+            running,
+            budget,
+            kv_bytes: Mutex::new(None),
+            running_held: AtomicBool::new(true),
+        }
+    }
+
+    pub(crate) fn reserve_kv(&self, delta: u64) -> Result<(), BudgetError> {
+        let mut budget = self
+            .budget
+            .lock()
+            .map_err(|_| BudgetError::BrokenInvariant)?;
+        budget.try_reserve(POOL_KV, delta)?;
+        *self
+            .kv_bytes
+            .lock()
+            .map_err(|_| BudgetError::BrokenInvariant)? = Some(delta);
+        Ok(())
+    }
+
+    /// Release both the sequence slot and reserved KV bytes exactly once.
+    pub fn release(&self) {
+        if self.running_held.swap(false, Ordering::AcqRel)
+            && let Ok(mut guard) = self.running.lock()
+        {
+            *guard = guard.saturating_sub(1);
+        }
+        let bytes = self.kv_bytes.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(bytes) = bytes
+            && let Ok(mut budget) = self.budget.lock()
+        {
+            let _ = budget.release(POOL_KV, bytes);
         }
     }
 }
 
-/// RAII guard releasing admitted sequence slots on normal return or unwind.
-struct SeqLease<'a> {
-    running: &'a Mutex<u32>,
-    count: u32,
-}
-
-impl Drop for SeqLease<'_> {
+impl Drop for AdmissionLease {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.running.lock() {
-            *guard = guard.saturating_sub(self.count);
-        }
+        self.release();
     }
 }
+
+/// Synchronous submission wrapper: erases the sink lifetime while the caller
+/// blocks until the completion callback runs (no backend call outlives it).
+pub(crate) struct BlockingSink {
+    ptr: *const (dyn TokenSink + 'static),
+}
+
+// SAFETY: `TokenSink: Send + Sync`; the referenced sink stays alive because
+// `Scheduler::submit_batch_with_images` blocks until completion.
+unsafe impl Send for BlockingSink {}
+unsafe impl Sync for BlockingSink {}
+
+impl BlockingSink {
+    pub(crate) fn new(sink: &dyn TokenSink) -> Arc<Self> {
+        // SAFETY: the blocking wrapper keeps the caller's sink alive until the
+        // completion closure has fired; see `BlockingSink` invariant.
+        let raw = unsafe {
+            std::mem::transmute::<*const (dyn TokenSink + '_), *const (dyn TokenSink + 'static)>(
+                sink as *const dyn TokenSink,
+            )
+        };
+        Arc::new(Self { ptr: raw })
+    }
+
+    pub(crate) fn inner(&self) -> &dyn TokenSink {
+        // SAFETY: `BlockingSink::new` documents the blocking lifetime invariant.
+        unsafe { &*self.ptr }
+    }
+}
+
+impl TokenSink for BlockingSink {
+    fn emit(&self, token_id: u32, text: &str, index: u32, flags: u32) -> bool {
+        self.inner().emit(token_id, text, index, flags)
+    }
+
+    fn flush(&self) {
+        self.inner().flush();
+    }
+}
+
+pub type SchedulerCompletion =
+    Box<dyn FnOnce(Result<BatchResult, SchedulerError>) + Send + 'static>;
 
 pub struct Scheduler {
     keys: Arc<KeyStore>,
     budget: Arc<Mutex<MemoryBudget>>,
     backend: Arc<dyn Backend>,
     config: SchedulerConfig,
-    running: Mutex<u32>,
+    running: Arc<Mutex<u32>>,
     dispatch_gate_lock: Mutex<()>,
-    fabric_gate: FabricGate,
+    fabric_gate: Arc<FabricGate>,
     planner: Mutex<DrrPlanner>,
-    speculator: Mutex<SuffixSpeculator>,
+    speculator: Arc<Mutex<SuffixSpeculator>>,
 }
 
 impl Scheduler {
@@ -513,16 +646,24 @@ impl Scheduler {
         backend: Arc<dyn Backend>,
         config: SchedulerConfig,
     ) -> Self {
+        let fabric_gate = backend
+            .fabric_gate()
+            .unwrap_or_else(|| Arc::new(FabricGate::new()));
+        let speculator = Arc::new(Mutex::new(SuffixSpeculator::new(SpecConfig {
+            max_spec: config.suffix_max_k.clamp(1, MAX_SUFFIX_K) as usize,
+            ..SpecConfig::default()
+        })));
+        backend.attach_speculator(speculator.clone());
         Self {
             keys,
             budget,
             backend,
             config,
-            running: Mutex::new(0),
+            running: Arc::new(Mutex::new(0)),
             dispatch_gate_lock: Mutex::new(()),
-            fabric_gate: FabricGate::new(),
+            fabric_gate,
             planner: Mutex::new(DrrPlanner::new(DRR_QUANTUM_TOKENS)),
-            speculator: Mutex::new(SuffixSpeculator::new(Default::default())),
+            speculator,
         }
     }
 
@@ -546,12 +687,25 @@ impl Scheduler {
         self.backend.uses_live_prefix_cache()
     }
 
+    pub fn backend_emits_text(&self) -> bool {
+        self.backend.emits_token_text()
+    }
+
     pub fn fabric_gate(&self) -> &FabricGate {
-        &self.fabric_gate
+        self.fabric_gate.as_ref()
     }
 
     pub fn speculator(&self) -> &Mutex<SuffixSpeculator> {
-        &self.speculator
+        self.speculator.as_ref()
+    }
+
+    /// Purge every speculation store and parked session owned by `user_id`.
+    pub fn purge_user(&self, user_id: u32) -> usize {
+        let removed = match self.speculator.lock() {
+            Ok(mut speculator) => speculator.purge_user(user_id),
+            Err(poisoned) => poisoned.into_inner().purge_user(user_id),
+        };
+        removed.saturating_add(self.backend.purge_sessions(user_id))
     }
 
     pub fn plan_ragged_batch(&self, work: &[PendingUserWork]) -> Vec<PlanEntry> {
@@ -654,6 +808,88 @@ impl Scheduler {
         images: Vec<ImageRecord>,
         sink: &dyn TokenSink,
     ) -> Result<BatchResult, SchedulerError> {
+        let sink = BlockingSink::new(sink);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.submit_async_with_images(
+            auth,
+            seq_owner,
+            model,
+            input_tokens,
+            max_tokens,
+            sampling,
+            armor_enabled,
+            prefix,
+            seed,
+            cancel,
+            images,
+            None,
+            None,
+            sink,
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        )?;
+        rx.recv()
+            .unwrap_or(Err(SchedulerError::Backend(BackendError::Unavailable)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_batch_with_session(
+        &self,
+        auth: &AuthContext,
+        seq_owner: u32,
+        model: &str,
+        input_tokens: Vec<u32>,
+        max_tokens: u32,
+        session: SessionRequest,
+        sink: &dyn TokenSink,
+    ) -> Result<BatchResult, SchedulerError> {
+        let sink = BlockingSink::new(sink);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.submit_async_with_images(
+            auth,
+            seq_owner,
+            model,
+            input_tokens,
+            max_tokens,
+            SamplingParams::default(),
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Vec::new(),
+            Some(session),
+            None,
+            sink,
+            Box::new(move |result| {
+                let _ = tx.send(result);
+            }),
+        )?;
+        rx.recv()
+            .unwrap_or(Err(SchedulerError::Backend(BackendError::Unavailable)))
+    }
+
+    /// Non-blocking admission + dispatch. Leases stay owned by the completion
+    /// path (or the worker's parked-session table) and release exactly once.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_async_with_images(
+        &self,
+        auth: &AuthContext,
+        seq_owner: u32,
+        model: &str,
+        input_tokens: Vec<u32>,
+        max_tokens: u32,
+        sampling: SamplingParams,
+        armor_enabled: bool,
+        prefix: Option<PrefixAttach>,
+        seed: Option<u64>,
+        cancel: Arc<AtomicBool>,
+        images: Vec<ImageRecord>,
+        session: Option<SessionRequest>,
+        template: Option<Arc<DsmlTemplatePlan>>,
+        sink: Arc<dyn TokenSink>,
+        on_complete: SchedulerCompletion,
+    ) -> Result<(), SchedulerError> {
         if input_tokens.is_empty() || max_tokens == 0 {
             return Err(SchedulerError::Invalid);
         }
@@ -666,7 +902,7 @@ impl Scheduler {
         if total_tokens > self.config.max_context_tokens {
             return Err(SchedulerError::ContextExceeded);
         }
-        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) {
             return Err(SchedulerError::Backend(BackendError::Cancelled));
         }
         let pending_u32 = u32::try_from(input_tokens.len()).map_err(|_| SchedulerError::Invalid)?;
@@ -674,8 +910,6 @@ impl Scheduler {
             return Err(SchedulerError::KeyRevoked);
         }
         let epoch = self.keys.epoch();
-        // Reserve mandatory decode rows and this request's prefill chunk via the
-        // verified DRR admission planner before touching state.
         let running_before = self.running();
         let planned = self.plan_ragged_batch(&[PendingUserWork {
             user_id: seq_owner,
@@ -693,10 +927,10 @@ impl Scheduler {
             return Err(SchedulerError::Capacity);
         }
         let running_after = self.admit_sequences(1)?;
-        let _seq_lease = SeqLease {
-            running: &self.running,
-            count: 1,
-        };
+        let lease = Arc::new(AdmissionLease::new(
+            self.running.clone(),
+            self.budget.clone(),
+        ));
         let decode_reserved = running_after.saturating_sub(1);
         let chunk = self
             .choose_prefill_chunk(pending_u32, decode_reserved)
@@ -704,31 +938,18 @@ impl Scheduler {
         if chunk == 0 {
             return Err(SchedulerError::Capacity);
         }
-        let delta = ACTIVE_SEQ_STATE_BYTES;
-        {
-            let mut budget = self.budget.lock().map_err(|_| SchedulerError::Invalid)?;
-            budget
-                .try_reserve(POOL_KV, delta)
-                .map_err(SchedulerError::Budget)?;
-        }
-        let _budget_lease = BudgetLease {
-            budget: self.budget.clone(),
-            pool: POOL_KV,
-            delta,
-        };
-        let _decode_guard = self
-            .fabric_gate
-            .try_enter_decode()
-            .ok_or(SchedulerError::FabricBusy)?;
-        let scope_hash = crate::ffi::prefix_scope_hash(
-            seq_owner,
-            crate::ffi::model_scope_id(model),
-            &self.config.tokenizer_fingerprint,
-        );
+        lease
+            .reserve_kv(ACTIVE_SEQ_STATE_BYTES)
+            .map_err(SchedulerError::Budget)?;
+        let model_id = crate::ffi::model_scope_id(model);
+        let scope_hash =
+            crate::ffi::prefix_scope_hash(seq_owner, model_id, &self.config.tokenizer_fingerprint);
         let request = BatchRequest {
             user_id: seq_owner,
             scope_hash,
             model: model.to_owned(),
+            model_id,
+            tokenizer_hash: self.config.tokenizer_fingerprint,
             input_tokens,
             max_tokens,
             sampling,
@@ -738,6 +959,8 @@ impl Scheduler {
             cancel,
             prefill_chunk: chunk,
             images,
+            session,
+            template,
         };
         let ticket = {
             let _gate = self
@@ -749,8 +972,16 @@ impl Scheduler {
             }
             DispatchTicket { _private: () }
         };
+        let completion_lease = lease.clone();
+        let driver: BackendCompletionFn = Box::new(move |outcome: BackendCompletion| {
+            if !outcome.parked {
+                completion_lease.release();
+            }
+            on_complete(outcome.result.map_err(SchedulerError::Backend));
+        });
         self.backend
-            .submit_batch(&ticket, &request, sink)
+            .clone()
+            .submit_async(ticket, Arc::new(request), sink, Some(lease), driver)
             .map_err(SchedulerError::Backend)
     }
 }

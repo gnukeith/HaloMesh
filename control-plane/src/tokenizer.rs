@@ -7,7 +7,7 @@
 use std::fmt;
 use std::path::Path;
 
-use tokenizers::{DecodeOptions, EncodeOptions};
+use tokenizers::{DecodeOptions, DecodeStream, EncodeOptions};
 
 #[derive(Debug)]
 pub enum TokenizerError {
@@ -74,5 +74,131 @@ impl HfTokenizer {
         self.inner
             .decode(ids, &DecodeOptions::default())
             .map_err(|err| TokenizerError::Decode(err.to_string()))
+    }
+
+    /// Create an incremental detokenizer bound to this tokenizer.
+    pub fn incremental(&self) -> IncrementalDetokenizer {
+        IncrementalDetokenizer::new(self)
+    }
+}
+
+/// Incremental API-side detokenizer matching full-tokenizer decode semantics.
+///
+/// Uses the tokenizer's streaming decode so byte-split UTF-8 sequences are held
+/// until the final byte arrives, never emitting a premature replacement char.
+pub struct IncrementalDetokenizer {
+    stream: DecodeStream,
+    tokenizer: tokenizers::Tokenizer,
+    all_ids: Vec<u32>,
+    emitted_len: usize,
+    error: Option<String>,
+}
+
+impl IncrementalDetokenizer {
+    pub fn new(tokenizer: &HfTokenizer) -> Self {
+        Self {
+            stream: tokenizer
+                .inner
+                .decode_stream(Vec::new(), DecodeOptions::default()),
+            tokenizer: tokenizer.inner.clone(),
+            all_ids: Vec::new(),
+            emitted_len: 0,
+            error: None,
+        }
+    }
+
+    /// Push one token id and return any newly completed UTF-8 text.
+    pub fn push(&mut self, token_id: u32) -> String {
+        self.all_ids.push(token_id);
+        match self.stream.step(&[token_id]) {
+            Ok(Some(text)) => {
+                self.emitted_len += text.len();
+                text
+            }
+            Ok(None) => String::new(),
+            Err(err) => {
+                self.error = Some(err.to_string());
+                String::new()
+            }
+        }
+    }
+
+    /// Push multiple token ids in one decode step and return newly completed text.
+    pub fn push_tokens(&mut self, token_ids: &[u32]) -> String {
+        if token_ids.is_empty() {
+            return String::new();
+        }
+        self.all_ids.extend_from_slice(token_ids);
+        match self.stream.step(token_ids) {
+            Ok(Some(text)) => {
+                self.emitted_len += text.len();
+                text
+            }
+            Ok(None) => String::new(),
+            Err(err) => {
+                self.error = Some(err.to_string());
+                String::new()
+            }
+        }
+    }
+
+    /// Flush any incomplete trailing bytes the same way full decode would
+    /// (lossy U+FFFD replacement). Call only when the stream is finished.
+    pub fn finish(&mut self) -> String {
+        let Ok(decoded) = self
+            .tokenizer
+            .decode(&self.all_ids, &DecodeOptions::default())
+        else {
+            return String::new();
+        };
+        if decoded.len() <= self.emitted_len {
+            return String::new();
+        }
+        let mut boundary = self.emitted_len.min(decoded.len());
+        while boundary < decoded.len() && !decoded.is_char_boundary(boundary) {
+            boundary += 1;
+        }
+        let suffix = decoded[boundary..].to_owned();
+        self.emitted_len = decoded.len();
+        suffix
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_tokenizer() -> Option<HfTokenizer> {
+        let path = std::env::var("HALOMESH_TOKENIZER_PATH").ok()?;
+        HfTokenizer::from_file(path).ok()
+    }
+
+    #[test]
+    fn incremental_matches_full_decode_on_byte_split_text() {
+        let Some(tokenizer) = fixture_tokenizer() else {
+            return;
+        };
+        let texts = [
+            "hello halo",
+            "Hello, world!",
+            "fn main() { println!(\"héllo 🌍 世界\"); }",
+            "emoji: 😀🚀🧪 and combining e\u{301}",
+            "",
+        ];
+        for text in texts {
+            let ids = tokenizer.encode(text).expect("encode");
+            let full = tokenizer.decode(&ids).expect("decode");
+            let mut inc = tokenizer.incremental();
+            let mut streamed = String::new();
+            for &id in &ids {
+                streamed.push_str(&inc.push(id));
+            }
+            streamed.push_str(&inc.finish());
+            assert_eq!(streamed, full, "parity mismatch for {text:?}");
+        }
     }
 }

@@ -11,6 +11,8 @@ pub mod keys;
 pub mod metrics;
 pub mod prefix;
 pub mod scheduler;
+pub mod session;
 pub mod speculation;
+pub mod template;
 pub mod tokenizer;
 pub mod wire;

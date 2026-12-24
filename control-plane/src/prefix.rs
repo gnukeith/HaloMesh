@@ -246,6 +246,7 @@ struct Checkpoint {
     model: u64,
     tokenizer: [u8; 32],
     token_len: usize,
+    tail_len: usize,
     tokens: Vec<u32>,
     pages: Vec<u64>,
     image_fingerprint: [u8; 32],
@@ -588,6 +589,7 @@ impl PrefixCache {
             return Ok(existing);
         }
         let full_blocks = tokens.len() / PAGE_TOKENS;
+        let tail_len = tokens.len() % PAGE_TOKENS;
         let block_image_digests = page_image_digests(&tokens, image_digests);
 
         // Preflight every page identity in parent order. Once a page misses,
@@ -678,7 +680,8 @@ impl PrefixCache {
                 owner,
                 model,
                 tokenizer,
-                token_len: tokens.len(),
+                token_len: full_blocks * PAGE_TOKENS,
+                tail_len,
                 tokens: tokens.clone(),
                 pages: page_ids,
                 image_fingerprint: tree_key.image_fingerprint,
@@ -760,6 +763,7 @@ impl PrefixCache {
         }
         let page_ids = cp.pages.clone();
         let token_len = cp.token_len;
+        let tail_len = cp.tail_len;
         let now = self.tick();
         let cp = self
             .checkpoints
@@ -771,6 +775,7 @@ impl PrefixCache {
             checkpoint_id,
             matched_tokens: token_len,
             cache_hit_tokens: token_len,
+            tail_len,
             page_ids,
         }))
     }
@@ -1073,6 +1078,7 @@ pub struct PrefixHit {
     pub checkpoint_id: u64,
     pub matched_tokens: usize,
     pub cache_hit_tokens: usize,
+    pub tail_len: usize,
     pub page_ids: Vec<u64>,
 }
 

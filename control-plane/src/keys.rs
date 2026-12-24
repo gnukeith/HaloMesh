@@ -348,6 +348,11 @@ impl KeyStore {
     }
 
     pub fn revoke(&self, id: u64) -> Result<bool, KeyError> {
+        Ok(self.revoke_with_user_status(id)?.is_some())
+    }
+
+    /// Revoke a key and return `(user_id, has_remaining_active_key)` for purge paths.
+    pub fn revoke_with_user_status(&self, id: u64) -> Result<Option<(u32, bool)>, KeyError> {
         let mut guard = self
             .data
             .db
@@ -355,16 +360,21 @@ impl KeyStore {
             .map_err(|_| KeyError::CorruptStore("key store lock poisoned".to_owned()))?;
         let mut candidate = guard.clone();
         let Some(record) = candidate.records.iter_mut().find(|r| r.id == id) else {
-            return Ok(false);
+            return Ok(None);
         };
         record.active = false;
         record.revoked = true;
+        let user_id = record.user_id;
+        let has_remaining = candidate
+            .records
+            .iter()
+            .any(|record| record.user_id == user_id && record.active && !record.revoked);
         let table = Arc::new(KeyTable::build(&candidate)?);
         self.persist_locked(&candidate)?;
         *guard = candidate;
         self.data.table.store(table);
         self.data.epoch.fetch_add(1, Ordering::AcqRel);
-        Ok(true)
+        Ok(Some((user_id, has_remaining)))
     }
 
     pub fn delete(&self, id: u64) -> Result<bool, KeyError> {

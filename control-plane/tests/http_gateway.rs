@@ -1,12 +1,17 @@
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{dechunk, default_state, make_state, temp_dir};
-use halomesh_control_plane::ffi::{MockBackend, UnavailableArmor, UnavailableAudio};
+use halomesh_control_plane::ffi::{
+    Backend, BackendError, BatchRequest, BatchResult, DispatchTicket, MockBackend, TokenSink,
+    UnavailableArmor, UnavailableAudio, model_scope_id,
+};
 use halomesh_control_plane::http::{AppConfig, AppState, build_router};
 use halomesh_control_plane::keys::KeyStore;
+use halomesh_control_plane::session::SESSION_HEADER;
+use halomesh_control_plane::speculation::SpecScope;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -181,11 +186,14 @@ async fn http_chat_armor_revocation_cache_and_admin_surfaces() {
     assert_eq!(json["halomesh"]["armor_decision"], 1);
     let prompt_tokens = json["usage"]["prompt_tokens"].as_u64().expect("prompt");
     assert!(prompt_tokens > 0);
+    // Only 128-token materialized pages count as cached; a short prompt has an
+    // aligned prefix of zero and its tail is always re-prefilled (R13).
+    let aligned_hit = (prompt_tokens / 128) * 128;
     assert_eq!(
         json["halomesh"]["cache_hit_tokens"]
             .as_u64()
             .expect("cached"),
-        prompt_tokens
+        aligned_hit
     );
 
     // Default armor remains enabled after the per-request opt-out.
@@ -372,6 +380,204 @@ async fn armor_runs_only_on_emitted_tool_calls_and_fails_closed() {
         json["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
         "read"
     );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct PurgeSpy {
+    inner: MockBackend,
+    purged: Mutex<Vec<u32>>,
+}
+
+impl Backend for PurgeSpy {
+    fn submit_batch(
+        &self,
+        ticket: &DispatchTicket,
+        request: &BatchRequest,
+        sink: &dyn TokenSink,
+    ) -> Result<BatchResult, BackendError> {
+        self.inner.submit_batch(ticket, request, sink)
+    }
+
+    fn purge_sessions(&self, user_id: u32) -> usize {
+        match self.purged.lock() {
+            Ok(mut purged) => {
+                purged.push(user_id);
+                purged.len()
+            }
+            Err(_) => 0,
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_header_is_strict_and_revoke_purges_speculation_and_sessions() {
+    let dir = temp_dir("session-revoke");
+    let admin_key = "hm1_admin_key_for_tests_0123456789abcdef";
+    let keys = Arc::new(
+        KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), Some(admin_key)).expect("keys"),
+    );
+    let key_a = keys.add_key(Some(77), false, false).expect("key a");
+    let key_b = keys.add_key(Some(77), false, false).expect("key b");
+    let bearer_a = format!("Bearer {}", key_a.raw_key);
+    let bearer_b = format!("Bearer {}", key_b.raw_key);
+    let bearer_admin = format!("Bearer {admin_key}");
+    let spy = Arc::new(PurgeSpy {
+        inner: MockBackend::new(),
+        purged: Mutex::new(Vec::new()),
+    });
+    let state = make_state(
+        keys.clone(),
+        spy.clone(),
+        Arc::new(UnavailableArmor),
+        Arc::new(UnavailableAudio),
+        AppConfig::default(),
+    );
+    let model = model_scope_id("deepseek-v4.1");
+    let scope77 = SpecScope {
+        user_id: 77,
+        model_id: model,
+        tokenizer_hash: [7; 32],
+    };
+    let scope88 = SpecScope {
+        user_id: 88,
+        model_id: model,
+        tokenizer_hash: [8; 32],
+    };
+    let context = [1u32, 2, 3, 4, 5, 6];
+    {
+        let mut speculator = state.scheduler.speculator().lock().expect("speculator");
+        let mut tokens77 = context.to_vec();
+        tokens77.push(42);
+        let mut tokens88 = context.to_vec();
+        tokens88.push(43);
+        speculator.commit_tokens(scope77, &tokens77);
+        speculator.commit_tokens(scope88, &tokens88);
+    }
+    assert!(
+        state
+            .scheduler
+            .speculator()
+            .lock()
+            .expect("speculator")
+            .query(scope77, &context)
+            .is_some()
+    );
+    let (addr, server) = spawn(state.clone()).await;
+    let body = r#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"hello halo"}],"stream":false,"max_tokens":8}"#;
+
+    let short = "0a".repeat(15);
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[
+            ("Authorization", bearer_a.as_str()),
+            (SESSION_HEADER, short.as_str()),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, 400, "short session id must be rejected");
+
+    let non_hex = format!("{}zz", "0a".repeat(15));
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[
+            ("Authorization", bearer_a.as_str()),
+            (SESSION_HEADER, non_hex.as_str()),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, 400, "non-hex session id must be rejected");
+
+    let valid = "0123456789abcdef0123456789abcdef";
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[
+            ("Authorization", bearer_a.as_str()),
+            (SESSION_HEADER, valid),
+            (SESSION_HEADER, valid),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, 400, "duplicate session headers must be rejected");
+
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[
+            ("Authorization", bearer_a.as_str()),
+            (SESSION_HEADER, valid),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, 200, "valid 32-hex session id must be accepted");
+
+    // Revoking one key purges the user's speculation memory and engine parked
+    // sessions even though another key for that user remains active.
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        &format!("/admin/keys/{}/revoke", key_a.info.id),
+        &[("Authorization", bearer_admin.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(spy.purged.lock().expect("purged").as_slice(), &[77]);
+    {
+        let speculator = state.scheduler.speculator().lock().expect("speculator");
+        assert!(
+            speculator.query(scope77, &context).is_none(),
+            "revoked user's speculation entries must be purged"
+        );
+        assert_eq!(
+            speculator
+                .query(scope88, &context)
+                .expect("other tenant untouched")
+                .draft_tokens,
+            vec![43]
+        );
+    }
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[("Authorization", bearer_b.as_str())],
+        body,
+    )
+    .await;
+    assert_eq!(status, 200, "remaining key for the user must still work");
+
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        &format!("/admin/keys/{}/revoke", key_b.info.id),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(status, 401, "missing bearer must be rejected");
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        &format!("/admin/keys/{}/revoke", key_b.info.id),
+        &[("Authorization", bearer_admin.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(spy.purged.lock().expect("purged").len(), 2);
 
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);

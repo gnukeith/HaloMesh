@@ -5,33 +5,44 @@
 //! linked C ABI function table; when no backend is linked the request fails
 //! closed (`BackendError::Unavailable`) instead of silently using the mock.
 
-use std::collections::VecDeque;
+use std::cell::UnsafeCell;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::io::{self, Write};
 use std::mem::{offset_of, size_of};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
+
+use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, MAX_SUFFIX_K};
+use crate::session::{
+    DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_state_hash,
+    session_ttl,
+};
+use crate::speculation::{SpecScope, SuffixSpeculator};
+use crate::template::DsmlTemplatePlan;
 
 /// Proof that a batch passed `Scheduler` admission (`halomesh_core::dispatch_gate`,
 /// `seq_try_admit`, `choose_prefill_chunk`, and `MemoryBudget::try_reserve`).
 /// Constructible only inside `crate::scheduler`, preventing safe callers from
 /// invoking `Backend::submit_batch` without passing the verified guards.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DispatchTicket {
     pub(crate) _private: (),
 }
 
-pub const HM_ENGINE_ABI_VERSION: u32 = 2;
+pub const HM_ENGINE_ABI_VERSION: u32 = 3;
 pub const HM_ENGINE_WORLD_SIZE: u16 = 3;
-pub const HM_STEP_MAX_SLOTS: usize = 64;
+pub const HM_STEP_MAX_SLOTS: usize = 256;
 pub const HM_STEP_PAGE_MAP: usize = 4;
-pub const HM_STEP_INLINE_TOKENS: usize = 64;
+pub const HM_STEP_INLINE_TOKENS: usize = 256;
 pub const HM_STEP_PREFETCH_ROWS: usize = 48;
-pub const HM_STEP_PREFILL_RING_TOKENS: usize = 4096;
+pub const HM_STEP_PREFILL_RING_TOKENS: usize = 8192;
+pub const HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS: u32 = 1;
 pub const HM_KV_PAGE_BYTES: u32 = 113_920;
 pub const HM_KV_PAGE_SLOTS: u32 = 37_701;
 pub const HM_STEP_SLOT_DONE: u32 = u32::MAX;
@@ -46,23 +57,36 @@ pub const HM_TOKEN_FLAG_FINAL: u32 = 2;
 pub const HM_BATCH_FLAG_PREFILL_RING: u16 = 2;
 pub const HM_PREFILL_RING_SLOT: u32 = 0;
 pub const HM_PREFILL_RING_CHUNK: usize = 512;
-/// Lower bound for a mixed prefill+decode chunk; shorter chunks stop
-/// amortizing MoE weight reads across the active decode slots.
-pub const HM_MIXED_PREFILL_CHUNK_MIN: usize = 64;
-/// Default mixed prefill+decode chunk. Keeps the prefill share of a mixed
-/// step short enough that active decoders keep low tail latency.
+/// Hard floor for a mixed prefill+decode chunk.
+pub const HM_MIXED_PREFILL_CHUNK_MIN: usize = 16;
+/// Default minimum mixed prefill+decode chunk.
+pub const DEFAULT_MIXED_PREFILL_CHUNK_MIN: usize = 64;
+/// Default mixed prefill+decode chunk cap.
 pub const DEFAULT_MIXED_PREFILL_CHUNK: usize = 256;
+pub const HM_MIXED_PREFILL_CHUNK_MAX: usize = 512;
+pub const DEFAULT_STEP_BUDGET_MS: f64 = 120.0;
+pub const MIN_STEP_BUDGET_MS: f64 = 64.0;
+pub const MAX_STEP_BUDGET_MS: f64 = 500.0;
+pub const DEFAULT_DECODE_STEP_MS: f64 = 70.4;
+pub const DEFAULT_PREFILL_MS_PER_TOK: f64 = 1.39;
 /// Larger text-only prefill chunk used when no other sequence is actively
-/// decoding, amortizing MoE expert reads 4x on long prompts (4K..1M).
-pub const HM_PREFILL_RING_CHUNK_SOLO: usize = HM_STEP_PREFILL_RING_TOKENS;
+/// decoding, amortizing MoE expert reads on long prompts.
+pub const HM_PREFILL_RING_CHUNK_SOLO: usize = 4096;
+pub const DEFAULT_SOLO_PREFILL_CHUNK: usize = 4096;
+pub const MIN_SOLO_PREFILL_CHUNK: usize = 512;
+pub const MAX_PREFILL_RING_CHUNK: usize = HM_STEP_PREFILL_RING_TOKENS;
 /// Live cross-request prefix reuse granularity and minimum prompt length.
 pub const HM_LIVE_PREFIX_GRANULARITY: u32 = 128;
 pub const HM_LIVE_PREFIX_MIN_TOKENS: usize = 129;
 const PREFIX_SCOPE_DOMAIN: &[u8] = b"halomesh-prefix-v1";
-pub const HM_RUNTIME_ABI_VERSION: u32 = 2;
+pub const HM_RUNTIME_ABI_VERSION: u32 = 3;
+pub const HM_DRAFT_SOURCE_SUFFIX: u32 = 1;
+pub const HM_DRAFT_SOURCE_TEMPLATE: u32 = 2;
+pub const HM_DRAFT_SOURCE_POOL: u32 = 3;
 pub const HM_ENGINE_WORLD_RANK: u32 = 0;
 pub const HM_ARMOR_MAX_CALLS: usize = 8;
-pub const DEFAULT_MAX_BATCH_SEQS: usize = 32;
+pub const DEFAULT_MAX_BATCH_SEQS: usize = 64;
+pub const HM_MAX_BATCH_SEQS: usize = HM_STEP_MAX_SLOTS;
 const HM_ENGINE_E_RDMA: c_int = 4;
 const HM_ARMOR_OK: c_int = 0;
 const HM_ARMOR_ERR_TIMEOUT: c_int = -3;
@@ -94,7 +118,8 @@ pub struct HmStepSlot {
     pub kv_tok_in_page: u16,
     pub reserved1: u16,
     pub new_pages: [u32; HM_STEP_PAGE_MAP],
-    pub reserved2: u64,
+    pub total_prompt_tokens: u32,
+    pub late_flags: u32,
 }
 
 impl HmStepSlot {
@@ -111,12 +136,13 @@ impl HmStepSlot {
             kv_tok_in_page: 0,
             reserved1: 0,
             new_pages: [HM_STEP_SLOT_DONE; HM_STEP_PAGE_MAP],
-            reserved2: 0,
+            total_prompt_tokens: 0,
+            late_flags: 0,
         }
     }
 }
 
-/// Lockstep step descriptor sent identically to all ranks (3576 bytes).
+/// Lockstep step descriptor sent identically to all ranks (13560 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct HmStepBatch {
@@ -162,6 +188,50 @@ impl HmStepBatch {
     }
 }
 
+/// 64B-aligned reusable step descriptor owned by the engine worker.
+#[repr(C, align(64))]
+struct AlignedBatch {
+    batch: HmStepBatch,
+    prev_slots: usize,
+    prev_inline: usize,
+}
+
+impl AlignedBatch {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            batch: HmStepBatch::empty(0),
+            prev_slots: 0,
+            prev_inline: 0,
+        })
+    }
+
+    fn reset(&mut self, step_id: u64, n_slots: usize, n_inline: usize) {
+        let batch = &mut self.batch;
+        batch.step_id = step_id;
+        batch.abi_version = HM_ENGINE_ABI_VERSION;
+        batch.world_size = HM_ENGINE_WORLD_SIZE;
+        batch.flags = 0;
+        batch.n_slots = n_slots as u32;
+        batch.reserved0 = 0;
+        batch.kv_generation = 0;
+        batch.tree_mask_lo = 0;
+        batch.tree_mask_hi = 0;
+        batch.n_inline_tokens = n_inline as u32;
+        batch.token_ring_slot = 0;
+        batch.token_ring_offset = 0;
+        batch.token_ring_count = 0;
+        batch.prefetch_rows = [0; HM_STEP_PREFETCH_ROWS];
+        let clear_slots = self.prev_slots.max(n_slots).min(HM_STEP_MAX_SLOTS);
+        for slot in &mut batch.slots[..clear_slots] {
+            *slot = HmStepSlot::empty();
+        }
+        let clear_inline = self.prev_inline.max(n_inline).min(HM_STEP_INLINE_TOKENS);
+        batch.inline_tokens[..clear_inline].fill(0);
+        self.prev_slots = n_slots.min(HM_STEP_MAX_SLOTS);
+        self.prev_inline = n_inline.min(HM_STEP_INLINE_TOKENS);
+    }
+}
+
 /// Streaming token event delivered on the orchestrator thread.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -173,7 +243,7 @@ pub struct HmTokenEvent {
     pub step_id: u64,
     pub text: *const u8,
     pub text_len: u32,
-    pub reserved: u32,
+    pub slot_index: u32,
 }
 
 pub type HmTokenCb = unsafe extern "C" fn(ctx: *mut c_void, event: *const HmTokenEvent) -> i32;
@@ -187,14 +257,16 @@ pub type HmStepBatchFn = unsafe extern "C" fn(
 
 const _: () = assert!(size_of::<HmStepSlot>() == 48);
 const _: () = assert!(offset_of!(HmStepSlot, new_pages) == 24);
-const _: () = assert!(offset_of!(HmStepSlot, reserved2) == 40);
-const _: () = assert!(size_of::<HmStepBatch>() == 3576);
+const _: () = assert!(offset_of!(HmStepSlot, total_prompt_tokens) == 40);
+const _: () = assert!(offset_of!(HmStepSlot, late_flags) == 44);
+const _: () = assert!(size_of::<HmStepBatch>() == 13560);
 const _: () = assert!(offset_of!(HmStepBatch, reserved0) == 20);
 const _: () = assert!(offset_of!(HmStepBatch, kv_generation) == 24);
 const _: () = assert!(offset_of!(HmStepBatch, slots) == 248);
-const _: () = assert!(offset_of!(HmStepBatch, inline_tokens) == 3320);
+const _: () = assert!(offset_of!(HmStepBatch, inline_tokens) == 12536);
 const _: () = assert!(std::mem::align_of::<HmStepBatch>() == 8);
 const _: () = assert!(size_of::<HmTokenEvent>() == 40);
+const _: () = assert!(offset_of!(HmTokenEvent, slot_index) == 36);
 const _: () =
     assert!(HM_KV_PAGE_SLOTS as u64 * HM_KV_PAGE_BYTES as u64 <= 4u64 * 1024 * 1024 * 1024);
 
@@ -394,6 +466,14 @@ pub type AttachPrefixFn = unsafe extern "C" fn(
     token_count: u32,
     out_matched_tokens: *mut u32,
 ) -> c_int;
+pub type HmSeedDraftsFn = unsafe extern "C" fn(
+    engine: *mut c_void,
+    seq_id: u32,
+    tokens: *const u32,
+    count: u32,
+    source: u32,
+) -> c_int;
+pub type HmSetTextModeFn = unsafe extern "C" fn(engine: *mut c_void, mode: u32) -> c_int;
 pub type HmArmorOpenFn = unsafe extern "C" fn(
     cfg: *const HmArmorConfig,
     out: *mut *mut c_void,
@@ -431,36 +511,235 @@ pub type HmAudioTranscribeWavFn = unsafe extern "C" fn(
 ) -> c_int;
 
 pub const TOKEN_TEXT_CAP: usize = 256;
-pub const TOKEN_RING_CAP: usize = 4096;
+/// Lock-free SPSC token ring capacity: `1024 * 16 B = 16 KiB` per stream.
+pub const TOKEN_RING_CAP: usize = 1024;
 
+/// 16-byte ring slot delivered from the engine worker to one SSE consumer.
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct TokenFrame {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenSlot {
     pub seq_id: u32,
     pub token_id: u32,
     pub index: u32,
     pub flags: u32,
-    pub text_len: u32,
-    pub text: [u8; TOKEN_TEXT_CAP],
 }
 
-impl Default for TokenFrame {
-    fn default() -> Self {
-        Self {
-            seq_id: 0,
-            token_id: 0,
-            index: 0,
-            flags: 0,
-            text_len: 0,
-            text: [0; TOKEN_TEXT_CAP],
+const _: () = assert!(size_of::<TokenSlot>() == 16);
+
+#[derive(Clone, Debug)]
+pub struct TokenRingEntry {
+    pub slot: TokenSlot,
+    pub text: String,
+}
+
+#[repr(C, align(32))]
+struct TokenTextCell {
+    len: u16,
+    bytes: [u8; TOKEN_TEXT_CAP],
+}
+
+/// 16 KiB lock-free single-producer/single-consumer token ring.
+///
+/// The engine worker is the only producer; one SSE consumer task drains it.
+/// Text storage is allocated lazily only for engines that still emit text.
+pub struct TokenRing {
+    slots: Box<[UnsafeCell<TokenSlot>]>,
+    texts: Option<Box<[UnsafeCell<TokenTextCell>]>>,
+    head: AtomicU32,
+    tail: AtomicU32,
+    waiting: AtomicBool,
+    pub wake: Notify,
+    pub done: AtomicBool,
+    pub overflow: AtomicBool,
+    pub result: Mutex<Option<Result<BatchResult, BackendError>>>,
+}
+
+// SAFETY: slots/texts are disjoint by head/tail ownership and release/acquire
+// publication; only one producer and one consumer ever access the ring.
+unsafe impl Send for TokenRing {}
+unsafe impl Sync for TokenRing {}
+
+impl TokenRing {
+    pub fn new() -> Arc<Self> {
+        Self::with_text(false)
+    }
+
+    pub fn with_text(include_text: bool) -> Arc<Self> {
+        let slots: Vec<UnsafeCell<TokenSlot>> = (0..TOKEN_RING_CAP)
+            .map(|_| {
+                UnsafeCell::new(TokenSlot {
+                    seq_id: 0,
+                    token_id: 0,
+                    index: 0,
+                    flags: 0,
+                })
+            })
+            .collect();
+        let texts = include_text.then(|| {
+            (0..TOKEN_RING_CAP)
+                .map(|_| {
+                    UnsafeCell::new(TokenTextCell {
+                        len: 0,
+                        bytes: [0; TOKEN_TEXT_CAP],
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        });
+        Arc::new(Self {
+            slots: slots.into_boxed_slice(),
+            texts,
+            head: AtomicU32::new(0),
+            tail: AtomicU32::new(0),
+            waiting: AtomicBool::new(false),
+            wake: Notify::new(),
+            done: AtomicBool::new(false),
+            overflow: AtomicBool::new(false),
+            result: Mutex::new(None),
+        })
+    }
+
+    pub fn has_text_storage(&self) -> bool {
+        self.texts.is_some()
+    }
+
+    fn push_raw(&self, slot: TokenSlot, text: Option<&str>) -> bool {
+        let text_bytes = text.unwrap_or("").as_bytes();
+        if text_bytes.len() > TOKEN_TEXT_CAP
+            || (self.texts.is_some() && text_bytes.len() > TOKEN_TEXT_CAP)
+        {
+            self.overflow.store(true, Ordering::Release);
+            return false;
+        }
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= TOKEN_RING_CAP as u32 {
+            self.overflow.store(true, Ordering::Release);
+            return false;
+        }
+        let index = head as usize % TOKEN_RING_CAP;
+        // SAFETY: producer owns slot `index` until `head` is published; the
+        // consumer cannot observe it before the release store below.
+        unsafe {
+            *self.slots[index].get() = slot;
+        }
+        if let Some(texts) = &self.texts {
+            // SAFETY: same disjoint producer slot as above.
+            unsafe {
+                let cell = &mut *texts[index].get();
+                cell.len = text_bytes.len() as u16;
+                cell.bytes[..text_bytes.len()].copy_from_slice(text_bytes);
+            }
+        }
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Coalesce producer wakes: only notify when the consumer is parked, and at
+    /// most once until it parks again.
+    pub fn wake_step(&self) {
+        if self.waiting.swap(false, Ordering::AcqRel) {
+            self.wake.notify_one();
         }
     }
-}
 
-impl TokenFrame {
-    pub fn text(&self) -> &str {
-        let len = (self.text_len as usize).min(TOKEN_TEXT_CAP);
-        std::str::from_utf8(&self.text[..len]).unwrap_or("")
+    pub fn begin_wait(&self) {
+        self.waiting.store(true, Ordering::Release);
+    }
+
+    pub fn end_wait(&self) {
+        self.waiting.store(false, Ordering::Release);
+    }
+
+    pub fn push_slot(&self, slot: TokenSlot) -> bool {
+        let ok = self.push_raw(slot, None);
+        if ok {
+            self.wake_step();
+        }
+        ok
+    }
+
+    pub fn push_slot_with_text(&self, slot: TokenSlot, text: &str) -> bool {
+        let ok = self.push_raw(slot, Some(text));
+        if ok {
+            self.wake_step();
+        }
+        ok
+    }
+
+    /// Push multiple slots and coalesce into one wake at the end of the batch.
+    pub fn push_batch(&self, slots: &[TokenSlot]) -> bool {
+        let mut all_ok = true;
+        for slot in slots {
+            if !self.push_raw(*slot, None) {
+                all_ok = false;
+                break;
+            }
+        }
+        self.wake_step();
+        all_ok
+    }
+
+    /// Drain available slots in order into `out`. Returns the number drained.
+    pub fn drain(&self, out: &mut Vec<TokenSlot>) -> usize {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut count = 0usize;
+        let mut cursor = tail;
+        while cursor != head {
+            let index = cursor as usize % TOKEN_RING_CAP;
+            // SAFETY: consumer owns ring positions in [tail, head); producer
+            // cannot overwrite them until `tail` is advanced below.
+            let slot = unsafe { *self.slots[index].get() };
+            out.push(slot);
+            cursor = cursor.wrapping_add(1);
+            count += 1;
+        }
+        if count > 0 {
+            self.tail.store(head, Ordering::Release);
+        }
+        count
+    }
+
+    /// Drain slots plus optional engine-emitted text into `out`.
+    pub fn drain_entries(&self, out: &mut Vec<TokenRingEntry>) -> usize {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut count = 0usize;
+        let mut cursor = tail;
+        while cursor != head {
+            let index = cursor as usize % TOKEN_RING_CAP;
+            // SAFETY: consumer owns ring positions in [tail, head).
+            let slot = unsafe { *self.slots[index].get() };
+            let text = match &self.texts {
+                Some(texts) => {
+                    // SAFETY: same consumer-owned ring position.
+                    let cell = unsafe { &*texts[index].get() };
+                    let len = usize::from(cell.len).min(TOKEN_TEXT_CAP);
+                    String::from_utf8_lossy(&cell.bytes[..len]).into_owned()
+                }
+                None => String::new(),
+            };
+            out.push(TokenRingEntry { slot, text });
+            cursor = cursor.wrapping_add(1);
+            count += 1;
+        }
+        if count > 0 {
+            self.tail.store(head, Ordering::Release);
+        }
+        count
+    }
+
+    pub fn finish(&self, result: Result<BatchResult, BackendError>) {
+        if let Ok(mut guard) = self.result.lock() {
+            *guard = Some(result);
+        }
+        self.done.store(true, Ordering::Release);
+        self.wake_step();
+    }
+
+    pub fn take_result(&self) -> Option<Result<BatchResult, BackendError>> {
+        self.result.lock().ok()?.take()
     }
 }
 
@@ -472,63 +751,31 @@ pub struct ImageRecord {
     pub detail: Option<String>,
 }
 
-/// Bounded producer/consumer token channel. `try_send` from the engine
-/// callback never blocks; a single `mpsc::Receiver` is taken by the SSE stream.
-pub struct TokenPipe {
-    sender: mpsc::Sender<TokenFrame>,
-    receiver: Mutex<Option<mpsc::Receiver<TokenFrame>>>,
-    pub wake: Notify,
-    pub done: AtomicBool,
-    pub overflow: AtomicBool,
-    pub result: Mutex<Option<Result<BatchResult, BackendError>>>,
+/// Streaming sink feeding a `TokenRing` without copying text into the hot slot.
+pub struct RingSink {
+    pub ring: Arc<TokenRing>,
+    pub seq_id: u32,
 }
 
-impl TokenPipe {
-    pub fn new() -> Arc<Self> {
-        let (sender, receiver) = mpsc::channel(TOKEN_RING_CAP);
-        Arc::new(Self {
-            sender,
-            receiver: Mutex::new(Some(receiver)),
-            wake: Notify::new(),
-            done: AtomicBool::new(false),
-            overflow: AtomicBool::new(false),
-            result: Mutex::new(None),
-        })
-    }
-
-    /// Take the unique consumer end of this channel (once per stream).
-    pub fn take_receiver(&self) -> Option<mpsc::Receiver<TokenFrame>> {
-        self.receiver.lock().ok()?.take()
-    }
-
-    pub fn push_frame(&self, frame: TokenFrame) -> bool {
-        match self.sender.try_send(frame) {
-            Ok(()) => {
-                self.wake.notify_one();
-                true
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.overflow.store(true, Ordering::Release);
-                self.wake.notify_one();
-                false
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.wake.notify_one();
-                false
-            }
+impl TokenSink for RingSink {
+    fn emit(&self, token_id: u32, text: &str, index: u32, flags: u32) -> bool {
+        let slot = TokenSlot {
+            seq_id: self.seq_id,
+            token_id,
+            index,
+            flags,
+        };
+        if !self.ring.push_raw(slot, Some(text)) {
+            self.ring.wake_step();
+            return false;
         }
+        // Coalesced: notifies only when the SSE consumer is parked.
+        self.ring.wake_step();
+        true
     }
 
-    pub fn finish(&self, result: Result<BatchResult, BackendError>) {
-        if let Ok(mut guard) = self.result.lock() {
-            *guard = Some(result);
-        }
-        self.done.store(true, Ordering::Release);
-        self.wake.notify_one();
-    }
-
-    pub fn take_result(&self) -> Option<Result<BatchResult, BackendError>> {
-        self.result.lock().ok()?.take()
+    fn flush(&self) {
+        self.ring.wake_step();
     }
 }
 
@@ -593,11 +840,66 @@ pub fn prefix_scope_hash(user_id: u32, model_id: u64, tokenizer_fingerprint: &[u
     u64::from_le_bytes(out)
 }
 
+/// Stable shared-prefix cohort key scoped by tenant/user/model/tokenizer.
+/// Using the first 128 prompt tokens keeps agents with the same system prompt
+/// contiguous while `scope_hash` prevents cross-tenant cohorts.
+fn cohort_key(scope_hash: u64, tokens: &[u32]) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"hm-cohort-v1");
+    hasher.update(&scope_hash.to_le_bytes());
+    for token in tokens.iter().take(128) {
+        hasher.update(&token.to_le_bytes());
+    }
+    let hash = hasher.finalize();
+    let bytes = hash.as_bytes();
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
+/// Wall-clock latency budget for mixed and concurrent prefill chunks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LatencyBudget {
+    pub step_budget_ms: f64,
+    pub min_chunk: usize,
+    pub max_chunk: usize,
+}
+
+impl Default for LatencyBudget {
+    fn default() -> Self {
+        Self {
+            step_budget_ms: DEFAULT_STEP_BUDGET_MS,
+            min_chunk: DEFAULT_MIXED_PREFILL_CHUNK_MIN,
+            max_chunk: HM_MIXED_PREFILL_CHUNK_MAX,
+        }
+    }
+}
+
+impl LatencyBudget {
+    pub fn clamped(mut self) -> Self {
+        self.step_budget_ms = if self.step_budget_ms.is_finite() {
+            self.step_budget_ms
+                .clamp(MIN_STEP_BUDGET_MS, MAX_STEP_BUDGET_MS)
+        } else {
+            DEFAULT_STEP_BUDGET_MS
+        };
+        self.min_chunk = self
+            .min_chunk
+            .clamp(HM_MIXED_PREFILL_CHUNK_MIN, HM_STEP_PREFILL_RING_TOKENS);
+        self.max_chunk = self
+            .max_chunk
+            .clamp(self.min_chunk, HM_STEP_PREFILL_RING_TOKENS);
+        self
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BatchRequest {
     pub user_id: u32,
     pub scope_hash: u64,
     pub model: String,
+    pub model_id: u64,
+    pub tokenizer_hash: [u8; 32],
     pub input_tokens: Vec<u32>,
     pub max_tokens: u32,
     pub sampling: SamplingParams,
@@ -607,6 +909,8 @@ pub struct BatchRequest {
     pub cancel: Arc<AtomicBool>,
     pub prefill_chunk: u32,
     pub images: Vec<ImageRecord>,
+    pub session: Option<SessionRequest>,
+    pub template: Option<Arc<DsmlTemplatePlan>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -620,10 +924,14 @@ pub struct BatchResult {
 
 pub trait TokenSink: Send + Sync {
     fn emit(&self, token_id: u32, text: &str, index: u32, flags: u32) -> bool;
+
+    /// Optional end-of-step wake flush. Default sinks need no coalescing.
+    fn flush(&self) {}
 }
 
 pub struct StringSink {
     pub text: Mutex<String>,
+    pub token_ids: Mutex<Vec<u32>>,
     pub tokens: AtomicU64,
     pub first_emit_at: Mutex<Option<std::time::Instant>>,
 }
@@ -632,6 +940,7 @@ impl Default for StringSink {
     fn default() -> Self {
         Self {
             text: Mutex::new(String::new()),
+            token_ids: Mutex::new(Vec::new()),
             tokens: AtomicU64::new(0),
             first_emit_at: Mutex::new(None),
         }
@@ -639,7 +948,12 @@ impl Default for StringSink {
 }
 
 impl TokenSink for StringSink {
-    fn emit(&self, _token_id: u32, text: &str, _index: u32, _flags: u32) -> bool {
+    fn emit(&self, token_id: u32, text: &str, _index: u32, _flags: u32) -> bool {
+        if let Ok(mut ids) = self.token_ids.lock() {
+            ids.push(token_id);
+        } else {
+            return false;
+        }
         if let Ok(mut guard) = self.text.lock() {
             guard.push_str(text);
         } else {
@@ -657,30 +971,13 @@ impl TokenSink for StringSink {
     }
 }
 
-pub struct PipeSink {
-    pub pipe: Arc<TokenPipe>,
-    pub seq_id: u32,
+#[derive(Debug)]
+pub struct BackendCompletion {
+    pub result: Result<BatchResult, BackendError>,
+    pub parked: bool,
 }
 
-impl TokenSink for PipeSink {
-    fn emit(&self, token_id: u32, text: &str, index: u32, flags: u32) -> bool {
-        let bytes = text.as_bytes();
-        if bytes.len() > TOKEN_TEXT_CAP {
-            self.pipe.overflow.store(true, Ordering::Release);
-            return false;
-        }
-        let mut frame = TokenFrame {
-            seq_id: self.seq_id,
-            token_id,
-            index,
-            flags,
-            text_len: bytes.len() as u32,
-            text: [0; TOKEN_TEXT_CAP],
-        };
-        frame.text[..bytes.len()].copy_from_slice(bytes);
-        self.pipe.push_frame(frame)
-    }
-}
+pub type BackendCompletionFn = Box<dyn FnOnce(BackendCompletion) + Send + 'static>;
 
 pub trait Backend: Send + Sync {
     fn submit_batch(
@@ -689,6 +986,36 @@ pub trait Backend: Send + Sync {
         request: &BatchRequest,
         sink: &dyn TokenSink,
     ) -> Result<BatchResult, BackendError>;
+
+    /// Non-blocking submission used by the HTTP front door. Implementations
+    /// that only provide `submit_batch` inherit a dedicated compatibility
+    /// thread; production backends override this with a queue-based path.
+    fn submit_async(
+        self: Arc<Self>,
+        ticket: DispatchTicket,
+        request: Arc<BatchRequest>,
+        sink: Arc<dyn TokenSink>,
+        lease: Option<Arc<AdmissionLease>>,
+        completion: BackendCompletionFn,
+    ) -> Result<(), BackendError>
+    where
+        Self: 'static,
+    {
+        std::thread::Builder::new()
+            .name("halomesh-backend-compat".to_owned())
+            .spawn(move || {
+                let _lease = lease;
+                let result = self.submit_batch(&ticket, &request, sink.as_ref());
+                completion(BackendCompletion {
+                    result,
+                    parked: false,
+                });
+            })
+            .map(|_| ())
+            .map_err(|err| {
+                BackendError::Rejected(format!("failed to spawn compatibility backend: {err}"))
+            })
+    }
 
     fn is_available(&self) -> bool {
         true
@@ -703,61 +1030,55 @@ pub trait Backend: Send + Sync {
     fn uses_live_prefix_cache(&self) -> bool {
         false
     }
-}
 
-/// Borrowed request reference carried to the engine worker. `submit_batch`
-/// blocks until the worker drops the job, so the referent stays alive.
-#[derive(Clone, Copy)]
-struct RequestRef(*const BatchRequest);
-
-// SAFETY: only read on the worker thread while the submitter is still blocked.
-unsafe impl Send for RequestRef {}
-
-impl RequestRef {
-    fn get(&self) -> &BatchRequest {
-        // SAFETY: `submit_batch` keeps the borrowed request alive until the
-        // worker completes the job and returns the result.
-        unsafe { &*self.0 }
-    }
-}
-
-/// Lifetimes erased for the borrowed sink. The submitter blocks until the
-/// worker finishes and drops the job, so no `emit` call outlives the sink.
-#[derive(Clone, Copy)]
-struct SinkRef(*const (dyn TokenSink + 'static));
-
-// SAFETY: `TokenSink: Send + Sync`; only invoked synchronously on the worker.
-unsafe impl Send for SinkRef {}
-
-impl SinkRef {
-    fn new(sink: &dyn TokenSink) -> Self {
-        // SAFETY: the erased lifetime is upheld by the blocking submit contract
-        // documented on `SinkRef`.
-        let raw = unsafe {
-            std::mem::transmute::<*const (dyn TokenSink + '_), *const (dyn TokenSink + 'static)>(
-                sink as *const dyn TokenSink,
-            )
-        };
-        Self(raw)
+    /// False when the engine runs in token-id mode and the API detokenizes.
+    fn emits_token_text(&self) -> bool {
+        true
     }
 
-    fn emit(self, token_id: u32, text: &str, index: u32, flags: u32) -> bool {
-        // SAFETY: `SinkRef::new` documents the lifetime invariant.
-        unsafe { (&*self.0).emit(token_id, text, index, flags) }
+    fn attach_speculator(&self, _speculator: Arc<Mutex<SuffixSpeculator>>) {}
+
+    fn fabric_gate(&self) -> Option<Arc<FabricGate>> {
+        None
+    }
+
+    /// Cancel and purge parked sessions for `user_id`; returns removed count.
+    fn purge_sessions(&self, _user_id: u32) -> usize {
+        0
     }
 }
 
 struct Job {
-    request: RequestRef,
-    sink: SinkRef,
+    request: Arc<BatchRequest>,
+    sink: Arc<dyn TokenSink>,
+    lease: Option<Arc<AdmissionLease>>,
     prefix_tokens: usize,
     total: usize,
-    gen_start: u32,
-    completion: std::sync::mpsc::Sender<Result<BatchResult, BackendError>>,
+    completion: Option<BackendCompletionFn>,
+}
+
+fn complete_job(mut job: Job, result: Result<BatchResult, BackendError>, parked: bool) {
+    if let Some(completion) = job.completion.take() {
+        completion(BackendCompletion { result, parked });
+    }
+}
+
+fn fail_jobs(jobs: Vec<Job>, err: BackendError) {
+    for job in jobs {
+        complete_job(job, Err(err.clone()), false);
+    }
+}
+
+enum QueueControl {
+    PurgeUser {
+        user_id: u32,
+        ack: std::sync::mpsc::Sender<usize>,
+    },
 }
 
 struct QueueState {
     pending: VecDeque<Job>,
+    controls: VecDeque<QueueControl>,
     closed: bool,
 }
 
@@ -772,6 +1093,7 @@ impl JobQueue {
         Arc::new(Self {
             state: Mutex::new(QueueState {
                 pending: VecDeque::new(),
+                controls: VecDeque::new(),
                 closed: false,
             }),
             cv: Condvar::new(),
@@ -794,12 +1116,39 @@ impl JobQueue {
         Ok(())
     }
 
+    fn push_control(&self, control: QueueControl) -> Result<(), QueueControl> {
+        let mut state = self.lock();
+        if state.closed {
+            return Err(control);
+        }
+        state.controls.push_back(control);
+        self.cv.notify_one();
+        Ok(())
+    }
+
     fn pop(&self) -> Option<Job> {
         self.lock().pending.pop_front()
     }
 
+    fn is_empty(&self) -> bool {
+        self.lock().pending.is_empty()
+    }
+
+    fn pop_control(&self) -> Option<QueueControl> {
+        self.lock().controls.pop_front()
+    }
+
     fn take_all(&self) -> Vec<Job> {
-        self.lock().pending.drain(..).collect()
+        let mut state = self.lock();
+        let jobs: Vec<Job> = state.pending.drain(..).collect();
+        for control in state.controls.drain(..) {
+            match control {
+                QueueControl::PurgeUser { ack, .. } => {
+                    let _ = ack.send(0);
+                }
+            }
+        }
+        jobs
     }
 
     fn is_closed(&self) -> bool {
@@ -817,38 +1166,72 @@ impl JobQueue {
         let mut state = self.lock();
         state.closed = true;
         let jobs: Vec<Job> = state.pending.drain(..).collect();
+        for control in state.controls.drain(..) {
+            match control {
+                QueueControl::PurgeUser { ack, .. } => {
+                    let _ = ack.send(0);
+                }
+            }
+        }
         self.cv.notify_all();
         jobs
     }
 
-    /// Block until a job arrives or the queue closes. Returns `true` when closed.
-    fn wait_until_work_or_closed(&self) -> bool {
+    /// Block until work/control arrives, the queue closes, or `timeout` elapses.
+    /// Returns `true` when the queue is closed.
+    fn wait_until_work_or_closed(&self, timeout: Option<Duration>) -> bool {
         let mut state = self.lock();
-        while state.pending.is_empty() && !state.closed {
-            state = self
-                .cv
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let deadline = timeout.map(|duration| Instant::now() + duration);
+        loop {
+            if state.closed {
+                return true;
+            }
+            if !state.pending.is_empty() || !state.controls.is_empty() {
+                return false;
+            }
+            match deadline {
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return state.closed;
+                    }
+                    let (guard, wait) = match self.cv.wait_timeout(state, deadline - now) {
+                        Ok(result) => result,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    state = guard;
+                    if wait.timed_out() {
+                        return state.closed;
+                    }
+                }
+                None => {
+                    state = match self.cv.wait(state) {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                }
+            }
         }
-        state.closed
     }
 }
 
 struct SeqTrack {
     seq_id: u32,
-    sink: SinkRef,
-    next_index: AtomicU64,
-    count: AtomicU64,
-    step_count: AtomicU64,
-    last_token_id: AtomicU64,
-    last_flags: AtomicU64,
-    sink_rejected: AtomicBool,
+    sink: Arc<dyn TokenSink>,
+    emitted_base: u64,
+    next_index: u64,
+    count: u64,
+    step_count: u64,
+    last_token_id: u32,
+    last_flags: u32,
+    sink_rejected: bool,
+    emitted_tokens: Vec<u32>,
 }
 
-/// Per-step routing table: engine events carry `seq_id`, so one callback
-/// dispatches tokens to the matching active request's sink.
+/// Per-step routing table: engine events carry `slot_index` for O(1) lookup.
 struct BatchSinkCtx {
     step_id: u64,
+    len: usize,
     seqs: Vec<SeqTrack>,
 }
 
@@ -856,26 +1239,62 @@ impl BatchSinkCtx {
     fn new() -> Self {
         Self {
             step_id: 0,
+            len: 0,
             seqs: Vec::with_capacity(HM_STEP_MAX_SLOTS),
         }
     }
 
-    /// Reuse the existing allocation across token steps.
+    /// Reuse the existing per-slot buffers across token steps.
     fn prepare<'a>(&mut self, step_id: u64, seqs: impl Iterator<Item = &'a ActiveSeq>) {
         self.step_id = step_id;
-        self.seqs.clear();
+        let mut len = 0usize;
         for seq in seqs {
-            self.seqs.push(SeqTrack {
-                seq_id: seq.seq_id,
-                sink: seq.job.sink,
-                next_index: AtomicU64::new(seq.next_index),
-                count: AtomicU64::new(seq.count),
-                step_count: AtomicU64::new(0),
-                last_token_id: AtomicU64::new(0),
-                last_flags: AtomicU64::new(0),
-                sink_rejected: AtomicBool::new(false),
-            });
+            let sink = seq.job.sink.clone();
+            if let Some(track) = self.seqs.get_mut(len) {
+                track.seq_id = seq.seq_id;
+                track.sink = sink;
+                track.emitted_base = seq.emitted_base;
+                track.next_index = seq.next_index;
+                track.count = seq.count;
+                track.step_count = 0;
+                track.last_token_id = 0;
+                track.last_flags = 0;
+                track.sink_rejected = false;
+                track.emitted_tokens.clear();
+            } else {
+                self.seqs.push(SeqTrack {
+                    seq_id: seq.seq_id,
+                    sink,
+                    emitted_base: seq.emitted_base,
+                    next_index: seq.next_index,
+                    count: seq.count,
+                    step_count: 0,
+                    last_token_id: 0,
+                    last_flags: 0,
+                    sink_rejected: false,
+                    emitted_tokens: Vec::new(),
+                });
+            }
+            len += 1;
         }
+        self.len = len;
+    }
+
+    fn resolve(&mut self, event: &HmTokenEvent) -> Option<&mut SeqTrack> {
+        if event.slot_index != u32::MAX {
+            let index = event.slot_index as usize;
+            if index >= self.len {
+                return None;
+            }
+            let track = self.seqs.get_mut(index)?;
+            if track.seq_id != event.seq_id {
+                return None;
+            }
+            return Some(track);
+        }
+        self.seqs[..self.len]
+            .iter_mut()
+            .find(|track| track.seq_id == event.seq_id)
     }
 }
 
@@ -883,19 +1302,24 @@ unsafe extern "C" fn batch_token_callback(ctx: *mut c_void, event: *const HmToke
     if ctx.is_null() || event.is_null() {
         return -1;
     }
-    // SAFETY: `ctx` points to a live `BatchSinkCtx` for the whole synchronous
-    // `step_batch` call; the callback never retains the reference.
-    let ctx = unsafe { &*(ctx as *const BatchSinkCtx) };
+    // SAFETY: `ctx` points to a live `BatchSinkCtx` for the synchronous
+    // `step_batch` call; the callback runs only on the engine worker thread.
+    let ctx = unsafe { &mut *(ctx as *mut BatchSinkCtx) };
     // SAFETY: the engine owns `event` for the duration of the callback.
     let event = unsafe { &*event };
     if event.step_id != ctx.step_id {
         return -1;
     }
-    let Some(track) = ctx.seqs.iter().find(|track| track.seq_id == event.seq_id) else {
+    let Some(track) = ctx.resolve(event) else {
         return -1;
     };
-    let expected_index = track.next_index.load(Ordering::Relaxed);
-    if u64::from(event.index) != expected_index {
+    let expected_index = track.next_index;
+    // Parked sessions resume an engine sequence whose `emitted` counter is
+    // cumulative across turns, so event indices carry a per-sequence base.
+    let Some(relative_index) = u64::from(event.index).checked_sub(track.emitted_base) else {
+        return -1;
+    };
+    if relative_index != expected_index {
         return -1;
     }
     if event.flags & !0x0f != 0 {
@@ -904,10 +1328,8 @@ unsafe extern "C" fn batch_token_callback(ctx: *mut c_void, event: *const HmToke
     if event.text_len > TOKEN_TEXT_CAP as u32 {
         return -1;
     }
-    if track.sink_rejected.load(Ordering::Acquire) {
-        track
-            .next_index
-            .store(expected_index + 1, Ordering::Relaxed);
+    if track.sink_rejected {
+        track.next_index = expected_index + 1;
         return 0;
     }
     let text = if event.text_len == 0 {
@@ -924,27 +1346,19 @@ unsafe extern "C" fn batch_token_callback(ctx: *mut c_void, event: *const HmToke
     };
     if track
         .sink
-        .emit(event.token_id, text, event.index, event.flags)
+        .emit(event.token_id, text, relative_index as u32, event.flags)
     {
-        track
-            .next_index
-            .store(expected_index + 1, Ordering::Relaxed);
-        track.count.fetch_add(1, Ordering::Relaxed);
-        track.step_count.fetch_add(1, Ordering::Relaxed);
-        track
-            .last_token_id
-            .store(u64::from(event.token_id), Ordering::Relaxed);
-        track
-            .last_flags
-            .store(u64::from(event.flags), Ordering::Relaxed);
+        track.next_index = expected_index + 1;
+        track.count += 1;
+        track.step_count += 1;
+        track.last_token_id = event.token_id;
+        track.last_flags = event.flags;
+        track.emitted_tokens.push(event.token_id);
     } else {
         // Closed sink or backpressure is terminal for this sequence only; keep
-        // advancing `next_index` so remaining speculative tokens in the same
-        // step stay accepted and never desynchronize TP ranks.
-        track
-            .next_index
-            .store(expected_index + 1, Ordering::Relaxed);
-        track.sink_rejected.store(true, Ordering::Release);
+        // advancing `next_index` so remaining speculative tokens stay accepted.
+        track.next_index = expected_index + 1;
+        track.sink_rejected = true;
     }
     0
 }
@@ -959,6 +1373,8 @@ pub struct FfiExtensions {
     pub set_seq_images: Option<HmSetSeqImagesFn>,
     pub set_seq_sampling: Option<HmSetSeqSamplingFn>,
     pub attach_prefix: Option<AttachPrefixFn>,
+    pub seed_drafts: Option<HmSeedDraftsFn>,
+    pub set_text_mode: Option<HmSetTextModeFn>,
 }
 
 pub struct FfiBackend {
@@ -971,10 +1387,16 @@ pub struct FfiBackend {
     prefix_cache_enabled: bool,
     mixed_batch_enabled: bool,
     max_batch_seqs: usize,
-    mixed_prefill_chunk: usize,
+    latency_budget: LatencyBudget,
+    solo_prefill_chunk: usize,
+    text_mode: bool,
     broken: Arc<AtomicBool>,
     queue: Arc<JobQueue>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    fabric_gate: Arc<FabricGate>,
+    speculator: Mutex<Option<Arc<Mutex<SuffixSpeculator>>>>,
+    session_max_parked: usize,
+    session_ttl: Duration,
 }
 
 // SAFETY: `FfiBackend::new` requires the caller to uphold that `ctx` and
@@ -1006,7 +1428,7 @@ impl Drop for FfiBackend {
 }
 
 impl FfiBackend {
-    /// Wrap the ABI v2 engine step entry point.
+    /// Wrap the ABI v3 engine step entry point.
     ///
     /// # Safety
     /// `ctx` must remain valid and safe to share across threads for the
@@ -1024,10 +1446,16 @@ impl FfiBackend {
             prefix_cache_enabled: true,
             mixed_batch_enabled: false,
             max_batch_seqs: DEFAULT_MAX_BATCH_SEQS,
-            mixed_prefill_chunk: DEFAULT_MIXED_PREFILL_CHUNK,
+            latency_budget: LatencyBudget::default(),
+            solo_prefill_chunk: DEFAULT_SOLO_PREFILL_CHUNK,
+            text_mode: false,
             broken: Arc::new(AtomicBool::new(false)),
             queue: JobQueue::new(),
             worker: Mutex::new(None),
+            fabric_gate: Arc::new(FabricGate::new()),
+            speculator: Mutex::new(None),
+            session_max_parked: DEFAULT_MAX_PARKED_SESSIONS,
+            session_ttl: session_ttl(crate::session::DEFAULT_SESSION_TTL_SECS),
         }
     }
 
@@ -1062,13 +1490,45 @@ impl FfiBackend {
     }
 
     pub fn with_max_batch_seqs(mut self, max_batch_seqs: usize) -> Self {
-        self.max_batch_seqs = max_batch_seqs.clamp(1, HM_STEP_MAX_SLOTS);
+        self.max_batch_seqs = max_batch_seqs.clamp(1, HM_MAX_BATCH_SEQS);
         self
     }
 
     pub fn with_mixed_prefill_chunk(mut self, mixed_prefill_chunk: usize) -> Self {
-        self.mixed_prefill_chunk =
-            mixed_prefill_chunk.clamp(HM_MIXED_PREFILL_CHUNK_MIN, HM_PREFILL_RING_CHUNK);
+        let chunk = mixed_prefill_chunk.clamp(HM_MIXED_PREFILL_CHUNK_MIN, MAX_PREFILL_RING_CHUNK);
+        self.latency_budget.max_chunk = chunk;
+        self.latency_budget.min_chunk = self
+            .latency_budget
+            .min_chunk
+            .min(chunk)
+            .max(HM_MIXED_PREFILL_CHUNK_MIN);
+        self
+    }
+
+    pub fn with_latency_budget(mut self, budget: LatencyBudget) -> Self {
+        self.latency_budget = budget.clamped();
+        self
+    }
+
+    pub fn with_solo_prefill_chunk(mut self, solo_prefill_chunk: usize) -> Self {
+        self.solo_prefill_chunk =
+            solo_prefill_chunk.clamp(MIN_SOLO_PREFILL_CHUNK, MAX_PREFILL_RING_CHUNK);
+        self
+    }
+
+    pub fn with_text_mode(mut self, text_mode: bool) -> Self {
+        self.text_mode = text_mode;
+        self
+    }
+
+    pub fn with_session_config(mut self, max_parked: usize, ttl: Duration) -> Self {
+        self.session_max_parked = max_parked.min(crate::session::MAX_PARKED_SESSION_CEILING);
+        self.session_ttl = ttl.max(Duration::from_millis(1));
+        self
+    }
+
+    pub fn with_fabric_gate(mut self, gate: Arc<FabricGate>) -> Self {
+        self.fabric_gate = gate;
         self
     }
 
@@ -1080,6 +1540,7 @@ impl FfiBackend {
         if guard.is_some() {
             return Ok(());
         }
+        let speculator = self.speculator.lock().ok().and_then(|guard| guard.clone());
         let config = WorkerConfig {
             engine: EngineHandle {
                 ctx: self.ctx,
@@ -1091,9 +1552,15 @@ impl FfiBackend {
             prefix_cache_enabled: self.prefix_cache_enabled,
             mixed_batch_enabled: self.mixed_batch_enabled,
             max_batch_seqs: self.max_batch_seqs,
-            mixed_prefill_chunk: self.mixed_prefill_chunk,
+            latency_budget: self.latency_budget,
+            solo_prefill_chunk: self.solo_prefill_chunk,
+            text_mode: self.text_mode,
             broken: self.broken.clone(),
             queue: self.queue.clone(),
+            fabric_gate: self.fabric_gate.clone(),
+            speculator,
+            session_max_parked: self.session_max_parked,
+            session_ttl: self.session_ttl,
         };
         let broken = self.broken.clone();
         let queue = self.queue.clone();
@@ -1105,9 +1572,8 @@ impl FfiBackend {
                 }));
                 if outcome.is_err() {
                     broken.store(true, Ordering::Release);
-                    // Dropping queued jobs wakes blocked callers with Unavailable.
                     let jobs = queue.close_and_drain();
-                    drop(jobs);
+                    fail_jobs(jobs, BackendError::Unavailable);
                 }
             })
             .map_err(|err| {
@@ -1115,6 +1581,56 @@ impl FfiBackend {
             })?;
         *guard = Some(handle);
         Ok(())
+    }
+
+    fn submit_async_inner(
+        &self,
+        _ticket: DispatchTicket,
+        request: Arc<BatchRequest>,
+        sink: Arc<dyn TokenSink>,
+        lease: Option<Arc<AdmissionLease>>,
+        completion: BackendCompletionFn,
+    ) -> Result<(), BackendError> {
+        if self.broken.load(Ordering::Acquire) {
+            return Err(BackendError::Unavailable);
+        }
+        if request.cancel.load(Ordering::Acquire) {
+            return Err(BackendError::Cancelled);
+        }
+        let len = request.input_tokens.len();
+        let prefix_tokens = if self.prefix_cache_enabled && len > 0 {
+            request
+                .prefix
+                .as_ref()
+                .map(|prefix| (prefix.matched_tokens as usize).min(len - 1))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let total = len.saturating_sub(prefix_tokens);
+        if total == 0 {
+            return Err(BackendError::Rejected(
+                "prompt has no tokens after cached prefix".to_owned(),
+            ));
+        }
+        let _ = u32::try_from(prefix_tokens + total)
+            .map_err(|_| BackendError::Rejected("prompt position exceeds ABI range".to_owned()))?;
+        self.start_worker()?;
+        if self.broken.load(Ordering::Acquire) {
+            return Err(BackendError::Unavailable);
+        }
+        let job = Job {
+            request,
+            sink,
+            lease,
+            prefix_tokens,
+            total,
+            completion: Some(completion),
+        };
+        self.queue.push(job).map_err(|job| {
+            complete_job(job, Err(BackendError::Unavailable), false);
+            BackendError::Unavailable
+        })
     }
 }
 
@@ -1137,14 +1653,23 @@ struct WorkerConfig {
     prefix_cache_enabled: bool,
     mixed_batch_enabled: bool,
     max_batch_seqs: usize,
-    mixed_prefill_chunk: usize,
+    latency_budget: LatencyBudget,
+    solo_prefill_chunk: usize,
+    text_mode: bool,
     broken: Arc<AtomicBool>,
     queue: Arc<JobQueue>,
+    fabric_gate: Arc<FabricGate>,
+    speculator: Option<Arc<Mutex<SuffixSpeculator>>>,
+    session_max_parked: usize,
+    session_ttl: Duration,
 }
 
 struct ActiveSeq {
     job: Job,
     seq_id: u32,
+    scope: SpecScope,
+    cohort: u64,
+    emitted_base: u64,
     cancel: Arc<AtomicBool>,
     prefix_tokens: usize,
     total: usize,
@@ -1153,12 +1678,18 @@ struct ActiveSeq {
     max_tokens: u32,
     prefill_offset: usize,
     prefill_done: bool,
+    resumed: bool,
     last_token_id: u32,
     last_pos: u32,
     next_index: u64,
     count: u64,
     touched_engine: bool,
     terminal: Option<Result<BatchResult, BackendError>>,
+    session_key: Option<SessionKey>,
+    park_on_finish: bool,
+    session_hasher: Option<SessionHasher>,
+    tail: Vec<u32>,
+    template: Option<Arc<DsmlTemplatePlan>>,
 }
 
 impl ActiveSeq {
@@ -1171,13 +1702,98 @@ impl ActiveSeq {
             finish_reason,
         }
     }
+
+    fn note_emitted(&mut self, tokens: &[u32]) {
+        if tokens.is_empty() {
+            return;
+        }
+        let keep = 64usize;
+        if self.tail.len() + tokens.len() <= keep {
+            self.tail.extend_from_slice(tokens);
+        } else {
+            let combined: Vec<u32> = self
+                .tail
+                .iter()
+                .copied()
+                .chain(tokens.iter().copied())
+                .collect();
+            let start = combined.len().saturating_sub(keep);
+            self.tail.clear();
+            self.tail.extend_from_slice(&combined[start..]);
+        }
+        if let Some(hasher) = &mut self.session_hasher {
+            hasher.extend(tokens);
+        }
+    }
 }
 
 struct PendingCancel {
     seq_id: u32,
     pos: u32,
-    completion: std::sync::mpsc::Sender<Result<BatchResult, BackendError>>,
+    completion: Option<BackendCompletionFn>,
     result: Result<BatchResult, BackendError>,
+}
+
+impl PendingCancel {
+    fn complete(self) {
+        let PendingCancel {
+            completion, result, ..
+        } = self;
+        if let Some(completion) = completion {
+            completion(BackendCompletion {
+                result,
+                parked: false,
+            });
+        }
+    }
+
+    fn fail(self, err: &BackendError) {
+        let PendingCancel {
+            completion, result, ..
+        } = self;
+        let result = match result {
+            Ok(_) => Err(err.clone()),
+            Err(existing) => Err(existing),
+        };
+        if let Some(completion) = completion {
+            completion(BackendCompletion {
+                result,
+                parked: false,
+            });
+        }
+    }
+}
+
+struct ParkedSeq {
+    scope_hash: u64,
+    seq_id: u32,
+    last_pos: u32,
+    total_len: usize,
+    emitted_total: u64,
+    state_hash: [u8; 32],
+    lease: Option<Arc<AdmissionLease>>,
+    last_used: Instant,
+}
+
+#[derive(Clone, Copy)]
+enum StepTiming {
+    None,
+    Decode,
+    Prefill { tokens: usize },
+}
+
+struct EmaState {
+    prefill_ms_per_tok: f64,
+    decode_step_ms: f64,
+}
+
+impl Default for EmaState {
+    fn default() -> Self {
+        Self {
+            prefill_ms_per_tok: DEFAULT_PREFILL_MS_PER_TOK,
+            decode_step_ms: DEFAULT_DECODE_STEP_MS,
+        }
+    }
 }
 
 struct EngineWorker {
@@ -1188,15 +1804,25 @@ struct EngineWorker {
     prefix_cache_enabled: bool,
     mixed_batch_enabled: bool,
     max_batch_seqs: usize,
-    mixed_prefill_chunk: usize,
+    latency_budget: LatencyBudget,
+    solo_prefill_chunk: usize,
+    text_mode: bool,
     broken: Arc<AtomicBool>,
     queue: Arc<JobQueue>,
+    fabric_gate: Arc<FabricGate>,
+    speculator: Option<Arc<Mutex<SuffixSpeculator>>>,
+    session_max_parked: usize,
+    session_ttl: Duration,
     next_step_id: u64,
     next_seq_id: u32,
+    ema: EmaState,
+    batch: Box<AlignedBatch>,
     decode_indices: Vec<usize>,
     staged_cancels: Vec<PendingCancel>,
     mixed_tokens: Vec<u32>,
     sink_ctx: BatchSinkCtx,
+    parked: HashMap<SessionKey, ParkedSeq>,
+    orphan_cancels: Vec<(u32, u32)>,
 }
 
 impl EngineWorker {
@@ -1209,15 +1835,25 @@ impl EngineWorker {
             prefix_cache_enabled: config.prefix_cache_enabled,
             mixed_batch_enabled: config.mixed_batch_enabled,
             max_batch_seqs: config.max_batch_seqs,
-            mixed_prefill_chunk: config.mixed_prefill_chunk,
+            latency_budget: config.latency_budget.clamped(),
+            solo_prefill_chunk: config.solo_prefill_chunk,
+            text_mode: config.text_mode,
             broken: config.broken,
             queue: config.queue,
+            fabric_gate: config.fabric_gate,
+            speculator: config.speculator,
+            session_max_parked: config.session_max_parked.max(1),
+            session_ttl: config.session_ttl.max(Duration::from_millis(1)),
             next_step_id: 1,
             next_seq_id: 1,
+            ema: EmaState::default(),
+            batch: AlignedBatch::new(),
             decode_indices: Vec::with_capacity(HM_STEP_MAX_SLOTS),
             staged_cancels: Vec::with_capacity(HM_STEP_MAX_SLOTS),
             mixed_tokens: Vec::with_capacity(HM_STEP_PREFILL_RING_TOKENS),
             sink_ctx: BatchSinkCtx::new(),
+            parked: HashMap::new(),
+            orphan_cancels: Vec::new(),
         }
     }
 
@@ -1230,38 +1866,69 @@ impl EngineWorker {
         Ok(self.next_step_id)
     }
 
-    fn call_step(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn call_engine_step(
+        engine: &EngineHandle,
         batch: &HmStepBatch,
+        fabric_gate: &FabricGate,
+        broken: &AtomicBool,
+        next_step_id: &mut u64,
+        ema: &mut EmaState,
+        timing: StepTiming,
         cb: HmTokenCb,
         cb_ctx: *mut c_void,
     ) -> Result<(), c_int> {
+        let _step_guard = fabric_gate.begin_step();
+        let started = Instant::now();
         // SAFETY: `FfiBackend::new` guarantees `ctx` validity and that
         // `step_batch` never unwinds; `batch` and `cb_ctx` are live for the
         // synchronous call and the callback never retains them.
-        let status = unsafe {
-            (self.engine.step_batch)(self.engine.ctx, batch as *const HmStepBatch, cb, cb_ctx)
-        };
+        let status =
+            unsafe { (engine.step_batch)(engine.ctx, batch as *const HmStepBatch, cb, cb_ctx) };
         if status != 0 {
             if status_is_fatal(status) {
-                self.broken.store(true, Ordering::Release);
+                broken.store(true, Ordering::Release);
             }
             return Err(status);
         }
-        self.next_step_id = self.next_step_id.saturating_add(1);
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        match timing {
+            StepTiming::None => {}
+            StepTiming::Decode => {
+                if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
+                    ema.decode_step_ms = 0.9 * ema.decode_step_ms + 0.1 * elapsed_ms;
+                }
+            }
+            StepTiming::Prefill { tokens } if tokens > 0 => {
+                let per_tok = elapsed_ms / tokens as f64;
+                if per_tok.is_finite() && per_tok > 0.0 {
+                    ema.prefill_ms_per_tok = 0.9 * ema.prefill_ms_per_tok + 0.1 * per_tok;
+                }
+            }
+            StepTiming::Prefill { .. } => {}
+        }
+        *next_step_id = next_step_id.saturating_add(1);
         Ok(())
     }
 
-    fn complete(job: Job, result: Result<BatchResult, BackendError>) {
-        let Job { completion, .. } = job;
-        let _ = completion.send(result);
+    fn budget_chunk(&self, remaining: usize) -> usize {
+        if remaining == 0 {
+            return 0;
+        }
+        let headroom = (self.latency_budget.step_budget_ms - self.ema.decode_step_ms).max(0.0);
+        let per_tok = self.ema.prefill_ms_per_tok.max(0.01);
+        let raw = (headroom / per_tok).floor();
+        let raw = if raw.is_finite() && raw > 0.0 {
+            raw as usize
+        } else {
+            0
+        };
+        raw.clamp(self.latency_budget.min_chunk, self.latency_budget.max_chunk)
+            .min(remaining)
     }
 
-    fn complete_completion(
-        completion: std::sync::mpsc::Sender<Result<BatchResult, BackendError>>,
-        result: Result<BatchResult, BackendError>,
-    ) {
-        let _ = completion.send(result);
+    fn complete(job: Job, result: Result<BatchResult, BackendError>) {
+        complete_job(job, result, false);
     }
 
     fn apply_images(&self, seq_id: u32, images: &[ImageRecord]) -> Result<(), BackendError> {
@@ -1301,17 +1968,30 @@ impl EngineWorker {
         Ok(())
     }
 
-    fn apply_sampling(&self, seq_id: u32, request: &BatchRequest) -> Result<(), BackendError> {
+    fn apply_sampling(
+        &self,
+        seq_id: u32,
+        request: &BatchRequest,
+        emitted_base: u64,
+    ) -> Result<(), BackendError> {
         let Some(set_sampling) = self.ext.set_seq_sampling else {
             return Ok(());
         };
+        // The engine counts generated tokens cumulatively over a parked
+        // sequence's lifetime, so the per-turn budget is offset by its base.
+        let max_tokens = u32::try_from(emitted_base)
+            .ok()
+            .and_then(|base| base.checked_add(request.max_tokens))
+            .ok_or_else(|| {
+                BackendError::Rejected("session token count exceeds ABI range".to_owned())
+            })?;
         let params = HmRuntimeSampleParams {
             seq_id,
             temperature: request.sampling.temperature,
             top_p: request.sampling.top_p,
             top_k: request.sampling.top_k,
             seed: request.seed.unwrap_or(0),
-            max_tokens: request.max_tokens,
+            max_tokens,
             eos_token_id: self.eos_token_id,
             flags: u32::from(self.spec_enabled),
         };
@@ -1331,7 +2011,7 @@ impl EngineWorker {
     }
 
     fn fail_everything(
-        &self,
+        &mut self,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
         err: BackendError,
@@ -1340,33 +2020,134 @@ impl EngineWorker {
             Self::complete(seq.job, Err(err.clone()));
         }
         for item in pending_cancels.drain(..) {
-            Self::complete_completion(item.completion, Err(err.clone()));
+            item.fail(&err);
+        }
+        self.parked.clear();
+        self.orphan_cancels.clear();
+    }
+
+    fn expire_parked(&mut self) {
+        let now = Instant::now();
+        let ttl = self.session_ttl;
+        let expired: Vec<SessionKey> = self
+            .parked
+            .iter()
+            .filter(|(_, entry)| now.saturating_duration_since(entry.last_used) >= ttl)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired {
+            if let Some(entry) = self.parked.remove(&key) {
+                self.orphan_cancels.push((entry.seq_id, entry.last_pos));
+                drop(entry.lease);
+            }
         }
     }
 
+    fn purge_parked_user(&mut self, user_id: u32) -> usize {
+        let keys: Vec<SessionKey> = self
+            .parked
+            .iter()
+            .filter(|(key, _)| key.user_id == user_id)
+            .map(|(key, _)| *key)
+            .collect();
+        let mut removed = 0usize;
+        for key in keys {
+            if let Some(entry) = self.parked.remove(&key) {
+                self.orphan_cancels.push((entry.seq_id, entry.last_pos));
+                drop(entry.lease);
+                removed += 1;
+            }
+        }
+        removed
+    }
+
+    fn park_seq(&mut self, seq: ActiveSeq, result: BatchResult) {
+        let Some(key) = seq.session_key else {
+            Self::complete(seq.job, Ok(result));
+            return;
+        };
+        let scope_hash = seq.job.request.scope_hash;
+        let state_hash = seq
+            .session_hasher
+            .as_ref()
+            .map(SessionHasher::hash)
+            .unwrap_or([0u8; 32]);
+        let total_len = seq.input_len.saturating_add(seq.count as usize);
+        let emitted_total = seq.emitted_base.saturating_add(seq.count);
+        let last_pos = seq.last_pos;
+        let lease = seq.job.lease.clone();
+        let job = seq.job;
+        complete_job(job, Ok(result), true);
+        if let Some(old) = self.parked.remove(&key) {
+            self.orphan_cancels.push((old.seq_id, old.last_pos));
+            drop(old.lease);
+        }
+        self.expire_parked();
+        while self.parked.len() >= self.session_max_parked {
+            let Some(old_key) = self
+                .parked
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| *key)
+            else {
+                break;
+            };
+            if let Some(old) = self.parked.remove(&old_key) {
+                self.orphan_cancels.push((old.seq_id, old.last_pos));
+                drop(old.lease);
+            }
+        }
+        self.parked.insert(
+            key,
+            ParkedSeq {
+                scope_hash,
+                seq_id: seq.seq_id,
+                last_pos,
+                total_len,
+                emitted_total,
+                state_hash,
+                lease,
+                last_used: Instant::now(),
+            },
+        );
+    }
+
     fn drain_terminals(
-        &self,
+        &mut self,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
     ) {
         let mut index = 0;
         while index < active.len() {
-            if active[index].terminal.is_some() {
-                let mut seq = active.swap_remove(index);
-                let result = seq.terminal.take().expect("terminal result");
-                if seq.touched_engine && !self.broken.load(Ordering::Acquire) {
-                    let Job { completion, .. } = seq.job;
-                    pending_cancels.push(PendingCancel {
-                        seq_id: seq.seq_id,
-                        pos: seq.last_pos,
-                        completion,
-                        result,
-                    });
-                } else {
-                    Self::complete(seq.job, result);
-                }
-            } else {
+            if active[index].terminal.is_none() {
                 index += 1;
+                continue;
+            }
+            let mut seq = active.swap_remove(index);
+            let result = seq.terminal.take().expect("terminal result");
+            let should_park = !self.broken.load(Ordering::Acquire)
+                && seq.touched_engine
+                && seq.park_on_finish
+                && seq.session_key.is_some();
+            let result = match result {
+                Ok(outcome) if should_park => {
+                    self.park_seq(seq, outcome);
+                    continue;
+                }
+                other => other,
+            };
+            if seq.touched_engine && !self.broken.load(Ordering::Acquire) {
+                let completion = seq.job.completion.take();
+                let item = PendingCancel {
+                    seq_id: seq.seq_id,
+                    pos: seq.last_pos,
+                    completion,
+                    result,
+                };
+                drop(seq.job);
+                pending_cancels.push(item);
+            } else {
+                Self::complete(seq.job, result);
             }
         }
     }
@@ -1376,44 +2157,51 @@ impl EngineWorker {
         while !remaining.is_empty() {
             let take = remaining.len().min(HM_STEP_MAX_SLOTS);
             let chunk: Vec<PendingCancel> = remaining.drain(..take).collect();
-            let fail_chunk = |chunk: Vec<PendingCancel>, err: &BackendError| {
-                for item in chunk {
-                    let result = match item.result {
-                        Ok(_) => Err(err.clone()),
-                        Err(existing) => Err(existing),
-                    };
-                    Self::complete_completion(item.completion, result);
-                }
-            };
             let step_id = match self.peek_step_id() {
                 Ok(step_id) => step_id,
                 Err(err) => {
-                    fail_chunk(chunk, &err);
+                    for item in chunk {
+                        item.fail(&err);
+                    }
                     continue;
                 }
             };
-            let mut batch = HmStepBatch::empty(step_id);
-            batch.n_slots = chunk.len() as u32;
+            self.batch.reset(step_id, chunk.len(), 0);
             for (index, item) in chunk.iter().enumerate() {
-                let mut slot = HmStepSlot::empty();
+                let slot = &mut self.batch.batch.slots[index];
+                *slot = HmStepSlot::empty();
                 slot.seq_id = item.seq_id;
                 slot.pos = item.pos;
                 slot.kind = HM_STEP_KIND_CANCEL;
-                batch.slots[index] = slot;
             }
-            let status = self.call_step(&batch, discard_token_callback, std::ptr::null_mut());
+            self.batch.batch.n_slots = chunk.len() as u32;
+            let status = Self::call_engine_step(
+                &self.engine,
+                &self.batch.batch,
+                &self.fabric_gate,
+                &self.broken,
+                &mut self.next_step_id,
+                &mut self.ema,
+                StepTiming::None,
+                discard_token_callback,
+                std::ptr::null_mut(),
+            );
             match status {
                 Ok(()) => {
                     for item in chunk {
-                        Self::complete_completion(item.completion, item.result);
+                        item.complete();
                     }
                 }
                 Err(status) => {
                     let err =
                         BackendError::Rejected(format!("cancel step failed with status {status}"));
-                    fail_chunk(chunk, &err);
+                    for item in chunk {
+                        item.fail(&err);
+                    }
                     if self.broken.load(Ordering::Acquire) {
-                        fail_chunk(remaining, &err);
+                        for item in remaining.drain(..) {
+                            item.fail(&err);
+                        }
                         return;
                     }
                 }
@@ -1423,35 +2211,98 @@ impl EngineWorker {
 
     /// Append pending cancel slots to the current step batch while leaving room
     /// for them, avoiding a standalone cluster round-trip per finished request.
-    fn pack_staged_cancels(&mut self, batch: &mut HmStepBatch, pending: &mut Vec<PendingCancel>) {
-        let room = HM_STEP_MAX_SLOTS.saturating_sub(batch.n_slots as usize);
+    fn pack_staged_cancels(&mut self, pending: &mut Vec<PendingCancel>) {
+        let room = HM_STEP_MAX_SLOTS.saturating_sub(self.batch.batch.n_slots as usize);
         let take = room.min(pending.len());
         self.staged_cancels.clear();
         self.staged_cancels.extend(pending.drain(..take));
         for item in &self.staged_cancels {
-            let index = batch.n_slots as usize;
-            let mut slot = HmStepSlot::empty();
+            let index = self.batch.batch.n_slots as usize;
+            let slot = &mut self.batch.batch.slots[index];
+            *slot = HmStepSlot::empty();
             slot.seq_id = item.seq_id;
             slot.pos = item.pos;
             slot.kind = HM_STEP_KIND_CANCEL;
-            batch.slots[index] = slot;
-            batch.n_slots += 1;
+            self.batch.batch.n_slots += 1;
         }
     }
 
     fn complete_staged_cancels(&mut self) {
         for item in self.staged_cancels.drain(..) {
-            Self::complete_completion(item.completion, item.result);
+            item.complete();
         }
     }
 
     fn fail_staged_cancels(&mut self, err: &BackendError) {
         for item in self.staged_cancels.drain(..) {
-            let result = match item.result {
-                Ok(_) => Err(err.clone()),
-                Err(existing) => Err(existing),
-            };
-            Self::complete_completion(item.completion, result);
+            item.fail(err);
+        }
+    }
+
+    /// Flush the sink wake for one slot and commit its emitted tokens to the
+    /// shared suffix speculator after a successful step.
+    fn commit_slot_emitted(&mut self, seq: &mut ActiveSeq, slot_index: usize) {
+        let Some(track) = self.sink_ctx.seqs.get_mut(slot_index) else {
+            return;
+        };
+        track.sink.flush();
+        if track.emitted_tokens.is_empty() {
+            return;
+        }
+        let emitted = std::mem::take(&mut track.emitted_tokens);
+        seq.note_emitted(&emitted);
+        if let Some(speculator) = &self.speculator
+            && let Ok(mut guard) = speculator.lock()
+        {
+            guard.commit_tokens(seq.scope, &emitted);
+        }
+        if let Some(track) = self.sink_ctx.seqs.get_mut(slot_index) {
+            track.emitted_tokens = emitted;
+            track.emitted_tokens.clear();
+        }
+    }
+
+    fn seed_drafts_for(&mut self, seq: &ActiveSeq) {
+        let Some(seed) = self.ext.seed_drafts else {
+            return;
+        };
+        let Some(speculator) = &self.speculator else {
+            return;
+        };
+        let Ok(guard) = speculator.lock() else {
+            return;
+        };
+        let max_k = guard.config().max_spec.clamp(1, MAX_SUFFIX_K as usize);
+        let mut drafts: Vec<u32>;
+        let source;
+        if let Some(template) = &seq.template
+            && let Some(draft) = template.match_tail(&seq.tail)
+            && !draft.is_empty()
+        {
+            drafts = draft.to_vec();
+            source = HM_DRAFT_SOURCE_TEMPLATE;
+        } else if let Some(plan) = guard.query(seq.scope, &seq.tail) {
+            if plan.draft_tokens.is_empty() {
+                return;
+            }
+            drafts = plan.draft_tokens;
+            source = HM_DRAFT_SOURCE_SUFFIX;
+        } else {
+            return;
+        }
+        drop(guard);
+        drafts.truncate(max_k);
+        let Ok(count) = u32::try_from(drafts.len()) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        // SAFETY: `drafts` lives for the synchronous call and the engine handle
+        // is owned by this worker thread.
+        let status = unsafe { seed(self.engine.ctx, seq.seq_id, drafts.as_ptr(), count, source) };
+        if status != 0 && status_is_fatal(status) {
+            self.broken.store(true, Ordering::Release);
         }
     }
 
@@ -1460,6 +2311,7 @@ impl EngineWorker {
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
     ) {
+        self.expire_parked();
         while active.len() < self.max_batch_seqs {
             if self.broken.load(Ordering::Acquire) {
                 break;
@@ -1467,35 +2319,76 @@ impl EngineWorker {
             if !pending_cancels.is_empty() {
                 break;
             }
-            let Some(job) = self.queue.pop() else {
+            let Some(mut job) = self.queue.pop() else {
                 break;
             };
-            let cancel = job.request.get().cancel.clone();
+            let request = job.request.clone();
+            let cancel = request.cancel.clone();
             if cancel.load(Ordering::Acquire) {
                 Self::complete(job, Err(BackendError::Cancelled));
                 continue;
             }
-            let seq_id = self.next_seq_id;
-            self.next_seq_id = self.next_seq_id.wrapping_add(1).max(1);
-            let mut touched_engine = false;
-            if !job.request.get().images.is_empty()
-                && let Err(err) = self.apply_images(seq_id, &job.request.get().images)
+            let session = request.session.clone();
+            let mut resumed_seq_id: Option<u32> = None;
+            let mut matched_prefix: Option<usize> = None;
+            let mut emitted_base = 0u64;
+            if let Some(sreq) = &session
+                && let Some(parked) = self.parked.remove(&sreq.key)
+            {
+                let prefix_len = parked.total_len;
+                let matches = parked.scope_hash == request.scope_hash
+                    && request.images.is_empty()
+                    && prefix_len < request.input_tokens.len()
+                    && session_state_hash(request.scope_hash, &request.input_tokens[..prefix_len])
+                        == parked.state_hash;
+                if matches {
+                    if let Some(new_lease) = job.lease.take() {
+                        new_lease.release();
+                    }
+                    job.lease = parked.lease;
+                    resumed_seq_id = Some(parked.seq_id);
+                    matched_prefix = Some(prefix_len);
+                    emitted_base = parked.emitted_total;
+                } else {
+                    self.orphan_cancels.push((parked.seq_id, parked.last_pos));
+                    drop(parked.lease);
+                }
+            }
+            let resumed = resumed_seq_id.is_some();
+            let seq_id = match resumed_seq_id {
+                Some(id) => id,
+                None => {
+                    let id = self.next_seq_id;
+                    self.next_seq_id = self.next_seq_id.wrapping_add(1).max(1);
+                    id
+                }
+            };
+            let mut touched_engine = resumed;
+            if !resumed
+                && !request.images.is_empty()
+                && let Err(err) = self.apply_images(seq_id, &request.images)
             {
                 Self::complete(job, Err(err));
                 continue;
             }
-            if !job.request.get().images.is_empty() {
+            if !request.images.is_empty() {
                 touched_engine = true;
             }
-            if let Err(err) = self.apply_sampling(seq_id, job.request.get()) {
+            if let Err(err) = self.apply_sampling(seq_id, &request, emitted_base) {
                 if touched_engine && !self.broken.load(Ordering::Acquire) {
-                    let Job { completion, .. } = job;
-                    pending_cancels.push(PendingCancel {
+                    let pos = if resumed {
+                        matched_prefix.unwrap_or(0).saturating_sub(1) as u32
+                    } else {
+                        0
+                    };
+                    let item = PendingCancel {
                         seq_id,
-                        pos: 0,
-                        completion,
+                        pos,
+                        completion: job.completion.take(),
                         result: Err(err),
-                    });
+                    };
+                    drop(job);
+                    pending_cancels.push(item);
                 } else {
                     Self::complete(job, Err(err));
                 }
@@ -1504,15 +2397,28 @@ impl EngineWorker {
             if touched_engine || self.ext.set_seq_sampling.is_some() {
                 touched_engine = true;
             }
-            let request = job.request.get();
             let input_len = request.input_tokens.len();
-            let (mut prefix_tokens, mut total) = if self.ext.attach_prefix.is_some() {
+            let gen_start = match u32::try_from(input_len) {
+                Ok(value) => value,
+                Err(_) => {
+                    Self::complete(
+                        job,
+                        Err(BackendError::Rejected(
+                            "prompt position exceeds ABI range".to_owned(),
+                        )),
+                    );
+                    continue;
+                }
+            };
+            let (mut prefix_tokens, mut total) = if let Some(prefix_len) = matched_prefix {
+                (prefix_len, input_len - prefix_len)
+            } else if self.ext.attach_prefix.is_some() {
                 (0usize, input_len)
             } else {
                 (job.prefix_tokens, job.total)
             };
-            let gen_start = job.gen_start;
-            if self.prefix_cache_enabled
+            if !resumed
+                && self.prefix_cache_enabled
                 && let Some(attach) = self.ext.attach_prefix
                 && request.images.is_empty()
                 && input_len >= HM_LIVE_PREFIX_MIN_TOKENS
@@ -1550,9 +2456,39 @@ impl EngineWorker {
             }
             let max_tokens = request.max_tokens;
             let last_token_id = *request.input_tokens.last().unwrap_or(&0);
+            let scope = SpecScope {
+                user_id: request.user_id,
+                model_id: request.model_id,
+                tokenizer_hash: request.tokenizer_hash,
+            };
+            if let Some(speculator) = &self.speculator
+                && let Ok(mut guard) = speculator.lock()
+            {
+                let start = input_len.saturating_sub(4096);
+                guard.commit_tokens(scope, &request.input_tokens[start..]);
+            }
+            let session_key = session.as_ref().map(|sreq| sreq.key);
+            let park_on_finish = session.as_ref().is_some_and(|sreq| sreq.park_on_finish);
+            let session_hasher = session.as_ref().map(|_| {
+                let mut hasher = SessionHasher::new(request.scope_hash);
+                hasher.extend(&request.input_tokens);
+                hasher
+            });
+            let tail_start = input_len.saturating_sub(64);
+            let tail = request.input_tokens[tail_start..].to_vec();
+            let template = request.template.clone();
+            let cohort = cohort_key(request.scope_hash, &request.input_tokens);
+            let last_pos = if resumed {
+                prefix_tokens.saturating_sub(1) as u32
+            } else {
+                gen_start.saturating_sub(1)
+            };
             active.push(ActiveSeq {
                 job,
                 seq_id,
+                scope,
+                cohort,
+                emitted_base,
                 cancel,
                 prefix_tokens,
                 total,
@@ -1561,12 +2497,18 @@ impl EngineWorker {
                 max_tokens,
                 prefill_offset: 0,
                 prefill_done: false,
+                resumed,
                 last_token_id,
-                last_pos: gen_start.saturating_sub(1),
+                last_pos,
                 next_index: 0,
                 count: 0,
                 touched_engine,
                 terminal: None,
+                session_key,
+                park_on_finish,
+                session_hasher,
+                tail,
+                template,
             });
         }
     }
@@ -1596,33 +2538,42 @@ impl EngineWorker {
             let Ok(step_id) = self.peek_step_id() else {
                 return;
             };
-            let mut batch = HmStepBatch::empty(step_id);
-            batch.n_slots = chunk.len() as u32;
+            self.batch.reset(step_id, chunk.len(), 0);
             for (index, &(seq_id, pos)) in chunk.iter().enumerate() {
-                let mut slot = HmStepSlot::empty();
+                let slot = &mut self.batch.batch.slots[index];
+                *slot = HmStepSlot::empty();
                 slot.seq_id = seq_id;
                 slot.pos = pos;
                 slot.kind = HM_STEP_KIND_CANCEL;
-                batch.slots[index] = slot;
             }
-            let _ = self.call_step(&batch, discard_token_callback, std::ptr::null_mut());
+            self.batch.batch.n_slots = chunk.len() as u32;
+            let _ = Self::call_engine_step(
+                &self.engine,
+                &self.batch.batch,
+                &self.fabric_gate,
+                &self.broken,
+                &mut self.next_step_id,
+                &mut self.ema,
+                StepTiming::None,
+                discard_token_callback,
+                std::ptr::null_mut(),
+            );
         }
     }
 
     fn apply_track(seq: &mut ActiveSeq, track: &SeqTrack, is_decode: bool) {
         seq.touched_engine = true;
-        if track.sink_rejected.load(Ordering::Acquire) {
+        if track.sink_rejected {
             seq.terminal = Some(Err(BackendError::Rejected(
                 "token sink rejected output".to_owned(),
             )));
             return;
         }
-        let step_count = track.step_count.load(Ordering::Relaxed);
-        if step_count > 0 {
-            seq.next_index = track.next_index.load(Ordering::Relaxed);
-            seq.count = track.count.load(Ordering::Relaxed);
-            seq.last_token_id = track.last_token_id.load(Ordering::Relaxed) as u32;
-            let last_flags = track.last_flags.load(Ordering::Relaxed);
+        if track.step_count > 0 {
+            seq.next_index = track.next_index;
+            seq.count = track.count;
+            seq.last_token_id = track.last_token_id;
+            let last_flags = track.last_flags;
             let last_index = seq.next_index.saturating_sub(1);
             let pos = u64::from(seq.gen_start) + last_index;
             match u32::try_from(pos) {
@@ -1634,7 +2585,7 @@ impl EngineWorker {
                     return;
                 }
             }
-            if last_flags & u64::from(HM_TOKEN_FLAG_FINAL) != 0 {
+            if last_flags & HM_TOKEN_FLAG_FINAL != 0 {
                 seq.terminal = Some(Ok(seq.finish_result(FinishReason::Stop)));
             } else if seq.count >= u64::from(seq.max_tokens) {
                 seq.terminal = Some(Ok(seq.finish_result(FinishReason::Length)));
@@ -1663,6 +2614,13 @@ impl EngineWorker {
         if self.decode_indices.is_empty() {
             return;
         }
+        // Shared-prefix cohorts are contiguous while admission stays stable.
+        self.decode_indices
+            .sort_by_key(|&index| (active[index].cohort, index));
+        for slot_index in 0..self.decode_indices.len() {
+            let seq_index = self.decode_indices[slot_index];
+            self.seed_drafts_for(&active[seq_index]);
+        }
         let step_id = match self.peek_step_id() {
             Ok(step_id) => step_id,
             Err(err) => {
@@ -1672,30 +2630,40 @@ impl EngineWorker {
                 return;
             }
         };
-        let mut batch = HmStepBatch::empty(step_id);
-        batch.n_slots = self.decode_indices.len() as u32;
-        batch.n_inline_tokens = self.decode_indices.len() as u32;
-        for (slot_index, &seq_index) in self.decode_indices.iter().enumerate() {
+        let n_decodes = self.decode_indices.len();
+        self.batch.reset(step_id, n_decodes, n_decodes);
+        self.batch.batch.n_slots = n_decodes as u32;
+        self.batch.batch.n_inline_tokens = n_decodes as u32;
+        for slot_index in 0..n_decodes {
+            let seq_index = self.decode_indices[slot_index];
             let seq = &active[seq_index];
-            batch.inline_tokens[slot_index] = seq.last_token_id;
-            let mut slot = HmStepSlot::empty();
+            self.batch.batch.inline_tokens[slot_index] = seq.last_token_id;
+            let slot = &mut self.batch.batch.slots[slot_index];
+            *slot = HmStepSlot::empty();
             slot.seq_id = seq.seq_id;
             slot.pos = seq.last_pos;
             slot.token_offset = slot_index as u16;
             slot.token_count = 1;
             slot.kind = HM_STEP_KIND_DECODE;
             slot.flags = HM_STEP_FLAG_EMIT;
-            batch.slots[slot_index] = slot;
         }
-        self.pack_staged_cancels(&mut batch, pending_cancels);
+        self.pack_staged_cancels(pending_cancels);
         self.sink_ctx.prepare(
             step_id,
             self.decode_indices.iter().map(|&index| &active[index]),
         );
-        let ctx_ptr = std::ptr::addr_of!(self.sink_ctx)
-            .cast_mut()
-            .cast::<c_void>();
-        let status = self.call_step(&batch, batch_token_callback, ctx_ptr);
+        let ctx_ptr = std::ptr::addr_of_mut!(self.sink_ctx).cast::<c_void>();
+        let status = Self::call_engine_step(
+            &self.engine,
+            &self.batch.batch,
+            &self.fabric_gate,
+            &self.broken,
+            &mut self.next_step_id,
+            &mut self.ema,
+            StepTiming::Decode,
+            batch_token_callback,
+            ctx_ptr,
+        );
         if let Err(status) = status {
             let err = BackendError::Rejected(format!("kernel backend status {status}"));
             self.fail_staged_cancels(&err);
@@ -1703,10 +2671,16 @@ impl EngineWorker {
             return;
         }
         self.complete_staged_cancels();
-        for (slot_index, &seq_index) in self.decode_indices.iter().enumerate() {
-            let track = &self.sink_ctx.seqs[slot_index];
-            Self::apply_track(&mut active[seq_index], track, true);
+        for slot_index in 0..n_decodes {
+            let seq_index = self.decode_indices[slot_index];
+            Self::apply_track(
+                &mut active[seq_index],
+                &self.sink_ctx.seqs[slot_index],
+                true,
+            );
+            self.commit_slot_emitted(&mut active[seq_index], slot_index);
         }
+        self.decode_indices.clear();
     }
 
     /// Pick the next prefill sequence in rotating `seq_id` order.
@@ -1734,6 +2708,9 @@ impl EngineWorker {
         let Some(chosen) = Self::choose_prefill(active, *cursor) else {
             return;
         };
+        let Some(stage) = self.ext.stage_prefill_tokens else {
+            return;
+        };
         self.decode_indices.clear();
         for (index, seq) in active.iter().enumerate() {
             if index != chosen && seq.prefill_done && seq.terminal.is_none() {
@@ -1746,17 +2723,26 @@ impl EngineWorker {
         if self.decode_indices.is_empty() {
             return;
         }
+        self.decode_indices
+            .sort_by_key(|&index| (active[index].cohort, index));
+        for slot_index in 0..self.decode_indices.len() {
+            let seq_index = self.decode_indices[slot_index];
+            self.seed_drafts_for(&active[seq_index]);
+        }
         let seq_id = active[chosen].seq_id;
         *cursor = seq_id.wrapping_add(1).max(1);
         let prefix_tokens = active[chosen].prefix_tokens;
         let total = active[chosen].total;
         let offset = active[chosen].prefill_offset;
-        let request_cap = active[chosen].job.request.get().prefill_chunk as usize;
+        let request_cap = active[chosen].job.request.prefill_chunk as usize;
+        let n_decode = self.decode_indices.len();
         // Keep ring room for every decode slot token in the same staging call.
-        let decode_reserve = self.max_batch_seqs.min(HM_STEP_PREFILL_RING_TOKENS - 1);
-        let ring_cap = HM_STEP_PREFILL_RING_TOKENS - decode_reserve;
-        let chunk_cap = request_cap.clamp(1, self.mixed_prefill_chunk).min(ring_cap);
-        let chunk = (total - offset).min(chunk_cap);
+        let ring_cap = HM_STEP_PREFILL_RING_TOKENS.saturating_sub(n_decode).max(1);
+        let remaining = total.saturating_sub(offset);
+        let chunk_cap = self
+            .budget_chunk(remaining.min(ring_cap))
+            .min(request_cap.max(1));
+        let chunk = remaining.min(chunk_cap).max(1);
         let step_id = match self.peek_step_id() {
             Ok(step_id) => step_id,
             Err(err) => {
@@ -1764,50 +2750,50 @@ impl EngineWorker {
                 for &index in &self.decode_indices {
                     active[index].terminal = Some(Err(err.clone()));
                 }
+                self.decode_indices.clear();
                 return;
             }
         };
         let last = offset + chunk == total;
-        let n_decode = self.decode_indices.len();
-        let mut batch = HmStepBatch::empty(step_id);
-        batch.n_slots = (1 + n_decode) as u32;
-        let mut slot = HmStepSlot::empty();
-        slot.seq_id = seq_id;
-        // `prefix_tokens + offset <= gen_start <= u32::MAX` was checked above.
-        slot.pos = (prefix_tokens + offset) as u32;
-        slot.token_offset = 0;
-        slot.token_count = chunk as u16;
-        slot.kind = HM_STEP_KIND_PREFILL;
-        let mut flags = 0u8;
-        if offset == 0 {
-            flags |= HM_STEP_FLAG_FIRST_PREFILL;
+        self.batch.reset(step_id, 1 + n_decode, 0);
+        self.batch.batch.n_slots = (1 + n_decode) as u32;
+        {
+            let slot = &mut self.batch.batch.slots[0];
+            *slot = HmStepSlot::empty();
+            slot.seq_id = seq_id;
+            // `prefix_tokens + offset <= gen_start <= u32::MAX` was checked above.
+            slot.pos = (prefix_tokens + offset) as u32;
+            slot.token_offset = 0;
+            slot.token_count = chunk as u16;
+            slot.kind = HM_STEP_KIND_PREFILL;
+            let mut flags = 0u8;
+            if offset == 0 && !active[chosen].resumed {
+                flags |= HM_STEP_FLAG_FIRST_PREFILL;
+            }
+            if last {
+                flags |= HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT;
+            }
+            slot.flags = flags;
         }
-        if last {
-            flags |= HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT;
-        }
-        slot.flags = flags;
-        batch.slots[0] = slot;
-        let Some(stage) = self.ext.stage_prefill_tokens else {
-            return;
-        };
         self.mixed_tokens.clear();
         {
-            let request = active[chosen].job.request.get();
+            let request = &active[chosen].job.request;
             let tail = &request.input_tokens[prefix_tokens..];
             self.mixed_tokens
                 .extend_from_slice(&tail[offset..offset + chunk]);
         }
-        for (slot_index, &seq_index) in self.decode_indices.iter().enumerate() {
+        for slot_index in 0..n_decode {
+            let seq_index = self.decode_indices[slot_index];
             let seq = &active[seq_index];
             self.mixed_tokens.push(seq.last_token_id);
-            let mut decode_slot = HmStepSlot::empty();
+            let decode_slot = &mut self.batch.batch.slots[1 + slot_index];
+            *decode_slot = HmStepSlot::empty();
             decode_slot.seq_id = seq.seq_id;
             decode_slot.pos = seq.last_pos;
             decode_slot.token_offset = (chunk + slot_index) as u16;
             decode_slot.token_count = 1;
             decode_slot.kind = HM_STEP_KIND_DECODE;
             decode_slot.flags = HM_STEP_FLAG_EMIT;
-            batch.slots[1 + slot_index] = decode_slot;
         }
         let ring_count = self.mixed_tokens.len() as u32;
         // SAFETY: `mixed_tokens` lives for the synchronous staging call and
@@ -1827,26 +2813,36 @@ impl EngineWorker {
             active[chosen].terminal = Some(Err(BackendError::Rejected(format!(
                 "hm_engine_stage_prefill_tokens failed with status {status}"
             ))));
+            self.decode_indices.clear();
             return;
         }
-        batch.flags |= HM_BATCH_FLAG_PREFILL_RING;
-        batch.token_ring_slot = HM_PREFILL_RING_SLOT;
-        batch.token_ring_offset = 0;
-        batch.token_ring_count = ring_count;
-        self.pack_staged_cancels(&mut batch, pending_cancels);
+        self.batch.batch.flags |= HM_BATCH_FLAG_PREFILL_RING;
+        self.batch.batch.token_ring_slot = HM_PREFILL_RING_SLOT;
+        self.batch.batch.token_ring_offset = 0;
+        self.batch.batch.token_ring_count = ring_count;
+        self.pack_staged_cancels(pending_cancels);
         self.sink_ctx.prepare(
             step_id,
             std::iter::once(&active[chosen])
                 .chain(self.decode_indices.iter().map(|&index| &active[index])),
         );
-        let ctx_ptr = std::ptr::addr_of!(self.sink_ctx)
-            .cast_mut()
-            .cast::<c_void>();
-        let status = self.call_step(&batch, batch_token_callback, ctx_ptr);
+        let ctx_ptr = std::ptr::addr_of_mut!(self.sink_ctx).cast::<c_void>();
+        let status = Self::call_engine_step(
+            &self.engine,
+            &self.batch.batch,
+            &self.fabric_gate,
+            &self.broken,
+            &mut self.next_step_id,
+            &mut self.ema,
+            StepTiming::Prefill { tokens: chunk },
+            batch_token_callback,
+            ctx_ptr,
+        );
         if let Err(status) = status {
             let err = BackendError::Rejected(format!("kernel backend status {status}"));
             self.fail_staged_cancels(&err);
             self.abort_work(active, err);
+            self.decode_indices.clear();
             return;
         }
         self.complete_staged_cancels();
@@ -1854,14 +2850,18 @@ impl EngineWorker {
         if last {
             active[chosen].prefill_done = true;
         }
-        {
-            let track = &self.sink_ctx.seqs[0];
-            Self::apply_track(&mut active[chosen], track, false);
+        Self::apply_track(&mut active[chosen], &self.sink_ctx.seqs[0], false);
+        self.commit_slot_emitted(&mut active[chosen], 0);
+        for slot_index in 0..n_decode {
+            let seq_index = self.decode_indices[slot_index];
+            Self::apply_track(
+                &mut active[seq_index],
+                &self.sink_ctx.seqs[1 + slot_index],
+                true,
+            );
+            self.commit_slot_emitted(&mut active[seq_index], 1 + slot_index);
         }
-        for (slot_index, &seq_index) in self.decode_indices.iter().enumerate() {
-            let track = &self.sink_ctx.seqs[1 + slot_index];
-            Self::apply_track(&mut active[seq_index], track, true);
-        }
+        self.decode_indices.clear();
     }
 
     fn run_prefill_batch(
@@ -1878,19 +2878,25 @@ impl EngineWorker {
         let prefix_tokens = active[chosen].prefix_tokens;
         let total = active[chosen].total;
         let offset = active[chosen].prefill_offset;
-        let request_cap = active[chosen].job.request.get().prefill_chunk as usize;
-        let solo_text = active.len() == 1 && active[chosen].job.request.get().images.is_empty();
+        let request_cap = active[chosen].job.request.prefill_chunk as usize;
         let use_ring = self.ext.stage_prefill_tokens.is_some();
+        let solo_text = active.len() == 1
+            && active[chosen].job.request.images.is_empty()
+            && use_ring
+            && self.queue.is_empty()
+            && pending_cancels.is_empty()
+            && active[chosen].terminal.is_none();
+        let remaining = total.saturating_sub(offset);
         let chunk_cap = if use_ring {
             if solo_text {
-                HM_PREFILL_RING_CHUNK_SOLO
+                self.solo_prefill_chunk
             } else {
-                request_cap.clamp(1, HM_PREFILL_RING_CHUNK)
+                self.budget_chunk(remaining).min(request_cap.max(1))
             }
         } else {
             HM_STEP_INLINE_TOKENS
         };
-        let chunk = (total - offset).min(chunk_cap);
+        let chunk = remaining.min(chunk_cap).max(1);
         let step_id = match self.peek_step_id() {
             Ok(step_id) => step_id,
             Err(err) => {
@@ -1899,26 +2905,33 @@ impl EngineWorker {
             }
         };
         let last = offset + chunk == total;
-        let mut batch = HmStepBatch::empty(step_id);
-        batch.n_slots = 1;
-        let mut slot = HmStepSlot::empty();
-        slot.seq_id = seq_id;
-        // `prefix_tokens + offset <= gen_start <= u32::MAX` was checked above.
-        slot.pos = (prefix_tokens + offset) as u32;
-        slot.token_offset = 0;
-        slot.token_count = chunk as u16;
-        slot.kind = HM_STEP_KIND_PREFILL;
-        let mut flags = 0u8;
-        if offset == 0 {
-            flags |= HM_STEP_FLAG_FIRST_PREFILL;
+        let inline_count = if use_ring { 0 } else { chunk };
+        self.batch.reset(step_id, 1, inline_count);
+        self.batch.batch.n_slots = 1;
+        {
+            let slot = &mut self.batch.batch.slots[0];
+            *slot = HmStepSlot::empty();
+            slot.seq_id = seq_id;
+            // `prefix_tokens + offset <= gen_start <= u32::MAX` was checked above.
+            slot.pos = (prefix_tokens + offset) as u32;
+            slot.token_offset = 0;
+            slot.token_count = chunk as u16;
+            slot.kind = HM_STEP_KIND_PREFILL;
+            let mut flags = 0u8;
+            if offset == 0 && !active[chosen].resumed {
+                flags |= HM_STEP_FLAG_FIRST_PREFILL;
+            }
+            if last {
+                flags |= HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT;
+            }
+            slot.flags = flags;
+            if solo_text {
+                slot.total_prompt_tokens = u32::try_from(active[chosen].input_len).unwrap_or(0);
+                slot.late_flags = HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS;
+            }
         }
-        if last {
-            flags |= HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT;
-        }
-        slot.flags = flags;
-        batch.slots[0] = slot;
         if let Some(stage) = self.ext.stage_prefill_tokens {
-            let request = active[chosen].job.request.get();
+            let request = &active[chosen].job.request;
             let tail = &request.input_tokens[prefix_tokens..];
             // SAFETY: `tail[offset..offset + chunk]` lives for the synchronous
             // staging call and `self.engine.ctx` validity is a constructor invariant.
@@ -1939,23 +2952,31 @@ impl EngineWorker {
                 ))));
                 return;
             }
-            batch.flags |= HM_BATCH_FLAG_PREFILL_RING;
-            batch.token_ring_slot = HM_PREFILL_RING_SLOT;
-            batch.token_ring_offset = 0;
-            batch.token_ring_count = chunk as u32;
+            self.batch.batch.flags |= HM_BATCH_FLAG_PREFILL_RING;
+            self.batch.batch.token_ring_slot = HM_PREFILL_RING_SLOT;
+            self.batch.batch.token_ring_offset = 0;
+            self.batch.batch.token_ring_count = chunk as u32;
         } else {
-            let request = active[chosen].job.request.get();
+            let request = &active[chosen].job.request;
             let tail = &request.input_tokens[prefix_tokens..];
-            batch.n_inline_tokens = chunk as u32;
-            batch.inline_tokens[..chunk].copy_from_slice(&tail[offset..offset + chunk]);
+            self.batch.batch.n_inline_tokens = chunk as u32;
+            self.batch.batch.inline_tokens[..chunk].copy_from_slice(&tail[offset..offset + chunk]);
         }
-        self.pack_staged_cancels(&mut batch, pending_cancels);
+        self.pack_staged_cancels(pending_cancels);
         self.sink_ctx
             .prepare(step_id, std::iter::once(&active[chosen]));
-        let ctx_ptr = std::ptr::addr_of!(self.sink_ctx)
-            .cast_mut()
-            .cast::<c_void>();
-        let status = self.call_step(&batch, batch_token_callback, ctx_ptr);
+        let ctx_ptr = std::ptr::addr_of_mut!(self.sink_ctx).cast::<c_void>();
+        let status = Self::call_engine_step(
+            &self.engine,
+            &self.batch.batch,
+            &self.fabric_gate,
+            &self.broken,
+            &mut self.next_step_id,
+            &mut self.ema,
+            StepTiming::Prefill { tokens: chunk },
+            batch_token_callback,
+            ctx_ptr,
+        );
         if let Err(status) = status {
             let err = BackendError::Rejected(format!("kernel backend status {status}"));
             self.fail_staged_cancels(&err);
@@ -1967,16 +2988,48 @@ impl EngineWorker {
         if last {
             active[chosen].prefill_done = true;
         }
-        let track = &self.sink_ctx.seqs[0];
-        Self::apply_track(&mut active[chosen], track, false);
+        Self::apply_track(&mut active[chosen], &self.sink_ctx.seqs[0], false);
+        self.commit_slot_emitted(&mut active[chosen], 0);
     }
 
     fn run(mut self) {
+        if self.text_mode {
+            let applied = match self.ext.set_text_mode {
+                Some(set) => {
+                    // SAFETY: the engine handle is owned by this worker thread.
+                    unsafe { set(self.engine.ctx, 1) == 0 }
+                }
+                None => false,
+            };
+            if !applied {
+                self.broken.store(true, Ordering::Release);
+                let jobs = self.queue.close_and_drain();
+                fail_jobs(jobs, BackendError::Unavailable);
+                return;
+            }
+        }
         let mut active: Vec<ActiveSeq> = Vec::new();
         let mut pending_cancels: Vec<PendingCancel> = Vec::new();
         let mut prefill_cursor: u32 = 1;
         let mut prefer_prefill = false;
         loop {
+            while let Some(control) = self.queue.pop_control() {
+                match control {
+                    QueueControl::PurgeUser { user_id, ack } => {
+                        let removed = self.purge_parked_user(user_id);
+                        let cancels = std::mem::take(&mut self.orphan_cancels);
+                        if !cancels.is_empty() {
+                            self.send_cancel_only(&cancels);
+                        }
+                        let _ = ack.send(removed);
+                    }
+                }
+            }
+            if !self.orphan_cancels.is_empty() {
+                let cancels = std::mem::take(&mut self.orphan_cancels);
+                self.send_cancel_only(&cancels);
+            }
+            self.expire_parked();
             if self.queue.is_closed() {
                 self.fail_everything(&mut active, &mut pending_cancels, BackendError::Unavailable);
                 for job in self.queue.take_all() {
@@ -1989,7 +3042,7 @@ impl EngineWorker {
                 for job in self.queue.take_all() {
                     Self::complete(job, Err(BackendError::Unavailable));
                 }
-                let _ = self.queue.wait_until_work_or_closed();
+                let _ = self.queue.wait_until_work_or_closed(None);
                 continue;
             }
             for seq in active.iter_mut() {
@@ -2009,11 +3062,20 @@ impl EngineWorker {
                     self.execute_cancels(&mut pending_cancels);
                     continue;
                 }
-                let _ = self.queue.wait_until_work_or_closed();
+                let timeout = if self.parked.is_empty() {
+                    None
+                } else {
+                    Some(self.session_ttl.min(Duration::from_secs(1)))
+                };
+                let _ = self.queue.wait_until_work_or_closed(timeout);
                 continue;
             }
-            let has_decode = active.iter().any(|seq| seq.prefill_done);
-            let has_prefill = active.iter().any(|seq| !seq.prefill_done);
+            let has_decode = active
+                .iter()
+                .any(|seq| seq.prefill_done && seq.terminal.is_none());
+            let has_prefill = active
+                .iter()
+                .any(|seq| !seq.prefill_done && seq.terminal.is_none());
             if has_decode && has_prefill {
                 if self.mixed_batch_enabled && self.ext.stage_prefill_tokens.is_some() {
                     self.run_mixed_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
@@ -2046,58 +3108,70 @@ impl Backend for FfiBackend {
         self.prefix_cache_enabled && self.ext.attach_prefix.is_some()
     }
 
+    fn emits_token_text(&self) -> bool {
+        !self.text_mode
+    }
+
+    fn attach_speculator(&self, speculator: Arc<Mutex<SuffixSpeculator>>) {
+        if let Ok(mut guard) = self.speculator.lock() {
+            *guard = Some(speculator);
+        }
+    }
+
+    fn fabric_gate(&self) -> Option<Arc<FabricGate>> {
+        Some(self.fabric_gate.clone())
+    }
+
+    fn purge_sessions(&self, user_id: u32) -> usize {
+        let started = self
+            .worker
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false);
+        if !started {
+            return 0;
+        }
+        let (ack, rx) = std::sync::mpsc::channel();
+        if self
+            .queue
+            .push_control(QueueControl::PurgeUser { user_id, ack })
+            .is_err()
+        {
+            return 0;
+        }
+        rx.recv_timeout(Duration::from_secs(5)).unwrap_or(0)
+    }
+
     fn submit_batch(
         &self,
-        _ticket: &DispatchTicket,
+        ticket: &DispatchTicket,
         request: &BatchRequest,
         sink: &dyn TokenSink,
     ) -> Result<BatchResult, BackendError> {
-        if self.broken.load(Ordering::Acquire) {
-            return Err(BackendError::Unavailable);
-        }
-        if request.cancel.load(Ordering::Acquire) {
-            return Err(BackendError::Cancelled);
-        }
-        let len = request.input_tokens.len();
-        // Leave at least one prompt token to prefill when a software checkpoint
-        // covers the whole prompt; the engine cannot emit without a last token.
-        let prefix_tokens = if self.prefix_cache_enabled && len > 0 {
-            request
-                .prefix
-                .as_ref()
-                .map(|prefix| (prefix.matched_tokens as usize).min(len - 1))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let total = len.saturating_sub(prefix_tokens);
-        if total == 0 {
-            return Err(BackendError::Rejected(
-                "prompt has no tokens after cached prefix".to_owned(),
-            ));
-        }
-        let gen_start = u32::try_from(prefix_tokens + total)
-            .map_err(|_| BackendError::Rejected("prompt position exceeds ABI range".to_owned()))?;
-        self.start_worker()?;
-        if self.broken.load(Ordering::Acquire) {
-            return Err(BackendError::Unavailable);
-        }
+        let sink = BlockingSink::new(sink);
         let (tx, rx) = std::sync::mpsc::channel();
-        let job = Job {
-            request: RequestRef(request as *const BatchRequest),
-            sink: SinkRef::new(sink),
-            prefix_tokens,
-            total,
-            gen_start,
-            completion: tx,
-        };
-        self.queue
-            .push(job)
-            .map_err(|_| BackendError::Unavailable)?;
-        match rx.recv() {
-            Ok(result) => result,
-            Err(_) => Err(BackendError::Unavailable),
-        }
+        let completion: BackendCompletionFn = Box::new(move |outcome| {
+            let _ = tx.send(outcome.result);
+        });
+        self.submit_async_inner(
+            ticket.clone(),
+            Arc::new(request.clone()),
+            sink,
+            None,
+            completion,
+        )?;
+        rx.recv().unwrap_or(Err(BackendError::Unavailable))
+    }
+
+    fn submit_async(
+        self: Arc<Self>,
+        ticket: DispatchTicket,
+        request: Arc<BatchRequest>,
+        sink: Arc<dyn TokenSink>,
+        lease: Option<Arc<AdmissionLease>>,
+        completion: BackendCompletionFn,
+    ) -> Result<(), BackendError> {
+        self.submit_async_inner(ticket, request, sink, lease, completion)
     }
 }
 
@@ -2112,6 +3186,17 @@ impl Backend for UnavailableBackend {
         _request: &BatchRequest,
         _sink: &dyn TokenSink,
     ) -> Result<BatchResult, BackendError> {
+        Err(BackendError::Unavailable)
+    }
+
+    fn submit_async(
+        self: Arc<Self>,
+        _ticket: DispatchTicket,
+        _request: Arc<BatchRequest>,
+        _sink: Arc<dyn TokenSink>,
+        _lease: Option<Arc<AdmissionLease>>,
+        _completion: BackendCompletionFn,
+    ) -> Result<(), BackendError> {
         Err(BackendError::Unavailable)
     }
 
@@ -2282,7 +3367,10 @@ pub struct LiveRuntimeConfig {
     pub spec_enabled: bool,
     pub mixed_batch: bool,
     pub max_batch_seqs: usize,
-    pub mixed_prefill_chunk: usize,
+    pub latency_budget: LatencyBudget,
+    pub solo_prefill_chunk: usize,
+    pub session_max_parked: usize,
+    pub session_ttl: Duration,
     pub fabric: LiveFabricConfig,
 }
 
@@ -2305,8 +3393,11 @@ impl LiveRuntimeBackend {
             set_seq_images: lib.optional_symbol(c"hm_engine_set_seq_images")?,
             set_seq_sampling: lib.optional_symbol(c"hm_engine_set_seq_sampling")?,
             attach_prefix: lib.optional_symbol(c"hm_engine_attach_prefix")?,
+            seed_drafts: lib.optional_symbol(c"hm_engine_seed_drafts")?,
+            set_text_mode: lib.optional_symbol(c"hm_engine_set_text_mode")?,
         };
         let prefix_cache_enabled = ext.attach_prefix.is_some();
+        let token_id_mode = ext.set_text_mode.is_some();
         if config.fabric.links.len() > 2 {
             return Err("fabric supports at most 2 RDMA links".to_owned());
         }
@@ -2457,7 +3548,10 @@ impl LiveRuntimeBackend {
                 .with_prefix_cache(prefix_cache_enabled)
                 .with_mixed_batch(config.mixed_batch)
                 .with_max_batch_seqs(config.max_batch_seqs)
-                .with_mixed_prefill_chunk(config.mixed_prefill_chunk)
+                .with_latency_budget(config.latency_budget)
+                .with_solo_prefill_chunk(config.solo_prefill_chunk)
+                .with_session_config(config.session_max_parked, config.session_ttl)
+                .with_text_mode(token_id_mode)
         };
         Ok(Self { inner, _lib: lib })
     }
@@ -2476,6 +3570,22 @@ impl Backend for LiveRuntimeBackend {
         self.inner.uses_live_prefix_cache()
     }
 
+    fn emits_token_text(&self) -> bool {
+        self.inner.emits_token_text()
+    }
+
+    fn attach_speculator(&self, speculator: Arc<Mutex<SuffixSpeculator>>) {
+        self.inner.attach_speculator(speculator);
+    }
+
+    fn fabric_gate(&self) -> Option<Arc<FabricGate>> {
+        self.inner.fabric_gate()
+    }
+
+    fn purge_sessions(&self, user_id: u32) -> usize {
+        self.inner.purge_sessions(user_id)
+    }
+
     fn submit_batch(
         &self,
         ticket: &DispatchTicket,
@@ -2483,6 +3593,18 @@ impl Backend for LiveRuntimeBackend {
         sink: &dyn TokenSink,
     ) -> Result<BatchResult, BackendError> {
         self.inner.submit_batch(ticket, request, sink)
+    }
+
+    fn submit_async(
+        self: Arc<Self>,
+        ticket: DispatchTicket,
+        request: Arc<BatchRequest>,
+        sink: Arc<dyn TokenSink>,
+        lease: Option<Arc<AdmissionLease>>,
+        completion: BackendCompletionFn,
+    ) -> Result<(), BackendError> {
+        self.inner
+            .submit_async_inner(ticket, request, sink, lease, completion)
     }
 }
 
@@ -3029,5 +4151,56 @@ impl Backend for MockBackend {
                 .unwrap_or(0),
             finish_reason,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latency_budget_clamps_and_defaults_to_abi_safe_values() {
+        let default = LatencyBudget::default();
+        assert_eq!(default.step_budget_ms, DEFAULT_STEP_BUDGET_MS);
+        assert_eq!(default.min_chunk, DEFAULT_MIXED_PREFILL_CHUNK_MIN);
+        assert_eq!(default.max_chunk, HM_MIXED_PREFILL_CHUNK_MAX);
+        let clamped = LatencyBudget {
+            step_budget_ms: f64::NAN,
+            min_chunk: 1,
+            max_chunk: 100_000,
+        }
+        .clamped();
+        assert_eq!(clamped.step_budget_ms, DEFAULT_STEP_BUDGET_MS);
+        assert_eq!(clamped.min_chunk, HM_MIXED_PREFILL_CHUNK_MIN);
+        assert_eq!(clamped.max_chunk, HM_STEP_PREFILL_RING_TOKENS);
+        let low = LatencyBudget {
+            step_budget_ms: 1.0,
+            min_chunk: 64,
+            max_chunk: 32,
+        }
+        .clamped();
+        assert_eq!(low.step_budget_ms, MIN_STEP_BUDGET_MS);
+        assert_eq!(low.max_chunk, low.min_chunk);
+        let high = LatencyBudget {
+            step_budget_ms: 10_000.0,
+            min_chunk: DEFAULT_MIXED_PREFILL_CHUNK_MIN,
+            max_chunk: HM_MIXED_PREFILL_CHUNK_MAX,
+        }
+        .clamped();
+        assert_eq!(high.step_budget_ms, MAX_STEP_BUDGET_MS);
+    }
+
+    #[test]
+    fn ffi_constants_match_abi_v3_and_256_agent_limits() {
+        assert_eq!(HM_ENGINE_ABI_VERSION, 3);
+        assert_eq!(HM_RUNTIME_ABI_VERSION, 3);
+        assert_eq!(HM_STEP_MAX_SLOTS, 256);
+        assert_eq!(HM_STEP_INLINE_TOKENS, 256);
+        assert_eq!(HM_STEP_PREFILL_RING_TOKENS, 8192);
+        assert_eq!(HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS, 1);
+        assert_eq!(DEFAULT_MAX_BATCH_SEQS, 64);
+        assert_eq!(HM_MAX_BATCH_SEQS, 256);
+        assert_eq!(DEFAULT_SOLO_PREFILL_CHUNK, 4096);
+        assert_eq!(MAX_SUFFIX_K, 512);
     }
 }

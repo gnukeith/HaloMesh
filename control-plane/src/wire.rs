@@ -372,7 +372,7 @@ fn split_tool_name(
     Ok((prefix, bare))
 }
 
-fn qualified_name(name: &str, namespace: Option<&str>) -> Result<String, String> {
+pub(crate) fn qualified_name(name: &str, namespace: Option<&str>) -> Result<String, String> {
     let (ns, bare) = split_tool_name(name, namespace)?;
     Ok(match ns {
         Some(ns) => format!("{ns}::{bare}"),

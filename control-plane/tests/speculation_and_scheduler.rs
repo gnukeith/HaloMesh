@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use halomesh_control_plane::scheduler::{DrrPlanner, FabricGate, PendingUserWork, adaptive_k_star};
@@ -518,4 +519,61 @@ fn fabric_gate_blocks_new_decodes_while_armor_waits() {
     drop(decode);
     assert!(waiter.join().expect("join"));
     assert!(!gate.burst_active());
+}
+
+#[test]
+fn fabric_gate_serializes_concurrent_armor_bursts_under_decode_load() {
+    let gate = Arc::new(FabricGate::new());
+    let completed_bursts = Arc::new(AtomicUsize::new(0));
+    let decode_steps = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let mut decode_handles = Vec::new();
+        for _ in 0..2 {
+            let gate = gate.clone();
+            let decode_steps = decode_steps.clone();
+            let stop = stop.clone();
+            decode_handles.push(scope.spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let step = gate.begin_step();
+                    assert!(!gate.burst_active(), "decode must never overlap a burst");
+                    assert!(gate.decode_active() >= 1);
+                    decode_steps.fetch_add(1, Ordering::Relaxed);
+                    drop(step);
+                    std::thread::yield_now();
+                }
+            }));
+        }
+        let mut burst_handles = Vec::new();
+        for _ in 0..4 {
+            let gate = gate.clone();
+            let completed = completed_bursts.clone();
+            burst_handles.push(scope.spawn(move || {
+                let burst = gate
+                    .acquire_burst_timeout(Duration::from_secs(3))
+                    .expect("waiting armor burst must not starve behind continuous decode");
+                assert_eq!(gate.decode_active(), 0, "burst must not overlap decode");
+                assert!(gate.burst_active());
+                for _ in 0..8 {
+                    std::thread::yield_now();
+                }
+                drop(burst);
+                completed.fetch_add(1, Ordering::Relaxed);
+            }));
+        }
+        for handle in burst_handles {
+            handle.join().expect("burst join");
+        }
+        stop.store(true, Ordering::Release);
+        for handle in decode_handles {
+            handle.join().expect("decode join");
+        }
+    });
+    assert_eq!(completed_bursts.load(Ordering::Relaxed), 4);
+    assert!(
+        decode_steps.load(Ordering::Relaxed) > 0,
+        "decode steps must resume after armor bursts"
+    );
+    assert!(!gate.burst_active());
+    assert_eq!(gate.decode_active(), 0);
 }

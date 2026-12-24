@@ -679,10 +679,16 @@ async fn multimodal_image_url_hash_is_in_prefix_cache_key() {
     );
     let (addr, server) = spawn(state).await;
     let bearer = format!("Bearer {key}");
-    let body_a = br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":[{"type":"text","text":"describe this"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA","detail":"high"}}]}],"max_tokens":4}"#;
-    let body_b = br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":[{"type":"text","text":"describe this"},{"type":"image_url","image_url":{"url":"data:image/png;base64,BBBB","detail":"high"}}]}],"max_tokens":4}"#;
-    let call = |body: &'static [u8]| {
+    let long_text = "describe this image in detail ".repeat(80);
+    let body_a = format!(
+        r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":[{{"type":"text","text":{long_text:?}}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,AAAA","detail":"high"}}}}]}}],"max_tokens":4}}"#
+    );
+    let body_b = format!(
+        r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":[{{"type":"text","text":{long_text:?}}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,BBBB","detail":"high"}}}}]}}],"max_tokens":4}}"#
+    );
+    let call = |body: &[u8]| {
         let bearer = bearer.clone();
+        let body = body.to_vec();
         async move {
             let (status, _, response) = http_request(
                 addr,
@@ -690,7 +696,7 @@ async fn multimodal_image_url_hash_is_in_prefix_cache_key() {
                 "/v1/chat/completions",
                 &[("Authorization", bearer.as_str())],
                 "application/json",
-                body,
+                &body,
             )
             .await;
             assert_eq!(status, 200);
@@ -703,18 +709,19 @@ async fn multimodal_image_url_hash_is_in_prefix_cache_key() {
             )
         }
     };
-    let (prompt_a, hit_a0) = call(body_a).await;
-    assert!(prompt_a > 0);
+    let (prompt_a, hit_a0) = call(body_a.as_bytes()).await;
+    assert!(prompt_a > 128);
     assert_eq!(hit_a0, 0);
-    let (_, hit_a1) = call(body_a).await;
-    assert_eq!(hit_a1, prompt_a);
-    let (prompt_b, hit_b) = call(body_b).await;
-    assert!(prompt_b > 0);
+    let (_, hit_a1) = call(body_a.as_bytes()).await;
+    assert_eq!(hit_a1, (prompt_a / 128) * 128);
+    let (prompt_b, hit_b) = call(body_b.as_bytes()).await;
+    assert!(prompt_b > 128);
     // Same image text prefix may share early tokens, but the exact image hash
     // prevents a full-prefix collision.
     assert!(hit_b < prompt_b, "hit {hit_b} prompt {prompt_b}");
-    let (_, hit_b2) = call(body_b).await;
-    assert_eq!(hit_b2, prompt_b);
+    assert_eq!(hit_b, 0);
+    let (_, hit_b2) = call(body_b.as_bytes()).await;
+    assert_eq!(hit_b2, (prompt_b / 128) * 128);
 
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);

@@ -3,6 +3,7 @@ mod common;
 use std::collections::HashSet;
 
 use common::tokenizer;
+use halomesh_control_plane::template::DsmlTemplatePlan;
 use halomesh_control_plane::wire::{
     ChatRequest, OutputParser, build_prompt, resolve_format_options, validate_parsed_calls,
     validate_tool_choice,
@@ -345,4 +346,63 @@ fn armor_context_uses_active_user_turn_and_recent_tool_context() {
     assert!(plan.armor_context.contains("delete the current file"));
     assert!(plan.armor_context.contains("permission denied"));
     assert!(!plan.armor_context.contains("stale first request"));
+}
+
+#[test]
+fn dsml_template_plan_builds_aligned_markers_and_matches_tail() {
+    let token = tokenizer();
+    let tools = r#"[
+      {"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"line":{"type":"integer"},"path":{"type":"string"}},"required":["path"]}}},
+      {"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}
+    ]"#;
+    let req = request(&format!(
+        r#"{{"model":"m","messages":[{{"role":"user","content":"read a.rs"}}],"tools":{tools}}}"#
+    ));
+    let plan = DsmlTemplatePlan::build(&req, &token).expect("template plan");
+    assert!(!plan.is_empty());
+    let draft = plan
+        .drafts()
+        .iter()
+        .find(|draft| draft.marker_tokens.len() > 1)
+        .expect("multi-token marker");
+    assert_eq!(
+        plan.match_tail(&draft.marker_tokens),
+        Some(draft.draft_tokens.as_slice())
+    );
+    let mut extended = vec![99u32];
+    extended.extend_from_slice(&draft.marker_tokens);
+    assert_eq!(
+        plan.match_tail(&extended),
+        Some(draft.draft_tokens.as_slice())
+    );
+    assert!(plan.match_tail(&[7u32, 8, 9]).is_none());
+
+    // Required parameters precede optional ones in the emitted structural draft.
+    let invoke = plan
+        .drafts()
+        .iter()
+        .find_map(|draft| {
+            let text = token.decode(&draft.draft_tokens).ok()?;
+            text.contains("parameter name=\"path\"")
+                .then_some((text.clone(), draft.clone()))
+        })
+        .expect("invoke or parameter draft");
+    assert!(
+        invoke.0.contains("invoke name=\"read\""),
+        "first tool is predicted by default: {}",
+        invoke.0
+    );
+
+    // tool_choice selects the requested tool even when it is not first.
+    let selected = request(&format!(
+        r#"{{"model":"m","messages":[{{"role":"user","content":"write out"}}],"tool_choice":{{"type":"function","function":{{"name":"write"}}}},"tools":{tools}}}"#
+    ));
+    let plan_selected = DsmlTemplatePlan::build(&selected, &token).expect("selected template plan");
+    assert_ne!(plan_selected.drafts(), plan.drafts());
+    let first = &plan_selected.drafts()[0];
+    let text = token.decode(&first.draft_tokens).expect("decode draft");
+    assert!(
+        text.contains("write"),
+        "tool_choice must seed the selected invoke: {text}"
+    );
 }

@@ -11,13 +11,14 @@ extern "C" {
 #define HM_ASSERT _Static_assert
 #endif
 
-#define HM_ENGINE_ABI_VERSION 2u
+#define HM_ENGINE_ABI_VERSION 3u
 #define HM_ENGINE_WORLD_SIZE 3u
-#define HM_STEP_MAX_SLOTS 64u
+#define HM_STEP_MAX_SLOTS 256u
 #define HM_STEP_PAGE_MAP 4u
-#define HM_STEP_INLINE_TOKENS 64u
+#define HM_STEP_INLINE_TOKENS 256u
 #define HM_STEP_PREFETCH_ROWS 48u
-#define HM_STEP_PREFILL_RING_TOKENS 4096u
+#define HM_STEP_PREFILL_RING_TOKENS 8192u
+#define HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS 1u
 #define HM_ENGRAM_LAYERS 2u
 #define HM_ENGRAM_COLS 24u
 #define HM_KV_PAGE_BYTES 113920u
@@ -44,7 +45,7 @@ typedef struct {
     uint32_t seq_id;
     uint32_t pos;          /* absolute first position of this span */
     uint16_t token_offset; /* index into inline tokens or token ring */
-    uint16_t token_count;  /* decode: 1; prefill: <= 512; verify: <= 8 */
+    uint16_t token_count;  /* decode: 1; prefill: <= 8192; verify: <= 512 */
     uint8_t kind;          /* 0 decode, 1 prefill, 2 verify, 3 cancel */
     uint8_t flags;         /* bit0 emit token, bit1 first prefill, bit2 last chunk */
     uint16_t reserved0;
@@ -52,11 +53,12 @@ typedef struct {
     uint16_t kv_tok_in_page; /* valid tokens already in tail page, 0..127 */
     uint16_t reserved1;
     uint32_t new_pages[HM_STEP_PAGE_MAP]; /* physical slots appended this step, UINT32_MAX = none */
-    uint64_t reserved2;
+    uint32_t total_prompt_tokens;         /* absolute prompt length; 0 = unknown/disable skip */
+    uint32_t late_flags;                  /* bit0: HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS */
 } hm_step_slot_t;
 
 /* Lockstep step descriptor. Same bytes are used locally and sent to peers.
- * Size is 3576 bytes, under 4 KiB. Pointer-free, position-independent. */
+ * Size is 13560 bytes. Pointer-free, position-independent. */
 typedef struct {
     uint64_t step_id; /* strictly consecutive, starts at 1 */
     uint32_t abi_version;
@@ -67,10 +69,10 @@ typedef struct {
     uint64_t kv_generation;
     uint32_t tree_mask_lo; /* speculative parent/child mask */
     uint32_t tree_mask_hi;
-    uint32_t n_inline_tokens; /* <= 64, used for decode/verify */
+    uint32_t n_inline_tokens; /* <= 256, used for decode/verify */
     uint32_t token_ring_slot; /* prefill ring slot written before this descriptor */
     uint32_t token_ring_offset;
-    uint32_t token_ring_count; /* <= 2048 */
+    uint32_t token_ring_count; /* <= 8192 */
     uint32_t
         prefetch_rows[HM_STEP_PREFETCH_ROWS]; /* layer 0..1 x 24 columns for first next token */
     hm_step_slot_t slots[HM_STEP_MAX_SLOTS];
@@ -79,12 +81,13 @@ typedef struct {
 
 HM_ASSERT(sizeof(hm_step_slot_t) == 48, "step slot");
 HM_ASSERT(offsetof(hm_step_slot_t, new_pages) == 24, "page map");
-HM_ASSERT(offsetof(hm_step_slot_t, reserved2) == 40, "slot tail");
-HM_ASSERT(sizeof(hm_step_batch_t) == 3576, "step descriptor");
+HM_ASSERT(offsetof(hm_step_slot_t, total_prompt_tokens) == 40, "slot tail");
+HM_ASSERT(offsetof(hm_step_slot_t, late_flags) == 44, "slot late flags");
+HM_ASSERT(sizeof(hm_step_batch_t) == 13560, "step descriptor");
 HM_ASSERT(offsetof(hm_step_batch_t, kv_generation) == 24, "generation");
 HM_ASSERT(offsetof(hm_step_batch_t, prefetch_rows) == 56, "prefetch");
 HM_ASSERT(offsetof(hm_step_batch_t, slots) == 248, "slots");
-HM_ASSERT(offsetof(hm_step_batch_t, inline_tokens) == 3320, "tokens");
+HM_ASSERT(offsetof(hm_step_batch_t, inline_tokens) == 12536, "tokens");
 HM_ASSERT(offsetof(hm_step_batch_t, reserved0) == 20, "reserved");
 
 /* Per-rank little-endian .hmidx: header, section and tensor descriptors,
@@ -187,7 +190,9 @@ HM_ASSERT(offsetof(hm_hmidx_header_t, model_sha256) == 64, "hmidx model digest")
 HM_ASSERT(offsetof(hm_hmidx_header_t, manifest_sha256) == 96, "hmidx manifest digest");
 
 #endif
-HM_ASSERT(HM_HMIDX_ENGINE_ABI_VERSION == HM_ENGINE_ABI_VERSION, "index ABI");
+/* On-disk .hmidx v1 format remains stable at HM_HMIDX_ENGINE_ABI_VERSION (2u)
+ * across live step-batch ABI revisions so existing shard files need no rebuild. */
+HM_ASSERT(HM_HMIDX_ENGINE_ABI_VERSION == 2u, "index ABI");
 #undef HM_ASSERT
 
 typedef struct {
@@ -196,9 +201,9 @@ typedef struct {
     uint32_t index; /* 0-based generated index */
     uint32_t flags; /* bit0 first, bit1 final, bit2 cancelled, bit3 prefill_done */
     uint64_t step_id;
-    const uint8_t *text; /* valid only during callback, engine-owned, valid UTF-8 */
+    const uint8_t *text; /* valid only during callback, engine-owned, valid UTF-8, or NULL in token-id mode */
     uint32_t text_len;
-    uint32_t reserved;
+    uint32_t slot_index; /* 0..255 slot index in step batch, or UINT32_MAX when unknown */
 } hm_token_event_t;
 
 /* Called synchronously on the orchestrator thread during hm_engine_step_batch. */
