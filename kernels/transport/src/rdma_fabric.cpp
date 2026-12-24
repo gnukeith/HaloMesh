@@ -18,6 +18,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -1609,6 +1613,23 @@ void hm_rdma_reduce3_bf16_to_bf16(
     reduce3(p0, p1, p2, out, n_elems);
 }
 
+const void *hm_rdma_collective_result_storage(
+    const hm_rdma_engine_t *engine,
+    const hm_rdma_collective_t *collective) {
+    if (collective == nullptr) {
+        return nullptr;
+    }
+    if (collective->result_storage != nullptr) {
+        return collective->result_storage;
+    }
+    if (engine == nullptr || engine->out_pool == nullptr ||
+        collective->slot >= engine->cfg.slots) {
+        return nullptr;
+    }
+    return static_cast<const uint8_t *>(engine->out_pool) +
+           static_cast<uint64_t>(collective->slot) * engine->slot_stride;
+}
+
 hm_transport_status_t hm_rdma_collective_result_view(
     const hm_rdma_collective_t *collective,
     uint32_t *dtype_out,
@@ -1860,7 +1881,9 @@ hm_transport_status_t hm_rdma_rx_begin(
     if (rx == nullptr || params == nullptr || rx->slots == 0 ||
         rx->slots > HM_RDMA_MAX_SLOTS ||
         (!is_one_round(params->mode) && !is_two_round(params->mode) &&
-         params->mode != HM_RDMA_MODE_ENGRAM_GATHER) || params->wire_bytes == 0 ||
+         params->mode != HM_RDMA_MODE_ENGRAM_GATHER) ||
+        (params->wire_bytes == 0 &&
+         params->mode != HM_RDMA_MODE_ENGRAM_GATHER) ||
         (params->mode >= HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16 &&
          params->wire_bytes % (bf16_input(params->mode) ? 2 : 4) != 0) ||
         params->local_rank >= HM_RDMA_WORLD_SIZE ||
@@ -1894,7 +1917,8 @@ hm_transport_status_t hm_rdma_rx_begin(
         for (uint32_t i = 0; i < lanes; ++i) {
             // Match post_striped_region when a small shard leaves idle QPs.
             if ((sp.active_mask & (1u << i)) == 0 &&
-                params->mode >= HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16) {
+                (params->mode >= HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16 ||
+                 params->mode == HM_RDMA_MODE_ENGRAM_GATHER)) {
                 continue;
             }
             uint64_t len = sp.offset[i + 1] - sp.offset[i];
@@ -2021,7 +2045,13 @@ hm_transport_status_t hm_rdma_rx_begin(
         }
         rx->tile_count = 1;
     } else if (params->mode == HM_RDMA_MODE_ENGRAM_GATHER) {
-        if (hm_rdma_stripe_eligible(
+        if (params->wire_bytes == 0) {
+            /* Zero-length peer slice in an allgather: no DATA is expected, but
+             * the sequence still advances so later seq16 unfolding stays valid. */
+            rx->data_lanes = 1;
+            rx->data_expected_mask = 0;
+            rx->data_expected_bytes = 0;
+        } else if (hm_rdma_stripe_eligible(
                 params->wire_bytes, params->qps, params->rows,
                 params->stripe_min_bytes)) {
             rx->data_lanes = params->qps;
@@ -2707,6 +2737,10 @@ hm_transport_status_t hm_rdma_engine_create_with_alloc(
             cfg->links[0].peer_id >= HM_RDMA_WORLD_SIZE ||
             cfg->links[1].peer_id >= HM_RDMA_WORLD_SIZE) {
             return HM_TRANSPORT_E_INVALID;
+        }
+        hm_transport_status_t affinity_st = hm_rdma_set_cpu_affinity();
+        if (affinity_st != HM_TRANSPORT_OK) {
+            return affinity_st;
         }
         uint64_t stride = align_up(cfg->max_payload_bytes, 4096);
         uint64_t pool_bytes = 0;
@@ -3457,6 +3491,7 @@ hm_transport_status_t hm_rdma_engine_acquire_ex(
         out_collective->seq = seq;
         out_collective->tx = tx;
         out_collective->result = nullptr;
+        out_collective->result_storage = out;
         engine->in_flight = true;
         return HM_TRANSPORT_OK;
     } catch (...) {
@@ -4207,6 +4242,537 @@ hm_transport_status_t hm_rdma_engine_engram_gather(
                     dst.payload, src + static_cast<uint64_t>(local_idx) * row_bytes,
                     row_bytes);
             }
+        }
+        engine->next_seq = seq + 1;
+        return HM_TRANSPORT_OK;
+    } catch (...) {
+        return set_fatal(engine, HM_TRANSPORT_E_FATAL);
+    }
+}
+
+hm_transport_status_t hm_rdma_pin_current_thread(uint32_t cpu_id) {
+    try {
+        return hm_affinity::pin_thread(cpu_id);
+    } catch (...) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+}
+
+hm_transport_status_t hm_rdma_set_cpu_affinity(void) {
+    try {
+        return hm_affinity::configure_from_env();
+    } catch (...) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+}
+
+hm_transport_status_t hm_rdma_allreduce_signal(
+    hm_rdma_engine_t *engine,
+    hm_rdma_collective_t *collective,
+    uint64_t *done_signal_ptr,
+    uint64_t done_seq) {
+    if (done_signal_ptr == nullptr || engine == nullptr || collective == nullptr ||
+        done_seq == HM_RDMA_SIGNAL_ERROR) {
+        if (done_signal_ptr != nullptr) {
+#if defined(__x86_64__) || defined(__i386__)
+            _mm_sfence();
+#else
+            std::atomic_thread_fence(std::memory_order_release);
+#endif
+            __atomic_store_n(done_signal_ptr, HM_RDMA_SIGNAL_ERROR, __ATOMIC_RELEASE);
+        }
+        return HM_TRANSPORT_E_INVALID;
+    }
+    hm_transport_status_t st = HM_TRANSPORT_E_FATAL;
+    try {
+        st = hm_rdma_engine_allreduce(engine, collective);
+    } catch (...) {
+        st = HM_TRANSPORT_E_FATAL;
+    }
+    const uint64_t published =
+        (st == HM_TRANSPORT_OK && collective->result != nullptr) ? done_seq : HM_RDMA_SIGNAL_ERROR;
+    if (st == HM_TRANSPORT_OK && collective->result == nullptr) {
+        st = HM_TRANSPORT_E_FATAL;
+    }
+#if defined(__x86_64__) || defined(__i386__)
+    _mm_sfence();
+#else
+    std::atomic_thread_fence(std::memory_order_release);
+#endif
+    __atomic_store_n(done_signal_ptr, published, __ATOMIC_RELEASE);
+    return st;
+}
+
+hm_transport_status_t hm_rdma_broadcast_bytes(
+    hm_rdma_engine_t *engine,
+    uint32_t slot,
+    uint32_t root_rank,
+    void *buf,
+    size_t nbytes) {
+    if (engine == nullptr || root_rank >= HM_RDMA_WORLD_SIZE ||
+        slot >= engine->cfg.slots) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    if (nbytes > engine->cfg.max_payload_bytes || nbytes > UINT32_MAX) {
+        return HM_TRANSPORT_E_CAPACITY;
+    }
+    if (nbytes > 0 && buf == nullptr) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    ApiBusyGuard guard(engine);
+    if (!guard.locked) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    try {
+        hm_transport_status_t health = hm_rdma_engine_health(engine);
+        if (health != HM_TRANSPORT_OK) {
+            return health;
+        }
+        if (engine->in_flight) {
+            return HM_TRANSPORT_E_INVALID;
+        }
+        if (nbytes == 0) {
+            return HM_TRANSPORT_OK;
+        }
+        const uint32_t slots = engine->cfg.slots;
+        const uint32_t qps = engine->cfg.qps_per_peer;
+        const uint32_t local_rank = engine->cfg.node_id;
+        const uint64_t seq = engine->next_seq;
+        const uint32_t wire_slot = static_cast<uint32_t>(seq % slots);
+        const uint64_t deadline = sat_add(now_ns(), engine->cfg.collective_timeout_ns);
+        uint64_t spins = 0;
+        for (;;) {
+            bool ready = true;
+            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                if (!hm_rdma_ring_slot_reusable(
+                        seq, slots, engine->links[i].rx.last_rx_seq)) {
+                    ready = false;
+                }
+                for (uint32_t l = 0; l < engine->links[i].qps; ++l) {
+                    const LaneRuntime &lane = engine->links[i].lanes[l];
+                    uint64_t prev_wr = lane.tx_last_wr[wire_slot];
+                    uint64_t prev_out = lane.out_last_wr[wire_slot];
+                    if ((prev_wr != 0 && lane.completed_wr_total < prev_wr) ||
+                        (prev_out != 0 && lane.completed_wr_total < prev_out)) {
+                        ready = false;
+                    }
+                }
+            }
+            if (ready) break;
+            hm_transport_status_t pst = poll_all_links(engine);
+            if (pst != HM_TRANSPORT_OK) {
+                return pst;
+            }
+            if ((spins & 63u) == 0 && now_ns() >= deadline) {
+                return set_fatal(engine, HM_TRANSPORT_E_CREDIT_TIMEOUT);
+            }
+            ++spins;
+            cpu_relax();
+        }
+        uint32_t rx_link_index = HM_RDMA_LINKS;
+        if (local_rank == root_rank) {
+            /* Root never receives broadcast DATA, but it must still publish the
+             * receive plan for this sequence. Otherwise expected_seq lags one
+             * behind, and early DATA for the next collective is rejected as a
+             * protocol error. */
+            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                LinkRuntime &link = engine->links[i];
+                hm_rdma_rx_begin_params_t rp{};
+                rp.seq = seq;
+                rp.mode = HM_RDMA_MODE_ENGRAM_GATHER;
+                rp.wire_bytes = static_cast<uint64_t>(nbytes);
+                rp.tile_count = 1;
+                rp.local_rank = local_rank;
+                rp.peer_id = link.cfg.peer_id;
+                rp.qps = qps;
+                rp.rows = 0;
+                rp.stripe_min_bytes = engine->cfg.stripe_min_bytes;
+                rp.tile_plan = nullptr;
+                hm_transport_status_t bst = hm_rdma_rx_begin(&link.rx, &rp);
+                if (bst != HM_TRANSPORT_OK) {
+                    return set_fatal(engine, bst);
+                }
+                // Root expects no DATA for its own broadcast, but the seq16
+                // window must be initialized so an early next-sequence packet
+                // is accepted and buffered instead of failing seq=0 checks.
+                if (link.rx.last_tag_seq < static_cast<int64_t>(seq)) {
+                    link.rx.last_tag_seq = static_cast<int64_t>(seq);
+                }
+                link.rx.last_rx_seq = std::max<int64_t>(
+                    link.rx.last_rx_seq, static_cast<int64_t>(seq));
+            }
+            uint8_t *tx = tx_slot_ptr(engine, wire_slot);
+            if (nbytes < engine->tx_dirty[wire_slot]) {
+                std::memset(tx + nbytes, 0,
+                            static_cast<size_t>(engine->tx_dirty[wire_slot] - nbytes));
+            }
+            engine->tx_dirty[wire_slot] = nbytes;
+            std::memcpy(tx, buf, nbytes);
+            uint64_t stripe_min = engine->cfg.stripe_min_bytes;
+            bool striped =
+                hm_rdma_stripe_eligible(static_cast<uint64_t>(nbytes), qps, 0, stripe_min) != 0;
+            hm_rdma_stripe_plan_t stripe;
+            std::memset(&stripe, 0, sizeof(stripe));
+            if (striped) {
+                hm_transport_status_t sst = hm_rdma_stripe_plan(
+                    static_cast<uint64_t>(nbytes), qps, &stripe);
+                if (sst != HM_TRANSPORT_OK) {
+                    return set_fatal(engine, sst);
+                }
+            }
+            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                LinkRuntime &link = engine->links[i];
+                uint64_t remote =
+                    link.peer.rx_base +
+                    static_cast<uint64_t>(wire_slot) * link.peer.slot_stride;
+                hm_transport_status_t st;
+                if (striped) {
+                    st = post_striped_region(
+                        engine, link, tx, link.mr_tx->lkey, remote,
+                        link.peer.rkey_rx_slot[wire_slot], stripe, HM_RDMA_TAG_OP_DATA,
+                        static_cast<uint8_t>(wire_slot), seq, false);
+                    if (st != HM_TRANSPORT_OK) return st;
+                    for (uint32_t l = 0; l < stripe.lanes; ++l) {
+                        if ((stripe.active_mask & (1u << l)) != 0) {
+                            link.lanes[l].tx_last_wr[wire_slot] =
+                                link.lanes[l].posted_wr_total;
+                        }
+                    }
+                } else {
+                    st = post_single_wr_to_lane(
+                        engine, link, 0, tx, link.mr_tx->lkey,
+                        static_cast<uint32_t>(nbytes), remote,
+                        link.peer.rkey_rx_slot[wire_slot], HM_RDMA_TAG_OP_DATA,
+                        static_cast<uint8_t>(wire_slot),
+                        static_cast<uint8_t>(root_rank), seq, false);
+                    if (st != HM_TRANSPORT_OK) return st;
+                    link.lanes[0].tx_last_wr[wire_slot] =
+                        link.lanes[0].posted_wr_total;
+                }
+            }
+            hm_transport_status_t wst = wait_links(engine, deadline, [&]() -> bool {
+                for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                    const LinkRuntime &link = engine->links[i];
+                    for (uint32_t l = 0; l < link.qps; ++l) {
+                        const LaneRuntime &lane = link.lanes[l];
+                        if (lane.tx_last_wr[wire_slot] != 0 &&
+                            lane.completed_wr_total < lane.tx_last_wr[wire_slot]) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            });
+            if (wst != HM_TRANSPORT_OK) {
+                return wst;
+            }
+            engine->next_seq = seq + 1;
+            return HM_TRANSPORT_OK;
+        }
+        rx_link_index = engine->peer_link[root_rank];
+        if (rx_link_index >= HM_RDMA_LINKS) {
+            return set_fatal(engine, HM_TRANSPORT_E_RDMA_PROTOCOL);
+        }
+        for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+            LinkRuntime &link = engine->links[i];
+            hm_rdma_rx_begin_params_t rp{};
+            rp.seq = seq;
+            rp.mode = HM_RDMA_MODE_ENGRAM_GATHER;
+            rp.wire_bytes = static_cast<uint64_t>(nbytes);
+            rp.tile_count = 1;
+            rp.local_rank = local_rank;
+            rp.peer_id = link.cfg.peer_id;
+            rp.qps = qps;
+            rp.rows = 0;
+            rp.stripe_min_bytes = engine->cfg.stripe_min_bytes;
+            rp.tile_plan = nullptr;
+            hm_transport_status_t bst = hm_rdma_rx_begin(&link.rx, &rp);
+            if (bst != HM_TRANSPORT_OK) {
+                return set_fatal(engine, bst);
+            }
+            // Non-root peers send nothing for a broadcast sequence, so seed the
+            // seq16 window for early DATA of the following collective.
+            if (link.rx.last_tag_seq < static_cast<int64_t>(seq)) {
+                link.rx.last_tag_seq = static_cast<int64_t>(seq);
+            }
+            if (i != rx_link_index) {
+                link.rx.last_rx_seq = std::max<int64_t>(
+                    link.rx.last_rx_seq, static_cast<int64_t>(seq));
+            }
+        }
+        {
+            LinkRuntime &rx_link = engine->links[rx_link_index];
+            uint64_t &dirty = rx_link.rx_dirty[wire_slot];
+            if (nbytes < dirty) {
+                std::memset(rx_slot_ptr(engine, rx_link_index, wire_slot) + nbytes, 0,
+                            static_cast<size_t>(dirty - nbytes));
+            }
+            dirty = nbytes;
+        }
+        hm_transport_status_t wst = wait_links(engine, deadline, [&]() -> bool {
+            const hm_rdma_rx_slot_t &rs =
+                engine->links[rx_link_index].rx.slot[wire_slot];
+            return rs.seq == seq && rs.data_done;
+        });
+        if (wst != HM_TRANSPORT_OK) {
+            return wst;
+        }
+        const hm_rdma_rx_slot_t &rs =
+            engine->links[rx_link_index].rx.slot[wire_slot];
+        if (rs.seq != seq || !rs.data_done || rs.data_bytes != nbytes) {
+            return set_fatal(engine, HM_TRANSPORT_E_RDMA_TAG_MISMATCH);
+        }
+        std::memcpy(buf, rx_slot_ptr(engine, rx_link_index, wire_slot), nbytes);
+        engine->next_seq = seq + 1;
+        return HM_TRANSPORT_OK;
+    } catch (...) {
+        return set_fatal(engine, HM_TRANSPORT_E_FATAL);
+    }
+}
+
+hm_transport_status_t hm_rdma_allgather_bytes(
+    hm_rdma_engine_t *engine,
+    uint32_t slot,
+    const size_t rank_offsets[HM_RDMA_WORLD_SIZE],
+    const size_t rank_bytes[HM_RDMA_WORLD_SIZE],
+    const void *local_src,
+    void *full_dst) {
+    if (engine == nullptr || rank_offsets == nullptr || rank_bytes == nullptr ||
+        full_dst == nullptr || slot >= engine->cfg.slots) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    const uint32_t local_rank = engine->cfg.node_id;
+    if (local_rank >= HM_RDMA_WORLD_SIZE) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    if (rank_bytes[local_rank] > 0 && local_src == nullptr) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    uint64_t max_payload = engine->cfg.max_payload_bytes;
+    uint64_t ends[HM_RDMA_WORLD_SIZE]{};
+    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        if (rank_bytes[r] > UINT32_MAX || rank_bytes[r] > max_payload ||
+            rank_bytes[r] > engine->slot_stride) {
+            return HM_TRANSPORT_E_CAPACITY;
+        }
+        if (rank_offsets[r] > max_payload) {
+            return HM_TRANSPORT_E_CAPACITY;
+        }
+        if (rank_offsets[r] > UINT64_MAX - rank_bytes[r]) {
+            return HM_TRANSPORT_E_INVALID;
+        }
+        ends[r] = static_cast<uint64_t>(rank_offsets[r]) + rank_bytes[r];
+        if (ends[r] > max_payload) {
+            return HM_TRANSPORT_E_CAPACITY;
+        }
+    }
+    for (uint32_t a = 0; a < HM_RDMA_WORLD_SIZE; ++a) {
+        if (rank_bytes[a] == 0) {
+            continue;
+        }
+        for (uint32_t b = a + 1; b < HM_RDMA_WORLD_SIZE; ++b) {
+            if (rank_bytes[b] == 0) {
+                continue;
+            }
+            if (rank_offsets[a] < ends[b] && rank_offsets[b] < ends[a]) {
+                return HM_TRANSPORT_E_INVALID;
+            }
+        }
+    }
+    const size_t own_len = rank_bytes[local_rank];
+    uint64_t total_bytes = 0;
+    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        total_bytes += rank_bytes[r];
+    }
+    if (total_bytes > max_payload) {
+        return HM_TRANSPORT_E_CAPACITY;
+    }
+    ApiBusyGuard guard(engine);
+    if (!guard.locked) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    try {
+        hm_transport_status_t health = hm_rdma_engine_health(engine);
+        if (health != HM_TRANSPORT_OK) {
+            return health;
+        }
+        if (engine->in_flight) {
+            return HM_TRANSPORT_E_INVALID;
+        }
+        if (total_bytes == 0) {
+            return HM_TRANSPORT_OK;
+        }
+        const uint32_t slots = engine->cfg.slots;
+        const uint32_t qps = engine->cfg.qps_per_peer;
+        const uint64_t seq = engine->next_seq;
+        const uint32_t wire_slot = static_cast<uint32_t>(seq % slots);
+        const uint64_t deadline =
+            sat_add(now_ns(), engine->cfg.collective_timeout_ns);
+        uint64_t spins = 0;
+        for (;;) {
+            bool ready = true;
+            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                LinkRuntime &link = engine->links[i];
+                const uint32_t peer = link.cfg.peer_id;
+                if (rank_bytes[peer] > 0 &&
+                    !hm_rdma_ring_slot_reusable(
+                        seq, slots, link.rx.last_rx_seq)) {
+                    ready = false;
+                }
+                for (uint32_t l = 0; l < link.qps; ++l) {
+                    const LaneRuntime &lane = link.lanes[l];
+                    uint64_t prev_wr = lane.tx_last_wr[wire_slot];
+                    if (prev_wr != 0 && lane.completed_wr_total < prev_wr) {
+                        ready = false;
+                    }
+                }
+            }
+            if (ready) {
+                break;
+            }
+            hm_transport_status_t pst = poll_all_links(engine);
+            if (pst != HM_TRANSPORT_OK) {
+                return pst;
+            }
+            if ((spins & 63u) == 0 && now_ns() >= deadline) {
+                return set_fatal(engine, HM_TRANSPORT_E_CREDIT_TIMEOUT);
+            }
+            ++spins;
+            cpu_relax();
+        }
+        for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+            LinkRuntime &link = engine->links[i];
+            const uint32_t peer = link.cfg.peer_id;
+            hm_rdma_rx_begin_params_t rp{};
+            rp.seq = seq;
+            rp.mode = HM_RDMA_MODE_ENGRAM_GATHER;
+            rp.wire_bytes = static_cast<uint64_t>(rank_bytes[peer]);
+            rp.tile_count = 1;
+            rp.local_rank = local_rank;
+            rp.peer_id = peer;
+            rp.qps = qps;
+            rp.rows = 0;
+            rp.stripe_min_bytes = engine->cfg.stripe_min_bytes;
+            rp.tile_plan = nullptr;
+            hm_transport_status_t bst = hm_rdma_rx_begin(&link.rx, &rp);
+            if (bst != HM_TRANSPORT_OK) {
+                return set_fatal(engine, bst);
+            }
+            if (rank_bytes[peer] == 0) {
+                // No DATA arrives from this peer; account the slot so later
+                // ring reuse checks and seq16 unfolding do not wait on a
+                // sequence that never sent.
+                link.rx.last_rx_seq = std::max<int64_t>(
+                    link.rx.last_rx_seq, static_cast<int64_t>(seq));
+                if (link.rx.last_tag_seq < static_cast<int64_t>(seq)) {
+                    link.rx.last_tag_seq = static_cast<int64_t>(seq);
+                }
+            }
+        }
+        uint8_t *tx = tx_slot_ptr(engine, wire_slot);
+        if (own_len < engine->tx_dirty[wire_slot]) {
+            std::memset(tx + own_len, 0,
+                        static_cast<size_t>(engine->tx_dirty[wire_slot] - own_len));
+        }
+        engine->tx_dirty[wire_slot] = own_len;
+        if (own_len > 0) {
+            std::memcpy(tx, local_src, own_len);
+        }
+        for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+            LinkRuntime &link = engine->links[i];
+            const uint32_t peer = link.cfg.peer_id;
+            uint64_t &rx_dirty = link.rx_dirty[wire_slot];
+            if (rank_bytes[peer] < rx_dirty) {
+                std::memset(
+                    rx_slot_ptr(engine, i, wire_slot) + rank_bytes[peer], 0,
+                    static_cast<size_t>(rx_dirty - rank_bytes[peer]));
+            }
+            rx_dirty = rank_bytes[peer];
+        }
+        uint8_t *dst = static_cast<uint8_t *>(full_dst);
+        if (own_len > 0 && local_src != dst + rank_offsets[local_rank]) {
+            std::memmove(dst + rank_offsets[local_rank], local_src, own_len);
+        }
+        bool striped = own_len > 0 &&
+            hm_rdma_stripe_eligible(
+                static_cast<uint64_t>(own_len), qps, 0,
+                engine->cfg.stripe_min_bytes) != 0;
+        hm_rdma_stripe_plan_t stripe;
+        std::memset(&stripe, 0, sizeof(stripe));
+        if (striped) {
+            hm_transport_status_t sst = hm_rdma_stripe_plan(
+                static_cast<uint64_t>(own_len), qps, &stripe);
+            if (sst != HM_TRANSPORT_OK) {
+                return set_fatal(engine, sst);
+            }
+        }
+        if (own_len > 0) {
+            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                LinkRuntime &link = engine->links[i];
+                uint64_t remote =
+                    link.peer.rx_base +
+                    static_cast<uint64_t>(wire_slot) * link.peer.slot_stride;
+                hm_transport_status_t st;
+                if (striped) {
+                    st = post_striped_region(
+                        engine, link, tx, link.mr_tx->lkey, remote,
+                        link.peer.rkey_rx_slot[wire_slot], stripe,
+                        HM_RDMA_TAG_OP_DATA, static_cast<uint8_t>(wire_slot),
+                        seq, false);
+                    if (st != HM_TRANSPORT_OK) {
+                        return st;
+                    }
+                    for (uint32_t l = 0; l < stripe.lanes; ++l) {
+                        if ((stripe.active_mask & (1u << l)) != 0) {
+                            link.lanes[l].tx_last_wr[wire_slot] =
+                                link.lanes[l].posted_wr_total;
+                        }
+                    }
+                } else {
+                    st = post_single_wr_to_lane(
+                        engine, link, 0, tx, link.mr_tx->lkey,
+                        static_cast<uint32_t>(own_len), remote,
+                        link.peer.rkey_rx_slot[wire_slot],
+                        HM_RDMA_TAG_OP_DATA, static_cast<uint8_t>(wire_slot),
+                        static_cast<uint8_t>(local_rank), seq, false);
+                    if (st != HM_TRANSPORT_OK) {
+                        return st;
+                    }
+                    link.lanes[0].tx_last_wr[wire_slot] =
+                        link.lanes[0].posted_wr_total;
+                }
+            }
+        }
+        hm_transport_status_t wst = wait_links(engine, deadline, [&]() -> bool {
+            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                const LinkRuntime &link = engine->links[i];
+                if (rank_bytes[link.cfg.peer_id] == 0) {
+                    continue;
+                }
+                const hm_rdma_rx_slot_t &rs = link.rx.slot[wire_slot];
+                if (rs.seq != seq || !rs.data_done) {
+                    return false;
+                }
+            }
+            return true;
+        });
+        if (wst != HM_TRANSPORT_OK) {
+            return wst;
+        }
+        for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+            LinkRuntime &link = engine->links[i];
+            const uint32_t peer = link.cfg.peer_id;
+            if (rank_bytes[peer] == 0) {
+                continue;
+            }
+            const hm_rdma_rx_slot_t &rs = link.rx.slot[wire_slot];
+            if (rs.seq != seq || !rs.data_done ||
+                rs.data_bytes != rank_bytes[peer]) {
+                return set_fatal(engine, HM_TRANSPORT_E_RDMA_TAG_MISMATCH);
+            }
+            std::memcpy(
+                dst + rank_offsets[peer],
+                rx_slot_ptr(engine, i, wire_slot), rank_bytes[peer]);
         }
         engine->next_seq = seq + 1;
         return HM_TRANSPORT_OK;

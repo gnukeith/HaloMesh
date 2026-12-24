@@ -9,10 +9,12 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1020,6 +1022,76 @@ void test_wave32_sampling_and_auth() {
     CHECK_EQ_INT(cslot, 1);
 }
 
+void test_cpu_affinity() {
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    CHECK_EQ_INT(sched_getaffinity(0, sizeof(allowed), &allowed), 0);
+    uint32_t cpu = 0;
+    bool found = false;
+    for (uint32_t c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &allowed)) {
+            cpu = c;
+            found = true;
+            break;
+        }
+    }
+    CHECK(found);
+
+    std::atomic<int> pin_status{-1};
+    std::atomic<bool> pin_verified{false};
+    std::thread pinned([&]() {
+        pin_status.store(static_cast<int>(hm_rdma_pin_current_thread(cpu)));
+        cpu_set_t got;
+        CPU_ZERO(&got);
+        if (sched_getaffinity(0, sizeof(got), &got) == 0 &&
+            CPU_COUNT(&got) == 1 && CPU_ISSET(cpu, &got)) {
+            pin_verified.store(true);
+        }
+    });
+    pinned.join();
+    CHECK_EQ_INT(pin_status.load(), HM_TRANSPORT_OK);
+    CHECK(pin_verified.load());
+    CHECK_EQ_INT(hm_rdma_pin_current_thread(CPU_SETSIZE + 10), HM_TRANSPORT_E_INVALID);
+
+    auto clear_env = []() {
+        unsetenv("HALOMESH_RDMA_CPU");
+        unsetenv("HALOMESH_REDUCE_CPUS");
+    };
+    clear_env();
+    char cpu_str[32];
+    std::snprintf(cpu_str, sizeof(cpu_str), "%u", cpu);
+    setenv("HALOMESH_RDMA_CPU", cpu_str, 1);
+    std::atomic<int> env_status{-1};
+    std::atomic<bool> env_verified{false};
+    std::thread env_thread([&]() {
+        env_status.store(static_cast<int>(hm_rdma_set_cpu_affinity()));
+        cpu_set_t got;
+        CPU_ZERO(&got);
+        if (sched_getaffinity(0, sizeof(got), &got) == 0 &&
+            CPU_COUNT(&got) == 1 && CPU_ISSET(cpu, &got)) {
+            env_verified.store(true);
+        }
+    });
+    env_thread.join();
+    CHECK_EQ_INT(env_status.load(), HM_TRANSPORT_OK);
+    CHECK(env_verified.load());
+
+    unsetenv("HALOMESH_RDMA_CPU");
+    setenv("HALOMESH_RDMA_CPU", "not-a-cpu", 1);
+    CHECK_EQ_INT(hm_rdma_set_cpu_affinity(), HM_TRANSPORT_E_INVALID);
+    setenv("HALOMESH_RDMA_CPU", "999999", 1);
+    CHECK_EQ_INT(hm_rdma_set_cpu_affinity(), HM_TRANSPORT_E_INVALID);
+    unsetenv("HALOMESH_RDMA_CPU");
+    setenv("HALOMESH_RDMA_CPU", cpu_str, 1);
+    setenv("HALOMESH_REDUCE_CPUS", "0,,1", 1);
+    CHECK_EQ_INT(hm_rdma_set_cpu_affinity(), HM_TRANSPORT_E_INVALID);
+    unsetenv("HALOMESH_RDMA_CPU");
+    setenv("HALOMESH_REDUCE_CPUS", "0,1", 1);
+    CHECK_EQ_INT(hm_rdma_set_cpu_affinity(), HM_TRANSPORT_OK);
+    clear_env();
+    CHECK_EQ_INT(hm_rdma_set_cpu_affinity(), HM_TRANSPORT_OK);
+}
+
 void test_engram_tier0_and_gather() {
     std::string path = make_temp_path("halomesh_tier0_fixture");
     CHECK(!path.empty());
@@ -1839,6 +1911,571 @@ void test_fail_fast_errors() {
                  HM_TRANSPORT_E_INVALID);
 }
 
+void test_engram_qd_env() {
+    std::string path = make_temp_path("halomesh_qd_fixture");
+    CHECK(!path.empty());
+    if (path.empty()) return;
+    CHECK(create_engram_fixture(path, 32));
+    const char *previous = getenv("HALOMESH_ENGRAM_QD");
+    std::string saved = previous != nullptr ? previous : "";
+    bool had_previous = previous != nullptr;
+    auto restore = [&]() {
+        if (had_previous) {
+            setenv("HALOMESH_ENGRAM_QD", saved.c_str(), 1);
+        } else {
+            unsetenv("HALOMESH_ENGRAM_QD");
+        }
+    };
+    for (uint32_t requested : {1u, 32u, 64u, 128u, 129u}) {
+        const std::string value = std::to_string(requested);
+        setenv("HALOMESH_ENGRAM_QD", value.c_str(), 1);
+        hm_engram_reader_t *reader = nullptr;
+        CHECK_EQ_INT(hm_engram_reader_open(path.c_str(), 4, &reader), HM_TRANSPORT_OK);
+        if (reader) {
+            const uint32_t expected =
+                requested < 16u ? 16u : requested > 128u ? 128u : requested;
+            CHECK_EQ_INT(reader->queue_depth, expected);
+            CHECK_EQ_INT(reader->staging_capacity, expected);
+            CHECK(reader->blocks_scratch.capacity() >= expected);
+            CHECK(reader->staging_bytes <= size_t(128u) * HM_ENGRAM_BLOCK_BYTES);
+            hm_engram_reader_close(reader);
+        }
+    }
+    // Caller staging_slots larger than queue_depth must also win.
+    setenv("HALOMESH_ENGRAM_QD", "32", 1);
+    {
+        hm_engram_reader_t *reader = nullptr;
+        CHECK_EQ_INT(hm_engram_reader_open(path.c_str(), 80, &reader), HM_TRANSPORT_OK);
+        if (reader) {
+            CHECK_EQ_INT(reader->queue_depth, 32);
+            CHECK_EQ_INT(reader->staging_capacity, 80);
+            CHECK(reader->blocks_scratch.capacity() >= 80);
+            hm_engram_reader_close(reader);
+        }
+    }
+    // Fix the staging_slots=16 + QD=64 case: batch capacity must reach 64.
+    setenv("HALOMESH_ENGRAM_QD", "64", 1);
+    {
+        hm_engram_reader_t *reader = nullptr;
+        CHECK_EQ_INT(hm_engram_reader_open(path.c_str(), 16, &reader), HM_TRANSPORT_OK);
+        if (reader) {
+            CHECK_EQ_INT(reader->staging_capacity, 64);
+            CHECK(reader->blocks_scratch.capacity() >= 64);
+            CHECK(reader->ring.sq_entries >= 64u);
+            hm_engram_reader_close(reader);
+        }
+    }
+    setenv("HALOMESH_ENGRAM_QD", "bogus", 1);
+    hm_engram_reader_t *reader = nullptr;
+    CHECK_EQ_INT(hm_engram_reader_open(path.c_str(), 4, &reader), HM_TRANSPORT_E_INVALID);
+    restore();
+    unlink(path.c_str());
+}
+
+struct ProgressiveCallbackState {
+    std::vector<uint32_t> seen;
+    int cancel_after = -1;
+};
+
+int progressive_callback(uint32_t ready, void *ctx) {
+    auto *state = static_cast<ProgressiveCallbackState *>(ctx);
+    state->seen.push_back(ready);
+    if (state->cancel_after >= 0 &&
+        static_cast<int>(state->seen.size()) >= state->cancel_after) {
+        return 1;
+    }
+    return 0;
+}
+
+void test_engram_progressive_gather() {
+    test_engram_qd_env();
+    std::string path = make_temp_path("halomesh_prog_fixture");
+    CHECK(!path.empty());
+    if (path.empty()) return;
+    constexpr uint64_t fixture_rows = 4096;
+    CHECK(create_engram_fixture(path, fixture_rows));
+
+    hm_engram_reader_t *full_reader = nullptr;
+    hm_engram_reader_t *prog_reader = nullptr;
+    CHECK_EQ_INT(hm_engram_reader_open(path.c_str(), 16, &full_reader), HM_TRANSPORT_OK);
+    CHECK_EQ_INT(hm_engram_reader_open(path.c_str(), 16, &prog_reader), HM_TRANSPORT_OK);
+    if (full_reader && prog_reader) {
+        for (uint32_t token_count : {1u, 6u, 255u, 256u, 257u, 1988u, 3975u}) {
+            const size_t row_count = size_t(token_count) * HM_ENGRAM_COLS_PER_RANK;
+            std::vector<uint64_t> rows(row_count);
+            for (size_t i = 0; i < row_count; ++i) {
+                // A 1024-entry cycle repeats rows and their blocks across chunks.
+                rows[i] = ((i % 1024u) * 3u) % 3072u;
+            }
+            std::vector<hm_engram_row_t> out_full(row_count);
+            std::vector<hm_engram_row_t> out_prog(row_count);
+            const unsigned full_start =
+                __atomic_load_n(full_reader->ring.sq_tail, __ATOMIC_ACQUIRE);
+            CHECK_EQ_INT(
+                hm_engram_gather_8col(
+                    full_reader, nullptr, nullptr, rows.data(), token_count,
+                    out_full.data(), 2000000000ULL),
+                HM_TRANSPORT_OK);
+            const unsigned full_reads =
+                __atomic_load_n(full_reader->ring.sq_tail, __ATOMIC_ACQUIRE) - full_start;
+
+            uint32_t ready = 0xdeadbeefu;
+            ProgressiveCallbackState cb;
+            const unsigned prog_start =
+                __atomic_load_n(prog_reader->ring.sq_tail, __ATOMIC_ACQUIRE);
+            CHECK_EQ_INT(
+                hm_engram_gather_8col_progressive(
+                    prog_reader, nullptr, nullptr, rows.data(), token_count, 256u,
+                    out_prog.data(), 2000000000ULL, &ready, progressive_callback, &cb,
+                    nullptr),
+                HM_TRANSPORT_OK);
+            const unsigned prog_reads =
+                __atomic_load_n(prog_reader->ring.sq_tail, __ATOMIC_ACQUIRE) - prog_start;
+            CHECK_EQ_INT(prog_reads, full_reads);
+            CHECK_EQ_INT(ready, token_count);
+            const uint32_t chunks = (token_count + 255u) / 256u;
+            CHECK_EQ_INT(cb.seen.size(), chunks);
+            for (uint32_t k = 0; k < chunks; ++k) {
+                const uint64_t expect64 = uint64_t(k + 1u) * 256u;
+                const uint32_t expect =
+                    expect64 >= token_count ? token_count : static_cast<uint32_t>(expect64);
+                CHECK_EQ_INT(cb.seen[k], expect);
+            }
+            for (size_t i = 0; i < row_count; ++i) {
+                CHECK_EQ_INT(out_prog[i].local_row, out_full[i].local_row);
+                CHECK(std::memcmp(out_prog[i].payload, out_full[i].payload,
+                                  HM_ENGRAM_ROW_SLOT_BYTES) == 0);
+            }
+        }
+    }
+    hm_engram_reader_close(full_reader);
+    hm_engram_reader_close(prog_reader);
+
+    // Hot/cold mix with Tier-0 + Tier-1 must match full gather exactly.
+    hm_engram_reader_t *mix_reader = nullptr;
+    CHECK_EQ_INT(hm_engram_reader_open(path.c_str(), 16, &mix_reader), HM_TRANSPORT_OK);
+    hm_engram_tier0_config_t t0cfg{};
+    t0cfg.row_count = 256;
+    hm_engram_tier0_t *tier0 = nullptr;
+    CHECK_EQ_INT(hm_engram_tier0_create(&t0cfg, &tier0), HM_TRANSPORT_OK);
+    if (tier0) {
+        CHECK_EQ_INT(hm_engram_tier0_load(tier0, path.c_str(), 2000000000ULL), HM_TRANSPORT_OK);
+    }
+    hm_engram_cache_config_t ccfg{};
+    ccfg.capacity_rows = 2048;
+    ccfg.small_rows = 1024;
+    hm_engram_cache_t *cache_full = nullptr;
+    hm_engram_cache_t *cache_prog = nullptr;
+    CHECK_EQ_INT(hm_engram_cache_create(&ccfg, &cache_full), HM_TRANSPORT_OK);
+    CHECK_EQ_INT(hm_engram_cache_create(&ccfg, &cache_prog), HM_TRANSPORT_OK);
+    if (mix_reader && tier0 && cache_full && cache_prog) {
+        constexpr uint32_t tokens = 257;
+        const size_t row_count = size_t(tokens) * HM_ENGRAM_COLS_PER_RANK;
+        std::vector<uint64_t> rows(row_count);
+        for (size_t i = 0; i < row_count; ++i) {
+            rows[i] = (i * 29u + 3u) % 900u;
+        }
+        std::vector<hm_engram_row_t> out_full(row_count), out_prog(row_count);
+        CHECK_EQ_INT(
+            hm_engram_gather_8col(
+                mix_reader, tier0, cache_full, rows.data(), tokens, out_full.data(),
+                2000000000ULL),
+            HM_TRANSPORT_OK);
+        uint32_t ready = 0;
+        CHECK_EQ_INT(
+            hm_engram_gather_8col_progressive(
+                mix_reader, tier0, cache_prog, rows.data(), tokens, 64u,
+                out_prog.data(), 2000000000ULL, &ready, nullptr, nullptr, nullptr),
+            HM_TRANSPORT_OK);
+        CHECK_EQ_INT(ready, tokens);
+        hm_engram_cache_stats_t sf{}, sp{};
+        CHECK_EQ_INT(hm_engram_cache_stats(cache_full, &sf), HM_TRANSPORT_OK);
+        CHECK_EQ_INT(hm_engram_cache_stats(cache_prog, &sp), HM_TRANSPORT_OK);
+        CHECK_EQ_INT(sp.inserts, sf.inserts);
+        CHECK_EQ_INT(sp.hits, sf.hits);
+        CHECK_EQ_INT(sp.misses, sf.misses);
+        for (size_t i = 0; i < row_count; ++i) {
+            CHECK_EQ_INT(out_prog[i].local_row, out_full[i].local_row);
+            CHECK(std::memcmp(out_prog[i].payload, out_full[i].payload,
+                              HM_ENGRAM_ROW_SLOT_BYTES) == 0);
+        }
+    }
+    hm_engram_cache_destroy(cache_full);
+    hm_engram_cache_destroy(cache_prog);
+    hm_engram_tier0_destroy(tier0);
+    hm_engram_reader_close(mix_reader);
+    unlink(path.c_str());
+
+    // Pad corruption must fail closed and never publish partial rows/cache.
+    std::string corrupt_path = make_temp_path("halomesh_prog_corrupt");
+    CHECK(create_engram_fixture(corrupt_path, 64));
+    hm_engram_reader_t *corrupt_reader = nullptr;
+    CHECK_EQ_INT(
+        hm_engram_reader_open(corrupt_path.c_str(), 4, &corrupt_reader), HM_TRANSPORT_OK);
+    hm_engram_cache_t *corrupt_cache = nullptr;
+    CHECK_EQ_INT(hm_engram_cache_create(&ccfg, &corrupt_cache), HM_TRANSPORT_OK);
+    if (corrupt_reader && corrupt_cache) {
+        int fd = open(corrupt_path.c_str(), O_WRONLY);
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+            uint8_t bad = 1;
+            CHECK(pwrite(fd, &bad, 1, 4 * HM_ENGRAM_BLOCK_BYTES - 1) == 1);
+            close(fd);
+        }
+        std::vector<uint64_t> rows(16u * HM_ENGRAM_COLS_PER_RANK);
+        for (size_t i = 0; i < rows.size(); ++i) {
+            rows[i] = i < 64u ? (i % 8u) : (45u + (i % 8u));
+        }
+        std::vector<hm_engram_row_t> out(rows.size());
+        uint32_t ready = 0;
+        CHECK_EQ_INT(
+            hm_engram_gather_8col_progressive(
+                corrupt_reader, nullptr, corrupt_cache, rows.data(), 16u, 8u,
+                out.data(), 2000000000ULL, &ready, nullptr, nullptr, nullptr),
+            HM_TRANSPORT_E_BAD_LAYOUT);
+        CHECK(ready < 16u);
+        hm_engram_cache_stats_t stats{};
+        CHECK_EQ_INT(hm_engram_cache_stats(corrupt_cache, &stats), HM_TRANSPORT_OK);
+        CHECK_EQ_INT(stats.inserts, 0);
+        // Poisoned reader must fail explicitly on reuse.
+        CHECK_EQ_INT(
+            hm_engram_gather_8col_progressive(
+                corrupt_reader, nullptr, corrupt_cache, rows.data(), 16u, 8u,
+                out.data(), 2000000000ULL, &ready, nullptr, nullptr, nullptr),
+            HM_TRANSPORT_E_FATAL);
+    }
+    hm_engram_reader_close(corrupt_reader);
+    hm_engram_cache_destroy(corrupt_cache);
+    unlink(corrupt_path.c_str());
+
+    // Cancellation before I/O and after the first published chunk.
+    std::string cancel_path = make_temp_path("halomesh_prog_cancel");
+    CHECK(create_engram_fixture(cancel_path, 64));
+    hm_engram_reader_t *cancel_reader = nullptr;
+    CHECK_EQ_INT(
+        hm_engram_reader_open(cancel_path.c_str(), 4, &cancel_reader), HM_TRANSPORT_OK);
+    hm_engram_cache_t *cancel_cache = nullptr;
+    CHECK_EQ_INT(hm_engram_cache_create(&ccfg, &cancel_cache), HM_TRANSPORT_OK);
+    if (cancel_reader && cancel_cache) {
+        std::vector<uint64_t> rows(32u * HM_ENGRAM_COLS_PER_RANK);
+        for (size_t i = 0; i < rows.size(); ++i) rows[i] = i % 8u;
+        std::vector<hm_engram_row_t> out(rows.size());
+        uint32_t ready = 123;
+        uint32_t cancel_flag = 1;
+        const unsigned start =
+            __atomic_load_n(cancel_reader->ring.sq_tail, __ATOMIC_ACQUIRE);
+        CHECK_EQ_INT(
+            hm_engram_gather_8col_progressive(
+                cancel_reader, nullptr, cancel_cache, rows.data(), 32u, 8u,
+                out.data(), 2000000000ULL, &ready, nullptr, nullptr, &cancel_flag),
+            HM_TRANSPORT_E_CANCELLED);
+        CHECK_EQ_INT(ready, 0u);
+        CHECK_EQ_INT(__atomic_load_n(cancel_reader->ring.sq_tail, __ATOMIC_ACQUIRE) - start, 0u);
+        ProgressiveCallbackState cb;
+        cb.cancel_after = 1;
+        ready = 123;
+        cancel_flag = 0;
+        CHECK_EQ_INT(
+            hm_engram_gather_8col_progressive(
+                cancel_reader, nullptr, cancel_cache, rows.data(), 32u, 8u,
+                out.data(), 2000000000ULL, &ready, progressive_callback, &cb,
+                &cancel_flag),
+            HM_TRANSPORT_E_CANCELLED);
+        CHECK_EQ_INT(ready, 8u);
+        CHECK_EQ_INT(cb.seen.size(), 1u);
+        hm_engram_cache_stats_t stats{};
+        CHECK_EQ_INT(hm_engram_cache_stats(cancel_cache, &stats), HM_TRANSPORT_OK);
+        CHECK_EQ_INT(stats.inserts, 0);
+        // Cancellation must not poison the reader.
+        ready = 0;
+        CHECK_EQ_INT(
+            hm_engram_gather_8col_progressive(
+                cancel_reader, nullptr, cancel_cache, rows.data(), 32u, 8u,
+                out.data(), 2000000000ULL, &ready, nullptr, nullptr, nullptr),
+            HM_TRANSPORT_OK);
+        CHECK_EQ_INT(ready, 32u);
+    }
+    hm_engram_reader_close(cancel_reader);
+    hm_engram_cache_destroy(cancel_cache);
+    unlink(cancel_path.c_str());
+
+    // Expired deadline fails closed with E_TIMEOUT.
+    std::string timeout_path = make_temp_path("halomesh_prog_timeout");
+    CHECK(create_engram_fixture(timeout_path, 64));
+    hm_engram_reader_t *timeout_reader = nullptr;
+    CHECK_EQ_INT(
+        hm_engram_reader_open(timeout_path.c_str(), 4, &timeout_reader), HM_TRANSPORT_OK);
+    if (timeout_reader) {
+        std::vector<uint64_t> rows(4u * HM_ENGRAM_COLS_PER_RANK, 32);
+        std::vector<hm_engram_row_t> out(rows.size());
+        uint32_t ready = 0;
+        CHECK_EQ_INT(
+            hm_engram_gather_8col_progressive(
+                timeout_reader, nullptr, nullptr, rows.data(), 4u, 4u, out.data(), 1,
+                &ready, nullptr, nullptr, nullptr),
+            HM_TRANSPORT_E_TIMEOUT);
+    }
+    hm_engram_reader_close(timeout_reader);
+    unlink(timeout_path.c_str());
+}
+
+void test_engram_progressive_flat() {
+    std::string path = make_temp_path("halomesh_prog_flat");
+    CHECK(!path.empty());
+    if (path.empty()) return;
+    constexpr uint64_t fixture_rows = 2048;
+    CHECK(create_engram_fixture(path, fixture_rows));
+    hm_engram_reader_t *reader = nullptr;
+    CHECK_EQ_INT(hm_engram_reader_open(path.c_str(), 16, &reader), HM_TRANSPORT_OK);
+    if (reader) {
+        uint8_t dummy[HM_ENGRAM_ROW_SLOT_BYTES];
+        uint32_t ready = 0;
+        const uint64_t one_row = 0;
+        CHECK_EQ_INT(
+            hm_engram_gather_8col_progressive_flat(
+                reader, nullptr, nullptr, &one_row, 1, 1, nullptr, 0, &ready,
+                nullptr, nullptr, nullptr),
+            HM_TRANSPORT_E_INVALID);
+        CHECK_EQ_INT(
+            hm_engram_gather_8col_progressive_flat(
+                reader, nullptr, nullptr, &one_row, 1, 1, dummy, 0, nullptr,
+                nullptr, nullptr, nullptr),
+            HM_TRANSPORT_E_INVALID);
+        CHECK_EQ_INT(
+            hm_engram_gather_8col_progressive_flat(
+                reader, nullptr, nullptr, nullptr, 1, 1, dummy, 0, &ready,
+                nullptr, nullptr, nullptr),
+            HM_TRANSPORT_E_INVALID);
+        CHECK_EQ_INT(
+            hm_engram_gather_8col_progressive_flat(
+                reader, nullptr, nullptr, &one_row, 0, 1, dummy, 0, &ready,
+                nullptr, nullptr, nullptr),
+            HM_TRANSPORT_E_INVALID);
+        for (uint32_t token_count : {1u, 6u, 256u, 257u, 595u}) {
+            const size_t row_count =
+                size_t(token_count) * HM_ENGRAM_COLS_PER_RANK;
+            std::vector<uint64_t> rows(row_count);
+            for (size_t i = 0; i < row_count; ++i) {
+                rows[i] = ((i % 1024u) * 3u) % 1536u;
+            }
+            std::vector<hm_engram_row_t> aos(row_count);
+            std::vector<uint8_t> flat(
+                row_count * HM_ENGRAM_ROW_SLOT_BYTES, 0xa5);
+            const unsigned start =
+                __atomic_load_n(reader->ring.sq_tail, __ATOMIC_ACQUIRE);
+            CHECK_EQ_INT(
+                hm_engram_gather_8col(
+                    reader, nullptr, nullptr, rows.data(), token_count,
+                    aos.data(), 2000000000ULL),
+                HM_TRANSPORT_OK);
+            const unsigned full_reads =
+                __atomic_load_n(reader->ring.sq_tail, __ATOMIC_ACQUIRE) - start;
+            uint32_t ready_rows = 0xdeadbeefu;
+            ProgressiveCallbackState cb;
+            const unsigned flat_start =
+                __atomic_load_n(reader->ring.sq_tail, __ATOMIC_ACQUIRE);
+            CHECK_EQ_INT(
+                hm_engram_gather_8col_progressive_flat(
+                    reader, nullptr, nullptr, rows.data(), token_count, 256u,
+                    flat.data(), 2000000000ULL, &ready_rows,
+                    progressive_callback, &cb, nullptr),
+                HM_TRANSPORT_OK);
+            const unsigned flat_reads =
+                __atomic_load_n(reader->ring.sq_tail, __ATOMIC_ACQUIRE) -
+                flat_start;
+            CHECK_EQ_INT(flat_reads, full_reads);
+            CHECK_EQ_INT(ready_rows, token_count);
+            const uint32_t chunks = (token_count + 255u) / 256u;
+            CHECK_EQ_INT(cb.seen.size(), chunks);
+            for (uint32_t k = 0; k < chunks; ++k) {
+                const uint64_t expect64 = uint64_t(k + 1u) * 256u;
+                const uint32_t expect = expect64 >= token_count
+                                            ? token_count
+                                            : static_cast<uint32_t>(expect64);
+                CHECK_EQ_INT(cb.seen[k], expect);
+            }
+            for (size_t i = 0; i < row_count; ++i) {
+                CHECK(std::memcmp(
+                          flat.data() + i * HM_ENGRAM_ROW_SLOT_BYTES,
+                          aos[i].payload, HM_ENGRAM_ROW_SLOT_BYTES) == 0);
+            }
+        }
+        hm_engram_tier0_config_t t0cfg{};
+        t0cfg.row_count = 256;
+        hm_engram_tier0_t *tier0 = nullptr;
+        CHECK_EQ_INT(hm_engram_tier0_create(&t0cfg, &tier0), HM_TRANSPORT_OK);
+        if (tier0) {
+            CHECK_EQ_INT(
+                hm_engram_tier0_load(tier0, path.c_str(), 2000000000ULL),
+                HM_TRANSPORT_OK);
+        }
+        hm_engram_cache_config_t ccfg{};
+        ccfg.capacity_rows = 2048;
+        ccfg.small_rows = 1024;
+        hm_engram_cache_t *cache_aos = nullptr;
+        hm_engram_cache_t *cache_flat = nullptr;
+        CHECK_EQ_INT(hm_engram_cache_create(&ccfg, &cache_aos), HM_TRANSPORT_OK);
+        CHECK_EQ_INT(
+            hm_engram_cache_create(&ccfg, &cache_flat), HM_TRANSPORT_OK);
+        if (tier0 && cache_aos && cache_flat) {
+            constexpr uint32_t tokens = 257;
+            const size_t row_count = size_t(tokens) * HM_ENGRAM_COLS_PER_RANK;
+            std::vector<uint64_t> rows(row_count);
+            for (size_t i = 0; i < row_count; ++i) {
+                rows[i] = (i * 29u + 3u) % 900u;
+            }
+            std::vector<hm_engram_row_t> aos(row_count);
+            std::vector<uint8_t> flat(
+                row_count * HM_ENGRAM_ROW_SLOT_BYTES);
+            CHECK_EQ_INT(
+                hm_engram_gather_8col(
+                    reader, tier0, cache_aos, rows.data(), tokens,
+                    aos.data(), 2000000000ULL),
+                HM_TRANSPORT_OK);
+            uint32_t ready_rows = 0;
+            CHECK_EQ_INT(
+                hm_engram_gather_8col_progressive_flat(
+                    reader, tier0, cache_flat, rows.data(), tokens, 64u,
+                    flat.data(), 2000000000ULL, &ready_rows, nullptr, nullptr,
+                    nullptr),
+                HM_TRANSPORT_OK);
+            CHECK_EQ_INT(ready_rows, tokens);
+            hm_engram_cache_stats_t sa{}, sf{};
+            CHECK_EQ_INT(hm_engram_cache_stats(cache_aos, &sa), HM_TRANSPORT_OK);
+            CHECK_EQ_INT(
+                hm_engram_cache_stats(cache_flat, &sf), HM_TRANSPORT_OK);
+            CHECK_EQ_INT(sf.inserts, sa.inserts);
+            CHECK_EQ_INT(sf.hits, sa.hits);
+            CHECK_EQ_INT(sf.misses, sa.misses);
+            for (size_t i = 0; i < row_count; ++i) {
+                CHECK(std::memcmp(
+                          flat.data() + i * HM_ENGRAM_ROW_SLOT_BYTES,
+                          aos[i].payload, HM_ENGRAM_ROW_SLOT_BYTES) == 0);
+            }
+        }
+        {
+            constexpr uint32_t tokens = 32;
+            const size_t row_count = size_t(tokens) * HM_ENGRAM_COLS_PER_RANK;
+            std::vector<uint64_t> rows(row_count);
+            for (size_t i = 0; i < row_count; ++i) rows[i] = i % 8u;
+            std::vector<uint8_t> flat(
+                row_count * HM_ENGRAM_ROW_SLOT_BYTES, 0x5a);
+            uint32_t ready_rows = 123;
+            uint32_t cancel_flag = 1;
+            const unsigned start =
+                __atomic_load_n(reader->ring.sq_tail, __ATOMIC_ACQUIRE);
+            CHECK_EQ_INT(
+                hm_engram_gather_8col_progressive_flat(
+                    reader, nullptr, nullptr, rows.data(), tokens, 8u,
+                    flat.data(), 2000000000ULL, &ready_rows, nullptr, nullptr,
+                    &cancel_flag),
+                HM_TRANSPORT_E_CANCELLED);
+            CHECK_EQ_INT(ready_rows, 0u);
+            CHECK_EQ_INT(
+                __atomic_load_n(reader->ring.sq_tail, __ATOMIC_ACQUIRE) - start,
+                0u);
+            ProgressiveCallbackState cb;
+            cb.cancel_after = 1;
+            ready_rows = 123;
+            cancel_flag = 0;
+            CHECK_EQ_INT(
+                hm_engram_gather_8col_progressive_flat(
+                    reader, nullptr, nullptr, rows.data(), tokens, 8u,
+                    flat.data(), 2000000000ULL, &ready_rows,
+                    progressive_callback, &cb, &cancel_flag),
+                HM_TRANSPORT_E_CANCELLED);
+            CHECK_EQ_INT(ready_rows, 8u);
+            CHECK_EQ_INT(cb.seen.size(), 1u);
+            ready_rows = 0;
+            CHECK_EQ_INT(
+                hm_engram_gather_8col_progressive_flat(
+                    reader, nullptr, nullptr, rows.data(), tokens, 8u,
+                    flat.data(), 2000000000ULL, &ready_rows, nullptr, nullptr,
+                    nullptr),
+                HM_TRANSPORT_OK);
+            CHECK_EQ_INT(ready_rows, tokens);
+        }
+        hm_engram_cache_destroy(cache_aos);
+        hm_engram_cache_destroy(cache_flat);
+        hm_engram_tier0_destroy(tier0);
+    }
+    hm_engram_reader_close(reader);
+    unlink(path.c_str());
+}
+
+void test_engram_ring_flags_and_sqpoll() {
+    std::string path = make_temp_path("halomesh_sqpoll_fixture");
+    CHECK(!path.empty());
+    if (path.empty()) return;
+    CHECK(create_engram_fixture(path, 64));
+    const char *prev = getenv("HALOMESH_ENGRAM_SQPOLL");
+    std::string saved = prev != nullptr ? prev : "";
+    bool had_previous = prev != nullptr;
+    auto restore = [&]() {
+        if (had_previous) {
+            setenv("HALOMESH_ENGRAM_SQPOLL", saved.c_str(), 1);
+        } else {
+            unsetenv("HALOMESH_ENGRAM_SQPOLL");
+        }
+    };
+    unsetenv("HALOMESH_ENGRAM_SQPOLL");
+    hm_engram_reader_t *reader = nullptr;
+    CHECK_EQ_INT(hm_engram_reader_open(path.c_str(), 16, &reader), HM_TRANSPORT_OK);
+    if (reader) {
+        uint32_t flags = 0xffffffffu;
+        CHECK_EQ_INT(hm_engram_reader_ring_flags(reader, &flags), HM_TRANSPORT_OK);
+        CHECK_EQ_INT(flags & IORING_SETUP_SQPOLL, 0u);
+        CHECK(!reader->ring.sqpoll);
+        CHECK_EQ_INT(
+            hm_engram_reader_ring_flags(nullptr, &flags), HM_TRANSPORT_E_INVALID);
+        CHECK_EQ_INT(
+            hm_engram_reader_ring_flags(reader, nullptr), HM_TRANSPORT_E_INVALID);
+        hm_engram_reader_close(reader);
+    }
+    setenv("HALOMESH_ENGRAM_SQPOLL", "bogus", 1);
+    reader = nullptr;
+    CHECK_EQ_INT(
+        hm_engram_reader_open(path.c_str(), 16, &reader), HM_TRANSPORT_E_INVALID);
+    CHECK(reader == nullptr);
+    setenv("HALOMESH_ENGRAM_SQPOLL", "1", 1);
+    reader = nullptr;
+    hm_transport_status_t sqst = hm_engram_reader_open(path.c_str(), 16, &reader);
+    if (sqst == HM_TRANSPORT_OK) {
+        uint32_t flags = 0;
+        CHECK_EQ_INT(hm_engram_reader_ring_flags(reader, &flags), HM_TRANSPORT_OK);
+        CHECK((flags & IORING_SETUP_SQPOLL) != 0u);
+        CHECK(reader->ring.sqpoll);
+        uint64_t rows[16];
+        for (uint32_t i = 0; i < 16; ++i) rows[i] = i;
+        std::vector<hm_engram_row_t> out(16);
+        CHECK_EQ_INT(
+            hm_engram_reader_read_rows(reader, rows, 16, out.data(), 2000000000ULL),
+            HM_TRANSPORT_OK);
+        for (uint32_t i = 0; i < 16; ++i) {
+            uint8_t expected[HM_ENGRAM_ROW_SLOT_BYTES];
+            make_row_payload(rows[i], expected);
+            CHECK(std::memcmp(
+                      out[i].payload, expected, HM_ENGRAM_ROW_SLOT_BYTES) == 0);
+        }
+        hm_engram_reader_close(reader);
+    } else {
+        CHECK_EQ_INT(sqst, HM_TRANSPORT_E_UNSUPPORTED);
+        CHECK(reader == nullptr);
+    }
+    setenv("HALOMESH_ENGRAM_SQPOLL", "0", 1);
+    reader = nullptr;
+    CHECK_EQ_INT(hm_engram_reader_open(path.c_str(), 16, &reader), HM_TRANSPORT_OK);
+    if (reader) {
+        uint32_t flags = 0;
+        CHECK_EQ_INT(hm_engram_reader_ring_flags(reader, &flags), HM_TRANSPORT_OK);
+        CHECK_EQ_INT(flags & IORING_SETUP_SQPOLL, 0u);
+        CHECK(!reader->ring.sqpoll);
+        hm_engram_reader_close(reader);
+    }
+    restore();
+    unlink(path.c_str());
+}
+
 void test_engram_cold_scatter() {
     std::string path = make_temp_path("halomesh_scatter");
     CHECK(create_engram_fixture(path, 60));
@@ -1937,6 +2574,7 @@ int main() {
     test_engram_hash_vectors();
     test_engram_io_reader();
     test_s3fifo_cache();
+    test_cpu_affinity();
     test_rdma_protocol_math();
     test_rdma_rx_state_machine();
     test_canonical_reduction_and_helpers();
@@ -1945,6 +2583,9 @@ int main() {
     test_concurrent_reducers();
     test_wave32_sampling_and_auth();
     test_engram_tier0_and_gather();
+    test_engram_progressive_gather();
+    test_engram_progressive_flat();
+    test_engram_ring_flags_and_sqpoll();
     test_engram_cold_scatter();
     test_signal_schedule_mixed_tiles();
     test_stripe_plan_and_delayed_bf16_phase();

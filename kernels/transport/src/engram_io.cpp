@@ -75,7 +75,66 @@ void close_io_ring(IoRing &ring) {
     }
 }
 
-hm_transport_status_t setup_io_ring(IoRing &ring, int fixed_file_fd) {
+constexpr uint32_t kDefaultEngramQd = 64;
+constexpr uint32_t kMinEngramQd = 16;
+constexpr uint32_t kMaxEngramQd = 128;
+constexpr uint32_t kDefaultEngramChunkRows = 256;
+constexpr uint32_t kSqpollThreadIdleMs = 2000;
+
+hm_transport_status_t parse_engram_qd_env(uint32_t *out) {
+    if (out == nullptr) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    *out = kDefaultEngramQd;
+    const char *env = std::getenv("HALOMESH_ENGRAM_QD");
+    if (env == nullptr || env[0] == '\0') {
+        return HM_TRANSPORT_OK;
+    }
+    uint64_t value = 0;
+    for (const char *p = env; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') {
+            return HM_TRANSPORT_E_INVALID;
+        }
+        value = value * 10 + static_cast<uint64_t>(*p - '0');
+        if (value > UINT32_MAX) {
+            return HM_TRANSPORT_E_INVALID;
+        }
+    }
+    if (value < kMinEngramQd) value = kMinEngramQd;
+    if (value > kMaxEngramQd) value = kMaxEngramQd;
+    *out = static_cast<uint32_t>(value);
+    return HM_TRANSPORT_OK;
+}
+
+hm_transport_status_t parse_engram_sqpoll_env(bool *out) {
+    if (out == nullptr) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    *out = false;
+    const char *env = std::getenv("HALOMESH_ENGRAM_SQPOLL");
+    if (env == nullptr || env[0] == '\0') {
+        return HM_TRANSPORT_OK;
+    }
+    if (std::strcmp(env, "1") == 0) {
+        *out = true;
+        return HM_TRANSPORT_OK;
+    }
+    if (std::strcmp(env, "0") == 0) {
+        return HM_TRANSPORT_OK;
+    }
+    return HM_TRANSPORT_E_INVALID;
+}
+
+hm_transport_status_t setup_io_ring(IoRing &ring, int fixed_file_fd, unsigned entries) {
+    bool sqpoll = false;
+    hm_transport_status_t sq_st = parse_engram_sqpoll_env(&sqpoll);
+    if (sq_st != HM_TRANSPORT_OK) {
+        return sq_st;
+    }
+    unsigned sq_entries = entries;
+    if (sq_entries < 16u) sq_entries = 16u;
+    if (sq_entries > 4096u) sq_entries = 4096u;
+    unsigned cq_entries = sq_entries * 2u;
     std::memset(&ring.params, 0, sizeof(ring.params));
     /*
      * COOP_TASKRUN avoids IPI wakeups while permitting serialized calls across
@@ -83,16 +142,25 @@ hm_transport_status_t setup_io_ring(IoRing &ring, int fixed_file_fd) {
      * Tokio blocking worker under step_mu), unlike SINGLE_ISSUER which fails
      * with -EEXIST from any non-creator thread.
      */
-    ring.params.flags = IORING_SETUP_CQSIZE | IORING_SETUP_COOP_TASKRUN;
-    ring.params.cq_entries = 8192;
-    int fd = static_cast<int>(syscall(__NR_io_uring_setup, 4096u, &ring.params));
-    if (fd < 0 && errno == EINVAL) {
+    if (sqpoll) {
+        ring.params.flags = IORING_SETUP_CQSIZE | IORING_SETUP_SQPOLL;
+        ring.params.sq_thread_idle = kSqpollThreadIdleMs;
+    } else {
+        ring.params.flags = IORING_SETUP_CQSIZE | IORING_SETUP_COOP_TASKRUN;
+    }
+    ring.params.cq_entries = cq_entries;
+    int fd = static_cast<int>(syscall(__NR_io_uring_setup, sq_entries, &ring.params));
+    if (fd < 0 && errno == EINVAL && !sqpoll) {
         std::memset(&ring.params, 0, sizeof(ring.params));
         ring.params.flags = IORING_SETUP_CQSIZE;
-        ring.params.cq_entries = 8192;
-        fd = static_cast<int>(syscall(__NR_io_uring_setup, 4096u, &ring.params));
+        ring.params.cq_entries = cq_entries;
+        fd = static_cast<int>(syscall(__NR_io_uring_setup, sq_entries, &ring.params));
     }
     if (fd < 0) {
+        const int err = errno;
+        if (sqpoll && (err == EPERM || err == EINVAL || err == ENOSYS)) {
+            return HM_TRANSPORT_E_UNSUPPORTED;
+        }
         return HM_TRANSPORT_E_IO;
     }
     ring.fd = fd;
@@ -168,6 +236,10 @@ hm_transport_status_t setup_io_ring(IoRing &ring, int fixed_file_fd) {
     ring.sq_tail = reinterpret_cast<unsigned *>(sq_base + p.sq_off.tail);
     ring.sq_mask = reinterpret_cast<unsigned *>(sq_base + p.sq_off.ring_mask);
     ring.sq_array = reinterpret_cast<unsigned *>(sq_base + p.sq_off.array);
+    ring.sq_flags = reinterpret_cast<unsigned *>(sq_base + p.sq_off.flags);
+    ring.ring_flags = p.flags |
+        (sqpoll ? static_cast<uint32_t>(IORING_SETUP_SQPOLL) : 0u);
+    ring.sqpoll = sqpoll;
     ring.cq_head = reinterpret_cast<unsigned *>(cq_base + p.cq_off.head);
     ring.cq_tail = reinterpret_cast<unsigned *>(cq_base + p.cq_off.tail);
     ring.cq_mask = reinterpret_cast<unsigned *>(cq_base + p.cq_off.ring_mask);
@@ -179,6 +251,20 @@ hm_transport_status_t setup_io_ring(IoRing &ring, int fixed_file_fd) {
         return HM_TRANSPORT_E_IO;
     }
     return HM_TRANSPORT_OK;
+}
+
+int submit_sqes(IoRing &ring, unsigned count) {
+    if (ring.sqpoll) {
+        const unsigned flags = __atomic_load_n(ring.sq_flags, __ATOMIC_ACQUIRE);
+        if ((flags & IORING_SQ_NEED_WAKEUP) != 0) {
+            const int rc = uring_enter(ring.fd, 0, 0, IORING_ENTER_SQ_WAKEUP);
+            if (rc < 0) {
+                return rc;
+            }
+        }
+        return static_cast<int>(count);
+    }
+    return uring_enter(ring.fd, count, 0, 0);
 }
 
 hm_transport_status_t submit_and_reap(
@@ -213,7 +299,7 @@ hm_transport_status_t submit_and_reap(
         ++tail;
     }
     __atomic_store_n(ring.sq_tail, tail, __ATOMIC_RELEASE);
-    int submitted = uring_enter(ring.fd, static_cast<unsigned>(count), 0, 0);
+    int submitted = submit_sqes(ring, static_cast<unsigned>(count));
     if (submitted < 0 || static_cast<size_t>(submitted) != count) {
         return HM_TRANSPORT_E_IO;
     }
@@ -295,6 +381,11 @@ constexpr uint64_t kMultipliers[HM_ENGRAM_LAYERS][HM_ENGRAM_MAX_NGRAM_SIZE] = {
 };
 
 constexpr uint64_t kLayerRows[HM_ENGRAM_LAYERS] = {384006168ULL, 384016682ULL};
+
+/* Must match ENGRAM_OWNER_ROTATION in ops/shard_model.py. Live shard
+ * manifests were generated with rotation 0; changing this constant requires
+ * re-sharding every Engram file, so it is called out rather than flipped here. */
+constexpr uint32_t kEngramOwnerRotation = 2u;
 
 /* ========================================================================== */
 /* S3-FIFO cache internals                                                    */
@@ -675,7 +766,7 @@ int32_t alloc_cache_slot(hm_engram_cache_t *cache) {
 hm_transport_status_t hm_engram_reader::read_pending(hm_engram_row_t *out, uint64_t timeout_ns) {
     std::sort(row_order.begin(), row_order.end(),
               [](const RowRequest &a, const RowRequest &b) { return a.row < b.row; });
-    const size_t batch_max = std::min(staging_slots, ring.sq_entries);
+    const size_t batch_max = std::min(staging_capacity, ring.sq_entries);
     if (!batch_max) return HM_TRANSPORT_E_IO;
     const uint64_t start = now_ns();
     const uint64_t timeout = timeout_ns == 0 ? 5000000000ULL : timeout_ns;
@@ -770,12 +861,21 @@ hm_transport_status_t hm_engram_reader_open(
             (static_cast<uint64_t>(st.st_size) % HM_ENGRAM_BLOCK_BYTES) != 0) {
             return HM_TRANSPORT_E_BAD_LAYOUT;
         }
+        uint32_t queue_depth = kDefaultEngramQd;
+        hm_transport_status_t qd_st = parse_engram_qd_env(&queue_depth);
+        if (qd_st != HM_TRANSPORT_OK) {
+            return qd_st;
+        }
         reader->file_size = static_cast<uint64_t>(st.st_size);
         reader->staging_slots = staging_slots;
-        if (static_cast<uint64_t>(staging_slots) * HM_ENGRAM_BLOCK_BYTES > (1ULL << 30)) {
+        reader->queue_depth = queue_depth;
+        reader->staging_capacity = std::max(staging_slots, queue_depth);
+        if (static_cast<uint64_t>(reader->staging_capacity) * HM_ENGRAM_BLOCK_BYTES >
+            (1ULL << 30)) {
             return HM_TRANSPORT_E_CAPACITY;
         }
-        reader->staging_bytes = static_cast<size_t>(staging_slots) * HM_ENGRAM_BLOCK_BYTES;
+        reader->staging_bytes =
+            static_cast<size_t>(reader->staging_capacity) * HM_ENGRAM_BLOCK_BYTES;
         reader->staging = static_cast<uint8_t *>(mmap(
             nullptr,
             reader->staging_bytes,
@@ -787,7 +887,9 @@ hm_transport_status_t hm_engram_reader_open(
             reader->staging = nullptr;
             return HM_TRANSPORT_E_IO;
         }
-        hm_transport_status_t st_ring = setup_io_ring(reader->ring, fd);
+        unsigned ring_entries = std::max<uint32_t>(
+            std::min<uint32_t>(reader->staging_capacity, 4096u), queue_depth);
+        hm_transport_status_t st_ring = setup_io_ring(reader->ring, fd, ring_entries);
         if (st_ring != HM_TRANSPORT_OK) {
             return st_ring;
         }
@@ -799,9 +901,17 @@ hm_transport_status_t hm_engram_reader_open(
         }
         // Reserve the full runtime prefill batch, including repeated cold rows.
         reader->row_order.reserve(4096u * HM_ENGRAM_COLS_PER_RANK);
-        size_t batch_max = std::min(staging_slots, reader->ring.sq_entries);
+        size_t batch_max = std::min(reader->staging_capacity, reader->ring.sq_entries);
         reader->blocks_scratch.reserve(batch_max);
         reader->block_run_start.reserve(batch_max + 1);
+        reader->prog_reqs.reserve(4096u * HM_ENGRAM_COLS_PER_RANK);
+        reader->prog_blocks.reserve(
+            4096u * HM_ENGRAM_COLS_PER_RANK / HM_ENGRAM_ROWS_PER_BLOCK + 16u);
+        reader->prog_block_chunks.reserve(4096u * HM_ENGRAM_COLS_PER_RANK);
+        reader->prog_chunk_pending.reserve(64u);
+        reader->prog_chunk_done.reserve(64u);
+        reader->prog_tmp_chunks.reserve(HM_ENGRAM_ROWS_PER_BLOCK);
+        reader->prog_slot_block.reserve(kMaxEngramQd);
         hm_engram_reader_t *result = guard.reader;
         guard.reader = nullptr;
         *out_reader = result;
@@ -813,6 +923,17 @@ hm_transport_status_t hm_engram_reader_open(
 
 void hm_engram_reader_close(hm_engram_reader_t *reader) {
     destroy_engram_reader(reader);
+}
+
+hm_transport_status_t hm_engram_reader_ring_flags(
+    const hm_engram_reader_t *reader,
+    uint32_t *flags_out) {
+    if (reader == nullptr || flags_out == nullptr || reader->ring.fd < 0 ||
+        reader->ring.sq_entries == 0) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    *flags_out = reader->ring.ring_flags;
+    return HM_TRANSPORT_OK;
 }
 
 hm_transport_status_t hm_engram_reader_read_rows(
@@ -968,7 +1089,7 @@ uint32_t hm_engram_column_owner(uint32_t col) {
     }
     uint32_t ngram_idx = col / HM_ENGRAM_N_HEADS;
     uint32_t head = col % HM_ENGRAM_N_HEADS;
-    return (head + ngram_idx + 2u) % HM_RDMA_WORLD_SIZE;
+    return (head + ngram_idx + kEngramOwnerRotation) % HM_RDMA_WORLD_SIZE;
 }
 
 uint32_t hm_engram_column_local_index(uint32_t col) {
@@ -1494,6 +1615,470 @@ hm_transport_status_t hm_engram_gather_8col(
     } catch (...) {
         return HM_TRANSPORT_E_CAPACITY;
     }
+}
+
+}  // extern "C"
+
+namespace {
+
+struct ProgressiveRowSink {
+    hm_engram_row_t *rows = nullptr;
+    uint8_t *flat = nullptr;
+    void set_row(uint32_t index, uint64_t row) const {
+        if (rows != nullptr) rows[index].local_row = row;
+    }
+    uint8_t *payload(uint32_t index) const {
+        return rows != nullptr
+                   ? rows[index].payload
+                   : flat + static_cast<size_t>(index) * HM_ENGRAM_ROW_SLOT_BYTES;
+    }
+};
+
+hm_transport_status_t gather_8col_progressive_impl(
+    hm_engram_reader_t *reader,
+    const hm_engram_tier0_t *tier0,
+    hm_engram_cache_t *tier1,
+    const uint64_t *local_rows,
+    uint32_t token_count,
+    uint32_t chunk_rows,
+    const ProgressiveRowSink &sink,
+    uint64_t timeout_ns,
+    uint32_t *ready_rows,
+    hm_engram_chunk_callback_t on_chunk,
+    void *cb_ctx,
+    const uint32_t *cancel_flag) {
+    if (local_rows == nullptr || token_count == 0 || ready_rows == nullptr) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    try {
+        uint64_t total64 =
+            static_cast<uint64_t>(token_count) * HM_ENGRAM_COLS_PER_RANK;
+        if (total64 > UINT32_MAX) {
+            return HM_TRANSPORT_E_CAPACITY;
+        }
+        uint32_t total = static_cast<uint32_t>(total64);
+        const uint32_t run_chunk =
+            chunk_rows == 0 ? kDefaultEngramChunkRows : chunk_rows;
+        const uint64_t num_chunks64 =
+            (static_cast<uint64_t>(token_count) + run_chunk - 1) / run_chunk;
+        if (num_chunks64 == 0 || num_chunks64 > UINT32_MAX) {
+            return HM_TRANSPORT_E_INVALID;
+        }
+        const uint32_t num_chunks = static_cast<uint32_t>(num_chunks64);
+        __atomic_store_n(ready_rows, 0u, __ATOMIC_RELEASE);
+        hm_engram_reader_t *r = reader;
+        const uint64_t block_div =
+            static_cast<uint64_t>(HM_ENGRAM_COLS_PER_RANK) * run_chunk;
+        if (r != nullptr) {
+            r->prog_reqs.clear();
+        }
+        for (uint32_t idx = 0; idx < total; ++idx) {
+            uint64_t row = local_rows[idx];
+            if (r != nullptr && row >= r->row_limit()) {
+                return HM_TRANSPORT_E_BAD_LAYOUT;
+            }
+            sink.set_row(idx, row);
+            const uint8_t *p = tier0 ? hm_engram_tier0_peek(tier0, row) : nullptr;
+            if (p) {
+                std::memcpy(sink.payload(idx), p, HM_ENGRAM_ROW_SLOT_BYTES);
+                continue;
+            }
+            if (tier1) {
+                int hit = 0;
+                hm_transport_status_t st =
+                    hm_engram_cache_lookup(tier1, row, sink.payload(idx), &hit);
+                if (st != HM_TRANSPORT_OK) {
+                    return st;
+                }
+                if (hit) {
+                    continue;
+                }
+            }
+            if (r == nullptr) {
+                return HM_TRANSPORT_E_INVALID;
+            }
+            uint32_t chunk = static_cast<uint32_t>(
+                static_cast<uint64_t>(idx) / block_div);
+            if (chunk >= num_chunks) {
+                chunk = num_chunks - 1;
+            }
+            r->prog_reqs.push_back({row, idx, chunk});
+        }
+        if (r == nullptr || r->prog_reqs.empty()) {
+            for (uint32_t c = 0; c < num_chunks; ++c) {
+                uint64_t end64 = static_cast<uint64_t>(c + 1u) * run_chunk;
+                uint32_t done = end64 >= token_count
+                                    ? token_count
+                                    : static_cast<uint32_t>(end64);
+                __atomic_store_n(ready_rows, done, __ATOMIC_RELEASE);
+                if (on_chunk != nullptr && on_chunk(done, cb_ctx) != 0) {
+                    return HM_TRANSPORT_E_CANCELLED;
+                }
+                if (cancel_flag != nullptr &&
+                    __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0) {
+                    return HM_TRANSPORT_E_CANCELLED;
+                }
+            }
+            return HM_TRANSPORT_OK;
+        }
+        if (r->failed) {
+            return HM_TRANSPORT_E_FATAL;
+        }
+        std::sort(r->prog_reqs.begin(), r->prog_reqs.end(),
+                  [](const hm_engram_reader_t::ProgRequest &a,
+                     const hm_engram_reader_t::ProgRequest &b) {
+                      if (a.row != b.row) return a.row < b.row;
+                      return a.index < b.index;
+                  });
+        r->prog_blocks.clear();
+        r->prog_block_chunks.clear();
+        r->prog_chunk_pending.assign(num_chunks, 0);
+        r->prog_chunk_done.assign(num_chunks, 0);
+        size_t pos = 0;
+        while (pos < r->prog_reqs.size()) {
+            const uint64_t block = r->prog_reqs[pos].row / HM_ENGRAM_ROWS_PER_BLOCK;
+            const uint32_t req_begin = static_cast<uint32_t>(pos);
+            r->prog_tmp_chunks.clear();
+            while (pos < r->prog_reqs.size() &&
+                   r->prog_reqs[pos].row / HM_ENGRAM_ROWS_PER_BLOCK == block) {
+                r->prog_tmp_chunks.push_back(r->prog_reqs[pos].chunk);
+                ++pos;
+            }
+            std::sort(r->prog_tmp_chunks.begin(), r->prog_tmp_chunks.end());
+            r->prog_tmp_chunks.erase(
+                std::unique(r->prog_tmp_chunks.begin(), r->prog_tmp_chunks.end()),
+                r->prog_tmp_chunks.end());
+            const uint32_t chunk_begin = static_cast<uint32_t>(r->prog_block_chunks.size());
+            for (uint32_t c : r->prog_tmp_chunks) {
+                r->prog_block_chunks.push_back(c);
+                if (r->prog_chunk_pending[c] != UINT32_MAX) {
+                    ++r->prog_chunk_pending[c];
+                }
+            }
+            hm_engram_reader_t::ProgBlock desc{};
+            desc.block = block;
+            desc.req_begin = req_begin;
+            desc.req_end = static_cast<uint32_t>(pos);
+            desc.chunk_begin = chunk_begin;
+            desc.chunk_end = static_cast<uint32_t>(r->prog_block_chunks.size());
+            desc.earliest_chunk = r->prog_tmp_chunks[0];
+            r->prog_blocks.push_back(desc);
+        }
+        std::sort(r->prog_blocks.begin(), r->prog_blocks.end(),
+                  [](const hm_engram_reader_t::ProgBlock &a,
+                     const hm_engram_reader_t::ProgBlock &b) {
+                      if (a.earliest_chunk != b.earliest_chunk) {
+                          return a.earliest_chunk < b.earliest_chunk;
+                      }
+                      return a.block < b.block;
+                  });
+        for (uint32_t c = 0; c < num_chunks; ++c) {
+            if (r->prog_chunk_pending[c] == 0) {
+                r->prog_chunk_done[c] = 1;
+            }
+        }
+        uint32_t published_chunks = 0;
+        bool cancelled = false;
+        auto publish_ready = [&]() -> bool {
+            while (published_chunks < num_chunks &&
+                   r->prog_chunk_done[published_chunks] != 0) {
+                ++published_chunks;
+                uint64_t end64 =
+                    static_cast<uint64_t>(published_chunks) * run_chunk;
+                uint32_t done = end64 >= token_count
+                                    ? token_count
+                                    : static_cast<uint32_t>(end64);
+                __atomic_store_n(ready_rows, done, __ATOMIC_RELEASE);
+                if (on_chunk != nullptr && on_chunk(done, cb_ctx) != 0) {
+                    cancelled = true;
+                    return false;
+                }
+                if (cancel_flag != nullptr &&
+                    __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0) {
+                    cancelled = true;
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!publish_ready()) {
+            return HM_TRANSPORT_E_CANCELLED;
+        }
+        if (cancel_flag != nullptr &&
+            __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0) {
+            return HM_TRANSPORT_E_CANCELLED;
+        }
+        const uint32_t qd = std::min<uint32_t>(
+            r->queue_depth,
+            std::min<uint32_t>(r->staging_capacity, r->ring.sq_entries));
+        if (qd == 0) {
+            r->failed = true;
+            return HM_TRANSPORT_E_IO;
+        }
+        r->prog_slot_block.assign(qd, UINT32_MAX);
+        const uint64_t start = now_ns();
+        const uint64_t timeout = timeout_ns == 0 ? 5000000000ULL : timeout_ns;
+        const uint64_t deadline = start + std::min(timeout, UINT64_MAX - start);
+        size_t next_block = 0;
+        uint32_t in_flight = 0;
+        hm_transport_status_t error = HM_TRANSPORT_OK;
+        unsigned cq_head = __atomic_load_n(r->ring.cq_head, __ATOMIC_RELAXED);
+        unsigned sq_tail = __atomic_load_n(r->ring.sq_tail, __ATOMIC_ACQUIRE);
+        for (;;) {
+            const unsigned cq_tail = __atomic_load_n(r->ring.cq_tail, __ATOMIC_ACQUIRE);
+            while (cq_head != cq_tail) {
+                struct io_uring_cqe *cqe =
+                    &r->ring.cqes[cq_head & *r->ring.cq_mask];
+                const uint32_t slot = static_cast<uint32_t>(cqe->user_data);
+                ++cq_head;
+                if (slot >= qd || r->prog_slot_block[slot] == UINT32_MAX) {
+                    error = HM_TRANSPORT_E_IO;
+                    r->failed = true;
+                    break;
+                }
+                const uint32_t block_idx = r->prog_slot_block[slot];
+                r->prog_slot_block[slot] = UINT32_MAX;
+                if (in_flight > 0) --in_flight;
+                if (error != HM_TRANSPORT_OK || cancelled) {
+                    continue;
+                }
+                if (cqe->res != static_cast<int32_t>(HM_ENGRAM_BLOCK_BYTES)) {
+                    error = cqe->res >= 0 ? HM_TRANSPORT_E_SHORT_READ
+                                          : HM_TRANSPORT_E_IO;
+                    r->failed = true;
+                    continue;
+                }
+                uint8_t *page =
+                    r->staging + static_cast<size_t>(slot) * HM_ENGRAM_BLOCK_BYTES;
+                const uint8_t *trail =
+                    page + HM_ENGRAM_ROWS_PER_BLOCK * HM_ENGRAM_ROW_SLOT_BYTES;
+                bool bad = false;
+                for (uint32_t p = 0; p < HM_ENGRAM_TRAILING_PAD_BYTES; ++p) {
+                    if (trail[p] != 0) {
+                        bad = true;
+                        break;
+                    }
+                }
+                const hm_engram_reader_t::ProgBlock &b = r->prog_blocks[block_idx];
+                if (!bad) {
+                    for (uint32_t ri = b.req_begin; ri < b.req_end; ++ri) {
+                        const hm_engram_reader_t::ProgRequest &req =
+                            r->prog_reqs[ri];
+                        const uint8_t *payload =
+                            page + (req.row % HM_ENGRAM_ROWS_PER_BLOCK) *
+                                       HM_ENGRAM_ROW_SLOT_BYTES;
+                        for (uint32_t p = 0; p < HM_ENGRAM_SLOT_PAD_BYTES; ++p) {
+                            if (payload[HM_ENGRAM_WEIGHT_BYTES +
+                                        HM_ENGRAM_SCALE_BYTES + p] != 0) {
+                                bad = true;
+                                break;
+                            }
+                        }
+                        if (bad) break;
+                        sink.set_row(req.index, req.row);
+                        std::memcpy(
+                            sink.payload(req.index), payload,
+                            HM_ENGRAM_ROW_SLOT_BYTES);
+                    }
+                }
+                if (bad) {
+                    error = HM_TRANSPORT_E_BAD_LAYOUT;
+                    r->failed = true;
+                    continue;
+                }
+                for (uint32_t ci = b.chunk_begin; ci < b.chunk_end; ++ci) {
+                    const uint32_t chunk = r->prog_block_chunks[ci];
+                    if (r->prog_chunk_pending[chunk] > 0) {
+                        --r->prog_chunk_pending[chunk];
+                        if (r->prog_chunk_pending[chunk] == 0) {
+                            r->prog_chunk_done[chunk] = 1;
+                        }
+                    }
+                }
+                if (!publish_ready()) {
+                    // cancelled is set; remaining CQEs are drained without scatter
+                }
+            }
+            __atomic_store_n(r->ring.cq_head, cq_head, __ATOMIC_RELEASE);
+            if (error != HM_TRANSPORT_OK || cancelled) {
+                if (in_flight == 0) break;
+            } else {
+                if (cancel_flag != nullptr &&
+                    __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0) {
+                    cancelled = true;
+                    if (in_flight == 0) break;
+                }
+            }
+            if (error == HM_TRANSPORT_OK && !cancelled &&
+                next_block < r->prog_blocks.size()) {
+                const uint64_t now = now_ns();
+                if (now >= deadline) {
+                    error = HM_TRANSPORT_E_TIMEOUT;
+                    r->failed = true;
+                } else {
+                    unsigned submitted = 0;
+                    const unsigned sq_head =
+                        __atomic_load_n(r->ring.sq_head, __ATOMIC_ACQUIRE);
+                    const unsigned used = sq_tail - sq_head;
+                    const unsigned sq_capacity =
+                        r->ring.sq_entries > used ? r->ring.sq_entries - used : 0u;
+                    for (uint32_t slot = 0;
+                         slot < qd && next_block < r->prog_blocks.size() &&
+                         submitted < sq_capacity;
+                         ++slot) {
+                        if (r->prog_slot_block[slot] != UINT32_MAX) continue;
+                        const unsigned idx = sq_tail & *r->ring.sq_mask;
+                        struct io_uring_sqe *sqe = &r->ring.sqes[idx];
+                        std::memset(sqe, 0, sizeof(*sqe));
+                        sqe->opcode = IORING_OP_READ_FIXED;
+                        sqe->flags = IOSQE_FIXED_FILE;
+                        sqe->fd = 0;
+                        sqe->off = r->prog_blocks[next_block].block *
+                                   static_cast<uint64_t>(HM_ENGRAM_BLOCK_BYTES);
+                        sqe->addr = reinterpret_cast<uint64_t>(
+                            r->staging +
+                            static_cast<size_t>(slot) * HM_ENGRAM_BLOCK_BYTES);
+                        sqe->len = HM_ENGRAM_BLOCK_BYTES;
+                        sqe->buf_index = 0;
+                        sqe->user_data = slot;
+                        r->ring.sq_array[idx] = idx;
+                        r->prog_slot_block[slot] =
+                            static_cast<uint32_t>(next_block);
+                        ++sq_tail;
+                        ++next_block;
+                        ++submitted;
+                        ++in_flight;
+                    }
+                    if (submitted > 0) {
+                        __atomic_store_n(r->ring.sq_tail, sq_tail, __ATOMIC_RELEASE);
+                        const int rc = submit_sqes(r->ring, submitted);
+                        if (rc < 0 || static_cast<unsigned>(rc) != submitted) {
+                            error = HM_TRANSPORT_E_IO;
+                            r->failed = true;
+                        }
+                    } else if (in_flight == 0) {
+                        error = HM_TRANSPORT_E_IO;
+                        r->failed = true;
+                    }
+                }
+            }
+            if (error == HM_TRANSPORT_OK && !cancelled &&
+                in_flight == 0 && next_block >= r->prog_blocks.size()) {
+                break;
+            }
+            if ((error != HM_TRANSPORT_OK || cancelled) && in_flight == 0) {
+                break;
+            }
+            uint64_t now = now_ns();
+            if (now >= deadline) {
+                if (error == HM_TRANSPORT_OK) {
+                    error = HM_TRANSPORT_E_TIMEOUT;
+                    r->failed = true;
+                }
+                break;
+            }
+            uint64_t rem = deadline - now;
+            if (cancel_flag != nullptr && rem > 1000000ULL) rem = 1000000ULL;
+            if ((error != HM_TRANSPORT_OK || cancelled) && rem > 1000000ULL) {
+                rem = 1000000ULL;
+            }
+            struct __kernel_timespec ts;
+            ts.tv_sec = static_cast<__s64>(rem / 1000000000ULL);
+            ts.tv_nsec = static_cast<__s64>(rem % 1000000000ULL);
+            struct io_uring_getevents_arg arg;
+            std::memset(&arg, 0, sizeof(arg));
+            arg.ts = reinterpret_cast<uint64_t>(&ts);
+            const int rc = uring_enter_ext(
+                r->ring.fd, 0, 1,
+                IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg,
+                sizeof(arg));
+            if (rc < 0) {
+                if (errno == EINTR) continue;
+                if (errno == ETIME || errno == ETIMEDOUT) continue;
+                error = HM_TRANSPORT_E_IO;
+                r->failed = true;
+                break;
+            }
+        }
+        if (error != HM_TRANSPORT_OK) {
+            return error;
+        }
+        if (cancelled) {
+            return HM_TRANSPORT_E_CANCELLED;
+        }
+        if (!publish_ready()) {
+            return HM_TRANSPORT_E_CANCELLED;
+        }
+        if (published_chunks != num_chunks || in_flight != 0 ||
+            next_block != r->prog_blocks.size()) {
+            r->failed = true;
+            return HM_TRANSPORT_E_FATAL;
+        }
+        if (tier1 == nullptr) {
+            return HM_TRANSPORT_OK;
+        }
+        uint64_t previous = UINT64_MAX;
+        for (const auto &req : r->prog_reqs) {
+            if (req.row == previous) continue;
+            hm_transport_status_t st =
+                hm_engram_cache_put(tier1, req.row, sink.payload(req.index));
+            if (st != HM_TRANSPORT_OK) {
+                return st;
+            }
+            previous = req.row;
+        }
+        return HM_TRANSPORT_OK;
+    } catch (...) {
+        return HM_TRANSPORT_E_CAPACITY;
+    }
+}
+
+}  // namespace
+
+extern "C" {
+
+hm_transport_status_t hm_engram_gather_8col_progressive(
+    hm_engram_reader_t *reader,
+    const hm_engram_tier0_t *tier0,
+    hm_engram_cache_t *tier1,
+    const uint64_t *local_rows,
+    uint32_t token_count,
+    uint32_t chunk_rows,
+    hm_engram_row_t *out_rows,
+    uint64_t timeout_ns,
+    uint32_t *ready_rows,
+    hm_engram_chunk_callback_t on_chunk,
+    void *cb_ctx,
+    const uint32_t *cancel_flag) {
+    if (out_rows == nullptr) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    return gather_8col_progressive_impl(
+        reader, tier0, tier1, local_rows, token_count, chunk_rows,
+        ProgressiveRowSink{out_rows, nullptr}, timeout_ns, ready_rows,
+        on_chunk, cb_ctx, cancel_flag);
+}
+
+hm_transport_status_t hm_engram_gather_8col_progressive_flat(
+    hm_engram_reader_t *reader,
+    const hm_engram_tier0_t *tier0,
+    hm_engram_cache_t *tier1,
+    const uint64_t *local_rows,
+    uint32_t token_count,
+    uint32_t chunk_rows,
+    uint8_t *out_payloads,
+    uint64_t timeout_ns,
+    uint32_t *ready_rows,
+    hm_engram_chunk_callback_t on_chunk,
+    void *cb_ctx,
+    const uint32_t *cancel_flag) {
+    if (out_payloads == nullptr) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    return gather_8col_progressive_impl(
+        reader, tier0, tier1, local_rows, token_count, chunk_rows,
+        ProgressiveRowSink{nullptr, out_payloads}, timeout_ns, ready_rows,
+        on_chunk, cb_ctx, cancel_flag);
 }
 
 }  // extern "C"

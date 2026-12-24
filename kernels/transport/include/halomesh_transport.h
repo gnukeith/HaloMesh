@@ -43,7 +43,8 @@ typedef enum hm_transport_status {
     HM_TRANSPORT_E_TIMEOUT = 27,
     HM_TRANSPORT_E_AUTH = 28,
     HM_TRANSPORT_E_HANDSHAKE = 29,
-    HM_TRANSPORT_E_CONFINEMENT = 30
+    HM_TRANSPORT_E_CONFINEMENT = 30,
+    HM_TRANSPORT_E_CANCELLED = 31
 } hm_transport_status_t;
 
 /* ========================================================================== */
@@ -178,6 +179,9 @@ typedef struct hm_rdma_collective {
     uint64_t output_bytes;
     void *tx;           /* input buffer: input_bytes */
     const void *result; /* output buffer: output_bytes, typed by output_dtype */
+    /* Stable destination slot address, valid from acquire onward (before
+     * allreduce completes) so an async consumer can queue work against it. */
+    void *result_storage;
 } hm_rdma_collective_t;
 
 /* Typed output view: never reinterpret BF16 bytes through a float pointer. */
@@ -219,6 +223,12 @@ void hm_rdma_signal_state_init(
 int hm_rdma_signal_next(hm_rdma_sq_signal_state_t *state, int last_in_chain);
 
 typedef struct hm_rdma_engine hm_rdma_engine_t;
+
+/* Coherent output slot address for a collective. Equal to the result pointer
+ * that allreduce will publish, and available immediately after acquire. */
+const void *hm_rdma_collective_result_storage(
+    const hm_rdma_engine_t *engine,
+    const hm_rdma_collective_t *collective);
 
 /* Pure protocol helpers (also covered by tests). */
 uint32_t hm_rdma_tag_encode(uint8_t op, uint8_t slot, uint8_t chunk, uint16_t seq_low16);
@@ -466,6 +476,47 @@ hm_transport_status_t hm_rdma_engine_acquire_ex(
 hm_transport_status_t hm_rdma_engine_allreduce(
     hm_rdma_engine_t *engine,
     hm_rdma_collective_t *collective);
+/* Error value published to the completion signal when the collective fails.
+ * Consumers waiting with a GTE comparison are unblocked and must treat any
+ * value other than their expected done_seq as failure. */
+#define HM_RDMA_SIGNAL_ERROR UINT64_MAX
+hm_transport_status_t hm_rdma_allreduce_signal(
+    hm_rdma_engine_t *engine,
+    hm_rdma_collective_t *collective,
+    uint64_t *done_signal_ptr,
+    uint64_t done_seq);
+/* One-round raw-byte broadcast from root_rank to both peers. Uses the engine's
+ * registered seq-indexed slot buffers, copies exactly nbytes bytes, and never
+ * expands or parses payloads. slot must be below cfg.slots; the transfer slot
+ * is always seq % cfg.slots so ring reuse matches the next collective. Root
+ * publishes its receive plan for the broadcast sequence, so early DATA for the
+ * following collective is accepted and buffered. */
+hm_transport_status_t hm_rdma_broadcast_bytes(
+    hm_rdma_engine_t *engine,
+    uint32_t slot,
+    uint32_t root_rank,
+    void *buf,
+    size_t nbytes);
+/* One-round allgather of disjoint per-rank byte slices. All ranks pass the
+ * same rank_offsets/rank_bytes tables; rank r owns rank_bytes[r] bytes at
+ * full_dst + rank_offsets[r]. Wire egress is only rank_bytes[r] to each peer
+ * (no zero padding, no reduction). Spans must be disjoint, in bounds of
+ * max_payload_bytes, and sum of nonzero spans <= max_payload_bytes. slot must
+ * be below cfg.slots; the transfer slot is seq % cfg.slots. */
+hm_transport_status_t hm_rdma_allgather_bytes(
+    hm_rdma_engine_t *engine,
+    uint32_t slot,
+    const size_t rank_offsets[HM_RDMA_WORLD_SIZE],
+    const size_t rank_bytes[HM_RDMA_WORLD_SIZE],
+    const void *local_src,
+    void *full_dst);
+/* Pin the calling thread to one online CPU (strict validation). */
+hm_transport_status_t hm_rdma_pin_current_thread(uint32_t cpu_id);
+/* Validate and apply optional CPU affinity environment once at init:
+ * HALOMESH_RDMA_CPU pins the calling thread; HALOMESH_REDUCE_CPUS configures
+ * the AVX-512 reducer worker pool. Invalid syntax or offline CPUs fail with
+ * HM_TRANSPORT_E_INVALID. */
+hm_transport_status_t hm_rdma_set_cpu_affinity(void);
 /* 24-36 byte inline control record exchanged with both peers (IBV_SEND_INLINE). */
 typedef struct hm_rdma_inline_exchange {
     uint8_t local[HM_RDMA_INLINE_MAX_BYTES];
@@ -515,6 +566,10 @@ hm_transport_status_t hm_engram_reader_open(
     uint32_t staging_slots,
     hm_engram_reader_t **out_reader);
 void hm_engram_reader_close(hm_engram_reader_t *reader);
+/* Active io_uring setup flags for an open reader (e.g. IORING_SETUP_SQPOLL). */
+hm_transport_status_t hm_engram_reader_ring_flags(
+    const hm_engram_reader_t *reader,
+    uint32_t *flags_out);
 /* Batched, deduplicated fixed-block reads; timeout_ns == 0 selects 5 seconds. */
 hm_transport_status_t hm_engram_reader_read_rows(
     hm_engram_reader_t *reader,
@@ -654,6 +709,45 @@ hm_transport_status_t hm_engram_gather_8col(
     uint32_t token_count,
     hm_engram_row_t *out_rows,
     uint64_t timeout_ns);
+
+/* Progressive 8-column gather. Identical byte output and NVMe read count to
+ * hm_engram_gather_8col, but cold blocks are read in earliest-consumer-chunk
+ * order and ready_rows is release-published after every chunk of chunk_rows
+ * tokens completes. on_chunk (optional) and *cancel_flag (optional, atomic)
+ * stop the gather with HM_TRANSPORT_E_CANCELLED. */
+typedef int (*hm_engram_chunk_callback_t)(uint32_t ready_rows, void *ctx);
+hm_transport_status_t hm_engram_gather_8col_progressive(
+    hm_engram_reader_t *reader,
+    const hm_engram_tier0_t *tier0,
+    hm_engram_cache_t *tier1,
+    const uint64_t *local_rows,
+    uint32_t token_count,
+    uint32_t chunk_rows,
+    hm_engram_row_t *out_rows,
+    uint64_t timeout_ns,
+    uint32_t *ready_rows,
+    hm_engram_chunk_callback_t on_chunk,
+    void *cb_ctx,
+    const uint32_t *cancel_flag);
+
+/* Flat-payload progressive 8-column gather. Same chunked publication,
+ * cancellation, dedup, Tier-0/Tier-1 and cache-insert semantics as the AoS
+ * entry point, but writes rows directly into out_payloads as a contiguous
+ * [token_count * 8 * HM_ENGRAM_ROW_SLOT_BYTES] stream (row index i, column c
+ * at (i * 8 + c) * 272), with no intermediate 280-byte AoS copy. */
+hm_transport_status_t hm_engram_gather_8col_progressive_flat(
+    hm_engram_reader_t *reader,
+    const hm_engram_tier0_t *tier0,
+    hm_engram_cache_t *tier1,
+    const uint64_t *local_rows,
+    uint32_t token_count,
+    uint32_t chunk_rows,
+    uint8_t *out_payloads,
+    uint64_t timeout_ns,
+    uint32_t *ready_rows,
+    hm_engram_chunk_callback_t on_chunk,
+    void *cb_ctx,
+    const uint32_t *cancel_flag);
 
 /* 8-column remote gather: each rank contributes its 8 local columns in local
  * shard order; output is 24 columns in canonical global column order. */

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "halomesh_transport.h"
+#include "cpu_affinity.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -127,6 +128,7 @@ class ReductionPool {
     }
 
     void worker(unsigned id, uint64_t start_epoch) {
+        hm_affinity::apply_reducer_worker_affinity(id);
         uint64_t seen = start_epoch;
         auto &wake = id < kSmallWorkers ? ready : extra_ready;
         for (;;) {
