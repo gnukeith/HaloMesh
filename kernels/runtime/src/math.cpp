@@ -233,7 +233,7 @@ uint32_t sample_logits(const float *logits, int n, float temperature, uint32_t t
     for (int i = 0; i < n; ++i) {
         double kv = double(logits[i]) * inv_t;
         double d = kv - maxv;
-        double w = d > -40.0 ? std::exp(d) : 0.0;
+        double w = std::exp(d);
         sum_all += w;
         if (kv >= hot_cut) hot.push_back({kv, w, i});
     }
@@ -357,7 +357,7 @@ void build_distribution(const float *logits, int n, float temperature, uint32_t 
         double sum = 0.0;
         for (int i = 0; i < n; ++i) {
             double d = double(logits[i]) * inv_t - maxv;
-            double w = d > -40.0 ? std::exp(d) : 0.0;
+            double w = std::exp(d);
             probs[size_t(i)] = w;
             sum += w;
         }
@@ -383,7 +383,7 @@ void build_distribution(const float *logits, int n, float temperature, uint32_t 
     for (int i = 0; i < n; ++i) {
         double kv = double(logits[i]) * inv_t;
         double d = kv - maxv;
-        double w = d > -40.0 ? std::exp(d) : 0.0;
+        double w = std::exp(d);
         sum_all += w;
         if (kv >= hot_cut) hot.push_back({kv, w, i});
     }

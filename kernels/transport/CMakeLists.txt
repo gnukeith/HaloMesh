@@ -18,6 +18,10 @@ add_library(halomesh_transport STATIC
     src/rdma_fabric.cpp
     src/engram_io.cpp
 )
+option(HALOMESH_ARMOR_DEDICATED_ROCE "Enable separate Armor RoCE engine entry points" OFF)
+if(HALOMESH_ARMOR_DEDICATED_ROCE)
+    target_compile_definitions(halomesh_transport PRIVATE HALOMESH_ARMOR_DEDICATED_ROCE=1)
+endif()
 set_target_properties(halomesh_transport PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(halomesh_transport PUBLIC include)
 target_include_directories(halomesh_transport PRIVATE ${IBVERBS_INCLUDE_DIRS})

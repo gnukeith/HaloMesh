@@ -2,6 +2,15 @@ cmake_minimum_required(VERSION 3.22)
 project(halomesh_kernels LANGUAGES C CXX)
 
 set(TARGET_GPU_ARCH "gfx1151" CACHE STRING "RDNA 3/3.5 wave32 target")
+set(TARGET_WGPS "20" CACHE STRING "Workgroup processors on the target GPU for persistent dispatch")
+option(HALOMESH_TIER1_EAGER_FUSIONS "Enable opt-in Tier-1 eager MoE F5 fusions (default OFF)" OFF)
+set(HM_TIER1_DEF 0)
+if(HALOMESH_TIER1_EAGER_FUSIONS)
+    set(HM_TIER1_DEF 1)
+endif()
+if(NOT TARGET_WGPS MATCHES "^[1-9][0-9]*$" OR TARGET_WGPS GREATER 1024)
+    message(FATAL_ERROR "TARGET_WGPS must be an integer in 1..1024")
+endif()
 if(NOT TARGET_GPU_ARCH MATCHES "^gfx11[0-9a-f][0-9a-f]$")
     message(FATAL_ERROR "The 16-element BF16 WMMA fragments require a gfx11 target")
 endif()
@@ -21,7 +30,8 @@ function(hip_object name)
     add_custom_command(OUTPUT ${name}.o
         COMMAND "${HIPCC}" --offload-arch=${TARGET_GPU_ARCH} -std=c++20 -O3 -DNDEBUG
             -Wall -Wextra -fPIC -fvisibility=hidden -I${CMAKE_CURRENT_SOURCE_DIR}/include
-            -DHM_TARGET_ARCH="${TARGET_GPU_ARCH}" -MMD -MF ${name}.d
+            -DHM_TARGET_ARCH="${TARGET_GPU_ARCH}" -DHM_TARGET_WGPS=${TARGET_WGPS}
+            -DHM_TIER1_EAGER_FUSIONS=${HM_TIER1_DEF} -MMD -MF ${name}.d
             -c ${CMAKE_CURRENT_SOURCE_DIR}/hip/${name}.hip -o ${name}.o
         DEPENDS hip/${name}.hip CMakeLists.txt
         DEPFILE ${name}.d VERBATIM)
@@ -47,7 +57,7 @@ set_target_properties(halomesh_kernel_bench PROPERTIES LINKER_LANGUAGE CXX)
 target_link_libraries(halomesh_kernel_bench PRIVATE halomesh_kernels_STATIC)
 
 enable_testing()
-foreach(test IN ITEMS reference_math swiglu v3 v6 v9 v10 v14 v15 pages index mismatch)
+foreach(test IN ITEMS reference_math swiglu v3 v6 v9 v10 v14 v15 v16 u2 pages index mismatch)
     add_executable(test_${test} tests/test_${test}.cpp)
     target_compile_features(test_${test} PRIVATE cxx_std_20)
     target_include_directories(test_${test} PRIVATE include)
@@ -60,6 +70,9 @@ target_link_libraries(test_v6 PRIVATE halomesh_kernels_STATIC)
 target_link_libraries(test_v9 PRIVATE halomesh_kernels_STATIC)
 target_link_libraries(test_v10 PRIVATE halomesh_kernels_STATIC)
 target_link_libraries(test_v14 PRIVATE halomesh_kernels_STATIC)
+target_link_libraries(test_v16 PRIVATE halomesh_kernels_STATIC)
+target_compile_definitions(test_v16 PRIVATE HM_TIER1_EAGER_FUSIONS=${HM_TIER1_DEF})
+target_link_libraries(test_u2 PRIVATE halomesh_kernels_STATIC)
 add_test(NAME mismatch COMMAND ${CMAKE_COMMAND} -DBENCH=$<TARGET_FILE:test_mismatch>
     -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/mismatch.cmake)
 

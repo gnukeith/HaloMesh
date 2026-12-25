@@ -600,6 +600,58 @@ hm_rdma_rx_begin_params_t make_rx_params(
     return p;
 }
 
+void test_first_collective() {
+    // An inline command can still be draining when a peer sends the first
+    // DATA. Accept only sequence zero, then check its shape against the plan.
+    hm_rdma_rx_state_t rx;
+    const auto accept = [&](unsigned lane, uint8_t op, uint8_t slot,
+                            uint8_t chunk, uint16_t seq, unsigned bytes) {
+        return hm_rdma_rx_accept(&rx, lane, hm_rdma_tag_encode(op, slot, chunk, seq),
+                                 bytes, 0, 1);
+    };
+    constexpr uint8_t ready = HM_RDMA_MAX_LANES;
+    constexpr uint8_t data = HM_RDMA_TAG_OP_DATA;
+    for (unsigned qps : {1u, 2u, 4u}) {
+        auto p = make_rx_params(0, HM_RDMA_MODE_ENGRAM_GATHER, 0, 1, 0, 1, qps);
+        hm_rdma_rx_init(&rx, 2);
+        CHECK_EQ_INT(accept(0, data, 1, ready, 1, 8), HM_TRANSPORT_E_RDMA_PROTOCOL);
+        CHECK_EQ_INT(accept(0, data, 1, ready, 0, 8), HM_TRANSPORT_E_RDMA_TAG_MISMATCH);
+        CHECK_EQ_INT(accept(0, HM_RDMA_TAG_OP_CREDIT, 0, 0, 0, 8), HM_TRANSPORT_E_RDMA_PROTOCOL);
+        CHECK_EQ_INT(accept(0, HM_RDMA_TAG_OP_PHASE2, 0, 0, 0, 8), HM_TRANSPORT_E_RDMA_PROTOCOL);
+        CHECK_EQ_INT(accept(0, data, 0, ready, 0, 0), HM_TRANSPORT_E_RDMA_PROTOCOL);
+        CHECK_EQ_INT(accept(0, data, 0, ready, 0, 8), HM_TRANSPORT_OK);
+        CHECK_EQ_INT(accept(0, data, 0, ready, 0, 8), HM_TRANSPORT_E_RDMA_PROTOCOL);
+        CHECK_EQ_INT(accept(0, data, 1, ready, 1, 8), HM_TRANSPORT_E_RDMA_PROTOCOL);
+        CHECK(!rx.in_flight && !rx.slot[0].validated);
+        CHECK_EQ_INT(hm_rdma_rx_begin(&rx, &p), HM_TRANSPORT_OK);
+        CHECK(rx.slot[0].data_done && rx.slot[0].data_bytes == 8 && !rx.early_mask);
+        for (unsigned error = 0; error < 3; ++error) {
+            hm_rdma_rx_init(&rx, 2);
+            CHECK_EQ_INT(accept(error == 0, data, 0, error == 1 ? 1 : ready,
+                                0, error == 2 ? 4 : 8), HM_TRANSPORT_OK);
+            CHECK_EQ_INT(hm_rdma_rx_begin(&rx, &p),
+                         error == 0 ? HM_TRANSPORT_E_RDMA_PROTOCOL : HM_TRANSPORT_E_RDMA_TAG_MISMATCH);
+            CHECK(!rx.slot[0].data_done && !rx.slot[0].validated);
+        }
+        // The first striped DATA on an unused lane may precede lane 0.
+        for (unsigned first = 1; first < qps; ++first) {
+            hm_rdma_rx_init(&rx, 2);
+            CHECK_EQ_INT(hm_rdma_rx_begin(&rx, &p), HM_TRANSPORT_OK);
+            CHECK_EQ_INT(accept(0, data, 1, 0, 1, 64), HM_TRANSPORT_E_RDMA_PROTOCOL);
+            CHECK_EQ_INT(accept(first, data, 1, first, 1, 64), HM_TRANSPORT_OK);
+            CHECK_EQ_INT(accept(0, data, 0, ready, 0, 8), HM_TRANSPORT_OK);
+            CHECK(rx.slot[0].data_done && rx.early_seq == 1);
+            auto next = make_rx_params(1, HM_RDMA_MODE_ONE_ROUND_FP32,
+                                       64 * qps, 1, 0, 1, qps, 0, nullptr, 64);
+            CHECK_EQ_INT(hm_rdma_rx_begin(&rx, &next), HM_TRANSPORT_OK);
+            for (unsigned l = 0; l < qps; ++l) {
+                if (l != first) CHECK_EQ_INT(accept(l, data, 1, l, 1, 64), HM_TRANSPORT_OK);
+            }
+            CHECK(rx.slot[1].data_done && rx.slot[1].data_bytes == 64 * qps);
+        }
+    }
+}
+
 void test_rdma_rx_state_machine() {
     hm_rdma_rx_state_t rx;
     hm_rdma_rx_init(&rx, 8);
@@ -2576,6 +2628,7 @@ int main() {
     test_s3fifo_cache();
     test_cpu_affinity();
     test_rdma_protocol_math();
+    test_first_collective();
     test_rdma_rx_state_machine();
     test_canonical_reduction_and_helpers();
     test_reduce3_bits();

@@ -1,11 +1,16 @@
 #include "runtime_internal.hpp"
+#include "vision_order.hpp"
+#include "vision_v1b.hpp"
 
 #include <hip/hip_runtime.h>
 #include <dlfcn.h>
+#include <openssl/sha.h>
+#include <bit>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -15,6 +20,17 @@ static constexpr int kPatchK = 588;
 static constexpr int kPatchPad = 608;
 
 namespace {
+
+void secure_zero(void *ptr, size_t len) noexcept {
+    if (!ptr || !len) return;
+    explicit_bzero(ptr, len);
+}
+
+template <class T>
+struct VecZeroGuard {
+    std::vector<T> &v;
+    ~VecZeroGuard() { secure_zero(v.data(), v.size() * sizeof(T)); }
+};
 
 struct WandApi {
     void *h = nullptr;
@@ -262,8 +278,10 @@ bool decode_webp(const uint8_t *bytes, size_t len, std::vector<uint8_t> &rgb, in
         if (out) api.wfree(out);
         return false;
     }
-    rgb.assign(out, out + size_t(W) * size_t(H) * 3);
-    api.wfree(out);
+    const size_t bytes_out = size_t(W) * size_t(H) * 3;
+    auto release = [&](uint8_t *p) { secure_zero(p, bytes_out); api.wfree(p); };
+    std::unique_ptr<uint8_t, decltype(release)> decoded(out, release);
+    rgb.assign(out, out + bytes_out);
     *w = W;
     *h = H;
     return true;
@@ -319,6 +337,7 @@ void resize_bicubic(const std::vector<uint8_t> &in, int sw, int sh, int dw, int 
     };
     auto wx = weights(sw, dw);
     std::vector<float> tmp(size_t(dw) * sh * 3, 0.f);
+    VecZeroGuard<float> tmp_guard{tmp};
     for (int y = 0; y < sh; ++y) {
         for (int x = 0; x < dw; ++x) {
             const Wt &t = wx[x];
@@ -383,12 +402,21 @@ uint64_t vt_elems(const ModelWeights::VisionTensor &v) {
     return uint64_t(v.local.glob_rows) * v.local.glob_cols;
 }
 
+struct SlotPinGuard {
+    uint32_t &pin;
+    SlotPinGuard(VisionCache &cache, VisionCache::Entry *entry)
+        : pin(cache.pins[entry-cache.entries.data()]) { ++pin; }
+    SlotPinGuard(const SlotPinGuard &) = delete;
+    ~SlotPinGuard() { --pin; }
+};
+
 } // namespace
 
 bool image_decode_plan(const uint8_t *bytes, size_t len, const char *media_type, int *n_llm_h,
                        int *n_llm_w, int *n_vit_h, int *n_vit_w, uint16_t **patches_host) {
     if (!bytes || !len || !patches_host) return false;
     std::vector<uint8_t> rgb;
+    VecZeroGuard<uint8_t> rgb_guard{rgb};
     int w = 0, h = 0;
     if (!decode_rgb(bytes, len, media_type, rgb, &w, &h)) return false;
     int llh = 0, llw = 0, vh = 0, vw = 0;
@@ -408,8 +436,10 @@ bool image_decode_plan(const uint8_t *bytes, size_t len, const char *media_type,
         }
     }
     std::vector<uint8_t> resized;
+    VecZeroGuard<uint8_t> resized_guard{resized};
     resize_bicubic(rgb, w, h, rw, rh, resized);
     std::vector<uint8_t> padded(size_t(best_w) * best_h * 3, 127);
+    VecZeroGuard<uint8_t> padded_guard{padded};
     int ox = std::clamp(int(std::lround((best_w - rw) * 0.5)), 0, best_w - rw);
     int oy = std::clamp(int(std::lround((best_h - rh) * 0.5)), 0, best_h - rh);
     for (int y = 0; y < rh; ++y)
@@ -443,6 +473,14 @@ bool image_decode_plan(const uint8_t *bytes, size_t len, const char *media_type,
 hm_engine_status_t vision_gather_weights(Engine &e) {
     ModelWeights &w = e.w;
     if (!w.loaded) return HM_ENGINE_E_INVALID;
+    if (!e.cfg.rank) {
+        auto &cache = e.vision_cache;
+        e.vision_scratch_bytes = kVisionScratchBytes;
+        if (hipMalloc(&e.vision_scratch,kVisionScratchBytes) != hipSuccess ||
+            hipHostMalloc(&e.vision_upload,kVisionUploadBytes) != hipSuccess ||
+            (cache.capacity && hipMalloc(&cache.data,cache.capacity*kVisionSlotBytes) != hipSuccess))
+            return HM_ENGINE_E_HIP;
+    }
     uint64_t total_bytes = 0;
     std::vector<std::pair<ModelWeights::VisionTensor *, uint64_t>> items;
     auto add = [&](ModelWeights::VisionTensor &v) {
@@ -493,27 +531,180 @@ hm_engine_status_t vision_gather_weights(Engine &e) {
     return st;
 }
 
-hm_engine_status_t vision_forward(Engine &e, int n_llm_h, int n_llm_w, int n_vit_h, int n_vit_w,
-                                  const uint16_t *patches_host, uint16_t *out_embed_dev) {
+static bool vision_policy(const Engine &e, unsigned &policy) {
+    uint32_t dpp = 0, fused = 0;
+    if (!vision_order::parse_flag_01("HALOMESH_VISION_DPP_V2",dpp) ||
+        !vision_v1b::parse_flag_01("HALOMESH_VISION_V1B_FUSED",fused) ||
+        (dpp && e.vision_wmma)) return false;
+    policy = e.vision_wmma | (dpp << 1) | (fused << 2);
+    return true;
+}
+
+static hm_engine_status_t vision_range(Engine &e, int n_llm_h, int n_llm_w, int n_vit_h, int n_vit_w,
+                                       const uint16_t *patches_host, uint16_t *out_embed_dev,
+                                       unsigned begin, unsigned end, unsigned policy) {
     if (e.cfg.rank != 0) return HM_ENGINE_E_INVALID;
     ModelWeights &w = e.w;
+    if (n_vit_h < 1 || n_vit_w < 1 || n_vit_h > 10240 || n_vit_w > 10240 ||
+        n_llm_h != (n_vit_h+2)/3 || n_llm_w != (n_vit_w+2)/3) return HM_ENGINE_E_INVALID;
     uint32_t N = uint32_t(n_vit_h * n_vit_w);
     uint32_t L = uint32_t(n_llm_h * n_llm_w);
     if (N == 0 || N > 10240 || L == 0 || L > 1024) return HM_ENGINE_E_CAPACITY;
-    size_t need = size_t(N) * kPatchPad * 2 + size_t(N) * 3072 * 2 + size_t(N) * 1024 * 2 * 3 +
-                  size_t(L) * 9216 * 2 + size_t(128) * 5632 * 4 + size_t(128) * 5632 * 2 +
-                  size_t(128) * 2816 * 2 + 4096;
-    if (!e.vision_scratch || e.vision_scratch_bytes < need) {
-        if (e.vision_scratch) hipFree(e.vision_scratch);
-        void *p = nullptr;
-        if (hipMalloc(&p, need) != hipSuccess) {
-            e.vision_scratch = nullptr;
-            e.vision_scratch_bytes = 0;
-            return HM_ENGINE_E_HIP;
+    if (!e.vision_scratch || !e.vision_upload || (!begin && !patches_host) || !out_embed_dev ||
+        e.vision_scratch_bytes < kVisionScratchBytes) return HM_ENGINE_E_INVALID;
+    const bool use_dpp_v2 = policy & 2u;
+    auto upload = [&](uint16_t *dst) {
+        if (begin) return hipSuccess;
+        size_t bytes = size_t(N)*kPatchPad*2;
+        std::memcpy(e.vision_upload,patches_host,bytes);
+        return hipMemcpyAsync(dst,e.vision_upload,bytes,hipMemcpyHostToDevice,
+                              static_cast<hipStream_t>(e.stream));
+    };
+    // x stays at the same offset across calls. Only the first layer reads
+    // host patches and only the final layer runs the aligner.
+    auto run = [&](auto layers) {
+        const unsigned slice = e.vision_slice ? e.vision_slice : kVisionLayers;
+        for (unsigned first = begin; first < end; first += slice) {
+            auto st = layers(first,std::min(first+slice,end));
+            if (st != HM_ENGINE_OK) return st;
+            if (first+slice < end && check_device_error(e) != HM_ENGINE_OK) return HM_ENGINE_E_HIP;
         }
-        e.vision_scratch = p;
-        e.vision_scratch_bytes = need;
+        return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+    };
+    if (policy & 4u) {
+        auto layout = vision_v1b::plan_scratch(N, L);
+        if (layout.total_bytes > e.vision_scratch_bytes) return HM_ENGINE_E_CAPACITY;
+        uint8_t *base = static_cast<uint8_t *>(e.vision_scratch);
+        auto *patch_dev = reinterpret_cast<uint16_t *>(base + layout.patch_dev_off);
+        auto *qkv = reinterpret_cast<uint16_t *>(base + layout.qkv_off);
+        auto *x = reinterpret_cast<uint16_t *>(base + layout.x_off);
+        auto *y = reinterpret_cast<uint16_t *>(base + layout.y_off);
+        auto *attn = reinterpret_cast<uint16_t *>(base + layout.attn_off);
+        auto *grid = reinterpret_cast<uint16_t *>(base + layout.grid_off);
+        auto *mid = reinterpret_cast<uint16_t *>(base + layout.mid_off);
+        auto *align_mid = reinterpret_cast<uint16_t *>(base + layout.align_mid_off);
+        auto *tail_f32 = reinterpret_cast<float *>(base + layout.tail_f32_off);
+        auto *tail_b16 = reinterpret_cast<uint16_t *>(base + layout.tail_b16_off);
+        if (upload(patch_dev) != hipSuccess) return HM_ENGINE_E_HIP;
+        hm_context ctx{static_cast<void *>(e.stream), e.device_error};
+        auto tail_gemm = [&](const uint16_t *xin, const void *win, void *yout,
+                             const uint16_t *bias, uint32_t m, uint32_t n, uint32_t k,
+                             bool f32_out = false) {
+            hm_status_t st =
+                hm_bf16_gemm(ctx, xin, reinterpret_cast<const hm_bf16 *>(win), tail_f32, m, n, k);
+            if (st != HM_OK) return false;
+            if (f32_out) return true;
+            if (bias) ops::bias_cast_bf16(tail_f32, bias, static_cast<uint16_t *>(yout), m, n);
+            else ops::cast_f32_bf16(tail_f32, static_cast<uint16_t *>(yout), size_t(m) * n);
+            return true;
+        };
+        auto sp = vision_v1b::split_vision_rows(N);
+        auto *patch_b = reinterpret_cast<const uint16_t *>(w.patch_b.full_dev);
+        if (!begin && sp.wmma_rows) {
+            ops::vision_v1b_patch_embed_bias(
+                patch_dev, reinterpret_cast<const uint16_t *>(w.patch_w_padded), patch_b, x,
+                sp.wmma_rows);
+        }
+        if (!begin && sp.tail_rows) {
+            if (!tail_gemm(patch_dev + size_t(sp.wmma_rows) * kPatchPad, w.patch_w_padded,
+                           x + size_t(sp.wmma_rows) * 1024u, patch_b, sp.tail_rows, 1024u,
+                           kPatchPad))
+                return HM_ENGINE_E_HIP;
+        }
+        auto layers_v1b = [&](unsigned first, unsigned end) {
+            for (unsigned b = first; b < end; ++b) {
+                auto &B = w.vision_blocks[b];
+                auto *norm1 = reinterpret_cast<const uint16_t *>(B.norm1.full_dev);
+                auto *norm2 = reinterpret_cast<const uint16_t *>(B.norm2.full_dev);
+                auto *wqkv_w = reinterpret_cast<const uint16_t *>(B.wqkv_w.full_dev);
+                auto *wqkv_b = reinterpret_cast<const uint16_t *>(B.wqkv_b.full_dev);
+                auto *wo_w = reinterpret_cast<const uint16_t *>(B.wo_w.full_dev);
+                auto *wo_b = reinterpret_cast<const uint16_t *>(B.wo_b.full_dev);
+                auto *mlp_w1 = reinterpret_cast<const uint16_t *>(B.mlp_w1.full_dev);
+                auto *mlp_w2 = reinterpret_cast<const uint16_t *>(B.mlp_w2.full_dev);
+                if (sp.wmma_rows) {
+                    ops::vision_v1b_norm_wqkv_rope(x, norm1, y, wqkv_w, wqkv_b, qkv, sp.wmma_rows,
+                                                   uint32_t(n_vit_w));
+                }
+                if (sp.tail_rows) {
+                    if (hm_rmsnorm_bf16(ctx, x + size_t(sp.wmma_rows) * 1024u, norm1,
+                                        y + size_t(sp.wmma_rows) * 1024u, sp.tail_rows, 1024u,
+                                        1e-6f) != HM_OK)
+                        return HM_ENGINE_E_HIP;
+                    if (!tail_gemm(y + size_t(sp.wmma_rows) * 1024u, B.wqkv_w.full_dev,
+                                   qkv + size_t(sp.wmma_rows) * 3072u, wqkv_b, sp.tail_rows, 3072u,
+                                   1024u))
+                        return HM_ENGINE_E_HIP;
+                    ops::vision_rope_range(qkv, sp.wmma_rows, sp.tail_rows, uint32_t(n_vit_w));
+                }
+                if (use_dpp_v2) ops::vision_attention_dpp_v2(qkv, attn, N);
+                else ops::vision_attention(qkv, attn, N,
+                                      e.vision_wmma ? ops::VisionAttention::Wmma
+                                                    : ops::VisionAttention::Strict);
+                if (sp.wmma_rows) {
+                    ops::vision_v1b_wo_res_norm(attn, wo_w, wo_b, x, norm2, y, sp.wmma_rows);
+                }
+                if (sp.tail_rows) {
+                    if (!tail_gemm(attn + size_t(sp.wmma_rows) * 1024u, B.wo_w.full_dev,
+                                   y + size_t(sp.wmma_rows) * 1024u, wo_b, sp.tail_rows, 1024u,
+                                   1024u))
+                        return HM_ENGINE_E_HIP;
+                    ops::add_bf16(x + size_t(sp.wmma_rows) * 1024u,
+                                  y + size_t(sp.wmma_rows) * 1024u,
+                                  x + size_t(sp.wmma_rows) * 1024u, size_t(sp.tail_rows) * 1024u);
+                    if (hm_rmsnorm_bf16(ctx, x + size_t(sp.wmma_rows) * 1024u, norm2,
+                                        y + size_t(sp.wmma_rows) * 1024u, sp.tail_rows, 1024u,
+                                        1e-6f) != HM_OK)
+                        return HM_ENGINE_E_HIP;
+                }
+                if (sp.wmma_rows) {
+                    ops::vision_v1b_mlp_w1_silu(y, mlp_w1, mid, sp.wmma_rows);
+                    ops::vision_v1b_mlp_w2_res(mid, mlp_w2, x, sp.wmma_rows);
+                }
+                if (sp.tail_rows) {
+                    if (!tail_gemm(y + size_t(sp.wmma_rows) * 1024u, B.mlp_w1.full_dev, tail_f32,
+                                   nullptr, sp.tail_rows, 5632u, 1024u, true))
+                        return HM_ENGINE_E_HIP;
+                    ops::cast_f32_bf16(tail_f32, tail_b16, size_t(sp.tail_rows) * 5632u);
+                    ops::vision_silu_mul(tail_b16, mid + size_t(sp.wmma_rows) * 2816u, sp.tail_rows,
+                                         2816u);
+                    if (!tail_gemm(mid + size_t(sp.wmma_rows) * 2816u, B.mlp_w2.full_dev, tail_f32,
+                                   nullptr, sp.tail_rows, 1024u, 2816u, true))
+                        return HM_ENGINE_E_HIP;
+                    ops::cast_f32_bf16(tail_f32, tail_b16, size_t(sp.tail_rows) * 1024u);
+                    ops::add_bf16(x + size_t(sp.wmma_rows) * 1024u, tail_b16,
+                                  x + size_t(sp.wmma_rows) * 1024u, size_t(sp.tail_rows) * 1024u);
+                }
+            }
+            return HM_ENGINE_OK;
+        };
+        auto st = run(layers_v1b);
+        if (st != HM_ENGINE_OK || end != kVisionLayers) return st;
+        ops::vision_v1b_norm_grid(x, reinterpret_cast<const uint16_t *>(w.norm_w.full_dev), grid,
+                                  uint32_t(n_vit_h), uint32_t(n_vit_w));
+        if (vision_v1b::aligner_uses_wmma(L)) {
+            ops::vision_v1b_aligner_w1_gelu(
+                grid, reinterpret_cast<const uint16_t *>(w.aligner_w1.full_dev),
+                reinterpret_cast<const uint16_t *>(w.aligner_w1_b.full_dev), align_mid, L);
+            ops::vision_v1b_aligner_w2_bias(
+                align_mid, reinterpret_cast<const uint16_t *>(w.aligner_w2.full_dev),
+                reinterpret_cast<const uint16_t *>(w.aligner_w2_b.full_dev), out_embed_dev, L);
+        } else {
+            if (!tail_gemm(grid, w.aligner_w1.full_dev, tail_f32, nullptr, L, 5120u, 9216u, true))
+                return HM_ENGINE_E_HIP;
+            ops::bias_gelu_bf16(tail_f32,
+                                reinterpret_cast<const uint16_t *>(w.aligner_w1_b.full_dev),
+                                align_mid, L, 5120u);
+            if (!tail_gemm(align_mid, w.aligner_w2.full_dev, tail_f32, nullptr, L, 5120u, 5120u,
+                           true))
+                return HM_ENGINE_E_HIP;
+            ops::bias_cast_bf16(tail_f32,
+                                reinterpret_cast<const uint16_t *>(w.aligner_w2_b.full_dev),
+                                out_embed_dev, L, 5120u);
+        }
+        return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
     }
+    constexpr unsigned chunk = kVisionChunk;
     uint8_t *base = static_cast<uint8_t *>(e.vision_scratch);
     size_t off = 0;
     auto take = [&](size_t bytes) { uint8_t *p = base + off; off += (bytes + 255) & ~size_t(255); return p; };
@@ -523,12 +714,11 @@ hm_engine_status_t vision_forward(Engine &e, int n_llm_h, int n_llm_w, int n_vit
     uint16_t *y = reinterpret_cast<uint16_t *>(take(size_t(N) * 1024 * 2));
     uint16_t *attn = reinterpret_cast<uint16_t *>(take(size_t(N) * 1024 * 2));
     uint16_t *grid = reinterpret_cast<uint16_t *>(take(size_t(L) * 9216 * 2));
-    float *f32 = reinterpret_cast<float *>(take(size_t(128) * 5632 * 4));
-    uint16_t *b16 = reinterpret_cast<uint16_t *>(take(size_t(128) * 5632 * 2));
-    uint16_t *mid = reinterpret_cast<uint16_t *>(take(size_t(128) * 2816 * 2));
-    if (hipMemcpy(patch_dev, patches_host, size_t(N) * kPatchPad * 2, hipMemcpyHostToDevice) !=
-        hipSuccess)
-        return HM_ENGINE_E_HIP;
+    float *f32 = reinterpret_cast<float *>(take(size_t(chunk) * 5632 * 4));
+    uint16_t *b16 = reinterpret_cast<uint16_t *>(take(size_t(chunk) * 5632 * 2));
+    uint16_t *mid = reinterpret_cast<uint16_t *>(take(size_t(chunk) * 2816 * 2));
+    if (off > e.vision_scratch_bytes) return HM_ENGINE_E_CAPACITY;
+    if (upload(patch_dev) != hipSuccess) return HM_ENGINE_E_HIP;
     hm_context ctx{static_cast<void *>(e.stream), e.device_error};
     auto gemm = [&](const uint16_t *xin, const void *win, void *yout, const uint16_t *bias,
                     uint32_t m, uint32_t n, uint32_t k, bool f32_out = false) {
@@ -539,71 +729,277 @@ hm_engine_status_t vision_forward(Engine &e, int n_llm_h, int n_llm_w, int n_vit
         else ops::cast_f32_bf16(f32, static_cast<uint16_t *>(yout), size_t(m) * n);
         return true;
     };
-    constexpr uint32_t chunk = 128;
     /* patch embed, padded K=608 */
-    for (uint32_t r = 0; r < N; r += chunk) {
+    for (uint32_t r = 0; !begin && r < N; r += chunk) {
         uint32_t cnt = std::min(chunk, N - r);
         if (!gemm(patch_dev + size_t(r) * kPatchPad, w.patch_w_padded, x + size_t(r) * 1024,
                   reinterpret_cast<const uint16_t *>(w.patch_b.full_dev), cnt, 1024, kPatchPad))
             return HM_ENGINE_E_HIP;
     }
-    for (int b = 0; b < 32; ++b) {
-        auto &B = w.vision_blocks[b];
-        const uint16_t *norm1 = reinterpret_cast<const uint16_t *>(B.norm1.full_dev);
-        const uint16_t *norm2 = reinterpret_cast<const uint16_t *>(B.norm2.full_dev);
-        if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(x), norm1, reinterpret_cast<hm_bf16 *>(y),
-                            N, 1024, 1e-6f) != HM_OK)
-            return HM_ENGINE_E_HIP;
-        for (uint32_t r = 0; r < N; r += chunk) {
-            uint32_t cnt = std::min(chunk, N - r);
-            if (!gemm(y + size_t(r) * 1024, B.wqkv_w.full_dev, qkv + size_t(r) * 3072,
-                      reinterpret_cast<const uint16_t *>(B.wqkv_b.full_dev), cnt, 3072, 1024))
+    auto layers = [&](unsigned first, unsigned end) {
+        for (unsigned b = first; b < end; ++b) {
+            auto &B = w.vision_blocks[b];
+            const uint16_t *norm1 = reinterpret_cast<const uint16_t *>(B.norm1.full_dev);
+            const uint16_t *norm2 = reinterpret_cast<const uint16_t *>(B.norm2.full_dev);
+            if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(x), norm1, reinterpret_cast<hm_bf16 *>(y),
+                                N, 1024, 1e-6f) != HM_OK)
                 return HM_ENGINE_E_HIP;
+            for (uint32_t r = 0; r < N; r += chunk) {
+                uint32_t cnt = std::min(chunk, N - r);
+                if (!gemm(y + size_t(r) * 1024, B.wqkv_w.full_dev, qkv + size_t(r) * 3072,
+                          reinterpret_cast<const uint16_t *>(B.wqkv_b.full_dev), cnt, 3072, 1024))
+                    return HM_ENGINE_E_HIP;
+            }
+            ops::vision_rope(qkv, uint32_t(n_vit_h), uint32_t(n_vit_w), 16, 64);
+            if (use_dpp_v2) ops::vision_attention_dpp_v2(qkv, attn, N);
+            else ops::vision_attention(qkv,attn,N,e.vision_wmma ? ops::VisionAttention::Wmma :
+                                                                  ops::VisionAttention::Strict);
+            for (uint32_t r = 0; r < N; r += chunk) {
+                uint32_t cnt = std::min(chunk, N - r);
+                if (!gemm(attn + size_t(r) * 1024, B.wo_w.full_dev, y + size_t(r) * 1024,
+                          reinterpret_cast<const uint16_t *>(B.wo_b.full_dev), cnt, 1024, 1024))
+                    return HM_ENGINE_E_HIP;
+            }
+            ops::add_bf16(x, y, x, size_t(N) * 1024);
+            if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(x), norm2,
+                                reinterpret_cast<hm_bf16 *>(y), N, 1024, 1e-6f) != HM_OK)
+                return HM_ENGINE_E_HIP;
+            for (uint32_t r = 0; r < N; r += chunk) {
+                uint32_t cnt = std::min(chunk, N - r);
+                if (!gemm(y + size_t(r) * 1024, B.mlp_w1.full_dev, f32, nullptr, cnt, 5632, 1024,
+                          true))
+                    return HM_ENGINE_E_HIP;
+                ops::cast_f32_bf16(f32, b16, size_t(cnt) * 5632);
+                ops::vision_silu_mul(b16, mid, cnt, 2816);
+                if (!gemm(mid, B.mlp_w2.full_dev, f32, nullptr, cnt, 1024, 2816, true))
+                    return HM_ENGINE_E_HIP;
+                ops::cast_f32_bf16(f32, b16, size_t(cnt) * 1024);
+                ops::add_bf16(x + size_t(r) * 1024, b16, x + size_t(r) * 1024, size_t(cnt) * 1024);
+            }
         }
-        ops::vision_rope(qkv, uint32_t(n_vit_h), uint32_t(n_vit_w), 16, 64);
-        ops::vision_attention(qkv, attn, N, 16, 64);
-        for (uint32_t r = 0; r < N; r += chunk) {
-            uint32_t cnt = std::min(chunk, N - r);
-            if (!gemm(attn + size_t(r) * 1024, B.wo_w.full_dev, y + size_t(r) * 1024,
-                      reinterpret_cast<const uint16_t *>(B.wo_b.full_dev), cnt, 1024, 1024))
-                return HM_ENGINE_E_HIP;
-        }
-        ops::add_bf16(x, y, x, size_t(N) * 1024);
-        if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(x), norm2,
-                            reinterpret_cast<hm_bf16 *>(y), N, 1024, 1e-6f) != HM_OK)
-            return HM_ENGINE_E_HIP;
-        for (uint32_t r = 0; r < N; r += chunk) {
-            uint32_t cnt = std::min(chunk, N - r);
-            if (!gemm(y + size_t(r) * 1024, B.mlp_w1.full_dev, f32, nullptr, cnt, 5632, 1024,
-                      true))
-                return HM_ENGINE_E_HIP;
-            ops::cast_f32_bf16(f32, b16, size_t(cnt) * 5632);
-            ops::vision_silu_mul(b16, mid, cnt, 2816);
-            if (!gemm(mid, B.mlp_w2.full_dev, f32, nullptr, cnt, 1024, 2816, true))
-                return HM_ENGINE_E_HIP;
-            ops::cast_f32_bf16(f32, b16, size_t(cnt) * 1024);
-            ops::add_bf16(x + size_t(r) * 1024, b16, x + size_t(r) * 1024, size_t(cnt) * 1024);
-        }
-    }
+        return HM_ENGINE_OK;
+    };
+    auto st = run(layers);
+    if (st != HM_ENGINE_OK || end != kVisionLayers) return st;
     if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(x),
                         reinterpret_cast<const uint16_t *>(w.norm_w.full_dev),
                         reinterpret_cast<hm_bf16 *>(y), N, 1024, 1e-6f) != HM_OK)
         return HM_ENGINE_E_HIP;
     ops::vision_aligner_grid(y, grid, uint32_t(n_vit_h), uint32_t(n_vit_w), 1024, 3);
-    for (uint32_t r = 0; r < L; r += 64) {
-        uint32_t cnt = std::min<uint32_t>(64, L - r);
-        if (!gemm(grid + size_t(r) * 9216, w.aligner_w1.full_dev, f32, nullptr, cnt, 5120, 9216,
-                  true))
-            return HM_ENGINE_E_HIP;
-        ops::bias_gelu_bf16(f32, reinterpret_cast<const uint16_t *>(w.aligner_w1_b.full_dev), b16,
-                            cnt, 5120);
-        /* b16 is sized 128 x 5632, enough for 64 x 5120 */
-        if (!gemm(b16, w.aligner_w2.full_dev, f32, nullptr, cnt, 5120, 5120, true))
-            return HM_ENGINE_E_HIP;
-        ops::bias_cast_bf16(f32, reinterpret_cast<const uint16_t *>(w.aligner_w2_b.full_dev),
-                            out_embed_dev + size_t(r) * 5120, cnt, 5120);
-    }
+    if (!gemm(grid,w.aligner_w1.full_dev,f32,nullptr,L,5120,9216,true)) return HM_ENGINE_E_HIP;
+    ops::bias_gelu_bf16(f32,reinterpret_cast<const uint16_t *>(w.aligner_w1_b.full_dev),b16,L,5120);
+    if (!gemm(b16,w.aligner_w2.full_dev,f32,nullptr,L,5120,5120,true)) return HM_ENGINE_E_HIP;
+    ops::bias_cast_bf16(f32,reinterpret_cast<const uint16_t *>(w.aligner_w2_b.full_dev),
+                        out_embed_dev,L,5120);
     return HM_ENGINE_OK;
+}
+
+hm_engine_status_t vision_forward(Engine &e, int n_llm_h, int n_llm_w, int n_vit_h, int n_vit_w,
+                                  const uint16_t *patches_host, uint16_t *out_embed_dev) {
+    unsigned policy;
+    if (!vision_policy(e,policy)) return HM_ENGINE_E_INVALID;
+    return vision_range(e,n_llm_h,n_llm_w,n_vit_h,n_vit_w,patches_host,out_embed_dev,
+                        0,kVisionLayers,policy);
+}
+
+VisionCache::Entry *VisionCache::lookup(uint64_t scope, const PrefixDigest &digest) {
+    if (!scope) return nullptr;
+    for (unsigned i = 0; i < capacity; ++i) {
+        auto &entry = entries[i];
+        if (entry.used && entry.scope_hash == scope && entry.digest == digest) {
+            entry.used = ++clock;
+            return &entry;
+        }
+    }
+    return nullptr;
+}
+
+VisionCache::Entry *VisionCache::victim(uint64_t scope) {
+    if (!scope || !capacity) return nullptr;
+    const uint32_t cap = std::min<uint32_t>(capacity, uint32_t(entries.size()));
+    const uint32_t quota = cap >= 4 ? std::max<uint32_t>(1u, cap / 4u) : cap;
+    struct ScopeCount {
+        uint64_t scope = 0;
+        uint32_t count = 0;
+    };
+    ScopeCount counts[64]{};
+    uint32_t n_scopes = 0;
+    auto count_of = [&](uint64_t s) -> uint32_t {
+        for (uint32_t k = 0; k < n_scopes; ++k)
+            if (counts[k].scope == s) return counts[k].count;
+        return 0;
+    };
+    for (uint32_t i = 0; i < cap; ++i) {
+        if (!entries[i].used || !entries[i].scope_hash) continue;
+        bool found = false;
+        for (uint32_t k = 0; k < n_scopes; ++k) {
+            if (counts[k].scope == entries[i].scope_hash) {
+                ++counts[k].count;
+                found = true;
+                break;
+            }
+        }
+        if (!found && n_scopes < 64) counts[n_scopes++] = {entries[i].scope_hash, 1};
+    }
+    const uint32_t scope_count = count_of(scope);
+    Entry *free_slot = nullptr;
+    Entry *same_lru = nullptr;
+    Entry *over_quota_lru = nullptr;
+    Entry *global_lru = nullptr;
+    for (uint32_t i = 0; i < cap; ++i) {
+        if (pins[i] != 0) continue;
+        Entry &e = entries[i];
+        if (!e.used) {
+            if (!free_slot) free_slot = &e;
+            continue;
+        }
+        if (e.scope_hash == scope && (!same_lru || e.used < same_lru->used)) same_lru = &e;
+        if (count_of(e.scope_hash) > quota &&
+            (!over_quota_lru || e.used < over_quota_lru->used))
+            over_quota_lru = &e;
+        if (!global_lru || e.used < global_lru->used) global_lru = &e;
+    }
+    // Enforce per-scope quota (SEC-5): once a tenant reaches its slot quota it
+    // may only evict its own unpinned LRU entries, preventing cross-tenant
+    // eviction DoS and global-LRU Prime+Probe timing oracles.
+    if (scope_count >= quota) return same_lru;
+    if (free_slot) return free_slot;
+    if (over_quota_lru) return over_quota_lru;
+    return global_lru;
+}
+
+bool vision_key(const ImageStore &image, const PrefixDigest &manifest, unsigned policy, PrefixDigest &key) {
+    static_assert(std::endian::native == std::endian::little && sizeof(policy) == 4);
+    if (!image.scope_hash) return false;
+    PrefixDigest raw;
+    uint64_t len = image.bytes.size();
+    uint64_t media_len = image.media_type.size();
+    if (!SHA256(image.bytes.data(),len,raw.data())) return false;
+    std::string bytes = "hm/vision/embed/v3";
+    bytes.append(reinterpret_cast<const char *>(&image.scope_hash),sizeof(image.scope_hash));
+    bytes.append(reinterpret_cast<const char *>(manifest.data()),manifest.size());
+    bytes.append(reinterpret_cast<const char *>(&policy),sizeof(policy));
+    bytes.append(reinterpret_cast<const char *>(&media_len),sizeof(media_len));
+    bytes.append(image.media_type.data(),image.media_type.size());
+    bytes.append(reinterpret_cast<const char *>(&len),sizeof(len));
+    bytes.append(reinterpret_cast<const char *>(raw.data()),raw.size());
+    return SHA256(reinterpret_cast<const uint8_t *>(bytes.data()),bytes.size(),key.data());
+}
+
+// Never touch the pinned source after an unsuccessful fence. Teardown or
+// purge can scrub it once a later synchronization proves DMA has completed.
+static hm_engine_status_t finish_vision(Engine &e, size_t patch_bytes) {
+    auto st = check_device_error(e);
+    if (st != HM_ENGINE_OK) {
+        e.fabric_fatal = true;
+        return st;
+    }
+    secure_zero(e.vision_upload, std::min(patch_bytes, kVisionUploadBytes));
+    return HM_ENGINE_OK;
+}
+
+hm_engine_status_t vision_embed(Engine &e, ImageStore &img, unsigned offset, unsigned remaining,
+                                int &h, int &w, VisionStage *stage) {
+    auto &active = e.vision_stage;
+    if (!stage && active.cursor) {
+        if (active.seq_id != img.seq_id || active.next != kVisionLayers || offset)
+            return HM_ENGINE_E_PROTOCOL;
+        h = active.h;
+        w = active.w;
+        if (unsigned(h*w+h+2) > remaining) return HM_ENGINE_E_CAPACITY;
+        // The ordinary step broadcasts these rows directly from img_embed.
+        active = {};
+        return HM_ENGINE_OK;
+    }
+    auto &cache = e.vision_cache;
+    const bool cacheable = cache.enabled(img);
+    const uint64_t epoch_before = cache.epoch;
+    VisionStage local;
+    auto &job = stage ? *stage : local;
+    auto &key = job.key;
+    auto &vh = job.vh;
+    auto &vw = job.vw;
+    uint16_t *patches = nullptr;
+    VisionCache::Entry *hit = nullptr;
+    if (!job.next) {
+        if (!vision_policy(e,job.policy)) return HM_ENGINE_E_INVALID;
+        if (cacheable && !vision_key(img,e.manifest,job.policy,key)) return HM_ENGINE_E_LOAD;
+        hit = cacheable ? cache.lookup(img.scope_hash,key) : nullptr;
+        if (hit) {
+            h = hit->h;
+            w = hit->w;
+        } else if (!image_decode_plan(img.bytes.data(),img.bytes.size(),img.media_type.c_str(),
+                                      &h,&w,&vh,&vw,&patches)) return HM_ENGINE_E_INVALID;
+    }
+    const size_t patch_bytes = patches ? size_t(vh) * size_t(vw) * kPatchPad * sizeof(uint16_t) : 0;
+    struct PatchScrubGuard {
+        uint16_t *p;
+        size_t n;
+        ~PatchScrubGuard() {
+            if (p) {
+                secure_zero(p, n);
+                std::free(p);
+            }
+        }
+    } owned{patches, patch_bytes};
+    const unsigned rows = h*w, expanded = rows+h+2;
+    if (!rows || expanded > 1024 || expanded > remaining || offset > kMaxRows-rows)
+        return HM_ENGINE_E_CAPACITY;
+    if (!e.img_embed || !e.device_error || (cacheable && !cache.data)) return HM_ENGINE_E_INVALID;
+    auto *out = e.img_embed+size_t(offset)*kHidden;
+    auto copy = [&](uint16_t *dst, const uint16_t *src) {
+        return hipMemcpyAsync(dst,src,size_t(rows)*kHidden*2,hipMemcpyDeviceToDevice,
+                              static_cast<hipStream_t>(e.stream)) == hipSuccess;
+    };
+    if (hit) {
+        SlotPinGuard pin(cache, hit);
+        if (!copy(out,cache.rows(hit))) return HM_ENGINE_E_HIP;
+        if (stage && finish_vision(e,0) != HM_ENGINE_OK) return HM_ENGINE_E_HIP;
+        job.next = kVisionLayers;
+        return HM_ENGINE_OK;
+    }
+    const unsigned end = stage ? job.next+1 : kVisionLayers;
+    if (stage) {
+        auto status = dispatch_vision_slice(e,job.next);
+        if (status != HM_ENGINE_OK) return status;
+    }
+    auto st = vision_range(e,h,w,vh,vw,patches,out,job.next,end,job.policy);
+    if (end < kVisionLayers && st == HM_ENGINE_OK) {
+        st = finish_vision(e,patch_bytes);
+        if (st == HM_ENGINE_OK) job.next = end;
+        return st;
+    }
+    auto stream = static_cast<hipStream_t>(e.stream);
+    // Wipe scratch after the last use on the producer stream. A partial
+    // result must never become a lookup hit, even if a copy or fence fails.
+    if (e.vision_scratch &&
+        hipMemsetAsync(e.vision_scratch, 0, e.vision_scratch_bytes, stream) != hipSuccess) {
+        e.fabric_fatal = true;
+        st = HM_ENGINE_E_HIP;
+    }
+    auto *entry = st == HM_ENGINE_OK && cacheable && cache.epoch == epoch_before &&
+                  !cache.lookup(img.scope_hash, key) ? cache.victim(img.scope_hash) : nullptr;
+    if (entry) {
+        SlotPinGuard pin(cache, entry);
+        *entry = {};
+        if (hipMemsetAsync(cache.rows(entry), 0, kVisionSlotBytes, stream) != hipSuccess ||
+            !copy(cache.rows(entry),out)) st = HM_ENGINE_E_HIP;
+    }
+    if (finish_vision(e,patch_bytes) != HM_ENGINE_OK) st = HM_ENGINE_E_HIP;
+    if (entry) {
+        if (st == HM_ENGINE_OK && cache.epoch == epoch_before) {
+            *entry = {key,++cache.clock,h,w,img.scope_hash};
+        } else {
+            auto wipe = hipMemsetAsync(cache.rows(entry), 0, kVisionSlotBytes, stream);
+            if (hipStreamSynchronize(stream) != hipSuccess || wipe != hipSuccess) {
+                e.fabric_fatal = true;
+                return HM_ENGINE_E_HIP;
+            }
+            return st == HM_ENGINE_OK ? HM_ENGINE_E_PROTOCOL : st;
+        }
+    }
+    if (st == HM_ENGINE_OK) job.next = end;
+    return st;
 }
 
 } // namespace hmrt

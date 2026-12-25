@@ -1,5 +1,7 @@
 #include "../../hip/common.hpp"
 #include "runtime_internal.hpp"
+#include "vision_order.hpp"
+#include "vision_v1b.hpp"
 
 namespace hmrt {
 namespace ops {
@@ -193,6 +195,217 @@ __global__ void k_hc_proj_split(const Bf8 *x, const Fl4 *fn, unsigned col_off, u
     for (unsigned j = 0; j < R; ++j)
         out[j*out_cols+col_off+m] = total(j*16+8)*rsqrtf(total(j*16)/kHcDim + 1e-20f);
 }
+
+#if HM_TIER1_EAGER_FUSIONS
+template <unsigned Stride> __device__ __forceinline__ float hc_sum4(float v) {
+    v += hm::exchange<Stride>(v);
+    return v + hm::exchange<Stride * 2>(v);
+}
+
+/* F1b: Fused HC projection (replicated 24-row fn, M=1..8) + exact Sinkhorn.
+ * Uses counters[0..23] for per-column 8-split arrival and counters[24] for
+ * 24-column arrival; all counters self-reset to 0 before returning. */
+template <unsigned R>
+__global__ void k_hc_proj_sinkhorn(const Bf8 *x, const Fl4 *fn, const float *scale,
+                                   const float *base, float *hc_mix_out, float *sinkhorn_out,
+                                   float *partial, uint32_t *counters, uint32_t *err) {
+    constexpr unsigned chunks = kHcDim / 8;
+    unsigned m = blockIdx.x, split = blockIdx.y, t = threadIdx.x;
+    unsigned start = R == 1 ? split * (chunks / 8) : split * 32;
+    unsigned end = R == 1 ? start + chunks / 8 : chunks;
+    float ss[R]{}, dot[R]{};
+    for (unsigned i = start + t; i < end; i += 256) {
+        auto *w = fn + 2 * (m * chunks + i);
+        Fl4 lo = w[0], hi = w[1];
+#pragma unroll
+        for (unsigned j = 0; j < R; ++j) {
+            Bf8 v = x[j * chunks + i];
+            ss[j] = hc_square(ss[j], v);
+            dot[j] = hc_dot(dot[j], v, lo, hi);
+        }
+    }
+    __shared__ float sh[8];
+    partial += m * R * 16;
+#pragma unroll
+    for (unsigned j = 0; j < R; ++j) {
+        float s = R == 1 ? block_sum(ss[j], sh) : hm::sum_wave(ss[j]);
+        float d = R == 1 ? block_sum(dot[j], sh) : hm::sum_wave(dot[j]);
+        if (!t) {
+            partial[j * 16 + split] = s;
+            partial[j * 16 + 8 + split] = d;
+        }
+    }
+    if (t >= 32) return;
+    int col_last = 0;
+    if (!t) {
+        __threadfence();
+        col_last = (__hip_atomic_fetch_add(counters + m, 1u, __ATOMIC_ACQ_REL,
+                                           __HIP_MEMORY_SCOPE_AGENT) == 7u) ? 1 : 0;
+    }
+    if (!__shfl(col_last, 0, 32)) return;
+    int all_last = 0;
+    if (!t) {
+        counters[m] = 0;
+        auto total = [&](unsigned offset) {
+            float v[8];
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i)
+                v[i] = real(__hip_atomic_load(reinterpret_cast<unsigned *>(partial) + offset + i,
+                                              __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
+            if constexpr (R == 1) {
+                float sum = 0;
+                for (float a : v) sum += a;
+                return sum;
+            }
+            return ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7]));
+        };
+        for (unsigned j = 0; j < R; ++j)
+            hc_mix_out[j * 24 + m] = total(j * 16 + 8) * rsqrtf(total(j * 16) / kHcDim + 1e-20f);
+        __threadfence();
+        all_last = (__hip_atomic_fetch_add(counters + 24, 1u, __ATOMIC_ACQ_REL,
+                                           __HIP_MEMORY_SCOPE_AGENT) == 23u) ? 1 : 0;
+        if (all_last) counters[24] = 0;
+    }
+    if (!__shfl(all_last, 0, 32)) return;
+    /* Exact 16-lane Sinkhorn matching ops.hip::sinkhorn bit-for-bit. */
+    constexpr float eps = 1.e-6f;
+    const unsigned lane = t % 16, half = t / 16;
+    for (unsigned r = half; r < R; r += 2) {
+        const auto *mix_u = reinterpret_cast<const unsigned *>(hc_mix_out + r * 24);
+        float *out = sinkhorn_out + r * 24;
+        if (lane < 8) {
+            float mv = real(__hip_atomic_load(mix_u + lane, __ATOMIC_ACQUIRE,
+                                              __HIP_MEMORY_SCOPE_AGENT));
+            float z = mv * scale[lane / 4] + base[lane];
+            if (!isfinite(z)) hm::reject(err);
+            float p = 1.f / (1.f + expf(-z));
+            out[lane] = lane < 4 ? p + eps : 2.f * p;
+        }
+        float mv8 = real(__hip_atomic_load(mix_u + 8 + lane, __ATOMIC_ACQUIRE,
+                                           __HIP_MEMORY_SCOPE_AGENT));
+        float a = mv8 * scale[2] + base[8 + lane];
+        if (!isfinite(a)) hm::reject(err);
+        a = expf(a - hm::maximum<4>(a));
+        a = a / hc_sum4<1>(a) + eps;
+        a /= hc_sum4<4>(a) + eps;
+        for (int iter = 1; iter < 20; ++iter) {
+            a /= hc_sum4<1>(a) + eps;
+            a /= hc_sum4<4>(a) + eps;
+        }
+        hm::store(out, HM_FP32, 8 + lane, a, err);
+    }
+}
+
+/* F2 + F3 helper: exact ops.hip::rms_body<true, false> for aligned widths <= 2048. */
+template <unsigned Width>
+__device__ __forceinline__ void rms_row_exact(uint16_t *x, const uint16_t *w, uint16_t *dst,
+                                              uint32_t *err) {
+    static_assert(Width % 8 == 0 && Width <= 2048);
+    __shared__ float sums[8];
+    const unsigned tid = threadIdx.x;
+    const bool aligned16 = ((uintptr_t(x) | uintptr_t(w) | uintptr_t(dst)) & 15u) == 0u;
+    Bf8 cached{};
+    float ss = 0.f;
+    if (aligned16) {
+        const unsigned i = tid * 8;
+        if (i < Width) {
+            cached = hm::load<Bf8>(x + i);
+            ss = hc_square(ss, cached);
+        }
+    } else {
+        for (unsigned i = tid; i < Width; i += 256) {
+            float f = expand(x[i]);
+            ss += f * f;
+        }
+    }
+    ss = hm::sum_wave(ss);
+    if ((tid % 32) == 0) sums[tid / 32] = ss;
+    hm::sync_lds();
+    const float sum = hm::sum_wave(tid % 32 < 8 ? sums[tid % 32] : 0.f);
+    if (!isfinite(sum)) hm::reject(err);
+    const float inv = rsqrtf(sum / float(Width) + 1e-20f);
+    if (aligned16) {
+        const unsigned i = tid * 8;
+        if (i < Width) {
+            Bf8 wv = hm::load<Bf8>(w + i);
+            bool bad = false;
+#pragma unroll
+            for (unsigned j = 0; j < 8; ++j) {
+                cached[j] = bf16(expand(cached[j]) * inv * expand(wv[j]));
+                bad |= (cached[j] & 0x7f80) == 0x7f80;
+            }
+            if (bad) hm::reject(err);
+            __builtin_memcpy(dst + i, &cached, sizeof(cached));
+        }
+    } else {
+        for (unsigned i = tid; i < Width; i += 256)
+            hm::store(dst, HM_BF16, i, expand(x[i]) * inv * expand(w[i]), err);
+    }
+}
+
+__device__ __forceinline__ void pack_window_row_fused(uint16_t *kv_row, const uint16_t *kv_norm,
+                                                      uint32_t pos, int layer, uint8_t *packed_row,
+                                                      uint16_t *dfly_row, uint32_t *err) {
+    __shared__ alignas(16) uint16_t kv_sh[kKVDim];
+    const unsigned t = threadIdx.x;
+    /* 1. Exact kv_norm(512) -> BF16 rounded in kv_sh. */
+    rms_row_exact<kKVDim>(kv_row, kv_norm, kv_sh, err);
+    hm::sync_lds();
+    /* 2. Exact k_rope(64) in place on kv_sh[448..511] -> BF16 rounded. */
+    if (t < kRopeDim / 2) {
+        const float phase = float(pos) * frequency(layer, int(t));
+        float s, c;
+        sincosf(phase, &s, &c);
+        uint16_t *p = kv_sh + (kKVDim - kRopeDim) + 2u * t;
+        const float a = expand(p[0]), b = expand(p[1]);
+        p[0] = bf16(a * c - b * s);
+        p[1] = bf16(b * c + a * s);
+    }
+    hm::sync_lds();
+    /* 3. Write rotated BF16 to kv_full (and dfly_staged if active) + exact FP8 window quant. */
+    const uint16_t b0 = kv_sh[2u * t], b1 = kv_sh[2u * t + 1u];
+    kv_row[2u * t] = b0;
+    kv_row[2u * t + 1u] = b1;
+    if (dfly_row) {
+        dfly_row[2u * t] = b0;
+        dfly_row[2u * t + 1u] = b1;
+    }
+    const float x = expand(b0), y = expand(b1);
+    if (!isfinite(x) || !isfinite(y)) hm::reject(err);
+    const float peak = hm::maximum<16>(fmaxf(fabsf(x), fabsf(y)));
+    const uint8_t code = hm::ceil_scale(fmaxf(peak, 1.e-4f) / 448.f);
+    if ((t % 16u) == 0u) packed_row[512u + t / 16u] = code;
+    const float sc = hm::scale(code);
+    packed_row[2u * t] = hm::encode8(x / sc);
+    packed_row[2u * t + 1u] = hm::encode8(y / sc);
+}
+
+__global__ void k_pack_window_fused(uint16_t *kv_full, const uint16_t *kv_norm,
+                                    const uint32_t *positions, int layer, uint8_t *packed_out,
+                                    uint16_t *dfly_dst, uint32_t *err) {
+    const uint32_t r = blockIdx.x;
+    pack_window_row_fused(kv_full + size_t(r) * kKVDim, kv_norm, positions[r], layer,
+                          packed_out + size_t(r) * kWindowBytes,
+                          dfly_dst ? dfly_dst + size_t(r) * kKVDim : nullptr, err);
+}
+
+/* F2 + F3 combined when paired == true: blockIdx.y == 0 runs q_norm(1280);
+ * blockIdx.y == 1 runs kv_norm(512) -> rope -> [dfly_staged] -> window FP8 quant. */
+__global__ void k_qnorm_and_pack_window(uint16_t *qr_full, const uint16_t *q_norm,
+                                        uint16_t *kv_full, const uint16_t *kv_norm,
+                                        const uint32_t *positions, int layer, uint8_t *packed_out,
+                                        uint16_t *dfly_dst, uint32_t *err) {
+    const uint32_t r = blockIdx.x;
+    if (blockIdx.y == 0u) {
+        uint16_t *qrow = qr_full + size_t(r) * kQLora;
+        rms_row_exact<kQLora>(qrow, q_norm, qrow, err);
+        return;
+    }
+    pack_window_row_fused(kv_full + size_t(r) * kKVDim, kv_norm, positions[r], layer,
+                          packed_out + size_t(r) * kWindowBytes,
+                          dfly_dst ? dfly_dst + size_t(r) * kKVDim : nullptr, err);
+}
+#endif
 
 // One workgroup owns a single 32-lane slice of the original 256-lane
 // reduction. Its waves share a weight panel across four input rows each.
@@ -449,8 +662,18 @@ __global__ void k_copy_cols_f(const float *src, uint32_t rows, uint32_t cols, ui
     for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x)
         dst[size_t(r) * total_cols + col_off + c] = src[size_t(r) * cols + c];
 }
-__global__ void k_dequant_engram(const uint8_t *payload, uint16_t *out) {
+__global__ void k_dequant_engram(const uint8_t *payload, uint16_t *out, const DecodeState *decode,
+                                 unsigned layer, const uint64_t *guard, uint32_t *err) {
     uint32_t r = blockIdx.x;
+    if (decode) {
+        auto seen = __hip_atomic_load(guard,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM);
+        if (!valid_signal(seen,1)) {
+            if (!threadIdx.x) hm::reject(err);
+            for (unsigned i = threadIdx.x; i < 2048; i += blockDim.x) out[r*2048+i] = 0;
+            return;
+        }
+        payload = decode->engram[layer];
+    }
     for (int col = 0; col < 8; ++col) {
         const uint8_t *p = payload + (size_t(r) * 8 + col) * HM_ENGRAM_ROW_SLOT_BYTES;
         uint16_t *dst = out + size_t(r) * 2048 + col * 256;
@@ -586,15 +809,37 @@ __global__ void k_decode_groups(const DecodeState *d, unsigned cr, unsigned coun
 
 __global__ void k_shared_kv_indices(int32_t *out, const uint32_t *positions, uint32_t width,
                                     uint32_t w_start, uint32_t win_span, uint32_t cr,
-                                    const uint32_t *picks, const int32_t *unpacked) {
+                                    const uint32_t *picks, const int32_t *unpacked, unsigned *err) {
     unsigned r = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c < width)
-        out[size_t(r)*width+c] = shared_kv_index(positions[r], c, w_start, win_span, cr,
-                                               picks ? picks + r*kIndexTopK : nullptr, unpacked);
+    if (c >= width) return;
+    int index = shared_kv_index(positions[r],c,w_start,win_span,cr,
+                                picks ? picks+r*kIndexTopK : nullptr,unpacked);
+    if (index == kInvalidScale) hm::reject(err);
+    out[size_t(r)*width+c] = index < 0 ? -1 : index;
 }
 __global__ void k_signal_seq(uint64_t *flag, uint64_t seq) {
     __threadfence_system();
     __hip_atomic_store(flag,seq,__ATOMIC_RELEASE,__HIP_MEMORY_SCOPE_SYSTEM);
+}
+__global__ void k_wait_flag(const uint64_t *flag, uint64_t seq, uint32_t *err) {
+    uint64_t seen;
+    while ((seen = __hip_atomic_load(flag,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM)) < seq)
+        __builtin_amdgcn_s_sleep(1);
+    if (!valid_signal(seen,seq)) hm::reject(err);
+}
+__global__ void k_cp_transfer(const CpBuffers *slot, const uint64_t *guard, const uint4 *src,
+                              uint4 *dst, unsigned words, uint32_t *err) {
+    auto seen = __hip_atomic_load(guard,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM);
+    unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (!valid_signal(seen,1)) {
+        if (!i) hm::reject(err);
+        if (dst && i < words) dst[i] = {};
+        return;
+    }
+    if (i < words) {
+        if (src) static_cast<uint4 *>(slot->tx)[i] = src[i];
+        else dst[i] = static_cast<const uint4 *>(slot->result)[i];
+    }
 }
 __global__ void k_store_u32(uint32_t *dst, uint32_t value) { *dst = value; }
 __global__ void k_gather_rows(const uint16_t *src, uint32_t cols, const uint32_t *rows,
@@ -618,17 +863,17 @@ __global__ void k_scatter_add_rows_f32(const uint16_t *src, uint32_t cols, const
     for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) d[c] += expand(s[c]);
 }
 __global__ void k_window_temp(uint8_t *temp, const uint8_t *ring, const uint8_t *cur,
-                              uint32_t w_start, uint32_t p0, uint32_t *anchor, uint8_t *save) {
+                              uint32_t w_start, uint32_t p0, uint8_t *save) {
     uint32_t t = blockIdx.x, pos = w_start + t;
     const uint32_t *src;
     if (pos < p0) src = reinterpret_cast<const uint32_t *>(ring + size_t(pos % kWindow) * kWindowBytes);
     else src = reinterpret_cast<const uint32_t *>(cur + size_t(pos - p0) * kWindowBytes);
     uint32_t *dst = reinterpret_cast<uint32_t *>(temp + size_t(t) * kWindowBytes);
     if (threadIdx.x < kWindowBytes / 4) dst[threadIdx.x] = src[threadIdx.x];
-    if (anchor && pos == p0) anchor[threadIdx.x] = src[threadIdx.x];
     if (save && pos >= p0) {
         auto *saved = reinterpret_cast<uint32_t *>(save + size_t(pos-p0)*kWindowBytes);
-        auto *old = reinterpret_cast<const uint32_t *>(ring + size_t(pos%kWindow)*kWindowBytes);
+        auto *old = reinterpret_cast<const uint32_t *>(pos-p0 < kWindow ?
+            ring + size_t(pos%kWindow)*kWindowBytes : cur + size_t(pos-p0-kWindow)*kWindowBytes);
         saved[threadIdx.x] = pos < kWindow ? 0 : old[threadIdx.x];
     }
 }
@@ -638,27 +883,15 @@ __global__ void k_window_update(uint8_t *ring, const uint8_t *cur, uint32_t p0) 
     uint32_t *dst = reinterpret_cast<uint32_t *>(ring + size_t(pos % kWindow) * kWindowBytes);
     if (threadIdx.x < kWindowBytes / 4) dst[threadIdx.x] = src[threadIdx.x];
 }
-__global__ void k_window_snap(uint8_t *snap, uint8_t *ring, uint32_t p0, int save) {
-    uint32_t r = blockIdx.x, cnt = gridDim.x;
-    uint32_t slot = (p0 + r) % kWindow;
-    uint32_t *sn = reinterpret_cast<uint32_t *>(snap + size_t(r) * kWindowBytes);
-    uint32_t *rg = reinterpret_cast<uint32_t *>(ring + size_t(slot) * kWindowBytes);
-    if (threadIdx.x < kWindowBytes / 4) {
-        if (save) sn[threadIdx.x] = rg[threadIdx.x];
-        else rg[threadIdx.x] = sn[threadIdx.x];
-    }
-    (void)cnt;
-}
 /* Restores only the ring slots written by speculative rows past valid_rows,
- * across all 40 layers in one launch. ring/snap layout: [kLayers][kWindow][528]. */
+ * across all 40 layers in one launch. journal layout: [kLayers][kSpecBatchRows][528]. */
 __global__ void k_window_restore_span(uint8_t *ring, const uint8_t *snap, uint32_t p0,
                                       uint32_t row_start, uint32_t rows, uint32_t packed_start) {
     uint32_t layer = blockIdx.y, j = blockIdx.x;
     if (j >= rows) return;
     uint32_t slot = (p0 + row_start + j) % uint32_t(kWindow);
     const uint32_t *s = reinterpret_cast<const uint32_t *>(
-        snap + (size_t(layer)*kWindow +
-                (packed_start == UINT32_MAX ? slot : packed_start+row_start+j))*kWindowBytes);
+        snap + (size_t(layer)*kSpecBatchRows + packed_start+row_start+j)*kWindowBytes);
     uint32_t *d = reinterpret_cast<uint32_t *>(
         ring + (size_t(layer) * kWindow + slot) * kWindowBytes);
     if (threadIdx.x < kWindowBytes / 4) d[threadIdx.x] = s[threadIdx.x];
@@ -680,16 +913,24 @@ __global__ void k_unpack_fp8(const uint8_t *src, uint16_t *dst, uint32_t rows) {
 }
 /* 256-thread blocks: lane t unpacks outputs 2t and 2t+1, sharing the scale
  * byte (one UE8M0 scale per 32 FP8 values, one E4M3 scale per 16 FP4). */
-__device__ __forceinline__ void unpack_window_row(const uint8_t *s, uint16_t *d, uint32_t t) {
+__device__ __forceinline__ void unpack_window_row(const uint8_t *s, uint16_t *d, uint32_t t, unsigned *err) {
     uint16_t two;
     __builtin_memcpy(&two, s + 2u * t, sizeof(two));
     float sc = e8m0(s[512u + t / 16u]);
-    d[2u * t] = bf16(fp8(two & 0xffu) * sc);
-    d[2u * t + 1u] = bf16(fp8(two >> 8) * sc);
+    float x = fp8(two & 0xffu)*sc, y = fp8(two >> 8)*sc;
+    if (!isfinite(x) || !isfinite(y)) hm::reject(err);
+    d[2u * t] = bf16(x);
+    d[2u * t + 1u] = bf16(y);
 }
-__device__ __forceinline__ void unpack_latent_row(const uint8_t *lat, uint16_t *d, uint32_t t) {
+__device__ __forceinline__ void unpack_latent_row(const uint8_t *lat, uint16_t *d, uint32_t t, unsigned *err) {
     uint8_t byte = lat[t];
-    float sc = fp8(lat[256u + t / 8u]);
+    unsigned code = lat[256u + t / 8u];
+    if (!valid_latent_scale(code)) {
+        if (err && !(t%8)) hm::reject(err);
+        d[2*t] = d[2*t+1] = 0x7fc0;
+        return;
+    }
+    float sc = fp8(code);
     d[2u * t] = bf16(fp4(byte & 15u) * sc);
     d[2u * t + 1u] = bf16(fp4(byte >> 4) * sc);
 }
@@ -700,7 +941,8 @@ __device__ __forceinline__ void zero_kv_row(uint16_t *kv, int32_t *idx) {
     if (t == 0) *idx = -1;
 }
 __device__ __forceinline__ void gather_latent(const uint8_t *pages, const uint32_t *table,
-        unsigned page_count, unsigned source, unsigned pos, uint16_t *d, int32_t *idx, unsigned row) {
+        unsigned page_count, unsigned source, unsigned pos, uint16_t *d, int32_t *idx, unsigned row,
+        unsigned *err, bool deferred) {
     uint32_t ratio = source == HM_SOURCE_20 ? 1u : 2u;
     uint32_t rows_per_page = kWindow / ratio;
     uint32_t group = uint32_t(pos);
@@ -713,81 +955,342 @@ __device__ __forceinline__ void gather_latent(const uint8_t *pages, const uint32
     size_t base = size_t(page) * HM_KV_PAGE_BYTES;
     uint32_t rp = 64 * source + group % rows_per_page;
     const uint8_t *lat = pages + base + size_t(rp) * HM_LATENT_BYTES;
-    unpack_latent_row(lat, d, threadIdx.x);
-    if (threadIdx.x == 0) *idx = int32_t(row);
+    unpack_latent_row(lat,d,threadIdx.x,deferred ? nullptr : err);
+    // Dense banks may contain unused latent rows. Mark their signed map
+    // entries here and reject only when a causal query selects the row.
+    if (threadIdx.x < 32) {
+        bool malformed = deferred && __any(!valid_latent_scale(lat[256+threadIdx.x]));
+        if (!threadIdx.x) *idx = malformed ? kInvalidScale : int32_t(row);
+    }
 }
 
-template<bool Keys>
+template<bool Keys, bool Groups = false, bool Windows = false>
 __device__ __forceinline__ const AttentionBatch::Entry &find_run(const AttentionBatch &batch,
                                                                  unsigned id) {
     unsigned lo = 0, hi = batch.size;
     while (lo+1 < hi) {
         unsigned mid = (lo+hi)/2;
         const auto &run = batch.entries[mid];
-        if ((Keys ? run.offset : run.row) <= id) lo = mid;
+        if ((Windows ? run.window_offset : Groups ? run.first_group : Keys ? run.offset : run.row) <= id) lo = mid;
         else hi = mid;
     }
     return batch.entries[lo];
 }
 
+// A pair ends at every odd absolute position. Only the first row of a
+// run may need the incoming half pair. Its threads also own the state update,
+// so a later block cannot race the read. Match hm_compress's BF16 rounding,
+// two channels per lane, wave sum, then eight wave partials in order.
+__global__ void k_compress_multi(const AttentionBatch *batch, const float *kv, const float *gate,
+        float *state, unsigned compressor, const uint16_t *norm, uint16_t *latent,
+        unsigned *last, unsigned *start, unsigned *err) {
+    const unsigned r = blockIdx.x, t = threadIdx.x;
+    const auto &a = find_run<false>(*batch,r);
+    unsigned j = r-a.row, pos = a.pos+j, group = a.first_group+j/2;
+    auto *s = state+(a.slot*3+compressor)*4*kKVDim;
+    float v[2]{}, ss = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        unsigned d = t+256*i, k = r*kKVDim+d;
+        if (pos & 1) {
+            float x0 = j ? kv[k-kKVDim] : s[d], x1 = kv[k];
+            float g0 = j ? gate[k-kKVDim] : s[2*kKVDim+d], g1 = gate[k];
+            if (!isfinite(g0) || !isfinite(g1)) hm::reject(err);
+            v[i] = expand(bf16(hm::pool(x0,x1,g0,g1)));
+            ss += v[i]*v[i];
+            if (a.prefix && pos+1 == a.prefix_end) {
+                auto *out = reinterpret_cast<float *>(a.prefix+kSpecSnapWinBytes)+compressor*4*kKVDim;
+                out[d] = x0;
+                out[kKVDim+d] = x1;
+                out[2*kKVDim+d] = g0;
+                out[3*kKVDim+d] = g1;
+            }
+        }
+        if (!j) {
+            for (unsigned u = a.count > 1 ? a.count-2 : 0; u < a.count; ++u) {
+                unsigned dst = ((a.pos+u)&1)*kKVDim+d, src = (a.row+u)*kKVDim+d;
+                s[dst] = kv[src];
+                s[2*kKVDim+dst] = gate[src];
+            }
+        }
+    }
+    if (!(pos&1)) return;
+    if (!t) {
+        last[group] = pos;
+        start[group] = pos-1;
+    }
+    __shared__ float sums[8];
+    ss = hm::sum_wave(ss);
+    if (!(t%32)) sums[t/32] = ss;
+    __syncthreads();
+    float total = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) total += sums[i];
+    if (!isfinite(total) || !isfinite(total/512+1e-20f)) return hm::reject(err);
+    float inv = rsqrtf(total/512+1e-20f);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        unsigned d = t+256*i;
+        hm::store(latent,HM_BF16,group*kKVDim+d,v[i]*inv*expand(norm[d]),err);
+    }
+}
+
+template<bool Groups>
+__global__ void k_multi_tables(const AttentionBatch *batch, const unsigned *tables, unsigned first,
+        unsigned stride, unsigned *out, uint16_t *pool, unsigned cap, const uint16_t *latent) {
+    unsigned id = first+blockIdx.x;
+    const auto &a = find_run<false,Groups>(*batch,id);
+    auto *table = tables+a.slot*kPageTableStride;
+    unsigned used = (a.pos+a.count+kWindow-1)/kWindow;
+    for (unsigned j = threadIdx.x; j < stride; j += blockDim.x)
+        out[blockIdx.x*stride+j] = j < used ? table[j] : UINT32_MAX;
+    // Only L20 (ratio one) supplies the DFly2 global side cache.
+    if (pool && threadIdx.x < kKVDim/8) {
+        unsigned pos = a.pos+id-a.first_group;
+        auto *dst = dfly_global_row(pool,cap,table[pos/kWindow],pos);
+        if (dst) reinterpret_cast<Bf8 *>(dst)[threadIdx.x] =
+            reinterpret_cast<const Bf8 *>(latent+id*kKVDim)[threadIdx.x];
+    }
+}
+
+__global__ void k_multi_picks(const AttentionBatch *batch, unsigned stage, const unsigned *topk,
+                              int32_t *saved, int32_t *previous) {
+    unsigned r = blockIdx.x;
+    const auto &a = find_run<false>(*batch,r);
+    bool end = r+1 == a.row+a.count, capture = a.prefix && a.pos+r+1-a.row == a.prefix_end;
+    if (!saved && !end && !capture) return;
+    for (unsigned j = threadIdx.x; j < kIndexTopK; j += blockDim.x) {
+        int pick = int(topk[r*kIndexTopK+j]);
+        if (saved) saved[r*kIndexTopK+j] = pick;
+        else if (end) previous[(a.slot*3+stage)*kIndexTopK+j] = pick;
+        if (capture) {
+            auto *dst = reinterpret_cast<int32_t *>(a.prefix+kPrefixDraftOffset+kHidden*2);
+            dst[stage*kIndexTopK+j] = pick;
+        }
+    }
+}
+
 // Unpack the union before any ring slot can be overwritten. Keep indices
 // local until the query pass so a missing page stays masked at every offset.
-__global__ void k_multi_kv(AttentionBatch batch, const uint8_t *ring, const uint8_t *packed,
+__global__ void k_multi_kv(const AttentionBatch *desc, const uint8_t *ring, const uint8_t *packed,
         const uint8_t *pages, const unsigned *tables, unsigned page_count, unsigned source,
-        unsigned layer, uint16_t *kv, int32_t *idx) {
+        unsigned layer, uint16_t *kv, int32_t *idx, uint8_t *journal, unsigned cr,
+        const unsigned *topk, bool reuse, unsigned *err) {
+    const auto &batch = *desc;
     unsigned key = blockIdx.x, t = threadIdx.x;
-    const auto &a = find_run<true>(batch,key);
-    unsigned local = key-a.offset;
+    const auto &a = reuse ? find_run<true,false,true>(batch,key) : find_run<true>(batch,key);
+    unsigned local = key-(reuse ? a.window_offset : a.offset);
+    key = a.offset+local;
     auto *d = kv+key*kHeadDim;
     if (local >= a.span) {
-        gather_latent(pages,tables+a.slot*kPageTableStride,page_count,source,local-a.span,
-                      d,idx+key,local);
+        if (reuse) return;
+        unsigned group = local-a.span;
+        if (a.selected) {
+            unsigned q = group/kIndexTopK;
+            group = topk[a.row*kIndexTopK+group];
+            if (group >= (a.pos+q+1)/cr) {
+                zero_kv_row(d,idx+key);
+                return;
+            }
+        }
+        gather_latent(pages,tables+a.slot*kPageTableStride,page_count,source,group,d,idx+key,local,err,a.dense);
         return;
     }
     unsigned pos = a.start+local;
     auto *src = pos < a.pos
         ? ring+((a.slot*kLayers+layer)*kWindow+pos%kWindow)*kWindowBytes
         : packed+(a.row+pos-a.pos)*kWindowBytes;
-    unpack_window_row(src,d,t);
+    unpack_window_row(src,d,t,err);
     if (!t) idx[key] = local;
+    if (a.save && pos >= a.pos && t < kWindowBytes/4) {
+        const unsigned r = a.row+pos-a.pos;
+        auto *dst = journal + (layer*kSpecBatchRows+r)*kWindowBytes;
+        const auto *old = pos-a.pos < kWindow ?
+            ring+((a.slot*kLayers+layer)*kWindow+pos%kWindow)*kWindowBytes :
+            packed+(r-kWindow)*kWindowBytes;
+        reinterpret_cast<unsigned *>(dst)[t] = pos < kWindow ? 0 :
+            reinterpret_cast<const unsigned *>(old)[t];
+    }
     if (a.prefix && pos < a.prefix_end && pos+kWindow >= a.prefix_end && t < kWindowBytes/4) {
         auto *dst = a.prefix+(layer*kWindow+pos%kWindow)*kWindowBytes;
         reinterpret_cast<unsigned *>(dst)[t] = reinterpret_cast<const unsigned *>(src)[t];
     }
 }
 
-__global__ void k_multi_window(AttentionBatch batch, uint8_t *ring, const uint8_t *packed,
-        uint8_t *snap, unsigned layer, unsigned cr, const unsigned *topk,
-        const int32_t *idx, int32_t *out) {
+__global__ void k_multi_window(const AttentionBatch *desc, uint8_t *ring, const uint8_t *packed,
+        unsigned layer, unsigned cr, const int32_t *idx, int32_t *out, const unsigned *topk, unsigned *err) {
+    const auto &batch = *desc;
     unsigned r = blockIdx.x, t = threadIdx.x;
     const auto &a = find_run<false>(batch,r);
     unsigned pos = a.pos+r-a.row;
     if (t < kWindowBytes/4 && pos+kWindow >= a.pos+a.count) {
         auto *dst = reinterpret_cast<unsigned *>(ring+
             ((a.slot*kLayers+layer)*kWindow+pos%kWindow)*kWindowBytes);
-        if (a.save) {
-            auto *save = reinterpret_cast<unsigned *>(snap+(layer*kWindow+r)*kWindowBytes);
-            save[t] = pos < kWindow ? 0 : dst[t];
-        }
         dst[t] = reinterpret_cast<const unsigned *>(packed+r*kWindowBytes)[t];
     }
-    const auto *picks = a.groups > kIndexTopK ? topk+r*kIndexTopK : nullptr;
+    const unsigned span = a.span + (a.selected ? (r-a.row)*kIndexTopK : 0);
     for (unsigned c = t; c < batch.width; c += blockDim.x) {
-        int local = shared_kv_index(pos,c,a.start,a.span,cr,picks,idx+a.offset);
+        int local = shared_kv_index(pos,c,a.start,span,cr,a.dense ? topk+r*kIndexTopK : nullptr,idx+a.offset);
+        if (local == kInvalidScale) hm::reject(err);
         out[r*batch.width+c] = local < 0 ? -1 : int(a.offset)+local;
     }
 }
+
+#if HM_TIER1_EAGER_FUSIONS
+/* F4c: Fused multi-sequence decode KV unpack + ring update + shared indices when
+ * every sequence has count == 1 and (cr == 0 || reuse), proving zero ring/idx hazards. */
+__global__ void k_multi_kv_window_m1(const AttentionBatch *desc, uint8_t *ring,
+        const uint8_t *packed, const uint8_t *pages, const unsigned *tables, unsigned page_count,
+        unsigned source, unsigned layer, uint16_t *kv, int32_t *idx, int32_t *out, unsigned cr,
+        const unsigned *topk, bool reuse, unsigned kv_blocks, unsigned *err) {
+    const auto &batch = *desc;
+    const unsigned t = threadIdx.x;
+    if (blockIdx.x < kv_blocks) {
+        unsigned key = blockIdx.x;
+        const auto &a = reuse ? find_run<true, false, true>(batch, key) : find_run<true>(batch, key);
+        unsigned local = key - (reuse ? a.window_offset : a.offset);
+        key = a.offset + local;
+        auto *d = kv + key * kHeadDim;
+        if (local >= a.span) {
+            if (reuse) return;
+            unsigned group = local - a.span;
+            if (a.selected) {
+                group = topk[a.row * kIndexTopK + group];
+                if (group >= (a.pos + 1u) / cr) {
+                    zero_kv_row(d, idx + key);
+                    return;
+                }
+            }
+            gather_latent(pages, tables + a.slot * kPageTableStride, page_count, source, group, d,
+                          idx + key, local, err, a.dense);
+            return;
+        }
+        unsigned pos = a.start + local;
+        const uint8_t *src = pos < a.pos
+            ? ring + ((a.slot * kLayers + layer) * kWindow + pos % kWindow) * kWindowBytes
+            : packed + a.row * kWindowBytes;
+        unpack_window_row(src, d, t, err);
+        if (!t) idx[key] = int32_t(local);
+        return;
+    }
+    const unsigned r = blockIdx.x - kv_blocks;
+    const auto &a = find_run<false>(batch, r);
+    const unsigned pos = a.pos;
+    if (t < kWindowBytes / 4) {
+        auto *dst = reinterpret_cast<unsigned *>(
+            ring + ((a.slot * kLayers + layer) * kWindow + pos % kWindow) * kWindowBytes);
+        dst[t] = reinterpret_cast<const unsigned *>(packed + r * kWindowBytes)[t];
+    }
+    for (unsigned c = t; c < batch.width; c += blockDim.x) {
+        int local = shared_kv_index(pos, c, a.start, a.span, cr,
+                                    a.dense ? topk + r * kIndexTopK : nullptr, idx + a.offset);
+        if (local == kInvalidScale) hm::reject(err);
+        out[r * batch.width + c] = local < 0 ? -1 : int(a.offset) + local;
+    }
+}
+
+/* F4a: Single-launch decode KV prep for M=1 (cnt == 1, no prefix capture).
+ * For cnt == 1, p0 % 128 is strictly disjoint from (w_start .. p0-1) % 128. */
+__global__ void k_decode_kv_prep_m1(uint8_t *ring, const uint8_t *cur_packed, uint32_t w_start,
+                                    uint32_t p0, const uint8_t *pages, const uint32_t *table,
+                                    uint32_t page_count, uint32_t source, const int32_t *topk,
+                                    uint32_t topk_n, uint16_t *kv, int32_t *idx, unsigned *err) {
+    const uint32_t win_count = p0 - w_start + 1u;
+    const uint32_t row = blockIdx.x;
+    const uint32_t t = threadIdx.x;
+    uint16_t *d = kv + size_t(row) * kHeadDim;
+    if (row < win_count) {
+        const uint32_t pos = w_start + row;
+        const uint8_t *s = pos < p0 ? ring + size_t(pos % kWindow) * kWindowBytes : cur_packed;
+        unpack_window_row(s, d, t, err);
+        if (t == 0) idx[row] = int32_t(row);
+        if (pos == p0 && t < kWindowBytes / 4) {
+            auto *rdst = reinterpret_cast<uint32_t *>(ring + size_t(p0 % kWindow) * kWindowBytes);
+            rdst[t] = reinterpret_cast<const uint32_t *>(cur_packed)[t];
+        }
+        return;
+    }
+    const uint32_t j = row - win_count;
+    if (j >= topk_n) {
+        zero_kv_row(d, idx + row);
+        return;
+    }
+    const int32_t pos = topk ? topk[j] : int32_t(j);
+    if (pos < 0) {
+        zero_kv_row(d, idx + row);
+        return;
+    }
+    gather_latent(pages, table, page_count, source, uint32_t(pos), d, idx + row, row, err, !topk);
+}
+
+/* F4b Launch 1: Direct unpack from ring/cur_packed + optional spec journal save + latent gather. */
+__global__ void k_attn_kv_build_direct(const uint8_t *ring, const uint8_t *cur_packed,
+                                       uint32_t w_start, uint32_t p0, uint32_t win_count,
+                                       uint8_t *save, const uint8_t *pages, const uint32_t *table,
+                                       uint32_t page_count, uint32_t source, uint32_t n_run,
+                                       uint16_t *kv, int32_t *idx, unsigned *err) {
+    const uint32_t row = blockIdx.x;
+    const uint32_t t = threadIdx.x;
+    uint16_t *d = kv + size_t(row) * kHeadDim;
+    if (row < win_count) {
+        const uint32_t pos = w_start + row;
+        const uint8_t *s = pos < p0 ? ring + size_t(pos % kWindow) * kWindowBytes
+                                    : cur_packed + size_t(pos - p0) * kWindowBytes;
+        unpack_window_row(s, d, t, err);
+        if (t == 0) idx[row] = int32_t(row);
+        if (save && pos >= p0 && t < kWindowBytes / 4) {
+            auto *saved = reinterpret_cast<uint32_t *>(save + size_t(pos - p0) * kWindowBytes);
+            const auto *old = reinterpret_cast<const uint32_t *>(
+                pos - p0 < kWindow ? ring + size_t(pos % kWindow) * kWindowBytes
+                                   : cur_packed + size_t(pos - p0 - kWindow) * kWindowBytes);
+            saved[t] = pos < kWindow ? 0u : old[t];
+        }
+        return;
+    }
+    const uint32_t j = row - win_count;
+    if (j >= n_run) {
+        zero_kv_row(d, idx + row);
+        return;
+    }
+    gather_latent(pages, table, page_count, source, j, d, idx + row, row, err, true);
+}
+
+/* F4b Launch 2: Ring update + shared KV index table (data-independent). */
+__global__ void k_ring_update_and_shared_indices(uint8_t *ring, const uint8_t *cur_packed,
+        uint32_t p0, uint32_t tail, uint32_t skip, int32_t *out, const uint32_t *positions,
+        uint32_t width, uint32_t idx_blocks_per_row, uint32_t w_start, uint32_t win_span,
+        uint32_t cr, const uint32_t *picks, const int32_t *unpacked, unsigned *err) {
+    const uint32_t t = threadIdx.x;
+    if (blockIdx.x < tail) {
+        const uint32_t r = skip + blockIdx.x;
+        const uint32_t pos = p0 + r;
+        if (t < kWindowBytes / 4) {
+            auto *dst = reinterpret_cast<uint32_t *>(ring + size_t(pos % kWindow) * kWindowBytes);
+            dst[t] = reinterpret_cast<const uint32_t *>(cur_packed + size_t(r) * kWindowBytes)[t];
+        }
+        return;
+    }
+    const uint32_t idx_blk = blockIdx.x - tail;
+    const uint32_t r = idx_blk / idx_blocks_per_row;
+    const uint32_t c = (idx_blk % idx_blocks_per_row) * 256u + t;
+    if (c >= width) return;
+    const int index = shared_kv_index(positions[r], c, w_start, win_span, cr,
+                                      picks ? picks + size_t(r) * kIndexTopK : nullptr, unpacked);
+    if (index == kInvalidScale) hm::reject(err);
+    out[size_t(r) * width + c] = index < 0 ? -1 : index;
+}
+#endif
 
 template<bool Decode = false>
 __global__ void k_attn_kv_build(const uint8_t *win, uint32_t win_count, const uint8_t *pages,
                                 const uint32_t *table, uint32_t page_count, uint32_t source,
                                 const int32_t *topk, uint32_t topk_n, uint16_t *kv, int32_t *idx,
-                                const DecodeState *desc, unsigned layer, unsigned cr) {
+                                const DecodeState *desc, unsigned layer, unsigned cr, bool reuse, unsigned *err) {
     uint32_t row = blockIdx.x;
     if constexpr (Decode) {
         win_count = desc->span;
         topk_n = desc->groups(cr);
-        if (row >= win_count+topk_n) return;
+        if (row >= win_count+(reuse ? 0 : topk_n)) return;
         table = desc->table;
     }
     uint16_t *d = kv + size_t(row) * 512;
@@ -798,7 +1301,7 @@ __global__ void k_attn_kv_build(const uint8_t *win, uint32_t win_count, const ui
             s = pos < desc->p0 ? desc->ring + (layer*kWindow+pos%kWindow)*kWindowBytes
                                : win + (pos-desc->p0)*kWindowBytes;
         } else s = win + size_t(row)*kWindowBytes;
-        unpack_window_row(s, d, threadIdx.x);
+        unpack_window_row(s,d,threadIdx.x,err);
         if (threadIdx.x == 0) idx[row] = int32_t(row);
         return;
     }
@@ -812,16 +1315,21 @@ __global__ void k_attn_kv_build(const uint8_t *win, uint32_t win_count, const ui
         zero_kv_row(d, idx + row);
         return;
     }
-    gather_latent(pages,table,page_count,source,pos,d,idx+row,row);
+    gather_latent(pages,table,page_count,source,pos,d,idx+row,row,err,!Decode && !topk);
 }
 /* Consecutive queries share one unpacked window span, followed by private top-k rows. */
 // Every old window read has completed before this launch overwrites the ring.
 __global__ void k_decode_update(const DecodeState *d, unsigned layer, unsigned cr, unsigned width,
                                 const uint8_t *packed, const int32_t *index, int32_t *out,
-                                int stage, int32_t *saved) {
+                                int stage, int32_t *saved, uint8_t *journal) {
     unsigned r = blockIdx.x, t = threadIdx.x, pos = d->p0+r;
     if (t < kWindowBytes/4) {
         auto *dst = d->ring+(layer*kWindow+pos%kWindow)*kWindowBytes;
+        if (journal && d->rows > 1) {
+            auto *save = journal+(layer*kSpecBatchRows+r)*kWindowBytes;
+            reinterpret_cast<unsigned *>(save)[t] = pos < kWindow ? 0 :
+                reinterpret_cast<const unsigned *>(dst)[t];
+        }
         reinterpret_cast<uint32_t *>(dst)[t] = reinterpret_cast<const uint32_t *>(packed+r*kWindowBytes)[t];
     }
     for (unsigned i = t; i < width; i += blockDim.x)
@@ -836,14 +1344,14 @@ __global__ void k_decode_update(const DecodeState *d, unsigned layer, unsigned c
 __global__ void k_attn_kv_build_batch(const uint8_t *win, LongKvBatch batch,
                                       const uint8_t *pages, const uint32_t *table,
                                       uint32_t page_count, uint32_t source,
-                                      const int32_t *topk, uint16_t *kv, int32_t *idx) {
-    uint32_t bi = blockIdx.y, t = blockIdx.x;
+                                      const int32_t *topk, uint16_t *kv, int32_t *idx, bool reuse, unsigned *err) {
+    uint32_t bi = blockIdx.y, t = blockIdx.x + (reuse ? batch.max_picks : 0);
     auto row = batch.row(bi);
     int32_t *indices = idx + bi * batch.stride;
     if (t >= batch.max_picks) {
         uint32_t slot = (t - batch.max_picks) * batch.rows + bi;
         if (slot >= batch.span) return;
-        unpack_window_row(win + slot * kWindowBytes, kv + slot * kHeadDim, threadIdx.x);
+        unpack_window_row(win + slot * kWindowBytes, kv + slot * kHeadDim, threadIdx.x,err);
         if (t == batch.max_picks) {
             uint32_t col = threadIdx.x;
             if (col < row.windows) indices[col] = int32_t(row.window + col);
@@ -874,7 +1382,7 @@ __global__ void k_attn_kv_build_batch(const uint8_t *win, LongKvBatch batch,
     size_t base = size_t(page) * HM_KV_PAGE_BYTES;
     uint32_t rp = 64 * source + uint32_t(group) % rows_per_page;
     const uint8_t *lat = pages + base + size_t(rp) * HM_LATENT_BYTES;
-    unpack_latent_row(lat, d, threadIdx.x);
+    unpack_latent_row(lat,d,threadIdx.x,err);
     if (threadIdx.x == 0) *out_idx = int32_t(slot);
 }
 __global__ void k_moe_route(const float *logits, const float *bias, const float *bias_vl,
@@ -933,6 +1441,38 @@ __global__ void k_moe_route(const float *logits, const float *bias, const float 
         weights[size_t(r) * topk + lane] = round_bf16 ? expand(bf16(route)) : route;
     }
 }
+__global__ void k_moe_count(const uint32_t *ids, uint32_t *counts, uint32_t size,
+                            uint32_t experts, uint32_t *err) {
+    uint32_t i = blockIdx.x * 128u + threadIdx.x;
+    if (i >= size) return;
+    uint32_t e = ids[i];
+    if (e < experts) atomicAdd(counts + e, 1u);
+    else if (err) atomicOr(err, 1u);
+}
+__global__ void k_moe_scan(uint32_t *counts, uint32_t *offsets, uint32_t experts) {
+    uint32_t lane = threadIdx.x, start = lane * 16u, end = min(start + 16u, experts);
+    uint32_t sum = 0;
+    for (uint32_t e = start; e < end; ++e) sum += counts[e];
+    uint32_t incl = sum;
+    for (uint32_t delta = 1; delta < 32; delta <<= 1) {
+        uint32_t prev = __shfl_up(incl, delta, 32);
+        if (lane >= delta) incl += prev;
+    }
+    uint32_t pos = incl - sum;
+    for (uint32_t e = start; e < end; ++e) {
+        offsets[e] = pos;
+        pos += counts[e];
+        counts[e] = 0;
+    }
+    if (lane == 31u) offsets[experts] = incl;
+}
+__global__ void k_moe_scatter(const uint32_t *ids, uint32_t *counts, const uint32_t *offsets,
+                              uint32_t *jobs, uint32_t size, uint32_t experts) {
+    uint32_t i = blockIdx.x * 128u + threadIdx.x;
+    if (i >= size) return;
+    uint32_t e = ids[i];
+    if (e < experts) jobs[offsets[e] + atomicAdd(counts + e, 1u)] = i;
+}
 __global__ void k_logits_argmax(const float *logits, uint32_t n_local, uint32_t col_off,
                                 uint32_t *tokens, float *vals, const uint32_t *ids,
                                 const uint32_t *error) {
@@ -943,7 +1483,7 @@ __global__ void k_logits_argmax(const float *logits, uint32_t n_local, uint32_t 
     uint32_t bt = UINT32_MAX;
     for (uint32_t c = threadIdx.x; c < n_local; c += blockDim.x) {
         float v = logits[size_t(r) * n_local + c];
-        uint32_t t = col_off + (ids ? ids[c] : c);
+        uint32_t t = col_off + (ids ? ids[size_t(r)*n_local+c] : c);
         if (v > bv || (v == bv && t < bt)) {
             bv = v;
             bt = t;
@@ -992,9 +1532,7 @@ __global__ void k_logits_gumbel(const float *logits, uint32_t n_local, uint32_t 
         uint32_t t = col_off + c;
         uint64_t h = splitmix(seed ^ (step * 0x9e3779b97f4a7c15ULL) ^
                               (uint64_t(rank) << 48) ^ (uint64_t(r) << 32) ^ uint64_t(t));
-        float u = float((h >> 40) & 0xffffffu) * 0x1p-24f + 0x1p-24f;
-        if (u >= 1.f) u = 0x1.fffffep-1f;
-        float g = -logf(-logf(u));
+        float g = gumbel_noise(h);
         float s = logits[size_t(r) * n_local + c] * inv_temp + g;
         if (s > bs || (s == bs && t < bt)) {
             bs = s;
@@ -1032,7 +1570,7 @@ __global__ void k_logits_gumbel(const float *logits, uint32_t n_local, uint32_t 
         }
     }
 }
-__global__ void k_draft_metadata(DraftBatch batch, unsigned *tokens, unsigned *positions) {
+__global__ void k_draft_metadata(DsparkBatch batch, unsigned *tokens, unsigned *positions) {
     auto s = batch.slots[blockIdx.x];
     unsigned i = threadIdx.x;
     if (i >= s.count) return;
@@ -1040,7 +1578,7 @@ __global__ void k_draft_metadata(DraftBatch batch, unsigned *tokens, unsigned *p
     positions[s.base+i] = s.pos+i;
 }
 
-__global__ void k_draft_context(DraftBatch batch, const uint16_t *rings, unsigned stage,
+__global__ void k_draft_context(DsparkBatch batch, const uint16_t *rings, unsigned stage,
                                 const uint16_t *values, uint16_t *keys, int32_t *indices) {
     auto s = batch.slots[blockIdx.y];
     unsigned c = blockIdx.x, t = threadIdx.x, key = s.key(c);
@@ -1113,6 +1651,552 @@ __global__ void k_vision_rope(uint16_t *x, uint32_t n_h, uint32_t n_w, uint32_t 
     }
     (void)n_h;
 }
+__global__ void k_vision_rope_range(uint16_t *x, uint32_t row_off, uint32_t n_w) {
+    uint32_t tok = row_off + blockIdx.x, t = threadIdx.x;
+    uint32_t pair = t % 32u, h = t / 32u;
+    if (h >= 16u) return;
+    uint32_t ih = tok / n_w, iw = tok % n_w;
+    float pos = float(pair < 16u ? ih : iw);
+    float phase = pos * kVisionInv[pair % 16u];
+    float s, c;
+    sincosf(phase, &s, &c);
+    for (int part = 0; part < 2; ++part) {
+        uint16_t *p = x + size_t(tok) * 3072u + size_t(part) * 1024u + size_t(h) * 64u;
+        float a = expand(p[pair]), b = expand(p[pair + 32u]);
+        p[pair] = bf16(a * c - b * s);
+        p[pair + 32u] = bf16(b * c + a * s);
+    }
+}
+
+using VisionEight = uint16_t __attribute__((ext_vector_type(8)));
+
+// Workgroup release-acquire global fence for gfx11 WGP mode (two CUs share GL1
+// and LDS, not L0): drain all stores to GL1 before s_barrier, then invalidate L0
+// after s_barrier so no wave can read a stale pre-barrier L0 line.
+__device__ __forceinline__ void vision_sync_wg_global() {
+    __threadfence_block();
+    hm::sync_lds();
+    __threadfence_block();
+}
+
+// Exact bit-for-bit match to ops.hip:rms_body<true, false> for width == 1024, eps == 1e-6f.
+// Must be invoked with all threads in the workgroup reaching the sync_lds() barriers.
+__device__ __forceinline__ void vision_rms_pair_1024(const uint16_t *x, const uint16_t *w,
+                                                     uint16_t *y, uint32_t row0, uint32_t rows,
+                                                     uint32_t n_rows, float sums[2][4],
+                                                     unsigned *err) {
+    unsigned tid = threadIdx.x;
+    unsigned grp = tid >> 7;     // 0 or 1 (2 rows in parallel across 256 threads)
+    unsigned ltid = tid & 127u;  // 0..127 (4 waves of 32 lanes)
+    unsigned i = ltid * 8u;
+    for (unsigned r_loc = grp; r_loc < rows; r_loc += 2u) {
+        uint32_t r = row0 + r_loc;
+        bool live = r < n_rows;
+        VisionEight v{};
+        float ss = 0.f;
+        if (live) {
+            v = hm::load<VisionEight>(x + size_t(r) * 1024u + i);
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) {
+                float f = expand(v[j]);
+                ss = fmaf(f, f, ss);
+            }
+        }
+        ss = hm::sum_wave(ss);
+        if ((ltid & 31u) == 0u) sums[grp][ltid >> 5] = ss;
+        hm::sync_lds();
+        if (live) {
+            float sum = (sums[grp][0] + sums[grp][2]) + (sums[grp][1] + sums[grp][3]);
+            if (!isfinite(sum)) hm::reject(err);
+            float inv = rsqrtf(sum / 1024.f + 1e-6f);
+            VisionEight weights = hm::load<VisionEight>(w + i);
+            bool invalid = false;
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) {
+                v[j] = bf16(expand(v[j]) * inv * expand(weights[j]));
+                invalid |= (v[j] & 0x7f80u) == 0x7f80u;
+            }
+            if (invalid) hm::reject(err);
+            __builtin_memcpy(__builtin_assume_aligned(y + size_t(r) * 1024u + i, 16), &v, sizeof(v));
+        }
+        hm::sync_lds();
+    }
+}
+
+enum class VisionGemmEp : unsigned { BiasCast = 0, ResAdd = 1, BiasGelu = 2 };
+
+// Ascending K16 WMMA 64x128 tile (256 threads, double-buffered BK=32, 24 KiB LDS -> 10 w/SIMD)
+// matching dense.hip:prefill_tile's exact K16 accumulation order, with fused V1b epilogues.
+template <VisionGemmEp Ep>
+__global__ __launch_bounds__(256)
+void k_vision_gemm_64x128(const uint16_t *x, const uint16_t *w, const uint16_t *bias,
+                          uint16_t *out, uint32_t m, uint32_t n, uint32_t k, unsigned *err) {
+    using Halves = struct { VisionEight lo, hi; };
+    __shared__ VisionEight panels[2][4][64u + 128u];
+    auto tile = hm::swizzle(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, false);
+    unsigned t = threadIdx.x, l = t % 16u, half = (t / 16u) % 2u, wave = t / 32u;
+    unsigned row = tile.row * 64u, col = tile.col * 128u;
+    unsigned ar = (wave / 2u) * 16u, bc = (wave % 2u) * 64u + l;
+    unsigned strip = t % 4u, first = t / 4u;
+    float __attribute__((ext_vector_type(8))) acc[4]{};
+
+    VisionEight next_x{}, next_w0{}, next_w1{};
+    auto fetch = [&](size_t z) {
+        size_t off = z + size_t(strip) * 8u;
+        unsigned r = row + first;
+        next_x = (r < m) ? hm::load<VisionEight>(x + size_t(r) * k + off) : VisionEight{};
+        unsigned c0 = col + first, c1 = col + 64u + first;
+        next_w0 = (c0 < n) ? hm::load<VisionEight>(w + size_t(c0) * k + off) : VisionEight{};
+        next_w1 = (c1 < n) ? hm::load<VisionEight>(w + size_t(c1) * k + off) : VisionEight{};
+    };
+    auto stage = [&](unsigned slot) {
+        panels[slot][strip][hm::strip_row(first, strip)] = next_x;
+        panels[slot][strip][64u + hm::strip_row(first, strip)] = next_w0;
+        panels[slot][strip][64u + hm::strip_row(64u + first, strip)] = next_w1;
+    };
+    auto compute = [&](unsigned slot) {
+#pragma unroll
+        for (unsigned h = 0; h < 2u; ++h) {
+            unsigned s = 2u * h;
+            auto get = [&](unsigned r_idx) {
+                Halves v{panels[slot][s][r_idx], panels[slot][s + 1u][r_idx ^ 2u]};
+                return __builtin_bit_cast(hm::BfFragment, v);
+            };
+            hm::BfFragment a = get(hm::strip_row(ar + l, s));
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                hm::BfFragment b = get(64u + hm::strip_row(bc + 16u * j, s));
+                acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[j]);
+                if (j == 1u) asm volatile("" : "+v"(acc[j]) : : "memory");
+            }
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) asm volatile("" : "+v"(acc[j]) : : "memory");
+        }
+    };
+
+    fetch(0u);
+    for (size_t z = 0; z < k; z += 32u) {
+        unsigned slot = (z / 32u) & 1u;
+        stage(slot);
+        hm::sync_lds();
+        if (z + 32u < k) fetch(z + 32u);
+        compute(slot);
+    }
+
+    bool invalid = false;
+#pragma unroll
+    for (unsigned j = 0; j < 4u; ++j) {
+        unsigned c = col + bc + 16u * j;
+        if (c >= n) continue;
+        float bv = 0.f;
+        if constexpr (Ep == VisionGemmEp::BiasCast || Ep == VisionGemmEp::BiasGelu)
+            bv = expand(bias[c]);
+#pragma unroll
+        for (unsigned d = 0; d < 8u; ++d) {
+            unsigned r = row + ar + 2u * d + half;
+            if (r >= m) continue;
+            float v = acc[j][d];
+            invalid |= !isfinite(v);
+            size_t idx = size_t(r) * n + c;
+            uint16_t res = 0u;
+            if constexpr (Ep == VisionGemmEp::BiasCast) {
+                res = bf16(v + bv);
+            } else if constexpr (Ep == VisionGemmEp::ResAdd) {
+                uint16_t b = bf16(v);
+                res = bf16(expand(out[idx]) + expand(b));
+            } else {
+                float u = expand(bf16(v + bv));
+                res = bf16(0.5f * u * (1.f + erff(u * 0.7071067811865476f)));
+            }
+            invalid |= (res & 0x7f80u) == 0x7f80u;
+            out[idx] = res;
+        }
+    }
+    if (invalid) hm::reject(err);
+}
+
+// Fused norm1 + wqkv + bias + 2D-RoPE (1 dispatch/block).
+// Normalizes each row tile once into y (L1/L2 hot), precomputes the 32 RoPE
+// sin/cos pairs once per token (16x fewer sincosf calls), then sweeps all
+// 24 128-col tiles in exact K16 WMMA order with in-register 2D-RoPE epilogue.
+template <unsigned Rows>
+__global__ __launch_bounds__(256)
+void k_vision_norm_wqkv_rope(const uint16_t *x, const uint16_t *norm1, uint16_t *y,
+                             const uint16_t *wqkv_w, const uint16_t *wqkv_b, uint16_t *qkv,
+                             uint32_t n_rows, uint32_t n_w, unsigned *err) {
+    static_assert(Rows == 32u || Rows == 64u);
+    using Halves = struct { VisionEight lo, hi; };
+    __shared__ VisionEight panel[4][Rows + 128u];
+    __shared__ float sc_sin[Rows][32];
+    __shared__ float sc_cos[Rows][32];
+    __shared__ float rms_sums[2][4];
+
+    unsigned t = threadIdx.x, l = t % 16u, half = (t / 16u) % 2u, wave = t / 32u;
+    unsigned row = blockIdx.x * Rows;
+
+    // 1. Exact RMSNorm(x, norm1) -> y for this tile's rows.
+    vision_rms_pair_1024(x, norm1, y, row, Rows, n_rows, rms_sums, err);
+
+    // 2. Precompute the 32 RoPE phases once per token (shared by all 16 Q and 16 K heads).
+    for (unsigned idx = t; idx < Rows * 32u; idx += 256u) {
+        unsigned r_loc = idx >> 5, pair = idx & 31u;
+        uint32_t tok = row + r_loc;
+        if (tok < n_rows) {
+            uint32_t ih = tok / n_w, iw = tok % n_w;
+            float pos = float(pair < 16u ? ih : iw);
+            float s, c;
+            sincosf(pos * kVisionInv[pair & 15u], &s, &c);
+            sc_sin[r_loc][pair] = s;
+            sc_cos[r_loc][pair] = c;
+        }
+    }
+    vision_sync_wg_global();
+
+    unsigned strip = t % 4u, first = t / 4u;
+    constexpr unsigned kGroups = (Rows == 64u) ? 4u : 2u;
+    unsigned ar = (Rows == 64u) ? (wave / 2u) * 16u : (wave / 4u) * 16u;
+    unsigned head_sub = (Rows == 64u) ? (wave % 2u) * 64u : ((wave % 4u) / 2u) * 64u;
+    unsigned pair_sub = (Rows == 64u) ? 0u : ((wave % 4u) % 2u) * 16u;
+    bool invalid = false;
+
+    for (unsigned c_tile = 0; c_tile < 24u; ++c_tile) {
+        unsigned col = c_tile * 128u;
+        float __attribute__((ext_vector_type(8))) acc[kGroups]{};
+
+        VisionEight next_x{}, next_w0{}, next_w1{};
+        auto fetch = [&](size_t z) {
+            size_t off = z + size_t(strip) * 8u;
+            if (first < Rows) {
+                unsigned r = row + first;
+                next_x = (r < n_rows) ? hm::load<VisionEight>(y + size_t(r) * 1024u + off)
+                                      : VisionEight{};
+            }
+            next_w0 = hm::load<VisionEight>(wqkv_w + size_t(col + first) * 1024u + off);
+            next_w1 = hm::load<VisionEight>(wqkv_w + size_t(col + 64u + first) * 1024u + off);
+        };
+        auto stage = [&]() {
+            if (first < Rows) panel[strip][hm::strip_row(first, strip)] = next_x;
+            panel[strip][Rows + hm::strip_row(first, strip)] = next_w0;
+            panel[strip][Rows + hm::strip_row(64u + first, strip)] = next_w1;
+        };
+
+        fetch(0u);
+        for (size_t z = 0; z < 1024u; z += 32u) {
+            if (z || c_tile) hm::sync_lds();
+            stage();
+            hm::sync_lds();
+            if (z + 32u < 1024u) fetch(z + 32u);
+#pragma unroll
+            for (unsigned h = 0; h < 2u; ++h) {
+                unsigned s = 2u * h;
+                auto get = [&](unsigned r_idx) {
+                    Halves v{panel[s][r_idx], panel[s + 1u][r_idx ^ 2u]};
+                    return __builtin_bit_cast(hm::BfFragment, v);
+                };
+                hm::BfFragment a = get(hm::strip_row(ar + l, s));
+                if constexpr (Rows == 64u) {
+#pragma unroll
+                    for (unsigned j = 0; j < 4u; ++j) {
+                        hm::BfFragment b = get(Rows + hm::strip_row(head_sub + 16u * j + l, s));
+                        acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[j]);
+                        if (j == 1u) asm volatile("" : "+v"(acc[j]) : : "memory");
+                    }
+                } else {
+                    hm::BfFragment b0 = get(Rows + hm::strip_row(head_sub + pair_sub + l, s));
+                    hm::BfFragment b1 = get(Rows + hm::strip_row(head_sub + pair_sub + 32u + l, s));
+                    acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b0, acc[0]);
+                    acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b1, acc[1]);
+                }
+#pragma unroll
+                for (unsigned j = 0; j < kGroups; ++j) asm volatile("" : "+v"(acc[j]) : : "memory");
+            }
+        }
+
+        const bool is_qk = c_tile < 16u;
+        if constexpr (Rows == 64u) {
+            float b_lo[2] = {expand(wqkv_b[col + head_sub + l]),
+                             expand(wqkv_b[col + head_sub + 16u + l])};
+            float b_hi[2] = {expand(wqkv_b[col + head_sub + 32u + l]),
+                             expand(wqkv_b[col + head_sub + 48u + l])};
+#pragma unroll
+            for (unsigned p = 0; p < 2u; ++p) {
+                unsigned pair = p * 16u + l;
+                unsigned c_lo = col + head_sub + pair;
+                unsigned c_hi = c_lo + 32u;
+#pragma unroll
+                for (unsigned d = 0; d < 8u; ++d) {
+                    unsigned r_loc = ar + 2u * d + half;
+                    unsigned r = row + r_loc;
+                    if (r >= n_rows) continue;
+                    float va = acc[p][d], vb = acc[p + 2u][d];
+                    invalid |= !isfinite(va) || !isfinite(vb);
+                    uint16_t qa = bf16(va + b_lo[p]);
+                    uint16_t qb = bf16(vb + b_hi[p]);
+                    if (is_qk) {
+                        float fa = expand(qa), fb = expand(qb);
+                        float s = sc_sin[r_loc][pair], c = sc_cos[r_loc][pair];
+                        qa = bf16(fa * c - fb * s);
+                        qb = bf16(fb * c + fa * s);
+                    }
+                    invalid |= ((qa & 0x7f80u) == 0x7f80u) || ((qb & 0x7f80u) == 0x7f80u);
+                    qkv[size_t(r) * 3072u + c_lo] = qa;
+                    qkv[size_t(r) * 3072u + c_hi] = qb;
+                }
+            }
+        } else {
+            unsigned pair = pair_sub + l;
+            unsigned c_lo = col + head_sub + pair;
+            unsigned c_hi = c_lo + 32u;
+            float b_lo = expand(wqkv_b[c_lo]);
+            float b_hi = expand(wqkv_b[c_hi]);
+#pragma unroll
+            for (unsigned d = 0; d < 8u; ++d) {
+                unsigned r_loc = ar + 2u * d + half;
+                unsigned r = row + r_loc;
+                if (r >= n_rows) continue;
+                float va = acc[0][d], vb = acc[1][d];
+                invalid |= !isfinite(va) || !isfinite(vb);
+                uint16_t qa = bf16(va + b_lo);
+                uint16_t qb = bf16(vb + b_hi);
+                if (is_qk) {
+                    float fa = expand(qa), fb = expand(qb);
+                    float s = sc_sin[r_loc][pair], c = sc_cos[r_loc][pair];
+                    qa = bf16(fa * c - fb * s);
+                    qb = bf16(fb * c + fa * s);
+                }
+                invalid |= ((qa & 0x7f80u) == 0x7f80u) || ((qb & 0x7f80u) == 0x7f80u);
+                qkv[size_t(r) * 3072u + c_lo] = qa;
+                qkv[size_t(r) * 3072u + c_hi] = qb;
+            }
+        }
+    }
+    if (invalid) hm::reject(err);
+}
+
+// Fused wo + bias + residual_add + norm2 (1 dispatch/block).
+// Sweeps the 2.0 MiB MALL-resident wo_w across 8 128-col tiles in exact K16
+// WMMA order, writes x, fences L0->L1, and runs exact RMSNorm(x, norm2) -> y.
+template <unsigned Rows>
+__global__ __launch_bounds__(256)
+void k_vision_wo_res_norm(const uint16_t *attn, const uint16_t *wo_w, const uint16_t *wo_b,
+                          uint16_t *x, const uint16_t *norm2, uint16_t *y, uint32_t n_rows,
+                          unsigned *err) {
+    static_assert(Rows == 32u || Rows == 64u);
+    using Halves = struct { VisionEight lo, hi; };
+    __shared__ VisionEight panels[2][4][Rows + 128u];
+    __shared__ float rms_sums[2][4];
+
+    unsigned t = threadIdx.x, l = t % 16u, half = (t / 16u) % 2u, wave = t / 32u;
+    unsigned row = blockIdx.x * Rows;
+    unsigned strip = t % 4u, first = t / 4u;
+    constexpr unsigned kGroups = (Rows == 64u) ? 4u : 2u;
+    unsigned ar = (Rows == 64u) ? (wave / 2u) * 16u : (wave / 4u) * 16u;
+    unsigned bc = (Rows == 64u) ? (wave % 2u) * 64u + l : (wave % 4u) * 32u + l;
+    bool invalid = false;
+
+    for (unsigned c_tile = 0; c_tile < 8u; ++c_tile) {
+        unsigned col = c_tile * 128u;
+        float __attribute__((ext_vector_type(8))) acc[kGroups]{};
+
+        VisionEight next_x{}, next_w0{}, next_w1{};
+        auto fetch = [&](size_t z) {
+            size_t off = z + size_t(strip) * 8u;
+            if (first < Rows) {
+                unsigned r = row + first;
+                next_x = (r < n_rows) ? hm::load<VisionEight>(attn + size_t(r) * 1024u + off)
+                                      : VisionEight{};
+            }
+            next_w0 = hm::load<VisionEight>(wo_w + size_t(col + first) * 1024u + off);
+            next_w1 = hm::load<VisionEight>(wo_w + size_t(col + 64u + first) * 1024u + off);
+        };
+        auto stage = [&](unsigned slot) {
+            if (first < Rows) panels[slot][strip][hm::strip_row(first, strip)] = next_x;
+            panels[slot][strip][Rows + hm::strip_row(first, strip)] = next_w0;
+            panels[slot][strip][Rows + hm::strip_row(64u + first, strip)] = next_w1;
+        };
+
+        fetch(0u);
+        for (size_t z = 0; z < 1024u; z += 32u) {
+            unsigned slot = (z / 32u) & 1u;
+            stage(slot);
+            hm::sync_lds();
+            if (z + 32u < 1024u) fetch(z + 32u);
+#pragma unroll
+            for (unsigned h = 0; h < 2u; ++h) {
+                unsigned s = 2u * h;
+                auto get = [&](unsigned r_idx) {
+                    Halves v{panels[slot][s][r_idx], panels[slot][s + 1u][r_idx ^ 2u]};
+                    return __builtin_bit_cast(hm::BfFragment, v);
+                };
+                hm::BfFragment a = get(hm::strip_row(ar + l, s));
+#pragma unroll
+                for (unsigned j = 0; j < kGroups; ++j) {
+                    hm::BfFragment b = get(Rows + hm::strip_row(bc + 16u * j, s));
+                    acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[j]);
+                    if constexpr (kGroups == 4u)
+                        if (j == 1u) asm volatile("" : "+v"(acc[j]) : : "memory");
+                }
+#pragma unroll
+                for (unsigned j = 0; j < kGroups; ++j) asm volatile("" : "+v"(acc[j]) : : "memory");
+            }
+        }
+        hm::sync_lds();
+
+#pragma unroll
+        for (unsigned j = 0; j < kGroups; ++j) {
+            unsigned c = col + bc + 16u * j;
+            float bv = expand(wo_b[c]);
+#pragma unroll
+            for (unsigned d = 0; d < 8u; ++d) {
+                unsigned r = row + ar + 2u * d + half;
+                if (r >= n_rows) continue;
+                float v = acc[j][d];
+                invalid |= !isfinite(v);
+                size_t idx = size_t(r) * 1024u + c;
+                uint16_t proj = bf16(v + bv);
+                uint16_t xnew = bf16(expand(x[idx]) + expand(proj));
+                invalid |= (xnew & 0x7f80u) == 0x7f80u;
+                x[idx] = xnew;
+            }
+        }
+    }
+    if (invalid) hm::reject(err);
+
+    vision_sync_wg_global();
+    vision_rms_pair_1024(x, norm2, y, row, Rows, n_rows, rms_sums, err);
+}
+
+// Fused mlp_w1 + bf16_silu_mul (1 dispatch/block).
+// Each 64x64 output tile computes matching 64 gate columns [c..c+63] and 64 up
+// columns [2816+c..2816+c+63] in one pass over y (24 KiB LDS -> 10 w/SIMD),
+// eliminating 18.2 GB of f32+b16 intermediate DRAM traffic across 32 blocks.
+__global__ __launch_bounds__(256)
+void k_vision_mlp_w1_silu(const uint16_t *y, const uint16_t *mlp_w1, uint16_t *mid,
+                          uint32_t n_rows, unsigned *err) {
+    using Halves = struct { VisionEight lo, hi; };
+    __shared__ VisionEight panels[2][4][64u + 128u];
+    auto tile = hm::swizzle(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, false);
+    unsigned t = threadIdx.x, l = t % 16u, half = (t / 16u) % 2u, wave = t / 32u;
+    unsigned row = tile.row * 64u, col = tile.col * 64u;
+    unsigned ar = (wave / 2u) * 16u, sub = (wave % 2u) * 32u;
+    unsigned strip = t % 4u, first = t / 4u;
+    float __attribute__((ext_vector_type(8))) acc[4]{}; // [0,1] = gate, [2,3] = up
+
+    VisionEight next_y{}, next_wg{}, next_wu{};
+    auto fetch = [&](size_t z) {
+        size_t off = z + size_t(strip) * 8u;
+        unsigned r = row + first;
+        next_y = (r < n_rows) ? hm::load<VisionEight>(y + size_t(r) * 1024u + off) : VisionEight{};
+        next_wg = hm::load<VisionEight>(mlp_w1 + size_t(col + first) * 1024u + off);
+        next_wu = hm::load<VisionEight>(mlp_w1 + size_t(2816u + col + first) * 1024u + off);
+    };
+    auto stage = [&](unsigned slot) {
+        panels[slot][strip][hm::strip_row(first, strip)] = next_y;
+        panels[slot][strip][64u + hm::strip_row(first, strip)] = next_wg;
+        panels[slot][strip][64u + hm::strip_row(64u + first, strip)] = next_wu;
+    };
+
+    fetch(0u);
+    for (size_t z = 0; z < 1024u; z += 32u) {
+        unsigned slot = (z / 32u) & 1u;
+        stage(slot);
+        hm::sync_lds();
+        if (z + 32u < 1024u) fetch(z + 32u);
+#pragma unroll
+        for (unsigned h = 0; h < 2u; ++h) {
+            unsigned s = 2u * h;
+            auto get = [&](unsigned r_idx) {
+                Halves v{panels[slot][s][r_idx], panels[slot][s + 1u][r_idx ^ 2u]};
+                return __builtin_bit_cast(hm::BfFragment, v);
+            };
+            hm::BfFragment a = get(hm::strip_row(ar + l, s));
+            hm::BfFragment bg0 = get(64u + hm::strip_row(sub + l, s));
+            hm::BfFragment bg1 = get(64u + hm::strip_row(sub + 16u + l, s));
+            acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bg0, acc[0]);
+            acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bg1, acc[1]);
+            asm volatile("" : "+v"(acc[0]), "+v"(acc[1]) : : "memory");
+            hm::BfFragment bu0 = get(64u + hm::strip_row(64u + sub + l, s));
+            hm::BfFragment bu1 = get(64u + hm::strip_row(64u + sub + 16u + l, s));
+            acc[2] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bu0, acc[2]);
+            acc[3] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bu1, acc[3]);
+            asm volatile("" : "+v"(acc[2]), "+v"(acc[3]) : : "memory");
+        }
+    }
+
+    bool invalid = false;
+#pragma unroll
+    for (unsigned p = 0; p < 2u; ++p) {
+        unsigned c = col + sub + 16u * p + l;
+#pragma unroll
+        for (unsigned d = 0; d < 8u; ++d) {
+            unsigned r = row + ar + 2u * d + half;
+            if (r >= n_rows) continue;
+            float gv = acc[p][d], uv = acc[p + 2u][d];
+            invalid |= !isfinite(gv) || !isfinite(uv);
+            float g = expand(bf16(gv));
+            float u = expand(bf16(uv));
+            float s = expand(bf16(g / (1.f + expf(-g))));
+            uint16_t res = bf16(s * u);
+            invalid |= (res & 0x7f80u) == 0x7f80u;
+            mid[size_t(r) * 2816u + c] = res;
+        }
+    }
+    if (invalid) hm::reject(err);
+}
+
+// Fused final_norm + 3x3 aligner_grid (1 dispatch).
+// Every patch (ih, iw) belongs to exactly one 3x3 aligner cell; normalizes
+// each patch once in exact ops.hip:rms_body order and scatters directly to grid.
+__global__ __launch_bounds__(128)
+void k_vision_norm_grid(const uint16_t *x, const uint16_t *norm_w, uint16_t *grid,
+                        uint32_t n_h, uint32_t n_w, unsigned *err) {
+    __shared__ float sums[4];
+    uint32_t nllm_w = (n_w + 2u) / 3u;
+    uint32_t l = blockIdx.x;
+    uint32_t oh = l / nllm_w, ow = l % nllm_w;
+    uint16_t *dst = grid + size_t(l) * 9216u;
+    unsigned tid = threadIdx.x; // 0..127
+    unsigned c_base = tid * 8u;
+    VisionEight weights = hm::load<VisionEight>(norm_w + c_base);
+
+    for (uint32_t dy = 0; dy < 3u; ++dy) {
+        for (uint32_t dx = 0; dx < 3u; ++dx) {
+            uint32_t ih = oh * 3u + dy, iw = ow * 3u + dx;
+            bool in_bounds = (ih < n_h) && (iw < n_w);
+            VisionEight v{};
+            float ss = 0.f;
+            if (in_bounds) {
+                v = hm::load<VisionEight>(x + size_t(ih * n_w + iw) * 1024u + c_base);
+#pragma unroll
+                for (unsigned j = 0; j < 8u; ++j) {
+                    float f = expand(v[j]);
+                    ss = fmaf(f, f, ss);
+                }
+            }
+            ss = hm::sum_wave(ss);
+            if ((tid & 31u) == 0u) sums[tid >> 5] = ss;
+            hm::sync_lds();
+            if (in_bounds) {
+                float sum = (sums[0] + sums[2]) + (sums[1] + sums[3]);
+                if (!isfinite(sum)) hm::reject(err);
+                float inv = rsqrtf(sum / 1024.f + 1e-6f);
+                bool invalid = false;
+#pragma unroll
+                for (unsigned j = 0; j < 8u; ++j) {
+                    uint16_t b = bf16(expand(v[j]) * inv * expand(weights[j]));
+                    invalid |= (b & 0x7f80u) == 0x7f80u;
+                    dst[size_t(c_base + j) * 9u + dy * 3u + dx] = b;
+                }
+                if (invalid) hm::reject(err);
+            } else {
+#pragma unroll
+                for (unsigned j = 0; j < 8u; ++j)
+                    dst[size_t(c_base + j) * 9u + dy * 3u + dx] = 0u;
+            }
+            hm::sync_lds();
+        }
+    }
+}
 __global__ void k_vision_attn(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens,
                               uint32_t heads, uint32_t head_dim) {
     /* 16 heads x 16 lanes; each lane owns 4 of the 64 head dims; 4 queries per
@@ -1168,6 +2252,373 @@ __global__ void k_vision_attn(const uint16_t *qkv, uint16_t *out, uint32_t n_tok
         float inv = l[qi] > 0.f ? 1.f / l[qi] : 0.f;
         for (int d = 0; d < 4; ++d) op[d] = bf16(acc[qi][d] * inv);
     }
+}
+// One dword per lane. Rotate each row so columns occupy different LDS
+// banks and both half waves can read identical WMMA fragments by broadcast.
+__device__ inline unsigned vision_word(unsigned r, unsigned j) {
+    return 32*r+((r+j)&31);
+}
+__device__ inline void vision_tile(unsigned *tile, const uint16_t *qkv, unsigned base,
+                                   unsigned n, unsigned h) {
+    unsigned lane = threadIdx.x%32;
+#pragma unroll 1
+    for (unsigned r = threadIdx.x/32; r < 32; r += 4) {
+        unsigned j = vision_word(r,lane);
+        unsigned i = (base+r)*1536+512+h*32+lane;
+        auto *words = reinterpret_cast<const unsigned *>(qkv);
+        tile[j] = base+r < n ? words[i] : 0;
+        tile[1024+r*32+lane] = base+r < n ? words[i+512] : 0;
+    }
+}
+
+__global__ void k_vision_attn_tiled_strict(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens,
+                              uint32_t heads, uint32_t head_dim, unsigned *err) {
+    __shared__ unsigned tile[2][2048];
+    unsigned h = blockIdx.y, lane = threadIdx.x%16;
+    unsigned q0 = blockIdx.x*32+(threadIdx.x/16)*4;
+    float q[4][4], acc[4][4], m[4], l[4];
+#pragma unroll
+    for (int qi = 0; qi < 4; ++qi) {
+        uint32_t qt = q0 + qi;
+        if (qt < n_tokens) {
+            const uint16_t *qp = qkv + size_t(qt) * 3 * heads * head_dim + h * head_dim +
+                                 lane * 4;
+            for (int d = 0; d < 4; ++d) q[qi][d] = expand(qp[d]);
+        } else {
+            for (int d = 0; d < 4; ++d) q[qi][d] = 0.f;
+        }
+        m[qi] = -INFINITY;
+        l[qi] = 0.f;
+        for (int d = 0; d < 4; ++d) acc[qi][d] = 0.f;
+    }
+    const float scale = 0.125f;
+    vision_tile(tile[0],qkv,0,n_tokens,h);
+    hm::sync_lds();
+    for (unsigned base = 0; base < n_tokens; base += 32) {
+        unsigned slot = (base/32)%2;
+        if (base+32 < n_tokens) vision_tile(tile[slot^1],qkv,base+32,n_tokens,h);
+        for (unsigned k = 0; k < 32 && base+k < n_tokens; ++k) {
+            float kv[4], vv[4];
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                unsigned j = vision_word(k,lane*2+d/2);
+                kv[d] = expand(uint16_t(tile[slot][j] >> (16*(d%2))));
+                vv[d] = expand(uint16_t(tile[slot][1024+32*k+lane*2+d/2] >> (16*(d%2))));
+            }
+#pragma unroll
+            for (int qi = 0; qi < 4; ++qi) {
+                if (q0 + qi >= n_tokens) continue;
+                float dot = 0.f;
+                for (int d = 0; d < 4; ++d) dot += q[qi][d] * kv[d];
+                for (int o = 8; o; o >>= 1) dot += __shfl_xor(dot, o, 16);
+                float sc = dot * scale;
+                float nm = fmaxf(m[qi], sc);
+                float alpha = expf(m[qi] - nm);
+                float p = expf(sc - nm);
+                l[qi] = l[qi] * alpha + p;
+                for (int d = 0; d < 4; ++d) acc[qi][d] = acc[qi][d] * alpha + p * vv[d];
+                m[qi] = nm;
+            }
+        }
+        hm::sync_lds();
+    }
+#pragma unroll
+    for (int qi = 0; qi < 4; ++qi) {
+        uint32_t qt = q0 + qi;
+        if (qt >= n_tokens) continue;
+        uint16_t *op = out + size_t(qt) * heads * head_dim + h * head_dim + lane * 4;
+        bool invalid = !isfinite(l[qi]) || !isfinite(m[qi]);
+        float inv = l[qi] > 0.f ? 1.f / l[qi] : 0.f;
+        for (int d = 0; d < 4; ++d) {
+            float value = acc[qi][d]*inv;
+            invalid |= !isfinite(value);
+            op[d] = bf16(value);
+        }
+        if (invalid) atomicExch(err,unsigned(HM_INVALID_ARGUMENT));
+    }
+}
+
+template <unsigned Threads>
+__device__ __forceinline__ void vision_tile_linear(unsigned *tile, const uint16_t *qkv,
+                                                   unsigned base, unsigned n, unsigned h) {
+    constexpr unsigned waves = Threads / 32u;
+    unsigned lane = threadIdx.x % 32u;
+    auto *words = reinterpret_cast<const unsigned *>(qkv);
+#pragma unroll 1
+    for (unsigned r = threadIdx.x / 32u; r < 32u; r += waves) {
+        unsigned j = r * 32u + lane;
+        bool live = base + r < n;
+        size_t i = size_t(base + r) * 1536u + 512u + size_t(h) * 32u + lane;
+        tile[j] = live ? words[i] : 0u;
+        tile[1024u + j] = live ? words[i + 512u] : 0u;
+    }
+}
+
+// Exact native BF16 attention preserving per-key online softmax, 4-term lane
+// dot order, and descending XOR(8,4,2,1) reduction via Gray-coded DPP.
+// Packs 8 queries per 16-lane half-wave (Br=64 @ 128 thr, Br=128 @ 256 thr),
+// issues 1 expf() per key across all 8 queries via v_permlane16_b32 (zero
+// ds_bpermute_b32), and uses the uniform !rise fast path (exact under
+// amdhsa_float_denorm_mode_32 == 3).
+template <unsigned Threads>
+__global__ __launch_bounds__(Threads)
+void k_vision_attn_dpp_v2(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens,
+                          uint32_t head_off, uint32_t q_tile_off, unsigned *err) {
+#if defined(HM_VISION_DPP_PAIRED) && HM_VISION_DPP_PAIRED
+#ifdef __FAST_MATH__
+#error "Paired vision attention requires strict FP32 arithmetic"
+#endif
+#pragma clang fp contract(off)
+    // Qualification builds only. Keep the existing DPP opt-in and small grid.
+    constexpr bool paired = Threads == 256u;
+#else
+    constexpr bool paired = false;
+#endif
+    constexpr unsigned kHalfWaves = Threads / 16u;
+    constexpr unsigned kQPerHalf = 8u;
+    constexpr unsigned kBr = kHalfWaves * kQPerHalf;
+    alignas(8) __shared__ unsigned tile[2][2048];
+    unsigned h = head_off + blockIdx.y;
+    unsigned half_lane = threadIdx.x % 16u;
+    unsigned lane = vision_order::group(half_lane);
+    unsigned q0 = (q_tile_off + blockIdx.x) * kBr + (threadIdx.x / 16u) * kQPerHalf;
+    float q[kQPerHalf][4], acc[kQPerHalf][4], m[kQPerHalf], l[kQPerHalf];
+#pragma unroll
+    for (unsigned qi = 0; qi < kQPerHalf; ++qi) {
+        uint32_t qt = q0 + qi;
+        if (qt < n_tokens) {
+            const uint16_t *qp = qkv + size_t(qt) * 3072u + size_t(h) * 64u + lane * 4u;
+            uint64_t qw;
+            __builtin_memcpy(&qw, qp, sizeof(qw));
+            q[qi][0] = expand(uint16_t(qw));
+            q[qi][1] = expand(uint16_t(qw >> 16));
+            q[qi][2] = expand(uint16_t(qw >> 32));
+            q[qi][3] = expand(uint16_t(qw >> 48));
+        } else {
+#pragma unroll
+            for (int d = 0; d < 4; ++d) q[qi][d] = 0.f;
+        }
+        m[qi] = -INFINITY;
+        l[qi] = 0.f;
+#pragma unroll
+        for (int d = 0; d < 4; ++d) acc[qi][d] = 0.f;
+    }
+    vision_tile_linear<Threads>(tile[0], qkv, 0u, n_tokens, h);
+    hm::sync_lds();
+    unsigned qslot = half_lane & 7u;
+    for (unsigned base = 0; base < n_tokens; base += 32u) {
+        unsigned slot = (base / 32u) & 1u;
+        if (base + 32u < n_tokens) vision_tile_linear<Threads>(tile[slot ^ 1u], qkv, base + 32u, n_tokens, h);
+        unsigned limit = n_tokens - base < 32u ? n_tokens - base : 32u;
+        for (unsigned k = 0; k < limit; ++k) {
+            uint64_t kw, vw;
+            __builtin_memcpy(&kw, tile[slot] + 32u * k + lane * 2u, sizeof(kw));
+            __builtin_memcpy(&vw, tile[slot] + 1024u + 32u * k + lane * 2u, sizeof(vw));
+            float kv[4] = {
+                expand(uint16_t(kw)),
+                expand(uint16_t(kw >> 16)),
+                expand(uint16_t(kw >> 32)),
+                expand(uint16_t(kw >> 48)),
+            };
+            float vv[4] = {
+                expand(uint16_t(vw)),
+                expand(uint16_t(vw >> 16)),
+                expand(uint16_t(vw >> 32)),
+                expand(uint16_t(vw >> 48)),
+            };
+            // Padded queries hold zero Q and never store; keep all 16 lanes active for DPP.
+            float dots[kQPerHalf];
+#pragma unroll
+            for (unsigned qi = 0; qi < kQPerHalf; ++qi) {
+                float dot = 0.f;
+#pragma unroll
+                for (int d = 0; d < 4; ++d) dot += q[qi][d] * kv[d];
+                asm("v_add_f32_dpp %0, %1, %1 row_mirror" : "=v"(dot) : "v"(dot));
+                asm("v_add_f32_dpp %0, %1, %1 row_half_mirror" : "=v"(dot) : "v"(dot));
+                asm("v_add_f32_dpp %0, %1, %1 quad_perm:[3,2,1,0]" : "=v"(dot) : "v"(dot));
+                asm("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2]" : "=v"(dot) : "v"(dot));
+                dots[qi] = dot;
+            }
+            if constexpr (paired) {
+                // After the DPP tree every lane has the same eight scores.
+                // Pair i and i+8 within each half-wave. They track the same
+                // peak for query i and evaluate alpha and p in one exp issue.
+                float selected = dots[0];
+#pragma unroll
+                for (unsigned i = 1; i < kQPerHalf; ++i)
+                    if (qslot == i) selected = dots[i];
+                float score = selected * 0.125f;
+                float peak = fmaxf(m[0], score);
+                float arg = (half_lane < 8u ? m[0] : score) - peak;
+                m[0] = peak;
+                unsigned factors = bits(expf(arg));
+                auto permute = [&](unsigned sel) {
+                    return real(__builtin_amdgcn_permlane16(0u, factors, sel, sel, false, true));
+                };
+                // Selectors use one nibble per destination. Both halves
+                // maintain the strict denominator in ascending key order.
+                l[0] = l[0] * permute(0x76543210u) + permute(0xfedcba98u);
+#pragma unroll
+                for (unsigned qi = 0; qi < kQPerHalf; ++qi) {
+                    float alpha = permute(0x11111111u * qi);
+                    float p = permute(0x11111111u * (qi + 8u));
+#pragma unroll
+                    for (int d = 0; d < 4; ++d)
+                        acc[qi][d] = acc[qi][d] * alpha + p * vv[d];
+                }
+                continue;
+            }
+            vision_order::SoftmaxStep st[kQPerHalf];
+#pragma unroll
+            for (unsigned qi = 0; qi < kQPerHalf; ++qi) st[qi] = vision_order::prepare(m[qi], dots[qi]);
+            float packed_arg = (qslot < 4u)
+                ? ((qslot < 2u) ? (qslot == 0u ? st[0].arg : st[1].arg)
+                                : (qslot == 2u ? st[2].arg : st[3].arg))
+                : ((qslot < 6u) ? (qslot == 4u ? st[4].arg : st[5].arg)
+                                : (qslot == 6u ? st[6].arg : st[7].arg));
+            unsigned packed_fac = bits(expf(packed_arg));
+#pragma unroll
+            for (unsigned qi = 0; qi < kQPerHalf; ++qi) {
+                unsigned sel = 0x11111111u * qi;
+                float fac = real(__builtin_amdgcn_permlane16(0u, packed_fac, sel, sel, false, true));
+                if (__builtin_expect(!st[qi].rise, 1)) {
+                    l[qi] = l[qi] + fac;
+#pragma unroll
+                    for (int d = 0; d < 4; ++d) acc[qi][d] = acc[qi][d] + fac * vv[d];
+                } else {
+                    float p_val = st[qi].rise_nonfinite ? (m[qi] - m[qi]) : 1.f;
+                    l[qi] = l[qi] * fac + p_val;
+#pragma unroll
+                    for (int d = 0; d < 4; ++d) acc[qi][d] = acc[qi][d] * fac + p_val * vv[d];
+                }
+            }
+        }
+        hm::sync_lds();
+    }
+    if constexpr (paired) {
+        // Broadcast before the query tail mask so every source lane is live.
+        unsigned sums = bits(l[0]), peaks = bits(m[0]);
+#pragma unroll
+        for (unsigned qi = 0; qi < kQPerHalf; ++qi) {
+            unsigned sel = 0x11111111u * qi;
+            l[qi] = real(__builtin_amdgcn_permlane16(0u, sums, sel, sel, false, true));
+            m[qi] = real(__builtin_amdgcn_permlane16(0u, peaks, sel, sel, false, true));
+        }
+    }
+#pragma unroll
+    for (unsigned qi = 0; qi < kQPerHalf; ++qi) {
+        uint32_t qt = q0 + qi;
+        if (qt >= n_tokens) continue;
+        uint16_t *op = out + size_t(qt) * 1024u + size_t(h) * 64u + lane * 4u;
+        bool invalid = !isfinite(l[qi]) || !isfinite(m[qi]);
+        float inv = l[qi] > 0.f ? 1.f / l[qi] : 0.f;
+        uint16_t res[4];
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            float value = acc[qi][d] * inv;
+            invalid |= !isfinite(value);
+            res[d] = bf16(value);
+        }
+        uint64_t ow = uint64_t(res[0]) | (uint64_t(res[1]) << 16) |
+                      (uint64_t(res[2]) << 32) | (uint64_t(res[3]) << 48);
+        __builtin_memcpy(op, &ow, sizeof(ow));
+        if (invalid) atomicExch(err, unsigned(HM_INVALID_ARGUMENT));
+    }
+}
+
+using VisionAcc = float __attribute__((ext_vector_type(8)));
+using VisionWords = unsigned __attribute__((ext_vector_type(8)));
+
+__device__ inline hm::BfFragment vision_fragment(const unsigned *tile, unsigned r, unsigned panel) {
+    asm volatile("" : "+v"(r));
+    VisionWords a;
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) a[i] = tile[vision_word(r,panel*8+i)];
+    return __builtin_bit_cast(hm::BfFragment,a);
+}
+
+// K Q^T leaves even/odd keys of each query in opposite half waves.
+// The same layout in V^T P yields even/odd output channels.
+__global__ __launch_bounds__(128)
+void k_vision_attn_wmma(const uint16_t *qkv, uint16_t *out, unsigned n, unsigned *err) {
+    __shared__ unsigned tile[2][2048];
+    unsigned wave = threadIdx.x/32, lane = threadIdx.x%32, l = lane%16, f = lane/16;
+    unsigned head = blockIdx.y, first = blockIdx.x*64, query = first+wave*16+l;
+    for (unsigned r = wave; r < 64; r += 4)
+        tile[0][vision_word(r,lane)] = first+r < n ?
+            reinterpret_cast<const unsigned *>(qkv)[(first+r)*1536+head*32+lane] : 0;
+    hm::sync_lds();
+    VisionAcc acc[4]{};
+    float peak = -INFINITY, denom = 0;
+    for (unsigned base = 0; base < n; base += 32) {
+        constexpr unsigned slot = 1;
+        vision_tile(tile[slot],qkv,base,n,head);
+        hm::sync_lds();
+        VisionAcc scores[2]{};
+        float high = peak;
+#pragma unroll
+        for (unsigned g = 0; g < 2; ++g) {
+#pragma unroll
+            for (unsigned z = 0; z < 4; ++z) {
+                scores[g] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                    vision_fragment(tile[slot],16*g+l,z),vision_fragment(tile[0],wave*16+l,z),scores[g]);
+                asm volatile("" : "+v"(scores[g]) : : "memory");
+            }
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                scores[g][i] = base+16*g+2*i+f < n ? scores[g][i]*0.125f : -INFINITY;
+                high = fmaxf(high,scores[g][i]);
+            }
+        }
+        high = fmaxf(high,__shfl_xor(high,16));
+        float alpha = exp2f((peak-high)*0x1.715476p+0f);
+        peak = high;
+#pragma unroll
+        for (unsigned c = 0; c < 4; ++c) acc[c] *= alpha;
+        float sum = 0;
+#pragma unroll
+        for (unsigned g = 0; g < 2; ++g) {
+            VisionWords packed;
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                float prob = exp2f((scores[g][i]-high)*0x1.715476p+0f);
+                sum += prob;
+                unsigned p = unsigned(bf16(prob)) << (16*f);
+                packed[i] = p | __shfl_xor(p,16);
+            }
+#pragma unroll
+            for (unsigned c = 0; c < 4; ++c) {
+                hm::BfFragment v;
+                unsigned col = c*8+l/2;
+                asm volatile("" : "+v"(col));
+#pragma unroll
+                for (unsigned j = 0; j < 16; ++j)
+                    v[j] = short(tile[slot][1024+32*(g*16+j)+col] >> (16*(l%2)));
+                acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                    v,__builtin_bit_cast(hm::BfFragment,packed),acc[c]);
+                asm volatile("" : "+v"(acc[c]) : : "memory");
+            }
+        }
+        denom = denom*alpha + (sum+__shfl_xor(sum,16));
+        hm::sync_lds();
+    }
+    float inv = 1.f/denom;
+    bool invalid = !isfinite(denom) || !isfinite(peak);
+#pragma unroll
+    for (unsigned c = 0; c < 4; ++c) {
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            float x = acc[c][i]*inv;
+            invalid |= !isfinite(x);
+            unsigned word = unsigned(bf16(x)) << (f*16);
+            word |= __shfl_xor(word,16);
+            if (!f) tile[0][vision_word(wave*16+l,c*8+i)] = word;
+        }
+    }
+    if (invalid && query < n) atomicExch(err,unsigned(HM_INVALID_ARGUMENT));
+    hm::sync_lds();
+    for (unsigned r = wave; r < 64 && first+r < n; r += 4)
+        reinterpret_cast<unsigned *>(out)[(first+r)*512+head*32+lane] = tile[0][vision_word(r,lane)];
 }
 __global__ void k_vision_silu(const uint16_t *w1, uint16_t *y, uint32_t inter) {
     uint32_t r = blockIdx.x;
@@ -1249,6 +2700,152 @@ __global__ void k_bias_gelu(const float *x, const uint16_t *bias, uint16_t *y, u
         y[size_t(r) * cols + c] = bf16(0.5f * v * (1.f + erff(v * 0.7071067811865476f)));
     }
 }
+// DFly's single-sequence projections use four independent FMA chains per
+// lane. Keep that traversal across a batch, including indexed shortlist rows.
+// Native large-M WMMA has a different accumulation tree.
+template<unsigned Rows, bool Packed>
+__global__ void k_dense_rows(const hm::ZipStrip *x, const uint16_t *raw, hm_zip3 packed,
+        const unsigned *ids, unsigned count, unsigned m, unsigned n, unsigned k, void *out,
+        hm_dtype_t type, unsigned *err) {
+    unsigned lane = threadIdx.x%32, col = blockIdx.x*4+threadIdx.x/32;
+    if (col >= count) return;
+    unsigned first = blockIdx.y*Rows;
+    unsigned row = ids ? ids[first*count+col] : col;
+    if (row >= n) return hm::reject(err,HM_INVALID_ARGUMENT);
+    float sums[Rows][4]{};
+    for (unsigned j = lane*8; j < k; j += 256) {
+        size_t w = size_t(row)*k+j;
+        hm::ZipStrip v;
+        if constexpr (Packed) v = hm::unzip8(packed,hm::zip_block(packed,w/32),w);
+        else __builtin_memcpy(&v,raw+w,sizeof(v));
+#pragma unroll
+        for (unsigned r = 0; r < Rows; ++r) {
+            if (first+r < m) hm::dense_accumulate(sums[r],v,x[((first+r)*k+j)/8]);
+        }
+    }
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) {
+        if (first+r >= m) break;
+        float value = hm::sum_wave(hm::dense_sum(sums[r]));
+        if (!lane) hm::store(out,type,size_t(first+r)*count+col,value,err);
+    }
+}
+
+#if HM_TIER1_EAGER_FUSIONS
+/* F6: Fused head GEMV + local argmax for all-greedy M<=16 decode.
+ * Preserves the exact 4-chain dense_accumulate + dense_sum + sum_wave order of
+ * dense.hip and the exact tie-breaking / NaN / kPickError rules of k_logits_argmax.
+ * Uses 192 B inside the idle, self-resetting 256-byte hc_counters buffer. */
+template <unsigned Rows, bool Packed>
+__global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, hm_zip3 packed,
+                                   unsigned m, unsigned n_local, unsigned k, unsigned col_off,
+                                   uint32_t *tokens, float *vals, uint64_t *best_keys,
+                                   uint32_t *done_counts, uint32_t *err) {
+    const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned first = blockIdx.y * Rows;
+    const unsigned col = blockIdx.x * 4 + wave;
+    __shared__ float sh_v[Rows][4];
+    __shared__ uint32_t sh_id[Rows][4];
+
+    if (col < n_local) {
+        float sums[Rows][4]{};
+        for (unsigned j = lane * 8; j < k; j += 256) {
+            const size_t w = size_t(col) * k + j;
+            hm::ZipStrip v;
+            if constexpr (Packed) v = hm::unzip8(packed, hm::zip_block(packed, w / 32), w);
+            else __builtin_memcpy(&v, raw + w, sizeof(v));
+#pragma unroll
+            for (unsigned r = 0; r < Rows; ++r) {
+                if (first + r < m) hm::dense_accumulate(sums[r], v, x[((first + r) * k + j) / 8]);
+            }
+        }
+#pragma unroll
+        for (unsigned r = 0; r < Rows; ++r) {
+            if (first + r >= m) break;
+            const float value = hm::sum_wave(hm::dense_sum(sums[r]));
+            if (!lane) {
+                if (!isfinite(value)) hm::reject(err);
+                sh_v[r][wave] = value;
+                sh_id[r][wave] = col;
+            }
+        }
+    } else if (!lane) {
+#pragma unroll
+        for (unsigned r = 0; r < Rows; ++r) {
+            sh_v[r][wave] = -INFINITY;
+            sh_id[r][wave] = UINT32_MAX;
+        }
+    }
+    hm::sync_lds();
+
+    const unsigned r = threadIdx.x;
+    if (r >= Rows || first + r >= m) return;
+    float bv = -INFINITY;
+    uint32_t bt = UINT32_MAX;
+#pragma unroll
+    for (unsigned w = 0; w < 4; ++w) {
+        const float v = sh_v[r][w];
+        const uint32_t id = sh_id[r][w];
+        if (id == UINT32_MAX || isnan(v)) continue;
+        if (bt == UINT32_MAX || v > bv || (v == bv && id < bt)) {
+            bv = v;
+            bt = id;
+        }
+    }
+    const unsigned row_idx = first + r;
+    if (bt != UINT32_MAX) {
+        const uint64_t key = shortlist_key(bv, bt);
+        atomicMax(reinterpret_cast<unsigned long long *>(best_keys + row_idx),
+                  static_cast<unsigned long long>(key));
+    }
+    __threadfence();
+    if (__hip_atomic_fetch_add(done_counts + row_idx, 1u, __ATOMIC_ACQ_REL,
+                               __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1u) {
+        const uint64_t best = __hip_atomic_load(best_keys + row_idx, __ATOMIC_ACQUIRE,
+                                                __HIP_MEMORY_SCOPE_AGENT);
+        best_keys[row_idx] = 0ULL;
+        done_counts[row_idx] = 0u;
+        uint32_t tok = UINT32_MAX;
+        float val = -INFINITY;
+        decode_shortlist_key(best, col_off, tok, val);
+        const uint32_t dev_err = __hip_atomic_load(err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        tokens[row_idx] = (!row_idx && dev_err) ? kPickError : tok;
+        vals[row_idx] = val;
+    }
+}
+#endif
+
+__global__ void k_dfly_prepare(DflyBatch batch, unsigned *tokens, unsigned *positions) {
+    unsigned seq = blockIdx.x, depth = threadIdx.x;
+    if (depth >= kDflyRows) return;
+    unsigned r = seq*kDflyRows+depth;
+    tokens[r] = depth ? kNoiseToken : batch.slots[seq].anchor;
+    unsigned pos = batch.slots[seq].pos+depth;
+    positions[r] = pos;
+    positions[(kDflyRows+depth)*batch.size+seq] = pos;
+}
+
+__global__ void k_dfly_anchors(DflyBatch batch, uint16_t *x, const uint16_t *embed_norm,
+        const uint16_t *enorm, const uint16_t *hnorm, uint16_t *pairs) {
+    unsigned b = blockIdx.x, part = blockIdx.y;
+    auto *dst = part ? pairs+(2*b+part-1)*kHidden : x+(batch.size*kDflyRows+b)*kHidden;
+    if (part && !batch.slots[b].previous) {
+        for (unsigned d = threadIdx.x; d < kHidden; d += 256) dst[d] = 0;
+        return;
+    }
+    auto *src = part == 2 ? batch.slots[b].previous : x+b*kDflyRows*kHidden;
+    auto *w = part == 2 ? hnorm : part ? enorm : embed_norm;
+    __shared__ float sums[8];
+    float ss = 0;
+    for (unsigned d = threadIdx.x; d < kHidden; d += 256) {
+        float a = expand(src[d]);
+        ss = fmaf(a,a,ss);
+    }
+    float inv = rsqrtf(block_sum(ss,sums)/kHidden+1e-20f);
+    for (unsigned d = threadIdx.x; d < kHidden; d += 256)
+        dst[d] = dfly_norm_value(src[d],inv,w[d]);
+}
+
 __global__ void k_dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out) {
     __shared__ float sums[8];
     x += blockIdx.x * kHidden;
@@ -1288,9 +2885,18 @@ __global__ void k_dfly_pre_norm(const uint16_t *x, const float *pre, const uint1
     }
 }
 
-__global__ void k_dfly_fuse(uint16_t *x, const uint16_t *gate, const uint16_t *y) {
-    unsigned i = blockIdx.x * 256 + threadIdx.x;
-    x[i] = bf16(expand(x[i]) + expand(bf16(expand(gate[i])*expand(y[i]))));
+__global__ void k_dfly_fuse(DflyBatch batch, uint16_t *x, const uint16_t *gate, const uint16_t *y) {
+    unsigned b = blockIdx.y, i = blockIdx.x*256+threadIdx.x;
+    if (!batch.slots[b].previous) return;
+    x += b*kDflyRows*kHidden;
+    x[i] = bf16(expand(x[i])+expand(bf16(expand(gate[i])*expand(y[b*kHidden+i]))));
+}
+
+__global__ void k_dfly_combine(const uint16_t *x, const uint16_t *result, uint16_t *out,
+                               unsigned slot) {
+    unsigned b = blockIdx.y, i = blockIdx.x*256+threadIdx.x, dst = b*kHidden+i;
+    auto delta = bf16(expand(result[dst])+expand(result[gridDim.y*kHidden+dst]));
+    out[dst] = bf16(expand(x[(b*kDflyRows+slot)*kHidden+i])+expand(delta));
 }
 
 constexpr unsigned context_rows = kIndexTopK + kWindow;
@@ -1307,15 +2913,21 @@ __global__ void k_dfly_global_kv_store(uint16_t *pool, unsigned cap, const unsig
 }
 
 // Global picks and the window are distinct records even at identical positions.
-__global__ void k_dfly_context(const int32_t *picks, const uint16_t *ring, const uint8_t *pages,
-                               const uint32_t *table, uint32_t page_count, uint32_t pos,
+__global__ void k_dfly_context(DflyBatch batch, unsigned stage, const uint16_t *windows,
+                               const uint8_t *pages, const uint32_t *tables, uint32_t page_count,
                                const uint16_t *side, unsigned cap, const uint16_t *local,
                                uint16_t *kv, int32_t *idx, uint32_t *err) {
-    unsigned r = blockIdx.x, lane = threadIdx.x;
-    uint16_t *dst = kv + r * kHeadDim;
+    unsigned b = blockIdx.y, r = blockIdx.x, lane = threadIdx.x;
+    const auto &s = batch.slots[b];
+    auto *ring = windows+(size_t(s.slot)*3+stage)*kWindow*kHeadDim;
+    auto *table = tables+size_t(s.slot)*kPageTableStride;
+    unsigned pos = s.picks ? s.pos : 0;
+    local += b*kDflyRows*kHeadDim;
+    idx += b*kDflyRows*draft_width;
+    uint16_t *dst = kv + (b*draft_width+r)*kHeadDim;
     bool valid = true;
     if (r < kIndexTopK) {
-        int32_t t = pos ? picks[r] : -1;
+        int32_t t = pos ? s.picks[stage*kIndexTopK+r] : -1;
         valid = t >= 0 && unsigned(t) < pos;
         if (valid) {
             unsigned page = table[t / kWindow];
@@ -1328,7 +2940,7 @@ __global__ void k_dfly_context(const int32_t *picks, const uint16_t *ring, const
             } else {
                 auto *record = pages + size_t(page)*HM_KV_PAGE_BYTES +
                                (64*HM_SOURCE_20 + t % kWindow)*HM_LATENT_BYTES;
-                unpack_latent_row(record, dst, lane);
+                unpack_latent_row(record,dst,lane,err);
             }
         } else if (t != -1 && !lane) atomicExch(err, uint32_t(HM_INVALID_ARGUMENT));
     } else if (r < context_rows) {
@@ -1375,8 +2987,15 @@ template<bool Hidden>
 __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *partial,
                                unsigned slot, unsigned *err) {
     unsigned out = blockIdx.x*4 + threadIdx.x/32, lane = threadIdx.x%32;
-    unsigned row = out;
+    unsigned row = out, b = blockIdx.y;
+    p.kv.output += b*kKVDim;
+    p.query.output += b*kQLora;
+    p.gate.output += b*2*p.intermediate;
+    p.up.output += b*2*p.intermediate;
+    p.block.output += b*(p.width-kKVDim-kQLora-2*p.intermediate);
     Projection w = p.select(row);
+    partial += b*kDflyRows*p.width*32;
+    input += b*(Hidden ? kDflyRows : 1)*(kHidden/8);
     constexpr unsigned rows = Hidden ? kDflyRows : 1;
     float acc[rows][4]{};
     if constexpr (!Hidden) {
@@ -1408,9 +3027,13 @@ __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *par
 // instead uses a separate, causal distribution over the corrected prefix.
 template<bool Correct>
 __global__ void k_dfly_scores(const uint16_t *query, const uint16_t *context, const int32_t *idx,
-                               const uint16_t *keys, const float *rel, unsigned slot, float *scores) {
-    unsigned h = blockIdx.y, t = threadIdx.x, lane = t%32;
-    scores += h*draft_width;
+                               const uint16_t *keys, const float *rel, unsigned slot, float *scores,
+                               unsigned sequences) {
+    unsigned b = blockIdx.z, h = blockIdx.y, t = threadIdx.x, lane = t%32;
+    context += b*draft_width*kHeadDim;
+    idx += b*kDflyRows*draft_width;
+    query += b*gridDim.y*kHeadDim;
+    scores += (b*gridDim.y+h)*draft_width;
     float q[kHeadDim/32];
 #pragma unroll
     for (unsigned i = 0; i < kHeadDim/32; ++i) q[i] = expand(query[h*kHeadDim+lane+i*32]);
@@ -1419,7 +3042,7 @@ __global__ void k_dfly_scores(const uint16_t *query, const uint16_t *context, co
         bool valid = block ? r - context_rows <= slot : idx[r] >= 0;
         float dot = 0;
         if (valid) {
-            auto *k = block ? keys + (r-context_rows)*kHeadDim : context + r*kHeadDim;
+            auto *k = block ? keys + ((r-context_rows)*sequences+b)*kHeadDim : context + r*kHeadDim;
 #pragma unroll
             for (unsigned i = 0; i < kHeadDim/32; ++i) dot = fmaf(q[i], expand(k[lane+i*32]), dot);
             dot = hm::sum_wave(dot);
@@ -1435,7 +3058,7 @@ __global__ void k_dfly_normalize(float *weights, const float *sink, const float 
                                   unsigned slot, unsigned heads) {
     __shared__ float scores[draft_width], sums[8], peak[2], denom[2];
     unsigned h = blockIdx.x, t = threadIdx.x, lane = t%32;
-    weights += h*draft_width;
+    weights += (blockIdx.y*gridDim.x+h)*draft_width;
     for (unsigned r = t; r < draft_width; r += 256) scores[r] = weights[r];
     __syncthreads();
     constexpr unsigned length = Correct ? context_rows : draft_width;
@@ -1479,10 +3102,14 @@ __global__ void k_dfly_normalize(float *weights, const float *sink, const float 
 template<bool Correct>
 __global__ void k_dfly_correction(uint16_t *query, const uint16_t *context, const int32_t *idx,
                                   const uint16_t *keys, const uint16_t *gate, const float *scores,
-                                  const float *bias, unsigned slot, unsigned pos, unsigned heads) {
-    unsigned h = blockIdx.y, t = blockIdx.x*blockDim.x+threadIdx.x;
-    uint16_t *row = query + h*kHeadDim;
-    scores += h*draft_width;
+                                  const float *bias, unsigned slot, unsigned pos, unsigned heads,
+                                  const unsigned *positions, unsigned sequences) {
+    unsigned b = blockIdx.z, h = blockIdx.y, t = blockIdx.x*blockDim.x+threadIdx.x;
+    if (positions) pos = positions[b*kDflyRows]+slot;
+    context += b*draft_width*kHeadDim;
+    idx += b*kDflyRows*draft_width;
+    uint16_t *row = query + (b*gridDim.y+h)*kHeadDim;
+    scores += (b*gridDim.y+h)*draft_width;
     constexpr unsigned length = Correct ? context_rows : draft_width;
     float c0 = 0, c1 = 0;
     for (unsigned r = 0; r < length; ++r) {
@@ -1497,11 +3124,11 @@ __global__ void k_dfly_correction(uint16_t *query, const uint16_t *context, cons
         float p0 = 0, p1 = 0;
         for (unsigned r = 0; r <= slot; ++r) {
             float a = scores[context_rows+r];
-            const auto *v = keys + r*kHeadDim + 2*t;
+            const auto *v = keys + (r*sequences+b)*kHeadDim + 2*t;
             p0 = fmaf(a, expand(v[0]), p0);
             p1 = fmaf(a, expand(v[1]), p1);
         }
-        float g = tanhf(expand(gate[h]) + bias[h*16 + slot]);
+        float g = tanhf(expand(gate[b*heads+h]) + bias[h*16 + slot]);
         x = expand(bf16(x + g*p0));
         y = expand(bf16(y + g*p1));
     } else {
@@ -1564,6 +3191,11 @@ bool signal_seq(void *stream, uint64_t *flag, uint64_t seq) {
     return hipGetLastError() == hipSuccess;
 }
 
+bool wait_flag(void *stream, const uint64_t *flag, uint64_t seq, uint32_t *device_error) {
+    k_wait_flag<<<1,1,0,static_cast<hipStream_t>(stream)>>>(flag,seq,device_error);
+    return hipGetLastError() == hipSuccess;
+}
+
 void set_ctx(void *stream, uint32_t *device_error) {
     g_stream = static_cast<hipStream_t>(stream);
     g_err = device_error;
@@ -1572,11 +3204,44 @@ void set_ctx(void *stream, uint32_t *device_error) {
 void dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t rows) {
     k_dfly_norm<<<rows, 256, 0, g_stream>>>(x, w, out);
 }
-void dfly_fuse(uint16_t *anchor, const uint16_t *gate, const uint16_t *projection) {
-    k_dfly_fuse<<<kHidden/256, 256, 0, g_stream>>>(anchor, gate, projection);
+hm_engine_status_t dense_rows(const TensorRef &w, const uint16_t *x, unsigned rows, void *out,
+                              hm_dtype_t dtype, const unsigned *ids, unsigned count) {
+    if (!rows || !w.rows || !w.cols || w.cols%32 || !w.ptr || !out || !x || (ids && !count))
+        return HM_ENGINE_E_INVALID;
+    if (!ids) count = w.rows;
+    auto launch = [&]<unsigned Rows, bool Packed>() {
+        dim3 grid((count+3)/4,(rows+Rows-1)/Rows);
+        k_dense_rows<Rows,Packed><<<grid,128,0,g_stream>>>(reinterpret_cast<const hm::ZipStrip *>(x),
+            reinterpret_cast<const uint16_t *>(w.ptr),w.zip3,ids,count,rows,w.rows,w.cols,out,dtype,g_err);
+    };
+    if (ids) {
+        if (w.is_zip3) launch.template operator()<1,true>();
+        else launch.template operator()<1,false>();
+    } else {
+        if (w.is_zip3) launch.template operator()<8,true>();
+        else launch.template operator()<8,false>();
+    }
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 }
-void dfly_pre_norm(const uint16_t *x, const float *pre, const uint16_t *weight, uint16_t *out) {
-    k_dfly_pre_norm<<<kDflyRows, 256, 0, g_stream>>>(x, pre, weight, out);
+void dfly_prepare(Engine &e, const DflyBatch &batch) {
+    k_dfly_prepare<<<batch.size,32,0,g_stream>>>(batch,e.group_start_dev,e.group_last_dev);
+}
+void dfly_anchors(Engine &e, const DflyBatch &batch) {
+    auto &w = *e.w.dfly;
+    k_dfly_anchors<<<dim3(batch.size,3),256,0,g_stream>>>(batch,e.x_norm,
+        reinterpret_cast<const uint16_t *>(w.embed_norm.ptr),reinterpret_cast<const uint16_t *>(w.enorm.ptr),
+        reinterpret_cast<const uint16_t *>(w.hnorm.ptr),e.ffn_out_x);
+}
+void dfly_fuse(Engine &e, const DflyBatch &batch, const uint16_t *projection) {
+    k_dfly_fuse<<<dim3(kHidden/256,batch.size),256,0,g_stream>>>(batch,e.x_norm,
+        reinterpret_cast<const uint16_t *>(e.w.dfly->gate.ptr),projection);
+}
+void dfly_combine(Engine &e, const uint16_t *result, unsigned live, unsigned slot) {
+    k_dfly_combine<<<dim3(kHidden/256,live),256,0,g_stream>>>(e.x_norm,result,e.ffn_out_x,slot);
+}
+void dfly_pre_norm(const uint16_t *x, const float *pre, const uint16_t *weight, uint16_t *out,
+                   unsigned rows) {
+    k_dfly_pre_norm<<<rows,256,0,g_stream>>>(x,pre,weight,out);
 }
 void dfly_global_kv_store(Engine &e, uint32_t slot, uint32_t rows, bool decode) {
     auto *table = decode ? e.seq_page_table_tmp : e.page_table_dev + size_t(slot)*kPageTableStride;
@@ -1584,13 +3249,19 @@ void dfly_global_kv_store(Engine &e, uint32_t slot, uint32_t rows, bool decode) 
         table, e.group_last_dev, e.comp_latent);
 }
 void dfly_context(Engine &e, const SeqState &s, uint32_t stage, uint32_t pos) {
-    const auto *ring = e.dfly_window + (size_t(s.slot)*3+stage)*kWindow*kHeadDim;
-    k_dfly_context<<<draft_width, 256, 0, g_stream>>>(
-        s.dfly_prev_topk + stage*kIndexTopK, ring, e.kv_pages,
-        e.page_table_dev + size_t(s.slot)*kPageTableStride, e.kv_page_slot_count, s.dfly_prev_valid ? pos : 0,
-        e.dfly_global_kv, e.dfly_kv_page_cap, e.kv_full, e.attn_kv, e.attn_idx_batch, g_err);
+    DflyBatch batch{};
+    batch.add({0,1,0,unsigned(s.slot),pos},nullptr,s.dfly_prev_valid ? s.dfly_prev_topk : nullptr);
+    dfly_context(e,batch,stage);
 }
-hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot) {
+void dfly_context(Engine &e, const DflyBatch &batch, unsigned stage) {
+    static_assert(size_t(kDflySlots)*draft_width*kHeadDim*2 <= kAttnKvBytes);
+    static_assert(size_t(kDflySlots)*kDflyRows*draft_width*4 <= kAttnIdxBatchBytes);
+    k_dfly_context<<<dim3(draft_width,batch.size),256,0,g_stream>>>(batch,stage,e.dfly_window,
+        e.kv_pages,e.page_table_dev,e.kv_page_slot_count,e.dfly_global_kv,e.dfly_kv_page_cap,
+        e.kv_full,e.attn_kv,e.attn_idx_batch,g_err);
+}
+hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot,
+                                unsigned live, unsigned sequences) {
     const auto &w = *e.w.dfly;
     const auto &l = w.correction;
     auto matrix = [](const TensorRef &t, uint16_t *dest) {
@@ -1598,46 +3269,52 @@ hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot) {
     };
     unsigned j = slot < 0 ? 0 : unsigned(slot);
     unsigned width = kKVDim + kQLora + 2*w.gate_proj.rows + l.local_heads;
-    // Every local matrix has a multiple of four output rows. MoE scratch is dead
-    // from the end of backbone until the next target step.
-    static_assert(size_t(kDflyRows)*(kKVDim+kQLora+2*kHidden+kHeads)*32*4 <= size_t(kMaxRows)*kHidden);
-    Correction p{matrix(l.wkv, e.kv_full+j*kKVDim), matrix(l.wq_a, e.qr_full),
+    // Four accumulators per lane remain live across correction depths.
+    // Grouped MoE storage is idle after the last backbone reduction.
+    if (!live || live > sequences || sequences > kDflySlots || j >= kDflyRows ||
+        width%4 || !e.moe_grouped_scratch ||
+        dfly_partial_bytes(sequences,width) > e.moe_grouped_scratch_bytes)
+        return HM_ENGINE_E_CAPACITY;
+    Correction p{matrix(l.wkv, e.kv_full+j*sequences*kKVDim), matrix(l.wq_a, e.qr_full),
                  matrix(w.gate_proj, e.comp_in), matrix(w.up_proj, e.comp_in+w.gate_proj.rows),
                  matrix(w.block_gate, e.comp_key), w.gate_proj.rows, width};
     auto *x = reinterpret_cast<const hm::ZipStrip *>(input);
-    auto *partial = reinterpret_cast<Fl4 *>(e.moe_f32);
+    auto *partial = reinterpret_cast<Fl4 *>(e.moe_grouped_scratch);
     if (slot < 0)
-        k_dfly_project<true><<<width/4, 128, 0, g_stream>>>(p, x, partial, j, g_err);
+        k_dfly_project<true><<<dim3(width/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
     else
-        k_dfly_project<false><<<(j ? width : kKVDim)/4, 128, 0, g_stream>>>(p, x, partial, j, g_err);
+        k_dfly_project<false><<<dim3((j ? width : kKVDim)/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
     return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 }
-void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos) {
+void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos, unsigned sequences) {
     unsigned n = kDflyRows*l.local_heads;
     auto *scores = e.comp_gate_f32;
-    k_dfly_scores<false><<<dim3(16,n),128,0,g_stream>>>(
-        e.q_buf,e.attn_kv,e.attn_idx_batch,nullptr,nullptr,0,scores);
-    k_dfly_normalize<false><<<n,256,0,g_stream>>>(
+    static_assert(size_t(kDflySlots)*kDflyRows*24*draft_width <= size_t(kMaxRows)*kKVDim);
+    k_dfly_scores<false><<<dim3(16,n,sequences),128,0,g_stream>>>(
+        e.q_buf,e.attn_kv,e.attn_idx_batch,nullptr,nullptr,0,scores,sequences);
+    k_dfly_normalize<false><<<dim3(n,sequences),256,0,g_stream>>>(
         scores,reinterpret_cast<const float *>(l.sink.ptr),nullptr,0,l.local_heads);
-    k_dfly_correction<false><<<dim3(4,n),64,0,g_stream>>>(
-        e.q_buf,e.attn_kv,e.attn_idx_batch,nullptr,nullptr,scores,nullptr,0,pos,l.local_heads);
+    k_dfly_correction<false><<<dim3(4,n,sequences),64,0,g_stream>>>(
+        e.q_buf,e.attn_kv,e.attn_idx_batch,nullptr,nullptr,scores,nullptr,0,pos,l.local_heads,
+        sequences > 1 ? e.group_last_dev : nullptr,sequences);
 }
-void dfly_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gate) {
+void dfly_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gate,
+                     unsigned live, unsigned sequences) {
     const auto &w = *e.w.dfly;
     unsigned heads = w.correction.local_heads;
     auto *scores = e.comp_gate_f32;
-    k_dfly_scores<true><<<dim3(16, heads), 128, 0, g_stream>>>(
-        e.q_buf, e.attn_kv, e.attn_idx_batch, e.kv_full,
-        reinterpret_cast<const float *>(w.rel_bias.ptr), slot, scores);
-    k_dfly_normalize<true><<<heads, 256, 0, g_stream>>>(scores,
+    k_dfly_scores<true><<<dim3(16,heads,live),128,0,g_stream>>>(e.q_buf,e.attn_kv,e.attn_idx_batch,
+        e.kv_full,reinterpret_cast<const float *>(w.rel_bias.ptr),slot,scores,sequences);
+    k_dfly_normalize<true><<<dim3(heads,live),256,0,g_stream>>>(scores,
         reinterpret_cast<const float *>(w.correction.sink.ptr),
-        reinterpret_cast<const float *>(w.block_sink.ptr), slot, heads);
-    k_dfly_correction<true><<<dim3(4, heads), 64, 0, g_stream>>>(
-        e.q_buf, e.attn_kv, e.attn_idx_batch, e.kv_full, gate, scores,
-        reinterpret_cast<const float *>(w.gate_bias.ptr), slot, pos, heads);
+        reinterpret_cast<const float *>(w.block_sink.ptr),slot,heads);
+    k_dfly_correction<true><<<dim3(4,heads,live),64,0,g_stream>>>(
+        e.q_buf,e.attn_kv,e.attn_idx_batch,e.kv_full,gate,scores,
+        reinterpret_cast<const float *>(w.gate_bias.ptr),slot,pos,heads,
+        sequences > 1 ? e.group_last_dev : nullptr,sequences);
 }
-void dfly_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids) {
-    k_shortlist<<<5, 256, 0, g_stream>>>(logits, n, k, ids, g_err);
+void dfly_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids, unsigned rows) {
+    k_shortlist<<<rows,256,0,g_stream>>>(logits,n,k,ids,g_err);
 }
 void embed_gather(const TensorRef &w, uint32_t rows, const uint32_t *tokens, uint16_t *out,
                   uint32_t out_cols, uint32_t token) {
@@ -1681,17 +3358,19 @@ void fill_zero(void *dst, size_t bytes) {
 }
 void hc_proj(const uint16_t *x, const float *fn, uint32_t local_rows, uint32_t n_rows,
              uint32_t col_off, uint32_t out_cols, float *out, float *partial,
-             uint32_t *counters) {
+             uint32_t *counters, unsigned original) {
     if (!n_rows || !local_rows) return;
     // Loader tensor offsets and workspace rows are all 16-byte aligned.
     auto *a = reinterpret_cast<const Bf8 *>(x);
     auto *w = reinterpret_cast<const Fl4 *>(fn);
-    if (n_rows > 64) {
+    if (n_rows > 64 || original > 64) {
         k_hc_proj_prefill<<<(n_rows+3)/4, 512, 0, g_stream>>>(
             a, w, local_rows, n_rows, col_off, out_cols, out);
         return;
     }
-    if (n_rows > 8) {
+    // The single-row specialization partitions the K dimension differently.
+    // A single retained row from a larger batch keeps the eight wave sums.
+    if (n_rows > 8 || original > 8 || (n_rows == 1 && original > 1)) {
         dim3 grid((n_rows+7)/8, (local_rows+1)/2, 8);
         k_hc_proj_rows<2><<<grid, 64, 0, g_stream>>>(a, w, local_rows, n_rows, partial);
         k_hc_proj_finish<<<n_rows, 32, 0, g_stream>>>(partial, local_rows, col_off, out_cols, out);
@@ -1711,6 +3390,100 @@ void hc_proj(const uint16_t *x, const float *fn, uint32_t local_rows, uint32_t n
     case 7: return launch.template operator()<7>();
     case 8: return launch.template operator()<8>();
     }
+}
+hm_engine_status_t hc_proj_sinkhorn(const uint16_t *x, const float *fn, uint32_t n_rows,
+                                    const float *scale, const float *base, float *hc_mix_out,
+                                    float *sinkhorn_out, float *partial, uint32_t *counters) {
+#if HM_TIER1_EAGER_FUSIONS
+    if (!n_rows || n_rows > 8u || !x || !fn || !scale || !base || !hc_mix_out || !sinkhorn_out ||
+        !partial || !counters)
+        return HM_ENGINE_E_INVALID;
+    auto *a = reinterpret_cast<const Bf8 *>(x);
+    auto *w = reinterpret_cast<const Fl4 *>(fn);
+    auto launch = [&]<unsigned R>() {
+        k_hc_proj_sinkhorn<R><<<dim3(24u, 8u), R == 1 ? 256u : 32u, 0, g_stream>>>(
+            a, w, scale, base, hc_mix_out, sinkhorn_out, partial, counters, g_err);
+    };
+    switch (n_rows) {
+    case 1: launch.template operator()<1>(); break;
+    case 2: launch.template operator()<2>(); break;
+    case 3: launch.template operator()<3>(); break;
+    case 4: launch.template operator()<4>(); break;
+    case 5: launch.template operator()<5>(); break;
+    case 6: launch.template operator()<6>(); break;
+    case 7: launch.template operator()<7>(); break;
+    case 8: launch.template operator()<8>(); break;
+    }
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+#else
+    (void)x; (void)fn; (void)n_rows; (void)scale; (void)base; (void)hc_mix_out;
+    (void)sinkhorn_out; (void)partial; (void)counters;
+    return HM_ENGINE_E_INVALID;
+#endif
+}
+hm_engine_status_t pack_window_fused(uint16_t *kv_full, const uint16_t *kv_norm,
+                                     const uint32_t *positions, uint32_t rows, int layer,
+                                     uint8_t *packed_out, uint16_t *dfly_dst) {
+#if HM_TIER1_EAGER_FUSIONS
+    if (!rows) return HM_ENGINE_OK;
+    if (!kv_full || !kv_norm || !positions || !packed_out) return HM_ENGINE_E_INVALID;
+    k_pack_window_fused<<<rows, 256, 0, g_stream>>>(kv_full, kv_norm, positions, layer,
+                                                    packed_out, dfly_dst, g_err);
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+#else
+    (void)kv_full; (void)kv_norm; (void)positions; (void)rows; (void)layer;
+    (void)packed_out; (void)dfly_dst;
+    return HM_ENGINE_E_INVALID;
+#endif
+}
+hm_engine_status_t qnorm_and_pack_window(uint16_t *qr_full, const uint16_t *q_norm,
+                                         uint16_t *kv_full, const uint16_t *kv_norm,
+                                         const uint32_t *positions, uint32_t rows, int layer,
+                                         uint8_t *packed_out, uint16_t *dfly_dst) {
+#if HM_TIER1_EAGER_FUSIONS
+    if (!rows) return HM_ENGINE_OK;
+    if (!qr_full || !q_norm || !kv_full || !kv_norm || !positions || !packed_out)
+        return HM_ENGINE_E_INVALID;
+    k_qnorm_and_pack_window<<<dim3(rows, 2u), 256, 0, g_stream>>>(
+        qr_full, q_norm, kv_full, kv_norm, positions, layer, packed_out, dfly_dst, g_err);
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+#else
+    (void)qr_full; (void)q_norm; (void)kv_full; (void)kv_norm; (void)positions;
+    (void)rows; (void)layer; (void)packed_out; (void)dfly_dst;
+    return HM_ENGINE_E_INVALID;
+#endif
+}
+hm_engine_status_t head_gemv_local_argmax(const TensorRef &w, const uint16_t *x, uint32_t rows,
+                                          uint32_t col_off, uint32_t *tokens, float *vals,
+                                          uint32_t *scratch_counters) {
+#if HM_TIER1_EAGER_FUSIONS
+    if (!rows || rows > 16u || !w.rows || w.rows > 65535u || !w.cols || (w.cols % 32u) ||
+        !w.ptr || !x || !tokens || !vals || !scratch_counters ||
+        (uintptr_t(scratch_counters) & 7u) != 0u)
+        return HM_ENGINE_E_INVALID;
+    auto *best_keys = reinterpret_cast<uint64_t *>(scratch_counters);
+    auto *done_counts = scratch_counters + 32u;
+    auto launch = [&]<unsigned R, bool Packed>() {
+        dim3 grid((w.rows + 3u) / 4u, (rows + R - 1u) / R);
+        k_head_gemv_argmax<R, Packed><<<grid, 128, 0, g_stream>>>(
+            reinterpret_cast<const hm::ZipStrip *>(x), reinterpret_cast<const uint16_t *>(w.ptr),
+            w.zip3, rows, w.rows, w.cols, col_off, tokens, vals, best_keys, done_counts, g_err);
+    };
+    if (rows == 1u) {
+        if (w.is_zip3) launch.template operator()<1, true>();
+        else launch.template operator()<1, false>();
+    } else if (rows <= 4u) {
+        if (w.is_zip3) launch.template operator()<4, true>();
+        else launch.template operator()<4, false>();
+    } else {
+        if (w.is_zip3) launch.template operator()<8, true>();
+        else launch.template operator()<8, false>();
+    }
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+#else
+    (void)w; (void)x; (void)rows; (void)col_off; (void)tokens; (void)vals; (void)scratch_counters;
+    return HM_ENGINE_E_INVALID;
+#endif
 }
 hm_engine_status_t hc_pre_rmsnorm(const uint16_t *x, const float *pre, uint32_t pre_stride,
                                  const uint16_t *weight, uint32_t rows, uint16_t *y) {
@@ -1760,8 +3533,18 @@ void copy_cols_f32(const float *src, uint32_t rows, uint32_t cols, uint32_t col_
                    uint32_t total_cols, float *dst) {
     if (rows) k_copy_cols_f<<<rows, 256, 0, g_stream>>>(src, rows, cols, col_off, total_cols, dst);
 }
-void dequant_engram_rows(const uint8_t *payload, uint16_t *out, uint32_t rows) {
-    if (rows) k_dequant_engram<<<rows, 256, 0, g_stream>>>(payload, out);
+void dequant_engram_rows(const uint8_t *payload, uint16_t *out, uint32_t rows,
+                         const DecodeState *decode, unsigned layer, const uint64_t *guard) {
+    if (rows) k_dequant_engram<<<rows,256,0,g_stream>>>(payload,out,decode,layer,guard,g_err);
+}
+
+bool cp_transfer(const CpBuffers *slot, const uint64_t *guard, const void *src, void *dst,
+                 unsigned bytes) {
+    if (!bytes || bytes%sizeof(uint4) || bool(src) == bool(dst)) return false;
+    unsigned words = bytes/sizeof(uint4);
+    k_cp_transfer<<<(words+255)/256,256,0,g_stream>>>(slot,guard,static_cast<const uint4 *>(src),
+                                                   static_cast<uint4 *>(dst),words,g_err);
+    return hipGetLastError() == hipSuccess;
 }
 void engram_gate(const uint16_t *x, const uint16_t *kv, const uint16_t *qw, const uint16_t *kw,
                  const uint8_t *mask, uint32_t rows, uint16_t *out) {
@@ -1803,7 +3586,7 @@ void shared_kv_indices(int32_t *out, const uint32_t *positions, uint32_t rows, u
                        const uint32_t *picks, const int32_t *unpacked) {
     if (rows && width)
         k_shared_kv_indices<<<dim3((width + 255) / 256, rows), 256, 0, g_stream>>>(
-            out, positions, width, w_start, win_span, cr, picks, unpacked);
+            out, positions, width, w_start, win_span, cr, picks, unpacked,g_err);
 }
 void store_u32(uint32_t *dst, uint32_t value) { k_store_u32<<<1, 1, 0, g_stream>>>(dst, value); }
 void gather_rows_bf16(const uint16_t *src, uint32_t src_cols, const uint32_t *rows,
@@ -1815,11 +3598,11 @@ void scatter_add_rows_bf16_to_f32(const uint16_t *src, uint32_t cols, const uint
     if (count) k_scatter_add_rows_f32<<<count, 256, 0, g_stream>>>(src, cols, rows, dst);
 }
 void window_build_temp(uint8_t *packed_window, const uint8_t *ring, const uint8_t *cur_packed,
-                       uint32_t w_start, uint32_t p0, uint32_t rows, uint8_t *anchor, uint8_t *save) {
+                       uint32_t w_start, uint32_t p0, uint32_t rows, uint8_t *save) {
     if (!rows) return;
     uint32_t total = p0 + rows - w_start;
     k_window_temp<<<total, kWindowBytes / 4, 0, g_stream>>>(
-        packed_window, ring, cur_packed, w_start, p0, reinterpret_cast<uint32_t *>(anchor), save);
+        packed_window, ring, cur_packed, w_start, p0, save);
 }
 void window_ring_update(uint8_t *ring, const uint8_t *cur_packed, uint32_t p0, uint32_t rows) {
     if (!rows) return;
@@ -1828,11 +3611,9 @@ void window_ring_update(uint8_t *ring, const uint8_t *cur_packed, uint32_t p0, u
     k_window_update<<<tail, kWindowBytes / 4, 0, g_stream>>>(
         ring, cur_packed + size_t(skip) * kWindowBytes, p0 + skip);
 }
-void window_snapshot(uint8_t *snap, uint8_t *ring, uint32_t p0, uint32_t rows, int save) {
-    if (rows) k_window_snap<<<rows, kWindowBytes / 4, 0, g_stream>>>(snap, ring, p0, save);
-}
 void window_restore_span(uint8_t *ring, const uint8_t *snap, uint32_t p0, uint32_t row_start,
                          uint32_t rows, uint32_t packed_start) {
+    rows = journal_restore_count(rows);
     if (rows) k_window_restore_span<<<dim3(rows, kLayers), kWindowBytes / 4, 0, g_stream>>>(
         ring, snap, p0, row_start, rows, packed_start);
 }
@@ -1844,21 +3625,115 @@ void spec_comp_save(float *save_kv, float *save_gate, const float *kv_cur, const
 void unpack_fp8_rows(const uint8_t *src, uint16_t *dst, uint32_t rows) {
     if (rows) k_unpack_fp8<<<rows, 256, 0, g_stream>>>(src, dst, rows);
 }
+void compress_multi(Engine &e, const AttentionBatch *batch, unsigned compressor, const uint16_t *norm) {
+    k_compress_multi<<<batch->rows,256,0,g_stream>>>(batch,e.comp_kv_f32,e.comp_gate_f32,
+        e.comp_state,compressor,norm,e.comp_latent,e.group_last_dev,e.group_start_dev,g_err);
+}
+void multi_tables(Engine &e, const AttentionBatch *batch, unsigned first, unsigned count,
+                  unsigned stride, bool groups, bool store_dfly) {
+    auto run = [&]<bool Groups>() {
+        k_multi_tables<Groups><<<count,256,0,g_stream>>>(batch,e.page_table_dev,first,stride,
+            e.seq_page_table_tmp,store_dfly ? e.dfly_global_kv : nullptr,e.dfly_kv_page_cap,e.comp_latent);
+    };
+    if (groups) run.template operator()<true>();
+    else run.template operator()<false>();
+}
+void multi_picks(Engine &e, const AttentionBatch *batch, unsigned stage, unsigned base) {
+    auto *saved = e.plan.spec_verify ? e.dfly_topk_save+(stage*kSpecCompMaxRows+base)*kIndexTopK : nullptr;
+    k_multi_picks<<<batch->rows,256,0,g_stream>>>(batch,stage,e.topk_pos+base*kIndexTopK,saved,e.dfly_picks);
+}
 void attention_kv_build_multi(Engine &e, const AttentionBatch &batch, unsigned layer,
-                              unsigned source, unsigned cr, unsigned base) {
-    k_multi_kv<<<batch.keys,256,0,g_stream>>>(batch,e.window_ring,e.packed_qkv,e.kv_pages,
-        e.page_table_dev,e.kv_page_slot_count,source,layer,e.attn_kv,e.attn_idx);
-    k_multi_window<<<batch.rows,256,0,g_stream>>>(batch,e.window_ring,e.packed_qkv,e.spec_snap,
-        layer,cr,e.topk_pos+base*kIndexTopK,e.attn_idx,e.attn_idx_batch);
+                              unsigned source, unsigned cr, unsigned base, bool reuse) {
+    auto *desc = e.attention_batches+layer+(base ? kLayers : 0);
+#if HM_TIER1_EAGER_FUSIONS
+    if (e.tier1_fusions && can_fuse_multi_kv_window(batch, cr, reuse)) {
+        const unsigned kv_blocks = reuse ? batch.windows : batch.keys;
+        k_multi_kv_window_m1<<<kv_blocks + batch.rows, 256, 0, g_stream>>>(
+            desc, e.window_ring, e.packed_qkv, e.kv_pages, e.page_table_dev, e.kv_page_slot_count,
+            source, layer, e.attn_kv, e.attn_idx, e.attn_idx_batch, cr,
+            e.topk_pos + base * kIndexTopK, reuse, kv_blocks, g_err);
+        return;
+    }
+#endif
+    k_multi_kv<<<reuse ? batch.windows : batch.keys,256,0,g_stream>>>(desc,e.window_ring,e.packed_qkv,e.kv_pages,
+        e.page_table_dev,e.kv_page_slot_count,source,layer,e.attn_kv,e.attn_idx,e.spec_snap,
+        cr,e.topk_pos+base*kIndexTopK,reuse,g_err);
+    k_multi_window<<<batch.rows,256,0,g_stream>>>(desc,e.window_ring,e.packed_qkv,
+        layer,cr,e.attn_idx,e.attn_idx_batch,e.topk_pos+base*kIndexTopK,g_err);
 }
 
 void attention_kv_build(const uint8_t *window_packed, uint32_t win_count, const uint8_t *pages,
                         const uint32_t *table, uint32_t page_count, uint32_t source,
                         const int32_t *topk_pos, uint32_t topk_n, uint16_t *kv_out,
-                        int32_t *idx_out) {
-    k_attn_kv_build<<<win_count + topk_n, 256, 0, g_stream>>>(
+                        int32_t *idx_out, bool reuse) {
+    k_attn_kv_build<<<win_count + (reuse ? 0 : topk_n), 256, 0, g_stream>>>(
         window_packed, win_count, pages, table, page_count, source, topk_pos, topk_n, kv_out,
-        idx_out, nullptr, 0, 0);
+        idx_out, nullptr, 0, 0, false,g_err);
+}
+
+hm_engine_status_t decode_kv_prep_m1(uint8_t *ring, const uint8_t *cur_packed, uint32_t w_start,
+                                     uint32_t p0, const uint8_t *pages, const uint32_t *table,
+                                     uint32_t page_count, uint32_t source, const int32_t *topk_pos,
+                                     uint32_t topk_n, uint16_t *kv_out, int32_t *idx_out,
+                                     bool reuse) {
+#if HM_TIER1_EAGER_FUSIONS
+    if (!ring || !cur_packed || !kv_out || !idx_out || w_start > p0) return HM_ENGINE_E_INVALID;
+    const uint32_t win_count = p0 - w_start + 1u;
+    k_decode_kv_prep_m1<<<win_count + (reuse ? 0u : topk_n), 256, 0, g_stream>>>(
+        ring, cur_packed, w_start, p0, pages, table, page_count, source, topk_pos, topk_n, kv_out,
+        idx_out, g_err);
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+#else
+    (void)ring; (void)cur_packed; (void)w_start; (void)p0; (void)pages; (void)table;
+    (void)page_count; (void)source; (void)topk_pos; (void)topk_n; (void)kv_out; (void)idx_out;
+    (void)reuse;
+    return HM_ENGINE_E_INVALID;
+#endif
+}
+
+hm_engine_status_t attention_kv_build_direct(const uint8_t *ring, const uint8_t *cur_packed,
+                                             uint32_t w_start, uint32_t p0, uint32_t cnt,
+                                             uint8_t *save, const uint8_t *pages,
+                                             const uint32_t *table, uint32_t page_count,
+                                             uint32_t source, uint32_t n_run, uint16_t *kv_out,
+                                             int32_t *idx_out, bool reuse) {
+#if HM_TIER1_EAGER_FUSIONS
+    if (!ring || !cur_packed || !cnt || !kv_out || !idx_out || w_start > p0)
+        return HM_ENGINE_E_INVALID;
+    const uint32_t win_count = p0 + cnt - w_start;
+    k_attn_kv_build_direct<<<win_count + (reuse ? 0u : n_run), 256, 0, g_stream>>>(
+        ring, cur_packed, w_start, p0, win_count, save, pages, table, page_count, source, n_run,
+        kv_out, idx_out, g_err);
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+#else
+    (void)ring; (void)cur_packed; (void)w_start; (void)p0; (void)cnt; (void)save; (void)pages;
+    (void)table; (void)page_count; (void)source; (void)n_run; (void)kv_out; (void)idx_out;
+    (void)reuse;
+    return HM_ENGINE_E_INVALID;
+#endif
+}
+
+hm_engine_status_t ring_update_and_shared_indices(uint8_t *ring, const uint8_t *cur_packed,
+                                                  uint32_t p0, uint32_t cnt, int32_t *out,
+                                                  const uint32_t *positions, uint32_t width,
+                                                  uint32_t w_start, uint32_t win_span, uint32_t cr,
+                                                  const uint32_t *picks, const int32_t *unpacked) {
+#if HM_TIER1_EAGER_FUSIONS
+    if (!cnt) return HM_ENGINE_OK;
+    if (!ring || !cur_packed || !out || !positions) return HM_ENGINE_E_INVALID;
+    const uint32_t tail = cnt > uint32_t(kWindow) ? uint32_t(kWindow) : cnt;
+    const uint32_t skip = cnt - tail;
+    const uint32_t idx_blocks_per_row = (width + 255u) / 256u;
+    const uint32_t total_blocks = tail + cnt * idx_blocks_per_row;
+    k_ring_update_and_shared_indices<<<total_blocks, 256, 0, g_stream>>>(
+        ring, cur_packed, p0, tail, skip, out, positions, width, idx_blocks_per_row, w_start,
+        win_span, cr, picks, unpacked, g_err);
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+#else
+    (void)ring; (void)cur_packed; (void)p0; (void)cnt; (void)out; (void)positions; (void)width;
+    (void)w_start; (void)win_span; (void)cr; (void)picks; (void)unpacked;
+    return HM_ENGINE_E_INVALID;
+#endif
 }
 
 void decode_groups(Engine &e, unsigned cr, unsigned groups) {
@@ -1866,22 +3741,22 @@ void decode_groups(Engine &e, unsigned cr, unsigned groups) {
                                         e.group_last_dev,e.group_start_dev,e.seq_page_table_tmp);
 }
 
-void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage) {
+void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage, bool reuse) {
     unsigned cr = compress_ratio(layer), width = decode_width(cr);
-    k_attn_kv_build<true><<<width+rows-1,256,0,g_stream>>>(
+    k_attn_kv_build<true><<<(reuse ? kWindow : width)+rows-1,256,0,g_stream>>>(
         e.packed_qkv,0,e.kv_pages,nullptr,e.kv_page_slot_count,source,nullptr,0,
-        e.attn_kv,e.attn_idx,e.decode,layer,cr);
+        e.attn_kv,e.attn_idx,e.decode,layer,cr,reuse,g_err);
     k_decode_update<<<rows,256,0,g_stream>>>(e.decode,layer,cr,width,e.packed_qkv,e.attn_idx,
-                                            e.attn_idx_batch,stage,e.dfly_topk_save);
+                                            e.attn_idx_batch,stage,e.dfly_topk_save,e.spec_snap);
 }
 
 void attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
                               const uint8_t *pages, const uint32_t *table, uint32_t page_count,
                               uint32_t source, const int32_t *topk_pos, uint16_t *kv_out,
-                              int32_t *idx_out) {
+                              int32_t *idx_out, bool reuse) {
     uint32_t windows = (batch.span + batch.rows - 1) / batch.rows;
-    k_attn_kv_build_batch<<<dim3(batch.max_picks + windows, batch.rows), 256, 0, g_stream>>>(
-        window_packed, batch, pages, table, page_count, source, topk_pos, kv_out, idx_out);
+    k_attn_kv_build_batch<<<dim3((reuse ? 0 : batch.max_picks) + windows, batch.rows), 256, 0, g_stream>>>(
+        window_packed, batch, pages, table, page_count, source, topk_pos, kv_out, idx_out, reuse,g_err);
 }
 void moe_route(const float *logits, const float *bias, const float *bias_vl,
                const uint8_t *image_mask, uint32_t rows, uint32_t experts, uint32_t topk,
@@ -1889,6 +3764,17 @@ void moe_route(const float *logits, const float *bias, const float *bias_vl,
     if (rows)
         k_moe_route<<<(rows + 3u) / 4u, 128, 0, g_stream>>>(logits, bias, bias_vl, image_mask,
                                                             rows, experts, topk, ids, weights, round_bf16);
+}
+bool moe_bucket_jobs(const uint32_t *ids, uint32_t *counts, uint32_t *offsets, uint32_t *jobs,
+                     uint32_t rows, uint32_t topk, uint32_t experts) {
+    if (!rows || !topk || !experts || experts > 512u) return false;
+    uint32_t size = rows * topk;
+    if (hipMemsetAsync(counts, 0, size_t(experts) * sizeof(uint32_t), g_stream) != hipSuccess)
+        return false;
+    k_moe_count<<<(size + 127u) / 128u, 128, 0, g_stream>>>(ids, counts, size, experts, g_err);
+    k_moe_scan<<<1, 32, 0, g_stream>>>(counts, offsets, experts);
+    k_moe_scatter<<<(size + 127u) / 128u, 128, 0, g_stream>>>(ids, counts, offsets, jobs, size, experts);
+    return hipGetLastError() == hipSuccess;
 }
 void logits_local_argmax(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
                          uint32_t *tokens, float *vals, const uint32_t *ids) {
@@ -1902,10 +3788,10 @@ void logits_local_gumbel(const float *logits, uint32_t rows, uint32_t n_local, u
         k_logits_gumbel<<<rows, 256, 0, g_stream>>>(logits, n_local, col_off, inv_temp, seed, step,
                                                     rank, tokens, scores, g_err);
 }
-void draft_metadata(Engine &e, const DraftBatch &batch) {
+void draft_metadata(Engine &e, const DsparkBatch &batch) {
     k_draft_metadata<<<batch.size,32,0,g_stream>>>(batch,e.group_start_dev,e.group_last_dev);
 }
-void draft_context(Engine &e, const DraftBatch &batch, unsigned stage) {
+void draft_context(Engine &e, const DsparkBatch &batch, unsigned stage) {
     static_assert(size_t(kSpecSlots)*(kWindow+kMtpBlock)*kHeadDim*2 <= kAttnKvBytes);
     k_draft_context<<<dim3(batch.width,batch.size),256,0,g_stream>>>(batch,
         reinterpret_cast<const uint16_t *>(e.mtp_ring),stage,e.kv_full,e.attn_kv,e.attn_idx_batch);
@@ -1936,10 +3822,93 @@ void vision_rope(uint16_t *x, uint32_t n_h, uint32_t n_w, uint32_t heads, uint32
     uint32_t tokens = n_h * n_w;
     if (tokens) k_vision_rope<<<tokens, heads * 32, 0, g_stream>>>(x, n_h, n_w, heads, head_dim);
 }
-void vision_attention(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens, uint32_t heads,
-                      uint32_t head_dim) {
-    if (n_tokens)
-        k_vision_attn<<<(n_tokens + 3) / 4, 256, 0, g_stream>>>(qkv, out, n_tokens, heads, head_dim);
+void vision_rope_range(uint16_t *x, uint32_t row_off, uint32_t count, uint32_t n_w) {
+    if (count) k_vision_rope_range<<<count, 512, 0, g_stream>>>(x, row_off, n_w);
+}
+void vision_v1b_patch_embed_bias(const uint16_t *patch_dev, const uint16_t *patch_w_padded,
+                                 const uint16_t *patch_b, uint16_t *x, uint32_t rows) {
+    if (!rows) return;
+    dim3 grid(1024u / 128u, (rows + 63u) / 64u);
+    k_vision_gemm_64x128<VisionGemmEp::BiasCast><<<grid, 256, 0, g_stream>>>(
+        patch_dev, patch_w_padded, patch_b, x, rows, 1024u, 608u, g_err);
+}
+void vision_v1b_norm_wqkv_rope(const uint16_t *x, const uint16_t *norm1, uint16_t *y,
+                               const uint16_t *wqkv_w, const uint16_t *wqkv_b, uint16_t *qkv,
+                               uint32_t rows, uint32_t n_w) {
+    if (!rows) return;
+    if (rows >= 2048u)
+        k_vision_norm_wqkv_rope<64u><<<(rows + 63u) / 64u, 256, 0, g_stream>>>(
+            x, norm1, y, wqkv_w, wqkv_b, qkv, rows, n_w, g_err);
+    else
+        k_vision_norm_wqkv_rope<32u><<<(rows + 31u) / 32u, 256, 0, g_stream>>>(
+            x, norm1, y, wqkv_w, wqkv_b, qkv, rows, n_w, g_err);
+}
+void vision_v1b_wo_res_norm(const uint16_t *attn, const uint16_t *wo_w, const uint16_t *wo_b,
+                            uint16_t *x, const uint16_t *norm2, uint16_t *y, uint32_t rows) {
+    if (!rows) return;
+    if (rows >= 2048u)
+        k_vision_wo_res_norm<64u><<<(rows + 63u) / 64u, 256, 0, g_stream>>>(
+            attn, wo_w, wo_b, x, norm2, y, rows, g_err);
+    else
+        k_vision_wo_res_norm<32u><<<(rows + 31u) / 32u, 256, 0, g_stream>>>(
+            attn, wo_w, wo_b, x, norm2, y, rows, g_err);
+}
+void vision_v1b_mlp_w1_silu(const uint16_t *y, const uint16_t *mlp_w1, uint16_t *mid,
+                            uint32_t rows) {
+    if (!rows) return;
+    dim3 grid(2816u / 64u, (rows + 63u) / 64u);
+    k_vision_mlp_w1_silu<<<grid, 256, 0, g_stream>>>(y, mlp_w1, mid, rows, g_err);
+}
+void vision_v1b_mlp_w2_res(const uint16_t *mid, const uint16_t *mlp_w2, uint16_t *x, uint32_t rows) {
+    if (!rows) return;
+    dim3 grid(1024u / 128u, (rows + 63u) / 64u);
+    k_vision_gemm_64x128<VisionGemmEp::ResAdd><<<grid, 256, 0, g_stream>>>(
+        mid, mlp_w2, nullptr, x, rows, 1024u, 2816u, g_err);
+}
+void vision_v1b_norm_grid(const uint16_t *x, const uint16_t *norm_w, uint16_t *grid,
+                          uint32_t n_h, uint32_t n_w) {
+    uint32_t nllm = ((n_h + 2u) / 3u) * ((n_w + 2u) / 3u);
+    if (nllm) k_vision_norm_grid<<<nllm, 128, 0, g_stream>>>(x, norm_w, grid, n_h, n_w, g_err);
+}
+void vision_v1b_aligner_w1_gelu(const uint16_t *grid, const uint16_t *w1, const uint16_t *b1,
+                                uint16_t *out, uint32_t llm_rows) {
+    if (!llm_rows) return;
+    dim3 grid_dim(5120u / 128u, (llm_rows + 63u) / 64u);
+    k_vision_gemm_64x128<VisionGemmEp::BiasGelu><<<grid_dim, 256, 0, g_stream>>>(
+        grid, w1, b1, out, llm_rows, 5120u, 9216u, g_err);
+}
+void vision_v1b_aligner_w2_bias(const uint16_t *mid, const uint16_t *w2, const uint16_t *b2,
+                                uint16_t *out, uint32_t llm_rows) {
+    if (!llm_rows) return;
+    dim3 grid_dim(5120u / 128u, (llm_rows + 63u) / 64u);
+    k_vision_gemm_64x128<VisionGemmEp::BiasCast><<<grid_dim, 256, 0, g_stream>>>(
+        mid, w2, b2, out, llm_rows, 5120u, 5120u, g_err);
+}
+void vision_attention(const uint16_t *qkv, uint16_t *out, unsigned n, VisionAttention mode) {
+    if (!n) return;
+    if (mode == VisionAttention::Reference)
+        k_vision_attn<<<(n+3)/4,256,0,g_stream>>>(qkv,out,n,16,64);
+    else if (mode == VisionAttention::Strict)
+        k_vision_attn_tiled_strict<<<dim3((n+31)/32,16),128,0,g_stream>>>(qkv,out,n,16,64,g_err);
+    else
+        k_vision_attn_wmma<<<dim3((n+63)/64,16),128,0,g_stream>>>(qkv,out,n,g_err);
+}
+void vision_attention_dpp_v2_slice(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens,
+                                   uint32_t head_off, uint32_t head_count,
+                                   uint32_t q_tile_off, uint32_t q_tile_count) {
+    if (!n_tokens || !head_count || !q_tile_count) return;
+    if (vision_order::use_large_tile(n_tokens))
+        k_vision_attn_dpp_v2<256u><<<dim3(q_tile_count, head_count), 256, 0, g_stream>>>(
+            qkv, out, n_tokens, head_off, q_tile_off, g_err);
+    else
+        k_vision_attn_dpp_v2<128u><<<dim3(q_tile_count, head_count), 128, 0, g_stream>>>(
+            qkv, out, n_tokens, head_off, q_tile_off, g_err);
+}
+void vision_attention_dpp_v2(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens) {
+    if (!n_tokens) return;
+    unsigned br = vision_order::use_large_tile(n_tokens) ? vision_order::kDppV2TileLarge
+                                                         : vision_order::kDppV2TileSmall;
+    vision_attention_dpp_v2_slice(qkv, out, n_tokens, 0u, 16u, 0u, (n_tokens + br - 1u) / br);
 }
 void vision_silu_mul(const uint16_t *w1out, uint16_t *y, uint32_t rows, uint32_t inter) {
     if (rows) k_vision_silu<<<rows, 256, 0, g_stream>>>(w1out, y, inter);

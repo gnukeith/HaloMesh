@@ -2,6 +2,7 @@
 #include <hip/hip_runtime.h>
 #include "halomesh_kernels.h"
 #include "formats.hpp"
+#include "wave.hpp"
 
 namespace hm {
 inline hipStream_t stream(hm_context c) {
@@ -25,6 +26,11 @@ template <class Launch> hm_status_t dispatch_rows(unsigned m, Launch run) {
 inline bool aligned(const void *p, unsigned n = 16) {
     return p && (reinterpret_cast<uintptr_t>(p) & (n - 1)) == 0;
 }
+inline bool overlaps(const void *a, size_t an, const void *b, size_t bn) {
+    if (!a || !b || !an || !bn) return false;
+    uintptr_t x = uintptr_t(a), y = uintptr_t(b);
+    return x < y ? y - x < an : x - y < bn;
+}
 inline bool valid_output(void *y, hm_dtype_t type) {
     return (type == HM_BF16 && aligned(y, 2)) || (type == HM_FP32 && aligned(y, 4));
 }
@@ -45,16 +51,6 @@ __device__ inline void store(void *y, hm_dtype_t type, size_t i, float v, uint32
         static_cast<hm_bf16 *>(y)[i] = b;
     }
 }
-__device__ inline float sum_wave(float v) {
-    for (int mask = 16; mask; mask >>= 1)
-        v += __shfl_xor(v, mask, 32);
-    return v;
-}
-template <int Width> __device__ inline float maximum(float v) {
-    for (int mask = Width / 2; mask; mask >>= 1)
-        v = fmaxf(v, __shfl_xor(v, mask, Width));
-    return v;
-}
 template <class T> __device__ inline T load(const void *p) {
     T v;
     __builtin_memcpy(&v, __builtin_assume_aligned(p, alignof(T)), sizeof(v));
@@ -73,7 +69,7 @@ __device__ inline BfFragment other_half(BfFragment v) {
     auto u = __builtin_bit_cast(Words, v);
 #pragma unroll
     for (int i = 0; i < 8; i++)
-        u[i] = __shfl_xor(u[i], 16, 32);
+        u[i] = exchange<16>(u[i]);
     return __builtin_bit_cast(BfFragment, u);
 }
 

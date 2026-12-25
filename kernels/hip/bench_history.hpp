@@ -182,7 +182,10 @@ void long_index_bench(Bench &b) {
 
 // Compare with the same device's original one-row reduction, including
 // cancellation, partial tiles and rows whose logical pages differ.
-void tiled_index_bench(Bench &b, unsigned m, unsigned n, bool mixed = false) {
+void index_variants(Bench &, hm_index, Buffer<float> &, Buffer<float> &, Buffer<unsigned> &,
+                    Buffer<unsigned> &, Buffer<int> &, size_t);
+
+void tiled_index_bench(Bench &b, unsigned m, unsigned n, bool mixed = false, bool variants = false) {
     unsigned pages = (n + 127) / 128;
     vector<unsigned> table(m * pages), lengths(m);
     vector<uint8_t> pool(size_t(pages) * HM_KV_PAGE_BYTES), q(m * 32 * HM_KEY_BYTES);
@@ -223,6 +226,10 @@ void tiled_index_bench(Bench &b, unsigned m, unsigned n, bool mixed = false) {
         return HM_OK;
     };
     size_t bytes = size_t(m) * n * 4 + q.size() + n * HM_KEY_BYTES + 4 * (table.size() + m * 33);
+    if (variants) {
+        check(single());
+        return index_variants(b, p, scores, reference, len, blocks, ids, bytes);
+    }
     b.run("index_l20_single_rows", m, n, 128, bytes, 0, single, [&](Errors &) {
         auto got = reference.read();
         for (unsigned r = 0; r < m; ++r)
