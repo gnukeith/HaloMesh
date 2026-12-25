@@ -118,6 +118,13 @@ __global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, 
     constexpr bool pipeline = zip ? M <= 16 : M > 1;
     // Keep two 256-element ZIP3 strips in flight for solo and small-batch decode.
     constexpr bool pipeline2 = zip && M <= 6;
+    const unsigned groups = k / 8;
+    // Break 2048B LPDDR5X DRAM channel camping across waves without extra memory.
+    const unsigned shift = (!Cached && k >= 2048 && !(k % 1024)) ? ((row * 8u) % groups) : 0u;
+    auto gidx = [&](unsigned step) {
+        unsigned g = step + shift;
+        return g >= groups ? g - groups : g;
+    };
     auto fetch = [&](unsigned group) {
         size_t i = size_t(row) * k + group * 8;
         if constexpr (Cached)
@@ -127,18 +134,19 @@ __global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, 
         else
             return weight_load<Policy, Eight>(w, i * sizeof(hm_bf16));
     };
-    auto next = pipeline && lane < k / 8 ? fetch(lane) : decltype(fetch(lane)){};
-    auto next2 = pipeline2 && lane + 32 < k / 8 ? fetch(lane + 32) : decltype(fetch(lane)){};
-    for (unsigned group = lane; group < k / 8; group += 32) {
+    auto next = pipeline && lane < groups ? fetch(gidx(lane)) : decltype(fetch(lane)){};
+    auto next2 = pipeline2 && lane + 32 < groups ? fetch(gidx(lane + 32)) : decltype(fetch(lane)){};
+    for (unsigned step = lane; step < groups; step += 32) {
+        const unsigned group = gidx(step);
         Eight v;
         if constexpr (pipeline2) {
             auto current = next;
             next = next2;
-            if (group + 64 < k / 8) next2 = fetch(group + 64);
+            if (step + 64 < groups) next2 = fetch(gidx(step + 64));
             v = weights8(w, group * 8, current);
         } else if constexpr (pipeline) {
             auto current = next;
-            if (group + 32 < k / 8) next = fetch(group + 32);
+            if (step + 32 < groups) next = fetch(gidx(step + 32));
             if constexpr (zip)
                 v = weights8(w, group * 8, current);
             else
@@ -281,22 +289,31 @@ __global__ void dense_pair(const hm_bf16 *x, hm_zip3 a, hm_zip3 b, hm_bf16 *ya, 
     if (col >= na && col >= nb) return;
     float first[Rows][4]{}, second[Rows][4]{};
     constexpr bool pipeline2 = Rows == 1;
+    const unsigned groups = k / 8;
+    const unsigned shift = (k >= 2048 && !(k % 1024)) ? ((col * 8u) % groups) : 0u;
+    auto jidx = [&](unsigned step) {
+        unsigned g = step + shift;
+        if (g >= groups) g -= groups;
+        return size_t(g) * 8;
+    };
     auto fetch_a = [&](size_t j) { return col < na ? fetch8<Policy>(a, size_t(col) * k + j) : ZipLoad{}; };
     auto fetch_b = [&](size_t j) { return col < nb ? fetch8<Policy>(b, size_t(col) * k + j) : ZipLoad{}; };
-    ZipLoad a0 = pipeline2 && lane * 8 < k ? fetch_a(lane * 8) : ZipLoad{};
-    ZipLoad b0 = pipeline2 && lane * 8 < k ? fetch_b(lane * 8) : ZipLoad{};
-    ZipLoad a1 = pipeline2 && lane * 8 + 256 < k ? fetch_a(lane * 8 + 256) : ZipLoad{};
-    ZipLoad b1 = pipeline2 && lane * 8 + 256 < k ? fetch_b(lane * 8 + 256) : ZipLoad{};
-    for (size_t j = lane * 8; j < k; j += 256) {
+    ZipLoad a0 = pipeline2 && lane < groups ? fetch_a(jidx(lane)) : ZipLoad{};
+    ZipLoad b0 = pipeline2 && lane < groups ? fetch_b(jidx(lane)) : ZipLoad{};
+    ZipLoad a1 = pipeline2 && lane + 32 < groups ? fetch_a(jidx(lane + 32)) : ZipLoad{};
+    ZipLoad b1 = pipeline2 && lane + 32 < groups ? fetch_b(jidx(lane + 32)) : ZipLoad{};
+    for (unsigned step = lane; step < groups; step += 32) {
+        size_t j = jidx(step);
         size_t offset = size_t(col) * k + j;
         Eight wa{}, wb{};
         if constexpr (pipeline2) {
             ZipLoad ca = a0, cb = b0;
             a0 = a1;
             b0 = b1;
-            if (j + 512 < k) {
-                a1 = fetch_a(j + 512);
-                b1 = fetch_b(j + 512);
+            if (step + 64 < groups) {
+                size_t jn = jidx(step + 64);
+                a1 = fetch_a(jn);
+                b1 = fetch_b(jn);
             }
             if (col < na) wa = weights8(a, offset, ca);
             if (col < nb) wb = weights8(b, offset, cb);

@@ -214,6 +214,8 @@ __global__ void gemv(const hm_bf16 *x, hm_weights w, hm_weights up, void *y, hm_
     unsigned col = blockIdx.x * (threads / Lanes) + threadIdx.x / Lanes;
     unsigned lane = threadIdx.x % Lanes;
     float gate = 0, value = 0;
+    const bool stagger = EightBit && !Fused && Lanes == 32 && blocks >= 128 &&
+                         blocks <= gemv_capacity && !(blocks % 64);
     for (unsigned start = 0; start < blocks; start += gemv_capacity) {
         unsigned count = min(gemv_capacity, blocks - start);
         for (unsigned j = threadIdx.x; j < count * 4; j += threads) {
@@ -229,6 +231,16 @@ __global__ void gemv(const hm_bf16 *x, hm_weights w, hm_weights up, void *y, hm_
                     float u = b < count ? dot<false, true>(a[b], up, col, blocks, start + b, err) : 0.f;
                     gate = ordered<Lanes>(gate, g);
                     value = ordered<Lanes>(value, u);
+                }
+            } else if (stagger) {
+                const unsigned tiles = count / 32;
+                const unsigned tshift = (col / 16) % tiles;
+                const unsigned lshift = ((col / 2) & 3) * 8;
+                for (unsigned it = 0; it < tiles; ++it) {
+                    unsigned tile = it + tshift;
+                    if (tile >= tiles) tile -= tiles;
+                    unsigned b = tile * 32 + ((lane + lshift) & 31);
+                    gate += dot<EightBit, false, false, Policy>(a[b], w, col, blocks, b, err);
                 }
             } else {
                 for (unsigned b = lane; b < count; b += Lanes)
@@ -2503,9 +2515,16 @@ __global__ void grouped_fp8_rows(const X *x, hm_weights w, hm_bf16 *y, unsigned 
     unsigned col = Shape::column(blockIdx.x, t);
     w = fp8_group(w, g, n, blocks);
     float sum[Columns][M]{};
-    for (unsigned start = 0; start < blocks; start += 32) {
+    const bool stagger = Lanes == 32 && blocks >= 128 && blocks <= gemv_capacity && !(blocks % 64);
+    const unsigned tiles = (blocks + 31) / 32;
+    const unsigned tshift = stagger ? (blockIdx.x % tiles) : 0u;
+    const unsigned lshift = stagger ? (((col / 2) & 3) * 8) : 0u;
+    for (unsigned it = 0; it < tiles; ++it) {
+        unsigned tile = it + tshift;
+        if (tile >= tiles) tile -= tiles;
+        unsigned start = tile * 32;
         unsigned count = min(32u, blocks - start);
-        if (start) sync_lds();
+        if (it) sync_lds();
         for (unsigned i = t; i < m * 32 * 4; i += Shape::threads) {
             unsigned r = i / 128, b = i / 4 % 32;
             if (b >= count) continue;
@@ -2514,7 +2533,8 @@ __global__ void grouped_fp8_rows(const X *x, hm_weights w, hm_bf16 *y, unsigned 
         }
         sync_lds();
         if (col >= n) continue;
-        for (unsigned b = lane; b < count; b += Lanes) {
+        for (unsigned step = lane; step < count; step += Lanes) {
+            unsigned b = stagger ? ((step + lshift) & 31) : step;
             if constexpr (Columns == 1) {
                 shared_dot<M, true, Policy>(sum[0], cache + b, 32, w, col, blocks, start + b, err, m);
             } else {
