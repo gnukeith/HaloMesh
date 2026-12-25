@@ -276,3 +276,36 @@ Real-codebase live qualification on V17.8 `balanced + dpm=high` (0 thermal trips
 - `Pair128` 128-bit pair-load in `fetch8<sm_nt>` (`dense.hip`): 50% lane divergence + `exchange<1>` regressed `zip3_gemm M=1/6` by `+5%` to `+24%`. Reverted.
 - `persistent_prefill<128>` for `hm_zip3` + `bf16` output: hit 104 SGPRs (>96 cliff), regressing `zip3_gemm_bf16 M=2048` by `+2.08%`. Restricted to `float` output (`-5.30%` win, 44 SGPRs) in `0ebeada0`.
 
+## 2026-12-25 · V17.9 (3f859350..4bec68ff) promoted to `/opt/halomesh/` with K-stagger, idle backoff, and 149 W fan-watch
+
+**Promoted to live production `/opt/halomesh/` on `compute-node-1`, `compute-node-2`, `compute-node-3` (V17.1 rollback backup preserved at `/opt/halomesh-v171-backup`).**
+
+### Additional commits promoted (`3f859350..4bec68ff`)
+
+1. `3f859350` `kernels/hip/dense.hip`, `kernels/hip/linear.hip`: zero-byte K-traversal stagger on 2048B-aliased BF16/HMZ3 decode projections (`dense_rows`, `dense_pair`) and 4096B-aliased FP8 decode projections (`gemv`, `grouped_fp8_rows`). Breaks LPDDR5X channel camping with 0 extra RAM and full `exact_bits` parity (`1,062/1,062` `halomesh_kernel_bench --v16 --cold` rows passed on `compute-node-3` with `max_abs=0`, `{"correct": true}`):
+   - `dense_rows_nt M=6 N=5120 K=2048` (`wo_b`): `0.189 -> 0.1033 ms` (`203.8 GB/s`, `83.7%` BW, `1.82x` faster)
+   - `fp8_512x1_nt M=6 N=3072 K=4096` (`wo_a`): `0.136 -> 0.0832 ms` (`153.6 GB/s`, `63.1%` BW, `1.63x` faster)
+   - `bf16_pair M=1 N=1792 K=5120` (`wq_a+wkv`): `0.0877 ms` (`209.5 GB/s`, `86.0%` BW)
+2. `66e13120` `kernels/runtime/`: wired `hm_rdma_exchange_idle_worker` (50 us eager spin -> 100 us `clock_nanosleep`) into `run_worker()` top-of-loop command wait. Dropped idle worker CPU temps (`compute-node-2 86 -> 57 C`, `compute-node-3 76 -> 56 C`) with 0 us added between active steps.
+3. `4101b5cd` `ops/tune-latency.sh`: fixed systemd `+` root prefix on `ExecStartPre`/`ExecStopPost` GPU DPM hooks (`dpm=high`, `2900 MHz SCLK / 2000 MHz FCLK`).
+4. `4bec68ff` `ops/gpu-fan-watch.sh`, `ops/systemd/halomesh-gpu-fan-watch.service`: installed dev-built `fw-ectool` (`/usr/local/bin/fw-ectool`, ramps fans to `4,000-4,636 RPM` under GPU load) and updated fan watcher to guard `max(amdgpu, k10temp)` at 1 s intervals with `86 C` thermal cap / `8 C` hysteresis. Drop-in `30-v179-perf.conf` unsets stale `HALOMESH_DFLY_INDEX`/`SHARD` (switching from broken V2e to DSpark) and sets tuned V17.9 flags.
+
+### Live production V17.9 qualification (`cluster-address:8080`, 0 thermal trips)
+
+| Workload (N runs) | V17.1 `bal/auto` | Live V17.9 (fan-watch 149 W + `dpm=high`) | Change |
+|---|---:|---:|---:|
+| `short_chat_b1` (n=5) TTFT / decode | `314.5 ms / 17.35` | **`288.3 ms / 27.88 tok/s`** | **-8.3% TTFT / +60.7% dec (`perf_gate.py` PASS)** |
+| `agent_fresh_code_b1` (n=3) TTFT / decode | `378.1 ms / 21.25` | **`344.1 ms / 45.59 tok/s`** | **-9.0% TTFT / +114.5% dec** |
+| `agent_edit_cached_b1` (7.8K, 7680 cached, n=3) | `585.0 ms / --` | **`516.9 ms / 102.88 tok/s`** | **-11.6% TTFT / >100 tok/s dec** |
+| `cold_pp4k` (~4143 tok, n=3) TTFT / tok/s | `4,012.9 ms / 1,032` | **`3,719.0 ms / 1,114.0 tok/s`** | **-7.3% TTFT** |
+| `cold_pp8k` (~8223 tok, n=3) TTFT / tok/s | `6,656.2 ms / 1,235` | **`6,108.1 ms / 1,346.2 tok/s`** | **-8.2% TTFT** |
+| `agent_b2` (2 parallel agents, n=3) med / agg | `10.59 / 19.64` | **`23.04 / 41.85 tok/s`** | **+117.6% med / +113.1% agg** |
+| `agent_b7` (7 parallel agents, n=3) med / agg | `4.41 / 27.79` | **`9.24 / 55.81 tok/s`** | **+109.5% med / +100.8% agg** |
+| Real 16.9K cold `http.rs` (16,982 tok) | `12.52 s` (V17.8) | **`12.00 s (1,415.3 tok/s) / 51.90 dec`** | **-4.2% TTFT / +53.6% dec vs V17.8** |
+| Real 32.6K cold `forward.cpp` (32,621 tok) | `23.77 s` (V17.1) | **`21.78 s (1,497.7 tok/s) / 79.43 dec`** | **-8.4% TTFT vs V17.1** |
+
+- **Cold-key greedy determinism:** `128/128` tokens exact match (`63c7800f847ee524`).
+- **Peak thermals (0 trips):** `compute-node-1 151 W / 90 C CPU / 89 C GPU`, `compute-node-2 119 W / 88 C CPU / 89 C GPU`, `compute-node-3 130 W / 87 C CPU / 82 C GPU`.
+- **Gates & tests:** `14/14` kernel CTests PASS, `10/10` runtime CTests PASS, `audit_isa.py gfx1151` PASS (wave32, 0 spills, 0 scratch, 0 FP64), `perf_gate.py` `short_chat_b1` PASS (`ttft_ms` +8.33% CI +7.37..+9.09%, `prefill_tok_s` +9.09% CI +7.96..+10.00%, `decode_tok_s` +60.69% CI +28.87..+265.42%), `find_litter.py --base e013e8be` 0 hits.
+
+
