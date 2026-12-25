@@ -346,3 +346,39 @@ Real-codebase live qualification on V17.8 `balanced + dpm=high` (0 thermal trips
 - **Gates & tests:** `14/14` kernel CTests PASS, `10/10` runtime CTests PASS, `13/13` Armor CTests PASS, `115/115` `control-plane` release tests PASS, `audit_isa.py gfx1151` PASS (wave32, 0 spills, 0 scratch, 0 FP64), `perf_gate.py` `short_chat_b1` PASS (`ttft_ms` +0.92% CI +0.61..+1.94%, `prefill_tok_s` +0.93% CI +0.61..+1.98%, `decode_tok_s` +1.79%), `perf_redflag_scan.py --base 4ee2b0fe` 0 HIGH / 3 CHECK (all justified/false-positive), `find_litter.py --base 4ee2b0fe` 0 hits.
 
 
+
+## 2026-12-25 — Regular DSpark and auxiliary model measurements
+
+Base fc699b73, candidate c1d43d39 through c3777f50. Source only. An independent reviewer reviewed the changes and recommended holding deployment.
+
+### Unchanged V18 service
+
+Five rounds per scenario, fresh owners, no cache hits, sampled generation at temperature 1 with thinking disabled. We checked token counts for all 45 outputs against usage. Each short request generated 128 tokens. Rates measure client delivery from token offsets in streaming events. For three users we counted tokens delivered after the latest first event through the earliest last event, inclusive of the latter. Event buffering can shift boundary counts. Power profiles varied. These are observations on the baseline.
+
+| Workload | Median tokens/s per user (range) | Median of slowest user per round | Median first token |
+|---|---:|---:|---:|
+| Chat, solo | 21.18 (21.06–24.11) | 21.18 | 236 ms |
+| Chat, three | 15.28 (12.82–16.68) | 14.15 | 549 ms |
+| Coding, solo | 37.60 (36.72–45.48) | 37.60 | 245 ms |
+| Coding, three | 19.38 (17.16–21.40) | 18.77 | 573 ms |
+
+Fresh 3,890-token input, 16 output tokens, median 3.804 s to first token (3.738–3.920 s). Effective input rate including first token was about 1,023 tokens/s. In separate greedy checks solo repeats matched, while solo versus concurrent outputs differed in six of six comparisons on the original service. This alone cannot establish a quality change. Require matched three-rank logits, generation, sustained performance and service checks before promotion. The target remains 40 tokens/s per concurrent user.
+
+### Isolated timings
+
+Single-rank gfx1151 component probes on balanced power with identical output bytes. Component timings cover experimental builds, not the final combined service. The selected release passed 14 kernel and 10 runtime host tests and ISA checks for wave32, zero spills, zero scratch and zero FP64. Kernel sanitizer suite passed 14/14.
+
+- Sparse attention reuses rotary phases and normalization and pads shared storage. All 32 short shapes took 18.2–24.7% less time, six runs per side in three ABBA cycles.
+- Wider W2 tiles reuse activation reads. Four split-queue cases took 0.67–6.25% less time, five runs per side after excluding two mixed-profile runs.
+- Grouping full 64-row blocks reduces launch count in long DualPipe attention. Eight cases at 128–1,025 rows took 2.40–22.75% less time in ten samples per side within a device invocation. This does not measure ordinary 4K prompt speed.
+- Excluded dense changes despite nine-row improvements because three six-row cases slowed 1.11–1.47% with inconclusive gates. Held index reuse, speculative scheduling and sampling changes pending parity and service evidence.
+
+### Auxiliary models
+
+Final CPU comparisons used one discarded warmup per side followed by three ABBA cycles (six measured per side). Shared development host, concurrent jobs, directional results only.
+
+- OCR reuses vision values and key/value loads, tiles BF16 panels and vectorizes layout. One thread, synthetic upright 800×800 two-region page, native weights, model opening excluded. Direct median 18.448 → 9.574 s (48.10% lower), prepacked 14.763 → 8.317 s (43.67% lower). Identical page output and 413,696 byte-exact FP32 logits on a separate decoder fixture. Release 26/26, BF16-disabled and sanitizer 24/24 each plus a model-backed sanitizer decoder rerun.
+- Armor indexes merge pairs contiguously and avoids duplicate marker searches. Four prompt preparations took 35.2–40.6% less time (microseconds). IDs and scores matched. Forward time dominates and showed no significant improvement. No policy change. Release 14/14. Sanitizers 13/14 initially, guard_cache hit its deadline under load and passed twice in isolation including original CPU settings and timeout.
+- Audio drains large pushes in bounded windows. Callers must keep input unchanged through callbacks. Release 13/13 and host sanitizer 1/1. The streaming test uses a mock. Production NPU transcription remains unavailable pending graph integration. No transcription speed claim.
+
+Scan dispositions against fc699b73. Justified both CMake changes for test registration only. Both logging hits are false positives in a test executable. The attention storage warning is justified by the padded array and 32 shape measurements. All six evaluation-file hits are justified by added tokenizer, audio, layout, panel, decoder and vision parity coverage. No thresholds relaxed. Cleanup found no litter.
