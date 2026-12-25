@@ -1,4 +1,5 @@
 #include "../../hip/common.hpp"
+#include "../../hip/hc.hpp"
 #include "runtime_internal.hpp"
 #include "vision_order.hpp"
 #include "vision_v1b.hpp"
@@ -578,7 +579,7 @@ __global__ void k_hc_pre_rmsnorm(const Bf8 *x, const float *pre, unsigned stride
 __global__ void k_hc_post(const Bf8 *x, const Bf8 *resid, const float *out24, Bf8 *y) {
     constexpr unsigned width = kHidden/8;
     unsigned r = blockIdx.x;
-    const float *p = out24 + r*24 + 4, *c = p+4;
+    const float *p = out24 + r*24;
     for (unsigned d = threadIdx.x; d < width; d += blockDim.x) {
         unsigned off = r*4*width+d;
         Bf8 xv = x[r*width+d], a = resid[off], b = resid[off+width],
@@ -588,9 +589,7 @@ __global__ void k_hc_post(const Bf8 *x, const Bf8 *resid, const float *out24, Bf
             Bf8 result;
 #pragma unroll
             for (unsigned i = 0; i < 8; ++i) {
-                float sum = c[h]*expand(a[i]) + c[4+h]*expand(b[i]) +
-                            c[8+h]*expand(u[i]) + c[12+h]*expand(v[i]);
-                result[i] = bf16(p[h]*expand(xv[i]) + sum);
+                result[i] = hm::hc_post(p, h, xv[i], a[i], b[i], u[i], v[i]);
             }
             y[off+h*width] = result;
         }
@@ -2743,11 +2742,42 @@ __global__ void k_dense_rows(const hm::ZipStrip *x, const uint16_t *raw, hm_zip3
 }
 
 #if HM_TIER1_EAGER_FUSIONS
+struct HeadZipLoad {
+    uint64_t sm;
+    unsigned word;
+};
+
+template <unsigned Lane> __device__ __forceinline__ unsigned head_quad_word(unsigned word) {
+    static_assert(Lane < 4);
+    return __builtin_amdgcn_update_dpp(0, word, 0x55 * Lane, 15, 15, true);
+}
+
+template <bool NonTemporal>
+__device__ __forceinline__ HeadZipLoad head_fetch_zip8(hm_zip3 w, size_t i) {
+    const unsigned q = threadIdx.x & 3u;
+    const size_t block = i >> 5;
+    const unsigned *meta = (q == 3u) ? (w.prefix + block) : (w.planes + 3 * block + q);
+    uint64_t sm;
+    if constexpr (NonTemporal) {
+        sm = __builtin_nontemporal_load(reinterpret_cast<const uint64_t *>(w.sign_mantissa + i));
+    } else {
+        __builtin_memcpy(&sm, w.sign_mantissa + i, sizeof(sm));
+    }
+    return {sm, *meta};
+}
+
+__device__ __forceinline__ hm::ZipStrip head_unzip8(hm_zip3 w, size_t i, HeadZipLoad v) {
+    hm::ZipBlock p{head_quad_word<0>(v.word), head_quad_word<1>(v.word),
+                   head_quad_word<2>(v.word), head_quad_word<3>(v.word)};
+    return hm::unzip8(w, p, i, v.sm);
+}
+
 /* F6: Fused head GEMV + local argmax for all-greedy M<=16 decode.
  * Preserves the exact 4-chain dense_accumulate + dense_sum + sum_wave order of
  * dense.hip and the exact tie-breaking / NaN / kPickError rules of k_logits_argmax.
  * Uses 192 B inside the idle, self-resetting 256-byte hc_counters buffer. */
-template <unsigned Rows, bool Packed, bool AddMain = false>
+template <unsigned Rows, bool Packed, bool AddMain = false, bool Exact = false,
+          bool SmNt = true>
 __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, hm_zip3 packed,
                                    unsigned m, unsigned n_local, unsigned k, unsigned col_off,
                                    uint32_t *tokens, float *vals, uint64_t *best_keys,
@@ -2761,19 +2791,53 @@ __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, h
 
     if (col < n_local) {
         float sums[Rows][4]{};
+        constexpr bool pipeline2 = Packed && Rows <= 6;
+        auto load_raw = [&](size_t w) {
+            return __builtin_nontemporal_load(reinterpret_cast<const hm::ZipStrip *>(raw + w));
+        };
+        const size_t row_base = size_t(col) * k;
+        auto next_zip = [&] {
+            if constexpr (Packed)
+                return lane * 8 < k ? head_fetch_zip8<SmNt>(packed, row_base + lane * 8)
+                                    : HeadZipLoad{};
+            else
+                return lane * 8 < k ? load_raw(row_base + lane * 8) : hm::ZipStrip{};
+        }();
+        HeadZipLoad next_zip2{};
+        if constexpr (pipeline2) {
+            if (lane * 8 + 256 < k)
+                next_zip2 = head_fetch_zip8<SmNt>(packed, row_base + lane * 8 + 256);
+        }
         for (unsigned j = lane * 8; j < k; j += 256) {
-            const size_t w = size_t(col) * k + j;
+            const size_t w = row_base + j;
             hm::ZipStrip v;
-            if constexpr (Packed) v = hm::unzip8(packed, hm::zip_block(packed, w / 32), w);
-            else __builtin_memcpy(&v, raw + w, sizeof(v));
+            if constexpr (pipeline2) {
+                HeadZipLoad cur = next_zip;
+                next_zip = next_zip2;
+                if (j + 512 < k) next_zip2 = head_fetch_zip8<SmNt>(packed, row_base + j + 512);
+                v = head_unzip8(packed, w, cur);
+            } else if constexpr (Packed) {
+                HeadZipLoad cur = next_zip;
+                if (j + 256 < k) next_zip = head_fetch_zip8<SmNt>(packed, row_base + j + 256);
+                v = head_unzip8(packed, w, cur);
+            } else {
+                v = next_zip;
+                if (j + 256 < k) next_zip = load_raw(row_base + j + 256);
+            }
 #pragma unroll
             for (unsigned r = 0; r < Rows; ++r) {
-                if (first + r < m) hm::dense_accumulate(sums[r], v, x[((first + r) * k + j) / 8]);
+                if constexpr (Exact) {
+                    hm::dense_accumulate(sums[r], v, x[((first + r) * k + j) / 8]);
+                } else if (first + r < m) {
+                    hm::dense_accumulate(sums[r], v, x[((first + r) * k + j) / 8]);
+                }
             }
         }
 #pragma unroll
         for (unsigned r = 0; r < Rows; ++r) {
-            if (first + r >= m) break;
+            if constexpr (!Exact) {
+                if (first + r >= m) break;
+            }
             const float dot = hm::sum_wave(hm::dense_sum(sums[r]));
             if (!lane) {
                 const float value =
@@ -2794,7 +2858,7 @@ __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, h
     hm::sync_lds();
 
     const unsigned r = threadIdx.x;
-    if (r >= Rows || first + r >= m) return;
+    if (r >= Rows || (!Exact && first + r >= m)) return;
     float bv = -INFINITY;
     uint32_t bt = UINT32_MAX;
 #pragma unroll
@@ -3488,25 +3552,39 @@ hm_engine_status_t head_gemv_local_argmax(const TensorRef &w, const uint16_t *x,
     auto *best_keys = reinterpret_cast<uint64_t *>(scratch_counters);
     auto *done_counts = scratch_counters + 32u;
     const bool add_main = main_logits != nullptr;
-    auto launch = [&]<unsigned R, bool Packed, bool AddMain>() {
+    const bool sm_aligned = w.is_zip3 && (uintptr_t(w.zip3.sign_mantissa) & 7u) == 0u;
+    auto launch = [&]<unsigned R, bool Packed, bool AddMain, bool Exact, bool SmNt>() {
         dim3 grid((w.rows + 3u) / 4u, (rows + R - 1u) / R);
-        k_head_gemv_argmax<R, Packed, AddMain><<<grid, 128, 0, g_stream>>>(
+        k_head_gemv_argmax<R, Packed, AddMain, Exact, SmNt><<<grid, 128, 0, g_stream>>>(
             reinterpret_cast<const hm::ZipStrip *>(x), reinterpret_cast<const uint16_t *>(w.ptr),
             w.zip3, rows, w.rows, w.cols, col_off, tokens, vals, best_keys, done_counts,
             main_logits, indices, g_err);
     };
-    auto dispatch_mode = [&]<unsigned R>() {
+    auto dispatch_mode = [&]<unsigned R, bool Exact>() {
         if (w.is_zip3) {
-            if (add_main) launch.template operator()<R, true, true>();
-            else launch.template operator()<R, true, false>();
+            if (sm_aligned) {
+                if (add_main) launch.template operator()<R, true, true, Exact, true>();
+                else launch.template operator()<R, true, false, Exact, true>();
+            } else {
+                if (add_main) launch.template operator()<R, true, true, Exact, false>();
+                else launch.template operator()<R, true, false, Exact, false>();
+            }
         } else {
-            if (add_main) launch.template operator()<R, false, true>();
-            else launch.template operator()<R, false, false>();
+            if (add_main) launch.template operator()<R, false, true, Exact, true>();
+            else launch.template operator()<R, false, false, Exact, true>();
         }
     };
-    if (rows == 1u) dispatch_mode.template operator()<1>();
-    else if (rows <= 4u) dispatch_mode.template operator()<4>();
-    else dispatch_mode.template operator()<8>();
+    switch (rows) {
+    case 1u: dispatch_mode.template operator()<1, true>(); break;
+    case 2u: dispatch_mode.template operator()<2, true>(); break;
+    case 3u: dispatch_mode.template operator()<3, true>(); break;
+    case 4u: dispatch_mode.template operator()<4, true>(); break;
+    case 5u: dispatch_mode.template operator()<5, true>(); break;
+    case 6u: dispatch_mode.template operator()<6, true>(); break;
+    case 7u: dispatch_mode.template operator()<7, true>(); break;
+    case 8u: dispatch_mode.template operator()<8, true>(); break;
+    default: dispatch_mode.template operator()<8, false>(); break;
+    }
     return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 #else
     (void)w; (void)x; (void)rows; (void)col_off; (void)tokens; (void)vals; (void)scratch_counters;
