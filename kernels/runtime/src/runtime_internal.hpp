@@ -71,6 +71,11 @@ constexpr uint32_t kAttnBatchRows = kMaxRows / 2; // largest collective is 4096 
 constexpr uint32_t kSpecBatchRows = 576;
 constexpr uint32_t kSpecMaxDrafts = 512;
 constexpr uint32_t kSpecMaxRows = kSpecMaxDrafts + 1;
+/* Adaptive multi-sequence drafting throttles on accepted drafts, not emitted
+ * tokens (ema_accept includes the always-emitted bonus token). */
+constexpr float kDraftBackoffEma = 1.25f;
+constexpr unsigned kDraftBackoffRejects = 3;
+constexpr uint16_t kDraftProbeSteps = 4;
 constexpr uint32_t kSpecCompMaxRows = kSpecBatchRows;
 constexpr uint32_t kDsparkSlots = 64;
 constexpr uint32_t kDflySlots = 16;
@@ -492,11 +497,34 @@ struct SeqState {
     bool dfly_prev_valid = false;
     float ema_accept = 3.f;
     bool suffix_hit = false;
+    uint16_t reject_streak = 0;
+    uint16_t backoff_steps = 0;
+    bool backed_off() const {
+        // A caller-supplied low EMA with no observed rejection still gets one
+        // exploratory draft; real streams always carry rejection evidence.
+        return reject_streak >= kDraftBackoffRejects ||
+               (reject_streak && ema_accept < kDraftBackoffEma);
+    }
     void observe(unsigned rows, unsigned emitted) {
+        if (rows <= 1) {
+            // Zero-draft steps advance the probe clock while backed off.
+            if (backed_off() && backoff_steps < UINT16_MAX) ++backoff_steps;
+            return;
+        }
+        const bool accepted_any = emitted > 1;
+        if (accepted_any) {
+            reject_streak = 0;
+            backoff_steps = 0;
+        } else {
+            if (reject_streak < UINT16_MAX) ++reject_streak;
+            backoff_steps = 0;
+        }
         // With one draft, perfect acceptance is censored at two. Counting it
         // as a decline would disable drafting even on a perfect streak.
-        if (rows <= 1 || (rows == 2 && emitted == rows && ema_accept > 2.f)) return;
+        if (rows == 2 && emitted == rows && ema_accept > 2.f) return;
         ema_accept += 0.25f*(float(emitted)-ema_accept);
+        // One accepted probe is enough evidence to leave full backoff.
+        if (accepted_any && ema_accept < kDraftBackoffEma) ema_accept = kDraftBackoffEma;
     }
     uint32_t draft_cap(unsigned active, bool adaptive,
                        unsigned max_active = 3, unsigned multi_k = 2) const {
@@ -505,9 +533,16 @@ struct SeqState {
         if (active > max_active) return 0u;
         unsigned limit = std::min(unsigned(kMtpBlock), multi_k);
         if (!limit) return 0u;
-        // Reserve one exploratory draft even after a streak of rejections.
-        // The batch allocator applies the shared row budget after this cap.
-        return std::clamp(unsigned(ema_accept * 2.f), 1u, limit);
+        if (backed_off()) {
+            // Probe with one draft every kDraftProbeSteps so a stream that
+            // turns repetitive (prose -> code) recovers without guessing.
+            return backoff_steps % kDraftProbeSteps == kDraftProbeSteps - 1 ? 1u : 0u;
+        }
+        // ema_accept counts the always-emitted bonus token (1.0 == zero
+        // accepted drafts). The batch allocator shares remaining rows by EMA.
+        if (ema_accept < 1.75f) return std::min(limit, 1u);
+        if (ema_accept <= 2.3f) return std::min(limit, 2u);
+        return std::min(limit, std::max(2u, unsigned(ema_accept * 2.f)));
     }
     uint32_t external_source = 0;
     // An offer reserves verification width, but has no token IDs or q yet.

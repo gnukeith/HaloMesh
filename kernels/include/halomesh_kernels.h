@@ -348,7 +348,7 @@ hm_status_t hm_zip3_gemm_pair_bf16(hm_context, const hm_bf16 *x, hm_zip3 a, hm_z
                                    hm_bf16 *ya, hm_bf16 *yb, uint32_t m, uint32_t na,
                                    uint32_t nb, uint32_t k);
 
-// Decode M=2..8, topk=6. Select routes and build the validated schedule
+// Decode M=2..16, topk=6. Select routes and build the validated schedule
 // in one block, then enqueue the same projections as hm_moe_decode_dedup.
 // The writable outputs ids and routes replace p.ids and p.routes. With
 // round_bf16=1 route weights are rounded to BF16 and expanded to FP32.

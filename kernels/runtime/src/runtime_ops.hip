@@ -203,7 +203,7 @@ template <unsigned Stride> __device__ __forceinline__ float hc_sum4(float v) {
     return v + hm::exchange<Stride * 2>(v);
 }
 
-/* F1b: Fused HC projection (replicated 24-row fn, M=1..8) + exact Sinkhorn.
+/* F1b: Fused HC projection (replicated 24-row fn, M=1..16) + exact Sinkhorn.
  * Uses counters[0..23] for per-column 8-split arrival and counters[24] for
  * 24-column arrival; all counters self-reset to 0 before returning. */
 template <unsigned R>
@@ -223,6 +223,7 @@ __global__ void k_hc_proj_sinkhorn(const Bf8 *x, const Fl4 *fn, const float *sca
             Bf8 v = x[j * chunks + i];
             ss[j] = hc_square(ss[j], v);
             dot[j] = hc_dot(dot[j], v, lo, hi);
+            if constexpr (R > 8) __builtin_amdgcn_sched_barrier(0);
         }
     }
     __shared__ float sh[8];
@@ -271,6 +272,7 @@ __global__ void k_hc_proj_sinkhorn(const Bf8 *x, const Fl4 *fn, const float *sca
     /* Exact 16-lane Sinkhorn matching ops.hip::sinkhorn bit-for-bit. */
     constexpr float eps = 1.e-6f;
     const unsigned lane = t % 16, half = t / 16;
+#pragma unroll 1
     for (unsigned r = half; r < R; r += 2) {
         const auto *mix_u = reinterpret_cast<const unsigned *>(hc_mix_out + r * 24);
         float *out = sinkhorn_out + r * 24;
@@ -3487,7 +3489,7 @@ hm_engine_status_t hc_proj_sinkhorn(const uint16_t *x, const float *fn, uint32_t
                                     const float *scale, const float *base, float *hc_mix_out,
                                     float *sinkhorn_out, float *partial, uint32_t *counters) {
 #if HM_TIER1_EAGER_FUSIONS
-    if (!n_rows || n_rows > 8u || !x || !fn || !scale || !base || !hc_mix_out || !sinkhorn_out ||
+    if (!n_rows || n_rows > 16u || !x || !fn || !scale || !base || !hc_mix_out || !sinkhorn_out ||
         !partial || !counters)
         return HM_ENGINE_E_INVALID;
     auto *a = reinterpret_cast<const Bf8 *>(x);
@@ -3505,6 +3507,14 @@ hm_engine_status_t hc_proj_sinkhorn(const uint16_t *x, const float *fn, uint32_t
     case 6: launch.template operator()<6>(); break;
     case 7: launch.template operator()<7>(); break;
     case 8: launch.template operator()<8>(); break;
+    case 9: launch.template operator()<9>(); break;
+    case 10: launch.template operator()<10>(); break;
+    case 11: launch.template operator()<11>(); break;
+    case 12: launch.template operator()<12>(); break;
+    case 13: launch.template operator()<13>(); break;
+    case 14: launch.template operator()<14>(); break;
+    case 15: launch.template operator()<15>(); break;
+    case 16: launch.template operator()<16>(); break;
     }
     return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 #else

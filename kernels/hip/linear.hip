@@ -1980,10 +1980,11 @@ template <bool Split = false, unsigned Short = 3>
 __global__ void route_schedule(auto p, const float *logits, const float *bias,
                                unsigned *ids, float *routes, bool rounded, unsigned *err) {
     unsigned t = threadIdx.x, r = t / 32;
-    __shared__ float raw[8][512], weights[8 * 6];
-    __shared__ unsigned selected[8 * 6];
-    if (r < p.m)
-        route_row<false>(logits, bias, selected, weights, nullptr, r, p.experts, raw[r], err, rounded);
+    __shared__ float raw[8][512], weights[16 * 6];
+    __shared__ unsigned selected[16 * 6];
+    for (unsigned row = r; row < p.m; row += 8)
+        route_row<false>(logits, bias, selected, weights, nullptr, row, p.experts, raw[r], err,
+                         rounded);
     // The schedule's first LDS barrier publishes all active waves' routes.
     // Write the caller's outputs once, without reading them back here.
     build_schedule<16, Split, Short>(p, selected, weights, err);
@@ -2021,12 +2022,12 @@ template <bool Split = false, unsigned Short = 3>
 __global__ void route_schedule_and_quant(auto p, const float *logits, const float *bias,
                                          unsigned *ids, float *routes, bool rounded,
                                          unsigned *err) {
-    __shared__ float raw[8][512], weights[8 * 6];
-    __shared__ unsigned selected[8 * 6];
+    __shared__ float raw[8][512], weights[16 * 6];
+    __shared__ unsigned selected[16 * 6];
     if (blockIdx.x == 0) {
         unsigned t = threadIdx.x, r = t / 32;
-        if (r < p.m)
-            route_row<false>(logits, bias, selected, weights, nullptr, r, p.experts, raw[r], err,
+        for (unsigned row = r; row < p.m; row += 8)
+            route_row<false>(logits, bias, selected, weights, nullptr, row, p.experts, raw[r], err,
                              rounded);
         build_schedule<16, Split, Short>(p, selected, weights, err);
         if (t < 6 * p.m) {
@@ -2474,7 +2475,7 @@ hm_status_t hm_moe_decode_dedup_u2(hm_context c, hm_moe_dedup_u2 p) {
 
 hm_status_t hm_topk6_dedup_schedule(hm_context c, const float *logits, const float *bias,
                                    unsigned *ids, float *routes, hm_moe_dedup p, int round_bf16) {
-    if (p.m < 2 || p.m > 8 || p.topk != 6 || !aligned(logits, 4) || !aligned(bias, 4) ||
+    if (p.m < 2 || p.m > 16 || p.topk != 6 || !aligned(logits, 4) || !aligned(bias, 4) ||
         (round_bf16 != 0 && round_bf16 != 1))
         return HM_INVALID_ARGUMENT;
     p.ids = ids;
@@ -2485,7 +2486,7 @@ hm_status_t hm_topk6_dedup_schedule(hm_context c, const float *logits, const flo
 hm_status_t hm_topk6_dedup_schedule_u2(hm_context c, const float *logits, const float *bias,
                                       unsigned *ids, float *routes, hm_moe_dedup_u2 p,
                                       int round_bf16) {
-    if (!HM_TIER1_EAGER_FUSIONS || p.base.m < 2 || p.base.m > 8 || p.base.topk != 6 ||
+    if (!HM_TIER1_EAGER_FUSIONS || p.base.m < 2 || p.base.m > 16 || p.base.topk != 6 ||
         !aligned(logits, 4) || !aligned(bias, 4) || !aligned(p.routed, alignof(hm_expert_u2)) ||
         (round_bf16 != 0 && round_bf16 != 1))
         return HM_INVALID_ARGUMENT;

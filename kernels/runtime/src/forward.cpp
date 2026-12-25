@@ -1246,7 +1246,7 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
             // The fused schedule takes raw routed weights and the text bias.
             // Tier-1 opt-in extends F5 to U2 dedup and M=1 persistent MoE.
             const bool fused_dedup = (e.tier1_fusions || !L.experts_u2_dev) &&
-                                     !e.plan.n_image_rows && rows >= 2 && slice.original <= 8;
+                                     !e.plan.n_image_rows && rows >= 2 && slice.original <= 16;
             const bool fused_m1 = e.tier1_fusions && !e.plan.n_image_rows &&
                                   rows == 1 && slice.original == 1;
             if (!fused_dedup && !fused_m1)
@@ -1406,7 +1406,7 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
                              unsigned(layer-37)*kHidden,kMtpLayers*kHidden);
             auto &fn = ffn ? L.hc_ffn_fn : L.hc_attn_fn;
             const bool fuse_hc_sink = e.tier1_fusions && fn.replicated && fn.rows == 24u &&
-                                      n <= 8u && source.original <= 8u &&
+                                      n <= 16u && source.original <= 16u &&
                                       !(n == 1u && source.original > 1u);
             hm_engine_status_t st;
             if (fuse_hc_sink) {
@@ -2046,9 +2046,10 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     }
     TokenSink sink{e,cb,cb_ctx};
     DraftRequest requests[kSpecSlots];
-    unsigned pending = 0;
+    unsigned pending = 0, prefill_ready = 0;
     auto finish = [&]() {
-        auto status = propose_batch(e, {requests,pending}, decodes, plan.step_id);
+        const unsigned next_active = std::min(kSpecSlots, decodes + prefill_ready);
+        auto status = propose_batch(e, {requests,pending}, next_active, plan.step_id);
         if (status != HM_ENGINE_OK) return status;
         status = check_device_error(e);
         return status != HM_ENGINE_OK ? status : sink.status;
@@ -2199,6 +2200,10 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             if (!prefill) {
                 if (pending >= kSpecSlots || emitted_tokens.empty()) return HM_ENGINE_E_PROTOCOL;
                 requests[pending++] = {s,emitted_tokens.back()};
+            } else if ((sp.flags & 1u) && !s->finished && !emitted_tokens.empty() &&
+                       pending < kSpecSlots) {
+                requests[pending++] = {s,emitted_tokens.back()};
+                ++prefill_ready;
             }
         }
         if (multi && !e.w.dfly && spec_any) {
@@ -2233,10 +2238,16 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         }
         sink.emit(*s,plan.rows[r].slot_index,token);
         const auto &meta = plan.slots[plan.rows[r].slot_index];
-        if (!plan.spec_replay && batch_draft && (sp.flags & 1u) &&
-            (meta.kind == 0 || (meta.kind == 1 && plan.slots.size() == 1))) {
-            if (pending >= kSpecSlots) return HM_ENGINE_E_PROTOCOL;
-            requests[pending++] = {s,token};
+        if (!meta.kind) s->observe(1, 1);
+        if (!plan.spec_replay && batch_draft && (sp.flags & 1u) && !s->finished &&
+            (meta.kind == 0 || meta.kind == 1)) {
+            if (meta.kind == 0) {
+                if (pending >= kSpecSlots) return HM_ENGINE_E_PROTOCOL;
+                requests[pending++] = {s,token};
+            } else if (pending < kSpecSlots) {
+                requests[pending++] = {s,token};
+                ++prefill_ready;
+            }
         }
     }
     for (const auto &run : runs) e.slot_seq[run.seqslot]->processed += run.count;

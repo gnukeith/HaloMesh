@@ -209,7 +209,7 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
     for (int stage = 0; stage < kMtpStages; ++stage) {
         auto &L = e.w.layers[kLayers + stage];
         const bool fuse_hc_attn =
-            e.tier1_fusions && L.hc_attn_fn.replicated && L.hc_attn_fn.rows == 24u && B <= 8u;
+            e.tier1_fusions && L.hc_attn_fn.replicated && L.hc_attn_fn.rows == 24u && B <= 16u;
         if (fuse_hc_attn) {
             st = ops::hc_proj_sinkhorn(
                 cur, reinterpret_cast<const float *>(L.hc_attn_fn.ptr), B,
@@ -301,7 +301,7 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
         st = allreduce_bf16_inplace(e, e.attn_out_x, B * kHidden);
         if (st != HM_ENGINE_OK) return st;
         const bool fuse_hc_ffn =
-            e.tier1_fusions && L.hc_ffn_fn.replicated && L.hc_ffn_fn.rows == 24u && B <= 8u;
+            e.tier1_fusions && L.hc_ffn_fn.replicated && L.hc_ffn_fn.rows == 24u && B <= 16u;
         if (e.tier1_fusions) {
             if (hm_hc_post_collapse_rmsnorm_bf16(
                     ctx, reinterpret_cast<const hm_bf16 *>(e.attn_out_x),
@@ -855,7 +855,10 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
             if ((e.cfg.rank && s->external_source) ||
                 apply_external_seed(e,*s,std::min(e.suffix_limit,remaining))) continue;
             auto n = ngram_draft(s->history,s->pending_drafts,e.suffix_limit,e.suffix_min);
-            if (n >= 6) {
+            // Long suffixes always win. Short exact matches (4-5 drafts, e.g.
+            // when HALOMESH_SUFFIX_MAX_K is small) only replace DSpark when
+            // its learned expectation (ema_accept - 1) cannot cover them.
+            if (n >= 6 || (n >= 4 && s->ema_accept < float(n))) {
                 s->pending_q_deterministic = s->suffix_hit = true;
                 unsigned cap = s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k);
                 s->pending_draft_count = std::min({n,remaining,cap});

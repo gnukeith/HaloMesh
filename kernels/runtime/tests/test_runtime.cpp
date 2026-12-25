@@ -2884,6 +2884,101 @@ static void test_hc_projection_and_post() {
     }
 }
 
+static void test_hc_proj_sinkhorn_m9_16() {
+    if (!gpu_tests()) return;
+    oracle::DeviceOracle gpu;
+    constexpr unsigned cols = 24;
+    std::vector<uint16_t> x(16*kHcDim);
+    for (unsigned i = 0; i < x.size(); ++i) x[i] = f32_to_bf16((i%73 < 39) ? 1.f : -1.f);
+    std::vector<float> weights(cols*kHcDim);
+    for (unsigned i = 0; i < weights.size(); ++i) weights[i] = float(int(i%29)-14)/64;
+    std::vector<float> scale{0.5f, 0.25f, 0.75f, 1.f}, base(24);
+    for (unsigned i = 0; i < base.size(); ++i) base[i] = float(int(i%11)-5)/8;
+    auto *dx = gpu.upload(x);
+    auto *fn = gpu.upload(weights);
+    auto *ds = gpu.upload(scale);
+    auto *db = gpu.upload(base);
+    auto *mix_ref = gpu.alloc<float>(16*cols), *mix_got = gpu.alloc<float>(16*cols);
+    auto *sink_ref = gpu.alloc<float>(16*cols), *sink_got = gpu.alloc<float>(16*cols);
+    auto *partial = gpu.alloc<float>(cols*16*16);
+    auto *counters = gpu.upload(std::vector<unsigned>(64));
+    auto *error = gpu.upload(std::vector<unsigned>{0});
+    ops::set_ctx(nullptr, error);
+    hm_context ctx{nullptr, error};
+    for (unsigned rows : {9u, 10u, 12u, 16u}) {
+        ops::hc_proj(dx, fn, cols, rows, 0, cols, mix_ref, partial, counters);
+        CHECK(hm_mhc_sinkhorn_fp32(ctx, mix_ref, ds, db, sink_ref, rows) == HM_OK);
+        CHECK(ops::hc_proj_sinkhorn(dx, fn, rows, ds, db, mix_got, sink_got, partial, counters) ==
+              HM_ENGINE_OK);
+        auto mr = gpu.download(mix_ref, rows*cols), mg = gpu.download(mix_got, rows*cols);
+        auto sr = gpu.download(sink_ref, rows*cols), sg = gpu.download(sink_got, rows*cols);
+        CHECK(std::memcmp(mr.data(), mg.data(), mr.size()*sizeof(float)) == 0);
+        CHECK(std::memcmp(sr.data(), sg.data(), sr.size()*sizeof(float)) == 0);
+        CHECK(gpu.download(error, 1)[0] == 0);
+    }
+}
+
+static void test_fused_dedup_m9_16() {
+    if (!gpu_tests()) return;
+    oracle::DeviceOracle gpu;
+    constexpr unsigned rows_max = 16, k = 64, hidden = 32, experts = 16, topk = 6;
+    auto *dx = gpu.upload(std::vector<uint16_t>(rows_max*k, f32_to_bf16(0.5f)));
+    std::vector<hm_expert> expert(experts + 1);
+    auto *planar = gpu.upload(std::vector<uint8_t>(hidden*k/2, 0x22));
+    auto *scales_ok = gpu.upload(std::vector<uint8_t>(hidden*(k/32), 127));
+    auto *data_w2 = gpu.upload(std::vector<uint8_t>(k*hidden/2, 0x22));
+    auto *scales_w2 = gpu.upload(std::vector<uint8_t>(k*(hidden/32), 127));
+    auto *fp8_a = gpu.upload(std::vector<uint8_t>(hidden*k, 0x30));
+    auto *fp8_sa = gpu.upload(std::vector<uint8_t>((hidden/32)*(k/32), 127));
+    auto *fp8_b = gpu.upload(std::vector<uint8_t>(k*hidden, 0x30));
+    auto *fp8_sb = gpu.upload(std::vector<uint8_t>((k/32)*(hidden/32), 127));
+    for (unsigned e = 0; e <= experts; ++e) {
+        hm_weights w1 = e < experts ? hm_weights{planar, scales_ok} : hm_weights{fp8_a, fp8_sa};
+        hm_weights w2 = e < experts ? hm_weights{data_w2, scales_w2} : hm_weights{fp8_b, fp8_sb};
+        expert[e] = {w1, w1, w2};
+    }
+    std::vector<float> logits(rows_max*experts), bias(experts);
+    for (unsigned i = 0; i < logits.size(); ++i) logits[i] = float(int((i*37) % 101) - 50) / 17.f;
+    for (unsigned i = 0; i < bias.size(); ++i) bias[i] = float((i*3) % 7) / 9.f;
+    auto *dlogits = gpu.upload(logits), *dbias = gpu.upload(bias);
+    auto *ids_ref = gpu.alloc<unsigned>(rows_max*topk);
+    auto *routes_ref = gpu.alloc<float>(rows_max*topk);
+    auto *ids_got = gpu.alloc<unsigned>(rows_max*topk);
+    auto *routes_got = gpu.alloc<float>(rows_max*topk);
+    auto *y_ref = gpu.alloc<float>(rows_max*k);
+    auto *y_got = gpu.alloc<float>(rows_max*k);
+    auto *error = gpu.upload(std::vector<unsigned>{0});
+    size_t max_bytes = hm_moe_decode_dedup_scratch_bytes(rows_max, k, hidden, experts, topk);
+    CHECK(max_bytes > 0);
+    std::vector<uint8_t> scratch_host(max_bytes);
+    auto *scratch = gpu.upload(scratch_host);
+    ops::set_ctx(nullptr, error);
+    hm_context ctx{nullptr, error};
+    const char *saved = std::getenv("HALOMESH_TIER1_FUSIONS");
+    std::string saved_env = saved ? saved : "";
+    bool had_env = saved != nullptr;
+    CHECK(setenv("HALOMESH_TIER1_FUSIONS", "1", 1) == 0);
+    for (unsigned m : {9u, 10u, 12u, 16u}) {
+        CHECK(hm_moe_route_topk6_fp32(ctx, dlogits, dbias, ids_ref, routes_ref, nullptr, nullptr,
+                                      nullptr, m, experts) == HM_OK);
+        hm_moe_dedup ref{dx, expert.data(), nullptr, nullptr, nullptr, ids_ref, routes_ref, scratch,
+                         max_bytes, y_ref, m, k, hidden, experts, topk};
+        CHECK(hm_moe_decode_dedup(ctx, ref) == HM_OK);
+        hm_moe_dedup got{dx, expert.data(), nullptr, nullptr, nullptr, ids_got, routes_got, scratch,
+                         max_bytes, y_got, m, k, hidden, experts, topk};
+        CHECK(hm_topk6_dedup_schedule(ctx, dlogits, dbias, ids_got, routes_got, got, 0) == HM_OK);
+        auto ir = gpu.download(ids_ref, m*topk), ig = gpu.download(ids_got, m*topk);
+        auto rr = gpu.download(routes_ref, m*topk), rg = gpu.download(routes_got, m*topk);
+        auto yr = gpu.download(y_ref, m*k), yg = gpu.download(y_got, m*k);
+        CHECK(std::memcmp(ir.data(), ig.data(), ir.size()*sizeof(unsigned)) == 0);
+        CHECK(std::memcmp(rr.data(), rg.data(), rr.size()*sizeof(float)) == 0);
+        CHECK(std::memcmp(yr.data(), yg.data(), yr.size()*sizeof(float)) == 0);
+        CHECK(gpu.download(error, 1)[0] == 0);
+    }
+    if (had_env) setenv("HALOMESH_TIER1_FUSIONS", saved_env.c_str(), 1);
+    else unsetenv("HALOMESH_TIER1_FUSIONS");
+}
+
 static void test_hc_pre_rmsnorm() {
     for (unsigned stride : {4u, 24u}) {
         float mix[48] = {};
@@ -3700,11 +3795,13 @@ static void test_draft_batch() {
     seq[5].processed = HM_CONTEXT_MAX-1;
     for (unsigned i = 0; i < 60; ++i) seq[6].history.append(i%20);
     CHECK(plan_drafts(e,requests,16,b) == HM_ENGINE_OK);
-    CHECK(b.size == 14 && b.rows == 64);
+    // Adaptive caps now follow accepted drafts: ema 2.19/2.2 -> k=2,
+    // ema 3.2 -> k=5, default ema 3 -> k=5.
+    CHECK(b.size == 14 && b.rows == 60);
     CHECK(seq[6].suffix_hit && seq[6].pending_draft_count == 40 && seq[6].pending_drafts[0] == 0);
     CHECK(plan_drafts(e,{requests,7},7,b) == HM_ENGINE_OK);
-    CHECK(b.size == 5 && b.rows == 19 && b.slots[1].slot == 24);
-    CHECK(b.slots[2].count == 5 && b.slots[3].count == 4 && b.slots[4].count == 1);
+    CHECK(b.size == 5 && b.rows == 15 && b.slots[1].slot == 24);
+    CHECK(b.slots[2].count == 5 && b.slots[3].count == 2 && b.slots[4].count == 1);
     test_device_draft_batch(b);
     CHECK(seq[6].suffix_hit && seq[6].pending_draft_count == 40);
     CHECK(!seq[1].pending_draft_count && !seq[5].pending_draft_count);
@@ -3713,13 +3810,17 @@ static void test_draft_batch() {
     CHECK(capped.draft_cap(4,true,kSpecSlots,kMtpBlock) == 5);
     capped.observe(2,1);
     capped.observe(2,1);
-    CHECK(capped.draft_cap(4,true,kSpecSlots,kMtpBlock) == 4);
+    // Two rejections leave ema 2.25, which is in the k=2 band (old buggy
+    // formula returned unsigned(2.25*2) == 4).
+    CHECK(capped.draft_cap(4,true,kSpecSlots,kMtpBlock) == 2);
     seq[0].observe(3,3);
     seq[0].observe(3,3);
     CHECK(seq[0].draft_cap(1,true,kSpecSlots,kMtpBlock) == kSpecMaxDrafts);
     for (unsigned i = 2; i <= 256; ++i) CHECK(seq[0].draft_cap(i,true,kSpecSlots,kMtpBlock) == 5);
     for (int i = 0; i < 6; ++i) seq[0].observe(6,1);
-    CHECK(seq[0].draft_cap(8,true,kSpecSlots,kMtpBlock) == 2 && seq[0].draft_cap(4,true,kSpecSlots,kMtpBlock) == 2);
+    // Six consecutive zero-accept bursts force full backoff outside probe steps.
+    CHECK(seq[0].draft_cap(8,true,kSpecSlots,kMtpBlock) == 0 &&
+          seq[0].draft_cap(4,true,kSpecSlots,kMtpBlock) == 0);
     e.adaptive = false;
     CHECK(plan_drafts(e,requests,16,b) == HM_ENGINE_OK && b.slots[0].count == 5);
     seq[5].processed = 100;
@@ -3769,6 +3870,113 @@ static void test_draft_budget() {
     CHECK(b.size == 255 && seq.back().suffix_hit && seq.back().pending_draft_count == 128);
     CHECK(b.rows == 255);
     for (unsigned i = 0; i < b.size; ++i) CHECK(b.slots[i].count == 1);
+}
+
+static void test_adaptive_draft_limits() {
+    Engine e;
+    e.suffix_limit = 0;
+    e.spec_max_active = 3;
+    e.spec_multi_k = kMtpBlock;
+    // Behavior table keyed on emitted tokens (1.0 = zero accepted drafts).
+    auto cap_at = [](float ema, uint16_t rejects = 0) {
+        SeqState s;
+        s.ema_accept = ema;
+        s.reject_streak = rejects;
+        return s.draft_cap(3,true,3,kMtpBlock);
+    };
+    CHECK(cap_at(1.1f,1) == 0 && cap_at(1.249f,1) == 0);
+    CHECK(cap_at(1.1f) == 1); // fresh stream gets one exploratory draft
+    CHECK(cap_at(1.25f) == 1 && cap_at(1.5f) == 1 && cap_at(1.749f) == 1);
+    CHECK(cap_at(1.75f) == 2 && cap_at(2.0f) == 2 && cap_at(2.3f) == 2);
+    CHECK(cap_at(2.31f) == 4 && cap_at(3.0f) == 5 && cap_at(3.2f) == 5);
+    SeqState multi;
+    multi.ema_accept = 3.f;
+    CHECK(multi.draft_cap(3,true,3,2) == 2);       // multi_k caps k
+    CHECK(multi.draft_cap(4,true,3,kMtpBlock) == 0); // active > max_active
+    CHECK(multi.draft_cap(1,true,3,2) == kSpecMaxDrafts);
+
+    // 10,000 consecutive rejections must decay to ema ~= 1.0 and probe with
+    // at most one draft every kDraftProbeSteps, never k >= 2.
+    SeqState s;
+    unsigned probes = 0, capped_steps = 0;
+    for (unsigned i = 0; i < 10000; ++i) {
+        unsigned cap = s.draft_cap(3,true,3,kMtpBlock);
+        if (s.reject_streak >= kDraftBackoffRejects) {
+            ++capped_steps;
+            if (cap) {
+                CHECK(cap == 1);
+                ++probes;
+            }
+        }
+        if (cap) s.observe(std::min(cap,unsigned(kMtpBlock)) + 1, 1);
+        else s.observe(1, 1);
+    }
+    CHECK(s.ema_accept > 0.99f && s.ema_accept < 1.01f);
+    CHECK(capped_steps > 9990);
+    CHECK(probes > 2400 && probes <= 2500);
+    unsigned probes8 = 0;
+    for (unsigned i = 0; i < 2*kDraftProbeSteps; ++i) {
+        unsigned cap = s.draft_cap(3,true,3,kMtpBlock);
+        CHECK(cap <= 1);
+        if (cap) {
+            CHECK(cap == 1);
+            ++probes8;
+            s.observe(2, 1);
+        } else {
+            s.observe(1, 1);
+        }
+    }
+    CHECK(probes8 == 2);
+
+    // Consecutive rejection streak alone backs off, then acceptance recovers
+    // quickly: one probe -> k=1, repeated accepts -> k=2 -> k=4 -> k=5.
+    SeqState r;
+    for (unsigned i = 0; i < 12; ++i) r.observe(2, 1);
+    CHECK(r.reject_streak >= kDraftBackoffRejects);
+    CHECK(r.draft_cap(3,true,3,kMtpBlock) == 0);
+    unsigned probe = 0;
+    for (unsigned i = 0; i < kDraftProbeSteps; ++i) {
+        probe = r.draft_cap(3,true,3,kMtpBlock);
+        if (probe) break;
+        r.observe(1, 1);
+    }
+    CHECK(probe == 1);
+    r.observe(2, 2);
+    CHECK(r.reject_streak == 0 && r.draft_cap(3,true,3,kMtpBlock) == 1);
+    for (unsigned i = 0; i < 4; ++i) {
+        CHECK(r.draft_cap(3,true,3,kMtpBlock) == 1);
+        r.observe(2, 2);
+    }
+    CHECK(r.draft_cap(3,true,3,kMtpBlock) == 2);
+    r.observe(3, 3); // ema ~2.07
+    CHECK(r.draft_cap(3,true,3,kMtpBlock) == 2);
+    r.observe(3, 3); // ema ~2.30 -> high-acceptance scaling
+    CHECK(r.draft_cap(3,true,3,kMtpBlock) == 4);
+    r.observe(5, 5);
+    CHECK(r.draft_cap(3,true,3,kMtpBlock) == kMtpBlock);
+
+    // Short exact suffix matches (n=4) replace learned drafting only when the
+    // learned expectation cannot cover them.
+    SeqState suffix;
+    suffix.slot = 0;
+    suffix.processed = 126;
+    suffix.sp.temperature = 0;
+    suffix.sp.flags = 1;
+    for (unsigned i = 0; i < 200; ++i) suffix.history.append(i+42);
+    for (unsigned i = 0; i < 4; ++i) suffix.history.append(i+42);
+    uint32_t drafts[8]{};
+    CHECK(ngram_draft(suffix.history,drafts,4,4) == 4);
+    e.suffix_limit = 4;
+    DraftRequest req{&suffix, 400};
+    DraftBatch b;
+    suffix.ema_accept = 1.5f;
+    CHECK(plan_drafts(e,{&req,1},1,b) == HM_ENGINE_OK);
+    CHECK(suffix.suffix_hit && suffix.pending_draft_count == 4);
+    suffix.suffix_hit = false;
+    suffix.pending_draft_count = 0;
+    suffix.ema_accept = 5.f;
+    CHECK(plan_drafts(e,{&req,1},1,b) == HM_ENGINE_OK);
+    CHECK(!suffix.suffix_hit && b.size == 1 && b.rows == 5);
 }
 
 static void test_engram_worker() {
@@ -5964,6 +6172,7 @@ int main(int argc, char **argv) {
     test_dfly_groups();
     test_draft_batch();
     test_draft_budget();
+    test_adaptive_draft_limits();
     {
         Engine e;
         CHECK(e.spec_max_active == 3 && e.spec_multi_k == 2);
@@ -6054,6 +6263,8 @@ int main(int argc, char **argv) {
     test_workspace_layout();
     test_workspace_bounds();
     test_tier1_fusions();
+    test_hc_proj_sinkhorn_m9_16();
+    test_fused_dedup_m9_16();
     std::printf("runtime_tests: all checks passed\n");
     return 0;
 }
