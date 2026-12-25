@@ -87,6 +87,7 @@ pub const HM_DRAFT_SOURCE_TEMPLATE: u32 = 2;
 pub const HM_DRAFT_SOURCE_POOL: u32 = 3;
 pub const HM_ENGINE_WORLD_RANK: u32 = 0;
 pub const HM_ARMOR_MAX_CALLS: usize = 8;
+pub const HM_ARMOR_MAX_CHOICE_CALLS: usize = 16;
 /// Native `d1-2B` packed prompt cap enforced before any FabricGate lease.
 pub const HM_ARMOR_MAX_TOKENS: usize = 2048;
 pub const DEFAULT_MAX_BATCH_SEQS: usize = 64;
@@ -2671,8 +2672,11 @@ impl EngineWorker {
             if let Some(speculator) = &self.speculator
                 && let Ok(mut guard) = speculator.lock()
             {
-                let start = input_len.saturating_sub(4096);
-                guard.commit_tokens(scope, &request.input_tokens[start..]);
+                let cap = guard.config().capacity_tokens.max(1);
+                let start = prefix_tokens.max(input_len.saturating_sub(cap));
+                if start < input_len {
+                    guard.commit_tokens(scope, &request.input_tokens[start..]);
+                }
             }
             let session_key = session.as_ref().map(|sreq| sreq.key);
             let park_on_finish = session.as_ref().is_some_and(|sreq| sreq.park_on_finish);
@@ -3113,7 +3117,14 @@ impl EngineWorker {
         }
         let chunk_cap = if use_ring {
             if full_chunk {
-                self.solo_prefill_chunk
+                if self.solo_prefill_chunk > HM_PREFILL_RING_CHUNK_SOLO
+                    && remaining > HM_PREFILL_RING_CHUNK_SOLO
+                    && remaining < HM_PREFILL_RING_CHUNK_SOLO + HM_PREFILL_RING_CHUNK_SOLO / 2
+                {
+                    HM_PREFILL_RING_CHUNK_SOLO
+                } else {
+                    self.solo_prefill_chunk
+                }
             } else {
                 self.budget_chunk(remaining).min(request_cap.max(1))
             }
@@ -4141,7 +4152,7 @@ impl LiveArmorGuard {
             .map_err(|_| ArmorError::Failed("armor user prompt contains a NUL byte".to_owned()))?;
         // SAFETY: `self.armor` is a live guard owned by `self`.
         unsafe { (self.set_fabric_state)(self.armor, HM_ARMOR_FABRIC_IDLE) };
-        for chunk in job.calls.chunks(HM_ARMOR_MAX_CALLS) {
+        for chunk in job.calls.chunks(HM_ARMOR_MAX_CHOICE_CALLS) {
             if cancel.is_cancelled() {
                 return Err(ArmorError::Cancelled);
             }
@@ -4216,7 +4227,7 @@ impl ArmorGuard for LiveArmorGuard {
         }
         let request = CString::new(job.user_prompt.as_str())
             .map_err(|_| ArmorError::Failed("armor user prompt contains a NUL byte".to_owned()))?;
-        for chunk in job.calls.chunks(HM_ARMOR_MAX_CALLS) {
+        for chunk in job.calls.chunks(HM_ARMOR_MAX_CHOICE_CALLS) {
             if cancel.is_cancelled() {
                 return Err(ArmorError::Cancelled);
             }

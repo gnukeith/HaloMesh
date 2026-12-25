@@ -37,6 +37,22 @@ HM_GROUPED void collect_jobs(ExpertJobs<Rows> &a, const unsigned *ids, unsigned 
     a.count = count;
 }
 
+// At most eight rows of six validated routes. One mask gives the owner,
+// queue and ordered job list without rescanning the IDs for each decision.
+HM_GROUPED uint64_t job_mask(const unsigned *ids, unsigned slots, unsigned i) {
+    uint64_t mask = 0;
+    for (unsigned j = 0; j < slots; ++j)
+        mask |= uint64_t(ids[j] == ids[i]) << j;
+    return mask;
+}
+
+HM_GROUPED void collect_mask(ExpertJobs<16> &a, unsigned id, uint64_t mask) {
+    a.id = id;
+    a.count = __builtin_popcountll(mask);
+    for (unsigned i = 0; mask; mask &= mask - 1)
+        a.jobs[i++] = __builtin_ctzll(mask);
+}
+
 HM_GROUPED bool long_list(const unsigned *ids, unsigned slots, unsigned first) {
     unsigned hits = 1;
     for (unsigned j = first + 1; j < slots; ++j)

@@ -953,7 +953,7 @@ __device__ __forceinline__ float group_product(const Group &x, const Group &w) {
     return ((part[0] + part[1]) + (part[2] + part[3])) * x.scale * w.scale;
 }
 
-template <unsigned M, bool EightBit = true, bench::Load Policy = bench::Load::nt>
+template <unsigned M, bool EightBit = true, bench::Load Policy = bench::Load::nt, unsigned Full = 0>
 __device__ void shared_dot(float (&total)[M], const Group *a, unsigned stride, const auto &w,
                            unsigned col, unsigned blocks, unsigned b, unsigned *err,
                            unsigned rows = M) {
@@ -961,7 +961,7 @@ __device__ void shared_dot(float (&total)[M], const Group *a, unsigned stride, c
 #pragma unroll
     for (unsigned r = 0; r < M; r++) {
         __builtin_amdgcn_sched_barrier(0);
-        if (r >= rows) continue;
+        if (r >= Full && r >= rows) continue;
         total[r] += group_product(a[r * stride], weight);
     }
     __builtin_amdgcn_sched_barrier(0);
@@ -1703,7 +1703,7 @@ template <unsigned Rows> struct DecodeScratch {
     }
 };
 
-template <unsigned Rows, bool Split>
+template <unsigned Rows, bool Split, unsigned Short = 3>
 __device__ __forceinline__ void build_schedule(const auto &p, const unsigned *ids,
                                                  const float *routes, unsigned *err) {
     DecodeScratch<Rows> s(p);
@@ -1724,13 +1724,26 @@ __device__ __forceinline__ void build_schedule(const auto &p, const unsigned *id
     bool valid_ids = !bad;
     sync_lds();
     if (valid_ids) {
-        bool active = t < slots && first_job(ids, t);
+        bool active = t < slots;
+        uint64_t mask = 0;
+        if constexpr (Short < 3) {
+            static_assert(Rows == 16 && Split);
+            if (active) {
+                mask = job_mask(ids, slots, t);
+                active = unsigned(__builtin_ctzll(mask)) == t; // includes t itself
+            }
+        } else
+            active = active && first_job(ids, t);
         if (active) {
             // Grow the two queues from opposite ends. Every expert has
             // at least one distinct job, so their combined size fits.
-            bool large = Split && long_list(ids, slots, t);
+            bool large = Short < 3 ? unsigned(__builtin_popcountll(mask)) > Short
+                                   : Split && long_list(ids, slots, t);
             unsigned i = large ? 8 * Rows - 1 - atomicAdd(&heavy, 1u) : atomicAdd(&count, 1u);
-            collect_jobs(s.schedule->active[i], ids, slots, t);
+            if constexpr (Short < 3)
+                collect_mask(s.schedule->active[i], ids[t], mask);
+            else
+                collect_jobs(s.schedule->active[i], ids, slots, t);
         }
         // A full 64 x 8 batch uses every thread, including the shared validator.
         if (active && !valid_expert(expert(p, ids[t]))) atomicOr(&bad, 1u);
@@ -1752,7 +1765,16 @@ __global__ void dedup_schedule(auto p, unsigned *err) {
     build_schedule<Rows, Split>(p, ids, p.routes, err);
 }
 
-__global__ void route_schedule(hm_moe_dedup p, const float *logits, const float *bias,
+template <unsigned Short>
+__global__ void small_schedule(auto p, unsigned *err) {
+    __shared__ unsigned ids[8 * 6];
+    unsigned t = threadIdx.x;
+    if (t < p.m * 6) ids[t] = p.ids[t];
+    build_schedule<16, true, Short>(p, ids, p.routes, err);
+}
+
+template <bool Split = false, unsigned Short = 3>
+__global__ void route_schedule(auto p, const float *logits, const float *bias,
                                unsigned *ids, float *routes, bool rounded, unsigned *err) {
     unsigned t = threadIdx.x, r = t / 32;
     __shared__ float raw[8][512], weights[8 * 6];
@@ -1761,7 +1783,7 @@ __global__ void route_schedule(hm_moe_dedup p, const float *logits, const float 
         route_row<false>(logits, bias, selected, weights, nullptr, r, p.experts, raw[r], err, rounded);
     // The schedule's first LDS barrier publishes all active waves' routes.
     // Write the caller's outputs once, without reading them back here.
-    build_schedule<16, false>(p, selected, weights, err);
+    build_schedule<16, Split, Short>(p, selected, weights, err);
     if (t < 6 * p.m) {
         ids[t] = selected[t];
         routes[t] = weights[t];
@@ -1776,13 +1798,13 @@ __global__ void dedup_quant(hm_moe_dedup p, unsigned *err) {
 }
 
 // F5 (dedup opt-in): schedule build and input quantization are data-independent.
-template <unsigned Rows, bool Split>
+template <unsigned Rows, bool Split, unsigned Short = 3>
 __global__ void dedup_schedule_and_quant(auto p, unsigned *err) {
     if (blockIdx.x == 0) {
         __shared__ unsigned ids[8 * Rows];
         unsigned t = threadIdx.x;
         if (t < p.m * p.topk) ids[t] = p.ids[t];
-        build_schedule<Rows, Split>(p, ids, p.routes, err);
+        build_schedule<Rows, Split, Short>(p, ids, p.routes, err);
         return;
     }
     unsigned waves = blockDim.x / 32;
@@ -1792,6 +1814,7 @@ __global__ void dedup_schedule_and_quant(auto p, unsigned *err) {
 }
 
 // F5 (route + schedule + quant opt-in, raw & U2).
+template <bool Split = false, unsigned Short = 3>
 __global__ void route_schedule_and_quant(auto p, const float *logits, const float *bias,
                                          unsigned *ids, float *routes, bool rounded,
                                          unsigned *err) {
@@ -1802,7 +1825,7 @@ __global__ void route_schedule_and_quant(auto p, const float *logits, const floa
         if (r < p.m)
             route_row<false>(logits, bias, selected, weights, nullptr, r, p.experts, raw[r], err,
                              rounded);
-        build_schedule<16, false>(p, selected, weights, err);
+        build_schedule<16, Split, Short>(p, selected, weights, err);
         if (t < 6 * p.m) {
             ids[t] = selected[t];
             routes[t] = weights[t];
@@ -1816,7 +1839,8 @@ __global__ void route_schedule_and_quant(auto p, const float *logits, const floa
 
 // A short list can hold more consecutive K groups per job in the same
 // LDS allocation. Capacity stays a multiple of both reduction widths.
-template <unsigned M, bool First, bool Shared, unsigned Capacity, bench::Load Policy, unsigned Size>
+template <unsigned M, bool First, bool Shared, unsigned Capacity, bench::Load Policy,
+          unsigned Full = 0, unsigned Size>
 __device__ __forceinline__ void dedup_rows(const auto &p, DecodeScratch<Size> s,
                                            const ExpertJobs<Size> &list,
                                            Group *cache, float (*tile)[32], unsigned *err,
@@ -1848,23 +1872,25 @@ __device__ __forceinline__ void dedup_rows(const auto &p, DecodeScratch<Size> s,
         }
         sync_lds();
         for (unsigned b = lane; b < count; b += lanes) {
-            if constexpr (!Shared && M == 1 && First && Capacity <= 192) {
+            if constexpr (!Shared && M == 1 && (First ? Capacity <= 192 : Capacity == 24)) {
                 // No other job needs these weights. Consume each 128-bit
                 // group directly instead of keeping 16 decoded pairs live.
-                gate[0] += dot<false, false, true, Policy>(cache[b], w.w1, col, blocks, start + b, err);
-                up[0] += dot<false, false, true, Policy>(cache[b], w.w3, col, blocks, start + b, err);
-            } else {
-                shared_dot<M, Shared, Policy>(gate, cache + b * pitch, 1, First ? w.w1 : w.w2,
-                                              col, blocks, start + b, err, rows);
+                gate[0] += dot<false, false, true, Policy>(cache[b], First ? w.w1 : w.w2, col,
+                                                           blocks, start + b, err);
                 if constexpr (First)
-                    shared_dot<M, Shared, Policy>(up, cache + b * pitch, 1, w.w3, col, blocks,
-                                                  start + b, err, rows);
+                    up[0] += dot<false, false, true, Policy>(cache[b], w.w3, col, blocks, start + b, err);
+            } else {
+                shared_dot<M, Shared, Policy, Full>(gate, cache + b * pitch, 1, First ? w.w1 : w.w2,
+                                                    col, blocks, start + b, err, rows);
+                if constexpr (First)
+                    shared_dot<M, Shared, Policy, Full>(up, cache + b * pitch, 1, w.w3, col, blocks,
+                                                        start + b, err, rows);
             }
         }
     }
 #pragma unroll
     for (unsigned r = 0; r < M; ++r) {
-        if (r >= rows) continue;
+        if (r >= Full && r >= rows) continue;
         if constexpr (First) {
             float g = sum_wave(gate[r]), u = sum_wave(up[r]);
             if (!lane) {
@@ -1886,12 +1912,13 @@ __device__ __forceinline__ void dedup_rows(const auto &p, DecodeScratch<Size> s,
 
 // Keep a decoded weight group in registers while 16-job activation slabs
 // pass through LDS. Even an expert selected by all 64 rows is read once.
-template <bool First, bool Shared, unsigned Limit = 64>
+template <bool First, bool Shared, unsigned Limit = 64, unsigned Full = 0>
 __device__ __forceinline__ void dedup_long(const auto &p, DecodeScratch<64> s,
                                           const ExpertJobs<64> &list, Group *cache,
                                           float (*gate)[32], unsigned rows, unsigned *err) {
     const auto &w = expert<Shared>(p, Shared ? p.experts : list.id);
     constexpr unsigned lanes = First ? 32 : 8, slab = 16, words = sizeof(Group) / 4;
+    static_assert(Full <= Limit && Full % slab == 0);
     unsigned t = threadIdx.x, lane = t % lanes, col = blockIdx.x * 32 + t / lanes;
     unsigned blocks = (First ? p.k : p.hidden) / 32;
     auto slot = [&](unsigned r) { return Shared ? r : p.m + list.jobs[r]; };
@@ -1903,11 +1930,11 @@ __device__ __forceinline__ void dedup_long(const auto &p, DecodeScratch<64> s,
             Group weight{};
             if (z + lane < blocks) weight = decode_group<Shared>(matrix, col, blocks, z + lane, err);
             auto consume = [&]<unsigned base>() {
-                if (base >= rows) return;
+                if (base >= Full && base >= rows) return;
                 sync_lds();
                 for (unsigned i = t; i < slab * lanes * words; i += lanes * 32) {
                     unsigned r = base + i / (words * lanes), b = i / words % lanes;
-                    if (r >= rows || z + b >= blocks) continue;
+                    if ((base >= Full && r >= rows) || z + b >= blocks) continue;
                     unsigned src = First ? (Shared ? r : list.jobs[r] / p.topk) : slot(r);
                     auto *a = (First ? s.input : s.mid) + src * blocks + z + b;
                     unsigned offset = i % words * 4;
@@ -1920,7 +1947,7 @@ __device__ __forceinline__ void dedup_long(const auto &p, DecodeScratch<64> s,
 #pragma unroll
                     for (unsigned j = 0; j < slab; ++j) {
                         __builtin_amdgcn_sched_barrier(0);
-                        if (base + j < rows)
+                        if (base < Full || base + j < rows)
                             sums[base + j] += group_product(cache[lane * (slab + 1) + j], weight);
                     }
                 }
@@ -1934,7 +1961,7 @@ __device__ __forceinline__ void dedup_long(const auto &p, DecodeScratch<64> s,
         }
 #pragma unroll
         for (unsigned r = 0; r < Limit; ++r) {
-            if (r >= rows) continue;
+            if (r >= Full && r >= rows) continue;
             __builtin_amdgcn_sched_barrier(0);
             float sum = sum_wave<lanes>(sums[r]);
             if (lane) continue;
@@ -1954,25 +1981,48 @@ __device__ __forceinline__ void dedup_long(const auto &p, DecodeScratch<64> s,
 
 // The common 1-3 job grid never reserves registers or LDS for a long
 // list. Fold the less frequent lists into the shared expert's launch.
-template <bool First, unsigned Size, bench::Load Policy>
+template <bool First, unsigned Size, bench::Load Policy, unsigned Limit>
 __global__ void dedup_shared_long(auto p, unsigned *err, unsigned skip_shared) {
     DecodeScratch<Size> s(p);
     unsigned entry = blockIdx.y + skip_shared;
     if (!s.schedule->count || entry > s.schedule->long_count) return;
-    __shared__ Group cache[17 * 32];
-    __shared__ float tile[First ? (Size == 64 ? 32 : 16) : 1][32];
+    static_assert((Size == 16 && (Limit == 8 || Limit == 16)) ||
+                  (Size == 64 && (Limit == 32 || Limit == 64)));
+    constexpr unsigned rows = Limit == 8 ? 8 : 16;
+    // Small decode has at least five shared rows. Routed lists contain
+    // at least two jobs, or at least four after the short tail is handled.
+    constexpr unsigned capacity = First ? 32 : Limit == 64 ? 16 : Limit == 8 ? 24 : 32;
+    // Above 32 rows the shared expert fills two slabs. A routed list
+    // reaching dedup_long fills at least one.
+    constexpr unsigned full = Limit == 64 ? 16 : 0;
+    __shared__ Group cache[(rows + 1) * capacity];
+    __shared__ float tile[First ? Limit : 1][32];
     if (!entry) {
         const auto &unused = s.schedule->active[0];
         if constexpr (Size == 64)
-            dedup_long<First, true, 32>(p, s, unused, cache, tile, p.m, err);
+            dedup_long<First, true, Limit, 2 * full>(p, s, unused, cache, tile, p.m, err);
         else
-            dedup_rows<16, First, true, 32, Policy>(p, s, unused, cache, tile, err, p.m);
+            dedup_rows<rows, First, true, capacity, Policy, Limit == 8 ? 5 : 0>(
+                p, s, unused, cache, tile, err, p.m);
     } else {
         const auto &list = s.schedule->active[8 * Size - entry];
         if constexpr (Size == 64)
             if (list.count > 16)
-                return dedup_long<First, false, 32>(p, s, list, cache, tile, list.count, err);
-        dedup_rows<16, First, false, 32, Policy>(p, s, list, cache, tile, err, list.count);
+                return dedup_long<First, false, Limit, full>(
+                    p, s, list, cache, tile, list.count, err);
+        if constexpr (Limit == 64) {
+            // Seven rows at twice the depth still fit in 17 strips.
+            if (list.count <= 7)
+                return dedup_rows<7, First, false, 2 * capacity, Policy>(
+                    p, s, list, cache, tile, err, list.count);
+        }
+        if constexpr (Limit == 8) {
+            if (list.count <= 3)
+                return dedup_rows<3, First, false, First ? 96 : 24, Policy, 2>(
+                    p, s, list, cache, tile, err, list.count);
+        }
+        dedup_rows<rows, First, false, capacity, Policy, Limit == 8 ? 4 : 0>(
+            p, s, list, cache, tile, err, list.count);
     }
 }
 
@@ -1981,16 +2031,17 @@ __global__ void dedup_shared_long(auto p, unsigned *err, unsigned skip_shared) {
 template <unsigned M, bool First, bool Shared, unsigned Size, bench::Load Policy>
 __global__ void dedup_project(auto p, unsigned *err) {
     DecodeScratch<Size> s(p);
-    constexpr bool short_only = M == 3;
+    constexpr bool short_only = M <= 3;
     unsigned count = s.schedule->count;
     if constexpr (short_only) count -= s.schedule->long_count;
     if (blockIdx.y >= count) return;
     const auto &list = s.schedule->active[blockIdx.y];
     constexpr unsigned max_rows = Size > 16 && !short_only ? Size : M;
-    // Six strips hold either 192 K groups for one job, or 64 each
-    // for two or three. Keep the original wider cache for longer lists.
-    constexpr unsigned strips = First && short_only ? 6 : M + 1;
-    __shared__ Group cache[strips * 32];
+    // Five waves of K groups and three eight-lane passes cover the
+    // common single row. All depths preserve the original lane sequence.
+    constexpr unsigned strips = First && short_only ? (M == 1 ? 5 : 6) : M + 1;
+    constexpr unsigned down = M <= 2 ? 24 : 32;
+    __shared__ Group cache[!First && M <= 2 ? (M | 1) * down : strips * 32];
     __shared__ float tile[First ? max_rows : 1][32];
     if constexpr (Size > 16 && !short_only) {
         static_assert(M == 16);
@@ -1999,10 +2050,14 @@ __global__ void dedup_project(auto p, unsigned *err) {
     }
     if constexpr (!Shared) {
         auto exact = [&]<unsigned Rows>() {
-            constexpr unsigned capacity = First ? strips / (Rows | 1) * 32 : 32;
+            constexpr unsigned capacity = First ? strips / (Rows | 1) * 32 : down;
             dedup_rows<Rows, First, false, capacity, Policy>(p, s, list, cache, tile, err);
         };
-        switch (list.count) {
+        if constexpr (M <= 2) {
+            if constexpr (M == 2)
+                if (list.count == 2) return exact.template operator()<2>();
+            return exact.template operator()<1>();
+        } else switch (list.count) {
         case 1: return exact.template operator()<1>();
         case 2: return exact.template operator()<2>();
         case 3: return exact.template operator()<3>();
@@ -2100,23 +2155,27 @@ static hm_status_t launch_dedup(hm_context c, auto p, const float *logits = null
                     !aligned(p.shared_w2_bf16))))
         return HM_INVALID_ARGUMENT;
     const bool use_fused = HM_TIER1_EAGER_FUSIONS && (force_fused || gate == Tier1Gate::Enabled);
-    auto run = [&]<unsigned M, unsigned Size = 16>() {
-        constexpr bool split = M == 3;
+    auto run = [&]<unsigned M, unsigned Size = 16, unsigned Limit = Size == 16 ? 16 : 32>() {
+        constexpr bool split = M <= 3;
+        constexpr unsigned short_cap = M <= 2 ? M : 3;
         if (use_fused) {
             constexpr unsigned sched_threads = Size == 16 ? 256 : 512;
             constexpr unsigned sched_waves = sched_threads / 32;
             const unsigned quant_blocks = (p.m * (p.k / 32) + sched_waves - 1) / sched_waves;
             if (logits)
-                route_schedule_and_quant<<<1 + (p.m * (p.k / 32) + 7) / 8, 256, 0, stream(c)>>>(
-                    p, logits, bias, ids, routes, rounded, c.device_error);
+                route_schedule_and_quant<split, short_cap>
+                    <<<1 + (p.m * (p.k / 32) + 7) / 8, 256, 0, stream(c)>>>(
+                        p, logits, bias, ids, routes, rounded, c.device_error);
             else
-                dedup_schedule_and_quant<Size, split>
+                dedup_schedule_and_quant<Size, split, short_cap>
                     <<<1 + quant_blocks, sched_threads, 0, stream(c)>>>(p, c.device_error);
             if (launched() != HM_OK) return HM_HIP_ERROR;
         } else {
             if (logits)
-                route_schedule<<<1, 256, 0, stream(c)>>>(p, logits, bias, ids, routes, rounded,
-                                                         c.device_error);
+                route_schedule<split, short_cap><<<1, 256, 0, stream(c)>>>(
+                    p, logits, bias, ids, routes, rounded, c.device_error);
+            else if constexpr (M <= 2)
+                small_schedule<M><<<1, 64, 0, stream(c)>>>(p, c.device_error);
             else
                 dedup_schedule<Size, split>
                     <<<1, Size == 16 ? 256 : 512, 0, stream(c)>>>(p, c.device_error);
@@ -2140,8 +2199,8 @@ static hm_status_t launch_dedup(hm_context c, auto p, const float *logits = null
                 if (status != HM_OK || !split) return status;
             }
             if constexpr (split) {
-                dim3 combined(grid.x, !split_k + std::min(p.m * p.topk / 4, p.experts));
-                dedup_shared_long<First, Size, Policy>
+                dim3 combined(grid.x, !split_k + std::min(p.m * p.topk / (M + 1), p.experts));
+                dedup_shared_long<First, Size, Policy, Limit>
                     <<<combined, threads, 0, stream(c)>>>(p, c.device_error, split_k);
             } else if (native)
                 dedup_bf16<M, First, Size><<<dim3(n / 4, (p.m + M - 1) / M), 128, 0, stream(c)>>>(
@@ -2157,10 +2216,15 @@ static hm_status_t launch_dedup(hm_context c, auto p, const float *logits = null
         dedup_reduce<Size><<<(p.m * p.k + 255) / 256, 256, 0, stream(c)>>>(p, c.device_error);
         return launched();
     };
-    if (!native && p.m >= 9 && p.m <= 32) {
+    if (!native && p.m >= 9) {
         if (p.m <= 16) return run.template operator()<3>();
-        if constexpr (Policy == bench::Load::nt) return run.template operator()<3, 64>();
+        if constexpr (Policy == bench::Load::nt) {
+            if (p.m <= 32) return run.template operator()<3, 64>();
+            return run.template operator()<3, 64, 64>();
+        }
     }
+    if (!native && !allow_split && p.topk == 6 && p.m >= 5 && p.m <= 8)
+        return run.template operator()<1, 16, 8>();
     if (p.m <= 4) return run.template operator()<4>();
     if (p.m <= 8) return run.template operator()<8>();
     if (p.m <= 16) return run.template operator()<16>();

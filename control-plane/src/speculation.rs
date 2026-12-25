@@ -8,9 +8,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-pub const DEFAULT_CAPACITY_TOKENS: usize = 8192;
+pub const DEFAULT_CAPACITY_TOKENS: usize = 65_536;
 pub const DEFAULT_MAX_SPEC: usize = 32;
 pub const DEFAULT_SCAN_CAP: usize = 32;
+const MAX_SCOPES: usize = 64;
 const ANCHOR_LENS: [usize; 2] = [8, 4];
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -201,6 +202,17 @@ impl SuffixSpeculator {
 
     pub fn commit_tokens(&mut self, scope: SpecScope, tokens: &[u32]) {
         let config = self.config;
+        if !self.stores.contains_key(&scope)
+            && self.stores.len() >= MAX_SCOPES
+            && let Some(evict) = self
+                .stores
+                .iter()
+                .min_by_key(|(_, s)| s.next_seq)
+                .map(|(k, _)| *k)
+        {
+            self.stores.remove(&evict);
+            self.warm_experts.remove(&evict);
+        }
         let store = self.stores.entry(scope).or_default();
         for token in tokens {
             store.insert(

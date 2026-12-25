@@ -233,6 +233,32 @@ static void attention_layout() {
                     if (q[h ^ half] != 128 * (wave % 4) + 32 * i + 16 * h)
                         fail("half-wave Q order");
             }
+
+    // Verify attention_prefill v2 direct part-0 value staging & 384-thread first_k split
+    // are exact bijections matching the original transpose(0) and first_k(512) maps.
+    unsigned part0_hits[16][512]{};
+    unsigned first_k_hits[384]{};
+    for (unsigned t = 0; t < 512; ++t) {
+        unsigned wave = t / 32, half = (t / 16) % 2;
+        unsigned key = (wave / 4) * 16 + t % 16, channel = (wave % 4) * 128;
+        if (t < 128) {
+            unsigned pk = t % 16, pc = (t / 32) * 128, ph = (t / 16) % 2;
+            if (pk != key || pc != channel || ph != half || key / 16 != 0)
+                fail("attention_prefill v2 part-0 mapping mismatch");
+            for (unsigned idx = 0; idx < 4; ++idx)
+                for (unsigned c = 0; c < 16; ++c)
+                    if (part0_hits[pk][pc + 32 * idx + 16 * ph + c]++)
+                        fail("attention_prefill v2 part-0 duplicate write");
+        } else {
+            if (key / 16 == 0 || first_k_hits[t - 128]++)
+                fail("attention_prefill v2 first_k_384 index mismatch");
+        }
+    }
+    for (unsigned k = 0; k < 16; ++k)
+        for (unsigned c = 0; c < 512; ++c)
+            if (part0_hits[k][c] != 1) fail("attention_prefill v2 part-0 missed element");
+    for (unsigned i = 0; i < 384; ++i)
+        if (first_k_hits[i] != 1) fail("attention_prefill v2 first_k_384 missed thread");
 }
 
 static void shared_prefill() {

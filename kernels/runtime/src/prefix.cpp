@@ -141,7 +141,7 @@ uint32_t reserve_prefix(Engine &e, const SeqState &s) {
         auto &cp = e.prefixes[id];
         cp.key = s.prefix;
         cp.token_end = s.history.end;
-        uint32_t first = std::max(s.history.begin,cp.token_end-std::min(4096u,cp.token_end));
+        uint32_t first = std::max(s.history.begin,cp.token_end-std::min(32768u,cp.token_end));
         cp.tail.reserve(cp.token_end-first);
         for (; first < cp.token_end; ++first) cp.tail.push_back(s.history.at(first));
         std::copy_n(s.eng_hist, 3, cp.eng_hist);
