@@ -90,7 +90,7 @@ template <unsigned Lanes> HM_GROUPED unsigned weight_scale_row(unsigned row, uns
 
 HM_GROUPED unsigned expert_rows(unsigned m, unsigned experts) {
     if (6 * m <= 16 * experts) return 16;
-    return 6 * m <= 32 * experts ? 32 : 64;
+    return 6 * m < 32 * experts ? 32 : 64;
 }
 
 HM_GROUPED unsigned tile_limit(unsigned m, unsigned experts) {
