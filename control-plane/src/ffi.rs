@@ -1212,12 +1212,27 @@ impl JobQueue {
         Ok(())
     }
 
-    fn pop(&self) -> Option<Job> {
-        self.lock().pending.pop_front()
+    fn pop_matching<F>(&self, mut allow: F) -> Option<Job>
+    where
+        F: FnMut(&Job) -> bool,
+    {
+        let mut state = self.lock();
+        let idx = state
+            .pending
+            .iter()
+            .position(|job| job.request.cancel.load(Ordering::Acquire) || allow(job))?;
+        state.pending.remove(idx)
     }
 
-    fn is_empty(&self) -> bool {
-        self.lock().pending.is_empty()
+    fn has_matching<F>(&self, mut allow: F) -> bool
+    where
+        F: FnMut(&Job) -> bool,
+    {
+        let state = self.lock();
+        state
+            .pending
+            .iter()
+            .any(|job| job.request.cancel.load(Ordering::Acquire) || allow(job))
     }
 
     fn pop_control(&self) -> Option<QueueControl> {
@@ -1810,6 +1825,9 @@ struct ActiveSeq {
     /// True once this sequence has prefilled inside a mixed batch; it must
     /// keep using the latency-budgeted path afterward.
     prefill_mixed: bool,
+    /// True once an earlier solo chunk opted into YOCO late-layer skip and
+    /// left remaining prompt tokens (`pruned_target != 0` in the runtime).
+    prefill_yoco: bool,
     resumed: bool,
     last_token_id: u32,
     last_pos: u32,
@@ -1902,6 +1920,16 @@ enum StepTiming {
     Decode,
     Prefill { tokens: usize },
     MixedPrefill { tokens: usize },
+}
+
+fn shared_aligned_prefix_tokens(a: &[u32], b: &[u32]) -> usize {
+    let gran = HM_LIVE_PREFIX_GRANULARITY as usize;
+    let limit = a.len().min(b.len()).saturating_sub(1) / gran * gran;
+    let mut matched = 0usize;
+    while matched + gran <= limit && a[matched..matched + gran] == b[matched..matched + gran] {
+        matched += gran;
+    }
+    matched
 }
 
 struct EmaState {
@@ -2489,6 +2517,36 @@ impl EngineWorker {
         }
     }
 
+    fn should_defer_for_live_prefix(&self, active: &[ActiveSeq], job: &Job) -> bool {
+        if !self.prefix_cache_enabled
+            || (self.ext.attach_prefix.is_none() && self.attach_prefix_ex.is_none())
+        {
+            return false;
+        }
+        let req = &job.request;
+        if req.scope_hash == 0
+            || !req.images.is_empty()
+            || req.input_tokens.len() < HM_LIVE_PREFIX_MIN_TOKENS
+        {
+            return false;
+        }
+        active.iter().any(|seq| {
+            !seq.prefill_done
+                && seq.terminal.is_none()
+                && seq.job.request.scope_hash == req.scope_hash
+                && seq.job.request.images.is_empty()
+                && seq.input_len >= HM_LIVE_PREFIX_MIN_TOKENS
+                && shared_aligned_prefix_tokens(&seq.job.request.input_tokens, &req.input_tokens)
+                    > seq.prefix_tokens
+        })
+    }
+
+    fn has_active_yoco_prefill(active: &[ActiveSeq]) -> bool {
+        active
+            .iter()
+            .any(|seq| seq.prefill_yoco && !seq.prefill_done && seq.terminal.is_none())
+    }
+
     fn admit_pending(
         &mut self,
         active: &mut Vec<ActiveSeq>,
@@ -2502,7 +2560,11 @@ impl EngineWorker {
             if !pending_cancels.is_empty() {
                 break;
             }
-            let Some(mut job) = self.queue.pop() else {
+            let yoco_busy = Self::has_active_yoco_prefill(active);
+            let Some(mut job) = self
+                .queue
+                .pop_matching(|job| !yoco_busy && !self.should_defer_for_live_prefix(active, job))
+            else {
                 break;
             };
             let request = job.request.clone();
@@ -2732,6 +2794,7 @@ impl EngineWorker {
                 prefill_offset: 0,
                 prefill_done: false,
                 prefill_mixed: false,
+                prefill_yoco: false,
                 resumed,
                 last_token_id,
                 last_pos,
@@ -2919,14 +2982,29 @@ impl EngineWorker {
         self.decode_indices.clear();
     }
 
-    /// Pick the next prefill sequence in rotating `seq_id` order.
-    fn choose_prefill(active: &[ActiveSeq], cursor: u32) -> Option<usize> {
+    /// Pick the next prefill sequence. Any in-progress YOCO sequence must
+    /// finish solo first; otherwise finish started prefills during pure
+    /// prefill (avoiding round-robin TTFT inflation) and rotate during mixed.
+    fn choose_prefill(active: &[ActiveSeq], cursor: u32, has_decode: bool) -> Option<usize> {
         active
             .iter()
             .enumerate()
             .filter(|(_, seq)| !seq.prefill_done && seq.terminal.is_none())
-            .map(|(index, seq)| (index, seq.seq_id))
-            .min_by_key(|&(index, seq_id)| (seq_id < cursor, seq_id, index))
+            .min_by_key(|&(index, seq)| {
+                let remaining = seq.total.saturating_sub(seq.prefill_offset);
+                let pure_priority = if has_decode {
+                    (false, 0usize)
+                } else {
+                    (seq.prefill_offset == 0, remaining)
+                };
+                (
+                    !seq.prefill_yoco,
+                    pure_priority,
+                    seq.seq_id < cursor,
+                    seq.seq_id,
+                    index,
+                )
+            })
             .map(|(index, _)| index)
     }
 
@@ -2941,7 +3019,7 @@ impl EngineWorker {
         pending_cancels: &mut Vec<PendingCancel>,
         cursor: &mut u32,
     ) {
-        let Some(chosen) = Self::choose_prefill(active, *cursor) else {
+        let Some(chosen) = Self::choose_prefill(active, *cursor, true) else {
             return;
         };
         let Some(stage) = self.ext.stage_prefill_tokens else {
@@ -3090,6 +3168,7 @@ impl EngineWorker {
         active[chosen].prefill_offset = offset + chunk;
         if last {
             active[chosen].prefill_done = true;
+            active[chosen].prefill_yoco = false;
         }
         Self::apply_track(&mut active[chosen], &self.sink_ctx.seqs[0], false);
         self.commit_slot_emitted(&mut active[chosen], 0);
@@ -3111,7 +3190,10 @@ impl EngineWorker {
         pending_cancels: &mut Vec<PendingCancel>,
         cursor: &mut u32,
     ) {
-        let Some(chosen) = Self::choose_prefill(active, *cursor) else {
+        let has_decode = active
+            .iter()
+            .any(|seq| seq.prefill_done && seq.terminal.is_none());
+        let Some(chosen) = Self::choose_prefill(active, *cursor, has_decode) else {
             return;
         };
         let seq_id = active[chosen].seq_id;
@@ -3122,26 +3204,28 @@ impl EngineWorker {
         let request_cap = active[chosen].job.request.prefill_chunk as usize;
         let use_ring = self.ext.stage_prefill_tokens.is_some();
         let remaining = total.saturating_sub(offset);
-        let has_decode = active
-            .iter()
-            .any(|seq| seq.prefill_done && seq.terminal.is_none());
         // When no decodes are active and this sequence has not entered
         // mixed-chunked prefill, feed full ring chunks instead of throttling
         // to the decode-mixed latency budget. Enable YOCO late-layer skip for
-        // true solo prompts or when the remaining prompt finishes in one step.
+        // solo prompts (including when only deferred same-scope waiters are
+        // queued behind this prefill) or when the prompt finishes in one step.
         let full_chunk = !has_decode && !active[chosen].prefill_mixed && use_ring;
-        let can_yoco = full_chunk
-            && active[chosen].job.request.images.is_empty()
-            && pending_cancels.is_empty()
-            && active[chosen].terminal.is_none()
-            && (!active[chosen].resumed || remaining > HM_LIVE_PREFIX_GRANULARITY as usize)
-            && ((active.len() == 1 && self.queue.is_empty())
-                || remaining <= self.solo_prefill_chunk);
-        if !can_yoco {
+        if has_decode {
             active[chosen].prefill_mixed = true;
         }
+        let has_other_ready = self
+            .queue
+            .has_matching(|job| !self.should_defer_for_live_prefix(active, job));
+        let can_yoco = active[chosen].prefill_yoco
+            || (full_chunk
+                && active[chosen].job.request.images.is_empty()
+                && pending_cancels.is_empty()
+                && active[chosen].terminal.is_none()
+                && (!active[chosen].resumed || remaining > HM_LIVE_PREFIX_GRANULARITY as usize)
+                && ((active.len() == 1 && !has_other_ready)
+                    || remaining <= self.solo_prefill_chunk));
         let chunk_cap = if use_ring {
-            if full_chunk {
+            if full_chunk || active[chosen].prefill_yoco {
                 if self.solo_prefill_chunk > HM_PREFILL_RING_CHUNK_SOLO
                     && remaining > HM_PREFILL_RING_CHUNK_SOLO
                     && remaining < HM_PREFILL_RING_CHUNK_SOLO + HM_PREFILL_RING_CHUNK_SOLO / 2
@@ -3224,7 +3308,9 @@ impl EngineWorker {
             self.batch.batch.n_inline_tokens = chunk as u32;
             self.batch.batch.inline_tokens[..chunk].copy_from_slice(&tail[offset..offset + chunk]);
         }
-        self.pack_staged_cancels(pending_cancels);
+        if !can_yoco {
+            self.pack_staged_cancels(pending_cancels);
+        }
         self.sink_ctx
             .prepare(step_id, std::iter::once(&active[chosen]));
         let ctx_ptr = std::ptr::addr_of_mut!(self.sink_ctx).cast::<c_void>();
@@ -3249,6 +3335,9 @@ impl EngineWorker {
         active[chosen].prefill_offset = offset + chunk;
         if last {
             active[chosen].prefill_done = true;
+            active[chosen].prefill_yoco = false;
+        } else if can_yoco {
+            active[chosen].prefill_yoco = true;
         }
         Self::apply_track(&mut active[chosen], &self.sink_ctx.seqs[0], false);
         self.commit_slot_emitted(&mut active[chosen], 0);

@@ -978,7 +978,8 @@ async fn chat_completions(
     };
 
     let use_prefix_cache = state.scheduler.supports_prefix_cache();
-    let outcome = if use_prefix_cache {
+    let live_prefix_cache = state.scheduler.backend_uses_live_prefix_cache();
+    let outcome = if use_prefix_cache && !live_prefix_cache {
         acquire_or_coalesce(
             &state,
             &auth,
@@ -989,6 +990,27 @@ async fn chat_completions(
             &plan.image_hashes,
         )
         .await?
+    } else if use_prefix_cache {
+        match acquire_hit(
+            &state,
+            &auth,
+            target_user,
+            model_id,
+            tok_hash,
+            &plan.tokens,
+            &plan.image_hashes,
+        )? {
+            Some((lease, attach)) => PrefixClaimOutcome {
+                lease: Some(lease),
+                attach: Some(attach),
+                leader: None,
+            },
+            None => PrefixClaimOutcome {
+                lease: None,
+                attach: None,
+                leader: None,
+            },
+        }
     } else {
         PrefixClaimOutcome {
             lease: None,
@@ -1003,7 +1025,6 @@ async fn chat_completions(
         .as_ref()
         .map(|attach| attach.matched_tokens as u64)
         .unwrap_or(0);
-    let live_prefix_cache = state.scheduler.backend_uses_live_prefix_cache();
     if !state.scheduler.backend_available() {
         if let Some(leader) = leader_guard {
             leader.finish(false);

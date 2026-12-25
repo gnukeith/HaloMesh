@@ -3918,3 +3918,247 @@ async fn http_reports_live_prefix_cache_ground_truth_cached_tokens() {
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ffi_three_concurrent_same_scope_agents_coalesce_shared_prefix() {
+    struct CoalesceMock {
+        inner: BatchMockEngine,
+        pending_tokens: Mutex<HashMap<u32, (u64, Vec<u32>)>>,
+        captured: Mutex<Vec<(u64, Vec<u32>)>>,
+    }
+
+    unsafe extern "C" fn stage_fn(
+        ctx: *mut c_void,
+        slot: u32,
+        tokens: *const u32,
+        count: u32,
+    ) -> i32 {
+        // SAFETY: `ctx` points to `CoalesceMock` alive for the test.
+        let mock = unsafe { &*(ctx as *const CoalesceMock) };
+        unsafe {
+            batch_mock_stage(
+                &mock.inner as *const BatchMockEngine as *mut c_void,
+                slot,
+                tokens,
+                count,
+            )
+        }
+    }
+
+    unsafe extern "C" fn attach_fn(
+        ctx: *mut c_void,
+        seq_id: u32,
+        scope_hash: u64,
+        tokens: *const u32,
+        token_count: u32,
+        out_matched: *mut u32,
+    ) -> i32 {
+        // SAFETY: `ctx` and pointers are valid for this synchronous mock call.
+        let mock = unsafe { &*(ctx as *const CoalesceMock) };
+        let slice = unsafe { std::slice::from_raw_parts(tokens, token_count as usize) };
+        let best = {
+            let captured = mock.captured.lock().expect("captured");
+            captured
+                .iter()
+                .filter(|(scope, _)| *scope == scope_hash)
+                .map(|(_, prev)| {
+                    let lim = prev.len().min(slice.len()).saturating_sub(1) / 128 * 128;
+                    let mut m = 0usize;
+                    while m + 128 <= lim && prev[m..m + 128] == slice[m..m + 128] {
+                        m += 128;
+                    }
+                    m as u32
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        mock.pending_tokens
+            .lock()
+            .expect("pending_tokens")
+            .insert(seq_id, (scope_hash, slice.to_vec()));
+        unsafe {
+            *out_matched = best;
+        }
+        0
+    }
+
+    unsafe extern "C" fn step_fn(
+        ctx: *mut c_void,
+        batch: *const HmStepBatch,
+        cb: HmTokenCb,
+        cb_ctx: *mut c_void,
+    ) -> i32 {
+        // SAFETY: `ctx` and `batch` are valid for this synchronous mock call.
+        let mock = unsafe { &*(ctx as *const CoalesceMock) };
+        let status = unsafe {
+            batch_mock_step(
+                &mock.inner as *const BatchMockEngine as *mut c_void,
+                batch,
+                cb,
+                cb_ctx,
+            )
+        };
+        let b = unsafe { &*batch };
+        for s in b.slots.iter().take(b.n_slots as usize) {
+            if s.kind == HM_STEP_KIND_PREFILL
+                && (s.flags & HM_STEP_FLAG_LAST_CHUNK) != 0
+                && let Some((scope, toks)) = mock
+                    .pending_tokens
+                    .lock()
+                    .expect("pending_tokens")
+                    .remove(&s.seq_id)
+            {
+                mock.captured.lock().expect("captured").push((scope, toks));
+            }
+        }
+        status
+    }
+
+    let mock = CoalesceMock {
+        inner: BatchMockEngine::new(3).with_first_step_delay(Duration::from_millis(80)),
+        pending_tokens: Mutex::new(HashMap::new()),
+        captured: Mutex::new(Vec::new()),
+    };
+    let ext = FfiExtensions {
+        stage_prefill_tokens: Some(stage_fn),
+        set_seq_images: None,
+        set_seq_sampling: None,
+        attach_prefix: Some(attach_fn),
+        seed_drafts: None,
+        set_text_mode: None,
+    };
+    let ctx = &mock as *const CoalesceMock as *mut c_void;
+    // SAFETY: `mock` lives until `scheduler` drops at end of test.
+    let backend: Arc<dyn Backend> = Arc::new(unsafe {
+        FfiBackend::new(ctx, step_fn)
+            .with_extensions(ext)
+            .with_prefix_cache(true)
+            .with_mixed_batch(true)
+            .with_max_batch_seqs(16)
+            .with_solo_prefill_chunk(8192)
+            .with_mixed_prefill_chunk(512)
+    });
+    let (dir, auth, scheduler) = scheduler_for(backend);
+
+    let shared_prefix = vec![42u32; 4096];
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let mut handles = Vec::new();
+    for agent_idx in 0..3u32 {
+        let scheduler = scheduler.clone();
+        let auth = auth.clone();
+        let barrier = barrier.clone();
+        let mut prompt = shared_prefix.clone();
+        prompt.extend(std::iter::repeat_n(1000 + agent_idx, 256));
+        handles.push(std::thread::spawn(move || {
+            let sink = StringSink::default();
+            barrier.wait();
+            scheduler
+                .submit_batch(
+                    &auth,
+                    7,
+                    "halomesh-model",
+                    prompt,
+                    3,
+                    false,
+                    None,
+                    None,
+                    Arc::new(AtomicBool::new(false)),
+                    &sink,
+                )
+                .expect("agent must complete")
+        }));
+    }
+    let mut results = Vec::new();
+    for handle in handles {
+        results.push(handle.join().expect("join"));
+    }
+    let mut hits: Vec<u64> = results.iter().map(|r| r.cache_hit_tokens).collect();
+    hits.sort_unstable();
+    assert_eq!(
+        hits,
+        vec![0, 4096, 4096],
+        "leader warms shared prefix once; both concurrent agents must hit 4096 cached tokens"
+    );
+    let records = mock.inner.records();
+    let total_prefill_tokens: usize = records
+        .iter()
+        .flat_map(|r| r.slots.iter())
+        .filter(|s| s.kind == HM_STEP_KIND_PREFILL)
+        .map(|s| s.token_count as usize)
+        .sum();
+    assert_eq!(
+        total_prefill_tokens,
+        4352 + 256 + 256,
+        "shared 4096-token prefix must never be prefilled three times"
+    );
+    let first_prefill = records
+        .iter()
+        .find_map(|r| r.slots.iter().find(|s| s.kind == HM_STEP_KIND_PREFILL))
+        .expect("first prefill record");
+    assert_eq!(
+        first_prefill.late_flags, HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS,
+        "leader cold prefill must keep YOCO active while same-scope waiters are deferred"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi_multichunk_cold_prefill_stays_full_chunk_without_decodes() {
+    let engine = BatchMockEngine::new(2).with_first_step_delay(Duration::from_millis(60));
+    let ctx = &engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: `engine` outlives `scheduler`.
+    let backend: Arc<dyn Backend> = Arc::new(unsafe {
+        FfiBackend::new(ctx, batch_mock_step)
+            .with_extensions(batch_ext())
+            .with_mixed_batch(true)
+            .with_max_batch_seqs(16)
+            .with_solo_prefill_chunk(8192)
+            .with_mixed_prefill_chunk(256)
+    });
+    let (dir, auth, scheduler) = scheduler_for(backend);
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for tok in [11u32, 22u32] {
+        let scheduler = scheduler.clone();
+        let auth = auth.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let sink = StringSink::default();
+            barrier.wait();
+            scheduler
+                .submit_batch(
+                    &auth,
+                    7,
+                    "halomesh-model",
+                    vec![tok; 10_000],
+                    2,
+                    false,
+                    None,
+                    None,
+                    Arc::new(AtomicBool::new(false)),
+                    &sink,
+                )
+                .expect("prefill must succeed")
+        }));
+    }
+    for handle in handles {
+        let res = handle.join().expect("join");
+        assert_eq!(res.finish_reason, FinishReason::Stop);
+    }
+    let records = engine.records();
+    let first_seq_id = records[0].slots[0].seq_id;
+    let first_seq_chunks: Vec<u16> = records
+        .iter()
+        .flat_map(|r| r.slots.iter())
+        .filter(|s| s.kind == HM_STEP_KIND_PREFILL && s.seq_id == first_seq_id)
+        .map(|s| s.token_count)
+        .collect();
+    // 10,000 tokens with solo_prefill_chunk=8192 (balanced 4096 split for 4096..6144):
+    // chunk 1 = 8192, chunk 2 = 1808 (must NOT drop to 256-token mixed chunks!).
+    assert_eq!(
+        first_seq_chunks,
+        vec![8192, 1808],
+        "multi-chunk pure prefill must finish at full chunk size without latching prefill_mixed"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
