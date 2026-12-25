@@ -2,11 +2,13 @@
 
 #include "halomesh_armor.h"
 #include "safetensors.hpp"
+#include "thread_pool.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -53,6 +55,9 @@ struct Config {
     std::vector<LayerType> layer_types;
 };
 
+bool load_config(const std::string &dir, Config &cfg, std::string &err);
+bool valid_parameters(const Config &cfg);
+
 // Mask rules from attention.py Sees.rows: full layers are bidirectional over the state
 // and within one question; sliding layers stay causal within the window.
 inline bool attention_allows(LayerType type, size_t q, size_t kv, size_t state_len,
@@ -70,12 +75,27 @@ inline bool attention_allows(LayerType type, size_t q, size_t kv, size_t state_l
     return true;
 }
 
+// Causal prefix cache for repeated trusted_user_request tokens. Only layers 0-1 and
+// the layer-2 pre-attention projections are causal, so later layers still recompute.
+struct RequestPrefixSlot {
+    std::vector<int> tokens;
+    std::vector<float> conv_tail[2], hidden, qkvg;
+    uint64_t last_use = 0;
+    bool valid = false;
+};
+
 // Only immutable template tokens. The first full attention reads the entire state,
 // so nothing downstream of its input projections can be reused across requests.
 struct GuardTemplate {
+    static constexpr int kRequestSlots = 16;
+    static constexpr int kRequestMaxTokens = 1024;
+    static constexpr size_t kRequestBudgetBytes = 64u * 1024u * 1024u;
     std::vector<int> prefix, suffix;
     std::vector<float> conv_history[2], hidden, qkvg;
     int cached_rows = 0;
+    RequestPrefixSlot request_slots[kRequestSlots];
+    uint64_t request_tick = 0;
+    uint64_t request_hits = 0;
 };
 
 class Model {
@@ -98,7 +118,8 @@ public:
                                      const std::vector<size_t> &answer_slots,
                                      const std::vector<int> &option_ids,
                                      std::chrono::steady_clock::time_point deadline,
-                                     std::vector<float> &out, std::string &err, GuardTemplate &cache);
+                                     std::vector<float> &out, std::string &err, GuardTemplate &cache,
+                                     int request_end = 0);
 
 private:
     struct Linear {
@@ -129,7 +150,6 @@ private:
     bool map_file(const std::string &path, std::string &err);
     const uint16_t *tensor(const std::string &name, std::initializer_list<int> shape,
                            std::string &err);
-    bool load_config(const std::string &dir, std::string &err);
     bool load_weights(std::string &err);
     bool check_deadline(std::chrono::steady_clock::time_point deadline, std::string &err);
 
@@ -141,6 +161,9 @@ private:
     Config cfg_;
     int threads_ = 1;
     int max_tokens_ = 2048;
+    mutable std::unique_ptr<pool::PersistentThreadPool> pool_;
+    size_t scores_thread_stride_ = 0;
+    size_t keys_thread_stride_ = 0;
     st::Header header_;
     const st::Header *st_ = nullptr;
     std::set<std::string> seen_;
@@ -153,7 +176,7 @@ private:
     size_t map_size_ = 0;
     bool locked_ = false;
 
-    // Packed N48_K2 text-tower weights (2 MiB THP-backed bit-exact BF16 copy for 8x48 VDPBF16PS).
+    // Packed N32_K2 text-tower weights (2 MiB THP-backed bit-exact BF16 copy for 12x32 VDPBF16PS).
     HugeBuf<uint16_t> packed_weights_;
 
     // Resident workspace, reused across calls.

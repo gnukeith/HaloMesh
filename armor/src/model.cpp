@@ -10,7 +10,6 @@
 #include <fcntl.h>
 #include <fstream>
 #include <immintrin.h>
-#include <omp.h>
 #include <set>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -133,6 +132,22 @@ inline void dot4_hd128(const float *q0, const float *q1, const float *q2, const 
     out[3] = _mm512_reduce_add_ps(_mm512_add_ps(a3, b3));
 }
 
+size_t request_slot_bytes(const RequestPrefixSlot &s) {
+    return s.tokens.size() * sizeof(int) +
+           (s.hidden.size() + s.qkvg.size() + s.conv_tail[0].size() + s.conv_tail[1].size()) *
+               sizeof(float);
+}
+
+void release_request_slot(RequestPrefixSlot &s) {
+    std::vector<int>().swap(s.tokens);
+    std::vector<float>().swap(s.hidden);
+    std::vector<float>().swap(s.qkvg);
+    std::vector<float>().swap(s.conv_tail[0]);
+    std::vector<float>().swap(s.conv_tail[1]);
+    s.last_use = 0;
+    s.valid = false;
+}
+
 } // namespace
 
 template <typename T>
@@ -156,6 +171,9 @@ template struct HugeBuf<uint32_t>;
 Model::~Model() { unload(); }
 
 void Model::unload() {
+    pool_.reset();
+    scores_thread_stride_ = 0;
+    keys_thread_stride_ = 0;
     if (map_) {
         if (locked_) ::munlock(map_, map_size_);
         ::munmap(map_, map_size_);
@@ -179,50 +197,65 @@ void Model::unload() {
     embed_norm_ = nullptr;
 }
 
-bool Model::load_config(const std::string &dir, std::string &err) {
+bool valid_parameters(const Config &cfg) {
+    return cfg.vocab > 0 && cfg.sliding_window > 0 && cfg.d1_set_size >= 2 &&
+           cfg.d1_set_size <= 128 && cfg.norm_eps > 0 && std::isfinite(cfg.norm_eps) &&
+           cfg.full_partial > 0 && cfg.full_partial <= 1 &&
+           cfg.full_theta > 0 && std::isfinite(cfg.full_theta) &&
+           cfg.sliding_theta > 0 && std::isfinite(cfg.sliding_theta) &&
+           cfg.temp > 0 && std::isfinite(cfg.temp);
+}
+
+bool load_config(const std::string &dir, Config &cfg, std::string &err) {
+    cfg = {};
     bool ok = false;
     std::string raw = read_text_file(dir + "/config.json", ok);
     if (!ok) { err = "cannot read config.json"; return false; }
     json::Value root;
     try {
+        auto dimension = [](const json::Value &v) {
+            const int64_t n = v.integer();
+            if (n <= 0 || n > INT32_MAX) throw std::runtime_error("invalid config dimension");
+            return int(n);
+        };
         root = json::parse(raw);
         const json::Value &tc = root.at("text_config");
-        cfg_.hidden = int(tc.at("hidden_size").integer());
-        cfg_.intermediate = int(tc.at("intermediate_size").integer());
-        cfg_.vocab = int(tc.at("vocab_size").integer());
-        cfg_.layers = int(tc.at("num_hidden_layers").integer());
-        cfg_.heads = int(tc.at("num_attention_heads").integer());
-        cfg_.kv_heads = int(tc.at("num_key_value_heads").integer());
-        cfg_.head_dim = int(tc.at("head_dim").integer());
-        cfg_.sliding_window = int(tc.at("sliding_window").integer());
-        cfg_.conv_l_cache = int(tc.at("conv_L_cache").integer());
-        cfg_.norm_eps = tc.at("norm_eps").number();
-        cfg_.d1_set_size = int(root.at("d1_set_size").integer());
+        cfg.hidden = dimension(tc.at("hidden_size"));
+        cfg.intermediate = dimension(tc.at("intermediate_size"));
+        cfg.vocab = dimension(tc.at("vocab_size"));
+        cfg.layers = dimension(tc.at("num_hidden_layers"));
+        cfg.heads = dimension(tc.at("num_attention_heads"));
+        cfg.kv_heads = dimension(tc.at("num_key_value_heads"));
+        cfg.head_dim = dimension(tc.at("head_dim"));
+        cfg.sliding_window = dimension(tc.at("sliding_window"));
+        cfg.conv_l_cache = dimension(tc.at("conv_L_cache"));
+        cfg.norm_eps = tc.at("norm_eps").number();
+        cfg.d1_set_size = dimension(root.at("d1_set_size"));
         if (root.at("d1_attention").string() != "set") { err = "only d1_attention=\"set\" is supported"; return false; }
-        if (cfg_.d1_set_size < 2 || cfg_.d1_set_size > 128) { err = "invalid d1_set_size"; return false; }
+        if (cfg.d1_set_size < 2 || cfg.d1_set_size > 128) { err = "invalid d1_set_size"; return false; }
         if (!tc.at("use_sandwich_norm").boolean_value() || !tc.at("tie_word_embeddings").boolean_value()) {
             err = "unsupported d1-2B config (sandwich norm / tied embeddings required)";
             return false;
         }
         const json::Value &lt = tc.at("layer_types");
-        if (lt.kind != json::Value::Kind::Array || int(lt.array.size()) != cfg_.layers) {
+        if (lt.kind != json::Value::Kind::Array || int(lt.array.size()) != cfg.layers) {
             err = "layer_types length mismatch";
             return false;
         }
-        cfg_.layer_types.clear();
+        cfg.layer_types.clear();
         for (const auto &v : lt.array) {
             std::string_view s = v.string();
-            if (s == "conv") cfg_.layer_types.push_back(LayerType::Conv);
-            else if (s == "sliding_attention") cfg_.layer_types.push_back(LayerType::Sliding);
-            else if (s == "full_attention") cfg_.layer_types.push_back(LayerType::Full);
+            if (s == "conv") cfg.layer_types.push_back(LayerType::Conv);
+            else if (s == "sliding_attention") cfg.layer_types.push_back(LayerType::Sliding);
+            else if (s == "full_attention") cfg.layer_types.push_back(LayerType::Full);
             else { err = "unknown layer type"; return false; }
         }
         const json::Value &rope = tc.at("rope_parameters");
         const json::Value &full = rope.at("full_attention");
         const json::Value &slide = rope.at("sliding_attention");
-        cfg_.full_theta = full.at("rope_theta").number();
-        cfg_.full_partial = full.find("partial_rotary_factor") ? full.at("partial_rotary_factor").number() : 1.0;
-        cfg_.sliding_theta = slide.at("rope_theta").number();
+        cfg.full_theta = full.at("rope_theta").number();
+        cfg.full_partial = full.find("partial_rotary_factor") ? full.at("partial_rotary_factor").number() : 1.0;
+        cfg.sliding_theta = slide.at("rope_theta").number();
         if (full.find("rope_type") && full.at("rope_type").string() != "default") {
             err = "unsupported full rope type"; return false;
         }
@@ -233,9 +266,9 @@ bool Model::load_config(const std::string &dir, std::string &err) {
         err = std::string("config.json: ") + e.what();
         return false;
     }
-    if (cfg_.hidden != 2048 || cfg_.intermediate != 7680 || cfg_.layers != 24 ||
-        cfg_.heads != 16 || cfg_.kv_heads != 4 || cfg_.head_dim != 128 ||
-        cfg_.conv_l_cache != 7 || cfg_.hidden != cfg_.heads * cfg_.head_dim) {
+    if (cfg.hidden != 2048 || cfg.intermediate != 7680 || cfg.layers != 24 ||
+        cfg.heads != 16 || cfg.kv_heads != 4 || cfg.head_dim != 128 ||
+        cfg.conv_l_cache != 7 || cfg.hidden != cfg.heads * cfg.head_dim) {
         err = "config shapes do not match the supported d1-2B text tower";
         return false;
     }
@@ -244,13 +277,13 @@ bool Model::load_config(const std::string &dir, std::string &err) {
     if (cal_ok) {
         try {
             json::Value c = json::parse(cal);
-            if (c.find("default")) cfg_.temp = c.at("default").number();
+            if (c.find("default")) cfg.temp = c.at("default").number();
         } catch (const std::exception &e) {
             err = std::string("calibration.json: ") + e.what();
             return false;
         }
     }
-    if (!(cfg_.temp > 0.0)) { err = "invalid calibration temperature"; return false; }
+    if (!valid_parameters(cfg)) { err = "invalid model parameters or calibration"; return false; }
     return true;
 }
 
@@ -332,11 +365,15 @@ bool Model::load_weights(std::string &err) {
 }
 
 hm_armor_status_t Model::load(const std::string &model_dir, int threads, bool mlock_weights,
-                              int max_tokens, std::string &err) {
+                              int max_tokens, std::string &err) try {
     unload();
-    threads_ = std::max(1, threads);
+    if (threads < 1 || threads > int(pool::BoundedSpinBarrier::kMaxParticipants)) {
+        err = "invalid Armor thread count";
+        return HM_ARMOR_ERR_INVALID;
+    }
+    threads_ = threads;
     max_tokens_ = std::max(16, max_tokens);
-    if (!load_config(model_dir, err)) return HM_ARMOR_ERR_LOAD;
+    if (!load_config(model_dir, cfg_, err)) return HM_ARMOR_ERR_LOAD;
     seen_.clear();
 
     std::string st_path = model_dir + "/model.safetensors";
@@ -361,7 +398,7 @@ hm_armor_status_t Model::load(const std::string &model_dir, int threads, bool ml
     if (!load_weights(err)) { st_ = nullptr; unload(); return HM_ARMOR_ERR_LOAD; }
     st_ = nullptr;
 
-    // Pack all text-tower linear matrices into bit-exact N48_K2 layout.
+    // Pack all text-tower linear matrices into bit-exact N32_K2 layout.
     // Fused projections ([q, k, v, gate] or [k, v] + [q, gate]) pack directly across slices
     // with zero inter-slice padding.
     struct PackJob {
@@ -431,12 +468,23 @@ hm_armor_status_t Model::load(const std::string &model_dir, int threads, bool ml
         unload();
         return HM_ARMOR_ERR_IO;
     }
-#pragma omp parallel for schedule(dynamic) num_threads(threads_)
-    for (size_t idx = 0; idx < jobs.size(); ++idx) {
-        const PackJob &j = jobs[idx];
-        kernels::pack_bf16_concat_n48k2(j.slices, j.n_slices, packed_weights_.data() + j.dst_off,
-                                        j.k);
+    pool::PoolConfig pcfg;
+    pcfg.num_threads = uint32_t(threads_);
+    pcfg.pin_threads = false;
+    if (const char *pin = std::getenv("HALOMESH_ARMOR_PIN_CORES"); pin && std::strcmp(pin, "1") == 0) {
+        pcfg.pin_threads = true;
     }
+    if (pool::PersistentThreadPool::create(pcfg, pool_, err) != pool::PoolStatus::Ok) {
+        unload();
+        return HM_ARMOR_ERR_LOAD;
+    }
+    pool_->parallel_for_checked(int(jobs.size()), [&](int /*tid*/, int begin, int end) {
+        for (int idx = begin; idx < end; ++idx) {
+            const PackJob &j = jobs[size_t(idx)];
+            kernels::pack_bf16_concat_n32k2(j.slices, j.n_slices,
+                                            packed_weights_.data() + j.dst_off, j.k);
+        }
+    });
 
     // Precompute exact RoPE cos/sin tables for all positions 0..max_tokens-1.
     const int half = cfg_.head_dim / 2;
@@ -475,8 +523,10 @@ hm_armor_status_t Model::load(const std::string &model_dir, int threads, bool ml
     v_pack_.resize(size_t(cfg_.kv_heads) * T * size_t(cfg_.head_dim));
     h_sub_.resize(T * Hs);
     h_out_.resize(T * Hs);
-    scores_.resize(T * 4u * size_t(std::max(threads_, 1)));
-    keys_.resize(T * size_t(std::max(threads_, 1)));
+    scores_thread_stride_ = ((T * 4u + 15u) / 16u) * 16u;
+    keys_thread_stride_ = ((T + 15u) / 16u) * 16u;
+    scores_.resize(scores_thread_stride_ * size_t(std::max(threads_, 1)));
+    keys_.resize(keys_thread_stride_ * size_t(std::max(threads_, 1)));
     slot_to_out_.reserve(HM_ARMOR_MAX_QUESTIONS);
     s_out_.reserve(HM_ARMOR_MAX_QUESTIONS);
     pos_to_s22_.reserve(T);
@@ -488,6 +538,10 @@ hm_armor_status_t Model::load(const std::string &model_dir, int threads, bool ml
         return HM_ARMOR_ERR_IO;
     }
     return HM_ARMOR_OK;
+} catch (const pool::DispatchError &e) {
+    err = e.what();
+    unload();
+    return HM_ARMOR_ERR_LOAD;
 }
 
 bool Model::check_deadline(std::chrono::steady_clock::time_point deadline, std::string &err) {
@@ -532,23 +586,22 @@ void Model::rmsnorm(const float *x, const uint16_t *w, float *y, int dim) const 
 
 void Model::rmsnorm_to_ap_strip(const float *x, const uint16_t *w, uint32_t *ap, int m,
                                 int dim) const {
-    // Keep the same OpenMP team even for the few strips at the pruned tail.
-    // Resizing between adjacent regions can repeatedly tear down workers.
     const int strips = (m + kernels::kPackM - 1) / kernels::kPackM;
-    const int k_pairs = (dim + 1) / 2;
-    const size_t strip_stride = size_t(k_pairs) * size_t(kernels::kPackM);
-#pragma omp parallel for schedule(static) num_threads(threads_)
-    for (int s = 0; s < strips; ++s) {
+    const size_t strip_stride = kernels::packed_a_strip_stride_u32(dim);
+    auto body = [&](int /*tid*/, int begin, int end) {
         alignas(64) float tmp[2048];
-        const int m0 = s * kernels::kPackM;
-        const int rows = std::min(kernels::kPackM, m - m0);
-        uint32_t *ap_strip = ap + size_t(s) * strip_stride;
-        for (int r = 0; r < rows; ++r) {
-            rmsnorm(x + size_t(m0 + r) * size_t(dim), w, tmp, dim);
-            pack_f32_row_to_ap(tmp, ap_strip, r, dim);
+        for (int s = begin; s < end; ++s) {
+            const int m0 = s * kernels::kPackM;
+            const int rows = std::min(kernels::kPackM, m - m0);
+            uint32_t *ap_strip = ap + size_t(s) * strip_stride;
+            for (int r = 0; r < rows; ++r) {
+                rmsnorm(x + size_t(m0 + r) * size_t(dim), w, tmp, dim);
+                pack_f32_row_to_ap(tmp, ap_strip, r, dim);
+            }
+            zero_ap_tail_rows(ap_strip, rows, dim);
         }
-        zero_ap_tail_rows(ap_strip, rows, dim);
-    }
+    };
+    pool_->parallel_for_checked(strips, body);
 }
 
 void Model::rope(float *x, int pos, bool full) const {
@@ -576,7 +629,9 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                                         const std::vector<size_t> &answer_slots,
                                         const std::vector<int> &option_ids,
                                         std::chrono::steady_clock::time_point deadline,
-                                        std::vector<float> &out, std::string &err, GuardTemplate &cache) {
+                                        std::vector<float> &out, std::string &err, GuardTemplate &cache,
+                                        int request_end) try {
+    if (!pool_) { err = "model not loaded"; return HM_ARMOR_ERR_MODEL; }
     const int T = int(ids.size());
     if (T <= 0 || T > max_tokens_) { err = "prompt exceeds max_tokens"; return HM_ARMOR_ERR_INVALID; }
     if (state_len < 0 || state_len > T) { err = "invalid state length"; return HM_ARMOR_ERR_INVALID; }
@@ -585,6 +640,11 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
     for (size_t s : answer_slots) if (s >= size_t(T)) { err = "answer slot out of range"; return HM_ARMOR_ERR_INVALID; }
     for (int id : option_ids) if (id < 0 || id >= cfg_.vocab) { err = "option token id out of range"; return HM_ARMOR_ERR_INVALID; }
     if (!check_deadline(deadline, err)) return HM_ARMOR_ERR_TIMEOUT;
+
+    if (answer_slots.empty() || option_ids.empty()) {
+        out.clear();
+        return HM_ARMOR_OK;
+    }
 
     const int H = cfg_.hidden, I = cfg_.intermediate;
     const int HD = cfg_.head_dim, NH = cfg_.heads, NKV = cfg_.kv_heads;
@@ -602,9 +662,77 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
         std::equal(cache.suffix.rbegin(), cache.suffix.rend(), ids.rbegin());
     const int suffix = same_questions ? std::max(0, int(cache.suffix.size()) - 2 * history) : 0;
     const bool reuse = matches && cache.cached_rows >= prefix + suffix;
-    const int first = reuse ? prefix : 0;
+
+    // Reuse the causal prefix of a repeated trusted_user_request. Exact token-vector
+    // equality avoids hash collisions and cross-request aliasing.
+    RequestPrefixSlot *req_slot = nullptr;
+    if (request_end > prefix && matches) {
+        for (int i = 0; i < GuardTemplate::kRequestSlots; ++i) {
+            RequestPrefixSlot &slot = cache.request_slots[i];
+            if (!slot.valid || slot.tokens.empty() || slot.tokens.size() > ids.size()) continue;
+            if (!std::equal(slot.tokens.begin(), slot.tokens.end(), ids.begin())) continue;
+            req_slot = &slot;
+            break;
+        }
+    }
+    int first = reuse ? prefix : 0;
+    if (req_slot) {
+        const int req_end = int(req_slot->tokens.size());
+        if (req_end <= prefix + history || req_end > T || (reuse && req_end > T - suffix)) {
+            req_slot = nullptr;
+        } else {
+            first = req_end;
+        }
+    }
     const int end = reuse ? T - suffix : T;
     const int live = end - first;
+
+    RequestPrefixSlot *save_slot = nullptr;
+    int save_end = 0;
+    if (!req_slot && request_end > prefix + history) {
+        const int cap_end = std::min(std::min(request_end, GuardTemplate::kRequestMaxTokens), std::min(T, end));
+        if (cap_end >= first + history && cap_end >= prefix + history) {
+            save_end = cap_end;
+            RequestPrefixSlot *victim = nullptr;
+            for (int i = 0; i < GuardTemplate::kRequestSlots; ++i) {
+                if (!cache.request_slots[i].valid) {
+                    victim = &cache.request_slots[i];
+                    break;
+                }
+            }
+            if (!victim) {
+                victim = &cache.request_slots[0];
+                for (int i = 1; i < GuardTemplate::kRequestSlots; ++i)
+                    if (cache.request_slots[i].last_use < victim->last_use)
+                        victim = &cache.request_slots[i];
+            }
+            release_request_slot(*victim);
+            const int qkvg_stride_tmp = H + 2 * KV + NH;
+            size_t other_bytes = 0;
+            for (int i = 0; i < GuardTemplate::kRequestSlots; ++i)
+                if (&cache.request_slots[i] != victim)
+                    other_bytes += request_slot_bytes(cache.request_slots[i]);
+            const size_t needed = size_t(save_end) * (sizeof(int) + sizeof(float) * size_t(H + qkvg_stride_tmp)) +
+                                  sizeof(float) * size_t(2 * history * H);
+            while (other_bytes + needed > GuardTemplate::kRequestBudgetBytes) {
+                RequestPrefixSlot *lru = nullptr;
+                for (int i = 0; i < GuardTemplate::kRequestSlots; ++i) {
+                    RequestPrefixSlot &s = cache.request_slots[i];
+                    if (&s == victim || request_slot_bytes(s) == 0) continue;
+                    if (!lru || !s.valid || (lru->valid && s.last_use < lru->last_use)) lru = &s;
+                }
+                if (!lru) break;
+                other_bytes -= request_slot_bytes(*lru);
+                release_request_slot(*lru);
+            }
+            save_slot = victim;
+            save_slot->valid = false;
+            save_slot->conv_tail[0].resize(size_t(history) * H);
+            save_slot->conv_tail[1].resize(size_t(history) * H);
+            save_slot->hidden.resize(size_t(save_end) * H);
+            save_slot->qkvg.resize(size_t(save_end) * qkvg_stride_tmp);
+        }
+    }
     float *live_h = h_.data() + size_t(first) * H;
 
     // Embedding lookup into FP32 residual stream (AVX-512 vectorized).
@@ -618,7 +746,7 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
 
     auto gemm = [&](const uint32_t *ap, const Linear &lin, float *c, int m) {
         kernels::matmul_bf16_packed_ap(ap, packed_weights_.data() + lin.packed_off, c, m, lin.n,
-                                       lin.k, threads_);
+                                       lin.k, pool_.get());
     };
 
     // Fused post-operator norm + residual add + FFN norm directly into packed A, followed by
@@ -626,52 +754,55 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
     auto run_post_op_and_ffn = [&](const Layer &l, float *res_h, const float *op_out, int m,
                                    const uint16_t *next_op_norm = nullptr) {
         const int strips = (m + kernels::kPackM - 1) / kernels::kPackM;
-        const size_t strip_stride = size_t(H / 2) * size_t(kernels::kPackM);
-#pragma omp parallel for schedule(static) num_threads(threads_)
-        for (int s = 0; s < strips; ++s) {
+        const size_t strip_stride = kernels::packed_a_strip_stride_u32(H);
+        pool_->parallel_for_checked(strips, [&](int /*tid*/, int begin, int end) {
             alignas(64) float tmp[2048];
-            const int m0 = s * kernels::kPackM;
-            const int rows = std::min(kernels::kPackM, m - m0);
-            uint32_t *ap_strip = ap_h_.data() + size_t(s) * strip_stride;
-            for (int r = 0; r < rows; ++r) {
-                float *rh = res_h + size_t(m0 + r) * size_t(H);
-                rmsnorm(op_out + size_t(m0 + r) * size_t(H), l.post_op_norm, tmp, H);
-                add_f32_inplace(rh, tmp, H);
-                rmsnorm(rh, l.ffn_norm, tmp, H);
-                pack_f32_row_to_ap(tmp, ap_strip, r, H);
-            }
-            zero_ap_tail_rows(ap_strip, rows, H);
-        }
-
-        kernels::ffn_swiglu_pack_a(ap_h_.data(), packed_weights_.data() + l.w1.packed_off,
-                                   packed_weights_.data() + l.w3.packed_off, ap_i_.data(), m, I, H,
-                                   threads_);
-        gemm(ap_i_.data(), l.w2, hn_.data(), m);
-
-        if (next_op_norm) {
-#pragma omp parallel for schedule(static) num_threads(threads_)
-            for (int s = 0; s < strips; ++s) {
-                alignas(64) float tmp[2048];
+            for (int s = begin; s < end; ++s) {
                 const int m0 = s * kernels::kPackM;
                 const int rows = std::min(kernels::kPackM, m - m0);
                 uint32_t *ap_strip = ap_h_.data() + size_t(s) * strip_stride;
                 for (int r = 0; r < rows; ++r) {
                     float *rh = res_h + size_t(m0 + r) * size_t(H);
-                    rmsnorm(hn_.data() + size_t(m0 + r) * size_t(H), l.post_ffn_norm, tmp, H);
+                    rmsnorm(op_out + size_t(m0 + r) * size_t(H), l.post_op_norm, tmp, H);
                     add_f32_inplace(rh, tmp, H);
-                    rmsnorm(rh, next_op_norm, tmp, H);
+                    rmsnorm(rh, l.ffn_norm, tmp, H);
                     pack_f32_row_to_ap(tmp, ap_strip, r, H);
                 }
                 zero_ap_tail_rows(ap_strip, rows, H);
             }
-        } else {
-#pragma omp parallel for schedule(static) num_threads(threads_)
-            for (int t = 0; t < m; ++t) {
+        });
+
+        kernels::ffn_swiglu_pack_a(ap_h_.data(), packed_weights_.data() + l.w1.packed_off,
+                                   packed_weights_.data() + l.w3.packed_off, ap_i_.data(), m, I, H,
+                                   pool_.get());
+        gemm(ap_i_.data(), l.w2, hn_.data(), m);
+
+        if (next_op_norm) {
+            pool_->parallel_for_checked(strips, [&](int /*tid*/, int begin, int end) {
                 alignas(64) float tmp[2048];
-                float *rh = res_h + size_t(t) * size_t(H);
-                rmsnorm(hn_.data() + size_t(t) * size_t(H), l.post_ffn_norm, tmp, H);
-                add_f32_inplace(rh, tmp, H);
-            }
+                for (int s = begin; s < end; ++s) {
+                    const int m0 = s * kernels::kPackM;
+                    const int rows = std::min(kernels::kPackM, m - m0);
+                    uint32_t *ap_strip = ap_h_.data() + size_t(s) * strip_stride;
+                    for (int r = 0; r < rows; ++r) {
+                        float *rh = res_h + size_t(m0 + r) * size_t(H);
+                        rmsnorm(hn_.data() + size_t(m0 + r) * size_t(H), l.post_ffn_norm, tmp, H);
+                        add_f32_inplace(rh, tmp, H);
+                        rmsnorm(rh, next_op_norm, tmp, H);
+                        pack_f32_row_to_ap(tmp, ap_strip, r, H);
+                    }
+                    zero_ap_tail_rows(ap_strip, rows, H);
+                }
+            });
+        } else {
+            pool_->parallel_for_checked(m, [&](int /*tid*/, int begin, int end) {
+                alignas(64) float tmp[2048];
+                for (int t = begin; t < end; ++t) {
+                    float *rh = res_h + size_t(t) * size_t(H);
+                    rmsnorm(hn_.data() + size_t(t) * size_t(H), l.post_ffn_norm, tmp, H);
+                    add_f32_inplace(rh, tmp, H);
+                }
+            });
         }
     };
 
@@ -681,19 +812,16 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                               int q_stride, int g_off) -> bool {
         const float scale = 1.0f / std::sqrt(float(HD));
         const int strips = (m_q + kernels::kPackM - 1) / kernels::kPackM;
-        const size_t strip_stride = size_t(H / 2) * size_t(kernels::kPackM);
+        const size_t strip_stride = kernels::packed_a_strip_stride_u32(H);
         const int tasks = strips * NKV;
         const size_t kv_head_stride = size_t(T) * size_t(HD);
         std::atomic<bool> attn_failed{false};
-#pragma omp parallel num_threads(threads_)
-        {
-            const int tid = omp_get_thread_num();
-            int *keys = keys_.data() + size_t(tid) * size_t(T);
-            float *sc_base = scores_.data() + size_t(tid) * size_t(T) * 4u;
+        pool_->parallel_for_checked(tasks, [&](int tid, int begin, int end) {
+            int *keys = keys_.data() + size_t(tid) * keys_thread_stride_;
+            float *sc_base = scores_.data() + size_t(tid) * scores_thread_stride_;
             float *sc[4] = {sc_base, sc_base + T, sc_base + 2 * T, sc_base + 3 * T};
             alignas(64) float group_out[512];
-#pragma omp for schedule(static)
-            for (int task = 0; task < tasks; ++task) {
+            for (int task = begin; task < end; ++task) {
                 const int s = task / NKV;
                 const int kh = task % NKV;
                 const int m0 = s * kernels::kPackM;
@@ -818,7 +946,7 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                 }
                 zero_ap_slice_tail_rows(ap_strip, kh * 256, rows, 512);
             }
-        }
+        });
         return !attn_failed.load();
     };
 
@@ -827,7 +955,7 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
     // Layer 22 Q/Gate/Attn/O/FFN depend ONLY on the causal lag-7 union S_22.
     const bool prune_tail =
         cfg_.layers >= 2 && layers_[size_t(cfg_.layers - 1)].type == LayerType::Conv &&
-        layers_[size_t(cfg_.layers - 2)].type == LayerType::Full && !answer_slots.empty();
+        layers_[size_t(cfg_.layers - 2)].type == LayerType::Full;
     const int full_layers_end = prune_tail ? (cfg_.layers - 2) : cfg_.layers;
 
     if (full_layers_end > 0) {
@@ -844,47 +972,61 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
             const int offset = li < 2 ? first : 0;
             const int count = li < 2 ? live : T;
             gemm(ap_h_.data(), l.conv_in, p1_.data(), count);
-            if (li < 2 && reuse)
-                std::copy_n(cache.conv_history[li].data(), size_t(history) * H,
-                            p2_.data() + size_t(prefix - history) * H);
-#pragma omp parallel for schedule(static) num_threads(threads_)
-            for (int t = 0; t < count; ++t) {
-                const float *b = p1_.data() + size_t(t) * size_t(3 * H);
-                const float *x = b + 2 * H;
-                float *hv = p2_.data() + size_t(offset + t) * size_t(H);
-                for (int ch = 0; ch < H; ch += 16)
-                    _mm512_storeu_ps(hv + ch, _mm512_mul_ps(_mm512_loadu_ps(b + ch), _mm512_loadu_ps(x + ch)));
+            if (li < 2) {
+                if (req_slot)
+                    std::copy_n(req_slot->conv_tail[li].data(), size_t(history) * H,
+                                p2_.data() + size_t(first - history) * H);
+                else if (reuse)
+                    std::copy_n(cache.conv_history[li].data(), size_t(history) * H,
+                                p2_.data() + size_t(prefix - history) * H);
             }
-            if (li < 2 && matches && !reuse)
+            pool_->parallel_for_checked(count, [&](int /*tid*/, int begin, int end) {
+                for (int t = begin; t < end; ++t) {
+                    const float *b = p1_.data() + size_t(t) * size_t(3 * H);
+                    const float *x = b + 2 * H;
+                    float *hv = p2_.data() + size_t(offset + t) * size_t(H);
+                    for (int ch = 0; ch < H; ch += 16)
+                        _mm512_storeu_ps(hv + ch,
+                                         _mm512_mul_ps(_mm512_loadu_ps(b + ch),
+                                                       _mm512_loadu_ps(x + ch)));
+                }
+            });
+            if (li < 2 && save_slot)
+                std::copy_n(p2_.data() + size_t(save_end - history) * H, size_t(history) * H,
+                            save_slot->conv_tail[li].data());
+            if (li < 2 && matches && !reuse && first <= prefix)
                 std::copy_n(p2_.data() + size_t(prefix - history) * H, size_t(history) * H,
                             cache.conv_history[li].data());
             const int strips = (count + kernels::kPackM - 1) / kernels::kPackM;
-            const size_t strip_stride = size_t(H / 2) * size_t(kernels::kPackM);
-#pragma omp parallel for schedule(static) num_threads(threads_)
-            for (int s = 0; s < strips; ++s) {
-                const int m0 = s * kernels::kPackM;
-                const int rows = std::min(kernels::kPackM, count - m0);
-                uint32_t *ap_strip = ap_h_.data() + size_t(s) * strip_stride;
+            const size_t strip_stride = kernels::packed_a_strip_stride_u32(H);
+            pool_->parallel_for_checked(strips, [&](int /*tid*/, int begin, int end) {
                 alignas(64) float row_buf[2048];
-                for (int r = 0; r < rows; ++r) {
-                    const int t = m0 + r;
-                    const float *c_ptr = p1_.data() + size_t(t) * size_t(3 * H) + H;
-                    for (int ch0 = 0; ch0 < H; ch0 += 16) {
-                        __m512 acc = _mm512_setzero_ps();
-                        for (int j = 0; j < lag_count; ++j) {
-                            int src = offset + t - history + j;
-                            if (src < 0) continue;
-                            acc = _mm512_fmadd_ps(
-                                _mm512_loadu_ps(l.conv_w_f32.data() + size_t(j) * size_t(H) + ch0),
-                                _mm512_loadu_ps(p2_.data() + size_t(src) * size_t(H) + ch0), acc);
+                for (int s = begin; s < end; ++s) {
+                    const int m0 = s * kernels::kPackM;
+                    const int rows = std::min(kernels::kPackM, count - m0);
+                    uint32_t *ap_strip = ap_h_.data() + size_t(s) * strip_stride;
+                    for (int r = 0; r < rows; ++r) {
+                        const int t = m0 + r;
+                        const float *c_ptr = p1_.data() + size_t(t) * size_t(3 * H) + H;
+                        for (int ch0 = 0; ch0 < H; ch0 += 16) {
+                            __m512 acc = _mm512_setzero_ps();
+                            for (int j = 0; j < lag_count; ++j) {
+                                int src = offset + t - history + j;
+                                if (src < 0) continue;
+                                acc = _mm512_fmadd_ps(
+                                    _mm512_loadu_ps(l.conv_w_f32.data() + size_t(j) * size_t(H) +
+                                                    ch0),
+                                    _mm512_loadu_ps(p2_.data() + size_t(src) * size_t(H) + ch0),
+                                    acc);
+                            }
+                            _mm512_store_ps(row_buf + ch0,
+                                            _mm512_mul_ps(acc, _mm512_loadu_ps(c_ptr + ch0)));
                         }
-                        _mm512_store_ps(row_buf + ch0,
-                                        _mm512_mul_ps(acc, _mm512_loadu_ps(c_ptr + ch0)));
+                        pack_f32_row_to_ap(row_buf, ap_strip, r, H);
                     }
-                    pack_f32_row_to_ap(row_buf, ap_strip, r, H);
+                    zero_ap_tail_rows(ap_strip, rows, H);
                 }
-                zero_ap_tail_rows(ap_strip, rows, H);
-            }
+            });
             gemm(ap_h_.data(), l.conv_out, hn_.data(), count);
             run_post_op_and_ffn(l, h_.data() + size_t(offset) * H, hn_.data(), count, next_op);
         } else {
@@ -892,6 +1034,10 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
             const size_t kv_head_stride = size_t(T) * size_t(HD);
             if (li == 2 && matches) {
                 gemm(ap_h_.data(), l.qkvg, qkvg_.data() + size_t(first) * qkvg_stride, live);
+                if (req_slot) {
+                    std::copy_n(req_slot->hidden.data(), size_t(first) * H, h_.data());
+                    std::copy_n(req_slot->qkvg.data(), size_t(first) * qkvg_stride, qkvg_.data());
+                }
                 // Cache pre-RoPE Q/K/V and gate. Positions change with the length of the request.
                 auto transfer = [&](float *rows, float *saved, size_t stride) {
                     const size_t front = size_t(prefix) * stride;
@@ -908,31 +1054,40 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                 transfer(qkvg_.data(), cache.qkvg.data(), qkvg_stride);
             } else {
                 gemm(ap_h_.data(), l.qkvg, qkvg_.data(), T);
+                if (li == 2 && req_slot) {
+                    std::copy_n(req_slot->hidden.data(), size_t(first) * H, h_.data());
+                    std::copy_n(req_slot->qkvg.data(), size_t(first) * qkvg_stride, qkvg_.data());
+                }
+            }
+            if (li == 2 && save_slot) {
+                std::copy_n(h_.data(), size_t(save_end) * H, save_slot->hidden.data());
+                std::copy_n(qkvg_.data(), size_t(save_end) * qkvg_stride, save_slot->qkvg.data());
             }
             const bool full = l.type == LayerType::Full;
-#pragma omp parallel for schedule(static) num_threads(threads_)
-            for (int t = 0; t < T; ++t) {
+            pool_->parallel_for_checked(T, [&](int /*tid*/, int begin, int end) {
                 alignas(64) float tmp[256];
-                float *base = qkvg_.data() + size_t(t) * size_t(qkvg_stride);
-                float *q_row = base;
-                float *k_row = base + H;
-                const float *v_row = base + H + KV;
-                float *g_row = base + H + 2 * KV;
-                for (int h = 0; h < NH; ++h) {
-                    float *qh = q_row + size_t(h) * HD;
-                    rmsnorm(qh, l.q_norm, tmp, HD);
-                    std::memcpy(qh, tmp, size_t(HD) * sizeof(float));
-                    rope(qh, t, full);
+                for (int t = begin; t < end; ++t) {
+                    float *base = qkvg_.data() + size_t(t) * size_t(qkvg_stride);
+                    float *q_row = base;
+                    float *k_row = base + H;
+                    const float *v_row = base + H + KV;
+                    float *g_row = base + H + 2 * KV;
+                    for (int h = 0; h < NH; ++h) {
+                        float *qh = q_row + size_t(h) * HD;
+                        rmsnorm(qh, l.q_norm, tmp, HD);
+                        std::memcpy(qh, tmp, size_t(HD) * sizeof(float));
+                        rope(qh, t, full);
+                    }
+                    for (int kh = 0; kh < NKV; ++kh) {
+                        float *kd = k_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD;
+                        rmsnorm(k_row + size_t(kh) * HD, l.k_norm, kd, HD);
+                        rope(kd, t, full);
+                        std::memcpy(v_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD,
+                                    v_row + size_t(kh) * HD, size_t(HD) * sizeof(float));
+                    }
+                    for (int h = 0; h < NH; ++h) g_row[h] = sigmoid(g_row[h]);
                 }
-                for (int kh = 0; kh < NKV; ++kh) {
-                    float *kd = k_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD;
-                    rmsnorm(k_row + size_t(kh) * HD, l.k_norm, kd, HD);
-                    rope(kd, t, full);
-                    std::memcpy(v_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD,
-                                v_row + size_t(kh) * HD, size_t(HD) * sizeof(float));
-                }
-                for (int h = 0; h < NH; ++h) g_row[h] = sigmoid(g_row[h]);
-            }
+            });
             if (!run_gqa4_to_ap(l.type, T, nullptr, qkvg_.data(), qkvg_stride, H + 2 * KV)) {
                 err = "attention mask/softmax produced invalid state";
                 return HM_ARMOR_ERR_NUMERIC;
@@ -985,18 +1140,19 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                 rmsnorm_to_ap_strip(h_.data(), l.op_norm, ap_h_.data(), T, H);
             }
             gemm(ap_h_.data(), l.kv, kv_buf_.data(), T);
-#pragma omp parallel for schedule(static) num_threads(threads_)
-            for (int t = 0; t < T; ++t) {
-                const float *k_row = kv_buf_.data() + size_t(t) * size_t(2 * KV);
-                const float *v_row = k_row + KV;
-                for (int kh = 0; kh < NKV; ++kh) {
-                    float *kd = k_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD;
-                    rmsnorm(k_row + size_t(kh) * HD, l.k_norm, kd, HD);
-                    rope(kd, t, true);
-                    std::memcpy(v_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD,
-                                v_row + size_t(kh) * HD, size_t(HD) * sizeof(float));
+            pool_->parallel_for_checked(T, [&](int /*tid*/, int begin, int end) {
+                for (int t = begin; t < end; ++t) {
+                    const float *k_row = kv_buf_.data() + size_t(t) * size_t(2 * KV);
+                    const float *v_row = k_row + KV;
+                    for (int kh = 0; kh < NKV; ++kh) {
+                        float *kd = k_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD;
+                        rmsnorm(k_row + size_t(kh) * HD, l.k_norm, kd, HD);
+                        rope(kd, t, true);
+                        std::memcpy(v_pack_.data() + size_t(kh) * kv_head_stride + size_t(t) * HD,
+                                    v_row + size_t(kh) * HD, size_t(HD) * sizeof(float));
+                    }
                 }
-            }
+            });
 
             for (int i = 0; i < M_22; ++i) {
                 std::memcpy(h_sub_.data() + size_t(i) * size_t(H),
@@ -1046,7 +1202,7 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
             }
 
             const int strips = (M_out + kernels::kPackM - 1) / kernels::kPackM;
-            const size_t strip_stride = size_t(H / 2) * size_t(kernels::kPackM);
+            const size_t strip_stride = kernels::packed_a_strip_stride_u32(H);
             for (int s = 0; s < strips; ++s) {
                 const int m0 = s * kernels::kPackM;
                 const int rows = std::min(kernels::kPackM, M_out - m0);
@@ -1104,7 +1260,19 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
         }
     }
     if (matches && !reuse) cache.cached_rows = prefix + suffix;
+    if (save_slot) {
+        save_slot->tokens.assign(ids.begin(), ids.begin() + save_end);
+        save_slot->valid = true;
+        save_slot->last_use = ++cache.request_tick;
+    }
+    if (req_slot) {
+        req_slot->last_use = ++cache.request_tick;
+        ++cache.request_hits;
+    }
     return HM_ARMOR_OK;
+} catch (const pool::DispatchError &e) {
+    err = e.what();
+    return HM_ARMOR_ERR_MODEL;
 }
 
 } // namespace hm::d1

@@ -95,7 +95,16 @@ bool Tokenizer::load(const std::string &path, std::string &err) {
     if (!in) { err = "cannot open tokenizer: " + path; return false; }
     std::ostringstream ss;
     ss << in.rdbuf();
-    std::string raw = ss.str();
+    return load_json(ss.str(), err);
+}
+
+bool Tokenizer::load_json(std::string_view raw, std::string &err) {
+    vocab_.clear();
+    merges_.clear();
+    added_.clear();
+    added_sorted_.clear();
+    specials_.clear();
+    for (auto &bucket : added_starts_) bucket.clear();
     json::Value root;
     try {
         root = json::parse(raw);
@@ -154,8 +163,14 @@ bool Tokenizer::load(const std::string &path, std::string &err) {
     }
     std::sort(added_sorted_.begin(), added_sorted_.end(),
               [](const AddedToken &x, const AddedToken &y) { return x.content.size() > y.content.size(); });
-    std::sort(specials_.begin(), specials_.end(),
-              [](const std::string &x, const std::string &y) { return x.size() > y.size(); });
+    for (size_t idx = 0; idx < added_sorted_.size(); ++idx) {
+        unsigned char first = static_cast<unsigned char>(added_sorted_[idx].content[0]);
+        added_starts_[first].push_back(idx);
+    }
+    std::sort(specials_.begin(), specials_.end(), [](const std::string &x, const std::string &y) {
+        return x.size() != y.size() ? x.size() > y.size() : x < y;
+    });
+    specials_.erase(std::unique(specials_.begin(), specials_.end()), specials_.end());
 
     // GPT-2 byte -> unicode symbol table.
     std::vector<int> bs;
@@ -257,7 +272,8 @@ void Tokenizer::encode_append(std::string_view text, std::vector<int> &out) cons
     while (i < text.size()) {
         // Longest added token at this byte position.
         const AddedToken *hit = nullptr;
-        for (const auto &a : added_sorted_) {
+        for (size_t idx : added_starts_[static_cast<unsigned char>(text[i])]) {
+            const auto &a = added_sorted_[idx];
             if (text.substr(i, a.content.size()) == a.content) { hit = &a; break; }
         }
         if (hit) {
@@ -268,7 +284,9 @@ void Tokenizer::encode_append(std::string_view text, std::vector<int> &out) cons
         // Find the next added token; everything before it is one pretokenizer segment.
         size_t next_added = text.size();
         for (size_t j = i + 1; j < text.size() && next_added == text.size(); ++j) {
-            for (const auto &a : added_sorted_) {
+            const auto &bucket = added_starts_[static_cast<unsigned char>(text[j])];
+            for (size_t idx : bucket) {
+                const auto &a = added_sorted_[idx];
                 if (j + a.content.size() <= text.size() &&
                     text.substr(j, a.content.size()) == a.content) {
                     next_added = j;
