@@ -19,7 +19,8 @@ use halomesh_control_plane::keys::KeyStore;
 use halomesh_control_plane::metrics::Metrics;
 use halomesh_control_plane::prefix::{MemoryBudget, PrefixCache, PrefixCoalescer};
 use halomesh_control_plane::scheduler::{
-    DEFAULT_SUFFIX_MAX_K, MAX_SUFFIX_K, Scheduler, SchedulerConfig,
+    DEFAULT_FAIRNESS_LEAD_CAP, DEFAULT_SUFFIX_MAX_K, MAX_FAIRNESS_LEAD_CAP, MAX_SUFFIX_K,
+    Scheduler, SchedulerConfig,
 };
 use halomesh_control_plane::session::{
     DEFAULT_MAX_PARKED_SESSIONS, DEFAULT_SESSION_TTL_SECS, MAX_PARKED_SESSION_CEILING,
@@ -186,6 +187,19 @@ fn parse_suffix_max_k_env() -> Result<u32, Box<dyn Error>> {
         return Err(
             format!("HALOMESH_CP_SUFFIX_MAX_K must be in 1..={MAX_SUFFIX_K}, got {value}").into(),
         );
+    }
+    Ok(value as u32)
+}
+
+fn parse_fairness_lead_cap_env() -> Result<u32, Box<dyn Error>> {
+    let Some(value) = parse_optional_u64_env("HALOMESH_FAIRNESS_LEAD_CAP")? else {
+        return Ok(DEFAULT_FAIRNESS_LEAD_CAP);
+    };
+    if !(1..=MAX_FAIRNESS_LEAD_CAP as u64).contains(&value) {
+        return Err(format!(
+            "HALOMESH_FAIRNESS_LEAD_CAP must be in 1..={MAX_FAIRNESS_LEAD_CAP}, got {value}"
+        )
+        .into());
     }
     Ok(value as u32)
 }
@@ -360,6 +374,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let user_quota = parse_optional_u64_env("HALOMESH_USER_KV_QUOTA_BYTES")?;
     let max_context_tokens = parse_context_env()?;
     let suffix_max_k = parse_suffix_max_k_env()?;
+    let fairness_lead_cap = parse_fairness_lead_cap_env()?;
     let backend_timeout_secs = parse_optional_u64_env("HALOMESH_BACKEND_TIMEOUT_SECS")?;
     let served_model =
         configured_env("HALOMESH_MODEL_ID")?.unwrap_or_else(|| DEFAULT_MODEL_ID.to_owned());
@@ -398,6 +413,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             max_context_tokens,
             tokenizer_fingerprint: tokenizer.hash(),
             suffix_max_k,
+            fairness_lead_cap,
             ..SchedulerConfig::default()
         },
     ));

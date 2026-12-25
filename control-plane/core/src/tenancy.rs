@@ -75,3 +75,65 @@ pub fn armor_decision(key_user: u32, request_user: u32, armor_default: bool, opt
     }
     2
 }
+
+/// Block new leases as soon as a purge starts or the requesting key is revoked.
+#[inline]
+pub fn purge_fence_blocks(purge_pending: bool, key_revoked: bool) -> bool {
+    purge_pending | key_revoked
+}
+
+/// A purge fence may drop only after all owned state and outstanding references drain.
+#[inline]
+pub fn purge_reclaim_complete(live_checkpoints: u64, live_pages: u64, pending_refs: u64) -> bool {
+    (live_checkpoints == 0) & (live_pages == 0) & (pending_refs == 0)
+}
+
+/// Recheck checkpoint identity and both revocation fences before leasing it.
+/// The caller compares full token sequences, tokenizer hashes and image fingerprints.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn cache_entry_admit(
+    requester: u32,
+    owner: u32,
+    stored_model: u64,
+    request_model: u64,
+    live: bool,
+    hash_match: bool,
+    tokenizer_match: bool,
+    image_match: bool,
+    purge_pending: bool,
+    key_revoked: bool,
+) -> bool {
+    (requester == owner)
+        & (stored_model == request_model)
+        & live
+        & hash_match
+        & tokenizer_match
+        & image_match
+        & !purge_pending
+        & !key_revoked
+}
+
+/// Finish an [`armor_decision`]. Return 0 for denial, 1 for allowance, 2 for
+/// worker failure. A failed check has no usable verdict, even if one was supplied.
+#[inline]
+pub fn armor_final_decision(
+    decision: u32,
+    has_tool_calls: bool,
+    verdict: u32,
+    failure: u32,
+) -> u32 {
+    if decision == 1 {
+        return 1;
+    }
+    if decision != 2 {
+        return 0;
+    }
+    if !has_tool_calls {
+        return 1;
+    }
+    if failure != 0 {
+        return 2;
+    }
+    if verdict == 0 { 1 } else { 0 }
+}

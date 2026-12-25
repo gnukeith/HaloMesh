@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use serde::Serialize;
 
@@ -70,6 +70,10 @@ pub struct MetricsSnapshot {
     pub output_tokens: u64,
     pub cache_hit_tokens: u64,
     pub armor_opt_outs: u64,
+    pub prefix_lookups: u64,
+    pub prefix_first_diff_page_last: i64,
+    pub prefix_diverged_before_system_tools: u64,
+    pub prefix_hit_ratio_milli_avg: u64,
     pub per_user: BTreeMap<u32, UserUsage>,
     pub per_model: BTreeMap<String, ModelUsage>,
 }
@@ -101,6 +105,11 @@ pub struct Metrics {
     output_tokens: AtomicU64,
     cache_hit_tokens: AtomicU64,
     armor_opt_outs: AtomicU64,
+    prefix_lookups: AtomicU64,
+    prefix_first_diff_page_last: AtomicI64,
+    prefix_diverged_before_system_tools: AtomicU64,
+    prefix_hit_ratio_milli_sum: AtomicU64,
+    prefix_hit_ratio_milli_count: AtomicU64,
     per_user: Mutex<BTreeMap<u32, UserUsage>>,
     per_model: Mutex<BTreeMap<String, ModelUsage>>,
 }
@@ -127,6 +136,11 @@ impl Metrics {
             output_tokens: AtomicU64::new(0),
             cache_hit_tokens: AtomicU64::new(0),
             armor_opt_outs: AtomicU64::new(0),
+            prefix_lookups: AtomicU64::new(0),
+            prefix_first_diff_page_last: AtomicI64::new(-1),
+            prefix_diverged_before_system_tools: AtomicU64::new(0),
+            prefix_hit_ratio_milli_sum: AtomicU64::new(0),
+            prefix_hit_ratio_milli_count: AtomicU64::new(0),
             per_user: Mutex::new(BTreeMap::new()),
             per_model: Mutex::new(BTreeMap::new()),
         }
@@ -201,6 +215,27 @@ impl Metrics {
         }
     }
 
+    /// Record one non-PII prefix divergence observation. Only numeric page
+    /// counts and lead booleans leave the cache; no tokens or digests.
+    pub fn record_prefix_lookup(
+        &self,
+        first_diff_page: i32,
+        diverged_before_system_tools: bool,
+        hit_ratio_milli: u32,
+    ) {
+        self.prefix_lookups.fetch_add(1, Ordering::Relaxed);
+        self.prefix_first_diff_page_last
+            .store(i64::from(first_diff_page), Ordering::Relaxed);
+        if diverged_before_system_tools {
+            self.prefix_diverged_before_system_tools
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.prefix_hit_ratio_milli_sum
+            .fetch_add(u64::from(hit_ratio_milli), Ordering::Relaxed);
+        self.prefix_hit_ratio_milli_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     fn range(min: &AtomicU64, max: &AtomicU64, sum: &AtomicU64, count: &AtomicU64) -> RangeMetric {
         let samples = count.load(Ordering::Relaxed);
         if samples == 0 {
@@ -225,6 +260,7 @@ impl Metrics {
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default();
+        let prefix_hit_count = self.prefix_hit_ratio_milli_count.load(Ordering::Relaxed);
         MetricsSnapshot {
             requests: self.requests.load(Ordering::Relaxed),
             ttft_ms: Self::range(
@@ -243,6 +279,16 @@ impl Metrics {
             output_tokens: self.output_tokens.load(Ordering::Relaxed),
             cache_hit_tokens: self.cache_hit_tokens.load(Ordering::Relaxed),
             armor_opt_outs: self.armor_opt_outs.load(Ordering::Relaxed),
+            prefix_lookups: self.prefix_lookups.load(Ordering::Relaxed),
+            prefix_first_diff_page_last: self.prefix_first_diff_page_last.load(Ordering::Relaxed),
+            prefix_diverged_before_system_tools: self
+                .prefix_diverged_before_system_tools
+                .load(Ordering::Relaxed),
+            prefix_hit_ratio_milli_avg: self
+                .prefix_hit_ratio_milli_sum
+                .load(Ordering::Relaxed)
+                .checked_div(prefix_hit_count)
+                .unwrap_or(0),
             per_user,
             per_model,
         }
@@ -278,6 +324,22 @@ impl Metrics {
             snap.cache_hit_tokens
         );
         let _ = writeln!(out, "halomesh_armor_opt_outs_total {}", snap.armor_opt_outs);
+        let _ = writeln!(out, "halomesh_prefix_lookups_total {}", snap.prefix_lookups);
+        let _ = writeln!(
+            out,
+            "halomesh_prefix_first_diff_page_last {}",
+            snap.prefix_first_diff_page_last
+        );
+        let _ = writeln!(
+            out,
+            "halomesh_prefix_diverged_before_system_tools_total {}",
+            snap.prefix_diverged_before_system_tools
+        );
+        let _ = writeln!(
+            out,
+            "halomesh_prefix_hit_ratio_milli_avg {}",
+            snap.prefix_hit_ratio_milli_avg
+        );
         for (user, usage) in &snap.per_user {
             let _ = writeln!(
                 out,

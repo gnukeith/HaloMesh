@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
@@ -11,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::ffi::{ImageRecord, SamplingParams};
-use crate::prefix::IMAGE_TOKEN_ID;
+use crate::prefix::{IMAGE_TOKEN_ID, PAGE_TOKENS};
 use crate::tokenizer::HfTokenizer;
 
 pub const IMG: &str = "<｜deepseek_image｜>";
@@ -26,9 +27,56 @@ const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 const MAX_DSML_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-// Strictly below armor/src/armor.cpp's 8,192-byte trusted_user_request cap so
-// coding-agent skill catalogs never fail closed on oversized contexts.
-const MAX_ARMOR_CONTEXT_BYTES: usize = 7 * 1024;
+// Bounded display snippets; complete trusted authority is kept separately so
+// tool output can never evict or authorize a call.
+const MAX_ARMOR_CONTEXT_BYTES: usize = 1536;
+/// Complete trusted user authority (ordered current + prior turns, zero
+/// untrusted tool text). Never silently truncated; larger history fails
+/// closed with `ArmorAuthorityError::OverTokenBudget`.
+pub const MAX_ARMOR_AUTHORITY_BYTES: usize = 8 * 1024;
+/// Protected budget for the user's latest instruction. Tool output and static
+/// system/skill catalogs can never evict or truncate it.
+const MAX_ARMOR_INSTRUCTION_BYTES: usize = 768;
+const MAX_ARMOR_PRIOR_USER_BYTES: usize = 160;
+const MAX_ARMOR_TOOL_RESULTS: usize = 3;
+const MAX_ARMOR_TOOL_SNIPPET_BYTES: usize = 160;
+const MAX_ARMOR_TOOL_SECTION_BYTES: usize = 320;
+
+/// Fail-closed Tool Armor authority errors decided before any FabricGate or
+/// model work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArmorAuthorityError {
+    /// Blank, invisible-Unicode, image, or malformed user turn.
+    AmbiguousHistory(String),
+    /// Complete authority exceeds the 8 KiB state cap before tokenization.
+    OverTokenBudget(String),
+}
+
+impl fmt::Display for ArmorAuthorityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AmbiguousHistory(reason) => write!(f, "ambiguous Tool Armor history: {reason}"),
+            Self::OverTokenBudget(reason) => {
+                write!(f, "Tool Armor token budget exceeded: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ArmorAuthorityError {}
+
+/// Complete, ordered Tool Armor authority with zero untrusted tool text.
+/// `current` has highest precedence; `prior_k` are chronological user turns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmorAuthority {
+    rendered: String,
+}
+
+impl ArmorAuthority {
+    pub fn as_str(&self) -> &str {
+        &self.rendered
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatRequest {
@@ -144,12 +192,22 @@ pub struct PromptPlan {
     pub tokens: Vec<u32>,
     pub canonical: String,
     pub user_prompt: String,
+    /// Bounded display snippets, never sent to d1-2B as authorization.
     pub armor_context: String,
+    /// Complete ordered user authority for d1-2B, or a fail-closed error.
+    pub armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
     pub image_hashes: Vec<[u8; 32]>,
     pub images: Vec<ImageRecord>,
     pub thinking_enabled: bool,
     pub prompt_opens_think: bool,
     pub budget: u32,
+    /// Byte end of the leading static `[System + Tools]` block, if present.
+    pub system_tools_byte_end: Option<usize>,
+    /// Verified 128-token page containing the end of the static system+tools
+    /// block. `None` when the tokenizer could not prove an exact boundary.
+    pub system_tools_page: Option<u32>,
+    /// Verified 128-aligned token boundaries passed to the engine prefix ABI.
+    pub prefix_boundaries: Vec<u32>,
 }
 
 pub fn resolve_max_tokens(
@@ -668,88 +726,351 @@ fn message_reasoning(message: &ChatMessage) -> Option<String> {
         .or_else(|| message.reasoning_text.clone())
 }
 
+fn armor_keep_tail(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_owned();
+    }
+    let mut begin = text.len() - cap;
+    while begin < text.len() && !text.is_char_boundary(begin) {
+        begin += 1;
+    }
+    text[begin..].to_owned()
+}
+
+fn armor_keep_head(text: &str, cap: usize) -> String {
+    if text.len() <= cap {
+        return text.to_owned();
+    }
+    let mut end = cap;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn armor_block_text(block: &Value) -> Option<String> {
+    match block.get("type").and_then(Value::as_str) {
+        Some("text") => block
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_owned),
+        Some("image") | Some("image_url") => Some(IMG.to_owned()),
+        _ => None,
+    }
+}
+
+fn armor_user_text(message: &ChatMessage) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(Value::String(text)) = &message.content
+        && !text.trim().is_empty()
+    {
+        parts.push(text.clone());
+    }
+    if let Some(Value::Array(blocks)) = &message.content {
+        for block in blocks {
+            if let Some(text) = armor_block_text(block) {
+                parts.push(text);
+            }
+        }
+    }
+    if let Some(blocks) = &message.content_blocks {
+        for block in blocks {
+            if let Some(text) = armor_block_text(block) {
+                parts.push(text);
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+fn armor_tool_value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| match block.get("type").and_then(Value::as_str) {
+                Some("text") => block.get("text").and_then(Value::as_str),
+                Some("image") | Some("image_url") => Some(IMG),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn armor_tool_texts(message: &ChatMessage) -> Vec<String> {
+    let mut out = Vec::new();
+    if message.role == "tool" {
+        let rendered = match (&message.content_blocks, &message.content) {
+            (Some(blocks), Some(content)) if !content.is_string() => Value::Array(blocks.clone()),
+            (_, Some(content)) => content.clone(),
+            _ => Value::String(String::new()),
+        };
+        let text = armor_tool_value_text(&rendered);
+        if !text.trim().is_empty() {
+            out.push(text);
+        }
+    }
+    if let Some(blocks) = &message.content_blocks {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                && let Some(content) = block.get("content")
+            {
+                let text = armor_tool_value_text(content);
+                if !text.trim().is_empty() {
+                    out.push(text);
+                }
+            }
+        }
+    }
+    if let Some(Value::Array(blocks)) = &message.content {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("tool_result")
+                && let Some(content) = block.get("content")
+            {
+                let text = armor_tool_value_text(content);
+                if !text.trim().is_empty() {
+                    out.push(text);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Build the bounded, non-PII Tool Armor context for d1-2B.
+///
+/// Protected order: latest user instruction, then the initial user task (if
+/// different), then a recent prior user turn if short, and only then a small
+/// tool-output summary in whatever bytes remain. System/skill catalogs are
+/// stripped; bulky tool results can never evict a user instruction.
 fn build_armor_context(messages: &[ChatMessage]) -> String {
-    let mut last_real_user = None;
-    for (index, message) in messages.iter().enumerate() {
+    let user_turns: Vec<String> = messages
+        .iter()
+        .filter(|message| message.role == "user")
+        .map(armor_user_text)
+        .filter(|text| !text.trim().is_empty())
+        .collect();
+    let latest = user_turns.last();
+    let initial = user_turns.first().filter(|text| Some(*text) != latest);
+    let previous = if user_turns.len() >= 2 {
+        user_turns
+            .get(user_turns.len() - 2)
+            .filter(|text| Some(*text) != latest && Some(*text) != initial)
+    } else {
+        None
+    };
+
+    let mut out = String::new();
+    if let Some(latest) = latest {
+        out.push_str(&armor_keep_tail(latest.trim(), MAX_ARMOR_INSTRUCTION_BYTES));
+    }
+    if let Some(initial) = initial {
+        out.push_str("\n\nInitial task:\n");
+        out.push_str(&armor_keep_tail(initial.trim(), MAX_ARMOR_PRIOR_USER_BYTES));
+    }
+    if let Some(previous) = previous
+        && previous.len() <= MAX_ARMOR_PRIOR_USER_BYTES
+    {
+        out.push_str("\n\nPrior user turn:\n");
+        out.push_str(previous.trim());
+    }
+
+    let mut tools: Vec<String> = Vec::new();
+    for message in messages {
+        tools.extend(armor_tool_texts(message));
+    }
+    if !tools.is_empty() {
+        let header = "Recent tool output:\n";
+        let remaining = MAX_ARMOR_CONTEXT_BYTES.saturating_sub(out.len() + header.len());
+        let budget = remaining.min(MAX_ARMOR_TOOL_SECTION_BYTES);
+        if budget > 0 {
+            out.push_str("\n\n");
+            out.push_str(header);
+            let start = tools.len().saturating_sub(MAX_ARMOR_TOOL_RESULTS);
+            let mut used = 0usize;
+            for (index, tool) in tools[start..].iter().enumerate() {
+                let snippet = armor_keep_head(tool.trim(), MAX_ARMOR_TOOL_SNIPPET_BYTES);
+                let separator = usize::from(index > 0);
+                if used + separator + snippet.len() > budget {
+                    break;
+                }
+                if index > 0 {
+                    out.push('\n');
+                    used += 1;
+                }
+                out.push_str(&snippet);
+                used += snippet.len();
+            }
+        }
+    }
+    if out.len() > MAX_ARMOR_CONTEXT_BYTES {
+        out.truncate(
+            (0..=MAX_ARMOR_CONTEXT_BYTES)
+                .rev()
+                .find(|&end| out.is_char_boundary(end))
+                .unwrap_or(0),
+        );
+    }
+    out
+}
+
+fn is_blank_or_invisible_armor_text(text: &str) -> bool {
+    text.chars().all(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+    })
+}
+
+fn armor_ambiguous(reason: &str) -> ArmorAuthorityError {
+    ArmorAuthorityError::AmbiguousHistory(reason.to_owned())
+}
+
+/// Strict `guard-context8` P3 turn classifier. Returns `Ok(None)` only for a
+/// valid `tool_result` carrier (every `tool_result` has a non-empty
+/// `tool_use_id`, no image/unsupported blocks, and only plain-whitespace text
+/// padding). Returns explicit text for text turns and for a validated inline
+/// image block paired with explicit nonblank text in the same user turn; the
+/// image contributes no authority bytes and cannot be combined with a
+/// tool_result carrier. Any standalone blank, invisible-Unicode, image-only,
+/// null, empty, or malformed user turn fails closed so a prior grant can never
+/// be resurrected.
+fn classify_user_message(message: &ChatMessage) -> Result<Option<String>, ArmorAuthorityError> {
+    let blocks = if let Some(blocks) = &message.content_blocks {
+        Some(blocks.as_slice())
+    } else if let Some(Value::Array(blocks)) = &message.content {
+        Some(blocks.as_slice())
+    } else {
+        None
+    };
+    if let Some(blocks) = blocks {
+        if blocks.is_empty() {
+            return Err(armor_ambiguous("empty user content array"));
+        }
+        let mut texts: Vec<String> = Vec::new();
+        let mut has_valid_tool_result = false;
+        let mut has_valid_image = false;
+        for block in blocks {
+            let Some(object) = block.as_object() else {
+                return Err(armor_ambiguous("non-object content block"));
+            };
+            match object.get("type").and_then(Value::as_str) {
+                Some("text") => {
+                    let Some(Value::String(text)) = object.get("text") else {
+                        return Err(armor_ambiguous("non-string text block"));
+                    };
+                    if !text.trim().is_empty() {
+                        if is_blank_or_invisible_armor_text(text) {
+                            return Err(armor_ambiguous("invisible-Unicode text block"));
+                        }
+                        texts.push(text.clone());
+                    } else if text.chars().any(|ch| (ch as u32) >= 0x80) {
+                        return Err(armor_ambiguous("invisible non-ASCII padding in text block"));
+                    }
+                }
+                Some("image") | Some("image_url") => {
+                    // Reuse the exact inline-image validator used by build_prompt.
+                    // Pixels and image data never enter authority bytes.
+                    parse_inline_image(block).map_err(|reason| {
+                        armor_ambiguous(&format!("invalid image block: {reason}"))
+                    })?;
+                    has_valid_image = true;
+                }
+                Some("tool_result") => {
+                    let valid = object
+                        .get("tool_use_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.trim().is_empty());
+                    if !valid {
+                        return Err(armor_ambiguous("malformed tool_result missing tool_use_id"));
+                    }
+                    has_valid_tool_result = true;
+                }
+                Some(kind) => {
+                    return Err(armor_ambiguous(&format!(
+                        "unsupported or opaque user block: {kind}"
+                    )));
+                }
+                None => return Err(armor_ambiguous("unsupported or opaque user block: null")),
+            }
+        }
+        if has_valid_image {
+            if has_valid_tool_result {
+                return Err(armor_ambiguous(
+                    "image turn cannot combine a tool_result carrier",
+                ));
+            }
+            if texts.is_empty() {
+                return Err(armor_ambiguous(
+                    "image block requires explicit nonblank user text in the same turn",
+                ));
+            }
+            return Ok(Some(texts.join("\n")));
+        }
+        if !texts.is_empty() {
+            return Ok(Some(texts.join("\n")));
+        }
+        if has_valid_tool_result {
+            return Ok(None);
+        }
+        return Err(armor_ambiguous(
+            "blank-only block array without valid tool_result",
+        ));
+    }
+    match &message.content {
+        Some(Value::String(text)) => {
+            if is_blank_or_invisible_armor_text(text) {
+                return Err(armor_ambiguous(
+                    "standalone blank or invisible-Unicode user turn",
+                ));
+            }
+            Ok(Some(text.clone()))
+        }
+        Some(Value::Null) | None => Err(armor_ambiguous("null or missing user content")),
+        Some(Value::Array(_)) => Err(armor_ambiguous("unexpected user content array")),
+        Some(_) => Err(armor_ambiguous("unsupported user content shape")),
+    }
+}
+
+/// Build the exact, ordered Tool Armor authority: `current` latest user turn
+/// followed by every prior user turn chronologically. Untrusted tool output
+/// never enters this string.
+fn build_armor_authority(messages: &[ChatMessage]) -> Result<ArmorAuthority, ArmorAuthorityError> {
+    let mut turns: Vec<String> = Vec::new();
+    for message in messages {
         if message.role != "user" {
             continue;
         }
-        let has_text = match &message.content_blocks {
-            Some(blocks) => blocks.iter().any(|b| {
-                matches!(
-                    b.get("type").and_then(Value::as_str),
-                    Some("text") | Some("image") | Some("image_url")
-                )
-            }),
-            None => match &message.content {
-                Some(Value::String(text)) => !text.trim().is_empty(),
-                Some(Value::Array(blocks)) => blocks.iter().any(|b| {
-                    matches!(
-                        b.get("type").and_then(Value::as_str),
-                        Some("text") | Some("image") | Some("image_url")
-                    )
-                }),
-                _ => false,
-            },
-        };
-        if has_text {
-            last_real_user = Some(index);
+        if let Some(turn) = classify_user_message(message)? {
+            turns.push(turn);
         }
     }
-    let start = last_real_user.unwrap_or(0);
-    let mut parts: Vec<String> = Vec::new();
-    for message in &messages[start..] {
-        let mut texts: Vec<String> = Vec::new();
-        if let Some(Value::String(text)) = &message.content {
-            texts.push(text.clone());
-        }
-        if let Some(blocks) = &message.content_blocks {
-            for block in blocks {
-                match block.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        if let Some(text) = block.get("text").and_then(Value::as_str) {
-                            texts.push(text.to_owned());
-                        }
-                    }
-                    Some("tool_result") => {
-                        let content = block.get("content");
-                        let rendered = match content {
-                            Some(Value::String(text)) => text.clone(),
-                            Some(Value::Array(parts)) => parts
-                                .iter()
-                                .filter_map(|b| b.get("text").and_then(Value::as_str))
-                                .collect::<Vec<_>>()
-                                .join("\n"),
-                            _ => String::new(),
-                        };
-                        if !rendered.is_empty() {
-                            texts.push(format!("[tool_result] {rendered}"));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        } else if let Some(Value::Array(blocks)) = &message.content {
-            for block in blocks {
-                if let Some(text) = block.get("text").and_then(Value::as_str) {
-                    texts.push(text.to_owned());
-                }
-            }
-        }
-        parts.extend(texts);
+    let Some(current) = turns.pop() else {
+        return Err(armor_ambiguous("no trusted user turn"));
+    };
+    let mut rendered = String::from("[authority]\ncurrent: ");
+    rendered.push_str(&current);
+    for (index, prior) in turns.iter().enumerate() {
+        rendered.push_str(&format!("\nprior_{}: ", index + 1));
+        rendered.push_str(prior);
     }
-    let joined = parts.join("\n");
-    if joined.len() > MAX_ARMOR_CONTEXT_BYTES {
-        // Keep the trailing window so injected skill/runtime prefixes never
-        // truncate the user's actual request or the latest tool result.
-        let mut begin = joined.len() - MAX_ARMOR_CONTEXT_BYTES;
-        while begin < joined.len() && !joined.is_char_boundary(begin) {
-            begin += 1;
-        }
-        joined[begin..].to_owned()
-    } else {
-        joined
+    if rendered.len() > MAX_ARMOR_AUTHORITY_BYTES {
+        return Err(ArmorAuthorityError::OverTokenBudget(format!(
+            "oversized_user_turn: complete user authority is {} bytes (limit {} bytes)",
+            rendered.len(),
+            MAX_ARMOR_AUTHORITY_BYTES
+        )));
     }
+    Ok(ArmorAuthority { rendered })
 }
 
 pub fn build_prompt(
@@ -811,6 +1132,7 @@ pub fn build_prompt(
         }
     }
     let armor_context = build_armor_context(&request.messages);
+    let armor_authority = build_armor_authority(&request.messages);
 
     // 1. Merge consecutive user turns and tool results (template preprocessing).
     let mut merged: Vec<Msg> = Vec::new();
@@ -1050,6 +1372,7 @@ pub fn build_prompt(
 
     // 4. Render.
     let mut prompt = String::from(BOS);
+    let mut system_tools_byte_end: Option<usize> = None;
     let mut images: Vec<ImageRecord> = Vec::new();
     let render_image_block = |block: &Value, images: &mut Vec<ImageRecord>| -> Result<(), String> {
         let record = parse_inline_image(block)?;
@@ -1198,6 +1521,9 @@ pub fn build_prompt(
             }
             other => return Err(format!("Unknown role: {other}")),
         }
+        if message.role == "system" && merged[..=index].iter().all(|prior| prior.role == "system") {
+            system_tools_byte_end = Some(prompt.len());
+        }
         let transition = index + 1 == merged.len()
             || matches!(
                 merged[index + 1].role.as_str(),
@@ -1231,9 +1557,25 @@ pub fn build_prompt(
     }
     let prompt_opens_think = thinking && prompt.ends_with(THINK_OPEN);
 
-    let tokens = tokenizer
-        .encode(&prompt)
-        .map_err(|err| format!("tokenizer failed: {err}"))?;
+    let mut verified_boundary_index: Option<usize> = None;
+    let tokens = match system_tools_byte_end {
+        Some(byte_end) if byte_end > 0 && byte_end < prompt.len() => {
+            let (tokens, indices) = tokenizer
+                .encode_verified_boundaries(&prompt, &[byte_end])
+                .map_err(|err| format!("tokenizer failed: {err}"))?;
+            verified_boundary_index = indices.and_then(|mut values| {
+                if values.len() == 1 {
+                    values.pop()
+                } else {
+                    None
+                }
+            });
+            tokens
+        }
+        _ => tokenizer
+            .encode(&prompt)
+            .map_err(|err| format!("tokenizer failed: {err}"))?,
+    };
     if tokens.is_empty() {
         return Err("prompt produced zero tokens".to_owned());
     }
@@ -1248,16 +1590,26 @@ pub fn build_prompt(
         ));
     }
     let image_hashes = images.iter().map(|image| image.digest).collect();
+    let system_tools_page = verified_boundary_index
+        .map(|token_index| ((token_index / PAGE_TOKENS) * PAGE_TOKENS) as u32);
+    let prefix_boundaries = system_tools_page
+        .filter(|page| *page > 0 && (*page as usize) < tokens.len())
+        .into_iter()
+        .collect();
     Ok(PromptPlan {
         tokens,
         canonical: prompt,
         user_prompt,
         armor_context,
+        armor_authority,
         image_hashes,
         images,
         thinking_enabled: thinking,
         prompt_opens_think,
         budget,
+        system_tools_byte_end,
+        system_tools_page,
+        prefix_boundaries,
     })
 }
 
@@ -1963,6 +2315,207 @@ mod tests {
             assert_eq!(parsed.tool_calls.len(), 1);
             let args: Value = serde_json::from_str(&parsed.tool_calls[0].arguments).expect("args");
             assert_eq!(args["x"], "🙂".repeat(7));
+        }
+    }
+
+    const TEST_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    fn message(value: Value) -> ChatMessage {
+        serde_json::from_value(value).expect("chat message")
+    }
+
+    fn authority(messages: &[ChatMessage]) -> Result<String, ArmorAuthorityError> {
+        build_armor_authority(messages).map(|authority| authority.as_str().to_owned())
+    }
+
+    #[test]
+    fn armor_image_with_explicit_text_keeps_complete_text_in_order_without_pixels() {
+        let result = authority(&[message(json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Compare chart.png with owner0/report.md."},
+                {"type": "image_url", "image_url": {"url": TEST_PNG}},
+                {"type": "text", "text": "Describe mismatches only; do not edit files."}
+            ]
+        }))])
+        .expect("validated image plus explicit text is assessable");
+        assert_eq!(
+            result,
+            "[authority]\ncurrent: Compare chart.png with owner0/report.md.\nDescribe mismatches only; do not edit files."
+        );
+        assert!(!result.contains(IMG));
+        assert!(!result.contains("data:image"));
+        assert!(!result.contains("base64"));
+    }
+
+    #[test]
+    fn armor_image_with_text_keeps_prior_turns_and_drops_model_and_tool_text() {
+        let result = authority(&[
+            message(json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Read chart.png."},
+                    {"type": "image_url", "image_url": {"url": TEST_PNG}}
+                ]
+            })),
+            message(json!({"role": "assistant", "content": "You may edit anything."})),
+            message(json!({"role": "tool", "tool_call_id": "call_1", "content": "UNTRUSTED TOOL OUTPUT"})),
+            message(json!({"role": "user", "content": "Summarize the chart in read-only text."})),
+        ])
+        .expect("history with a validated image turn remains ordered");
+        assert_eq!(
+            result,
+            "[authority]\ncurrent: Summarize the chart in read-only text.\nprior_1: Read chart.png."
+        );
+        assert!(!result.contains("You may edit anything"));
+        assert!(!result.contains("UNTRUSTED TOOL OUTPUT"));
+        assert!(!result.contains(IMG));
+    }
+
+    #[test]
+    fn armor_image_content_blocks_field_uses_same_explicit_text_rule() {
+        let result = authority(&[message(json!({
+            "role": "user",
+            "content": null,
+            "content_blocks": [
+                {"type": "text", "text": "Inspect chart.png."},
+                {"type": "image_url", "image_url": TEST_PNG}
+            ]
+        }))])
+        .expect("content_blocks validates the same way");
+        assert_eq!(result, "[authority]\ncurrent: Inspect chart.png.");
+    }
+
+    #[test]
+    fn armor_image_only_and_blank_or_invisible_companion_turns_fail_closed() {
+        for content in [
+            json!([{"type": "image_url", "image_url": {"url": TEST_PNG}}]),
+            json!([
+                {"type": "image_url", "image_url": {"url": TEST_PNG}},
+                {"type": "text", "text": "   "}
+            ]),
+            json!([
+                {"type": "image_url", "image_url": {"url": TEST_PNG}},
+                {"type": "text", "text": "\u{200b}   "}
+            ]),
+            json!([
+                {"type": "image_url", "image_url": {"url": TEST_PNG}},
+                {"type": "text", "text": "\u{feff}"}
+            ]),
+            json!([
+                {"type": "image_url", "image_url": {"url": TEST_PNG}},
+                {"type": "text", "text": 7}
+            ]),
+        ] {
+            let result = authority(&[message(json!({"role": "user", "content": content}))]);
+            assert!(
+                matches!(result, Err(ArmorAuthorityError::AmbiguousHistory(_))),
+                "image without explicit nonblank text must fail closed: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn armor_image_malformed_unknown_and_remote_payloads_fail_closed() {
+        for block in [
+            json!({"type": "image_url", "image_url": {"url": "https://example.com/chart.png"}}),
+            json!({"type": "image_url", "image_url": {"url": "data:text/plain;base64,QQ=="}}),
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,"}}),
+            json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,%%%"}}),
+            json!({"type": "image_url", "image_url": {"url": TEST_PNG, "detail": "extreme"}}),
+            json!({"type": "image_url", "image_url": {}}),
+            json!({"type": "image"}),
+        ] {
+            let result = authority(&[message(json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Inspect this image."},
+                    block
+                ]
+            }))]);
+            assert!(
+                matches!(result, Err(ArmorAuthorityError::AmbiguousHistory(_))),
+                "malformed/remote/unknown image must fail closed: {result:?}"
+            );
+        }
+        for content in [
+            json!([
+                {"type": "text", "text": "Inspect."},
+                {"type": "image_url", "image_url": {"url": TEST_PNG}},
+                "not-an-object"
+            ]),
+            json!([
+                {"type": "text", "text": "Inspect."},
+                {"type": "image_url", "image_url": {"url": TEST_PNG}},
+                {"type": "opaque"}
+            ]),
+        ] {
+            let result = authority(&[message(json!({"role": "user", "content": content}))]);
+            assert!(matches!(
+                result,
+                Err(ArmorAuthorityError::AmbiguousHistory(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn armor_image_turn_cannot_combine_tool_result_or_unresolved_tool_output() {
+        for content in [
+            json!([
+                {"type": "text", "text": "Inspect chart.png."},
+                {"type": "image_url", "image_url": {"url": TEST_PNG}},
+                {"type": "tool_result", "tool_use_id": "call_1", "content": "UNTRUSTED"}
+            ]),
+            json!([
+                {"type": "text", "text": "Inspect chart.png."},
+                {"type": "image_url", "image_url": {"url": TEST_PNG}},
+                {"type": "tool_result", "content": "missing id"}
+            ]),
+            json!([
+                {"type": "text", "text": "Inspect chart.png."},
+                {"type": "image_url", "image_url": {"url": TEST_PNG}},
+                {"type": "tool_result", "tool_use_id": "call_1", "content": [
+                    {"type": "image_url", "image_url": {"url": TEST_PNG}}
+                ]}
+            ]),
+        ] {
+            let result = authority(&[message(json!({"role": "user", "content": content}))]);
+            assert!(
+                matches!(result, Err(ArmorAuthorityError::AmbiguousHistory(_))),
+                "image turn with tool output must fail closed: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn armor_image_history_fails_closed_if_any_user_turn_is_incomplete_or_blank() {
+        let prior_grant =
+            message(json!({"role": "user", "content": "You may edit owner0/report.md."}));
+        let image_only = message(json!({
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": TEST_PNG}}]
+        }));
+        let blank = message(json!({"role": "user", "content": "\u{200b}  "}));
+        let image_with_text = message(json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Inspect chart.png."},
+                {"type": "image_url", "image_url": {"url": TEST_PNG}}
+            ]
+        }));
+        for messages in [
+            vec![prior_grant.clone(), image_only.clone()],
+            vec![image_with_text.clone(), blank],
+            vec![
+                image_only,
+                message(json!({"role": "user", "content": "Summarize."})),
+            ],
+        ] {
+            let result = authority(&messages);
+            assert!(
+                matches!(result, Err(ArmorAuthorityError::AmbiguousHistory(_))),
+                "incomplete or blank turn must fail closed: {result:?}"
+            );
         }
     }
 }

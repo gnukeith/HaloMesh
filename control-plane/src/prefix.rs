@@ -3,7 +3,7 @@
 //! single-flight prefix coalescing.
 //!
 //! Every access and eviction decision goes through `halomesh_core` scalar
-//! guards (`page_access_allowed`, `prefix_match_allowed`, `kv_quota_admit`,
+//! guards (`page_access_allowed`, `cache_entry_admit`, `kv_quota_admit`,
 //! `kv_evict_allowed`, and the verified budget guards).
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -30,6 +30,10 @@ pub const WARM_TOOL_PIN_LIMIT: usize = 32;
 pub const POOL_KV: u32 = 0;
 pub const POOL_ENGRAM: u32 = 1;
 pub const IMAGE_TOKEN_ID: u32 = 129_264;
+/// Global cap on tracked prompt scopes and per-scope 128-token page digests.
+/// Digests are in-memory only, never logged, and never persisted to disk.
+pub const DIVERGENCE_SCOPE_CAP: usize = 64;
+pub const DIVERGENCE_PAGE_CAP: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BudgetError {
@@ -261,6 +265,120 @@ struct RadixNode {
     checkpoint: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefixDivergenceStats {
+    pub first_diff_page: i32,
+    pub diverged_before_system_tools: bool,
+    pub hit_ratio_milli: u32,
+}
+
+struct DivergenceScopeEntry {
+    pages: Vec<[u8; 32]>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+pub struct PrefixDivergenceTracker {
+    scopes: HashMap<(u32, u64, [u8; 32]), DivergenceScopeEntry>,
+    clock: u64,
+}
+
+fn divergence_page_digests(tokens: &[u32]) -> Vec<[u8; 32]> {
+    let full_pages = (tokens.len() / PAGE_TOKENS).min(DIVERGENCE_PAGE_CAP);
+    let mut out = Vec::with_capacity(full_pages);
+    let mut buf = [0u8; PAGE_TOKENS * 4];
+    for page_index in 0..full_pages {
+        let page = &tokens[page_index * PAGE_TOKENS..(page_index + 1) * PAGE_TOKENS];
+        for (token, dst) in page.iter().zip(buf.as_chunks_mut::<4>().0) {
+            *dst = token.to_le_bytes();
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"halomesh-prefix-page-v1");
+        hasher.update(&buf);
+        out.push(*hasher.finalize().as_bytes());
+    }
+    out
+}
+
+impl PrefixDivergenceTracker {
+    pub fn purge_owner(&mut self, owner: u32) {
+        self.scopes
+            .retain(|(scope_owner, _, _), _| *scope_owner != owner);
+    }
+
+    pub fn scope_count(&self) -> usize {
+        self.scopes.len()
+    }
+
+    pub fn observe(
+        &mut self,
+        owner: u32,
+        model: u64,
+        tokenizer: [u8; 32],
+        tokens: &[u32],
+        system_tools_page: Option<u32>,
+    ) -> PrefixDivergenceStats {
+        let key = (owner, model, tokenizer);
+        let current = divergence_page_digests(tokens);
+        self.clock = self.clock.saturating_add(1);
+        let tick = self.clock;
+        if !self.scopes.contains_key(&key)
+            && self.scopes.len() >= DIVERGENCE_SCOPE_CAP
+            && let Some(oldest) = self
+                .scopes
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(scope, _)| *scope)
+        {
+            self.scopes.remove(&oldest);
+        }
+        let Some(entry) = self.scopes.get_mut(&key) else {
+            self.scopes.insert(
+                key,
+                DivergenceScopeEntry {
+                    pages: current,
+                    last_used: tick,
+                },
+            );
+            return PrefixDivergenceStats {
+                first_diff_page: -1,
+                diverged_before_system_tools: false,
+                hit_ratio_milli: 0,
+            };
+        };
+        let previous = &entry.pages;
+        let common = previous.len().min(current.len());
+        let mut first_diff = None;
+        for index in 0..common {
+            if previous[index] != current[index] {
+                first_diff = Some(index);
+                break;
+            }
+        }
+        if first_diff.is_none() && previous.len() != current.len() {
+            first_diff = Some(common);
+        }
+        let first_diff_page = first_diff.map(|index| index as i32).unwrap_or(-1);
+        let matched_pages = first_diff.unwrap_or(current.len());
+        let hit_ratio_milli = if current.is_empty() {
+            if previous.is_empty() { 1000 } else { 0 }
+        } else {
+            ((matched_pages.min(current.len()) as u64 * 1000) / current.len() as u64) as u32
+        };
+        let diverged_before_system_tools = first_diff_page >= 0
+            && system_tools_page.is_some_and(|page_tokens| {
+                (first_diff_page as usize) < (page_tokens as usize) / PAGE_TOKENS
+            });
+        entry.pages = current;
+        entry.last_used = tick;
+        PrefixDivergenceStats {
+            first_diff_page,
+            diverged_before_system_tools,
+            hit_ratio_milli,
+        }
+    }
+}
+
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
@@ -416,6 +534,7 @@ pub struct PrefixCache {
     user_kv_used: HashMap<u32, u64>,
     warm_pins: HashMap<u32, VecDeque<u64>>,
     pending_purge: HashSet<u32>,
+    divergence: PrefixDivergenceTracker,
     next_page_slot: u32,
     next_checkpoint_id: u64,
     clock: u64,
@@ -441,6 +560,7 @@ impl PrefixCache {
             user_kv_used: HashMap::new(),
             warm_pins: HashMap::new(),
             pending_purge: HashSet::new(),
+            divergence: PrefixDivergenceTracker::default(),
             next_page_slot: 1,
             next_checkpoint_id: 1,
             clock: 0,
@@ -564,6 +684,9 @@ impl PrefixCache {
         tokens: Vec<u32>,
         image_digests: &[[u8; 32]],
     ) -> Result<u64, PrefixError> {
+        if self.is_purge_pending(owner) {
+            return Err(PrefixError::AccessDenied);
+        }
         if tokens.is_empty() {
             return Err(PrefixError::InvalidPage);
         }
@@ -715,6 +838,26 @@ impl PrefixCache {
         tokens: &[u32],
         image_digests: &[[u8; 32]],
     ) -> Result<Option<PrefixHit>, PrefixError> {
+        self.acquire_for_key(requester, model, tokenizer, tokens, image_digests, false)
+    }
+
+    pub(crate) fn acquire_for_key(
+        &mut self,
+        requester: u32,
+        model: u64,
+        tokenizer: [u8; 32],
+        tokens: &[u32],
+        image_digests: &[[u8; 32]],
+        key_revoked: bool,
+    ) -> Result<Option<PrefixHit>, PrefixError> {
+        let pending = self.is_purge_pending(requester);
+        if halomesh_core::purge_fence_blocks(pending, key_revoked) {
+            return if key_revoked {
+                Err(PrefixError::AccessDenied)
+            } else {
+                Ok(None)
+            };
+        }
         let scope = CacheScope {
             owner: requester,
             model,
@@ -734,13 +877,17 @@ impl PrefixCache {
         let Some(cp) = self.checkpoints.get(&checkpoint_id) else {
             return Ok(None);
         };
-        let prefix_ok = halomesh_core::prefix_match_allowed(
+        let prefix_ok = halomesh_core::cache_entry_admit(
             requester,
             cp.owner,
             cp.model,
             model,
-            cp.tokens[..matched.min(cp.tokens.len())] == tokens[..matched.min(tokens.len())],
+            cp.id == checkpoint_id && cp.token_len + cp.tail_len == matched,
+            tokens.get(..matched) == Some(cp.tokens.as_slice()),
             cp.tokenizer == tokenizer,
+            cp.image_fingerprint == tree_key.image_fingerprint,
+            pending,
+            key_revoked,
         );
         if !prefix_ok {
             return Err(PrefixError::AccessDenied);
@@ -810,6 +957,9 @@ impl PrefixCache {
 
     /// Pin a user's hot checkpoint across short tool round-trips (max 32 per user).
     pub fn pin_warm(&mut self, requester: u32, checkpoint_id: u64) -> Result<u64, PrefixError> {
+        if self.is_purge_pending(requester) {
+            return Err(PrefixError::AccessDenied);
+        }
         let Some(cp) = self.checkpoints.get(&checkpoint_id) else {
             return Err(PrefixError::PageNotFound);
         };
@@ -958,15 +1108,16 @@ impl PrefixCache {
         Ok(Some(id))
     }
 
-    fn reclaim_purged_owner(&mut self, owner: u32) -> Result<(), PrefixError> {
+    fn reclaim_purged_owner(&mut self, owner: u32) -> Result<usize, PrefixError> {
         let removable: Vec<u64> = self
             .checkpoints
             .values()
             .filter(|cp| cp.owner == owner && cp.refcount == 0)
             .map(|cp| cp.id)
             .collect();
+        let mut removed = 0;
         for id in removable {
-            self.evict_checkpoint(id)?;
+            removed += usize::from(self.evict_checkpoint(id)?);
         }
         let scopes: Vec<TreeKey> = self
             .trees
@@ -982,15 +1133,24 @@ impl PrefixCache {
                 self.trees.remove(&scope);
             }
         }
-        if !self.checkpoints.values().any(|cp| cp.owner == owner) {
+        // Only zero/nonzero matters. Each surviving checkpoint has at least
+        // one reader, and every referenced page stays live until eviction.
+        let pinned = self.checkpoints.values().find(|cp| cp.owner == owner);
+        let pages = self.pages.values().any(|page| page.owner == owner);
+        if halomesh_core::purge_reclaim_complete(
+            u64::from(pinned.is_some()),
+            u64::from(pages),
+            pinned.map_or(0, |cp| u64::from(cp.refcount)),
+        ) {
             self.pending_purge.remove(&owner);
         }
-        Ok(())
+        Ok(removed)
     }
 
     /// Remove all unreferenced checkpoints, pages, and warm pins for `owner`.
     /// Checkpoints with live readers are reclaimed when their last lease drops.
     pub fn purge_user(&mut self, owner: u32) -> Result<usize, PrefixError> {
+        self.divergence.purge_owner(owner);
         if let Some(pins) = self.warm_pins.remove(&owner) {
             for checkpoint_id in pins {
                 if let Some(cp) = self.checkpoints.get_mut(&checkpoint_id) {
@@ -998,25 +1158,8 @@ impl PrefixCache {
                 }
             }
         }
-        let removable: Vec<u64> = self
-            .checkpoints
-            .values()
-            .filter(|cp| cp.owner == owner && cp.refcount == 0)
-            .map(|cp| cp.id)
-            .collect();
-        let mut removed = 0usize;
-        for id in removable {
-            if self.evict_checkpoint(id)? {
-                removed += 1;
-            }
-        }
-        if self.checkpoints.values().any(|cp| cp.owner == owner) {
-            self.pending_purge.insert(owner);
-        } else {
-            self.pending_purge.remove(&owner);
-        }
-        self.reclaim_purged_owner(owner)?;
-        Ok(removed)
+        self.pending_purge.insert(owner);
+        self.reclaim_purged_owner(owner)
     }
 
     pub fn contains_complete(
@@ -1026,6 +1169,9 @@ impl PrefixCache {
         tokenizer: [u8; 32],
         tokens: &[u32],
     ) -> bool {
+        if self.is_purge_pending(owner) {
+            return false;
+        }
         let tree_key = TreeKey {
             scope: CacheScope {
                 owner,
@@ -1071,6 +1217,26 @@ impl PrefixCache {
     pub fn user_used_bytes(&self, owner: u32) -> u64 {
         self.user_used(owner)
     }
+
+    pub fn is_purge_pending(&self, owner: u32) -> bool {
+        self.pending_purge.contains(&owner)
+    }
+
+    pub fn observe_prefix_divergence(
+        &mut self,
+        owner: u32,
+        model: u64,
+        tokenizer: [u8; 32],
+        tokens: &[u32],
+        system_tools_page: Option<u32>,
+    ) -> PrefixDivergenceStats {
+        self.divergence
+            .observe(owner, model, tokenizer, tokens, system_tools_page)
+    }
+
+    pub fn divergence_scope_count(&self) -> usize {
+        self.divergence.scope_count()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1101,8 +1267,13 @@ struct Inflight {
     notify: Notify,
 }
 
+struct CoalescerState {
+    map: HashMap<CoalesceKey, Arc<Inflight>>,
+    pending_purge: HashSet<u32>,
+}
+
 struct CoalescerInner {
-    map: Mutex<HashMap<CoalesceKey, Arc<Inflight>>>,
+    state: Mutex<CoalescerState>,
 }
 
 pub struct PrefixCoalescer {
@@ -1118,12 +1289,13 @@ pub struct LeaderGuard {
 impl LeaderGuard {
     pub fn finish(mut self, success: bool) {
         if let Some(key) = self.key.take() {
-            if let Ok(mut map) = self.inner.map.lock() {
-                let is_current = map
+            if let Ok(mut state) = self.inner.state.lock() {
+                let is_current = state
+                    .map
                     .get(&key)
                     .is_some_and(|current| Arc::ptr_eq(current, &self.inflight));
                 if is_current {
-                    map.remove(&key);
+                    state.map.remove(&key);
                 }
             }
             self.signal(success);
@@ -1148,12 +1320,13 @@ impl LeaderGuard {
 impl Drop for LeaderGuard {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            if let Ok(mut map) = self.inner.map.lock() {
-                let is_current = map
+            if let Ok(mut state) = self.inner.state.lock() {
+                let is_current = state
+                    .map
                     .get(&key)
                     .is_some_and(|current| Arc::ptr_eq(current, &self.inflight));
                 if is_current {
-                    map.remove(&key);
+                    state.map.remove(&key);
                 }
             }
             self.signal(false);
@@ -1208,20 +1381,39 @@ impl Waiter {
 pub enum Claim {
     Leader(LeaderGuard),
     Waiter(Waiter),
+    Denied,
 }
 
 impl PrefixCoalescer {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(CoalescerInner {
-                map: Mutex::new(HashMap::new()),
+                state: Mutex::new(CoalescerState {
+                    map: HashMap::new(),
+                    pending_purge: HashSet::new(),
+                }),
             }),
         }
     }
 
+    /// Mirror the prefix cache's pending-purge fence on the coalescer so no
+    /// new single-flight leader or waiter can be created while purge is open.
+    pub fn set_pending_purge(&self, owner: u32, pending: bool) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            if pending {
+                state.pending_purge.insert(owner);
+            } else {
+                state.pending_purge.remove(&owner);
+            }
+        }
+    }
+
     pub fn claim(&self, key: CoalesceKey) -> Claim {
-        let mut map = self.inner.map.lock().expect("coalescer lock");
-        if let Some(inflight) = map.get(&key).cloned() {
+        let mut state = self.inner.state.lock().expect("coalescer lock");
+        if halomesh_core::purge_fence_blocks(state.pending_purge.contains(&key.owner), false) {
+            return Claim::Denied;
+        }
+        if let Some(inflight) = state.map.get(&key).cloned() {
             return Claim::Waiter(Waiter { inflight });
         }
         let inflight = Arc::new(Inflight {
@@ -1232,7 +1424,7 @@ impl PrefixCoalescer {
             }),
             notify: Notify::new(),
         });
-        map.insert(key, inflight.clone());
+        state.map.insert(key, inflight.clone());
         Claim::Leader(LeaderGuard {
             inner: self.inner.clone(),
             key: Some(key),
@@ -1241,18 +1433,19 @@ impl PrefixCoalescer {
     }
 
     pub fn purge_user(&self, owner: u32) {
-        if let Ok(mut map) = self.inner.map.lock() {
-            let keys: Vec<CoalesceKey> = map
+        if let Ok(mut state) = self.inner.state.lock() {
+            let keys: Vec<CoalesceKey> = state
+                .map
                 .keys()
                 .filter(|key| key.owner == owner)
                 .copied()
                 .collect();
             for key in keys {
-                if let Some(inflight) = map.remove(&key) {
-                    if let Ok(mut state) = inflight.state.lock() {
-                        state.cancelled = true;
-                        state.failed = true;
-                        state.ready = false;
+                if let Some(inflight) = state.map.remove(&key) {
+                    if let Ok(mut inflight_state) = inflight.state.lock() {
+                        inflight_state.cancelled = true;
+                        inflight_state.failed = true;
+                        inflight_state.ready = false;
                     }
                     inflight.notify.notify_waiters();
                 }

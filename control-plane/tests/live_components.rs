@@ -2186,16 +2186,27 @@ fn ffi_eight_concurrent_decodes_interleave_with_long_prefill() {
         prefilled_total += chunk;
     }
     assert_eq!(prefilled_total, 4096);
+    let last_other_decode = records
+        .iter()
+        .rposition(|record| {
+            record
+                .slots
+                .iter()
+                .any(|slot| slot.kind == HM_STEP_KIND_DECODE && slot.seq_id != long_seq)
+        })
+        .expect("short decodes");
     for window in long_prefills.windows(2) {
-        assert!(
-            records[window[0] + 1..window[1]].iter().any(|record| {
-                record
-                    .slots
-                    .iter()
-                    .any(|slot| slot.kind == HM_STEP_KIND_DECODE)
-            }),
-            "decodes must interleave between long-prefill chunks"
-        );
+        if window[1] <= last_other_decode {
+            assert!(
+                records[window[0] + 1..window[1]].iter().any(|record| {
+                    record
+                        .slots
+                        .iter()
+                        .any(|slot| slot.kind == HM_STEP_KIND_DECODE)
+                }),
+                "decodes must interleave between long-prefill chunks while they run"
+            );
+        }
     }
     let last_long = *long_prefills.last().expect("last chunk");
     let short_seqs: HashSet<u32> = records
@@ -2727,9 +2738,9 @@ fn ffi_mixed_batch_packs_prefill_decode_and_cancel_in_one_step() {
             .filter(|slot| slot.kind == HM_STEP_KIND_DECODE)
             .count();
         if decode_count > 0 {
-            assert_eq!(
-                prefill.total_prompt_tokens, 0,
-                "mixed prefill cannot skip late layers"
+            assert!(
+                prefill.total_prompt_tokens > 0,
+                "text-only non-resumed mixed prefill passes total_prompt_tokens for prompt_block"
             );
             assert_eq!(
                 prefill.late_flags, 0,
@@ -3457,7 +3468,7 @@ fn decode_step_with_slots(engine: &BatchMockEngine, slots: usize) -> Option<Batc
 
 #[test]
 fn ffi_decode_slots_group_shared_prefix_cohorts() {
-    let engine = BatchMockEngine::new(10).with_first_step_delay(Duration::from_millis(200));
+    let engine = BatchMockEngine::new(30).with_first_step_delay(Duration::from_millis(200));
     let backend = batch_backend_opts(&engine, batch_ext(), false, 16);
     let (dir, auth, scheduler) = scheduler_for(backend);
     let common_a: Vec<u32> = (1..=128).collect();
@@ -3469,11 +3480,11 @@ fn ffi_decode_slots_group_shared_prefix_cohorts() {
     let mut prompt_b2 = common_b.clone();
     prompt_b2.push(502);
 
-    let (_sink_a1, rx_a1) = submit_async_request(&scheduler, &auth, 7, prompt_a1, 12, None, None);
+    let (_sink_a1, rx_a1) = submit_async_request(&scheduler, &auth, 7, prompt_a1, 32, None, None);
     engine.wait_for_steps(1);
-    let (_sink_b1, rx_b1) = submit_async_request(&scheduler, &auth, 7, prompt_b1, 12, None, None);
-    let (_sink_a2, rx_a2) = submit_async_request(&scheduler, &auth, 7, prompt_a2, 12, None, None);
-    let (_sink_b2, rx_b2) = submit_async_request(&scheduler, &auth, 7, prompt_b2, 12, None, None);
+    let (_sink_b1, rx_b1) = submit_async_request(&scheduler, &auth, 7, prompt_b1, 32, None, None);
+    let (_sink_a2, rx_a2) = submit_async_request(&scheduler, &auth, 7, prompt_a2, 32, None, None);
+    let (_sink_b2, rx_b2) = submit_async_request(&scheduler, &auth, 7, prompt_b2, 32, None, None);
     for rx in [rx_a1, rx_b1, rx_a2, rx_b2] {
         rx.recv_timeout(Duration::from_secs(10))
             .expect("cohort request completion")

@@ -70,6 +70,48 @@ impl HfTokenizer {
         Ok(ids)
     }
 
+    /// Map byte boundaries to token indices with an exact token-ID identity
+    /// check against `encode(text)`.
+    ///
+    /// The installed `tokenizers` 1.0 API does not expose per-token offsets, so
+    /// this splits at the requested boundaries and verifies that the
+    /// concatenated segment IDs equal the full encode token-for-token. Any
+    /// mismatch (or invalid boundary) fails closed to `None`, keeping the full
+    /// token stream intact.
+    pub fn encode_verified_boundaries(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+    ) -> Result<(Vec<u32>, Option<Vec<usize>>), TokenizerError> {
+        let full = self.encode(text)?;
+        if boundaries.is_empty() {
+            return Ok((full, Some(Vec::new())));
+        }
+        let mut cuts = boundaries.to_vec();
+        cuts.sort_unstable();
+        let valid = cuts.iter().all(|&boundary| {
+            boundary > 0 && boundary < text.len() && text.is_char_boundary(boundary)
+        }) && cuts.windows(2).all(|pair| pair[0] < pair[1]);
+        if !valid {
+            return Ok((full, None));
+        }
+        let mut combined: Vec<u32> = Vec::with_capacity(full.len());
+        let mut token_indices: Vec<usize> = Vec::with_capacity(cuts.len());
+        let mut start = 0usize;
+        for &boundary in &cuts {
+            let segment = self.encode(&text[start..boundary])?;
+            combined.extend_from_slice(&segment);
+            token_indices.push(combined.len());
+            start = boundary;
+        }
+        let tail = self.encode(&text[start..])?;
+        combined.extend_from_slice(&tail);
+        if combined != full || token_indices.iter().any(|&index| index >= full.len()) {
+            return Ok((full, None));
+        }
+        Ok((full, Some(token_indices)))
+    }
+
     pub fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
         self.inner
             .decode(ids, &DecodeOptions::default())

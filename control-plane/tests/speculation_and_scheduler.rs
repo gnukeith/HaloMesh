@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use halomesh_control_plane::scheduler::{DrrPlanner, FabricGate, PendingUserWork, adaptive_k_star};
 use halomesh_control_plane::speculation::{
@@ -224,8 +224,10 @@ fn drr_fairness_and_ragged_k_star_and_free_ride_along() {
     let by_user: HashMap<u32, _> = plan.iter().map(|entry| (entry.user_id, entry)).collect();
     let u10 = by_user[&10];
     let u20 = by_user[&20];
-    // ABI caps verify width at 8 tokens per slot; 900 permille of 8 rounds to 7.
-    assert_eq!(u10.k_star, 7);
+    // ABI caps verify width at 8 tokens per slot; the default lead cap L=5
+    // bounds u10's extra rows relative to the floor after its two mandatory
+    // anchors, while still letting it verify more rows than u20.
+    assert!(u10.k_star > u20.k_star);
     assert_eq!(u20.k_star, 1);
     assert!(u10.k_star <= 8 && u20.k_star <= 8);
     assert!(u10.decode_rows > u20.decode_rows);
@@ -335,10 +337,87 @@ fn drr_never_exceeds_row_budget_and_reserves_mandatory_decodes() {
     let mut planner2 = DrrPlanner::new(256);
     let plan = planner2.plan(&overload, 8, 512, 16);
     let decode_total: u32 = plan.iter().map(|entry| entry.decode_rows).sum();
-    assert!(decode_total <= 8);
-    assert!(plan.iter().all(|entry| entry.prefill_tokens == 0));
-    assert_eq!(plan[0].decode_rows, 4);
-    assert_eq!(plan[1].decode_rows, 4);
+    assert!(
+        decode_total <= 6,
+        "prefill floor must leave decode room bounded"
+    );
+    let prefill_total: u32 = plan.iter().map(|entry| entry.prefill_tokens).sum();
+    assert_eq!(
+        prefill_total, 2,
+        "pending prefill must keep a guaranteed floor"
+    );
+    assert_eq!(plan[0].decode_rows, 3);
+    assert_eq!(plan[1].decode_rows, 3);
+}
+
+#[test]
+fn drr_256_decoders_never_starve_one_pending_prefill() {
+    let mut work: Vec<PendingUserWork> = (1..=256)
+        .map(|user_id| PendingUserWork {
+            user_id,
+            pending_prefill_tokens: 0,
+            active_decodes: 1,
+            acceptance_permille: 1000,
+            coalesced_tool_prefill: false,
+        })
+        .collect();
+    work.push(PendingUserWork {
+        user_id: 999,
+        pending_prefill_tokens: 256,
+        active_decodes: 0,
+        acceptance_permille: 0,
+        coalesced_tool_prefill: false,
+    });
+    let mut planner = DrrPlanner::new(256);
+    for _ in 0..8 {
+        let plan = planner.plan(&work, 64, 512, 16);
+        let pending = plan
+            .iter()
+            .find(|entry| entry.user_id == 999)
+            .expect("pending user plan");
+        assert!(
+            pending.prefill_tokens > 0,
+            "256 decoders must never starve a pending prefill"
+        );
+        let used: u32 = plan
+            .iter()
+            .map(|entry| entry.decode_rows + entry.prefill_tokens)
+            .sum();
+        assert!(used <= 64, "planned {used} rows for 64-row budget");
+    }
+}
+
+#[test]
+fn drr_lead_cap_bounds_k512_coder_against_six_peers() {
+    let work: Vec<PendingUserWork> = (0..7)
+        .map(|index| PendingUserWork {
+            user_id: index + 1,
+            pending_prefill_tokens: 0,
+            active_decodes: 1,
+            acceptance_permille: if index == 0 { 1000 } else { 200 },
+            coalesced_tool_prefill: false,
+        })
+        .collect();
+    let mut planner = DrrPlanner::with_lead_cap(256, 5);
+    assert_eq!(planner.lead_cap(), 5);
+    let mut totals: HashMap<u32, u64> = HashMap::new();
+    for _ in 0..100 {
+        let plan = planner.plan(&work, 4096, 512, 512);
+        for entry in plan {
+            *totals.entry(entry.user_id).or_insert(0) += u64::from(entry.decode_rows);
+        }
+    }
+    let coder = totals[&1];
+    let peer_min = (2..=7).map(|id| totals[&id]).min().expect("peers");
+    let peer_max = (2..=7).map(|id| totals[&id]).max().expect("peers");
+    assert!(
+        coder <= peer_min + 5,
+        "K=512 coder lead {} exceeds L=5 over floor {}",
+        coder,
+        peer_min
+    );
+    assert!(coder >= peer_min, "coder must still make progress");
+    assert!(peer_max - peer_min <= 1, "interactive peers stay fair");
 }
 
 #[test]
@@ -576,4 +655,45 @@ fn fabric_gate_serializes_concurrent_armor_bursts_under_decode_load() {
     );
     assert!(!gate.burst_active());
     assert_eq!(gate.decode_active(), 0);
+}
+
+#[test]
+fn burst_guard_cancel_and_unwind_release_without_leaking_fabric() {
+    let gate = Arc::new(FabricGate::new());
+    let decode = gate.try_enter_decode().expect("decode");
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let gate_wait = gate.clone();
+    let cancelled_wait = cancelled.clone();
+    let waiter = std::thread::spawn(move || {
+        gate_wait
+            .acquire_burst_until(Instant::now() + Duration::from_secs(5), || {
+                cancelled_wait.load(Ordering::Acquire)
+            })
+            .is_some()
+    });
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while gate.burst_waiting() == 0 {
+        assert!(Instant::now() < deadline, "armor waiter never registered");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    cancelled.store(true, Ordering::Release);
+    gate.notify_waiters();
+    assert!(!waiter.join().expect("waiter join"));
+    assert_eq!(gate.burst_waiting(), 0);
+    assert!(!gate.burst_active());
+    drop(decode);
+
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _burst = gate.try_acquire_burst().expect("burst");
+        panic!("worker panic must still release the burst");
+    }));
+    assert!(unwound.is_err());
+    assert!(!gate.burst_active());
+    assert_eq!(gate.burst_waiting(), 0);
+
+    let after = gate
+        .acquire_burst_until(Instant::now() + Duration::from_millis(100), || false)
+        .expect("fabric usable after unwind");
+    drop(after);
+    assert!(!gate.burst_active());
 }

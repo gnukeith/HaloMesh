@@ -10,6 +10,7 @@ use halomesh_control_plane::ffi::{
 };
 use halomesh_control_plane::http::{AppConfig, AppState, build_router};
 use halomesh_control_plane::keys::KeyStore;
+use halomesh_control_plane::prefix::{Claim, CoalesceKey};
 use halomesh_control_plane::session::SESSION_HEADER;
 use halomesh_control_plane::speculation::SpecScope;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -323,6 +324,100 @@ async fn http_chat_armor_revocation_cache_and_admin_surfaces() {
     .await;
     assert_eq!(status, 503);
 
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn multi_key_revocation_purges_cache_coalescer_and_divergence_with_remaining_key() {
+    let dir = temp_dir("multi-key-purge");
+    let admin_key = "hm1_admin_key_for_tests_0123456789abcdef";
+    let keys = Arc::new(
+        KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), Some(admin_key)).expect("keys"),
+    );
+    let key_a = keys.add_key(Some(78), false, false).expect("key a");
+    let key_b = keys.add_key(Some(78), false, false).expect("key b");
+    let bearer_a = format!("Bearer {}", key_a.raw_key);
+    let bearer_b = format!("Bearer {}", key_b.raw_key);
+    let bearer_admin = format!("Bearer {admin_key}");
+    let state = default_state(keys.clone(), Arc::new(MockBackend::new()));
+    let cache = state.cache.clone();
+    let coalescer = state.coalescer.clone();
+    let (addr, server) = spawn(state).await;
+    let body = r#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"hello halo"}],"max_tokens":8}"#;
+    let chat = r#"{"model":"deepseek-v4.1","messages":[{"role":"system","content":"system prompt static text repeated for boundaries "},{"role":"user","content":"hello halo"}],"max_tokens":8}"#;
+    let (status, head, _) = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[("Authorization", bearer_a.as_str())],
+        chat,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(head.contains("x-halomesh-prefix-first-diff-page"));
+    assert!(head.contains("x-halomesh-system-tools-page"));
+    assert!(
+        cache.lock().expect("cache").checkpoint_count() > 0,
+        "successful chat must publish a cache checkpoint"
+    );
+    assert!(
+        cache.lock().expect("cache").divergence_scope_count() > 0,
+        "chat must track divergence scope"
+    );
+    let key = CoalesceKey {
+        owner: 78,
+        model: model_scope_id("deepseek-v4.1"),
+        tokenizer: [7; 32],
+        prefix_hash: [1; 32],
+    };
+    let Claim::Leader(old_leader) = coalescer.claim(key) else {
+        panic!("leader before revoke");
+    };
+
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        &format!("/admin/keys/{}/revoke", key_a.info.id),
+        &[("Authorization", bearer_admin.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(cache.lock().expect("cache").checkpoint_count(), 0);
+    assert_eq!(cache.lock().expect("cache").divergence_scope_count(), 0);
+    assert!(
+        matches!(coalescer.claim(key), Claim::Leader(_)),
+        "revocation must purge old coalescer entries"
+    );
+    drop(old_leader);
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[("Authorization", bearer_b.as_str())],
+        body,
+    )
+    .await;
+    assert_eq!(status, 200, "remaining key for the user must still work");
+
+    let (status, _, metrics) = request(
+        addr,
+        "GET",
+        "/metrics",
+        &[("Authorization", bearer_admin.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    for metric in [
+        "halomesh_prefix_lookups_total",
+        "halomesh_prefix_first_diff_page_last",
+        "halomesh_prefix_diverged_before_system_tools_total",
+        "halomesh_prefix_hit_ratio_milli_avg",
+    ] {
+        assert!(metrics.contains(metric), "missing {metric}");
+    }
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

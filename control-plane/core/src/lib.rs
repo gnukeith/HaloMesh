@@ -26,15 +26,19 @@ pub mod auth;
 pub mod budget;
 /// RDMA control-ring receive guards.
 pub mod rdma;
+pub mod schedule;
+pub use schedule::{journal_restore_count, spec_page_rollback_first, spec_valid_rows};
 
 pub use auth::{dispatch_gate, key_admit};
 pub use budget::{
     REJECT_U32, REJECT_U64, budget_release, budget_try_reserve, choose_prefill_chunk,
-    kv_evict_allowed, kv_quota_admit, seq_try_admit,
+    fairness_lead_allow, kv_evict_allowed, kv_quota_admit, prefill_chunk_budget,
+    prefill_reserve_floor, seq_try_admit,
 };
 pub use rdma::{
     RDMA_REJECT_U64, rdma_credit_allowed, rdma_seq_advance, rdma_slot_allowed, rdma_tag_allowed,
 };
 pub use tenancy::{
-    armor_decision, page_access_allowed, page_id_make, page_id_owner, prefix_match_allowed,
+    armor_decision, armor_final_decision, cache_entry_admit, page_access_allowed, page_id_make,
+    page_id_owner, prefix_match_allowed, purge_fence_blocks, purge_reclaim_complete,
 };

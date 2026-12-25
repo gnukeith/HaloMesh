@@ -6,7 +6,7 @@
 //! closed (`BackendError::Unavailable`) instead of silently using the mock.
 
 use std::cell::UnsafeCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::io::{self, Write};
 use std::mem::{offset_of, size_of};
@@ -59,8 +59,9 @@ pub const HM_PREFILL_RING_SLOT: u32 = 0;
 pub const HM_PREFILL_RING_CHUNK: usize = 512;
 /// Hard floor for a mixed prefill+decode chunk.
 pub const HM_MIXED_PREFILL_CHUNK_MIN: usize = 16;
-/// Default minimum mixed prefill+decode chunk.
-pub const DEFAULT_MIXED_PREFILL_CHUNK_MIN: usize = 64;
+/// Default minimum mixed prefill+decode chunk. Kept at the hard floor so
+/// short wall-clock headroom can shrink instead of forcing a 64-token burst.
+pub const DEFAULT_MIXED_PREFILL_CHUNK_MIN: usize = HM_MIXED_PREFILL_CHUNK_MIN;
 /// Default mixed prefill+decode chunk cap.
 pub const DEFAULT_MIXED_PREFILL_CHUNK: usize = 256;
 pub const HM_MIXED_PREFILL_CHUNK_MAX: usize = 512;
@@ -69,6 +70,7 @@ pub const MIN_STEP_BUDGET_MS: f64 = 64.0;
 pub const MAX_STEP_BUDGET_MS: f64 = 500.0;
 pub const DEFAULT_DECODE_STEP_MS: f64 = 70.4;
 pub const DEFAULT_PREFILL_MS_PER_TOK: f64 = 1.39;
+const MIN_PREFILL_US_PER_TOK: u64 = 10;
 /// Larger text-only prefill chunk used when no other sequence is actively
 /// decoding, amortizing MoE expert reads on long prompts.
 pub const HM_PREFILL_RING_CHUNK_SOLO: usize = 4096;
@@ -85,11 +87,17 @@ pub const HM_DRAFT_SOURCE_TEMPLATE: u32 = 2;
 pub const HM_DRAFT_SOURCE_POOL: u32 = 3;
 pub const HM_ENGINE_WORLD_RANK: u32 = 0;
 pub const HM_ARMOR_MAX_CALLS: usize = 8;
+/// Native `d1-2B` packed prompt cap enforced before any FabricGate lease.
+pub const HM_ARMOR_MAX_TOKENS: usize = 2048;
 pub const DEFAULT_MAX_BATCH_SEQS: usize = 64;
 pub const HM_MAX_BATCH_SEQS: usize = HM_STEP_MAX_SLOTS;
 const HM_ENGINE_E_RDMA: c_int = 4;
 const HM_ARMOR_OK: c_int = 0;
 const HM_ARMOR_ERR_TIMEOUT: c_int = -3;
+const HM_ARMOR_ERR_OVER_TOKEN_BUDGET: c_int = -9;
+const HM_ARMOR_ERR_CANCELLED: c_int = -10;
+const HM_ARMOR_ERR_AMBIGUOUS_HISTORY: c_int = -11;
+const HM_ARMOR_DEFAULT_TIMEOUT_MS: u64 = 80;
 const HM_ARMOR_ALLOW: c_int = 0;
 const HM_ARMOR_SOFT_DENY: c_int = 1;
 const HM_ARMOR_FABRIC_IDLE: c_int = 0;
@@ -456,6 +464,14 @@ pub type HmSetSeqImagesFn = unsafe extern "C" fn(
     images: *const HmRuntimeImage,
     n_images: u32,
 ) -> c_int;
+pub type HmSetSeqImagesScopedFn = unsafe extern "C" fn(
+    engine: *mut c_void,
+    seq_id: u32,
+    scope_hash: u64,
+    images: *const HmRuntimeImage,
+    n_images: u32,
+) -> c_int;
+pub type HmPurgeScopeFn = unsafe extern "C" fn(engine: *mut c_void, scope_hash: u64) -> c_int;
 pub type HmSetSeqSamplingFn =
     unsafe extern "C" fn(engine: *mut c_void, params: *const HmRuntimeSampleParams) -> c_int;
 pub type AttachPrefixFn = unsafe extern "C" fn(
@@ -465,6 +481,20 @@ pub type AttachPrefixFn = unsafe extern "C" fn(
     tokens: *const u32,
     token_count: u32,
     out_matched_tokens: *mut u32,
+) -> c_int;
+/// Optional extended prefix attach ABI. Mirrors `hm_engine_attach_prefix`
+/// plus boundaries and numeric divergence telemetry outputs.
+pub type AttachPrefixExFn = unsafe extern "C" fn(
+    engine: *mut c_void,
+    seq_id: u32,
+    scope_hash: u64,
+    tokens: *const u32,
+    token_count: u32,
+    boundaries: *const u32,
+    boundary_count: u32,
+    out_matched_tokens: *mut u32,
+    out_first_diff_page: *mut u32,
+    out_system_tools_page: *mut u32,
 ) -> c_int;
 pub type HmSeedDraftsFn = unsafe extern "C" fn(
     engine: *mut c_void,
@@ -482,13 +512,29 @@ pub type HmArmorOpenFn = unsafe extern "C" fn(
 ) -> c_int;
 pub type HmArmorCloseFn = unsafe extern "C" fn(armor: *mut c_void);
 pub type HmArmorSetFabricStateFn = unsafe extern "C" fn(armor: *mut c_void, state: c_int);
-pub type HmArmorGuardToolCallsFn = unsafe extern "C" fn(
+/// Extended guard ABI with cooperative cancellation and optional calibrated
+/// thresholds (`thresholds == NULL` selects library defaults).
+pub type HmArmorGuardToolCallsExFn = unsafe extern "C" fn(
     armor: *mut c_void,
     trusted_user_request: *const c_char,
     calls: *const HmArmorToolCall,
     n_calls: usize,
     out: *mut HmArmorCallVerdict,
     timeout_ms: u32,
+    cancel_flag: *const u32,
+    thresholds: *const c_void,
+    err: *mut c_char,
+    err_len: usize,
+) -> c_int;
+/// Exact `D1Tokenizer` token-budget preflight. Must not acquire FabricGate,
+/// FairMutex, or run any model forward pass.
+pub type HmArmorPreflightFn = unsafe extern "C" fn(
+    armor: *mut c_void,
+    trusted_user_request: *const c_char,
+    calls: *const HmArmorToolCall,
+    n_calls: usize,
+    out_packed_tokens: *mut u32,
+    cancel_flag: *const u32,
     err: *mut c_char,
     err_len: usize,
 ) -> c_int;
@@ -876,6 +922,14 @@ impl Default for LatencyBudget {
 }
 
 impl LatencyBudget {
+    pub fn step_budget_us(&self) -> u64 {
+        if self.step_budget_ms.is_finite() && self.step_budget_ms > 0.0 {
+            (self.step_budget_ms * 1000.0).round().min(u64::MAX as f64) as u64
+        } else {
+            0
+        }
+    }
+
     pub fn clamped(mut self) -> Self {
         self.step_budget_ms = if self.step_budget_ms.is_finite() {
             self.step_budget_ms
@@ -891,6 +945,30 @@ impl LatencyBudget {
             .clamp(self.min_chunk, HM_STEP_PREFILL_RING_TOKENS);
         self
     }
+}
+
+/// Deterministic integer-microsecond mixed prefill chunk decision.
+///
+/// Report the available budget before applying the scheduler's one-token
+/// progress guarantee. A configured minimum never forces a burst.
+pub fn prefill_chunk_budget(
+    headroom_us: u64,
+    prefill_us_per_tok: u64,
+    min_chunk: usize,
+    max_chunk: usize,
+    remaining: usize,
+) -> usize {
+    if headroom_us < prefill_us_per_tok.max(MIN_PREFILL_US_PER_TOK) {
+        return 0;
+    }
+    let cap = max_chunk.max(min_chunk).max(HM_MIXED_PREFILL_CHUNK_MIN);
+    halomesh_core::prefill_chunk_budget(
+        headroom_us,
+        prefill_us_per_tok,
+        1,
+        u32::try_from(cap).unwrap_or(u32::MAX),
+        u32::try_from(remaining).unwrap_or(u32::MAX),
+    ) as usize
 }
 
 #[derive(Debug, Clone)]
@@ -911,6 +989,8 @@ pub struct BatchRequest {
     pub images: Vec<ImageRecord>,
     pub session: Option<SessionRequest>,
     pub template: Option<Arc<DsmlTemplatePlan>>,
+    pub prefix_boundaries: Vec<u32>,
+    pub system_tools_page: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1381,6 +1461,9 @@ pub struct FfiBackend {
     ctx: *mut c_void,
     step_batch: HmStepBatchFn,
     ext: FfiExtensions,
+    attach_prefix_ex: Option<AttachPrefixExFn>,
+    set_seq_images_scoped: Option<HmSetSeqImagesScopedFn>,
+    purge_scope: Option<HmPurgeScopeFn>,
     destroy: Option<HmEngineDestroyFn>,
     eos_token_id: u32,
     spec_enabled: bool,
@@ -1440,6 +1523,9 @@ impl FfiBackend {
             ctx,
             step_batch,
             ext: FfiExtensions::default(),
+            attach_prefix_ex: None,
+            set_seq_images_scoped: None,
+            purge_scope: None,
             destroy: None,
             eos_token_id: 0,
             spec_enabled: false,
@@ -1461,6 +1547,28 @@ impl FfiBackend {
 
     pub fn with_extensions(mut self, ext: FfiExtensions) -> Self {
         self.ext = ext;
+        self
+    }
+
+    /// Register the optional extended prefix attach symbol while retaining
+    /// full ABI compatibility with older runtimes.
+    pub fn with_attach_prefix_ex(mut self, attach_prefix_ex: AttachPrefixExFn) -> Self {
+        self.attach_prefix_ex = Some(attach_prefix_ex);
+        self
+    }
+
+    /// Register the optional tenant-scoped vision image binding symbol.
+    pub fn with_set_seq_images_scoped(
+        mut self,
+        set_seq_images_scoped: HmSetSeqImagesScopedFn,
+    ) -> Self {
+        self.set_seq_images_scoped = Some(set_seq_images_scoped);
+        self
+    }
+
+    /// Register the optional rank-zero tenant scope purge symbol (called on key revocation).
+    pub fn with_purge_scope(mut self, purge_scope: HmPurgeScopeFn) -> Self {
+        self.purge_scope = Some(purge_scope);
         self
     }
 
@@ -1547,6 +1655,9 @@ impl FfiBackend {
                 step_batch: self.step_batch,
             },
             ext: self.ext,
+            attach_prefix_ex: self.attach_prefix_ex,
+            set_seq_images_scoped: self.set_seq_images_scoped,
+            purge_scope: self.purge_scope,
             eos_token_id: self.eos_token_id,
             spec_enabled: self.spec_enabled,
             prefix_cache_enabled: self.prefix_cache_enabled,
@@ -1648,6 +1759,9 @@ unsafe impl Send for EngineHandle {}
 struct WorkerConfig {
     engine: EngineHandle,
     ext: FfiExtensions,
+    attach_prefix_ex: Option<AttachPrefixExFn>,
+    set_seq_images_scoped: Option<HmSetSeqImagesScopedFn>,
+    purge_scope: Option<HmPurgeScopeFn>,
     eos_token_id: u32,
     spec_enabled: bool,
     prefix_cache_enabled: bool,
@@ -1678,6 +1792,9 @@ struct ActiveSeq {
     max_tokens: u32,
     prefill_offset: usize,
     prefill_done: bool,
+    /// True once this sequence has prefilled inside a mixed batch; it must
+    /// keep using the latency-budgeted path afterward.
+    prefill_mixed: bool,
     resumed: bool,
     last_token_id: u32,
     last_pos: u32,
@@ -1780,25 +1897,56 @@ enum StepTiming {
     None,
     Decode,
     Prefill { tokens: usize },
+    MixedPrefill { tokens: usize },
 }
 
 struct EmaState {
-    prefill_ms_per_tok: f64,
-    decode_step_ms: f64,
+    prefill_us_per_tok: u64,
+    decode_step_us: u64,
 }
 
 impl Default for EmaState {
     fn default() -> Self {
         Self {
-            prefill_ms_per_tok: DEFAULT_PREFILL_MS_PER_TOK,
-            decode_step_ms: DEFAULT_DECODE_STEP_MS,
+            prefill_us_per_tok: (DEFAULT_PREFILL_MS_PER_TOK * 1000.0).round() as u64,
+            decode_step_us: (DEFAULT_DECODE_STEP_MS * 1000.0).round() as u64,
         }
+    }
+}
+
+fn ema_update_integer(previous: u64, sample: u64) -> u64 {
+    let next = (u128::from(previous) * 9 + u128::from(sample)) / 10;
+    next.min(u128::from(u64::MAX)) as u64
+}
+
+fn mixed_chunk_for_budget(budget: LatencyBudget, ema: &EmaState, remaining: usize) -> usize {
+    let headroom_us = budget.step_budget_us().saturating_sub(ema.decode_step_us);
+    // Never collapse below the configured minimum chunk (bounded by remaining):
+    // 1-token mixed prefills defeat grouped WMMA and stall concurrent prompts.
+    let budgeted = halomesh_core::prefill_chunk_budget(
+        headroom_us,
+        ema.prefill_us_per_tok,
+        budget.min_chunk as u32,
+        budget.max_chunk as u32,
+        u32::try_from(remaining).unwrap_or(u32::MAX),
+    ) as usize;
+    let floor = remaining.min(budget.min_chunk);
+    let chunk = budgeted.max(floor).min(budget.max_chunk);
+    // Avoid stranding a tiny tail (< min_chunk) in an extra full-model pass
+    // when absorbing it stays within max_chunk.
+    if chunk < remaining && remaining <= budget.max_chunk && remaining - chunk < budget.min_chunk {
+        remaining
+    } else {
+        chunk
     }
 }
 
 struct EngineWorker {
     engine: EngineHandle,
     ext: FfiExtensions,
+    attach_prefix_ex: Option<AttachPrefixExFn>,
+    set_seq_images_scoped: Option<HmSetSeqImagesScopedFn>,
+    purge_scope: Option<HmPurgeScopeFn>,
     eos_token_id: u32,
     spec_enabled: bool,
     prefix_cache_enabled: bool,
@@ -1822,6 +1970,7 @@ struct EngineWorker {
     mixed_tokens: Vec<u32>,
     sink_ctx: BatchSinkCtx,
     parked: HashMap<SessionKey, ParkedSeq>,
+    user_scopes: HashMap<u32, HashSet<u64>>,
     orphan_cancels: Vec<(u32, u32)>,
 }
 
@@ -1830,6 +1979,9 @@ impl EngineWorker {
         Self {
             engine: config.engine,
             ext: config.ext,
+            attach_prefix_ex: config.attach_prefix_ex,
+            set_seq_images_scoped: config.set_seq_images_scoped,
+            purge_scope: config.purge_scope,
             eos_token_id: config.eos_token_id,
             spec_enabled: config.spec_enabled,
             prefix_cache_enabled: config.prefix_cache_enabled,
@@ -1853,6 +2005,7 @@ impl EngineWorker {
             mixed_tokens: Vec::with_capacity(HM_STEP_PREFILL_RING_TOKENS),
             sink_ctx: BatchSinkCtx::new(),
             parked: HashMap::new(),
+            user_scopes: HashMap::new(),
             orphan_cancels: Vec::new(),
         }
     }
@@ -1891,50 +2044,51 @@ impl EngineWorker {
             }
             return Err(status);
         }
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         match timing {
             StepTiming::None => {}
             StepTiming::Decode => {
-                if elapsed_ms.is_finite() && elapsed_ms >= 0.0 {
-                    ema.decode_step_ms = 0.9 * ema.decode_step_ms + 0.1 * elapsed_ms;
+                ema.decode_step_us = ema_update_integer(ema.decode_step_us, elapsed_us);
+            }
+            StepTiming::Prefill { tokens } if tokens >= 16 => {
+                if elapsed_us > 0 {
+                    let sample = (elapsed_us / tokens as u64).clamp(MIN_PREFILL_US_PER_TOK, 20_000);
+                    ema.prefill_us_per_tok = ema_update_integer(ema.prefill_us_per_tok, sample);
                 }
             }
-            StepTiming::Prefill { tokens } if tokens > 0 => {
-                let per_tok = elapsed_ms / tokens as f64;
-                if per_tok.is_finite() && per_tok > 0.0 {
-                    ema.prefill_ms_per_tok = 0.9 * ema.prefill_ms_per_tok + 0.1 * per_tok;
+            StepTiming::MixedPrefill { tokens } if tokens >= 16 => {
+                let marginal_us = elapsed_us.saturating_sub(ema.decode_step_us);
+                if marginal_us > 0 {
+                    let sample =
+                        (marginal_us / tokens as u64).clamp(MIN_PREFILL_US_PER_TOK, 20_000);
+                    ema.prefill_us_per_tok = ema_update_integer(ema.prefill_us_per_tok, sample);
                 }
             }
-            StepTiming::Prefill { .. } => {}
+            StepTiming::Prefill { .. } | StepTiming::MixedPrefill { .. } => {}
         }
         *next_step_id = next_step_id.saturating_add(1);
         Ok(())
     }
 
     fn budget_chunk(&self, remaining: usize) -> usize {
-        if remaining == 0 {
-            return 0;
-        }
-        let headroom = (self.latency_budget.step_budget_ms - self.ema.decode_step_ms).max(0.0);
-        let per_tok = self.ema.prefill_ms_per_tok.max(0.01);
-        let raw = (headroom / per_tok).floor();
-        let raw = if raw.is_finite() && raw > 0.0 {
-            raw as usize
-        } else {
-            0
-        };
-        raw.clamp(self.latency_budget.min_chunk, self.latency_budget.max_chunk)
-            .min(remaining)
+        mixed_chunk_for_budget(self.latency_budget, &self.ema, remaining)
     }
 
     fn complete(job: Job, result: Result<BatchResult, BackendError>) {
         complete_job(job, result, false);
     }
 
-    fn apply_images(&self, seq_id: u32, images: &[ImageRecord]) -> Result<(), BackendError> {
-        let set_images = self.ext.set_seq_images.ok_or_else(|| {
-            BackendError::Rejected("vision spans are not supported by this engine ABI".to_owned())
-        })?;
+    fn apply_images(
+        &self,
+        seq_id: u32,
+        scope_hash: u64,
+        images: &[ImageRecord],
+    ) -> Result<(), BackendError> {
+        if self.set_seq_images_scoped.is_none() && self.ext.set_seq_images.is_none() {
+            return Err(BackendError::Rejected(
+                "vision spans are not supported by this engine ABI".to_owned(),
+            ));
+        }
         let count = u32::try_from(images.len())
             .map_err(|_| BackendError::Rejected("too many images in one request".to_owned()))?;
         let mut media_types = Vec::with_capacity(images.len());
@@ -1956,13 +2110,29 @@ impl EngineWorker {
             .collect();
         // SAFETY: `records` and `media_types` stay alive across this
         // synchronous call; `self.engine.ctx` validity is a constructor invariant.
-        let status = unsafe { (set_images)(self.engine.ctx, seq_id, records.as_ptr(), count) };
+        let (status, api_name) = if let Some(set_scoped) = self.set_seq_images_scoped {
+            (
+                unsafe {
+                    (set_scoped)(self.engine.ctx, seq_id, scope_hash, records.as_ptr(), count)
+                },
+                "hm_engine_set_seq_images_scoped",
+            )
+        } else if let Some(set_images) = self.ext.set_seq_images {
+            (
+                unsafe { (set_images)(self.engine.ctx, seq_id, records.as_ptr(), count) },
+                "hm_engine_set_seq_images",
+            )
+        } else {
+            return Err(BackendError::Rejected(
+                "vision spans are not supported by this engine ABI".to_owned(),
+            ));
+        };
         if status != 0 {
             if status_is_fatal(status) {
                 self.broken.store(true, Ordering::Release);
             }
             return Err(BackendError::Rejected(format!(
-                "hm_engine_set_seq_images failed with status {status}"
+                "{api_name} failed with status {status}"
             )));
         }
         Ok(())
@@ -2363,10 +2533,16 @@ impl EngineWorker {
                     id
                 }
             };
+            if request.scope_hash != 0 {
+                let scopes = self.user_scopes.entry(request.user_id).or_default();
+                if scopes.len() < 64 {
+                    scopes.insert(request.scope_hash);
+                }
+            }
             let mut touched_engine = resumed;
             if !resumed
                 && !request.images.is_empty()
-                && let Err(err) = self.apply_images(seq_id, &request.images)
+                && let Err(err) = self.apply_images(seq_id, request.scope_hash, &request.images)
             {
                 Self::complete(job, Err(err));
                 continue;
@@ -2412,30 +2588,61 @@ impl EngineWorker {
             };
             let (mut prefix_tokens, mut total) = if let Some(prefix_len) = matched_prefix {
                 (prefix_len, input_len - prefix_len)
-            } else if self.ext.attach_prefix.is_some() {
+            } else if self.ext.attach_prefix.is_some() || self.attach_prefix_ex.is_some() {
                 (0usize, input_len)
             } else {
                 (job.prefix_tokens, job.total)
             };
             if !resumed
                 && self.prefix_cache_enabled
-                && let Some(attach) = self.ext.attach_prefix
                 && request.images.is_empty()
                 && input_len >= HM_LIVE_PREFIX_MIN_TOKENS
+                && (self.ext.attach_prefix.is_some() || self.attach_prefix_ex.is_some())
             {
                 let mut matched = 0u32;
                 if let Ok(token_count) = u32::try_from(input_len) {
-                    // SAFETY: `request.input_tokens` stays live for the synchronous
-                    // call and `self.engine.ctx` validity is a constructor invariant.
-                    let status = unsafe {
-                        attach(
-                            self.engine.ctx,
-                            seq_id,
-                            request.scope_hash,
-                            request.input_tokens.as_ptr(),
-                            token_count,
-                            &mut matched,
-                        )
+                    let status = if let Some(attach_ex) = self.attach_prefix_ex {
+                        let mut first_diff_page = 0u32;
+                        let mut system_tools_page = request.system_tools_page.unwrap_or(0);
+                        let (boundaries, boundary_count) = if request.prefix_boundaries.is_empty() {
+                            (std::ptr::null(), 0u32)
+                        } else {
+                            (
+                                request.prefix_boundaries.as_ptr(),
+                                u32::try_from(request.prefix_boundaries.len()).unwrap_or(0),
+                            )
+                        };
+                        // SAFETY: all slice pointers stay live for this synchronous
+                        // call and `self.engine.ctx` validity is a constructor invariant.
+                        unsafe {
+                            attach_ex(
+                                self.engine.ctx,
+                                seq_id,
+                                request.scope_hash,
+                                request.input_tokens.as_ptr(),
+                                token_count,
+                                boundaries,
+                                boundary_count,
+                                &mut matched,
+                                &mut first_diff_page,
+                                &mut system_tools_page,
+                            )
+                        }
+                    } else if let Some(attach) = self.ext.attach_prefix {
+                        // SAFETY: `request.input_tokens` stays live for the synchronous
+                        // call and `self.engine.ctx` validity is a constructor invariant.
+                        unsafe {
+                            attach(
+                                self.engine.ctx,
+                                seq_id,
+                                request.scope_hash,
+                                request.input_tokens.as_ptr(),
+                                token_count,
+                                &mut matched,
+                            )
+                        }
+                    } else {
+                        0
                     };
                     if status != 0 {
                         if status_is_fatal(status) {
@@ -2497,6 +2704,7 @@ impl EngineWorker {
                 max_tokens,
                 prefill_offset: 0,
                 prefill_done: false,
+                prefill_mixed: false,
                 resumed,
                 last_token_id,
                 last_pos,
@@ -2731,6 +2939,7 @@ impl EngineWorker {
         }
         let seq_id = active[chosen].seq_id;
         *cursor = seq_id.wrapping_add(1).max(1);
+        active[chosen].prefill_mixed = true;
         let prefix_tokens = active[chosen].prefix_tokens;
         let total = active[chosen].total;
         let offset = active[chosen].prefill_offset;
@@ -2774,6 +2983,9 @@ impl EngineWorker {
                 flags |= HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT;
             }
             slot.flags = flags;
+            if active[chosen].job.request.images.is_empty() && !active[chosen].resumed {
+                slot.total_prompt_tokens = u32::try_from(active[chosen].input_len).unwrap_or(0);
+            }
         }
         self.mixed_tokens.clear();
         {
@@ -2834,7 +3046,7 @@ impl EngineWorker {
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
-            StepTiming::Prefill { tokens: chunk },
+            StepTiming::MixedPrefill { tokens: chunk },
             batch_token_callback,
             ctx_ptr,
         );
@@ -2880,15 +3092,27 @@ impl EngineWorker {
         let offset = active[chosen].prefill_offset;
         let request_cap = active[chosen].job.request.prefill_chunk as usize;
         let use_ring = self.ext.stage_prefill_tokens.is_some();
-        let solo_text = active.len() == 1
-            && active[chosen].job.request.images.is_empty()
-            && use_ring
-            && self.queue.is_empty()
-            && pending_cancels.is_empty()
-            && active[chosen].terminal.is_none();
         let remaining = total.saturating_sub(offset);
+        let has_decode = active
+            .iter()
+            .any(|seq| seq.prefill_done && seq.terminal.is_none());
+        // When no decodes are active and this sequence has not entered
+        // mixed-chunked prefill, feed full ring chunks instead of throttling
+        // to the decode-mixed latency budget. Enable YOCO late-layer skip for
+        // true solo prompts or when the remaining prompt finishes in one step.
+        let full_chunk = !has_decode && !active[chosen].prefill_mixed && use_ring;
+        let can_yoco = full_chunk
+            && active[chosen].job.request.images.is_empty()
+            && pending_cancels.is_empty()
+            && active[chosen].terminal.is_none()
+            && (!active[chosen].resumed || remaining > HM_LIVE_PREFIX_GRANULARITY as usize)
+            && ((active.len() == 1 && self.queue.is_empty())
+                || remaining <= self.solo_prefill_chunk);
+        if !can_yoco {
+            active[chosen].prefill_mixed = true;
+        }
         let chunk_cap = if use_ring {
-            if solo_text {
+            if full_chunk {
                 self.solo_prefill_chunk
             } else {
                 self.budget_chunk(remaining).min(request_cap.max(1))
@@ -2925,9 +3149,11 @@ impl EngineWorker {
                 flags |= HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT;
             }
             slot.flags = flags;
-            if solo_text {
+            if can_yoco {
                 slot.total_prompt_tokens = u32::try_from(active[chosen].input_len).unwrap_or(0);
                 slot.late_flags = HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS;
+            } else if active[chosen].job.request.images.is_empty() && !active[chosen].resumed {
+                slot.total_prompt_tokens = u32::try_from(active[chosen].input_len).unwrap_or(0);
             }
         }
         if let Some(stage) = self.ext.stage_prefill_tokens {
@@ -3017,6 +3243,22 @@ impl EngineWorker {
                 match control {
                     QueueControl::PurgeUser { user_id, ack } => {
                         let removed = self.purge_parked_user(user_id);
+                        if let Some(scopes) = self.user_scopes.remove(&user_id)
+                            && let Some(purge_scope) = self.purge_scope
+                            && !self.broken.load(Ordering::Acquire)
+                        {
+                            for scope_hash in scopes {
+                                if scope_hash == 0 {
+                                    continue;
+                                }
+                                // SAFETY: `self.engine.ctx` is owned by this worker thread.
+                                let status = unsafe { purge_scope(self.engine.ctx, scope_hash) };
+                                if status != 0 && status_is_fatal(status) {
+                                    self.broken.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
                         let cancels = std::mem::take(&mut self.orphan_cancels);
                         if !cancels.is_empty() {
                             self.send_cancel_only(&cancels);
@@ -3105,7 +3347,8 @@ impl Backend for FfiBackend {
     }
 
     fn uses_live_prefix_cache(&self) -> bool {
-        self.prefix_cache_enabled && self.ext.attach_prefix.is_some()
+        self.prefix_cache_enabled
+            && (self.ext.attach_prefix.is_some() || self.attach_prefix_ex.is_some())
     }
 
     fn emits_token_text(&self) -> bool {
@@ -3137,9 +3380,19 @@ impl Backend for FfiBackend {
             .push_control(QueueControl::PurgeUser { user_id, ack })
             .is_err()
         {
+            self.broken.store(true, Ordering::Release);
             return 0;
         }
-        rx.recv_timeout(Duration::from_secs(5)).unwrap_or(0)
+        // Wait up to 30 s for one in-flight long prefill step to drain and
+        // confirm rank-0 scope purge; if the worker never acknowledges, fail
+        // closed so subsequent requests cannot reuse unpurged cached state.
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(removed) => removed,
+            Err(_) => {
+                self.broken.store(true, Ordering::Release);
+                0
+            }
+        }
     }
 
     fn submit_batch(
@@ -3396,7 +3649,12 @@ impl LiveRuntimeBackend {
             seed_drafts: lib.optional_symbol(c"hm_engine_seed_drafts")?,
             set_text_mode: lib.optional_symbol(c"hm_engine_set_text_mode")?,
         };
-        let prefix_cache_enabled = ext.attach_prefix.is_some();
+        let attach_prefix_ex: Option<AttachPrefixExFn> =
+            lib.optional_symbol(c"hm_engine_attach_prefix_ex")?;
+        let set_seq_images_scoped: Option<HmSetSeqImagesScopedFn> =
+            lib.optional_symbol(c"hm_engine_set_seq_images_scoped")?;
+        let purge_scope: Option<HmPurgeScopeFn> = lib.optional_symbol(c"hm_engine_purge_scope")?;
+        let prefix_cache_enabled = ext.attach_prefix.is_some() || attach_prefix_ex.is_some();
         let token_id_mode = ext.set_text_mode.is_some();
         if config.fabric.links.len() > 2 {
             return Err("fabric supports at most 2 RDMA links".to_owned());
@@ -3539,7 +3797,7 @@ impl LiveRuntimeBackend {
 
         // SAFETY: `engine` is a live handle produced by the same library as
         // `destroy`; `FfiBackend` becomes its sole owner.
-        let inner = unsafe {
+        let mut inner = unsafe {
             FfiBackend::new(engine, step_batch)
                 .with_extensions(ext)
                 .with_destroy(destroy)
@@ -3553,6 +3811,15 @@ impl LiveRuntimeBackend {
                 .with_session_config(config.session_max_parked, config.session_ttl)
                 .with_text_mode(token_id_mode)
         };
+        if let Some(attach_prefix_ex) = attach_prefix_ex {
+            inner = inner.with_attach_prefix_ex(attach_prefix_ex);
+        }
+        if let Some(set_seq_images_scoped) = set_seq_images_scoped {
+            inner = inner.with_set_seq_images_scoped(set_seq_images_scoped);
+        }
+        if let Some(purge_scope) = purge_scope {
+            inner = inner.with_purge_scope(purge_scope);
+        }
         Ok(Self { inner, _lib: lib })
     }
 }
@@ -3624,21 +3891,96 @@ pub struct ArmorJob {
     pub d1_attention: &'static str,
 }
 
+/// Cooperative cancellation flag shared with the native Armor worker.
+#[derive(Debug, Default)]
+pub struct ArmorCancel {
+    flag: AtomicU32,
+}
+
+impl ArmorCancel {
+    pub fn new() -> Self {
+        Self {
+            flag: AtomicU32::new(0),
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.flag.store(1, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire) != 0
+    }
+
+    fn as_ptr(&self) -> *const u32 {
+        (&self.flag as *const AtomicU32).cast::<u32>()
+    }
+}
+
+const _: () = assert!(size_of::<ArmorCancel>() == size_of::<u32>());
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArmorVerdict {
     Allow,
     SoftDeny(String),
 }
 
+pub const ARMOR_FAIL_NONE: u32 = 0;
+pub const ARMOR_FAIL_UNAVAILABLE: u32 = 1;
+pub const ARMOR_FAIL_WORKER: u32 = 2;
+pub const ARMOR_FAIL_TIMEOUT: u32 = 3;
+pub const ARMOR_FAIL_OVER_TOKEN_BUDGET: u32 = 4;
+pub const ARMOR_FAIL_AMBIGUOUS_HISTORY: u32 = 5;
+pub const ARMOR_FAIL_CANCELLED: u32 = 6;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArmorError {
     Unavailable,
     Failed(String),
     TimedOut,
+    OverTokenBudget(String),
+    AmbiguousHistory(String),
+    Cancelled,
+}
+
+impl ArmorError {
+    /// Exhaustive non-zero failure code; no variant may map to
+    /// `ARMOR_FAIL_NONE` (which means success).
+    pub fn code(&self) -> u32 {
+        match self {
+            Self::Unavailable => ARMOR_FAIL_UNAVAILABLE,
+            Self::Failed(_) => ARMOR_FAIL_WORKER,
+            Self::TimedOut | Self::Cancelled => ARMOR_FAIL_TIMEOUT,
+            Self::OverTokenBudget(_) => ARMOR_FAIL_OVER_TOKEN_BUDGET,
+            Self::AmbiguousHistory(_) => ARMOR_FAIL_AMBIGUOUS_HISTORY,
+        }
+    }
+}
+
+fn armor_error_from_status(status: c_int, operation: &str, err: &[c_char]) -> ArmorError {
+    let detail = c_buffer_string(err);
+    match status {
+        HM_ARMOR_ERR_TIMEOUT => ArmorError::TimedOut,
+        HM_ARMOR_ERR_OVER_TOKEN_BUDGET => ArmorError::OverTokenBudget(detail),
+        HM_ARMOR_ERR_CANCELLED => ArmorError::Cancelled,
+        HM_ARMOR_ERR_AMBIGUOUS_HISTORY => ArmorError::AmbiguousHistory(detail),
+        other => ArmorError::Failed(format!("{operation} failed with status {other}: {detail}")),
+    }
 }
 
 pub trait ArmorGuard: Send + Sync {
+    /// Exact native token-budget preflight; must run before FabricGate.
+    fn preflight_tool_calls(&self, job: &ArmorJob, cancel: &ArmorCancel) -> Result<(), ArmorError>;
+
     fn inspect_tool_calls(&self, job: &ArmorJob) -> Result<ArmorVerdict, ArmorError>;
+
+    /// Deadline- and cancellation-aware variant used by the async gate.
+    fn inspect_tool_calls_cancellable(
+        &self,
+        job: &ArmorJob,
+        deadline: Instant,
+        cancel: &ArmorCancel,
+    ) -> Result<ArmorVerdict, ArmorError>;
 
     fn is_available(&self) -> bool {
         true
@@ -3653,7 +3995,24 @@ pub trait ArmorGuard: Send + Sync {
 pub struct UnavailableArmor;
 
 impl ArmorGuard for UnavailableArmor {
+    fn preflight_tool_calls(
+        &self,
+        _job: &ArmorJob,
+        _cancel: &ArmorCancel,
+    ) -> Result<(), ArmorError> {
+        Err(ArmorError::Unavailable)
+    }
+
     fn inspect_tool_calls(&self, _job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
+        Err(ArmorError::Unavailable)
+    }
+
+    fn inspect_tool_calls_cancellable(
+        &self,
+        _job: &ArmorJob,
+        _deadline: Instant,
+        _cancel: &ArmorCancel,
+    ) -> Result<ArmorVerdict, ArmorError> {
         Err(ArmorError::Unavailable)
     }
 
@@ -3672,7 +4031,8 @@ pub struct LiveArmorConfig {
 
 pub struct LiveArmorGuard {
     armor: *mut c_void,
-    guard_calls: HmArmorGuardToolCallsFn,
+    preflight_calls: HmArmorPreflightFn,
+    guard_calls_ex: HmArmorGuardToolCallsExFn,
     set_fabric_state: HmArmorSetFabricStateFn,
     close: HmArmorCloseFn,
     timeout_ms: u32,
@@ -3691,8 +4051,10 @@ impl LiveArmorGuard {
         let close: HmArmorCloseFn = lib.required_symbol(c"hm_armor_close")?;
         let set_fabric_state: HmArmorSetFabricStateFn =
             lib.required_symbol(c"hm_armor_set_fabric_state")?;
-        let guard_calls: HmArmorGuardToolCallsFn =
-            lib.required_symbol(c"hm_armor_guard_tool_calls")?;
+        let preflight_calls: HmArmorPreflightFn =
+            lib.required_symbol(c"hm_armor_guard_preflight")?;
+        let guard_calls_ex: HmArmorGuardToolCallsExFn =
+            lib.required_symbol(c"hm_armor_guard_tool_calls_ex")?;
         let model_dir = c_string(&config.model_dir, "armor model dir")?;
         let cfg = HmArmorConfig {
             model_dir: model_dir.as_ptr(),
@@ -3722,7 +4084,8 @@ impl LiveArmorGuard {
         }
         Ok(Self {
             armor,
-            guard_calls,
+            preflight_calls,
+            guard_calls_ex,
             set_fabric_state,
             close,
             timeout_ms: config.timeout_ms,
@@ -3731,8 +4094,46 @@ impl LiveArmorGuard {
     }
 }
 
-impl ArmorGuard for LiveArmorGuard {
-    fn inspect_tool_calls(&self, job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
+struct ArmorChunkStrings {
+    tools: Vec<CString>,
+    arguments: Vec<CString>,
+}
+
+impl ArmorChunkStrings {
+    fn new(calls: &[ArmorCall]) -> Result<Self, ArmorError> {
+        let mut tools = Vec::with_capacity(calls.len());
+        let mut arguments = Vec::with_capacity(calls.len());
+        for call in calls {
+            tools.push(CString::new(call.name.as_str()).map_err(|_| {
+                ArmorError::Failed("armor tool name contains a NUL byte".to_owned())
+            })?);
+            arguments.push(CString::new(call.arguments_json.as_str()).map_err(|_| {
+                ArmorError::Failed("armor tool arguments contain a NUL byte".to_owned())
+            })?);
+        }
+        Ok(Self { tools, arguments })
+    }
+
+    fn c_calls(&self) -> Vec<HmArmorToolCall> {
+        self.tools
+            .iter()
+            .zip(self.arguments.iter())
+            .map(|(tool, arguments_json)| HmArmorToolCall {
+                call_id: std::ptr::null(),
+                tool: tool.as_ptr(),
+                arguments_json: arguments_json.as_ptr(),
+            })
+            .collect()
+    }
+}
+
+impl LiveArmorGuard {
+    fn inspect_with_deadline(
+        &self,
+        job: &ArmorJob,
+        deadline: Instant,
+        cancel: &ArmorCancel,
+    ) -> Result<ArmorVerdict, ArmorError> {
         if job.calls.is_empty() {
             return Ok(ArmorVerdict::Allow);
         }
@@ -3741,25 +4142,16 @@ impl ArmorGuard for LiveArmorGuard {
         // SAFETY: `self.armor` is a live guard owned by `self`.
         unsafe { (self.set_fabric_state)(self.armor, HM_ARMOR_FABRIC_IDLE) };
         for chunk in job.calls.chunks(HM_ARMOR_MAX_CALLS) {
-            let mut tools = Vec::with_capacity(chunk.len());
-            let mut arguments = Vec::with_capacity(chunk.len());
-            for call in chunk {
-                tools.push(CString::new(call.name.as_str()).map_err(|_| {
-                    ArmorError::Failed("armor tool name contains a NUL byte".to_owned())
-                })?);
-                arguments.push(CString::new(call.arguments_json.as_str()).map_err(|_| {
-                    ArmorError::Failed("armor tool arguments contain a NUL byte".to_owned())
-                })?);
+            if cancel.is_cancelled() {
+                return Err(ArmorError::Cancelled);
             }
-            let c_calls: Vec<HmArmorToolCall> = tools
-                .iter()
-                .zip(arguments.iter())
-                .map(|(tool, arguments_json)| HmArmorToolCall {
-                    call_id: std::ptr::null(),
-                    tool: tool.as_ptr(),
-                    arguments_json: arguments_json.as_ptr(),
-                })
-                .collect();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ArmorError::TimedOut);
+            }
+            let timeout_ms = u32::try_from(remaining.as_millis().max(1)).unwrap_or(u32::MAX);
+            let strings = ArmorChunkStrings::new(chunk)?;
+            let c_calls = strings.c_calls();
             let mut verdicts = vec![
                 HmArmorCallVerdict {
                     verdict: HM_ARMOR_ALLOW,
@@ -3771,27 +4163,27 @@ impl ArmorGuard for LiveArmorGuard {
             ];
             let mut err: [c_char; 512] = [0; 512];
             // SAFETY: all pointers live for the synchronous call and `verdicts`
-            // has one output entry per call.
+            // has one output entry per call. `cancel` is a live aligned flag.
             let status = unsafe {
-                (self.guard_calls)(
+                (self.guard_calls_ex)(
                     self.armor,
                     request.as_ptr(),
                     c_calls.as_ptr(),
                     c_calls.len(),
                     verdicts.as_mut_ptr(),
-                    self.timeout_ms,
+                    timeout_ms,
+                    cancel.as_ptr(),
+                    std::ptr::null(),
                     err.as_mut_ptr(),
                     err.len(),
                 )
             };
-            if status == HM_ARMOR_ERR_TIMEOUT {
-                return Err(ArmorError::TimedOut);
-            }
             if status != HM_ARMOR_OK {
-                return Err(ArmorError::Failed(format!(
-                    "hm_armor_guard_tool_calls failed with status {status}: {}",
-                    c_buffer_string(&err)
-                )));
+                return Err(armor_error_from_status(
+                    status,
+                    "hm_armor_guard_tool_calls_ex",
+                    &err,
+                ));
             }
             for verdict in &verdicts {
                 match verdict.verdict {
@@ -3807,13 +4199,88 @@ impl ArmorGuard for LiveArmorGuard {
                     }
                     other => {
                         return Err(ArmorError::Failed(format!(
-                            "hm_armor_guard_tool_calls returned unknown verdict {other}"
+                            "hm_armor_guard_tool_calls_ex returned unknown verdict {other}"
                         )));
                     }
                 }
             }
         }
         Ok(ArmorVerdict::Allow)
+    }
+}
+
+impl ArmorGuard for LiveArmorGuard {
+    fn preflight_tool_calls(&self, job: &ArmorJob, cancel: &ArmorCancel) -> Result<(), ArmorError> {
+        if job.calls.is_empty() {
+            return Ok(());
+        }
+        let request = CString::new(job.user_prompt.as_str())
+            .map_err(|_| ArmorError::Failed("armor user prompt contains a NUL byte".to_owned()))?;
+        for chunk in job.calls.chunks(HM_ARMOR_MAX_CALLS) {
+            if cancel.is_cancelled() {
+                return Err(ArmorError::Cancelled);
+            }
+            let strings = ArmorChunkStrings::new(chunk)?;
+            let c_calls = strings.c_calls();
+            let mut packed_tokens: u32 = 0;
+            let mut err: [c_char; 512] = [0; 512];
+            // SAFETY: all pointers live for the synchronous call; `cancel` is a
+            // live aligned flag and `packed_tokens` is a valid out pointer.
+            let status = unsafe {
+                (self.preflight_calls)(
+                    self.armor,
+                    request.as_ptr(),
+                    c_calls.as_ptr(),
+                    c_calls.len(),
+                    &mut packed_tokens,
+                    cancel.as_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            if status != HM_ARMOR_OK {
+                return Err(armor_error_from_status(
+                    status,
+                    "hm_armor_guard_preflight",
+                    &err,
+                ));
+            }
+            if packed_tokens == 0 {
+                return Err(ArmorError::Failed(
+                    "hm_armor_guard_preflight returned zero packed tokens".to_owned(),
+                ));
+            }
+            if packed_tokens as usize > HM_ARMOR_MAX_TOKENS {
+                return Err(ArmorError::OverTokenBudget(format!(
+                    "packed prompt is {packed_tokens} tokens (limit {HM_ARMOR_MAX_TOKENS})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn inspect_tool_calls(&self, job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
+        let timeout_ms = if self.timeout_ms == 0 {
+            HM_ARMOR_DEFAULT_TIMEOUT_MS
+        } else {
+            u64::from(self.timeout_ms)
+        };
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        self.inspect_with_deadline(job, deadline, &ArmorCancel::new())
+    }
+
+    fn inspect_tool_calls_cancellable(
+        &self,
+        job: &ArmorJob,
+        deadline: Instant,
+        cancel: &ArmorCancel,
+    ) -> Result<ArmorVerdict, ArmorError> {
+        let deadline = if self.timeout_ms > 0 {
+            deadline.min(Instant::now() + Duration::from_millis(u64::from(self.timeout_ms)))
+        } else {
+            deadline
+        };
+        self.inspect_with_deadline(job, deadline, cancel)
     }
 
     fn is_available(&self) -> bool {
@@ -4191,6 +4658,109 @@ mod tests {
     }
 
     #[test]
+    fn prefill_chunk_budget_uses_integer_headroom_and_never_forces_64() {
+        assert_eq!(prefill_chunk_budget(0, 1390, 64, 512, 100), 0);
+        assert_eq!(prefill_chunk_budget(1_000, 1390, 64, 512, 100), 0);
+        // Headroom fits about 10 tokens: shrink instead of forcing 64.
+        assert_eq!(prefill_chunk_budget(15_000, 1390, 64, 512, 100), 10);
+        // Headroom fits about 35 tokens: shrink instead of forcing 64.
+        assert_eq!(prefill_chunk_budget(50_000, 1390, 64, 512, 100), 35);
+        assert_eq!(prefill_chunk_budget(1_000_000, 1390, 16, 64, 100), 64);
+        assert_eq!(prefill_chunk_budget(1_000_000, 1390, 16, 64, 5), 5);
+        // A zero/too-small per-token estimate is floored to 10 us.
+        assert_eq!(prefill_chunk_budget(9, 1, 16, 512, 100), 0);
+        assert_eq!(prefill_chunk_budget(100, 1, 16, 512, 100), 10);
+    }
+
+    #[test]
+    fn mixed_chunk_never_collapses_below_min_chunk_when_decode_exceeds_budget() {
+        let budget = LatencyBudget {
+            step_budget_ms: 100.0,
+            min_chunk: 128,
+            max_chunk: 512,
+        }
+        .clamped();
+        let ema = EmaState {
+            prefill_us_per_tok: 20_000,
+            decode_step_us: 150_000,
+        };
+        assert_eq!(mixed_chunk_for_budget(budget, &ema, 4096), 128);
+        assert_eq!(mixed_chunk_for_budget(budget, &ema, 40), 40);
+        assert_eq!(mixed_chunk_for_budget(budget, &ema, 0), 0);
+        let ample = LatencyBudget {
+            step_budget_ms: 400.0,
+            min_chunk: 128,
+            max_chunk: 512,
+        }
+        .clamped();
+        let fast_ema = EmaState {
+            prefill_us_per_tok: 1_000,
+            decode_step_us: 90_000,
+        };
+        assert_eq!(mixed_chunk_for_budget(ample, &fast_ema, 4096), 310);
+    }
+
+    #[test]
+    fn armor_error_codes_are_exhaustive_and_nonzero() {
+        for error in [
+            ArmorError::Unavailable,
+            ArmorError::Failed("x".to_owned()),
+            ArmorError::TimedOut,
+            ArmorError::OverTokenBudget("over".to_owned()),
+            ArmorError::AmbiguousHistory("blank".to_owned()),
+            ArmorError::Cancelled,
+        ] {
+            assert_ne!(error.code(), ARMOR_FAIL_NONE);
+        }
+        assert_eq!(ArmorError::Unavailable.code(), ARMOR_FAIL_UNAVAILABLE);
+        assert_eq!(ArmorError::Failed("x".to_owned()).code(), ARMOR_FAIL_WORKER);
+        assert_eq!(ArmorError::TimedOut.code(), ARMOR_FAIL_TIMEOUT);
+        assert_eq!(
+            ArmorError::OverTokenBudget("over".to_owned()).code(),
+            ARMOR_FAIL_OVER_TOKEN_BUDGET
+        );
+        assert_eq!(
+            ArmorError::AmbiguousHistory("blank".to_owned()).code(),
+            ARMOR_FAIL_AMBIGUOUS_HISTORY
+        );
+        assert_eq!(ArmorError::Cancelled.code(), ARMOR_FAIL_TIMEOUT);
+    }
+
+    #[test]
+    fn armor_status_codes_map_to_distinct_fail_closed_errors() {
+        let mut err = [0 as c_char; 512];
+        let text = b"oversized_user_turn";
+        for (index, byte) in text.iter().copied().enumerate() {
+            err[index] = byte as c_char;
+        }
+        assert_eq!(
+            armor_error_from_status(-9, "preflight", &err),
+            ArmorError::OverTokenBudget("oversized_user_turn".to_owned())
+        );
+        assert_eq!(
+            armor_error_from_status(-10, "guard", &err),
+            ArmorError::Cancelled
+        );
+        assert_eq!(
+            armor_error_from_status(-11, "guard", &err),
+            ArmorError::AmbiguousHistory("oversized_user_turn".to_owned())
+        );
+        assert_eq!(
+            armor_error_from_status(-3, "guard", &err),
+            ArmorError::TimedOut
+        );
+        assert!(matches!(
+            armor_error_from_status(-1, "guard", &err),
+            ArmorError::Failed(_)
+        ));
+        let cancel = ArmorCancel::new();
+        assert!(!cancel.is_cancelled());
+        assert!(!cancel.as_ptr().is_null());
+        cancel.cancel();
+        assert!(cancel.is_cancelled());
+    }
+
+    #[test]
     fn ffi_constants_match_abi_v3_and_256_agent_limits() {
         assert_eq!(HM_ENGINE_ABI_VERSION, 3);
         assert_eq!(HM_RUNTIME_ABI_VERSION, 3);
@@ -4202,5 +4772,141 @@ mod tests {
         assert_eq!(HM_MAX_BATCH_SEQS, 256);
         assert_eq!(DEFAULT_SOLO_PREFILL_CHUNK, 4096);
         assert_eq!(MAX_SUFFIX_K, 512);
+    }
+
+    #[test]
+    fn scoped_vision_and_scope_purge_hooks_preserve_tenant_isolation() {
+        struct MockState {
+            scoped_calls: Vec<(u32, u64, u32)>,
+            unscoped_calls: Vec<u32>,
+            purged_scopes: Vec<u64>,
+        }
+
+        unsafe extern "C" fn mock_step(
+            _ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let batch = unsafe { &*batch };
+            for idx in 0..batch.n_slots as usize {
+                let slot = &batch.slots[idx];
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    continue;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 7,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: idx as u32,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+
+        unsafe extern "C" fn mock_set_images_unscoped(
+            ctx: *mut c_void,
+            seq_id: u32,
+            _images: *const HmRuntimeImage,
+            _n_images: u32,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut MockState) };
+            state.unscoped_calls.push(seq_id);
+            0
+        }
+
+        unsafe extern "C" fn mock_set_images_scoped(
+            ctx: *mut c_void,
+            seq_id: u32,
+            scope_hash: u64,
+            _images: *const HmRuntimeImage,
+            n_images: u32,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut MockState) };
+            state.scoped_calls.push((seq_id, scope_hash, n_images));
+            0
+        }
+
+        unsafe extern "C" fn mock_purge_scope(ctx: *mut c_void, scope_hash: u64) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut MockState) };
+            state.purged_scopes.push(scope_hash);
+            0
+        }
+
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+
+        let mut state = Box::new(MockState {
+            scoped_calls: Vec::new(),
+            unscoped_calls: Vec::new(),
+            purged_scopes: Vec::new(),
+        });
+        let ctx_ptr = (&mut *state as *mut MockState).cast::<c_void>();
+        let backend = unsafe { FfiBackend::new(ctx_ptr, mock_step) }
+            .with_extensions(FfiExtensions {
+                set_seq_images: Some(mock_set_images_unscoped),
+                ..FfiExtensions::default()
+            })
+            .with_set_seq_images_scoped(mock_set_images_scoped)
+            .with_purge_scope(mock_purge_scope);
+
+        let ticket = DispatchTicket { _private: () };
+        let image = ImageRecord {
+            digest: [9u8; 32],
+            media_type: "image/png".to_owned(),
+            data: vec![1, 2, 3, 4],
+            detail: None,
+        };
+        let req_a = BatchRequest {
+            user_id: 11,
+            scope_hash: 0xAAAA_1111_2222_3333,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![10, 20, 30],
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: vec![image.clone()],
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        let mut req_b = req_a.clone();
+        req_b.user_id = 22;
+        req_b.scope_hash = 0xBBBB_4444_5555_6666;
+        req_b.cancel = Arc::new(AtomicBool::new(false));
+
+        backend
+            .submit_batch(&ticket, &req_a, &NoopSink)
+            .expect("user A vision request succeeds");
+        backend
+            .submit_batch(&ticket, &req_b, &NoopSink)
+            .expect("user B vision request succeeds");
+        let _ = backend.purge_sessions(11);
+        drop(backend);
+
+        assert!(
+            state.unscoped_calls.is_empty(),
+            "legacy unscoped hook must not be called when scoped hook is present"
+        );
+        assert_eq!(state.scoped_calls.len(), 2);
+        assert_eq!(state.scoped_calls[0].1, 0xAAAA_1111_2222_3333);
+        assert_eq!(state.scoped_calls[1].1, 0xBBBB_4444_5555_6666);
+        assert_eq!(state.purged_scopes, vec![0xAAAA_1111_2222_3333]);
     }
 }
