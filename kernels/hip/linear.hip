@@ -2412,8 +2412,12 @@ static hm_status_t launch_dedup(hm_context c, auto p, const float *logits = null
         }
         auto project = [&]<bool First>() {
             unsigned n = First ? p.hidden : p.k;
-            constexpr unsigned threads = First ? 1024 : 256;
-            dim3 grid(n / 32, std::min(p.m * p.topk, p.experts));
+            // Reuse each W2 activation tile across four times as many columns.
+            // Both small split queues use dedup_rows with eight lanes per column.
+            const unsigned columns = !First && split && Size == 16 && n % 128 == 0 &&
+                                     n / 128 >= HM_TARGET_WGPS ? 128 : 32;
+            const unsigned threads = columns * (First ? 32 : 8);
+            dim3 grid(n / columns, std::min(p.m * p.topk, p.experts));
             dedup_project<M, First, false, Size, Policy>
                 <<<grid, threads, 0, stream(c)>>>(p, c.device_error);
             if (launched() != HM_OK) return HM_HIP_ERROR;
