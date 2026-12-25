@@ -447,3 +447,39 @@ The earlier live V18 control measured 22.02 and 35.54 tok/s solo, 14.68 and 18.9
 - **Correctness & Armor:** Live `live_smoke.py` PASS (`eos` `266.8 ms` `pass=True`, `tool` Armor `1,641.7 ms` `pass=True`). Cold-key greedy parity exact match on `chat` (`a1b26eedd2` == `a1b26eedd2`, `23.60 tok/s`, `230.0 ms` TTFT), `code` (`ad5da84909` == `ad5da84909`, `39.83 tok/s`, `241.4 ms` TTFT), and `5/5` `prefill` (`895c4a9024` == `895c4a9024`).
 - **Scans (`00dc9860..5be6f625`):** `find_litter.py --base 00dc9860` = `0` candidates. `perf_redflag_scan.py --base 00dc9860` = `3 HIGH, 27 CHECK` (2 `ExpPool` yield hints in filtered CPU fallback proven 2.9x-51.4x faster; 1 `hipMemcpy` + 2 `hipMalloc/Free` in unit test `test_runtime.cpp`; 11 required workgroup `__syncthreads()` in pure-FP32 sharded GPU sampling kernels; 1 `#pragma unroll 1` keeping `k_hc_proj_sinkhorn<9..16>` at 37-51 VGPRs / 0 spills; 5 `ExpPool` synchronization primitives; 7 edited fast-path cap raises `8 -> 16`). All justified or test-only.
 - **Ceiling & next lever:** At 3 users x `M=9..12`, ~50-60 active experts/layer (~16.3-19 GB weights/step) put the raw DRAM floor at ~78-85 ms/step (243.6 GB/s LPDDR5X). Current 3-user coding (`20.19 tok/s/user`, `60.6 tok/s` aggregate) is limited by DSpark's acceptance length (`~1.8-2.0` tokens/step) rather than sampling or launch overhead. Reaching `40 tok/s/user` requires a higher-acceptance drafter trained on real Spellbreak user traces (DFly2) plus wider lossless coding speculation.
+
+## 2026-12-25 · V18.4 (`a74ba653`) promoted to `/opt/halomesh/` on `compute-node-1`: concurrent same-scope cold-prefix coalescing & full-chunk pure prefill
+
+**Promoted to live production `/opt/halomesh/bin/halomesh-control-plane` (`10ff5722f3a37d46208282c40a9cb1f5ed413a6b2e021f6ef74cd620dd0e0e1c`) on `compute-node-1`, paired with unchanged V18.3 `libhalomesh_kernels.so` (`96c05361d8cb`) and `libhalomesh_runtime.so` (`e061e0f9b58d`) on `compute-node-1`/`compute-node-2`/`compute-node-3` and identical `30-v179-perf.conf` settings.**
+
+### Commit promoted (`a74ba653`)
+
+- `control-plane/src/ffi.rs`:
+  - Added `JobQueue::pop_matching` / `has_matching`, `shared_aligned_prefix_tokens`, and `EngineWorker::should_defer_for_live_prefix`: when `prefix_cache_enabled` and native `attach_prefix`/`attach_prefix_ex` are active, defers admitting queued same-scope jobs that share a 128-token-aligned prefix longer than an active `!prefill_done` leader's cached prefix until the leader finishes prefill and captures its live KV prefix (unrelated scopes and cancellations bypass immediately with zero head-of-line blocking).
+  - Tracked `ActiveSeq::prefill_yoco` so in-progress YOCO-pruned prefills stay solo across chunks (`batch.n_slots == 1`, `HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS`) until completion.
+  - Fixed `run_prefill_batch` so `prefill_mixed` is only latched when `has_decode` is true (never during pure prefill), and updated `choose_prefill` to finish already-started pure prefills before switching.
+- `control-plane/src/http.rs`:
+  - Skipped the 2-second HTTP `PrefixCoalescer` wait when `backend_uses_live_prefix_cache()` is true (mock backend keeps `acquire_or_coalesce` unchanged).
+- `control-plane/tests/live_components.rs`:
+  - Added `ffi_three_concurrent_same_scope_agents_coalesce_shared_prefix` and `ffi_multichunk_cold_prefill_stays_full_chunk_without_decodes` (full `control-plane` release suite: 133+ tests PASS, `cargo fmt --check` PASS, `cargo clippy --all-targets -- -D warnings` PASS).
+
+### Live 3-node A/B qualification (`cluster-address:8080`, `n=5`, matched clean restarts & identical `30-v179-perf.conf`, `balanced` + `dpm=high`)
+
+Workload: 3 concurrent agents sharing a `19,088`-token cold prompt (`18,944` shared aligned tokens + ~144 unique task tokens each, `temperature=0`, `max_tokens=64`), followed immediately by a 3-agent warm follow-up turn (`19,074` tokens) and a solo coding check.
+
+| Workload | Metric | Live V18.3 (`27ae45d2`) | Live V18.4 (`a74ba653`) | Change (95% CI) | `perf_gate.py` |
+|---|---|---:|---:|---:|---|
+| Cold 3-agent (19,088 tok) | `agent1_ttft_ms` | `136,053 ms` | **`12,595 ms`** | **`+90.74%`** (`+90.64% .. +90.97%`, 10.80x faster) | **PASS IMPROVED** |
+| Cold 3-agent (19,088 tok) | `agent2_ttft_ms` | `136,911 ms` | **`13,507 ms`** | **`+90.13%`** (`+90.04% .. +90.38%`, 10.14x faster) | **PASS IMPROVED** |
+| Cold 3-agent (19,088 tok) | `max ttft_ms` (agent 3) | `137,676 ms` | **`14,347 ms`** | **`+89.58%`** (`+89.47% .. +89.92%`, 9.60x faster) | **PASS IMPROVED** |
+| Cold 3-agent (19,088 tok) | `wall_ms` (all 3 finish) | `141,191 ms` | **`18,157 ms`** | **`+87.14%`** (`+86.88% .. +87.59%`, 7.78x faster) | **PASS IMPROVED** |
+| Cold 3-agent (19,088 tok) | `follower_cached_avg` | `0 tok` (0%) | **`18,944 tok`** (99.2%) | 10/10 followers hit full shared KV prefix | **PASS** |
+| Cold 3-agent (19,088 tok) | `decode_tok_s` (3-agent avg) | `15.71 /u` | `14.29 /u` (leader `12.25`, followers `15.94`) | `-9.06%` (`-17.05% .. +4.21%`) | INCONCLUSIVE (leader absorbs followers' two ~0.85s cached-tail mixed prefill steps while already streaming at 12.6s; total wall is 7.78x faster) |
+| Warm 3-agent (19,074 tok) | `max ttft_ms` / `wall_ms` / `decode_tok_s` | `2,035 ms` / `6,109 ms` / `14.56 /u` | `2,102 ms` / `6,219 ms` / `14.26 /u` | `-3.31%` / `-1.79%` / `-2.07%` (95% CIs span 0) | INCONCLUSIVE (noise CV 1.4-4.4%) |
+| Solo check (64 tok) | `ttft_ms` | `320.8 ms` | `320.9 ms` | `-0.02%` (`-0.32% .. +0.89%`) | **PASS** |
+| Solo check (64 tok) | `decode_tok_s` | `130.38` | `155.18` (cold `53.83`, suffix-hit `193.76`) | `+19.02%` (`-58.72% .. +191.61%`) | **PASS** |
+
+- **Power & thermals:** Matched `balanced` + `dpm=high` across all 3 ranks; V18.4 ran cooler (`62-65 C edge`, `75.5-82.8 C Tctl`, `66.3-88.7 W PPT`) than V18.3 (`64-70 C edge`, `77.8-87.1 C Tctl`, `66.7-88.9 W PPT`), 0 thermal trips.
+- **Correctness & Armor:** Solo greedy parity `5/5` exact SHA-256 matches (`a6ac83ba6a56b948` x4, `c4c7093cd9aecf2f` x1). Live smoke PASS (`17*23=391` EOS in `248.1 ms`, Tool Armor `read_file` in `1,678.9 ms`). On the 3-agent 19K prompts, coherent responses matched in structure/content (warm Task 2 exact SHA-256 `2291247d9428f3dc`), with expected minor 1-ULP tie-break variance between 512-chunk non-YOCO vs 8192-chunk YOCO + concurrent batch order (same non-batch-invariant behavior noted in V18.0).
+- **Scans (`27ae45d2..a74ba653`):** `find_litter.py --base 27ae45d2` = `0` candidates. `perf_redflag_scan.py --base 27ae45d2` = `0 HIGH, 8 CHECK` (2 `JobQueue` `self.lock()` calls off the per-token hot path, 6 test-mock `Mutex` locks in `live_components.rs`; all justified/false positive).
+- **Ceiling & next lever:** Cold 19,088-token prefill now executes at `~1,515 tok/s` (`12.60 s` for 19K tokens, ~63% of the ~2,400 tok/s practical ceiling on 3x gfx1151), eliminating the 3x duplicate prefill and 512-token mixed-chunk throttling. Next levers are DFly2 drafter training on real user traces for higher decode acceptance and XRT 2.25.0 + XDNA 2 AOT `.xclbin` deployment on `compute-node-1` to enable `/v1/audio/transcriptions`.
