@@ -832,7 +832,7 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls_ex(
         }
         char derr[192]{};
         hm_armor_status_t dst = hm_armor_decide_choice(
-            oc.tool_class, probs, oc.choice_arity, &resolved_th, &out[oc.orig_idx], derr,
+            oc.decision_class(), probs, oc.choice_arity, &resolved_th, &out[oc.orig_idx], derr,
             sizeof(derr));
         if (dst != HM_ARMOR_OK) {
             fill_deny_all(out, n_calls, "armor fail-closed: decision error");

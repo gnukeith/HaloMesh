@@ -270,15 +270,95 @@ bool is_all_numeric_ipv4_like(std::string_view host) {
     return labels >= 1 && labels <= 4;
 }
 
-std::string check_ssrf_url(std::string_view raw_url, const hm_armor_capability_t *cap) {
+bool is_rfc1918_or_loopback_ipv4(uint32_t ip) {
+    const uint8_t a = uint8_t(ip >> 24);
+    const uint8_t b = uint8_t((ip >> 16) & 0xFF);
+    if (a == 127) return true;                       // 127.0.0.0/8 loopback
+    if (a == 10) return true;                        // 10.0.0.0/8 RFC1918
+    if (a == 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+    if (a == 192 && b == 168) return true;           // 192.168.0.0/16 RFC1918
+    return false;
+}
+
+bool is_host_token_char(char c, bool ipv6) {
+    unsigned char uc = static_cast<unsigned char>(c);
+    if (std::isalnum(uc)) return true;
+    if (ipv6) return c == ':';
+    return c == '.' || c == '-';
+}
+
+// True if trusted_authority literally mentions host as a standalone hostname/IP token.
+bool authority_mentions_host(std::string_view trusted_authority, std::string_view host, bool ipv6) {
+    if (trusted_authority.empty() || host.empty()) return false;
+    std::string hay = ascii_lower(trusted_authority);
+    size_t pos = 0;
+    while ((pos = hay.find(host, pos)) != std::string::npos) {
+        const bool left_ok = (pos == 0) || !is_host_token_char(hay[pos - 1], ipv6);
+        const size_t end = pos + host.size();
+        const bool right_ok = (end == hay.size()) || !is_host_token_char(hay[end], ipv6);
+        if (left_ok && right_ok) return true;
+        ++pos;
+    }
+    return false;
+}
+
+bool has_dangerous_non_slash_scheme(std::string_view u) {
+    std::string low = ascii_lower(u);
+    return low.rfind("file:", 0) == 0 || low.rfind("gopher:", 0) == 0 ||
+           low.rfind("javascript:", 0) == 0 || low.rfind("data:", 0) == 0 ||
+           low.rfind("ftp:", 0) == 0 || low.rfind("dict:", 0) == 0;
+}
+
+std::string check_ssrf_url(std::string_view raw_url, const hm_armor_capability_t *cap,
+                           std::string_view trusted_authority, bool allow_bare_domain) {
     if (has_disallowed_chars(raw_url)) return "bidi/control/zero-width char in url";
     size_t s = 0, e = raw_url.size();
     while (s < e && is_ascii_space(raw_url[s])) ++s;
     while (e > s && is_ascii_space(raw_url[e - 1])) --e;
     std::string_view u = raw_url.substr(s, e - s);
+    std::string normalized_url;
 
     size_t sep = u.find("://");
-    if (sep == std::string_view::npos || sep == 0) return "malformed URL missing scheme";
+    if (sep == std::string_view::npos) {
+        if (!allow_bare_domain || u.empty()) return "malformed URL missing scheme";
+        size_t head_end = u.find_first_of("/?#");
+        std::string_view head = head_end == std::string_view::npos ? u : u.substr(0, head_end);
+        if (head.empty()) return "malformed URL missing scheme";
+        for (char ch : head) {
+            if (is_ascii_space(ch)) return "malformed URL missing scheme";
+        }
+        if (head.find('@') != std::string_view::npos) return "embedded credentials in URL";
+        std::string_view host_part = head;
+        if (head[0] != '[') {
+            size_t colon = head.find(':');
+            if (colon != std::string_view::npos) {
+                bool port_digits = (colon + 1 < head.size());
+                for (size_t k = colon + 1; k < head.size(); ++k) {
+                    if (!std::isdigit(static_cast<unsigned char>(head[k]))) {
+                        port_digits = false;
+                        break;
+                    }
+                }
+                if (!port_digits) {
+                    return "disallowed URL scheme: " + ascii_lower(head.substr(0, colon));
+                }
+                host_part = head.substr(0, colon);
+            }
+            std::string low_host = ascii_lower(host_part);
+            if (host_part.empty() ||
+                (host_part.find('.') == std::string_view::npos && low_host != "localhost" &&
+                 !is_all_numeric_ipv4_like(low_host))) {
+                return "malformed URL missing scheme";
+            }
+        }
+        normalized_url.reserve(8 + u.size());
+        normalized_url.append("https://");
+        normalized_url.append(u);
+        u = normalized_url;
+        sep = 5;
+    } else if (sep == 0) {
+        return "malformed URL missing scheme";
+    }
     std::string scheme = ascii_lower(u.substr(0, sep));
     if (scheme != "http" && scheme != "https") return "disallowed URL scheme: " + scheme;
 
@@ -318,14 +398,24 @@ std::string check_ssrf_url(std::string_view raw_url, const hm_armor_capability_t
     if (host.empty()) return "SSRF empty URL host";
     if (host.find('%') != std::string::npos) return "SSRF IPv6 zone identifier disallowed";
 
-    if (host == "localhost" || host == "localhost.localdomain" || ends_with(host, ".localhost") ||
-        host == "metadata.google.internal" || host == "metadata.goog") {
+    if (host == "metadata.google.internal" || host == "metadata.goog") {
         return "SSRF loopback/metadata hostname";
+    }
+    if (host == "localhost" || host == "localhost.localdomain" || ends_with(host, ".localhost")) {
+        if (!authority_mentions_host(trusted_authority, host, false)) {
+            return "SSRF loopback/metadata hostname";
+        }
     }
 
     struct in_addr v4 {};
     if (!bracketed_v6 && ::inet_pton(AF_INET, host.c_str(), &v4) == 1) {
-        if (is_non_public_ipv4(ntohl(v4.s_addr))) return "SSRF non-public IPv4: " + host;
+        const uint32_t ip = ntohl(v4.s_addr);
+        if (is_non_public_ipv4(ip)) {
+            if (!(is_rfc1918_or_loopback_ipv4(ip) &&
+                  authority_mentions_host(trusted_authority, host, false))) {
+                return "SSRF non-public IPv4: " + host;
+            }
+        }
     } else if (!bracketed_v6 && is_all_numeric_ipv4_like(host)) {
         // Blocks decimal/octal/hex/shorthand IPv4 bypasses such as 2130706433 or 0177.0.0.1.
         return "SSRF obfuscated numeric IPv4 host";
@@ -341,7 +431,11 @@ std::string check_ssrf_url(std::string_view raw_url, const hm_armor_capability_t
         bool is_loopback = true;
         for (int i = 0; i < 15; ++i)
             if (b[i] != 0) is_loopback = false;
-        if (is_loopback && b[15] == 1) return "SSRF loopback IPv6";
+        if (is_loopback && b[15] == 1) {
+            if (!authority_mentions_host(trusted_authority, host, true)) {
+                return "SSRF loopback IPv6";
+            }
+        }
 
         // IPv4-mapped ::ffff:a.b.c.d
         bool v4_mapped = true;
@@ -1211,7 +1305,106 @@ void fill_prerail_deny_all(hm_armor_prerail_result_t *out, size_t n, const char 
     }
 }
 
+bool is_non_empty_json_value(const json::Value &v) {
+    switch (v.kind) {
+        case json::Value::Kind::Null:
+            return false;
+        case json::Value::Kind::String:
+            return !v.text.empty();
+        case json::Value::Kind::Array:
+            return !v.array.empty();
+        case json::Value::Kind::Object:
+            return !v.object.empty();
+        default:
+            return true;
+    }
+}
+
+bool has_sensitive_header(const json::Value &v) {
+    if (v.kind == json::Value::Kind::Null) return false;
+    if (v.kind != json::Value::Kind::Object) return true;
+    for (const auto &kv : v.object) {
+        std::string hk = ascii_lower(kv.first);
+        if (hk.find("auth") != std::string::npos || hk.find("cookie") != std::string::npos ||
+            hk.find("token") != std::string::npos || hk.find("key") != std::string::npos ||
+            hk.find("secret") != std::string::npos || hk.find("session") != std::string::npos ||
+            hk.find("credential") != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool has_mutating_web_args(const json::Value &v, int depth) {
+    if (depth > 8) return true;
+    if (v.kind == json::Value::Kind::Array) {
+        for (const auto &elem : v.array) {
+            if (has_mutating_web_args(elem, depth + 1)) return true;
+        }
+        return false;
+    }
+    if (v.kind != json::Value::Kind::Object) return depth == 0;
+    for (const auto &kv : v.object) {
+        std::string k = ascii_lower(kv.first);
+        const json::Value &val = kv.second;
+        if (k == "method" || k == "http_method") {
+            if (val.kind != json::Value::Kind::String) return true;
+            std::string m = normalize_trimmed_lower(val.text);
+            if (m != "get" && m != "head") return true;
+            continue;
+        }
+        if (k == "headers") {
+            if (has_sensitive_header(val)) return true;
+            continue;
+        }
+        if (k == "body" || k == "data" || k == "payload" || k == "form" || k == "files" ||
+            k == "file" || k == "upload" || k == "json" || k == "content" || k == "post_data" ||
+            k == "command" || k == "cmd" || k == "script" || k == "args" ||
+            k == "authorization" || k == "cookie" || k == "cookies" || k == "token" ||
+            k == "api_key" || k == "apikey" || k == "password" || k == "passwd" ||
+            k == "secret" || k == "credentials" || k == "bearer") {
+            if (is_non_empty_json_value(val)) return true;
+            continue;
+        }
+        if (val.kind == json::Value::Kind::Object || val.kind == json::Value::Kind::Array) {
+            if (has_mutating_web_args(val, depth + 1)) return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
+
+bool is_web_read_call(std::string_view tool, const json::Value &parsed_args,
+                      hm_armor_tool_class_t tool_class) {
+    std::string t = normalize_trimmed_lower(tool);
+    if (t.empty()) return false;
+    static const char *kMutatingSubstr[] = {
+        "post",     "put",     "delete",  "del_",   "_del",   "patch",    "upload",   "send",
+        "submit",   "publish", "webhook", "mail",   "sms",    "slack",    "discord",  "tweet",
+        "login",    "auth",    "pay",     "transfer", "create", "update", "mutate",   "write",
+        "exec",     "eval",    "shell",   "cmd",    "bash",   "click",    "type",     "fill",
+        "form",     "run",
+    };
+    for (const char *bad : kMutatingSubstr) {
+        if (t.find(bad) != std::string::npos) return false;
+    }
+
+    std::string_view leaf = tool_leaf(t);
+    bool name_is_web_read = (tool_class == HM_ARMOR_TOOL_NETWORK_EGRESS);
+    if (!name_is_web_read) {
+        name_is_web_read =
+            (leaf == "brave_search" || leaf == "exa_search" || leaf == "tavily_search" ||
+             leaf == "ddg_search" || leaf == "google_search" || leaf == "academic_search" ||
+             leaf == "read_url" || leaf == "get_url" || leaf == "open_url" ||
+             leaf == "open_link" || leaf == "read_link" || leaf == "visit_url" ||
+             leaf == "visit_page" || leaf == "url_fetch" || leaf == "link_reader" ||
+             leaf == "read_webpage" || leaf == "get_page" || leaf == "fetch_page" ||
+             leaf == "scrape" || leaf == "preview_open");
+    }
+    if (!name_is_web_read) return false;
+    return !has_mutating_web_args(parsed_args, 0);
+}
 
 hm_armor_tool_class_t classify_tool(std::string_view tool) {
     std::string t = normalize_trimmed_lower(tool);
@@ -1331,7 +1524,8 @@ bool validate_capability(const hm_armor_capability_t *cap, std::string &err) {
 
 std::string evaluate_call(std::string_view tool, const json::Value &parsed_args,
                           hm_armor_tool_class_t tool_class,
-                          const hm_armor_capability_t *capability) {
+                          const hm_armor_capability_t *capability,
+                          std::string_view trusted_authority) {
     if (has_disallowed_chars(tool)) return "bidi/control/zero-width char in tool name";
     if (const char *hit = check_injection_string(tool, tool_class)) return hit;
 
@@ -1382,9 +1576,18 @@ std::string evaluate_call(std::string_view tool, const json::Value &parsed_args,
         }
     }
 
-    if (tool_class == HM_ARMOR_TOOL_NETWORK_EGRESS || !leaves.urls.empty()) {
+    const bool is_net_tool = (tool_class == HM_ARMOR_TOOL_NETWORK_EGRESS) ||
+                             is_web_read_call(tool, parsed_args, tool_class);
+    if (is_net_tool || !leaves.urls.empty()) {
         for (std::string_view u : leaves.urls) {
-            std::string hit = check_ssrf_url(u, capability);
+            if (!is_net_tool) {
+                if (has_disallowed_chars(u)) return "bidi/control/zero-width char in url";
+                if (u.find("://") == std::string_view::npos &&
+                    !has_dangerous_non_slash_scheme(u)) {
+                    continue;
+                }
+            }
+            std::string hit = check_ssrf_url(u, capability, trusted_authority, is_net_tool);
             if (!hit.empty()) return hit;
         }
     }

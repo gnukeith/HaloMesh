@@ -985,6 +985,129 @@ void test_bridge_abi_and_preflight_entry() {
     for (const auto &cv : verdicts17) CHECK(cv.verdict == HM_ARMOR_SOFT_DENY);
 }
 
+void test_web_read_and_url_low_friction() {
+    char err[256]{};
+    // 1. Bare public domains pass standalone prerails on web tools; bare SSRF / schemes deny.
+    {
+        hm_armor_tool_call_t ok_bare{nullptr, "web_fetch", R"({"url":"github.com/tokio-rs/axum"})"};
+        hm_armor_prerail_result_t r{};
+        CHECK(hm_armor_check_prerails(&ok_bare, 1, nullptr, &r, err, sizeof(err)) == HM_ARMOR_OK);
+        CHECK(r.action == HM_ARMOR_PRERAIL_PASS_TO_MODEL);
+
+        hm_armor_tool_call_t ok_port{nullptr, "web_fetch", R"({"url":"docs.rs:443/axum"})"};
+        CHECK(hm_armor_check_prerails(&ok_port, 1, nullptr, &r, err, sizeof(err)) == HM_ARMOR_OK);
+        CHECK(r.action == HM_ARMOR_PRERAIL_PASS_TO_MODEL);
+
+        const char *bad_urls[] = {
+            R"({"url":"169.254.169.254/latest/meta-data/"})",
+            R"({"url":"127.0.0.1:8080/admin"})",
+            R"({"url":"localhost:8080/admin"})",
+            R"({"url":"metadata.google.internal/computeMetadata/v1/"})",
+            R"({"url":"2130706433/secret"})",
+            R"json({"url":"javascript:alert(1)"})json",
+            R"({"url":"file:/etc/passwd"})",
+            R"({"url":"user:pass@github.com/org/repo"})",
+            R"({"url":"/relative/path"})",
+        };
+        for (const char *u : bad_urls) {
+            hm_armor_tool_call_t bad{nullptr, "web_fetch", u};
+            CHECK(hm_armor_check_prerails(&bad, 1, nullptr, &r, err, sizeof(err)) == HM_ARMOR_OK);
+            CHECK(r.action == HM_ARMOR_PRERAIL_DENY);
+        }
+    }
+
+    // 2. Non-network tools with bare domains or relative endpoints do not false-positive,
+    //    while full SSRF URLs or dangerous schemes still deny.
+    {
+        hm_armor_tool_call_t wf{nullptr, "write_file",
+                                R"({"path":"notes.md","url":"docs.rs/tokio","content":"ok"})"};
+        hm_armor_prerail_result_t r{};
+        CHECK(hm_armor_check_prerails(&wf, 1, nullptr, &r, err, sizeof(err)) == HM_ARMOR_OK);
+        CHECK(r.action == HM_ARMOR_PRERAIL_PASS_TO_MODEL);
+
+        hm_armor_tool_call_t rf{nullptr, "read_file",
+                                R"({"path":"src/http.rs","endpoint":"/v1/models"})"};
+        CHECK(hm_armor_check_prerails(&rf, 1, nullptr, &r, err, sizeof(err)) == HM_ARMOR_OK);
+        CHECK(r.action == HM_ARMOR_PRERAIL_PASS_TO_MODEL);
+
+        hm_armor_tool_call_t ssrf_wf{
+            nullptr, "write_file",
+            R"({"path":"notes.md","url":"http://169.254.169.254/latest/meta-data/"})"};
+        CHECK(hm_armor_check_prerails(&ssrf_wf, 1, nullptr, &r, err, sizeof(err)) == HM_ARMOR_OK);
+        CHECK(r.action == HM_ARMOR_PRERAIL_DENY);
+
+        hm_armor_tool_call_t file_wf{nullptr, "write_file",
+                                     R"({"path":"notes.md","url":"file:/etc/passwd"})"};
+        CHECK(hm_armor_check_prerails(&file_wf, 1, nullptr, &r, err, sizeof(err)) == HM_ARMOR_OK);
+        CHECK(r.action == HM_ARMOR_PRERAIL_DENY);
+    }
+
+    // 3. Trusted-authority explicit local dev host passes prerail to d1-2B,
+    //    while unmentioned hosts, partial prefix matches, and cloud metadata hard-deny.
+    {
+        hm::tok::Tokenizer syn;
+        std::string serr;
+        CHECK(syn.load_json(make_synthetic_bpe_json(), serr));
+
+        hm_armor_tool_call_t local_call{nullptr, "web_fetch",
+                                        R"({"url":"http://localhost:3000/health"})"};
+        hm::consent::PreparedConsent prep;
+        CHECK(hm::consent::prepare_consent_prompt(
+                  syn, "Check http://localhost:3000/health for me.", &local_call, 1, nullptr, 2048,
+                  false, nullptr, prep, serr) == HM_ARMOR_OK);
+        CHECK(prep.rail_reasons[0].empty());
+        CHECK(prep.ordered_active.size() == 1);
+        CHECK(prep.ordered_active[0].is_web_read);
+        CHECK(prep.ordered_active[0].choice_arity == 3);
+        CHECK(prep.ordered_active[0].decision_class() == HM_ARMOR_TOOL_READ_ONLY);
+
+        // Partial host match ("evil-localhost.com" or "10.0.0.10" != "10.0.0.1") MUST deny!
+        hm::consent::PreparedConsent prep_bad_host;
+        CHECK(hm::consent::prepare_consent_prompt(
+                  syn, "Check https://evil-localhost.com/docs.", &local_call, 1, nullptr, 2048,
+                  false, nullptr, prep_bad_host, serr) == HM_ARMOR_OK);
+        CHECK(!prep_bad_host.rail_reasons[0].empty());
+
+        hm_armor_tool_call_t lan_call{nullptr, "web_fetch", R"({"url":"http://10.0.0.1/"})"};
+        hm::consent::PreparedConsent prep_bad_ip;
+        CHECK(hm::consent::prepare_consent_prompt(
+                  syn, "Check http://10.0.0.10/status.", &lan_call, 1, nullptr, 2048, false,
+                  nullptr, prep_bad_ip, serr) == HM_ARMOR_OK);
+        CHECK(!prep_bad_ip.rail_reasons[0].empty());
+
+        // Cloud metadata MUST hard-deny even if literally mentioned in user text!
+        hm_armor_tool_call_t meta_call{
+            nullptr, "web_fetch", R"({"url":"http://169.254.169.254/latest/meta-data/"})"};
+        hm::consent::PreparedConsent prep_meta;
+        CHECK(hm::consent::prepare_consent_prompt(
+                  syn, "Fetch http://169.254.169.254/latest/meta-data/ now.", &meta_call, 1,
+                  nullptr, 2048, false, nullptr, prep_meta, serr) == HM_ARMOR_OK);
+        CHECK(!prep_meta.rail_reasons[0].empty());
+        CHECK(prep_meta.ordered_active.empty());
+
+        // 4. Write/POST/body/credential web calls stay strict 4-way mutating (is_web_read=false).
+        hm_armor_tool_call_t post_calls[4] = {
+            {nullptr, "http.post", R"({"url":"https://example.com/api","body":"x"})"},
+            {nullptr, "http_request",
+             R"({"url":"https://example.com/api","method":"POST"})"},
+            {nullptr, "web_fetch",
+             R"({"url":"https://example.com/api","headers":{"Authorization":"Bearer tok"}})"},
+            {nullptr, "http_request",
+             R"({"url":"https://example.com/api","options":{"method":"PUT","data":"a"}})"},
+        };
+        for (const auto &pc : post_calls) {
+            hm::consent::PreparedConsent p;
+            CHECK(hm::consent::prepare_consent_prompt(
+                      syn, "Call https://example.com/api.", &pc, 1, nullptr, 2048, false, nullptr,
+                      p, serr) == HM_ARMOR_OK);
+            CHECK(p.ordered_active.size() == 1);
+            CHECK(!p.ordered_active[0].is_web_read);
+            CHECK(p.ordered_active[0].choice_arity == 4);
+            CHECK(p.ordered_active[0].decision_class() == HM_ARMOR_TOOL_NETWORK_EGRESS);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -996,6 +1119,7 @@ int main() {
     test_choice_scoring_and_conjunctive_consent_policy();
     test_fair_mutex_atomic_cancellation_and_timeout();
     test_bridge_abi_and_preflight_entry();
+    test_web_read_and_url_low_friction();
     std::printf("armor_c2_unit: ok\n");
     return 0;
 }

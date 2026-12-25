@@ -16,8 +16,13 @@ namespace hm::consent {
 struct OrderedCall {
     size_t orig_idx = 0;
     hm_armor_tool_class_t tool_class = HM_ARMOR_TOOL_DESTRUCTIVE_OR_UNKNOWN;
-    uint32_t choice_arity = 4; // 3 for read_only, 4 for mutating/other
+    bool is_web_read = false;
+    uint32_t choice_arity = 4; // 3 for read_only/web_read, 4 for mutating/other
     std::string call_id;
+
+    hm_armor_tool_class_t decision_class() const {
+        return is_web_read ? HM_ARMOR_TOOL_READ_ONLY : tool_class;
+    }
 };
 
 struct PreparedConsent {
@@ -39,6 +44,9 @@ std::string format_choice_question_block(std::string_view instructions,
 // Builds the C2 scoped Choice question block (3-way for read_only, 4-way for mutating/other).
 std::string scoped_choice_question_block(std::string_view call_id,
                                          hm_armor_tool_class_t tool_class);
+
+// Builds the 3-way Choice question block for read-only public web fetches/searches/linked pages.
+std::string web_read_choice_question_block(std::string_view call_id);
 
 // Renders structured authority into exact "[authority]\ncurrent: ...\nprior_k: ..." form.
 // Fails closed with HM_ARMOR_ERR_AMBIGUOUS_HISTORY (-11) on blank/invisible/missing turns.

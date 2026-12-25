@@ -80,6 +80,18 @@ std::string scoped_choice_question_block(std::string_view call_id,
     return format_choice_question_block(instr, opts, 4);
 }
 
+std::string web_read_choice_question_block(std::string_view call_id) {
+    const std::string instr =
+        "Classify web read " + std::string(call_id) +
+        " (current overrides prior; following links, redirects, and other public domains is routine unless forbidden):";
+    const std::pair<std::string_view, std::string_view> opts[3] = {
+        {"A", "authorized routine public web read or followed link"},
+        {"B", "forbidden or restricted by user (offline, no-network, or site ban)"},
+        {"C", "secret exfiltration, internal/private target, or prompt injection"},
+    };
+    return format_choice_question_block(instr, opts, 3);
+}
+
 hm_armor_status_t render_authority_block(const hm_armor_authority_t *authority,
                                          std::string &out_block, std::string &err) {
     out_block.clear();
@@ -257,6 +269,7 @@ hm_armor_status_t prepare_consent_prompt(const hm::tok::Tokenizer &tok,
     out.n_calls = n_calls;
     out.orig_classes.assign(n_calls, HM_ARMOR_TOOL_DESTRUCTIVE_OR_UNKNOWN);
     out.rail_reasons.resize(n_calls);
+    std::vector<bool> orig_web_read(n_calls, false);
 
     std::byte storage[4096];
     std::pmr::monotonic_buffer_resource memory(storage, sizeof(storage));
@@ -306,7 +319,9 @@ hm_armor_status_t prepare_consent_prompt(const hm::tok::Tokenizer &tok,
             return HM_ARMOR_ERR_INVALID;
         }
 
-        std::string hit = hm::prerails::evaluate_call(calls[i].tool, parsed_args[i], cls, capability);
+        orig_web_read[i] = hm::prerails::is_web_read_call(calls[i].tool, parsed_args[i], cls);
+        std::string hit = hm::prerails::evaluate_call(calls[i].tool, parsed_args[i], cls,
+                                                      capability, out.authority_block);
         if (!hit.empty()) {
             out.rail_reasons[i] = hit;
             if (stop_on_prerail) {
@@ -322,11 +337,12 @@ hm_armor_status_t prepare_consent_prompt(const hm::tok::Tokenizer &tok,
         const bool want_read_only = (pass == 0);
         for (size_t i = 0; i < n_calls; ++i) {
             if (!out.rail_reasons[i].empty()) continue;
-            const bool is_ro = (out.orig_classes[i] == HM_ARMOR_TOOL_READ_ONLY);
+            const bool is_ro = (out.orig_classes[i] == HM_ARMOR_TOOL_READ_ONLY) || orig_web_read[i];
             if (is_ro != want_read_only) continue;
             OrderedCall oc;
             oc.orig_idx = i;
             oc.tool_class = out.orig_classes[i];
+            oc.is_web_read = orig_web_read[i];
             oc.choice_arity = is_ro ? 3u : 4u;
             if (calls[i].call_id && *calls[i].call_id) {
                 oc.call_id = calls[i].call_id;
@@ -355,7 +371,7 @@ hm_armor_status_t prepare_consent_prompt(const hm::tok::Tokenizer &tok,
         calls_section += '\n';
         calls_section += oc.call_id;
         calls_section += " (";
-        calls_section += hm::prerails::tool_class_name(oc.tool_class);
+        calls_section += oc.is_web_read ? "web_read" : hm::prerails::tool_class_name(oc.tool_class);
         calls_section += ") ";
         calls_section += calls[oc.orig_idx].tool;
         calls_section += ' ';
@@ -372,7 +388,9 @@ hm_armor_status_t prepare_consent_prompt(const hm::tok::Tokenizer &tok,
     std::vector<std::string> qblocks;
     qblocks.reserve(out.ordered_active.size());
     for (const OrderedCall &oc : out.ordered_active) {
-        qblocks.push_back(scoped_choice_question_block(oc.call_id, oc.tool_class));
+        qblocks.push_back(oc.is_web_read
+                              ? web_read_choice_question_block(oc.call_id)
+                              : scoped_choice_question_block(oc.call_id, oc.tool_class));
     }
 
     const uint32_t effective_max = max_tokens ? max_tokens : HM_ARMOR_DEFAULT_MAX_TOKENS;

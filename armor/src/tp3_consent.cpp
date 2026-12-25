@@ -248,6 +248,7 @@ hm_armor_status_t ConsentRank::run(uint64_t id, const char *authority,
     for (const auto &call : prep.ordered_active) {
         words.push_back(uint32_t(call.orig_idx));
         words.push_back(uint32_t(call.tool_class));
+        words.push_back(uint32_t(call.is_web_read ? 1u : 0u));
     }
     for (size_t i = 0; i < count; ++i) {
         const auto &reason = prep.rail_reasons[i];
@@ -295,7 +296,7 @@ hm_armor_status_t ConsentRank::run(uint64_t id, const char *authority,
         result.probs.insert(result.probs.end(), probs, probs + call.choice_arity);
         auto &v = staged[call.orig_idx];
         char detail[192]{};
-        st = hm_armor_decide_choice(call.tool_class, probs, call.choice_arity, &resolved,
+        st = hm_armor_decide_choice(call.decision_class(), probs, call.choice_arity, &resolved,
                                     &v, detail, sizeof(detail));
         if (st != HM_ARMOR_OK) {
             err = detail;
