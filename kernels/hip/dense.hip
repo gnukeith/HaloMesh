@@ -112,10 +112,10 @@ __global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, 
     if constexpr (Cached) k = cached_k;
     float acc[M][4]{};
     constexpr bool zip = std::is_same_v<W, hm_zip3>;
-    constexpr bool shuffle_zip = zip && M == 16 && Policy == bench::Load::normal;
+    constexpr bool shuffle_zip = false;
     // A raw single row has little arithmetic to hide a second load.
-    // Larger HMZ3 batches already keep up to 64 FP32 accumulators live.
-    constexpr bool pipeline = zip ? M <= 8 : M > 1;
+    // Pipeline HMZ3 through M=16 so 9..16 verify batches overlap global loads.
+    constexpr bool pipeline = zip ? M <= 16 : M > 1;
     // Keep two 256-element ZIP3 strips in flight for solo and small-batch decode.
     constexpr bool pipeline2 = zip && M <= 6;
     auto fetch = [&](unsigned group) {
@@ -190,22 +190,19 @@ inline bool matrix(hm_zip3 w) {
 template <class W, class Run>
 hm_status_t dispatch_dense(unsigned m, Run run) {
     if (m == 1) return run.template operator()<1>();
-    // Keep the GEMV reduction tree, but remove the runtime row checks
-    // and their scheduling fences from every raw K step.
+    // Keep the GEMV reduction tree, and remove runtime row checks and
+    // their scheduling fences from every K step for both raw and HMZ3.
     if (m <= 8) return dispatch_rows(m, run);
-    if constexpr (std::is_pointer_v<W>) {
-        switch (m) {
-        case 9: return run.template operator()<9>();
-        case 10: return run.template operator()<10>();
-        case 11: return run.template operator()<11>();
-        case 12: return run.template operator()<12>();
-        case 13: return run.template operator()<13>();
-        case 14: return run.template operator()<14>();
-        case 15: return run.template operator()<15>();
-        default: return run.template operator()<16>();
-        }
-    } else
-        return m <= 12 ? run.template operator()<12>() : run.template operator()<16>();
+    switch (m) {
+    case 9: return run.template operator()<9>();
+    case 10: return run.template operator()<10>();
+    case 11: return run.template operator()<11>();
+    case 12: return run.template operator()<12>();
+    case 13: return run.template operator()<13>();
+    case 14: return run.template operator()<14>();
+    case 15: return run.template operator()<15>();
+    default: return run.template operator()<16>();
+    }
 }
 
 template <bench::Load Policy, bool AllowCached = true, class W, class Y>
@@ -231,9 +228,9 @@ hm_status_t rows_with_load(hm_context c, const hm_bf16 *x, W w, Y *y, unsigned m
     // M=1 output needs a full workgroup per column to spread across the CUs.
     unsigned waves = !ids && m == 1 && n <= 512 && k >= 2048 ? 1 : 4;
     auto run = [&]<unsigned M>() {
-        constexpr bool exact = M <= 8 || std::is_pointer_v<W>;
-        dense_rows<M, W, Y, false, exact, Policy><<<(n + waves - 1) / waves, 32 * waves, 0, stream(c)>>>(
-            x, w, y, m, n, k, ids, total, c.device_error);
+        dense_rows<M, W, Y, false, true, Policy>
+            <<<(n + waves - 1) / waves, 32 * waves, 0, stream(c)>>>(
+                x, w, y, m, n, k, ids, total, c.device_error);
         return launched();
     };
     return dispatch_dense<W>(m, run);
@@ -248,7 +245,7 @@ hm_status_t launch_rows(hm_context c, const hm_bf16 *x, W w, Y *y, unsigned m, u
         // use the 64-bit streaming load. Keep reusable metadata cached.
         if (!aligned(w.sign_mantissa, 8) || (m == 16 && n <= 512 && k >= 4096))
             return rows_with_load<normal>(c, x, w, y, m, n, k, ids, total);
-        if (m <= 8 || n < 2048 || k < 2048)
+        if (m <= 16 || n < 2048 || k < 2048)
             return rows_with_load<sm_nt>(c, x, w, y, m, n, k, ids, total);
     } else if (m == 16 && n > 512 && n <= 2048 && k >= 4096 && uint64_t(n) * k <= UINT32_MAX / 2) {
         return rows_with_load<slc>(c, x, w, y, m, n, k, ids, total);
@@ -646,9 +643,7 @@ static hm_status_t launch_prefill(hm_context c, const hm_bf16 *x, W w, Y *y,
     } else if (k % 32)
         return HM_INVALID_ARGUMENT;
     if (m <= 16 && n <= INT32_MAX / 32 && !(k % 32)) return launch_rows(c, x, w, y, m, n, k);
-    if constexpr (std::is_pointer_v<W>) {
-        // Persistent tiles use the K32 non-wide schedule, which beats non-persistent
-        // raw BF16 by 23-27% but drops HMZ3's cooperative Wide=true unpack at M=2048.
+    if constexpr (std::is_pointer_v<W> || (std::is_same_v<W, hm_zip3> && std::is_same_v<Y, float>)) {
         if (unsigned cols = persistent ? hm::persistent_cols(m, n, k, HM_TARGET_WGPS) : 0) {
             auto run = [&]<unsigned Cols>() {
                 constexpr unsigned limit = (Cols == 128 ? 4 : 5) * HM_TARGET_WGPS;

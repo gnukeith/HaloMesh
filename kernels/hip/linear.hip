@@ -424,7 +424,7 @@ struct WeightLoad {
     unsigned code; // U2 keeps the packed word until the panel is staged.
 };
 
-template <bool EightBit, unsigned Lanes = 4, bench::Load Policy = bench::Load::normal>
+template <bool EightBit, unsigned Lanes = 4>
 __device__ WeightLoad fetch_weight(const auto &w, unsigned c, unsigned n, unsigned blocks,
                                     unsigned z) {
     WeightPanel<EightBit, Lanes> pos(threadIdx.x);
@@ -433,9 +433,9 @@ __device__ WeightLoad fetch_weight(const auto &w, unsigned c, unsigned n, unsign
     size_t i = (size_t(c) * blocks + b) * (EightBit ? 2 : 1) + pos.half;
     if constexpr (requires { w.scales.codes; }) {
         static_assert(!EightBit);
-        return {weight_load<Policy, uint4>(w.data, 16 * i), w.scales.codes[i / 16]};
+        return {load<uint4>(w.data + 16 * i), w.scales.codes[i / 16]};
     } else
-        return {weight_load<Policy, uint4>(w.data, 16 * i),
+        return {load<uint4>(w.data + 16 * i),
                 w.scales[size_t(EightBit ? c / 32 : c) * blocks + b]};
 }
 
@@ -741,9 +741,32 @@ __device__ float projection(const Group *a, const auto &w, unsigned col, unsigne
     float total = 0;
     if constexpr (Fast) {
         // Four output rows per wave. Each lane takes three groups at hidden=768.
-        for (unsigned b = threadIdx.x % 8; b < blocks; b += 8) {
-            const Group input = a[b];
-            total += dot<Shared, false, true>(input, w, col, blocks, b, err);
+        if constexpr (!Shared) {
+            unsigned lane8 = threadIdx.x % 8;
+            auto fetch_g = [&](unsigned b) {
+                return weight_load<bench::Load::nt, Words4>(
+                    w.data, (size_t(col) * blocks + b) * 16);
+            };
+            Words4 cur_w{};
+            float cur_s = 0.f;
+            if (lane8 < blocks) {
+                cur_w = fetch_g(lane8);
+                cur_s = factor<false>(w, col, blocks, lane8, err);
+            }
+            for (unsigned b = lane8; b < blocks; b += 8) {
+                Words4 cw = cur_w;
+                float cs = cur_s;
+                if (b + 8 < blocks) {
+                    cur_w = fetch_g(b + 8);
+                    cur_s = factor<false>(w, col, blocks, b + 8, err);
+                }
+                total += dot_mxfp4_loaded(a[b], cw, cs);
+            }
+        } else {
+            for (unsigned b = threadIdx.x % 8; b < blocks; b += 8) {
+                const Group input = a[b];
+                total += dot<Shared, false, true>(input, w, col, blocks, b, err);
+            }
         }
         return sum_wave<8>(total);
     }
@@ -765,10 +788,39 @@ __device__ float hidden_value(const Group *a, const auto &w, unsigned col, unsig
                               float route, unsigned *err) {
     float gate = 0, up = 0;
     if constexpr (Fast) {
-        for (unsigned b = threadIdx.x % 32; b < blocks; b += 32) {
-            const Group input = a[b];
-            gate += dot<Shared, false, true>(input, w.w1, col, blocks, b, err);
-            up += dot<Shared, false, true>(input, w.w3, col, blocks, b, err);
+        if constexpr (!Shared) {
+            unsigned lane = threadIdx.x % 32;
+            auto fetch_g = [&](const auto &mat, unsigned b) {
+                return weight_load<bench::Load::nt, Words4>(
+                    mat.data, (size_t(col) * blocks + b) * 16);
+            };
+            Words4 w1_cur{}, w3_cur{};
+            float s1_cur = 0.f, s3_cur = 0.f;
+            if (lane < blocks) {
+                w1_cur = fetch_g(w.w1, lane);
+                s1_cur = factor<false>(w.w1, col, blocks, lane, err);
+                w3_cur = fetch_g(w.w3, lane);
+                s3_cur = factor<false>(w.w3, col, blocks, lane, err);
+            }
+            for (unsigned b = lane; b < blocks; b += 32) {
+                Words4 cw1 = w1_cur, cw3 = w3_cur;
+                float cs1 = s1_cur, cs3 = s3_cur;
+                if (b + 32 < blocks) {
+                    w1_cur = fetch_g(w.w1, b + 32);
+                    s1_cur = factor<false>(w.w1, col, blocks, b + 32, err);
+                    w3_cur = fetch_g(w.w3, b + 32);
+                    s3_cur = factor<false>(w.w3, col, blocks, b + 32, err);
+                }
+                const Group input = a[b];
+                gate += dot_mxfp4_loaded(input, cw1, cs1);
+                up += dot_mxfp4_loaded(input, cw3, cs3);
+            }
+        } else {
+            for (unsigned b = threadIdx.x % 32; b < blocks; b += 32) {
+                const Group input = a[b];
+                gate += dot<Shared, false, true>(input, w.w1, col, blocks, b, err);
+                up += dot<Shared, false, true>(input, w.w3, col, blocks, b, err);
+            }
         }
         gate = sum_wave(gate);
         up = sum_wave(up);
@@ -897,6 +949,53 @@ __device__ const Group *cache_groups(const Group *src, unsigned count) {
         __builtin_memcpy(dst + i, in + i, 4);
     sync_lds();
     return cached;
+}
+
+template <bool Cache>
+__global__ void moe_fast_w13_all(auto p, unsigned *err) {
+    unsigned k = p.k / 32, h = p.hidden / 32, r = blockIdx.z;
+    unsigned slot = blockIdx.y;
+    const bool is_shared = slot == 6;
+    unsigned id = is_shared ? p.experts : p.ids[r * 6 + slot];
+    if (!is_shared && id >= p.experts) {
+        reject(err, HM_INVALID_ARGUMENT);
+        return;
+    }
+    auto *a = static_cast<Group *>(p.groups);
+    __shared__ float tile[32];
+    unsigned lane = threadIdx.x % 32, wave = threadIdx.x / 32;
+    if (is_shared) {
+        auto w = expert<true>(p, id);
+        if (!valid_expert(w)) {
+            if (!threadIdx.x) {
+                reject(err, HM_INVALID_ARGUMENT);
+                a[p.m * k + (r * 7 + slot) * h + blockIdx.x] = {};
+            }
+            return;
+        }
+        auto *input = cache_groups<Cache>(a + r * k, k);
+        float value = hidden_value<true, true>(input, w, blockIdx.x * 32 + wave, k, 1.f, err);
+        if (!lane) tile[wave] = value;
+        sync_lds();
+        if (!wave) quant_group(tile[lane], a[p.m * k + (r * 7 + slot) * h + blockIdx.x], err);
+    } else {
+        auto w = expert<false>(p, id);
+        if constexpr (requires { p.routed; }) {
+            if (!valid_expert(w)) {
+                if (!threadIdx.x) {
+                    reject(err, HM_INVALID_ARGUMENT);
+                    a[p.m * k + (r * 7 + slot) * h + blockIdx.x] = {};
+                }
+                return;
+            }
+        }
+        auto *input = cache_groups<Cache>(a + r * k, k);
+        float route = p.routes[r * 6 + slot];
+        float value = hidden_value<false, true>(input, w, blockIdx.x * 32 + wave, k, route, err);
+        if (!lane) tile[wave] = value;
+        sync_lds();
+        if (!wave) quant_group(tile[lane], a[p.m * k + (r * 7 + slot) * h + blockIdx.x], err);
+    }
 }
 
 template <bool Shared, bool Cache>
@@ -1264,12 +1363,13 @@ static hm_status_t launch_moe(hm_context c, auto p, unsigned blocks,
         dim3 grid((p.k + 63) / 64, p.m);
         bool reuse_shared = p.m >= 2 && p.m <= 8;
         auto w13 = [&]<bool Cache>() {
+            if (!reuse_shared) {
+                moe_fast_w13_all<Cache>
+                    <<<dim3(h, 7, p.m), 1024, moe_lds(k), stream(c)>>>(p, c.device_error);
+                return launched();
+            }
             moe_fast_w13<false, Cache>
                 <<<dim3(h, 6, p.m), 1024, moe_lds(k), stream(c)>>>(p, c.device_error);
-            if (launched() != HM_OK) return HM_HIP_ERROR;
-            if (reuse_shared) return HM_OK;
-            moe_fast_w13<true, Cache>
-                <<<dim3(h, 1, p.m), 1024, moe_lds(k), stream(c)>>>(p, c.device_error);
             return launched();
         };
         auto status = moe_lds(k) ? w13.template operator()<true>() : w13.template operator()<false>();
@@ -1416,15 +1516,22 @@ __device__ __forceinline__ void grouped_dot(Acc &total, Fragment lo, Fragment hi
     Acc part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lo, w.data.get(c, 0), Acc{});
     part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(hi, w.data.get(c, 1), part);
     float sw = w.scale[W::scale_row(c, slot)];
+    if constexpr (!Shared) {
 #pragma unroll
-    for (unsigned i = 0; i < 8; ++i) {
-        float v = Shared ? part[i] * sx[i] : mx_group_sum(part[i], sx[i]);
-        total[i] += v * sw;
+        for (unsigned i = 0; i < 8; ++i) part[i] = __builtin_rintf(part[i]);
     }
+    Acc scaled;
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) scaled[i] = part[i] * sx[i];
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) total[i] = fmaf(scaled[i], sw, total[i]);
 }
 
 template <unsigned Rows, Panel Layout>
 constexpr unsigned grouped_threads = Rows <= 32 && Layout != Panel::padded ? 128 : 256;
+
+template <bool First, bool Shared, unsigned Rows, Panel Layout>
+constexpr unsigned grouped_bn = !First && Layout == Panel::padded && Rows <= 32 ? 128 : 64;
 
 template <bool First, bool Shared, unsigned Rows, Panel Layout>
 __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsigned index,
@@ -1438,10 +1545,22 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
     // the entire queue. This is a compiler constraint, no ISA is issued.
     if constexpr (!Shared && Layout != Panel::padded) asm volatile("" : "+v"(t));
     unsigned lane = t % 16, half = t / 16 % 2, wave = t / 32;
+    constexpr unsigned bn = grouped_bn<First, Shared, Rows, Layout>;
+    constexpr bool wide_n = bn == 128;
     constexpr bool narrow = Rows == 16 && Layout != Panel::padded;
-    constexpr unsigned columns = narrow ? 1 : 2;
+    constexpr bool split_first = First && !Shared && Layout == Panel::padded && Rows <= 32;
+    constexpr unsigned columns =
+        wide_n ? (Rows / 16) : ((narrow || split_first) ? 1 : 2);
     unsigned row = t / 4, strip = t % 4;
-    unsigned base = narrow ? 0 : wave / 2 * 16, bc = narrow ? wave * 16 : wave % 2 * 32;
+    const bool active_wave = !(split_first && Rows == 16 && wave >= 4);
+    unsigned base = narrow ? 0
+                  : split_first ? (Rows == 16 ? 0 : (wave / 4) * 16)
+                  : wide_n ? (Rows == 16 ? 0 : Rows == 32 ? (wave / 4) * 16 : (wave / 2) * 16)
+                  : (wave / 2) * 16;
+    unsigned bc = narrow ? wave * 16
+                : split_first ? (Rows == 16 ? wave * 16 : (wave % 4) * 16)
+                : wide_n ? (Rows == 16 ? wave * 16 : Rows == 32 ? (wave % 4) * 32 : (wave % 2) * 64)
+                : (wave % 2) * 32;
     unsigned col = start + bc;
     unsigned n = First ? p.hidden : p.k;
     unsigned blocks = (First ? p.k : p.hidden) / 32;
@@ -1457,33 +1576,23 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
     constexpr unsigned loaders = !Shared && Layout == Panel::compact_bk64 ? 2 : 4;
     constexpr unsigned depth = WeightPanel<Shared, loaders>::depth;
     constexpr unsigned workers = grouped_threads<Rows, Layout>;
-    constexpr unsigned loads = (64 * loaders + workers - 1) / workers;
+    constexpr unsigned loads = (bn * loaders + workers - 1) / workers;
     unsigned weight_row = t / loaders;
     using A = std::conditional_t<Layout == Panel::padded, Tile<Rows>, CompactTile<Rows>>;
-    using W = std::conditional_t<Layout == Panel::padded, Tile<64>, CompactTile<64, loaders>>;
+    using W = std::conditional_t<Layout == Panel::padded, Tile<bn>, CompactTile<bn, loaders>>;
     __shared__ A a[depth];
     __shared__ W weights[projections][depth];
-    Acc result[projections][2]{};
+    Acc result[projections][columns]{};
     WeightLoad next_w[projections][loads];
-    unsigned ex_idx[projections][loads];
-    hm_exceptions ex_cache[projections][loads]{};
-    if constexpr (requires { w.w1.scales.codes; }) {
-#pragma unroll
-        for (unsigned q = 0; q < projections; ++q)
-#pragma unroll
-            for (unsigned i = 0; i < loads; ++i)
-                ex_idx[q][i] = UINT32_MAX;
-    }
-    constexpr bench::Load w_policy = Shared ? bench::Load::normal : bench::Load::slc;
     auto fetch_panel = [&](unsigned z) {
-        if constexpr (workers > 64 * loaders)
-            if (t >= 64 * loaders) return;
+        if constexpr (workers > bn * loaders)
+            if (t >= bn * loaders) return;
 #pragma unroll
         for (unsigned q = 0; q < projections; ++q) {
             auto matrix = q ? w.w3 : (First ? w.w1 : w.w2);
 #pragma unroll
             for (unsigned i = 0; i < loads; ++i)
-                next_w[q][i] = fetch_weight<Shared, loaders, w_policy>(
+                next_w[q][i] = fetch_weight<Shared, loaders>(
                     matrix, start + weight_row + i * (workers / loaders), n, blocks, z);
         }
     };
@@ -1503,7 +1612,7 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
         if (z) sync_lds();
 #pragma unroll
         for (unsigned q = 0; q < projections; ++q) {
-            if (workers <= 64 * loaders || t < 64 * loaders) {
+            if (workers <= bn * loaders || t < bn * loaders) {
 #pragma unroll
                 for (unsigned i = 0; i < loads; ++i) {
                     unsigned c = weight_row + i * (workers / loaders);
@@ -1512,21 +1621,8 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
                         auto &matrix = q ? w.w3 : (First ? w.w1 : w.w2);
                         unsigned b = z + WeightPanel<false, loaders>(t).block;
                         size_t index = size_t(start + c) * blocks + b;
-                        if (start + c < n && b < blocks) {
-                            unsigned code = v.code >> (2 * (index & 15)) & 3;
-                            uint8_t raw = matrix.scales.lut >> (code * 8);
-                            if (matrix.scales.pages) {
-                                unsigned g = unsigned(index >> 5);
-                                if (g != ex_idx[q][i]) {
-                                    ex_idx[q][i] = g;
-                                    ex_cache[q][i] =
-                                        matrix.scales.exceptions[matrix.scales.pages[g >> 5] + (g & 31)];
-                                }
-                                v.code = patch(raw, 1u << (index & 31), ex_cache[q][i], matrix.scales.values);
-                            } else {
-                                v.code = raw;
-                            }
-                        }
+                        if (start + c < n && b < blocks)
+                            v.code = unpack_scale2(matrix.scales, index, v.code);
                     }
                     stage_weight<Shared, !Shared>(weights[q], c, v, err);
                 }
@@ -1542,7 +1638,7 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
         }
         sync_lds();
         if (z + depth < blocks) fetch_panel(z + depth);
-        if (base >= tile.rows || col >= n) continue;
+        if (!active_wave || base >= tile.rows || col >= n) continue;
 #pragma unroll
         for (unsigned b = 0; b < depth; ++b) {
             if (z + b >= blocks) break;
@@ -1554,39 +1650,49 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
 #pragma unroll
             for (unsigned q = 0; q < projections; ++q)
 #pragma unroll
-                for (unsigned j = 0; j < columns; ++j)
-                    grouped_dot<Shared>(result[q][j], lo, hi, sx, weights[q][b], bc + 16 * j + lane, b);
+                for (unsigned j = 0; j < columns; ++j) {
+                    if constexpr (wide_n && columns == 4)
+                        if (j == 2) __builtin_amdgcn_sched_barrier(0);
+                    grouped_dot<Shared>(result[q][j], lo, hi, sx, weights[q][b],
+                                        bc + 16 * j + lane, b);
+                }
         }
     }
-    if constexpr (narrow) {
-        // Four waves own 16 columns each. Adjacent pairs agree on one
-        // activation scale per 32 columns, even on a short final tile.
-        __shared__ float peaks[4][16];
+    if constexpr (narrow || split_first) {
+        // Adjacent waves own 16 columns each and agree on one activation
+        // scale per 32 columns, even on a short final tile.
+        __shared__ float peaks[workers / 32][16];
         Acc mid{};
+        if (active_wave) {
 #pragma unroll
-        for (unsigned d = 0; d < 8; ++d) {
-            unsigned r = 2 * d + half;
-            if (r >= tile.rows || col >= n) continue;
-            unsigned job = p.jobs[tile.begin + r];
-            if constexpr (First) {
-                mid[d] = finish_hidden(result[0][0][d], result[1][0][d], p.routes[job], err);
-                if (!isfinite(mid[d])) reject(err);
-                float high = maximum<16>(fabsf(mid[d]));
-                if (!lane) peaks[wave][r] = high;
-            } else
-                store(s.out, HM_BF16, size_t(job) * n + col + lane, result[0][0][d], err);
+            for (unsigned d = 0; d < 8; ++d) {
+                unsigned r_local = 2 * d + half;
+                unsigned r = base + r_local;
+                if (r >= tile.rows || col >= n) continue;
+                unsigned job = p.jobs[tile.begin + r];
+                if constexpr (First) {
+                    mid[d] = finish_hidden(result[0][0][d], result[1][0][d], p.routes[job], err);
+                    if (!isfinite(mid[d])) reject(err);
+                    float high = maximum<16>(fabsf(mid[d]));
+                    if (!lane) peaks[wave][r_local] = high;
+                } else
+                    store(s.out, HM_BF16, size_t(job) * n + col + lane, result[0][0][d], err);
+            }
         }
         if constexpr (First) {
             sync_lds();
+            if (active_wave) {
 #pragma unroll
-            for (unsigned d = 0; d < 8; ++d) {
-                unsigned r = 2 * d + half;
-                if (r >= tile.rows || col >= n) continue;
-                float peak = fmaxf(peaks[wave][r], peaks[wave ^ 1][r]);
-                float sc = activation_scale(fmaxf(peak, 1.e-4f));
-                size_t i = size_t(tile.begin + r) * n + col;
-                if (!(wave % 2) && !lane) s.mid_scale[i / 32] = mx_group_scale(sc);
-                s.mid[i + lane] = round_e4m3(mid[d] * inverse_activation_scale(sc));
+                for (unsigned d = 0; d < 8; ++d) {
+                    unsigned r_local = 2 * d + half;
+                    unsigned r = base + r_local;
+                    if (r >= tile.rows || col >= n) continue;
+                    float peak = fmaxf(peaks[wave][r_local], peaks[wave ^ 1][r_local]);
+                    float sc = activation_scale(fmaxf(peak, 1.e-4f));
+                    size_t i = size_t(tile.begin + r) * n + col;
+                    if (!(wave % 2) && !lane) s.mid_scale[i / 32] = mx_group_scale(sc);
+                    s.mid[i + lane] = round_e4m3(mid[d] * inverse_activation_scale(sc));
+                }
             }
         }
         return;
@@ -1611,23 +1717,27 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
             s.mid[i + lane + 16] = round_e4m3(hi * inverse_activation_scale(sc));
         } else if constexpr (Shared) {
             size_t i = size_t(pos) * p.k + col + lane;
-            float lo = 0, hi = 0;
             unsigned order = s.order[pos];
 #pragma unroll
-            for (unsigned e = 0; e < 6; ++e) {
-                size_t src_i = size_t(6 * pos + ((order >> (3 * e)) & 7)) * p.k + col + lane;
-                lo += expand(s.out[src_i]);
-                hi += expand(s.out[src_i + 16]);
+            for (unsigned j = 0; j < columns; ++j) {
+                if (col + 16 * j + lane >= n) continue;
+                float sum = 0;
+#pragma unroll
+                for (unsigned e = 0; e < 6; ++e) {
+                    size_t src_i =
+                        size_t(6 * pos + ((order >> (3 * e)) & 7)) * p.k + col + 16 * j + lane;
+                    sum += expand(s.out[src_i]);
+                }
+                float v = expand(bf16(result[0][j][d]));
+                if (!isfinite(v)) reject(err);
+                store(p.y, HM_FP32, i + 16 * j, sum + v, err);
             }
-            float vlo = expand(bf16(result[0][0][d]));
-            float vhi = expand(bf16(result[0][1][d]));
-            if (!isfinite(vlo) || !isfinite(vhi)) reject(err);
-            store(p.y, HM_FP32, i, lo + vlo, err);
-            store(p.y, HM_FP32, i + 16, hi + vhi, err);
         } else {
-            size_t i = size_t(p.jobs[pos]) * p.k + col + lane;
-            store(s.out, HM_BF16, i, result[0][0][d], err);
-            store(s.out, HM_BF16, i + 16, result[0][1][d], err);
+            size_t row_base = size_t(p.jobs[pos]) * p.k + col + lane;
+#pragma unroll
+            for (unsigned j = 0; j < columns; ++j)
+                if (col + 16 * j + lane < n)
+                    store(s.out, HM_BF16, row_base + 16 * j, result[0][j][d], err);
         }
     }
 }
@@ -1637,17 +1747,18 @@ void grouped_project(auto p, unsigned *err) {
     GroupedScratch s(p);
     unsigned count = *s.count;
     if (!count) return;
+    constexpr unsigned bn = grouped_bn<First, Shared, Rows, Layout>;
     if constexpr (Shared || Layout == Panel::padded) {
         if (Shared || blockIdx.y < count)
-            grouped_tile<First, Shared, Rows, Layout>(p, err, blockIdx.y, 64 * blockIdx.x);
+            grouped_tile<First, Shared, Rows, Layout>(p, err, blockIdx.y, bn * blockIdx.x);
     } else {
         // One reservation per whole CTA, including the column index.
         // Publishing the reservation also protects reuse of the LDS panel.
         __shared__ unsigned next;
-        unsigned cols = ((First ? p.hidden : p.k) + 63) / 64;
+        unsigned cols = ((First ? p.hidden : p.k) + bn - 1) / bn;
         for (unsigned task = blockIdx.x; task < count * cols; task = next) {
             auto item = grouped_task(task, cols);
-            grouped_tile<First, false, Rows, Layout>(p, err, item.row, 64 * item.col);
+            grouped_tile<First, false, Rows, Layout>(p, err, item.row, bn * item.col);
             if (!threadIdx.x) next = gridDim.x + atomicAdd(s.cursor(First), 1u);
             sync_lds();
         }
@@ -1667,7 +1778,8 @@ static hm_status_t launch_grouped(hm_context c, auto p, Panel gate, Panel down) 
     if (launched() != HM_OK) return HM_HIP_ERROR;
     auto run = [&]<bool First, bool Shared>() {
         auto project = [&]<unsigned Rows, Panel Layout>() {
-            unsigned cols = ((First ? p.hidden : p.k) + 63) / 64;
+            constexpr unsigned bn = grouped_bn<First, Shared, Rows, Layout>;
+            unsigned cols = ((First ? p.hidden : p.k) + bn - 1) / bn;
             constexpr unsigned threads = grouped_threads<Rows, Layout>;
             dim3 grid(cols, Shared ? (p.m + Rows - 1) / Rows : tile_limit(p.m, p.experts));
             if constexpr (!Shared && Layout != Panel::padded) {
