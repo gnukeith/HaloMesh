@@ -53,9 +53,6 @@ __device__ Eight weights8(hm_zip3 w, size_t i, ZipLoad v) {
     ZipBlock p{quad_word<0>(v.word), quad_word<1>(v.word), quad_word<2>(v.word), quad_word<3>(v.word)};
     return __builtin_bit_cast(Eight, unzip8(w, p, i, v.sm));
 }
-__device__ Eight weights8(hm_zip3 w, size_t i) {
-    return weights8(w, i, fetch8(w, i));
-}
 
 // Mode A uses the same four FMA chains as a materialized matrix. Rotate
 // the sums so only one merged column needs to be live at a time.
@@ -119,6 +116,8 @@ __global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, 
     // A raw single row has little arithmetic to hide a second load.
     // Larger HMZ3 batches already keep up to 64 FP32 accumulators live.
     constexpr bool pipeline = zip ? M <= 8 : M > 1;
+    // Keep two 256-element ZIP3 strips in flight for solo and small-batch decode.
+    constexpr bool pipeline2 = zip && M <= 6;
     auto fetch = [&](unsigned group) {
         size_t i = size_t(row) * k + group * 8;
         if constexpr (Cached)
@@ -129,9 +128,15 @@ __global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, 
             return weight_load<Policy, Eight>(w, i * sizeof(hm_bf16));
     };
     auto next = pipeline && lane < k / 8 ? fetch(lane) : decltype(fetch(lane)){};
+    auto next2 = pipeline2 && lane + 32 < k / 8 ? fetch(lane + 32) : decltype(fetch(lane)){};
     for (unsigned group = lane; group < k / 8; group += 32) {
         Eight v;
-        if constexpr (pipeline) {
+        if constexpr (pipeline2) {
+            auto current = next;
+            next = next2;
+            if (group + 64 < k / 8) next2 = fetch(group + 64);
+            v = weights8(w, group * 8, current);
+        } else if constexpr (pipeline) {
             auto current = next;
             if (group + 32 < k / 8) next = fetch(group + 32);
             if constexpr (zip)
@@ -272,17 +277,36 @@ hm_status_t stream_dense(hm_context c, const hm_bf16 *x, W w, hm_bf16 *y, unsign
 
 // A wave owns a column of each matrix. Matching columns share the one
 // activation load per strip. Excess columns touch only the larger matrix.
-template <unsigned Rows>
+template <unsigned Rows, bench::Load Policy = bench::Load::normal>
 __global__ void dense_pair(const hm_bf16 *x, hm_zip3 a, hm_zip3 b, hm_bf16 *ya, hm_bf16 *yb,
                            unsigned m, unsigned na, unsigned nb, unsigned k, unsigned *err) {
     unsigned col = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (col >= na && col >= nb) return;
     float first[Rows][4]{}, second[Rows][4]{};
+    constexpr bool pipeline2 = Rows == 1;
+    auto fetch_a = [&](size_t j) { return col < na ? fetch8<Policy>(a, size_t(col) * k + j) : ZipLoad{}; };
+    auto fetch_b = [&](size_t j) { return col < nb ? fetch8<Policy>(b, size_t(col) * k + j) : ZipLoad{}; };
+    ZipLoad a0 = pipeline2 && lane * 8 < k ? fetch_a(lane * 8) : ZipLoad{};
+    ZipLoad b0 = pipeline2 && lane * 8 < k ? fetch_b(lane * 8) : ZipLoad{};
+    ZipLoad a1 = pipeline2 && lane * 8 + 256 < k ? fetch_a(lane * 8 + 256) : ZipLoad{};
+    ZipLoad b1 = pipeline2 && lane * 8 + 256 < k ? fetch_b(lane * 8 + 256) : ZipLoad{};
     for (size_t j = lane * 8; j < k; j += 256) {
         size_t offset = size_t(col) * k + j;
-        auto strip = [&](hm_zip3 w) { return weights8(w, offset); };
-        Eight wa = col < na ? strip(a) : Eight{};
-        Eight wb = col < nb ? strip(b) : Eight{};
+        Eight wa{}, wb{};
+        if constexpr (pipeline2) {
+            ZipLoad ca = a0, cb = b0;
+            a0 = a1;
+            b0 = b1;
+            if (j + 512 < k) {
+                a1 = fetch_a(j + 512);
+                b1 = fetch_b(j + 512);
+            }
+            if (col < na) wa = weights8(a, offset, ca);
+            if (col < nb) wb = weights8(b, offset, cb);
+        } else {
+            if (col < na) wa = weights8(a, offset, fetch_a(j));
+            if (col < nb) wb = weights8(b, offset, fetch_b(j));
+        }
 #pragma unroll
         for (unsigned r = 0; r < Rows; ++r) {
             if (r >= m) continue;
@@ -315,22 +339,29 @@ hm_status_t launch_pair(hm_context c, const hm_bf16 *x, W a, W b, hm_bf16 *ya, h
     if constexpr (std::is_pointer_v<W>)
         if (!aligned(a) || !aligned(b)) return HM_INVALID_ARGUMENT;
     auto run = [&]<unsigned Rows>() {
-        if constexpr (std::is_same_v<W, hm_zip3> && (Rows == 1 || Rows > 8)) {
-            unsigned grid = ((na > nb ? na : nb) + 3) / 4;
-            dense_pair<Rows><<<grid, 128, 0, stream(c)>>>(x, a, b, ya, yb, m, na, nb, k, c.device_error);
-        } else {
-            auto independent = [&]<bench::Load Policy>() {
-                dense_rows<Rows, W, hm_bf16, false, true, Policy>
-                    <<<(na + nb + 3) / 4, 128, 0, stream(c)>>>(
-                        x, a, ya, m, na, k, SecondProjection<W>{b, yb}, na + nb, c.device_error);
-            };
+        auto independent = [&]<bench::Load Policy>() {
+            dense_rows<Rows, W, hm_bf16, false, true, Policy>
+                <<<(na + nb + 3) / 4, 128, 0, stream(c)>>>(
+                    x, a, ya, m, na, k, SecondProjection<W>{b, yb}, na + nb, c.device_error);
+        };
+        if constexpr (std::is_same_v<W, hm_zip3>) {
+            if constexpr (Rows == 1 || Rows > 8) {
+                unsigned grid = ((na > nb ? na : nb) + 3) / 4;
+                if (aligned(a.sign_mantissa, 8) && aligned(b.sign_mantissa, 8))
+                    dense_pair<Rows, bench::Load::sm_nt>
+                        <<<grid, 128, 0, stream(c)>>>(x, a, b, ya, yb, m, na, nb, k, c.device_error);
+                else
+                    dense_pair<Rows, bench::Load::normal>
+                        <<<grid, 128, 0, stream(c)>>>(x, a, b, ya, yb, m, na, nb, k, c.device_error);
+                return launched();
+            }
             using enum bench::Load;
-            if constexpr (std::is_pointer_v<W>)
-                independent.template operator()<nt>();
-            else if (aligned(a.sign_mantissa, 8) && aligned(b.sign_mantissa, 8))
+            if (aligned(a.sign_mantissa, 8) && aligned(b.sign_mantissa, 8))
                 independent.template operator()<sm_nt>();
             else
                 independent.template operator()<normal>();
+        } else {
+            independent.template operator()<bench::Load::nt>();
         }
         return launched();
     };

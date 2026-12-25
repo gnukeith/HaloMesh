@@ -2117,6 +2117,8 @@ static void test_batched_spec() {
         seq[0].pending_draft_count = 0;
     }
     e.adaptive = true;
+    e.spec_max_active = kSpecSlots;
+    e.spec_multi_k = kMtpBlock;
     for (unsigned i = 0; i < 256; ++i) {
         seq[i].pending_draft_count = 5;
         seq[i].ema_accept = i%2 ? 3.f : 2.f;
@@ -3657,6 +3659,8 @@ static void test_draft_batch() {
         s.pending_q_probs.push_back(1);
         requests[i] = {&s,400+i};
     }
+    e.spec_max_active = kSpecSlots;
+    e.spec_multi_k = kMtpBlock;
     DraftBatch b;
     CHECK(plan_drafts(e,requests,16,b) == HM_ENGINE_OK);
     CHECK(b.size == 16 && b.rows == 80);
@@ -3693,16 +3697,16 @@ static void test_draft_batch() {
     CHECK(!seq[1].pending_draft_count && !seq[5].pending_draft_count);
     SeqState capped;
     for (unsigned i = 0; i < 16; ++i) capped.observe(2,2);
-    CHECK(capped.draft_cap(4,true) == 5);
+    CHECK(capped.draft_cap(4,true,kSpecSlots,kMtpBlock) == 5);
     capped.observe(2,1);
     capped.observe(2,1);
-    CHECK(capped.draft_cap(4,true) == 4);
+    CHECK(capped.draft_cap(4,true,kSpecSlots,kMtpBlock) == 4);
     seq[0].observe(3,3);
     seq[0].observe(3,3);
-    CHECK(seq[0].draft_cap(1,true) == kSpecMaxDrafts);
-    for (unsigned i = 2; i <= 256; ++i) CHECK(seq[0].draft_cap(i,true) == 5);
+    CHECK(seq[0].draft_cap(1,true,kSpecSlots,kMtpBlock) == kSpecMaxDrafts);
+    for (unsigned i = 2; i <= 256; ++i) CHECK(seq[0].draft_cap(i,true,kSpecSlots,kMtpBlock) == 5);
     for (int i = 0; i < 6; ++i) seq[0].observe(6,1);
-    CHECK(seq[0].draft_cap(8,true) == 2 && seq[0].draft_cap(4,true) == 2);
+    CHECK(seq[0].draft_cap(8,true,kSpecSlots,kMtpBlock) == 2 && seq[0].draft_cap(4,true,kSpecSlots,kMtpBlock) == 2);
     e.adaptive = false;
     CHECK(plan_drafts(e,requests,16,b) == HM_ENGINE_OK && b.slots[0].count == 5);
     seq[5].processed = 100;
@@ -3718,6 +3722,8 @@ static void test_draft_batch() {
 
 static void test_draft_budget() {
     Engine e;
+    e.spec_max_active = kSpecSlots;
+    e.spec_multi_k = kMtpBlock;
     std::vector<SeqState> seq(kSpecSlots);
     DraftRequest requests[kSpecSlots];
     for (unsigned i = 0; i < kSpecSlots; ++i) {
@@ -5791,6 +5797,50 @@ int main(int argc, char **argv) {
     test_dfly_groups();
     test_draft_batch();
     test_draft_budget();
+    {
+        Engine e;
+        CHECK(e.spec_max_active == 3 && e.spec_multi_k == 2);
+        std::vector<SeqState> seq(7);
+        DraftRequest req[7];
+        hm_step_batch_t batch{};
+        batch.abi_version = HM_ENGINE_ABI_VERSION;
+        batch.world_size = HM_ENGINE_WORLD_SIZE;
+        batch.step_id = 1;
+        batch.n_slots = batch.n_inline_tokens = 7;
+        for (unsigned i = 0; i < 7; ++i) {
+            seq[i].slot = int(i);
+            seq[i].seq_id = i+1;
+            seq[i].processed = 128;
+            seq[i].sp.flags = 1;
+            seq[i].sp.temperature = 0;
+            seq[i].ema_accept = 3.f;
+            req[i] = {&seq[i], 400+i};
+            e.seqs[i+1] = &seq[i];
+            auto &slot = batch.slots[i];
+            slot.seq_id = i+1;
+            slot.flags = 1;
+            slot.token_offset = i;
+            slot.token_count = 1;
+            batch.inline_tokens[i] = 400+i;
+        }
+        DraftBatch b;
+        CHECK(plan_drafts(e, {req, 1}, 1, b) == HM_ENGINE_OK && b.size == 1 && b.rows == 5);
+        CHECK(plan_drafts(e, {req, 2}, 2, b) == HM_ENGINE_OK && b.size == 2 && b.rows == 4);
+        CHECK(plan_drafts(e, {req, 3}, 3, b) == HM_ENGINE_OK && b.size == 3 && b.rows == 6);
+        CHECK(plan_drafts(e, {req, 4}, 4, b) == HM_ENGINE_OK && b.size == 0 && b.rows == 0);
+        CHECK(plan_drafts(e, {req, 7}, 7, b) == HM_ENGINE_OK && b.size == 0 && b.rows == 0);
+        for (unsigned i = 0; i < 7; ++i) {
+            seq[i].pending_draft_count = 5;
+            for (unsigned j = 0; j < 5; ++j) seq[i].pending_drafts[j] = 100+j;
+        }
+        StepPlan p;
+        CHECK(step_plan_build(e, batch, p) == HM_ENGINE_OK && !p.spec_verify && p.rows.size() == 7);
+        for (unsigned i = 0; i < 60; ++i) seq[6].history.append(i%20);
+        CHECK(plan_drafts(e, {req, 7}, 7, b) == HM_ENGINE_OK && b.size == 0 && b.rows == 0);
+        CHECK(seq[6].suffix_hit && seq[6].pending_draft_count == 16);
+        CHECK(step_plan_build(e, batch, p) == HM_ENGINE_OK && p.spec_verify && p.rows.size() == 23);
+        CHECK(p.slots[6].token_count == 17 && p.slots[0].token_count == 1);
+    }
     test_engram_worker();
     test_switches();
     test_dspark_options();

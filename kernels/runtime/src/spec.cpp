@@ -679,12 +679,13 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
             auto n = ngram_draft(s->history,s->pending_drafts,e.suffix_limit,e.suffix_min);
             if (n >= 6) {
                 s->pending_q_deterministic = s->suffix_hit = true;
-                s->pending_draft_count = std::min(n,remaining);
+                unsigned cap = s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k);
+                s->pending_draft_count = std::min({n,remaining,cap});
                 quotas[i] = DraftQuota(*s,s->pending_draft_count,e.adaptive);
                 continue;
             }
         }
-        unsigned k = std::min({remaining,s->draft_cap(active,e.adaptive),
+        unsigned k = std::min({remaining,s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k),
                                e.w.dfly ? kDflyRows-1 : e.dspark_k});
         if (!k || (e.w.dfly && s->processed+kDflyRows > HM_CONTEXT_MAX)) continue;
         quotas[i] = DraftQuota(*s,k,e.adaptive);

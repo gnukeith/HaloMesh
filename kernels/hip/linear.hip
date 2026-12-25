@@ -320,11 +320,11 @@ template <bool EightBit> __device__ inline Decoded decode(Inputs<EightBit> in, u
 // A wave holds the activation rows and 16 weight columns in registers.
 // Split K within one block so each group is decoded once, with no atomics
 // or global workspace. Both half-waves need identical WMMA fragments.
-template <bool EightBit, unsigned Waves, class X>
+template <bool EightBit, unsigned Waves, unsigned Bands, class X>
 __global__ void small_gemm(const X *x, hm_weights w, void *y, hm_dtype_t type, unsigned m,
                            unsigned n, unsigned blocks, uint32_t *err) {
     unsigned tx = threadIdx.x, wave = tx / 32, half = tx / 16 % 2, lane = tx % 16;
-    unsigned row = blockIdx.y * 16, col = blockIdx.x * 16 + lane;
+    unsigned row = blockIdx.y * (16 * Bands), col = blockIdx.x * 16 + lane;
     size_t group = blockIdx.z, groups = gridDim.z;
     if constexpr (EightBit) {
         if constexpr (std::is_same_v<X, uint8_t>)
@@ -333,24 +333,42 @@ __global__ void small_gemm(const X *x, hm_weights w, void *y, hm_dtype_t type, u
             x += group * blocks * 32;
         w = fp8_group(w, group, n, blocks);
     }
-    Acc total{};
+    Acc total[Bands]{};
     for (unsigned z = wave; z < blocks; z += Waves) {
-        auto d = decode(fetch<EightBit>(x, w, row + lane, col, half, m, n, blocks, z, groups), err);
-        Fragment ax = other_half(d.x), bw = other_half(d.w);
-        Acc part =
-            __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(half ? ax : d.x, half ? bw : d.w, Acc{});
-        part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(half ? d.x : ax, half ? d.w : bw, part);
+        auto in = fetch<EightBit>(x, w, row + lane, col, half, m, n, blocks, z, groups);
+        if (in.scale == 255) reject(err);
+        float sw = scale(in.scale);
+        Fragment weight = decode_weight<EightBit>(in.w, err);
+        Fragment bw = other_half(weight);
+#pragma unroll
+        for (unsigned b = 0; b < Bands; ++b) {
+            if (row + b * 16 >= m) break;
+            Fragment a = b ? fetch_activation(x, row + b * 16 + lane, half, m, blocks, z, groups)
+                           : in.x;
+            float high = peak<16>(a, err);
+            float sx = activation_scale(fmaxf(high, exchange<16>(high)));
+            float inv = inverse_activation_scale(sx);
+#pragma unroll
+            for (int i = 0; i < 16; i++) a[i] = round_e4m3(expand(a[i]) * inv);
+            Fragment ax = other_half(a);
+            Acc part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                half ? ax : a, half ? bw : weight, Acc{});
+            part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                half ? a : ax, half ? weight : bw, part);
+#pragma unroll
+            for (int i = 0; i < 8; i++)
+                total[b][i] += part[i] * wmma_scale(sx, half, i) * sw;
+        }
+    }
+    __shared__ float partial[8 * Bands][Waves][32];
+#pragma unroll
+    for (unsigned b = 0; b < Bands; ++b)
 #pragma unroll
         for (int i = 0; i < 8; i++)
-            total[i] += part[i] * wmma_scale(d.sx, half, i) * d.sw;
-    }
-    __shared__ float partial[8][Waves][32];
-#pragma unroll
-    for (int i = 0; i < 8; i++)
-        partial[i][wave][tx % 32] = total[i];
+            partial[b * 8 + i][wave][tx % 32] = total[b][i];
     sync_lds();
-    // Spread the final 256 sums and stores over the whole block.
-    for (unsigned i = wave; i < 8; i += Waves) {
+    // Spread the final sums and stores over the whole block.
+    for (unsigned i = wave; i < 8 * Bands; i += Waves) {
         unsigned r = row + i * 2 + half;
         if (r < m && col < n) {
             float sum = 0;
@@ -551,13 +569,19 @@ void launch_gemm(hm_context c, const X *x, hm_weights w, void *y, hm_dtype_t typ
     };
     unsigned cols = gemm_cols(m, n);
     if (cols == 16) {
-        dim3 small((n + 15) / 16, (m + 15) / 16, groups);
-        if (blocks >= 64 && m <= 32)
-            small_gemm<EightBit, 8>
-                <<<small, 256, 0, stream(c)>>>(x, w, y, type, m, n, blocks, c.device_error);
+        auto launch_small = [&]<unsigned Bands>() {
+            dim3 small((n + 15) / 16, (m + 16 * Bands - 1) / (16 * Bands), groups);
+            if (blocks >= 64 && m <= 32)
+                small_gemm<EightBit, 8, Bands>
+                    <<<small, 256, 0, stream(c)>>>(x, w, y, type, m, n, blocks, c.device_error);
+            else
+                small_gemm<EightBit, 4, Bands>
+                    <<<small, 128, 0, stream(c)>>>(x, w, y, type, m, n, blocks, c.device_error);
+        };
+        if (m > 16)
+            launch_small.template operator()<2>();
         else
-            small_gemm<EightBit, 4>
-                <<<small, 128, 0, stream(c)>>>(x, w, y, type, m, n, blocks, c.device_error);
+            launch_small.template operator()<1>();
     } else if (cols == 64)
         run.template operator()<64>();
     else
@@ -2246,20 +2270,20 @@ __global__ void grouped_fp8_rows(const X *x, hm_weights w, hm_bf16 *y, unsigned 
     }
 }
 
-// A pair of 16-row panels shares the decoded weight fragment. Preserve
+// Two or three 16-row panels share the decoded weight fragment. Preserve
 // the exact K partition and final wave order of the ungrouped projection.
-template <unsigned Waves, class X>
+template <unsigned Waves, unsigned Bands, class X>
 __global__ void grouped_fp8_tile(const X *x, hm_weights w, hm_bf16 *y, unsigned m, unsigned n,
                                  unsigned blocks, unsigned *err) {
     unsigned t = threadIdx.x, wave = t / 32, half = t / 16 % 2, lane = t % 16;
-    unsigned row = blockIdx.y * 32, col = blockIdx.x * 16 + lane;
+    unsigned row = blockIdx.y * (16 * Bands), col = blockIdx.x * 16 + lane;
     size_t group = blockIdx.z, groups = gridDim.z;
     if constexpr (std::is_same_v<X, uint8_t>)
         x = packed_group(x, group, blocks);
     else
         x += group * blocks * 32;
     w = fp8_group(w, group, n, blocks);
-    Acc total[2]{};
+    Acc total[Bands]{};
     for (unsigned z = wave; z < blocks; z += Waves) {
         auto in = fetch<true>(x, w, row + lane, col, half, m, n, blocks, z, groups);
         auto weight = decode_weight<true>(in.w, err);
@@ -2267,9 +2291,9 @@ __global__ void grouped_fp8_tile(const X *x, hm_weights w, hm_bf16 *y, unsigned 
         float sw = scale(in.scale);
         Fragment bw = other_half(weight);
 #pragma unroll
-        for (unsigned i = 0; i < 2; ++i) {
+        for (unsigned i = 0; i < Bands; ++i) {
             if (row + i * 16 >= m) break;
-            Fragment a = i ? fetch_activation(x, row + 16 + lane, half, m, blocks, z, groups)
+            Fragment a = i ? fetch_activation(x, row + i * 16 + lane, half, m, blocks, z, groups)
                            : in.x;
             float high = peak<16>(a, err);
             float sx = activation_scale(fmaxf(high, exchange<16>(high)));
@@ -2288,18 +2312,18 @@ __global__ void grouped_fp8_tile(const X *x, hm_weights w, hm_bf16 *y, unsigned 
     }
     if constexpr (Waves == 1) {
 #pragma unroll
-        for (unsigned j = 0; j < 16; ++j) {
+        for (unsigned j = 0; j < 8 * Bands; ++j) {
             unsigned r = row + j * 2 + half;
             if (r < m && col < n)
                 store(y, HM_BF16, (r * groups + group) * n + col, total[j / 8][j % 8], err);
         }
         return;
     }
-    __shared__ float partial[16][Waves][32];
+    __shared__ float partial[8 * Bands][Waves][32];
 #pragma unroll
-    for (unsigned j = 0; j < 16; ++j) partial[j][wave][t % 32] = total[j / 8][j % 8];
+    for (unsigned j = 0; j < 8 * Bands; ++j) partial[j][wave][t % 32] = total[j / 8][j % 8];
     sync_lds();
-    for (unsigned j = wave; j < 16; j += Waves) {
+    for (unsigned j = wave; j < 8 * Bands; j += Waves) {
         unsigned r = row + j * 2 + half;
         if (r >= m || col >= n) continue;
         float sum = 0;
@@ -2355,15 +2379,19 @@ hm_status_t grouped_fp8(hm_context c, const X *x, hm_weights w, hm_bf16 *y, unsi
         return run.template operator()<16>();
     }
     if (m <= 48 || (m <= 64 && gemm_cols(m, n) == 16)) {
-        auto run = [&]<unsigned Waves>() {
-            dim3 grid((n + 15) / 16, (m + 31) / 32, groups);
-            grouped_fp8_tile<Waves><<<grid, 32 * Waves, 0, stream(c)>>>(
+        auto run = [&]<unsigned Waves, unsigned Bands>() {
+            dim3 grid((n + 15) / 16, (m + 16 * Bands - 1) / (16 * Bands), groups);
+            grouped_fp8_tile<Waves, Bands><<<grid, 32 * Waves, 0, stream(c)>>>(
                 x, w, y, m, n, k / 32, c.device_error);
             return launched();
         };
-        if (gemm_cols(m, n) != 16) return run.template operator()<1>();
-        if (m <= 32 && k / 32 >= 64) return run.template operator()<8>();
-        return run.template operator()<4>();
+        if (m > 32 && m <= 48) {
+            if (gemm_cols(m, n) != 16) return run.template operator()<1, 3>();
+            return run.template operator()<4, 3>();
+        }
+        if (gemm_cols(m, n) != 16) return run.template operator()<1, 2>();
+        if (m <= 32 && k / 32 >= 64) return run.template operator()<8, 2>();
+        return run.template operator()<4, 2>();
     }
     launch_gemm<true>(c, x, w, y, HM_BF16, m, n, k / 32, groups);
     return launched();

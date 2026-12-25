@@ -495,11 +495,16 @@ struct SeqState {
         if (rows <= 1 || (rows == 2 && emitted == rows && ema_accept > 2.f)) return;
         ema_accept += 0.25f*(float(emitted)-ema_accept);
     }
-    uint32_t draft_cap(unsigned active, bool adaptive) const {
-        if (!adaptive || active <= 1 || suffix_hit) return kSpecMaxDrafts;
+    uint32_t draft_cap(unsigned active, bool adaptive,
+                       unsigned max_active = 3, unsigned multi_k = 2) const {
+        if (!adaptive || active <= 1) return kSpecMaxDrafts;
+        if (suffix_hit) return active <= max_active ? kSpecMaxDrafts : 16u;
+        if (active > max_active) return 0u;
+        unsigned limit = std::min(unsigned(kMtpBlock), multi_k);
+        if (!limit) return 0u;
         // Reserve one exploratory draft even after a streak of rejections.
         // The batch allocator applies the shared row budget after this cap.
-        return std::clamp(unsigned(ema_accept * 2.f), 1u, unsigned(kMtpBlock));
+        return std::clamp(unsigned(ema_accept * 2.f), 1u, limit);
     }
     uint32_t external_source = 0;
     uint32_t pending_draft_count = 0;
@@ -1095,6 +1100,7 @@ struct Engine {
     uint64_t kv_generation = 0;
     uint32_t suffix_limit = 128, suffix_min = 4;
     uint32_t dspark_k = kMtpBlock;
+    uint32_t spec_max_active = 3, spec_multi_k = 2;
     uint32_t shortlist = 4096, grouped_min = 65;
     uint32_t pingpong_min = 256;
     bool yoco_skip = true, pair_qkv = true, cp_graph = false, tier1_fusions = false;

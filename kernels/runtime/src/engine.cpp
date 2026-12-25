@@ -646,6 +646,8 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_PREFILL_PINGPONG_MIN", e.pingpong_min, 1, kMaxRows) ||
         !number("HALOMESH_MOE_GROUPED_MIN_M", e.grouped_min, 17, kMoeGroupedMaxRows) ||
         !number("HALOMESH_DSPARK_K", e.dspark_k, 1, kMtpBlock) ||
+        !number("HALOMESH_SPEC_MAX_ACTIVE", e.spec_max_active, 1, kSpecSlots) ||
+        !number("HALOMESH_SPEC_MULTI_K", e.spec_multi_k, 0, kMtpBlock) ||
         !number("HALOMESH_SUFFIX_MAX_K", e.suffix_limit, 0, kSpecMaxDrafts) ||
         !number("HALOMESH_SUFFIX_MIN_MATCH", e.suffix_min, 4, 12) ||
         !number("HALOMESH_DFLY_KV_PAGES", e.dfly_kv_page_cap, 0, HM_KV_PAGE_SLOTS) ||
@@ -797,7 +799,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
                              unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
                              e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
                              e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
-                             uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.shortlist,
+                             uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.spec_max_active, e.spec_multi_k, e.shortlist,
                              e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
                              kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
                              uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync)})
@@ -1078,7 +1080,8 @@ static hm_engine_status_t batch_draft_counts(Engine &e, const hm_step_batch_t &b
         // requests. The nonadaptive control keeps its all-or-nothing policy.
         bool enabled = s->sp.flags & 1u;
         if (!enabled && !e.adaptive) return HM_ENGINE_OK;
-        auto count = enabled ? std::min(s->pending_draft_count, s->draft_cap(active,e.adaptive)) : 0u;
+        auto count = enabled ? std::min(s->pending_draft_count,
+                                        s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k)) : 0u;
         auto plan = spec_verify_plan(count,s->pending_drafts,s->processed,s->emitted,s->sp.max_tokens);
         if (!plan.rows) return HM_ENGINE_E_CAPACITY;
         quotas[i] = DraftQuota(*s,plan.drafts,e.adaptive);
