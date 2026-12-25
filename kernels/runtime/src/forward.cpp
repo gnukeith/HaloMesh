@@ -2107,47 +2107,65 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                     });
                 if (st != HM_ENGINE_OK) return st;
             } else {
-                auto &p_raw = e.p_raw_buf;
                 auto &p_probs = e.p_probs_buf;
                 auto &residual = e.residual_buf;
-                for (uint32_t r = 0; r < count; ++r) {
-                    if (emitted_tokens.size() >= remaining) break;
+                const uint32_t want = std::min<uint32_t>(count, remaining);
+                uint32_t r0 = 0;
+                bool stop = false;
+                while (r0 < want && !stop) {
                     const float *logits;
-                    st = projection.load(first+r,logits);
+                    st = projection.load(first+r0,logits);
                     if (st != HM_ENGINE_OK) return st;
-                    st = gather_full_logits(e,logits,e.w.head_rows,e.w.head_off,p_raw.data());
+                    const uint32_t avail = projection.current.count -
+                        ((first+r0) - projection.current.first);
+                    const uint32_t g = std::min<uint32_t>(
+                        {want-r0, avail, kMaxBatchLogitsRows});
+                    auto &batch = e.p_raw_batch_buf;
+                    if (batch.size() < size_t(g)*kVocab) batch.resize(size_t(g)*kVocab);
+                    st = gather_full_logits_batch(e,logits,g,e.w.head_rows,e.w.head_off,
+                                                  batch.data());
                     if (st != HM_ENGINE_OK) return st;
-                    build_distribution(p_raw.data(), kVocab, sp.temperature, sp.top_k, sp.top_p,
-                                       p_probs);
-                    Rng vrng(mix64(sp.seed ^ (plan.step_id * 0x9e3779b97f4a7c15ULL) ^
-                                   (uint64_t(s->seq_id) << 32) ^ uint64_t(s->emitted + r) ^
-                                   0xD1B54A32D192ED03ULL));
-                    if (r + 1 < count) {
-                        uint32_t d = drafts[r];
-                        if (d >= kVocab || s->pending_q_probs.size() < size_t(r+1)*kVocab)
-                            return HM_ENGINE_E_PROTOCOL;
-                        const double *qp = &s->pending_q_probs[size_t(r) * kVocab];
-                        double qd = qp[d];
-                        if (!(qd > 0 && qd <= 1)) return HM_ENGINE_E_PROTOCOL;
-                        double u = vrng.uniform01();
-                        if (u * qd < p_probs[d]) {
-                            emitted_tokens.push_back(d);
-                            if (sp.eos_token_id != 0 && d == sp.eos_token_id) break;
-                            continue;
+                    for (uint32_t j = 0; j < g; ++j) {
+                        const uint32_t r = r0+j;
+                        if (emitted_tokens.size() >= remaining) { stop = true; break; }
+                        const float *p_raw = batch.data()+size_t(j)*kVocab;
+                        build_distribution(p_raw, kVocab, sp.temperature, sp.top_k, sp.top_p,
+                                           p_probs);
+                        Rng vrng(mix64(sp.seed ^ (plan.step_id * 0x9e3779b97f4a7c15ULL) ^
+                                       (uint64_t(s->seq_id) << 32) ^ uint64_t(s->emitted + r) ^
+                                       0xD1B54A32D192ED03ULL));
+                        if (r + 1 < count) {
+                            uint32_t d = drafts[r];
+                            if (d >= kVocab || s->pending_q_probs.size() < size_t(r+1)*kVocab)
+                                return HM_ENGINE_E_PROTOCOL;
+                            const double *qp = &s->pending_q_probs[size_t(r) * kVocab];
+                            double qd = qp[d];
+                            if (!(qd > 0 && qd <= 1)) return HM_ENGINE_E_PROTOCOL;
+                            double u = vrng.uniform01();
+                            if (u * qd < p_probs[d]) {
+                                emitted_tokens.push_back(d);
+                                if (sp.eos_token_id != 0 && d == sp.eos_token_id) {
+                                    stop = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            double z = 0.0;
+                            for (int t = 0; t < kVocab; ++t) {
+                                double qv = qp[t];
+                                double rv = p_probs[t] > qv ? p_probs[t] - qv : 0.0;
+                                residual[t] = rv;
+                                z += rv;
+                            }
+                            if (!(z > 0.0) || !std::isfinite(z)) return HM_ENGINE_E_PROTOCOL;
+                            emitted_tokens.push_back(sample_distribution(residual,vrng));
+                            stop = true;
+                            break;
                         }
-                        double z = 0.0;
-                        for (int t = 0; t < kVocab; ++t) {
-                            double qv = qp[t];
-                            double rv = p_probs[t] > qv ? p_probs[t] - qv : 0.0;
-                            residual[t] = rv;
-                            z += rv;
-                        }
-                        if (!(z > 0.0) || !std::isfinite(z)) return HM_ENGINE_E_PROTOCOL;
-                        emitted_tokens.push_back(sample_distribution(residual,vrng));
-                        break;
+                        /* Row V - 1 samples a pure target bonus token (no proposal). */
+                        emitted_tokens.push_back(sample_distribution(p_probs, vrng));
                     }
-                    /* Row V - 1 samples a pure target bonus token (no proposal). */
-                    emitted_tokens.push_back(sample_distribution(p_probs, vrng));
+                    r0 += g;
                 }
             }
             uint32_t valid_rows = prefill ? count : spec_valid_rows(count, uint32_t(emitted_tokens.size()));

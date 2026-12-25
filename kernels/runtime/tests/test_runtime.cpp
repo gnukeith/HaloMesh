@@ -234,6 +234,139 @@ static void test_math() {
     CHECK(plan_image_grid(1024, 701, &lh, &lw, &vh, &vw) == 444);
 }
 
+/* Scalar reference of the original build_distribution. Kept bit-identical by
+ * construction so the optimized version is checked at the bit level. */
+static void legacy_distribution(const float *logits, int n, float temperature, uint32_t top_k,
+                                float top_p, std::vector<double> &probs) {
+    probs.assign(size_t(n > 0 ? n : 0), 0.0);
+    if (n <= 0) return;
+    if (!(temperature > 0.f)) {
+        int best = 0;
+        float bv = logits[0];
+        for (int i = 1; i < n; ++i)
+            if (logits[i] > bv) { bv = logits[i]; best = i; }
+        probs[size_t(best)] = 1.0;
+        return;
+    }
+    double inv_t = 1.0 / double(std::max(temperature, 1e-5f));
+    double maxv = double(logits[0]) * inv_t;
+    for (int i = 1; i < n; ++i) {
+        double v = double(logits[i]) * inv_t;
+        if (v > maxv) maxv = v;
+    }
+    int keep = n;
+    if (top_k > 0 && int(top_k) < keep) keep = int(top_k);
+    if (keep < 1) keep = 1;
+    bool use_top_p = (top_p > 0.f && top_p < 1.f);
+    if (!use_top_p && keep == n) {
+        double sum = 0.0;
+        for (int i = 0; i < n; ++i) {
+            double d = double(logits[i]) * inv_t - maxv;
+            double w = std::exp(d);
+            probs[size_t(i)] = w;
+            sum += w;
+        }
+        if (!(sum > 0.0)) {
+            int best = 0;
+            for (int i = 1; i < n; ++i)
+                if (double(logits[i]) * inv_t > double(logits[best]) * inv_t) best = i;
+            probs.assign(size_t(n), 0.0);
+            probs[size_t(best)] = 1.0;
+            return;
+        }
+        double inv_sum = 1.0 / sum;
+        for (int i = 0; i < n; ++i) probs[size_t(i)] *= inv_sum;
+        return;
+    }
+    struct Cand { double k; double w; int id; };
+    std::vector<Cand> hot;
+    hot.reserve(512);
+    double sum_all = 0.0;
+    double hot_cut = maxv - 18.0;
+    for (int i = 0; i < n; ++i) {
+        double kv = double(logits[i]) * inv_t;
+        double d = kv - maxv;
+        double w = std::exp(d);
+        sum_all += w;
+        if (kv >= hot_cut) hot.push_back({kv, w, i});
+    }
+    auto cmp_cand = [](const Cand &a, const Cand &b) {
+        if (a.k != b.k) return a.k > b.k;
+        return a.id < b.id;
+    };
+    bool exact_hot = false;
+    if (int(hot.size()) >= keep && !use_top_p) {
+        std::nth_element(hot.begin(), hot.begin() + keep, hot.end(), cmp_cand);
+        std::sort(hot.begin(), hot.begin() + keep, cmp_cand);
+        hot.resize(size_t(keep));
+        exact_hot = true;
+    } else if (use_top_p && !hot.empty() && (keep == n || int(hot.size()) >= keep)) {
+        std::sort(hot.begin(), hot.end(), cmp_cand);
+        int lim = std::min(int(hot.size()), keep);
+        double total_for_p = sum_all;
+        if (keep < n) {
+            total_for_p = 0.0;
+            for (int i = 0; i < lim; ++i) total_for_p += hot[size_t(i)].w;
+        }
+        double cum = 0.0, need = double(top_p) * total_for_p;
+        int kp = -1;
+        for (int i = 0; i < lim; ++i) {
+            cum += hot[size_t(i)].w;
+            if (cum >= need) { kp = i + 1; break; }
+        }
+        if (kp >= 1) {
+            hot.resize(size_t(kp));
+            exact_hot = true;
+        }
+    }
+    if (exact_hot) {
+        double sum = 0.0;
+        for (const auto &c : hot) sum += c.w;
+        if (!(sum > 0.0)) {
+            probs[size_t(hot[0].id)] = 1.0;
+            return;
+        }
+        double inv_sum = 1.0 / sum;
+        for (const auto &c : hot) probs[size_t(c.id)] = c.w * inv_sum;
+        return;
+    }
+    std::vector<int> order(static_cast<size_t>(n));
+    std::iota(order.begin(), order.end(), 0);
+    auto key = [&](int i) { return double(logits[i]) * inv_t; };
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        double ka = key(a), kb = key(b);
+        if (ka != kb) return ka > kb;
+        return a < b;
+    });
+    if (use_top_p) {
+        double sum = 0.0;
+        std::vector<double> e(static_cast<size_t>(keep));
+        for (int i = 0; i < keep; ++i) {
+            e[size_t(i)] = std::exp(key(order[size_t(i)]) - maxv);
+            sum += e[size_t(i)];
+        }
+        double cum = 0.0, need = double(top_p) * sum;
+        int kp = keep;
+        for (int i = 0; i < keep; ++i) {
+            cum += e[size_t(i)];
+            if (cum >= need) { kp = i + 1; break; }
+        }
+        if (kp < 1) kp = 1;
+        keep = kp;
+    }
+    double sum = 0.0;
+    std::vector<double> e(static_cast<size_t>(keep));
+    for (int i = 0; i < keep; ++i) {
+        e[size_t(i)] = std::exp(key(order[size_t(i)]) - maxv);
+        sum += e[size_t(i)];
+    }
+    if (!(sum > 0.0)) {
+        probs[size_t(order[0])] = 1.0;
+        return;
+    }
+    for (int i = 0; i < keep; ++i) probs[size_t(order[size_t(i)])] = e[size_t(i)] / sum;
+}
+
 static void test_sampling() {
     float logits[4] = {1.f, 2.f, 2.f, 0.f};
     Rng rng(1);
@@ -312,6 +445,42 @@ static void test_sampling() {
             for (int k = 0; k < 8; ++k) {
                 uint32_t pick = sample_logits(vec.data(), nv, t, tk, tp, sr);
                 CHECK(pick < uint32_t(nv) && ref[pick] > 0.0);
+            }
+        }
+    }
+    /* 0-ULP parity of the optimized build_distribution against the legacy scalar
+     * path on 9 rows (3 users x 3 rows) across every 3-user sampling config,
+     * plus identical sampling draws (the spec_verify rejection loop consumes
+     * only these exact probabilities and the same Rng stream). */
+    {
+        const int rows = 9;
+        std::vector<float> mat(size_t(rows)*nv);
+        Rng rgen(998877);
+        for (int r = 0; r < rows; ++r) {
+            auto *l = mat.data()+size_t(r)*nv;
+            float scale = r%3 ? 0.5f : 1.0f;
+            for (int i = 0; i < nv; ++i)
+                l[i] = -25.f*scale + float(rgen.uniform01()*10.0*scale);
+            l[(r*37+17)%nv] = 14.2f; l[(r*91+9001)%nv] = 13.8f; l[(r*13+42)%nv] = 13.8f;
+            l[(r*7+55555)%nv] = 12.1f; l[(r*3+120000)%nv] = 11.4f; l[(r*5+7)%nv] = 3.4f;
+            /* Dense quantized row: ~all tokens inside maxv - 18 and many ties, so
+             * the hot-set radix sort and id tie order are exercised. */
+            if (r == 8) for (int i = 0; i < nv; ++i)
+                l[i] = -7.f + float(int(rgen.uniform01()*7.0));
+        }
+        struct Cfg { float t; uint32_t k; float p; };
+        const Cfg cfgs[] = {{1.f,0,1.f},{1.f,0,0.95f},{1.f,40,1.f},{1.f,40,0.95f},
+                            {0.6f,40,0.95f},{1.25f,5,1.f}};
+        for (const auto &c : cfgs) {
+            for (int r = 0; r < rows; ++r) {
+                const float *l = mat.data()+size_t(r)*nv;
+                build_distribution(l, nv, c.t, c.k, c.p, got);
+                legacy_distribution(l, nv, c.t, c.k, c.p, ref);
+                CHECK(got.size() == ref.size());
+                CHECK(std::memcmp(got.data(), ref.data(), ref.size()*sizeof(double)) == 0);
+                Rng a(7000+r), b(7000+r);
+                for (int draw = 0; draw < 16; ++draw)
+                    CHECK(sample_distribution(got, a) == sample_distribution(ref, b));
             }
         }
     }
@@ -4140,6 +4309,61 @@ extern "C" hm_transport_status_t __wrap_hm_rdma_allgather_bytes(
     }
     return HM_TRANSPORT_OK;
 }
+
+// One batched gather must issue one D2H copy and one allgather, and produce
+// bytes identical to gathering each row separately.
+static void test_batched_gather() {
+    Engine e;
+    hipStream_t stream{};
+    CHECK(hipStreamCreate(&stream) == hipSuccess);
+    e.stream = stream;
+    LocalReduction local;
+    e.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&local);
+    e.fabric.connected = true;
+    e.cfg.rank = 0;
+    int sizes[3];
+    split32_extents(kVocab, sizes);
+    const uint32_t n_local = uint32_t(sizes[0]);
+    const uint32_t n_rows = 5;
+    std::vector<float> src(size_t(n_rows)*n_local);
+    Rng rgen(31415);
+    for (size_t i = 0; i < src.size(); ++i)
+        src[i] = float(int(i % 997))/16.f + float(rgen.uniform01());
+    float *dev = nullptr;
+    CHECK(hipMalloc(&dev, src.size()*sizeof(float)) == hipSuccess);
+    CHECK(hipMemcpy(dev, src.data(), src.size()*sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    std::vector<float> out(size_t(n_rows)*kVocab, -1.f);
+    CHECK(gather_full_logits_batch(e, dev, n_rows, n_local, 0, out.data()) == HM_ENGINE_OK);
+    CHECK(local.calls == 1);
+    uint32_t bits1 = 0x01010101u, bits2 = 0x02020202u;
+    float fake1, fake2;
+    std::memcpy(&fake1, &bits1, 4);
+    std::memcpy(&fake2, &bits2, 4);
+    std::vector<float> single(kVocab);
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        std::memset(single.data(), 0, single.size()*sizeof(float));
+        CHECK(gather_full_logits(e, dev+size_t(r)*n_local, n_local, 0, single.data()) ==
+              HM_ENGINE_OK);
+        CHECK(std::memcmp(out.data()+size_t(r)*kVocab, single.data(),
+                          size_t(kVocab)*sizeof(float)) == 0);
+        for (int c = sizes[0]; c < sizes[0]+sizes[1]; ++c)
+            CHECK(out[size_t(r)*kVocab+c] == fake1);
+        for (int c = sizes[0]+sizes[1]; c < kVocab; ++c)
+            CHECK(out[size_t(r)*kVocab+c] == fake2);
+        for (uint32_t c = 0; c < n_local; ++c)
+            CHECK(out[size_t(r)*kVocab+c] == src[size_t(r)*n_local+c]);
+    }
+    CHECK(local.calls == 1+n_rows);
+    CHECK(gather_full_logits_batch(e, dev, 0, n_local, 0, out.data()) == HM_ENGINE_E_PROTOCOL);
+    CHECK(gather_full_logits_batch(e, dev, kMaxBatchLogitsRows+1, n_local, 0, out.data()) ==
+          HM_ENGINE_E_PROTOCOL);
+    CHECK(gather_full_logits_batch(e, nullptr, n_rows, n_local, 0, out.data()) ==
+          HM_ENGINE_E_PROTOCOL);
+    local.fail_at = local.calls;
+    CHECK(gather_full_logits_batch(e, dev, n_rows, n_local, 0, out.data()) == HM_ENGINE_E_RDMA);
+    CHECK(hipFree(dev) == hipSuccess);
+    CHECK(hipStreamDestroy(stream) == hipSuccess);
+}
 extern "C" hm_transport_status_t __wrap_hm_rdma_allreduce_signal(
         hm_rdma_engine_t *rdma, hm_rdma_collective_t *c, uint64_t *done, uint64_t ticket) {
     if (real_fabric) return __real_hm_rdma_allreduce_signal(rdma,c,done,ticket);
@@ -6148,6 +6372,7 @@ int main(int argc, char **argv) {
     test_abi_fail_closed();
     test_math();
     test_sampling();
+    if (gpu_tests()) test_batched_gather();
     test_index_parse();
     test_packed_unpack();
     test_engram_asset();

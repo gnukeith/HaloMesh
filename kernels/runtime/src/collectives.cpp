@@ -472,6 +472,40 @@ hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_
     return gather_bytes(e,g);
 }
 
+hm_engine_status_t gather_full_logits_batch(Engine &e, const float *local_dev, uint32_t n_rows,
+                                            uint32_t n_local, uint32_t col_off, float *host_full) {
+    if (!e.fabric.connected || !e.fabric.rdma || !local_dev || !host_full || !n_rows ||
+        n_rows > kMaxBatchLogitsRows || size_t(n_rows)*n_local > size_t(n_rows)*kVocab)
+        return HM_ENGINE_E_PROTOCOL;
+    RawGather g{};
+    if (!g.layout(ShardSplit::Block32,e.cfg.rank,n_rows,n_local,col_off,kVocab,sizeof(float)))
+        return HM_ENGINE_E_PROTOCOL;
+    // The wire slice for a rank is its [row][local_col] block. Keeping the
+    // local copy inside that slice avoids a second staging pass before RDMA.
+    e.gather_stage_buf.resize(size_t(n_rows)*kVocab);
+    g.buffer = reinterpret_cast<uint8_t *>(e.gather_stage_buf.data());
+    auto *local_dst = g.buffer+g.offsets[e.cfg.rank];
+    if (hipMemcpyAsync(local_dst,local_dev,size_t(n_rows)*n_local*sizeof(float),
+                       hipMemcpyDeviceToHost,static_cast<hipStream_t>(e.stream)) != hipSuccess ||
+        !sync_producer(e,n_rows*n_local))
+        return HM_ENGINE_E_HIP;
+    auto st = gather_bytes(e,g);
+    if (st != HM_ENGINE_OK) return st;
+    int sizes[3];
+    split32_extents(kVocab,sizes);
+    const float *staged = reinterpret_cast<const float *>(g.buffer);
+    uint32_t col_off_r = 0;
+    for (unsigned rank = 0; rank < 3; ++rank) {
+        const uint32_t cols = uint32_t(sizes[rank]);
+        const float *src = staged+g.offsets[rank]/sizeof(float);
+        for (uint32_t row = 0; row < n_rows; ++row)
+            std::memcpy(host_full+size_t(row)*kVocab+col_off_r,src+size_t(row)*cols,
+                        size_t(cols)*sizeof(float));
+        col_off_r += cols;
+    }
+    return HM_ENGINE_OK;
+}
+
 hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uint64_t timeout_ns) {
     if (!e.fabric.rdma || !e.fabric.connected) return HM_ENGINE_E_RDMA;
     hm_transport_status_t st = hm_rdma_engine_exchange_inline(e.fabric.rdma, &ex, timeout_ns);

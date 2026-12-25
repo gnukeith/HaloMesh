@@ -83,6 +83,8 @@ constexpr int kPageTableStride = HM_CONTEXT_MAX / HM_PAGE_TOKENS; /* 8192 */
 constexpr int kWindowBytes = HM_WINDOW_BYTES;
 constexpr int kMtpStages = 3;
 constexpr size_t kGatherBytes = size_t(kAttnBatchRows)*kQLora*2;
+// Full-vocabulary FP32 rows that fit one gather buffer and one allgather.
+constexpr uint32_t kMaxBatchLogitsRows = uint32_t(kGatherBytes/(size_t(kVocab)*sizeof(float)));
 constexpr size_t kRdmaMaxPayload = size_t(kAttnBatchRows) * kHidden * sizeof(float);
 static_assert(kRdmaMaxPayload <= HM_RDMA_MAX_PAYLOAD_BYTES && !(kRdmaMaxPayload % 4096));
 inline uint32_t bf16_mode(uint32_t n, bool fp32) {
@@ -1068,6 +1070,8 @@ struct Engine {
     uint32_t *arg_host_buf = nullptr;     /* [tokens][FP32 scores], or draft inputs */
     std::vector<uint32_t> plan_words_buf, emitted_buf;
     std::vector<float> p_raw_buf;
+    std::vector<float> p_raw_batch_buf;
+    std::vector<float> gather_stage_buf;
     std::vector<double> p_probs_buf, residual_buf;
     uint16_t *h_bf16_b = nullptr;
     uint16_t *kv_full = nullptr;
@@ -1971,6 +1975,10 @@ hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words,
 hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count);
 hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
                                       uint32_t col_off, float *host_full);
+/* Gather n_rows contiguous local rows in one D2H copy and one allgather, then
+ * transpose the rank-major wire layout into n_rows row-major kVocab rows. */
+hm_engine_status_t gather_full_logits_batch(Engine &e, const float *local_dev, uint32_t n_rows,
+                                            uint32_t n_local, uint32_t col_off, float *host_full);
 hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uint64_t timeout_ns);
 hm_engine_status_t exchange_idle_worker(Engine &e, hm_rdma_inline_exchange_t &ex,
                                         uint64_t timeout_ns, uint32_t step_cmd);
