@@ -128,12 +128,23 @@ sample_busy() {
 }
 
 sample_temp_mc() {
-  local f v max=""
+  local f d name v max=""
   for f in "$SYSFS_ROOT"/class/drm/card*/device/hwmon/hwmon*/temp*_input; do
     [[ -r "$f" ]] || continue
     v="$(read_int "$f")"
     [[ -n "$v" ]] || continue
     if [[ -z "$max" || "$v" -gt "$max" ]]; then max="$v"; fi
+  done
+  for d in "$SYSFS_ROOT"/class/hwmon/hwmon*; do
+    [[ -r "$d/name" ]] || continue
+    name="$(cat "$d/name" 2>/dev/null || true)"
+    [[ "$name" == "k10temp" ]] || continue
+    for f in "$d"/temp*_input; do
+      [[ -r "$f" ]] || continue
+      v="$(read_int "$f")"
+      [[ -n "$v" ]] || continue
+      if [[ -z "$max" || "$v" -gt "$max" ]]; then max="$v"; fi
+    done
   done
   printf '%s\n' "${max:-}"
 }

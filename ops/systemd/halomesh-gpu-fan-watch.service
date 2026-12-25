@@ -4,7 +4,7 @@ After=local-fs.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/sbin/halomesh-gpu-fan-watch --set-profile --thermal-cap-c 90
+ExecStart=/usr/local/sbin/halomesh-gpu-fan-watch --set-profile --interval 1 --thermal-cap-c 86 --hysteresis-c 8
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM
