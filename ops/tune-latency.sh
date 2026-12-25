@@ -186,8 +186,8 @@ chmod 0755 '${HELPER}'"
   run_cmd sudo install -d -m 0755 "$DROPIN_DIR"
   run_shell "cat > '${DROPIN_DIR}/20-latency-gpu.conf' <<UNIT
 [Service]
-ExecStartPre=${HELPER} on
-ExecStopPost=${HELPER} off
+ExecStartPre=+${HELPER} on
+ExecStopPost=+${HELPER} off
 UNIT
 chmod 0644 '${DROPIN_DIR}/20-latency-gpu.conf'"
   if [[ "$APPLY" -eq 1 ]]; then
