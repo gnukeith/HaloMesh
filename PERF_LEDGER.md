@@ -118,3 +118,84 @@ Measured hardware ceilings on `node-0` (AMD Radeon 8060S `gfx1151`, Fedora 45 ke
   3. **General-chat decode (`28-37 tok/s` vs 120+ target):** At `M=6`, 40-layer heaviest-rank weight reads alone have a `40-44 ms` physical DRAM floor (`243.6 GB/s`), so reaching 100+ tok/s on general chat losslessly requires a checkpoint-matched drafter with `tau >= 5` or `M=11/16` tree speculation once a fine-tune-matched drafter is available.
   4. **Power profile (`balanced` 100 W vs `performance` 120 W):** Kept at `balanced` because `node-1` reached 99C during sustained 1M prefill; improving `node-1` cooling/fan curve would unlock ~15% higher sustained GPU clocks.
 - **Verdict:** **KEPT (V15.1 LIVE).**
+
+## 2026-12-24 · V16 phase 0 and 1 · Archived evidence at `86b83ac`
+
+**Hold.** We left the running service untouched. No new inference requests, deployment, training or performance claim. The evidence below comes from separate runs. None identifies a matched V16b comparison.
+
+### Historical workloads
+
+`v151_live_bench.jsonl` has five runs each of chat (median 27.73 tok/s), short code generation (35.88) and a repeated edit (78.53, median 384 cached prompt tokens). These workloads leave multi-file edits and tool-call loops unmeasured. The mixed test reports a 685.7 ms p99 gap between stream chunks. Token timestamps are needed for p99 inter-token latency.
+
+| Cold workload | Actual tokens | Runs | Median TTFT [min, max] in ms | Tokens/s | TTFT budget at 3,000 tokens/s | Speedup needed |
+|---|---:|---:|---:|---:|---:|---:|
+| pp4096 | 3,975 | 5 | 4,652 [4,641, 4,664] | 854.4 | 1,325 ms | 3.51× |
+| pp8192 | 7,925 | 3 | 9,314 [9,302, 9,326] | 850.8 | 2,642 ms | 3.53× |
+| 64K | 69,650 | 1 | 93,977 | 741.1 | 23,217 ms | 4.05× |
+
+Rates divide actual prompt tokens by time to first output. The short prefill harness set `correct=true` without comparing tokens. Even a 3× improvement on the single long prompt would still take 31.33 s.
+
+### What the timings support
+
+- The Dec 23 gateway journal has 2,033 timing records across several formats. Six consecutive single-slot, six-row steps took 83.50 ms median [81.86, 85.05]. Median MoE was 30.60 ms and drafting 7.50 ms. Those six records lack model IDs and emitted token counts. A 3,972-row split step reported 5,163.55 ms in `gpu` against 4,851.35 ms in `TOT`. These timers cannot be added to determine exposed RDMA time.
+- Offline `perf_gate.py` screening of `v15_ctrl.jsonl` vs `v16_cand.jsonl` failed 49 of 553 metrics at 1% tolerance. All six grouped MoE shapes slowed 14–30%. At 4,096 rows the median rose from 42.19 to 48.20 ms (16.03 to 14.03 useful TF/s). Synthetic six-row dedup with 18 distinct experts improved 1.67% (188.3 to 191.5 logical weight GB/s). Physical DRAM counters and build hashes are absent. Ten event samples per side cannot establish independent runs. Separate `v16_ab` and `v16_ba` files contain only `correct=false`.
+- DFly2-Spellbreak-V1 offline greedy replay with the full vocabulary on 20 validation trajectories raised mean emitted tokens per step from 2.584 to 3.150. Tool use rose 92.2%, chat 1.0% (two trajectories) and coding 0.9% (three). The single agentic edit was unchanged. The run reports `test_scored=false`. Only 5 of 98 chat starts with at least six tokens left accepted all five drafts. Keeping those starts and first five proposals fixed, even 11 perfect extra proposals give at most `(247 + 11 × 5) / 98 = 3.082`. A fresh rollout changes the starting prefixes.
+
+### Conditional decode budget
+
+For `M = K + 1` linear verification rows, let `U` be the mean number of distinct target experts per layer across all 40 layers. Independent uniform routing already has collisions, with `U_ind = 384 × (1 − (63/64)^M)`. Define `α = 1 − U/U_ind`. The logs contain no target expert IDs. A fixed 10.9 GB at 243.6 GB/s gives 134.1 tok/s for six emitted tokens with zero other cost. That byte count remains unverified.
+
+At 4K context, a model using the largest payload per layer, one read per weight, HMZ3, direct HMU2, mean packed expert sizes and assumed 15.5% HMF8 savings on `wo_a` and shared projections gives `W ≈ 4.10059 + 0.239634 U + 0.00000768 M` decimal GB. At 85% of 243.6 GB/s and a fixed 1.5 ms for all drafting per step, a rate `r` needs at least `r × (W/207.06 + 0.0015)` emitted tokens per step. This omits KV traffic and exposed communication and launch costs.
+
+| Verification rows | 6 | 8 | 10 | 12 | 16 | 24 |
+|---|---:|---:|---:|---:|---:|---:|
+| Independent mean experts | 34.62 | 45.46 | 55.95 | 66.12 | 85.53 | 120.86 |
+| Largest U at 150 tok/s with full acceptance | 16.15 | 27.68 | 39.20 | 50.72 | 73.76 | 119.84 |
+| Largest U at 240 tok/s with full acceptance | <6, impossible | 10.39 | 17.59 | 24.80 | 39.20 | 68.00 |
+
+**Open checks.** The dev-host gfx1151 Release runtime build fails at `runtime_internal.hpp:186,992`. The V3 descriptor limit expands snapshot storage to 10,579,968 bytes against 6,291,456 and the HIP argument budget to 12,560 against 4,096. Preserve both guards. Before timing changes, trace target routing separately for committed windows and verifier rows including rejected drafts. Measure actual emissions, rank-aligned waits and cold TTFT. Require exact greedy and sampled verification plus at least five independent matched runs per side in ABBA order.
+
+## 2026-12-24 · Seven-user offline assessment at 87d70e1
+
+**Service hold active. No candidate qualified.** The checkout changed during review. Source readings and historical kernel files have separate fingerprints. No live request, runtime change, build, training, service action or deployment by this assessment. No measured slowest-user rate or physical ceiling.
+
+- A fixed 60 s interval needs at least 7,200 or 10,080 confirmed outputs for **each** of seven owners at 120 or 168 tok/s. Totals must reach 50,400 or 70,560 in that same interval. Allowing six outputs per step gives 50.00 or 35.71 ms. Six historical seven-slot entries in the numeric journal (2019–2021 and 2023–2025) contain 218 rows in 1.64884 summed step seconds, median 275.875 ms [267.71, 280.61]. Even crediting every row would give only 132.21/s total on those steps. Owner, acceptance and delivery records are absent.
+- In the older 4K ledger model, 42 verifier rows at 120/s allow 24.79 distinct target experts per layer versus 185.81 under independent uniform routing. Neither target routing nor physical bytes were measured. The separate optimistic rank model and ordered scheduling examples in limits.md allow skipped turns. Never extend a short-window exclusion across boundaries without accounting for shared reads and opening inventory.
+- Saved 553-metric screens at 1% tolerance failed. Regressed / inconclusive counts were 111 / 104 for the V16b pool, 16 / 28 for V16c with ten groups and 12 / 28 for V16d with six groups. V16d2 had only two groups, below the gate minimum, and failed the event-level screen with 47 / 110. Groups of ten event samples do not establish independent trials. No full-build identities, exact parity or matched seven-owner results. Reject promotion.
+- The planned mixed group uses two chats, four unrelated coding tasks and one fresh image, rotating owners, roles and contexts from 2K through 131K. Grade cold images separately and measure peer stalls at 512/513 and 631/632 expanded positions. Require owner-scoped image reuse, unchanged numerical order and exact next-turn state. Compare CPU guard decisions to paired allowed and denied cases under concurrent load, counting timeout, false refusal, unsafe permit and lost legitimate work separately.
+- **Next after explicit release.** One experiment owner verifies access, binary and model identity, rollback, restoration and a trusted exact control before isolation. Compare seven matched 4K starts target-only versus five proposals with suffix and seeds off. Trace every target routing path, actual paid rows, per-rank traffic, link completion, first consumer and client delivery. Keep traces out of timed builds. Require three full matched ABBA cycles per claim, all workloads, exactness, thermal soak and restoration.
+
+Private evidence under `logs/v16-phase0-86b83ac/offline-2412/` includes `ASSESSMENT.md`, `scorecard.json`, `matrix.md`, `kernel-evidence.md`, `reviews/timing/gates.txt.gz`, `panels-gate.txt.gz`, `screens-d-gate.txt.gz`, `verification.md` and the source and data manifests. From the original checkout, `bash logs/v16-phase0-86b83ac/offline-2412/replay.sh` checks archived inputs and reproduces the arithmetic. No benchmark or production executable is invoked.
+
+## 2026-12-25 · V17.1 qualification on three gfx1151 ranks
+
+**No promotion.** Source base `87d70e1` plus the preserved local overlay, SHA-256 `098be56c48ff8e458de865ddd24ee58dc916abba1d14c468e867e6c5b21311b3`. Hardware and weight files stayed unchanged. Both nonleader E810 links negotiated PCIe Gen3 ×4. Measurements below used stock power and the existing RoCE triangle. Earlier controller interruption left service down from 22:52:40 on Dec 24 until 00:45:05 UTC on Dec 25. Subsequent trials used a separate restoration process and verified all three original services after each drain.
+
+### Serving baseline and decode
+
+- Target-only V17.1 cold prompts of 4,096, 8,192, 65,536 and 69,650 tokens took 3,794.506, 6,761.727, 46,437.854 and 51,859.784 ms to first token at the client. Engine rates were 1,079.510, 1,211.569, 1,411.269 and 1,343.050 tokens/s. These are single observations. The four-token cap yielded incomplete answers on longer prompts. A raw 8,192-row schedule changed the 69,650-token answer. Rejected.
+- V2e with suffix 512 matched 0/7 solo chat output digests, down from 20.15 to 19.03 tokens/s within turns. Rejected. The scalar series stopped after arm 05, which matched 7,648 token IDs but passed only 1/7 strict cases. The 2,193-update draft checkpoint reloaded successfully. The 83-trajectory validation measured full-block τ of 1.548883 and first-position acceptance of 0.3268. No test split or live throughput credit.
+- The eager control, transport and parity fixes, and BF16 collective threshold candidate each passed 36/36 resumed-prompt traces per rank with greedy, filtered and full sampling. The separate seven-owner measurement used independent scopes, 128-token cold inputs and 12 simultaneous decode steps. All three ranks matched tokens, FP32 head logits, prefix state and rings. The BF16 mode changed on 492 calls and all 480 FP32 reductions stayed unchanged per arm.
+
+| Test | Control | Candidate | Result |
+|---|---:|---:|---|
+| Seven-owner step, 65,536 vs 73,728 bytes | 82.885 ms | 82.691 ms | +0.23% improvement, 95% CI −0.39% to +1.05% |
+| Seven-owner rate per user | 12.06487 tok/s | 12.09323 tok/s | +0.24%, 95% CI −0.40% to +1.06% |
+
+Three interleaved ABBA blocks, six observations per arm, zero regression tolerance. Both metrics passed without significant change. Keep 65,536. Timing excludes prompt processing and the gateway.
+
+### Grouped MoE and prefill
+
+All grouped comparisons used eight observations per arm, four ABBA blocks, native U2 and a zero-regression gate. The isolated GPU probe excludes model loading and other layers.
+
+- V3 initially failed a one-row exact check. Correcting the K32 lane exchange produced 85/85 parity and 547/547 checks in the timing run. V3 still regressed on 28/36 cases. Uniform cold 4,096 rows took 49.614 ms versus 39.026 ms. Reject V3.
+- The original kernel processed 4,096 rows in one pass faster than two 2,048-row passes on all six cache and routing profiles. Throughput rose 10.7–30.5%. Uniform cold fell from 47.490 to 38.687 ms. Repeating the comparison in a separate binary again passed 6/6. This gain applies only to the isolated operation.
+- The 64-row stream variant passed 85/85 parity and 547/547 timing checks. It reduced gate/up register allocation from 191 to 144 VGPRs and local memory from 52,608 to 26,112 bytes. All 18 large cases regressed. Uniform cold 4,096 rose from 38.724 to 55.407 ms, 43.08% slower (95% CI 41.53–44.25%). Reject.
+- The first absolute-slice run stopped during loading and was recovered. The next finished all seven internal lengths through 69,650. Against the independent reference, each rank matched 36/36 prefix checkpoints and all 12 greedy token traces but differed on 22/24 sampled traces and all 36 logit and ring digests. The original result parser also rejected a control label. Independent replay verified the differences. Reject without timing. The first divergent dispatch used cached rows when choosing the projection for a resumed tail.
+
+### Auxiliary models
+
+- The first dedicated Armor port failed a simulated byte gather. With the reviewed prefill transport, Release and ASan/UBSan passed 3/3 transport and 11/11 CPU Armor tests. The unchanged native d1-2B checkpoint passed three Release suites. Three simulated ranks matched single-rank C2 on 184- and 182-token cases and a two-owner burst, including logits, scores, decisions and reasons at 0 ULP. Physical RoCE, deadline and serving gates remain open.
+- OCR layout is published F32 with I64 metadata. Recognition is BF16. A development diagnostic matched 235,715,790 F32 values, 59 quadrilaterals and 49 crops on three synthetic scans but required 60,182,782 bytes of CPU-specific correction data. Exclude it from production. The NPU resident plugin passed 13/13 host tests with synthetic weights and scripted device replies. No physical STT speed or WER claim.
+
+Local evidence under `logs/v16-phase0-86b83ac/live-2412/` includes `results/notes.md`, `draft15/early/early_short02.log`, `wave17/b7-gate/receipts.sha256`, `wave17/moe-results.sha256`, `wave17/rejected-p7r.sha256`, and `wave17/armor-host.sha256`.
