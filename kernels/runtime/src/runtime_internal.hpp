@@ -367,7 +367,10 @@ struct TokenHistory {
     std::vector<uint32_t> tokens, previous, latest;
     uint32_t end = 0, begin = 0;
     uint32_t at(uint32_t pos) const { return tokens[pos % capacity]; }
-    void append(uint32_t token);
+    void append(uint32_t token, bool index = true);
+private:
+    uint64_t key = 0;
+    void grow(uint32_t slot, bool index);
 };
 
 constexpr uint32_t kPrefixSlots = 128;
@@ -507,6 +510,13 @@ struct SeqState {
         return std::clamp(unsigned(ema_accept * 2.f), 1u, limit);
     }
     uint32_t external_source = 0;
+    // An offer reserves verification width, but has no token IDs or q yet.
+    struct Offer {
+        uint64_t step;
+        unsigned anchor, count;
+        SampleParams sp;
+    } offer{};
+    unsigned available_drafts() const { return offer.count ? offer.count : pending_draft_count; }
     uint32_t pending_draft_count = 0;
     uint32_t pending_drafts[kSpecCompMaxRows] = {};
     bool pending_q_deterministic = false;
@@ -550,6 +560,19 @@ using DraftBatch = DraftGroup<kSpecSlots>;
 using DsparkBatch = DraftGroup<kDsparkSlots>;
 static_assert(sizeof(DsparkBatch)+256 <= 4096);
 
+// Depths 0 and 1 are always live. One byte per remaining depth
+// identifies the prefix of the sorted batch that needs correction.
+struct CorrectionRows {
+    static_assert(kDflyRows == 6 && kDflySlots < 256);
+    uint32_t live = UINT32_MAX;
+#if defined(__HIP__)
+    __attribute__((host, device))
+#endif
+    bool keep(unsigned slot, unsigned depth) const {
+        return depth < 2 || slot < ((live >> (8*(depth-2))) & 255u);
+    }
+};
+
 // Sort by decreasing depth once. The live sequences at every correction
 // depth form a prefix. Backbone rows remain six contiguous rows per slot.
 struct DflyBatch {
@@ -575,6 +598,13 @@ struct DflyBatch {
         unsigned n = size;
         while (n && slots[n-1].count < depth) --n;
         return n;
+    }
+    CorrectionRows correction_rows() const {
+        if (size && slots[size-1].count == kDflyRows-1) return {};
+        CorrectionRows out{0};
+        for (unsigned j = 2; j < kDflyRows; ++j)
+            out.live |= live(j) << (8*(j-2));
+        return out;
     }
     unsigned noise_row(unsigned index) const {
         for (unsigned j = 1; j < kDflyRows; ++j) {
@@ -608,6 +638,7 @@ struct SlotMeta {
     PrefixRequest prefix;
     SampleParams sp;
     uint32_t total_prompt_tokens = 0, late_flags = 0, draft_source = 0, prefix_start = 0;
+    bool deferred = false;
 };
 struct StepPlan {
     uint64_t step_id = 0;
@@ -1551,7 +1582,11 @@ hm_engine_status_t mtp_seed(Engine &e, uint32_t rows, std::span<const int> row_s
 hm_engine_status_t readback_args(Engine &e, uint32_t rows);
 bool apply_external_seed(Engine &e, SeqState &seq, unsigned limit);
 hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests,
-                               unsigned active, DraftBatch &batch);
+                               unsigned active, DraftBatch &batch, uint64_t defer_step = 0);
+using DraftRunner = hm_engine_status_t(Engine &, const DraftBatch &, uint64_t);
+DraftRunner run_drafts;
+DsparkBatch dspark_backbone(const Engine &e, const DsparkBatch &head, unsigned *indices);
+hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run = run_drafts);
 hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool greedy, uint64_t step);
 hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
                                  unsigned active, uint64_t step);
@@ -1564,7 +1599,8 @@ SeqState *seq_lookup(Engine &e, uint32_t seq_id, bool create);
 /* Device glue kernel wrappers (runtime_ops.hip). All buffers are device pointers. */
 namespace ops {
 void set_ctx(void *stream, uint32_t *device_error);
-void dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t rows);
+void dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t rows,
+               CorrectionRows limits = {});
 void dfly_prepare(Engine &e, const DflyBatch &batch);
 void dfly_anchors(Engine &e, const DflyBatch &batch);
 void dfly_fuse(Engine &e, const DflyBatch &batch, const uint16_t *projection);
@@ -1593,9 +1629,10 @@ inline hm::ZipStrip correction_weights(const uint16_t *raw, hm_zip3 packed, unsi
     __builtin_memcpy(&v, raw+i, sizeof(v));
     return v;
 }
-// A negative slot starts all hidden projections. A nonnegative slot completes one embedding.
+// A negative slot starts the live hidden projections. A nonnegative slot completes one embedding.
 hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot,
-                                unsigned live = 1, unsigned sequences = 1);
+                                unsigned live = 1, unsigned sequences = 1,
+                                CorrectionRows limits = {});
 void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos, unsigned sequences = 1);
 void dfly_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gate,
                      unsigned live = 1, unsigned sequences = 1);

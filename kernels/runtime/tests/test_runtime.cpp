@@ -5765,6 +5765,156 @@ static void test_tier1_fusions() {
 
 int run_fabric_parity();
 
+static void test_late_seeds() {
+    hm_engine e;
+    e.suffix_limit = 32;
+    e.slot_seq.resize(kMaxSeqSlots);
+    SeqState seq[2];
+    DraftRequest requests[2];
+    hm_step_batch_t b{};
+    b.abi_version = HM_ENGINE_ABI_VERSION;
+    b.world_size = HM_ENGINE_WORLD_SIZE;
+    b.step_id = 2;
+    b.n_slots = b.n_inline_tokens = 2;
+    for (unsigned i = 0; i < 2; ++i) {
+        auto &s = seq[i];
+        s.seq_id = 17+i;
+        s.slot = 255-i;
+        s.sp.flags = 1;
+        s.sp.temperature = i ? .7f : 0.f;
+        s.sp.top_k = i ? 33 : 0;
+        s.processed = 64+i;
+        s.emitted = 1;
+        e.slot_seq[s.slot] = e.seqs[s.seq_id] = &s;
+        requests[i] = {&s,100+i};
+        b.slots[i].seq_id = s.seq_id;
+        b.slots[i].flags = b.slots[i].token_count = 1;
+        b.slots[i].token_offset = i;
+        b.inline_tokens[i] = requests[i].anchor;
+    }
+    CHECK(propose_batch(e,requests,2,1) == HM_ENGINE_OK);
+    for (auto &s : seq) CHECK(!s.pending_draft_count && !s.pending_q_probs.capacity());
+    unsigned suffix[] = {11,12}, tool[] = {21,22,23};
+    CHECK(hm_engine_seed_drafts(&e,18,tool,3,HM_DRAFT_SOURCE_TEMPLATE) == HM_ENGINE_OK);
+    CHECK(hm_engine_seed_drafts(&e,17,suffix,2,HM_DRAFT_SOURCE_SUFFIX) == HM_ENGINE_OK);
+    e.last_step_id = 1;
+    StepPlan p;
+    CHECK(step_plan_build(e,b,p) == HM_ENGINE_OK && valid_spec_batch(p));
+    CHECK(p.rows.size() == 7 && p.slots[0].draft_source == HM_DRAFT_SOURCE_SUFFIX &&
+          p.slots[1].draft_source == HM_DRAFT_SOURCE_TEMPLATE);
+    CHECK(p.spec_drafts[0] == 11 && p.spec_drafts[1] == 12 &&
+          p.spec_drafts[3] == 21 && p.spec_drafts[5] == 23);
+    CHECK(e.seeds.empty());
+    CHECK(resolve_drafts(e,p) == HM_ENGINE_OK);
+
+    e.w.dfly = std::make_unique<ModelWeights::DflyW>();
+    e.spec_multi_k = 5;
+    CHECK(propose_batch(e,requests,2,5) == HM_ENGINE_OK);
+    CHECK(seq[1].available_drafts() == 5 && !seq[1].pending_draft_count);
+    seq[1].ema_accept = .75f;
+    hm_runtime_sample_params_t target{18,.9f,.95f,7,42,0,0,1};
+    CHECK(hm_engine_set_seq_sampling(&e,&target) == HM_ENGINE_OK);
+    e.last_step_id = 8;
+    b.step_id = 9;
+    CHECK(hm_engine_seed_drafts(&e,17,tool,3,HM_DRAFT_SOURCE_TEMPLATE) == HM_ENGINE_OK);
+    CHECK(step_plan_build(e,b,p) == HM_ENGINE_OK && valid_spec_batch(p));
+    CHECK(p.slots[0].draft_source == HM_DRAFT_SOURCE_TEMPLATE && !p.slots[0].deferred);
+    CHECK(p.slots[1].deferred && !p.slots[1].draft_source && p.slots[1].token_count == 2);
+    std::vector<uint32_t> words;
+    CHECK(plan_build_words(p,words) == HM_ENGINE_OK);
+    StepPlan peer;
+    plan_parse_words(words,peer);
+    CHECK(valid_spec_batch(peer) && peer.slots[1].deferred);
+    auto model = +[](Engine &engine, const DraftBatch &batch, uint64_t step) {
+        CHECK(step == 5 && batch.size == 1 && batch.rows == 1);
+        auto &a = batch.slots[0];
+        auto &s = *engine.slot_seq[a.slot];
+        CHECK(s.seq_id == 18 && a.anchor == 101 && a.pos == 65);
+        CHECK(s.sp.temperature == .7f && s.sp.top_k == 33 && !s.sp.seed);
+        CHECK(!s.pending_draft_count && s.pending_q_probs.empty());
+        s.pending_drafts[0] = 71;
+        s.pending_draft_count = 1;
+        s.pending_q_probs.resize(kVocab);
+        s.pending_q_probs[71] = 1;
+        return HM_ENGINE_OK;
+    };
+    auto bad = peer;
+    bad.rows.back().token_id = bad.spec_drafts[4] = 100;
+    CHECK(resolve_drafts(e,bad,*model) == HM_ENGINE_E_PROTOCOL);
+    bad = peer;
+    bad.rows[4].token_id = 102;
+    CHECK(resolve_drafts(e,bad,*model) == HM_ENGINE_E_PROTOCOL);
+    bad = peer;
+    bad.slots[1].draft_source = HM_DRAFT_SOURCE_SUFFIX;
+    CHECK(resolve_drafts(e,bad,*model) == HM_ENGINE_E_PROTOCOL);
+    bad = peer;
+    bad.slots[1].deferred = false;
+    CHECK(resolve_drafts(e,bad,*model) == HM_ENGINE_E_PROTOCOL);
+    CHECK(resolve_drafts(e,peer,*model) == HM_ENGINE_OK && valid_spec_batch(peer));
+    CHECK(!peer.slots[1].deferred && peer.spec_drafts[4] == 71 && peer.rows.back().token_id == 71);
+    CHECK(seq[1].pending_q_probs.size() == kVocab && seq[1].pending_q_probs[71] == 1);
+    CHECK(seq[1].sp.temperature == .9f && seq[1].sp.top_k == 7 && seq[1].sp.seed == 42);
+    CHECK(seq[0].pending_q_probs.empty() && peer.spec_drafts[0] == 21 && peer.spec_drafts[2] == 23);
+    CHECK(seq[0].emitted == 1 && seq[1].emitted == 1 && seq[1].ema_accept == .75f);
+
+    b.n_slots = b.n_inline_tokens = 1;
+    seq[0].sp.flags = 0;
+    CHECK(hm_engine_seed_drafts(&e,17,tool,3,HM_DRAFT_SOURCE_TEMPLATE) == HM_ENGINE_OK);
+    CHECK(step_plan_build(e,b,p) == HM_ENGINE_OK && !p.spec_verify);
+    CHECK(p.rows.size() == 1 && !p.slots[0].draft_source && !p.slots[0].deferred);
+}
+
+static void test_dspark_head_rows() {
+    Engine e;
+    SeqState owners[kDsparkSlots];
+    e.slot_seq.resize(kDsparkSlots);
+    for (unsigned n : {1u,4u,16u,17u,kDsparkSlots}) {
+        DsparkBatch head;
+        for (unsigned i = 0; i < n; ++i) {
+            auto slot = kDsparkSlots-1-i;
+            auto &s = owners[i];
+            e.slot_seq[slot] = &s;
+            s.offer = {7,800+i,5,s.sp};
+            auto keep = n == 16 ? 1u : 1+i%5;
+            head.slots[head.size++] = {head.rows,keep,800+i,slot,120+i};
+            head.rows += keep;
+            head.width = std::max(head.width,head.slots[i].window()+keep);
+        }
+        unsigned source[kDsparkSlots*kMtpBlock];
+        auto full = dspark_backbone(e,head,source);
+        CHECK(full.rows == n*5 && full.size == n);
+        CHECK(full.width == std::min(120+n-1,unsigned(kWindow))+5);
+        for (unsigned i = 0; i < n; ++i) {
+            auto &s = head.slots[i];
+            CHECK(full.slots[i].base == i*5 && full.slots[i].count == 5);
+            CHECK(full.slots[i].anchor == s.anchor && full.slots[i].slot == s.slot);
+            for (unsigned d = 0; d < s.count; ++d) CHECK(source[s.base+d] == i*5+d);
+        }
+        if (n == 16) CHECK(head.rows == 16 && ProjectionSlice{full.rows}.launch(head.rows,false) == 17);
+    }
+}
+
+static void test_disabled_suffix_history() {
+    hm_engine e;
+    e.suffix_limit = 0;
+    SeqState s;
+    TokenSink sink{e,nullptr,nullptr};
+    for (unsigned i = 0; i < 40; ++i) sink.emit(s,0,10+i%8);
+    CHECK(s.history.end == 40 && s.history.at(39) == 17 && s.emitted == 40);
+    CHECK(s.history.previous.empty() && s.history.latest.empty());
+    auto &prefix = e.prefixes[0];
+    prefix.token_end = 200;
+    prefix.tail = {5,6,7};
+    share_prefix(e,s,0);
+    CHECK(s.history.begin == 197 && s.history.end == 200 && s.history.at(199) == 7);
+    CHECK(s.history.previous.empty() && s.history.latest.empty());
+    uint32_t token = 12;
+    CHECK(hm_engine_seed_drafts(&e,19,&token,1,HM_DRAFT_SOURCE_SUFFIX) == HM_ENGINE_OK);
+    CHECK(e.seeds.empty());
+    token = kVocab;
+    CHECK(hm_engine_seed_drafts(&e,19,&token,1,HM_DRAFT_SOURCE_SUFFIX) == HM_ENGINE_E_INVALID);
+}
+
 int main(int argc, char **argv) {
     if (argc != 1) {
         if (argc != 2 || std::string_view(argv[1]) != "--fabric-parity" || !gpu_tests() ||
@@ -5858,6 +6008,9 @@ int main(int argc, char **argv) {
         CHECK(step_plan_build(e, batch, p) == HM_ENGINE_OK && p.spec_verify && p.rows.size() == 23);
         CHECK(p.slots[6].token_count == 17 && p.slots[0].token_count == 1);
     }
+    test_late_seeds();
+    test_dspark_head_rows();
+    test_disabled_suffix_history();
     test_engram_worker();
     test_switches();
     test_dspark_options();

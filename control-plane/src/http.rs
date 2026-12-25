@@ -971,7 +971,11 @@ async fn chat_completions(
         divergence.hit_ratio_milli,
     );
     let session_request = parse_session_request(&headers, &auth, model_id, tok_hash)?;
-    let template_plan = DsmlTemplatePlan::build(&request, &state.tokenizer).map(Arc::new);
+    let template_plan = if state.scheduler.supports_seed_drafts() {
+        DsmlTemplatePlan::build(&request, &state.tokenizer).map(Arc::new)
+    } else {
+        None
+    };
 
     let use_prefix_cache = state.scheduler.supports_prefix_cache();
     let outcome = if use_prefix_cache {

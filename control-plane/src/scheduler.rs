@@ -812,6 +812,10 @@ impl Scheduler {
         self.backend.supports_prefix_cache()
     }
 
+    pub fn supports_seed_drafts(&self) -> bool {
+        self.backend.supports_seed_drafts()
+    }
+
     pub fn backend_uses_live_prefix_cache(&self) -> bool {
         self.backend.uses_live_prefix_cache()
     }

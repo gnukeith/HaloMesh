@@ -17,7 +17,7 @@
 
 namespace hmrt {
 
-static constexpr uint32_t kPlanMagic = 0x484D5034u;
+static constexpr uint32_t kPlanMagic = 0x484D5035u;
 static constexpr uint32_t kCmdReady = 0x484D5244u;
 static constexpr uint32_t kCmdHeartbeat = 0x484D4842u;
 static constexpr uint32_t kCmdStep = 0x484D5354u;
@@ -909,7 +909,7 @@ hm_engine_status_t plan_build_words(const StepPlan &plan, std::vector<uint32_t> 
         push32(words, sm.seq_id);
         push32(words, sm.pos);
         push32(words, sm.token_count);
-        push32(words, uint32_t(sm.kind) | (uint32_t(sm.flags) << 8));
+        push32(words, uint32_t(sm.kind) | (uint32_t(sm.flags) << 8) | (uint32_t(sm.deferred) << 16));
         float t = sm.sp.temperature, tp = sm.sp.top_p;
         uint32_t tb, tpb;
         std::memcpy(&tb, &t, 4);
@@ -1014,6 +1014,12 @@ void plan_parse_words(const std::vector<uint32_t> &words, StepPlan &plan) {
         uint32_t kf = rd32(words, i);
         sm.kind = uint8_t(kf & 0xff);
         sm.flags = uint8_t(kf >> 8);
+        sm.deferred = (kf & (1u << 16)) != 0;
+        if ((kf >> 17) || (sm.deferred && (!plan.spec_verify || sm.kind || sm.token_count < 2 ||
+                                           sm.token_count > kMtpBlock+1))) {
+            plan.clear();
+            return;
+        }
         uint32_t tb = rd32(words, i), tpb = rd32(words, i);
         std::memcpy(&sm.sp.temperature, &tb, 4);
         std::memcpy(&sm.sp.top_p, &tpb, 4);
@@ -1084,7 +1090,7 @@ static hm_engine_status_t batch_draft_counts(Engine &e, const hm_step_batch_t &b
         // requests. The nonadaptive control keeps its all-or-nothing policy.
         bool enabled = s->sp.flags & 1u;
         if (!enabled && !e.adaptive) return HM_ENGINE_OK;
-        auto count = enabled ? std::min(s->pending_draft_count,
+        auto count = enabled ? std::min(s->available_drafts(),
                                         s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k)) : 0u;
         auto plan = spec_verify_plan(count,s->pending_drafts,s->processed,s->emitted,s->sp.max_tokens);
         if (!plan.rows) return HM_ENGINE_E_CAPACITY;
@@ -1139,7 +1145,7 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
         auto &slot = batch.slots[i];
         if (slot.total_prompt_tokens > HM_CONTEXT_MAX ||
             (slot.late_flags & ~HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS)) return HM_ENGINE_E_PROTOCOL;
-        if (slot.kind) continue;
+        if (slot.kind || !e.suffix_limit) continue;
         if (auto *s = seq_lookup(e,slot.seq_id,false); s && (s->sp.flags & 1u))
             apply_external_seed(e,*s,e.suffix_limit);
     }
@@ -1226,16 +1232,17 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
         uint32_t slot_index = uint32_t(plan.slots.size());
         plan.slots.push_back(meta);
         if ((batch_verify && !slot.kind) || (slot.kind == 0 && batch.n_slots == 1 && slot.token_count == 1 &&
-                             (s->sp.flags & 1u) && s->pending_draft_count > 0)) {
+                             (s->sp.flags & 1u) && s->available_drafts() > 0)) {
             uint32_t count = batch_verify ? counts[si] :
-                spec_verify_plan(s->pending_draft_count, s->pending_drafts, start_pos,
+                spec_verify_plan(s->available_drafts(), s->pending_drafts, start_pos,
                                  s->emitted, s->sp.max_tokens).rows;
             if (!count) return HM_ENGINE_E_CAPACITY;
             plan.spec_verify = 1;
             if (count == 1)
                 plan.slots[slot_index].draft_source = 0;
-            else if (s->pending_q_deterministic && !meta.draft_source)
+            else if (s->suffix_hit && !meta.draft_source)
                 plan.slots[slot_index].draft_source = HM_DRAFT_SOURCE_SUFFIX;
+            plan.slots[slot_index].deferred = count > 1 && s->offer.count && !meta.draft_source;
             std::copy_n(s->pending_drafts, count-1, plan.spec_drafts+plan.rows.size());
             uint32_t tok0 = tokens[slot.token_offset];
             for (uint32_t k = 0; k < count; ++k) {
@@ -1252,6 +1259,7 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
             plan.slots[slot_index].token_count = count;
             continue;
         }
+        if (!slot.kind) plan.slots[slot_index].draft_source = 0;
         bool emit = (slot.flags & 1u) != 0;
         uint32_t row_start = uint32_t(plan.rows.size());
         if (replay) {
@@ -1837,6 +1845,7 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_seed_drafts(
         if (count > kSpecMaxDrafts) return HM_ENGINE_E_CAPACITY;
         for (unsigned i = 0; i < count; ++i)
             if (tokens[i] >= kVocab) return HM_ENGINE_E_INVALID;
+        if (count && !eng->suffix_limit) return HM_ENGINE_OK;
         std::lock_guard<std::mutex> lock(eng->step_mu);
         if (!count) {
             eng->seeds.erase(seq_id);

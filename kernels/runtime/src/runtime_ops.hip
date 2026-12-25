@@ -2925,7 +2925,8 @@ __global__ void k_dfly_anchors(DflyBatch batch, uint16_t *x, const uint16_t *emb
         dst[d] = dfly_norm_value(src[d],inv,w[d]);
 }
 
-__global__ void k_dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out) {
+__global__ void k_dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, CorrectionRows limits) {
+    if (limits.live != UINT32_MAX && !limits.keep(blockIdx.x/kDflyRows,blockIdx.x%kDflyRows)) return;
     __shared__ float sums[8];
     x += blockIdx.x * kHidden;
     out += blockIdx.x * kHidden;
@@ -3062,9 +3063,10 @@ struct Correction {
     }
 };
 
-template<bool Hidden>
+template<unsigned rows, bool Masked = false>
 __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *partial,
-                               unsigned slot, unsigned *err) {
+                               unsigned slot, unsigned *err, CorrectionRows limits) {
+    constexpr bool Hidden = rows > 1;
     unsigned out = blockIdx.x*4 + threadIdx.x/32, lane = threadIdx.x%32;
     unsigned row = out, b = blockIdx.y;
     p.kv.output += b*kKVDim;
@@ -3075,7 +3077,6 @@ __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *par
     Projection w = p.select(row);
     partial += b*kDflyRows*p.width*32;
     input += b*(Hidden ? kDflyRows : 1)*(kHidden/8);
-    constexpr unsigned rows = Hidden ? kDflyRows : 1;
     float acc[rows][4]{};
     if constexpr (!Hidden) {
         auto initial = partial[(slot*p.width + out)*32 + lane];
@@ -3085,14 +3086,14 @@ __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *par
         auto v = correction_weights(w.raw, w.packed, row, c, !Hidden);
 #pragma unroll
         for (unsigned j = 0; j < rows; ++j) {
-            if (Hidden && !j && out >= kKVDim) continue;
+            if ((Hidden && !j && out >= kKVDim) || (Masked && !limits.keep(b,j))) continue;
             hm::dense_accumulate(acc[j], v, input[(j*kHidden + c)/8]);
         }
     }
     if constexpr (Hidden) {
 #pragma unroll
         for (unsigned j = 0; j < rows; ++j) {
-            if (!j && out >= kKVDim) continue;
+            if ((!j && out >= kKVDim) || (Masked && !limits.keep(b,j))) continue;
             partial[(j*p.width + out)*32 + lane] = __builtin_bit_cast(Fl4, acc[j]);
         }
     } else {
@@ -3280,8 +3281,9 @@ void set_ctx(void *stream, uint32_t *device_error) {
     g_err = device_error;
 }
 
-void dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t rows) {
-    k_dfly_norm<<<rows, 256, 0, g_stream>>>(x, w, out);
+void dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t rows,
+               CorrectionRows limits) {
+    k_dfly_norm<<<rows, 256, 0, g_stream>>>(x, w, out, limits);
 }
 hm_engine_status_t dense_rows(const TensorRef &w, const uint16_t *x, unsigned rows, void *out,
                               hm_dtype_t dtype, const unsigned *ids, unsigned count) {
@@ -3340,7 +3342,7 @@ void dfly_context(Engine &e, const DflyBatch &batch, unsigned stage) {
         e.kv_full,e.attn_kv,e.attn_idx_batch,g_err);
 }
 hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot,
-                                unsigned live, unsigned sequences) {
+                                unsigned live, unsigned sequences, CorrectionRows limits) {
     const auto &w = *e.w.dfly;
     const auto &l = w.correction;
     auto matrix = [](const TensorRef &t, uint16_t *dest) {
@@ -3359,10 +3361,17 @@ hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot,
                  matrix(w.block_gate, e.comp_key), w.gate_proj.rows, width};
     auto *x = reinterpret_cast<const hm::ZipStrip *>(input);
     auto *partial = reinterpret_cast<Fl4 *>(e.moe_grouped_scratch);
-    if (slot < 0)
-        k_dfly_project<true><<<dim3(width/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
+    // Retain the six-row stride and the original reduction order. The
+    // all-K=1 case needs only the anchor KV and one correction row.
+    dim3 grid((slot == 0 ? kKVDim : width)/4,live);
+    if (slot >= 0)
+        k_dfly_project<1><<<grid,128,0,g_stream>>>(p,x,partial,j,g_err,limits);
+    else if (!limits.live)
+        k_dfly_project<2><<<grid,128,0,g_stream>>>(p,x,partial,j,g_err,limits);
+    else if (limits.live == UINT32_MAX)
+        k_dfly_project<kDflyRows><<<grid,128,0,g_stream>>>(p,x,partial,j,g_err,limits);
     else
-        k_dfly_project<false><<<dim3((j ? width : kKVDim)/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
+        k_dfly_project<kDflyRows,true><<<grid,128,0,g_stream>>>(p,x,partial,j,g_err,limits);
     return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 }
 void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos, unsigned sequences) {

@@ -160,7 +160,7 @@ void share_prefix(Engine &e, SeqState &s, uint32_t id) {
     auto &cp = e.prefixes[id];
     s.history = {};
     s.history.begin = s.history.end = cp.token_end-uint32_t(cp.tail.size());
-    for (auto token : cp.tail) s.history.append(token);
+    for (auto token : cp.tail) s.history.append(token, e.suffix_limit != 0);
     s.processed = cp.token_end;
     s.prefix = cp.key;
     std::copy_n(cp.eng_hist, 3, s.eng_hist);

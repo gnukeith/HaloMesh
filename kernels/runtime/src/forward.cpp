@@ -1801,14 +1801,16 @@ void TokenSink::emit(SeqState &s, unsigned slot, uint32_t token) {
         if (callback(context,&event)) status = HM_ENGINE_E_PROTOCOL;
     }
     ++s.emitted;
-    s.history.append(token);
+    s.history.append(token, engine.suffix_limit != 0);
     if (eos) s.finished = true;
 }
 
-hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_t cb,
+hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb_t cb,
                                    void *cb_ctx) {
     ops::set_ctx(e.stream, e.device_error);
     if (!e.load_done || !e.fabric_ready) return HM_ENGINE_E_RDMA;
+    if (&input != &e.plan) e.plan = input;
+    auto &plan = e.plan;
     uint32_t rows = uint32_t(plan.rows.size());
     if (rows > uint32_t(kMaxRows)) return HM_ENGINE_E_CAPACITY;
     const bool multi = plan.spec_verify && plan.slots.size() > 1;
@@ -1818,9 +1820,13 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_
         for (uint32_t i = 1; i < rows; ++i)
             if (plan.rows[i].token_id != plan.spec_drafts[i - 1]) return HM_ENGINE_E_PROTOCOL;
     }
-    if (&plan != &e.plan) e.plan = plan;
+    if (plan.spec_verify && e.suffix_limit) {
+        auto st = resolve_drafts(e, plan);
+        if (st != HM_ENGINE_OK) return st;
+    }
     /* Resolve active sequences and cancel slots in deterministic plan order. */
     for (const auto &sm : plan.slots) {
+        if (sm.deferred) return HM_ENGINE_E_PROTOCOL;
         e.pending_prefix.erase(sm.seq_id);
         if (sm.kind == 3) {
             SeqState *s = seq_lookup(e, sm.seq_id, false);
@@ -1829,11 +1835,15 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_
         }
         SeqState *s = seq_lookup(e, sm.seq_id, true);
         if (!s) return HM_ENGINE_E_CAPACITY;
+        s->offer = {};
         if (sm.prefix.target || sm.prefix.id != kNoPrefix) {
             auto status = restore_prefix(e, *s, sm);
             if (status != HM_ENGINE_OK) return status;
         }
         if (sm.kind == 1 && s->emitted && s->processed) s->finished = false;
+        // Greedy learned proposals are still one-hot if the target sampler changed.
+        const bool learned_one_hot = plan.spec_verify && !sm.kind && sm.token_count > 1 &&
+                                     !sm.draft_source && s->pending_q_deterministic;
         s->sp = sm.sp;
         s->has_sample = true;
         s->external_source = sm.kind == 1 ? sm.draft_source : 0;
@@ -1845,6 +1855,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_
             s->pending_q_probs.clear();
             s->pending_q_deterministic = false;
         }
+        s->pending_q_deterministic |= learned_one_hot;
     }
     std::array<int,kMaxRows> row_seqslot;
     Run storage[HM_STEP_MAX_SLOTS];
@@ -1904,7 +1915,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_
                     return HM_ENGINE_E_PROTOCOL;
                 continue;
             }
-            seq.history.append(row.token_id);
+            seq.history.append(row.token_id, e.suffix_limit != 0);
             const uint32_t end = seq.history.end;
             if (end > seq.prefix_end || end%kWindow) continue;
             static_assert(TokenHistory::capacity%kWindow == 0);

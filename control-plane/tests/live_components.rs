@@ -3344,6 +3344,54 @@ fn ffi_session_park_restore_is_tenant_scoped_and_purged_on_revoke() {
 }
 
 #[test]
+fn ffi_seed_drafts_disabled_skips_owner_history() {
+    let native_off = std::env::var("HALOMESH_SUFFIX_MAX_K").as_deref() == Ok("0");
+    if !native_off {
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", "ffi_seed_drafts_disabled_skips_owner_history"])
+            .env("HALOMESH_SUFFIX_MAX_K", "0")
+            .status()
+            .expect("zero-limit worker");
+        assert!(status.success());
+    }
+    for (spec, ext) in [
+        (native_off, batch_ext_with_seed_drafts()),
+        (true, batch_ext()),
+    ] {
+        let engine = BatchMockEngine::new(100);
+        // SAFETY: the mock outlives the worker and all callbacks.
+        let backend = unsafe {
+            FfiBackend::new(&engine as *const _ as *mut c_void, batch_mock_step)
+                .with_extensions(ext)
+                .with_spec_enabled(spec)
+        };
+        let (dir, auths, scheduler) = scheduler_with_budget(
+            Arc::new(backend),
+            &[7],
+            512 * 1024 * 1024,
+            SchedulerConfig::default(),
+        );
+        let scope = SpecScope {
+            user_id: 7,
+            model_id: model_scope_id("halomesh-model"),
+            tokenizer_hash: scheduler.config().tokenizer_fingerprint,
+        };
+        assert!(!scheduler.supports_seed_drafts());
+        let store = scheduler.speculator();
+        let tail = [9, 9, 9, 9, 1000];
+        let mut guard = store.lock().expect("suffix index");
+        guard.commit_tokens(scope, &[9, 9, 9, 9, 1000, 42]);
+        let (_, rx) = submit_async_request(&scheduler, &auths[0], 7, vec![9; 4], 3, None, None);
+        let result = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(result.output_tokens, 3);
+        assert!(engine.seeds().is_empty());
+        assert_eq!(guard.query(scope, &tail).unwrap().draft_tokens, [42]);
+        assert!(guard.query(scope, &[9, 9, 1000, 1001]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
 fn ffi_seed_drafts_suffix_and_commit_steps() {
     let engine = BatchMockEngine::new(100);
     let backend = batch_backend_with(&engine, batch_ext_with_seed_drafts(), false, Some(16), None);

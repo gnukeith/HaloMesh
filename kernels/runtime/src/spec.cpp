@@ -2,6 +2,7 @@
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -47,6 +48,28 @@ SpecVerifyPlan spec_verify_plan(uint32_t pending_draft_count, const uint32_t *pe
     out.drafts = V > 0 ? V - 1u : 0u;
     out.draft_tokens = {pending_drafts,out.drafts};
     return out;
+}
+
+// All offered DSpark rows are noncausal keys. The head and Markov
+// projections need only the retained prefixes, in the same owner order.
+DsparkBatch dspark_backbone(const Engine &e, const DsparkBatch &head, unsigned *indices) {
+    DsparkBatch full = head;
+    full.rows = 0;
+    for (unsigned i = 0; i < head.size; ++i) {
+        auto &s = full.slots[i];
+        s.base = full.rows;
+        s.count = std::max(s.count, e.slot_seq[s.slot]->offer.count);
+        full.rows += s.count;
+        full.width = std::max(full.width, s.window() + s.count);
+    }
+    if (full.rows != head.rows) {
+        for (unsigned i = 0; i < head.size; ++i) {
+            auto &s = head.slots[i];
+            for (unsigned j = 0; j < s.count; ++j)
+                indices[s.base + j] = full.slots[i].base + j;
+        }
+    }
+    return full;
 }
 
 static hm_engine_status_t mtp_full_bf16(Engine &e, const uint16_t *x, const TensorRef &w,
@@ -167,9 +190,12 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
     if (e.w.layers.size() < kLayers+kMtpLayers || !e.w.mtp_main_proj.ptr) return HM_ENGINE_E_INVALID;
     ops::set_ctx(e.stream, e.device_error);
     hm_context ctx = sctx(e);
-    const uint32_t B = batch.rows;
+    // Keep the async row upload separate from the next depth's pick buffer.
+    auto *source = e.arg_host_buf + kMaxRows;
+    auto full = dspark_backbone(e, batch, source);
+    const uint32_t B = full.rows;
     auto stream = static_cast<hipStream_t>(e.stream);
-    ops::draft_metadata(e,batch);
+    ops::draft_metadata(e, full);
     ops::fill_zero(e.x_norm, size_t(B) * kHidden * 2);
     ops::embed_gather(e.w.embed, B, e.group_start_dev, e.x_norm, kHidden);
     hm_engine_status_t st = allreduce_bf16_inplace(e, e.x_norm, B * kHidden);
@@ -250,7 +276,7 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
                     HM_OK)
                 return HM_ENGINE_E_HIP;
         }
-        ops::draft_context(e,batch,stage);
+        ops::draft_context(e, full, stage);
         hm_attention pa{};
         pa.q = reinterpret_cast<const hm_bf16 *>(e.q_buf);
         pa.kv = reinterpret_cast<const hm_bf16 *>(e.attn_kv);
@@ -261,8 +287,8 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
         pa.output = e.attn_packed;
         pa.m = B;
         pa.heads = L.local_heads;
-        pa.n = batch.size*batch.width;
-        pa.width = batch.width;
+        pa.n = full.size*full.width;
+        pa.width = full.width;
         pa.layer = 0;
         pa.tree_start = 0;
         if (hm_sparse_mla(ctx, pa) != HM_OK) return HM_ENGINE_E_HIP;
@@ -339,17 +365,25 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
                                  reinterpret_cast<const uint16_t *>(e.w.mtp_norm.ptr), B, e.x_norm);
         if (st != HM_ENGINE_OK) return st;
     }
-    st = linear_bf16_to_f32(e, e.x_norm, e.w.head, B, e.index_logits);
+    const uint16_t *input = e.x_norm;
+    if (B != batch.rows && source[batch.rows-1]+1 != batch.rows) {
+        if (hipMemcpyAsync(e.group_start_dev, source, batch.rows*4, hipMemcpyHostToDevice, stream) != hipSuccess)
+            return HM_ENGINE_E_HIP;
+        ops::gather_rows_bf16(e.x_norm, kHidden, e.group_start_dev, batch.rows, e.ffn_out_x);
+        input = e.ffn_out_x;
+    }
+    st = linear_bf16_to_f32(e, input, e.w.head, batch.rows, e.index_logits, B);
     if (st != HM_ENGINE_OK) return st;
     // The Markov term depends on the last pick. Advance a depth at a time,
     // compacting only live sequences and preserving each sequence's RNG counters.
     for (unsigned depth = 0; depth < e.dspark_k; ++depth) {
         SeqState *seqs[kSpecSlots];
-        unsigned count = 0;
+        unsigned count = 0, original = 0;
         bool greedy = false;
         bool all_greedy = true;
         for (unsigned i = 0; i < batch.size; ++i) {
             auto &s = batch.slots[i];
+            original += depth < full.slots[i].count;
             if (depth >= s.count) continue;
             auto &seq = *e.slot_seq[s.slot];
             seqs[count] = &seq;
@@ -394,7 +428,7 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
             const size_t logits = size_t(count)*e.w.head_rows;
             if (2*logits*sizeof(float) > kTmpF32Bytes) return HM_ENGINE_E_CAPACITY;
             float *bias = e.tmp_f32+logits;
-            st = linear_bf16_to_f32(e,e.tmp_bf16,e.w.markov_head,count,bias);
+            st = linear_bf16_to_f32(e, e.tmp_bf16, e.w.markov_head, count, bias, original);
             if (st != HM_ENGINE_OK) return st;
             ops::head_add_markov(e.index_logits,bias,count,e.w.head_rows,
                                  e.group_start_dev+batch.size,e.tmp_f32);
@@ -635,8 +669,9 @@ hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool gree
         if (st != HM_ENGINE_OK) return st;
         ops::dfly_shortlist(e.index_logits,head.rows,k,e.cand_ids,n);
     }
-    ops::dfly_norm(e.x_norm,bf(e.w.dfly->hidden_norm),e.h_bf16,batch.rows());
-    st = ops::dfly_project(e,e.h_bf16,-1,batch.size,batch.size);
+    auto limits = batch.correction_rows();
+    ops::dfly_norm(e.x_norm, bf(e.w.dfly->hidden_norm), e.h_bf16, batch.rows(), limits);
+    st = ops::dfly_project(e, e.h_bf16, -1, batch.size, batch.size, limits);
     if (st != HM_ENGINE_OK) return st;
     uint32_t picks[kDflySlots]{};
     unsigned first = 0;
@@ -681,23 +716,40 @@ hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool gree
     return HM_ENGINE_OK;
 }
 
-void TokenHistory::append(uint32_t token) {
+void TokenHistory::grow(uint32_t slot, bool index) {
+    // Reserve once and double the initialized pages when full. The hash
+    // table needs all buckets immediately. Prefix pages stay contiguous.
+    static_assert(std::has_single_bit(capacity) && capacity % kWindow == 0);
     if (tokens.empty()) {
-        tokens.resize(capacity);
-        previous.resize(capacity);
-        latest.resize(capacity);
+        tokens.reserve(capacity);
+        if (index) {
+            previous.reserve(capacity);
+            latest.resize(capacity);
+        }
     }
-    tokens[end++ % capacity] = token;
-    if (end-begin < 4) return;
-    uint64_t key = 0;
-    for (uint32_t i = end - 4; i < end; ++i) key = key * 131071 + at(i);
+    const auto size = std::bit_ceil(std::max<unsigned>(kWindow, slot + 1));
+    tokens.resize(size);
+    if (!latest.empty()) previous.resize(size);
+}
+
+void TokenHistory::append(uint32_t token, bool index) {
+    const uint32_t pos = end, slot = pos % capacity;
+    if (slot >= tokens.size()) grow(slot, index);
+    tokens[slot] = token;
+    ++end;
+    if (previous.empty()) return;
+    // Roll the four-token polynomial modulo 2^64, dropping the oldest term.
+    constexpr uint64_t p = 131071;
+    key = key * p + token;
+    if (pos - begin >= 4) key -= at(pos - 4) * (p * p * p * p);
+    if (pos - begin < 3) return;
     uint32_t &head = latest[mix64(key) % capacity];
-    previous[(end - 1) % capacity] = head;
+    previous[slot] = head;
     head = end;
 }
 
 uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, uint32_t minimum) {
-    if (h.end-h.begin < minimum + 6 || !limit) return 0;
+    if (!limit || h.previous.empty() || h.end - h.begin < minimum + 6) return 0;
     const uint32_t first = std::max(h.begin,h.end > h.capacity ? h.end - h.capacity : 0u);
     uint32_t best = 0, source = 0, p = h.end;
     // Absolute end offsets expire on wrap. Bound collision work and compare actual tokens.
@@ -721,9 +773,11 @@ uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, ui
 }
 
 bool apply_external_seed(Engine &e, SeqState &s, unsigned limit) {
+    if (!limit) return false;
     auto it = e.seeds.find(s.seq_id);
-    if (!limit || it == e.seeds.end()) return false;
+    if (it == e.seeds.end()) return false;
     auto &seed = it->second;
+    s.offer = {};
     s.external_source = seed.source;
     s.pending_draft_count = std::min(limit,unsigned(seed.tokens.size()));
     std::copy_n(seed.tokens.data(),s.pending_draft_count,s.pending_drafts);
@@ -758,8 +812,22 @@ void allocate_drafts(std::span<DraftQuota> slots, unsigned budget) {
     }
 }
 
+static void pack_drafts(std::span<const DraftRequest> requests, const DraftQuota *quotas,
+                        DraftBatch &batch) {
+    for (unsigned i = 0; i < requests.size(); ++i) {
+        auto [s, anchor] = requests[i];
+        unsigned k = quotas[i].granted;
+        if (!k || s->suffix_hit) continue;
+        if (!spec_greedy(s->sp)) s->pending_q_probs.reserve(size_t(k) * kVocab);
+        auto &slot = batch.slots[batch.size++];
+        slot = {batch.rows, k, anchor, unsigned(s->slot), s->processed};
+        batch.width = std::max(batch.width, slot.window() + k);
+        batch.rows += k;
+    }
+}
+
 hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests,
-                               unsigned active, DraftBatch &batch) {
+                               unsigned active, DraftBatch &batch, uint64_t defer_step) {
     batch = {};
     if (requests.size() > kSpecSlots || active > kSpecSlots) return HM_ENGINE_E_CAPACITY;
     std::bitset<kMaxSeqSlots> seen;
@@ -771,6 +839,7 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
     DraftQuota quotas[kSpecSlots];
     for (unsigned i = 0; i < requests.size(); ++i) {
         auto *s = requests[i].seq;
+        s->offer = {};
         s->pending_draft_count = 0;
         s->pending_q_probs.clear();
         s->pending_q_deterministic = s->suffix_hit = false;
@@ -781,11 +850,10 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
             remaining = std::min(remaining,s->sp.max_tokens-s->emitted-1);
         }
         if (!remaining) continue;
-        if (apply_external_seed(e,*s,std::min(e.suffix_limit,remaining))) continue;
-        // Workers only need to know to skip the drafter. The next decode
-        // plan carries the seed's actual token IDs and one-hot source.
-        if (e.cfg.rank && s->external_source && e.suffix_limit) continue;
-        {
+        if (e.suffix_limit) {
+            // Workers skip the same slots. The next plan carries the seed IDs.
+            if ((e.cfg.rank && s->external_source) ||
+                apply_external_seed(e,*s,std::min(e.suffix_limit,remaining))) continue;
             auto n = ngram_draft(s->history,s->pending_drafts,e.suffix_limit,e.suffix_min);
             if (n >= 6) {
                 s->pending_q_deterministic = s->suffix_hit = true;
@@ -804,29 +872,111 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
     // backbone. Keep cheap suffix matches intact for a changed next batch.
     // External seeds stay rank-local until the verification plan is broadcast.
     allocate_drafts({quotas,requests.size()},kSpecBatchRows-std::max(active,unsigned(requests.size())));
+    if (!defer_step) {
+        pack_drafts(requests, quotas, batch);
+        return HM_ENGINE_OK;
+    }
     for (unsigned i = 0; i < requests.size(); ++i) {
-        auto [s,anchor] = requests[i];
+        auto [s, anchor] = requests[i];
         unsigned k = quotas[i].granted;
         if (!k || s->suffix_hit) continue;
-        if (!spec_greedy(s->sp)) s->pending_q_probs.reserve(size_t(k)*kVocab);
-        auto &slot = batch.slots[batch.size++];
-        slot = {batch.rows,k,anchor,unsigned(s->slot),s->processed};
-        batch.width = std::max(batch.width,slot.window()+k);
-        batch.rows += k;
+        s->offer = {defer_step, anchor, k, s->sp};
+        std::fill_n(s->pending_drafts, k, 0u); // Canonical empty rows on the wire.
     }
     return HM_ENGINE_OK;
 }
 
 hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
                                  unsigned active, uint64_t step) {
-    DraftBatch batch;
-    auto st = plan_drafts(e,requests,active,batch);
-    if (st != HM_ENGINE_OK || !batch.size) return st;
-    for (auto &request : requests) {
+    if (requests.size() > kSpecSlots || active > kSpecSlots) return HM_ENGINE_E_CAPACITY;
+    for (const auto &request : requests) {
         auto *s = request.seq;
-        if (unsigned(s->slot) >= e.slot_seq.size() || e.slot_seq[s->slot] != s)
+        if (!s || unsigned(s->slot) >= e.slot_seq.size() || e.slot_seq[s->slot] != s)
             return HM_ENGINE_E_PROTOCOL;
     }
+    DraftBatch batch;
+    auto st = plan_drafts(e, requests, active, batch, e.suffix_limit ? step : 0);
+    if (st != HM_ENGINE_OK || !batch.size) return st;
+    return run_drafts(e, batch, step);
+}
+
+// Resolve the surviving offers on all ranks after the normal plan broadcast,
+// before any target row, KV snapshot or callback can see an empty token.
+hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
+    struct Work { SeqState *seq; unsigned base; } pending[kSpecSlots];
+    unsigned n = 0, base = 0;
+    for (unsigned i = 0; i < plan.slots.size(); ++i) {
+        auto &slot = plan.slots[i];
+        unsigned first = base;
+        if (slot.token_count > plan.rows.size() - base) return HM_ENGINE_E_PROTOCOL;
+        base += slot.token_count;
+        // With seeds enabled every learned verification needs its offer.
+        bool learned = !slot.kind && !slot.draft_source && slot.token_count > 1;
+        if (slot.deferred != (learned && e.suffix_limit)) return HM_ENGINE_E_PROTOCOL;
+        if (!slot.deferred) continue;
+        auto *s = seq_lookup(e, slot.seq_id, false);
+        if (!plan.spec_verify || plan.spec_replay ||
+            !(slot.sp.flags & 1u) || !s || unsigned(s->slot) >= e.slot_seq.size() ||
+            e.slot_seq[s->slot] != s || s->seq_id != slot.seq_id || s->processed != slot.pos ||
+            s->finished || s->suffix_hit || s->pending_draft_count || !s->pending_q_probs.empty() ||
+            !s->offer.step || s->offer.step >= plan.step_id || s->offer.count > kMtpBlock ||
+            slot.token_count - 1 > s->offer.count || n >= kSpecSlots ||
+            base > kSpecBatchRows || plan.rows[first].slot_index != i ||
+            plan.rows[first].token_id != s->offer.anchor) return HM_ENGINE_E_PROTOCOL;
+        for (unsigned j = 1; j < slot.token_count; ++j)
+            if (plan.spec_drafts[first + j - 1] || plan.rows[first + j].token_id) return HM_ENGINE_E_PROTOCOL;
+        pending[n++] = {s, first};
+    }
+    if (base != plan.rows.size()) return HM_ENGINE_E_PROTOCOL;
+    if (!n) return HM_ENGINE_OK;
+
+    // Delayed sequences keep their original proposal RNG step. Gather each
+    // step once even when the new plan interleaves owners from several steps.
+    auto before = [](Work a, Work b) {
+        return std::pair{a.seq->offer.step, a.base} < std::pair{b.seq->offer.step, b.base};
+    };
+    if (!std::is_sorted(pending, pending + n, before)) std::sort(pending, pending + n, before);
+    DraftRequest requests[kSpecSlots];
+    DraftQuota quotas[kSpecSlots];
+    auto meta = [&](Work w) -> SlotMeta & { return plan.slots[plan.rows[w.base].slot_index]; };
+    for (unsigned begin = 0; begin < n;) {
+        auto step = pending[begin].seq->offer.step;
+        unsigned size = 0;
+        while (begin + size < n && pending[begin + size].seq->offer.step == step) {
+            auto w = pending[begin + size];
+            // The native caller may have changed the target sampler since the offer.
+            w.seq->sp = w.seq->offer.sp;
+            requests[size] = {w.seq, w.seq->offer.anchor};
+            quotas[size++].granted = meta(w).token_count - 1;
+        }
+        DraftBatch batch;
+        pack_drafts({requests, size}, quotas, batch);
+        auto st = run(e, batch, step);
+        for (auto w : std::span(pending + begin, size)) w.seq->sp = meta(w).sp;
+        if (st != HM_ENGINE_OK) return st;
+        for (unsigned i = 0; i < size; ++i) {
+            auto w = pending[begin + i];
+            auto &slot = meta(w);
+            auto &s = *w.seq;
+            if (s.pending_draft_count != quotas[i].granted ||
+                spec_verify_mode(s.offer.sp, false, s.pending_q_probs.size(), slot.token_count) ==
+                    SpecVerifyMode::Missing)
+                return HM_ENGINE_E_PROTOCOL;
+            for (unsigned j = 1; j < slot.token_count; ++j) {
+                auto token = s.pending_drafts[j - 1];
+                if (token >= kVocab) return HM_ENGINE_E_PROTOCOL;
+                plan.spec_drafts[w.base + j - 1] = plan.rows[w.base + j].token_id = token;
+            }
+            slot.deferred = false;
+            s.offer = {};
+        }
+        begin += size;
+    }
+    return HM_ENGINE_OK;
+}
+
+hm_engine_status_t run_drafts(Engine &e, const DraftBatch &batch, uint64_t step) {
+    hm_engine_status_t st;
     if (!e.w.dfly) {
         for (unsigned first = 0; first < batch.size; first += kDsparkSlots) {
             DsparkBatch group;

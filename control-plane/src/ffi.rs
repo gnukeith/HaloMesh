@@ -1117,6 +1117,11 @@ pub trait Backend: Send + Sync {
         true
     }
 
+    /// Can this backend consume owner-provided suffix and template proposals?
+    fn supports_seed_drafts(&self) -> bool {
+        true
+    }
+
     fn attach_speculator(&self, _speculator: Arc<Mutex<SuffixSpeculator>>) {}
 
     fn fabric_gate(&self) -> Option<Arc<FabricGate>> {
@@ -1546,7 +1551,12 @@ impl FfiBackend {
         }
     }
 
-    pub fn with_extensions(mut self, ext: FfiExtensions) -> Self {
+    pub fn with_extensions(mut self, mut ext: FfiExtensions) -> Self {
+        // The native suffix limit also gates external seeds. Read it once
+        // alongside the ABI extensions, independently of the CPU lookup width.
+        if std::env::var("HALOMESH_SUFFIX_MAX_K").is_ok_and(|value| value.parse::<u32>() == Ok(0)) {
+            ext.seed_drafts = None;
+        }
         self.ext = ext;
         self
     }
@@ -1649,7 +1659,11 @@ impl FfiBackend {
         if guard.is_some() {
             return Ok(());
         }
-        let speculator = self.speculator.lock().ok().and_then(|guard| guard.clone());
+        let speculator = if self.supports_seed_drafts() {
+            self.speculator.lock().ok().and_then(|guard| guard.clone())
+        } else {
+            None
+        };
         let config = WorkerConfig {
             engine: EngineHandle {
                 ctx: self.ctx,
@@ -1821,26 +1835,15 @@ impl ActiveSeq {
         }
     }
 
-    fn note_emitted(&mut self, tokens: &[u32]) {
-        if tokens.is_empty() {
-            return;
-        }
-        let keep = 64usize;
-        if self.tail.len() + tokens.len() <= keep {
-            self.tail.extend_from_slice(tokens);
-        } else {
-            let combined: Vec<u32> = self
-                .tail
-                .iter()
-                .copied()
-                .chain(tokens.iter().copied())
-                .collect();
-            let start = combined.len().saturating_sub(keep);
-            self.tail.clear();
-            self.tail.extend_from_slice(&combined[start..]);
-        }
+    fn note_emitted(&mut self, tokens: &[u32], track_suffix: bool) {
         if let Some(hasher) = &mut self.session_hasher {
             hasher.extend(tokens);
+        }
+        if track_suffix {
+            let tokens = &tokens[tokens.len().saturating_sub(64)..];
+            let drop = (self.tail.len() + tokens.len()).saturating_sub(64);
+            self.tail.drain(..drop);
+            self.tail.extend_from_slice(tokens);
         }
     }
 }
@@ -2421,7 +2424,7 @@ impl EngineWorker {
             return;
         }
         let emitted = std::mem::take(&mut track.emitted_tokens);
-        seq.note_emitted(&emitted);
+        seq.note_emitted(&emitted, self.speculator.is_some());
         if let Some(speculator) = &self.speculator
             && let Ok(mut guard) = speculator.lock()
         {
@@ -2688,9 +2691,15 @@ impl EngineWorker {
                 hasher.extend(&request.input_tokens);
                 hasher
             });
-            let tail_start = input_len.saturating_sub(64);
-            let tail = request.input_tokens[tail_start..].to_vec();
-            let template = request.template.clone();
+            let (tail, template) = if self.speculator.is_some() {
+                let tail_start = input_len.saturating_sub(64);
+                (
+                    request.input_tokens[tail_start..].to_vec(),
+                    request.template.clone(),
+                )
+            } else {
+                (Vec::new(), None)
+            };
             let cohort = cohort_key(request.scope_hash, &request.input_tokens);
             let last_pos = if resumed {
                 prefix_tokens.saturating_sub(1) as u32
@@ -3371,6 +3380,10 @@ impl Backend for FfiBackend {
         !self.text_mode
     }
 
+    fn supports_seed_drafts(&self) -> bool {
+        self.spec_enabled && self.ext.seed_drafts.is_some()
+    }
+
     fn attach_speculator(&self, speculator: Arc<Mutex<SuffixSpeculator>>) {
         if let Ok(mut guard) = self.speculator.lock() {
             *guard = Some(speculator);
@@ -3855,6 +3868,10 @@ impl Backend for LiveRuntimeBackend {
 
     fn emits_token_text(&self) -> bool {
         self.inner.emits_token_text()
+    }
+
+    fn supports_seed_drafts(&self) -> bool {
+        self.inner.supports_seed_drafts()
     }
 
     fn attach_speculator(&self, speculator: Arc<Mutex<SuffixSpeculator>>) {
