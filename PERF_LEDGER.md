@@ -411,3 +411,39 @@ The earlier live V18 control measured 22.02 and 35.54 tok/s solo, 14.68 and 18.9
 - Both trials exited cleanly on all three ranks. Across both runs the minimum available memory was 4.66 GiB, the peak CPU reading from k10temp was 91.4 °C and the peak GPU reading was 91 °C. The original services, executable and library hashes, and readiness were verified after restoration. A final request pair passed on the production gateway. All temporary test directories were removed from the nodes.
 - The performance scanner flagged this ledger as benchmark code. This is a false positive for a results-only edit. Both isolated builds used identical client code. The ML and cleanup scans found no issues.
 - No confirmed decode improvement and no rollout. The next useful measurement is time spent drafting, verifying, and moving expert weights per accepted token on the same short prompts, under matched power conditions.
+
+## 2026-12-25 · V18.3 (`4b819c30..5be6f625`) promoted to `/opt/halomesh/` with adaptive draft backoff, M=9..16 Tier-1 fusions, batched filtered sampling, and sharded GPU unfiltered speculative sampling
+
+**Promoted to live production `/opt/halomesh/` on `compute-node-1`, `compute-node-2`, `compute-node-3` with `HALOMESH_SPEC_MULTI_K=4` synced across all 3 ranks (V17.1 rollback backup preserved at `/opt/halomesh-v171-backup`).**
+
+### Commits promoted (`4b819c30..5be6f625`)
+
+1. `4b819c30` `control-plane/src/ffi.rs`: gated weak multi-user suffix seeds (`match_len < 6` skipped for `active >= 2`, `6..=9` capped to `max_k=8` to stay under the M=16 cliff, `>= 10` kept at 32) and backfilled cold suffix scopes on cached turns (`140+` `control-plane` release tests PASS).
+2. `357a5d69` `kernels/runtime/`, `kernels/hip/linear.hip`, `kernels/include/halomesh_kernels.h`:
+   - Fixed stuck adaptive `draft_cap` (`reject_streak >= 3` or `reject_streak > 0 && ema_accept < 1.25` now backs off to `k=0` with a `k=1` probe every 4 steps; high-acceptance streams scale to `min(5, multi_k)`), including `observe(1, 1)` on `!plan.spec_verify` decode steps so all-backed-off batches keep advancing the probe clock.
+   - Extended Tier-1 fused `k_hc_proj_sinkhorn` and `fused_dedup` (`route_schedule` / `route_schedule_and_quant`) from `M <= 8` to `M <= 16` (~200 fewer kernel launches/step on 3-user decode; 37..51 VGPRs, 0 spills, 0 FP64).
+   - Added short-suffix gate (`n >= 4 && ema_accept < n`) and mixed-prefill draft offer.
+   - Verified `14/14` kernel CTests, `10/10` runtime CTests, `test_v16` on `compute-node-3` silicon, `audit_isa.py gfx1151` PASS.
+3. `03654346` `kernels/runtime/`: batched filtered logit RDMA allgathers (`gather_full_logits_batch`, cap 20 rows) and parallelized bit-exact CPU `build_distribution` (`ExpPool` persistent thread pool with `atomic::wait`, bit-identical `memcmp == 0`, 2.9x faster unfiltered and 51.4x faster at `top_p=0.95, top_k=40` on 9 rows). Verified `10/10` runtime CTests + `test_batched_gather` on `compute-node-3` silicon.
+4. `5be6f625` `kernels/runtime/`: lossless **Sharded GPU Unfiltered Speculative Sampling** (`temperature > 0 && top_k == 0 && top_p == 1.0`) for `dspark_draft_batch`, `dfly_draft_batch`, and `forward_execute` `spec_verify`, replacing per-row 517 KB RDMA allgathers and 129,280-way CPU `exp()` loops with 5 pure-FP32 wave32 HIP kernels (12..30 VGPRs, 32..96 B LDS, 10.52 MiB fixed GPU slab) and `<= 96`-byte `exchange_inline` messages. Verified `10/10` runtime CTests (`max |p_sharded - p_ref| < 1e-6`, `L1 < 1e-5`, 3-rank wire tests) and `audit_isa.py gfx1151` PASS (`992` kernels, wave32, 0 spills, 0 scratch, 0 FP64).
+
+### Rejected experiment (not implemented)
+
+- **Multi-user 80-segment HIP Graph Replay:** Audited and rejected (`HALOMESH_HIP_GRAPHS=0` kept). Existing graph replay regressed batch=1 by ~1.8% due to fixed 640-key KV padding (1,920 keys for 3 users), hard-caps context at 512 tokens, saves `< 0.8 ms/step`, and combinatorially explodes under heterogeneous adaptive draft counts. Extending Tier-1 fusions to `M=9..16` cut ~200 launches/step across all contexts 0..1M with zero KV padding.
+
+### Live 3-node V18.3 qualification (`cluster-address:8080`, `run3.py`, n=5 vs live V18.0 `ctlA.jsonl` n=6, 0 thermal trips)
+
+| Workload | Metric | Live V18.0 (`ctlA.jsonl`) | Live V18.3 (`MULTI_K=4`) | Change (95% CI) | `perf_gate.py` |
+|---|---|---:|---:|---:|---|
+| `samplechat` (solo) | `decode_tok_s` | `22.02` | **`24.20`** (min 21.63, max 25.45) | `+9.93%` (`-4.12% .. +22.95%`) | **PASS** |
+| `samplecode` (solo) | `decode_tok_s` | `35.54` | **`43.50`** (min 35.95, max 47.28) | **`+22.41%`** (`+1.15% .. +37.81%`) | **PASS IMPROVED** |
+| `samplechat3` (3-user) | `decode_tok_s` (per user) | `14.76` | **`16.51`** (~49.5 agg) | **`+11.87%`** (`+8.54% .. +17.81%`) | **PASS IMPROVED** |
+| `samplechat3` (3-user) | `floor_tok_s` (slowest) | `14.17` | **`15.30`** | **`+8.00%`** (`+5.36% .. +10.79%`) | **PASS IMPROVED** |
+| `samplecode3` (3-user) | `decode_tok_s` (round med / pooled) | `18.97` / `18.89` | **`20.01` / `20.19`** (~60.6 agg, peak 22.95) | `+5.52%` (`-3.41% .. +11.11%`) / `+6.88%` | **PASS** |
+| `samplecode3` (3-user) | `floor_tok_s` (slowest) | `17.93` | **`19.18`** | `+6.94%` (`-0.97% .. +14.72%`) | **PASS** |
+| `prefill` (3,890 tok) | `ttft_ms` | `3,822` | `3,846` (`3,632` in V18.2 `MULTI_K=2` run) | `-0.63%` (`-5.08% .. +3.04%`) | **PASS** |
+
+- **Power & thermals:** V18.3 peaked cooler and lower power (`84.6 C CPU / 66.0 C GPU / 119.1 W`, `78/150` = 52% `performance`-profile readings) than live V18.0 (`85.2 C CPU / 66.0 C GPU / 122.1 W`, `115/180` = 64% `performance`). Zero thermal trips.
+- **Correctness & Armor:** Live `live_smoke.py` PASS (`eos` `266.8 ms` `pass=True`, `tool` Armor `1,641.7 ms` `pass=True`). Cold-key greedy parity exact match on `chat` (`a1b26eedd2` == `a1b26eedd2`, `23.60 tok/s`, `230.0 ms` TTFT), `code` (`ad5da84909` == `ad5da84909`, `39.83 tok/s`, `241.4 ms` TTFT), and `5/5` `prefill` (`895c4a9024` == `895c4a9024`).
+- **Scans (`00dc9860..5be6f625`):** `find_litter.py --base 00dc9860` = `0` candidates. `perf_redflag_scan.py --base 00dc9860` = `3 HIGH, 27 CHECK` (2 `ExpPool` yield hints in filtered CPU fallback proven 2.9x-51.4x faster; 1 `hipMemcpy` + 2 `hipMalloc/Free` in unit test `test_runtime.cpp`; 11 required workgroup `__syncthreads()` in pure-FP32 sharded GPU sampling kernels; 1 `#pragma unroll 1` keeping `k_hc_proj_sinkhorn<9..16>` at 37-51 VGPRs / 0 spills; 5 `ExpPool` synchronization primitives; 7 edited fast-path cap raises `8 -> 16`). All justified or test-only.
+- **Ceiling & next lever:** At 3 users x `M=9..12`, ~50-60 active experts/layer (~16.3-19 GB weights/step) put the raw DRAM floor at ~78-85 ms/step (243.6 GB/s LPDDR5X). Current 3-user coding (`20.19 tok/s/user`, `60.6 tok/s` aggregate) is limited by DSpark's acceptance length (`~1.8-2.0` tokens/step) rather than sampling or launch overhead. Reaching `40 tok/s/user` requires a higher-acceptance drafter trained on real Spellbreak user traces (DFly2) plus wider lossless coding speculation.
