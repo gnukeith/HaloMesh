@@ -343,6 +343,7 @@ __device__ __forceinline__ void rms_row_exact(uint16_t *x, const uint16_t *w, ui
     }
 }
 
+template <bool WriteUnpacked = false>
 __device__ __forceinline__ void pack_window_row_fused(uint16_t *kv_row, const uint16_t *kv_norm,
                                                       uint32_t pos, int layer, uint8_t *packed_row,
                                                       uint16_t *dfly_row, uint32_t *err) {
@@ -364,33 +365,42 @@ __device__ __forceinline__ void pack_window_row_fused(uint16_t *kv_row, const ui
     hm::sync_lds();
     /* 3. Write rotated BF16 to kv_full (and dfly_staged if active) + exact FP8 window quant. */
     const uint16_t b0 = kv_sh[2u * t], b1 = kv_sh[2u * t + 1u];
-    kv_row[2u * t] = b0;
-    kv_row[2u * t + 1u] = b1;
-    if (dfly_row) {
-        dfly_row[2u * t] = b0;
-        dfly_row[2u * t + 1u] = b1;
-    }
     const float x = expand(b0), y = expand(b1);
     if (!isfinite(x) || !isfinite(y)) hm::reject(err);
     const float peak = hm::maximum<16>(fmaxf(fabsf(x), fabsf(y)));
     const uint8_t code = hm::ceil_scale(fmaxf(peak, 1.e-4f) / 448.f);
-    if ((t % 16u) == 0u) packed_row[512u + t / 16u] = code;
     const float sc = hm::scale(code);
-    packed_row[2u * t] = hm::encode8(x / sc);
-    packed_row[2u * t + 1u] = hm::encode8(y / sc);
+    const uint8_t q0 = hm::encode8(x / sc);
+    const uint8_t q1 = hm::encode8(y / sc);
+    if constexpr (WriteUnpacked) {
+        if (!(sc > 0.f) || !isfinite(sc)) hm::reject(err);
+        hm::store(kv_row, HM_BF16, 2u * t, hm::fp8(q0) * sc, err);
+        hm::store(kv_row, HM_BF16, 2u * t + 1u, hm::fp8(q1) * sc, err);
+    } else {
+        kv_row[2u * t] = b0;
+        kv_row[2u * t + 1u] = b1;
+        if (dfly_row) {
+            dfly_row[2u * t] = b0;
+            dfly_row[2u * t + 1u] = b1;
+        }
+        if ((t % 16u) == 0u) packed_row[512u + t / 16u] = code;
+        packed_row[2u * t] = q0;
+        packed_row[2u * t + 1u] = q1;
+    }
 }
 
 __global__ void k_pack_window_fused(uint16_t *kv_full, const uint16_t *kv_norm,
                                     const uint32_t *positions, int layer, uint8_t *packed_out,
                                     uint16_t *dfly_dst, uint32_t *err) {
     const uint32_t r = blockIdx.x;
-    pack_window_row_fused(kv_full + size_t(r) * kKVDim, kv_norm, positions[r], layer,
-                          packed_out + size_t(r) * kWindowBytes,
-                          dfly_dst ? dfly_dst + size_t(r) * kKVDim : nullptr, err);
+    pack_window_row_fused<false>(kv_full + size_t(r) * kKVDim, kv_norm, positions[r], layer,
+                                 packed_out + size_t(r) * kWindowBytes,
+                                 dfly_dst ? dfly_dst + size_t(r) * kKVDim : nullptr, err);
 }
 
 /* F2 + F3 combined when paired == true: blockIdx.y == 0 runs q_norm(1280);
- * blockIdx.y == 1 runs kv_norm(512) -> rope -> [dfly_staged] -> window FP8 quant. */
+ * blockIdx.y == 1 runs kv_norm(512) -> rope -> [dfly_staged] -> window FP8 quant (or round-trip). */
+template <bool WriteUnpacked = false>
 __global__ void k_qnorm_and_pack_window(uint16_t *qr_full, const uint16_t *q_norm,
                                         uint16_t *kv_full, const uint16_t *kv_norm,
                                         const uint32_t *positions, int layer, uint8_t *packed_out,
@@ -401,9 +411,10 @@ __global__ void k_qnorm_and_pack_window(uint16_t *qr_full, const uint16_t *q_nor
         rms_row_exact<kQLora>(qrow, q_norm, qrow, err);
         return;
     }
-    pack_window_row_fused(kv_full + size_t(r) * kKVDim, kv_norm, positions[r], layer,
-                          packed_out + size_t(r) * kWindowBytes,
-                          dfly_dst ? dfly_dst + size_t(r) * kKVDim : nullptr, err);
+    pack_window_row_fused<WriteUnpacked>(
+        kv_full + size_t(r) * kKVDim, kv_norm, positions[r], layer,
+        packed_out ? packed_out + size_t(r) * kWindowBytes : nullptr,
+        dfly_dst ? dfly_dst + size_t(r) * kKVDim : nullptr, err);
 }
 #endif
 
@@ -2736,11 +2747,12 @@ __global__ void k_dense_rows(const hm::ZipStrip *x, const uint16_t *raw, hm_zip3
  * Preserves the exact 4-chain dense_accumulate + dense_sum + sum_wave order of
  * dense.hip and the exact tie-breaking / NaN / kPickError rules of k_logits_argmax.
  * Uses 192 B inside the idle, self-resetting 256-byte hc_counters buffer. */
-template <unsigned Rows, bool Packed>
+template <unsigned Rows, bool Packed, bool AddMain = false>
 __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, hm_zip3 packed,
                                    unsigned m, unsigned n_local, unsigned k, unsigned col_off,
                                    uint32_t *tokens, float *vals, uint64_t *best_keys,
-                                   uint32_t *done_counts, uint32_t *err) {
+                                   uint32_t *done_counts, const float *main_logits,
+                                   const uint32_t *indices, uint32_t *err) {
     const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
     const unsigned first = blockIdx.y * Rows;
     const unsigned col = blockIdx.x * 4 + wave;
@@ -2762,8 +2774,11 @@ __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, h
 #pragma unroll
         for (unsigned r = 0; r < Rows; ++r) {
             if (first + r >= m) break;
-            const float value = hm::sum_wave(hm::dense_sum(sums[r]));
+            const float dot = hm::sum_wave(hm::dense_sum(sums[r]));
             if (!lane) {
+                const float value =
+                    AddMain ? (main_logits[size_t(indices[first + r]) * n_local + col] + dot)
+                            : dot;
                 if (!isfinite(value)) hm::reject(err);
                 sh_v[r][wave] = value;
                 sh_id[r][wave] = col;
@@ -3439,49 +3454,63 @@ hm_engine_status_t pack_window_fused(uint16_t *kv_full, const uint16_t *kv_norm,
 hm_engine_status_t qnorm_and_pack_window(uint16_t *qr_full, const uint16_t *q_norm,
                                          uint16_t *kv_full, const uint16_t *kv_norm,
                                          const uint32_t *positions, uint32_t rows, int layer,
-                                         uint8_t *packed_out, uint16_t *dfly_dst) {
+                                         uint8_t *packed_out, uint16_t *dfly_dst,
+                                         bool write_unpacked) {
 #if HM_TIER1_EAGER_FUSIONS
     if (!rows) return HM_ENGINE_OK;
-    if (!qr_full || !q_norm || !kv_full || !kv_norm || !positions || !packed_out)
+    if (!qr_full || !q_norm || !kv_full || !kv_norm || !positions ||
+        (!write_unpacked && !packed_out) || (write_unpacked && dfly_dst))
         return HM_ENGINE_E_INVALID;
-    k_qnorm_and_pack_window<<<dim3(rows, 2u), 256, 0, g_stream>>>(
-        qr_full, q_norm, kv_full, kv_norm, positions, layer, packed_out, dfly_dst, g_err);
+    if (write_unpacked)
+        k_qnorm_and_pack_window<true><<<dim3(rows, 2u), 256, 0, g_stream>>>(
+            qr_full, q_norm, kv_full, kv_norm, positions, layer, packed_out, dfly_dst, g_err);
+    else
+        k_qnorm_and_pack_window<false><<<dim3(rows, 2u), 256, 0, g_stream>>>(
+            qr_full, q_norm, kv_full, kv_norm, positions, layer, packed_out, dfly_dst, g_err);
     return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 #else
     (void)qr_full; (void)q_norm; (void)kv_full; (void)kv_norm; (void)positions;
-    (void)rows; (void)layer; (void)packed_out; (void)dfly_dst;
+    (void)rows; (void)layer; (void)packed_out; (void)dfly_dst; (void)write_unpacked;
     return HM_ENGINE_E_INVALID;
 #endif
 }
 hm_engine_status_t head_gemv_local_argmax(const TensorRef &w, const uint16_t *x, uint32_t rows,
                                           uint32_t col_off, uint32_t *tokens, float *vals,
-                                          uint32_t *scratch_counters) {
+                                          uint32_t *scratch_counters, const float *main_logits,
+                                          const uint32_t *indices) {
 #if HM_TIER1_EAGER_FUSIONS
     if (!rows || rows > 16u || !w.rows || w.rows > 65535u || !w.cols || (w.cols % 32u) ||
         !w.ptr || !x || !tokens || !vals || !scratch_counters ||
-        (uintptr_t(scratch_counters) & 7u) != 0u)
+        (uintptr_t(scratch_counters) & 7u) != 0u || (uintptr_t(x) & 15u) != 0u ||
+        (!w.is_zip3 && (uintptr_t(w.ptr) & 15u) != 0u) ||
+        bool(main_logits) != bool(indices))
         return HM_ENGINE_E_INVALID;
     auto *best_keys = reinterpret_cast<uint64_t *>(scratch_counters);
     auto *done_counts = scratch_counters + 32u;
-    auto launch = [&]<unsigned R, bool Packed>() {
+    const bool add_main = main_logits != nullptr;
+    auto launch = [&]<unsigned R, bool Packed, bool AddMain>() {
         dim3 grid((w.rows + 3u) / 4u, (rows + R - 1u) / R);
-        k_head_gemv_argmax<R, Packed><<<grid, 128, 0, g_stream>>>(
+        k_head_gemv_argmax<R, Packed, AddMain><<<grid, 128, 0, g_stream>>>(
             reinterpret_cast<const hm::ZipStrip *>(x), reinterpret_cast<const uint16_t *>(w.ptr),
-            w.zip3, rows, w.rows, w.cols, col_off, tokens, vals, best_keys, done_counts, g_err);
+            w.zip3, rows, w.rows, w.cols, col_off, tokens, vals, best_keys, done_counts,
+            main_logits, indices, g_err);
     };
-    if (rows == 1u) {
-        if (w.is_zip3) launch.template operator()<1, true>();
-        else launch.template operator()<1, false>();
-    } else if (rows <= 4u) {
-        if (w.is_zip3) launch.template operator()<4, true>();
-        else launch.template operator()<4, false>();
-    } else {
-        if (w.is_zip3) launch.template operator()<8, true>();
-        else launch.template operator()<8, false>();
-    }
+    auto dispatch_mode = [&]<unsigned R>() {
+        if (w.is_zip3) {
+            if (add_main) launch.template operator()<R, true, true>();
+            else launch.template operator()<R, true, false>();
+        } else {
+            if (add_main) launch.template operator()<R, false, true>();
+            else launch.template operator()<R, false, false>();
+        }
+    };
+    if (rows == 1u) dispatch_mode.template operator()<1>();
+    else if (rows <= 4u) dispatch_mode.template operator()<4>();
+    else dispatch_mode.template operator()<8>();
     return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 #else
     (void)w; (void)x; (void)rows; (void)col_off; (void)tokens; (void)vals; (void)scratch_counters;
+    (void)main_logits; (void)indices;
     return HM_ENGINE_E_INVALID;
 #endif
 }

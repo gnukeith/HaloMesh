@@ -5674,6 +5674,10 @@ static void test_tier1_fusions() {
               HM_ENGINE_E_INVALID);
         CHECK(ops::head_gemv_local_argmax(bad_w, dummy_x, 17u, 0u, &tok, &val, counters) ==
               HM_ENGINE_E_INVALID);
+        CHECK(ops::head_gemv_local_argmax(bad_w, dummy_x, 1u, 0u, &tok, &val, counters, &val,
+                                          nullptr) == HM_ENGINE_E_INVALID);
+        CHECK(ops::head_gemv_local_argmax(bad_w, dummy_x, 1u, 0u, &tok, &val, counters, nullptr,
+                                          &pos) == HM_ENGINE_E_INVALID);
         CHECK(ops::hc_proj_sinkhorn(nullptr, nullptr, 0u, nullptr, nullptr, nullptr, nullptr,
                                     nullptr, nullptr) == HM_ENGINE_E_INVALID);
         CHECK(ops::hc_proj_sinkhorn(nullptr, nullptr, 9u, nullptr, nullptr, nullptr, nullptr,

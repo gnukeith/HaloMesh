@@ -182,36 +182,74 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
     bool normalized = false;
     for (int stage = 0; stage < kMtpStages; ++stage) {
         auto &L = e.w.layers[kLayers + stage];
-        st = project_hc(e,cur,L.hc_attn_fn,B);
-        if (st != HM_ENGINE_OK) return st;
-        if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix, reinterpret_cast<const float *>(L.hc_attn_scale.ptr),
-                                 reinterpret_cast<const float *>(L.hc_attn_base.ptr), e.hc_attn24, B) != HM_OK)
-            return HM_ENGINE_E_HIP;
+        const bool fuse_hc_attn =
+            e.tier1_fusions && L.hc_attn_fn.replicated && L.hc_attn_fn.rows == 24u && B <= 8u;
+        if (fuse_hc_attn) {
+            st = ops::hc_proj_sinkhorn(
+                cur, reinterpret_cast<const float *>(L.hc_attn_fn.ptr), B,
+                reinterpret_cast<const float *>(L.hc_attn_scale.ptr),
+                reinterpret_cast<const float *>(L.hc_attn_base.ptr),
+                e.hc_mix, e.hc_attn24, e.hc_partial, e.hc_counters);
+            if (st != HM_ENGINE_OK) return st;
+        } else {
+            st = project_hc(e,cur,L.hc_attn_fn,B);
+            if (st != HM_ENGINE_OK) return st;
+            if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix, reinterpret_cast<const float *>(L.hc_attn_scale.ptr),
+                                     reinterpret_cast<const float *>(L.hc_attn_base.ptr), e.hc_attn24, B) != HM_OK)
+                return HM_ENGINE_E_HIP;
+        }
         if (!normalized) {
             st = ops::hc_pre_rmsnorm(cur, pre_src, pre_stride,
                                      reinterpret_cast<const uint16_t *>(L.attn_norm.ptr), B, e.x_norm);
             if (st != HM_ENGINE_OK) return st;
         }
-        st = mtp_full_bf16(e, e.x_norm, L.wq_a, &L.wq_a_scale, B, e.qr_full, kQLora);
-        if (st != HM_ENGINE_OK) return st;
-        if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.qr_full),
-                            reinterpret_cast<const hm_bf16 *>(L.q_norm.ptr),
-                            reinterpret_cast<hm_bf16 *>(e.qr_full), B, kQLora, 1e-20f) != HM_OK)
-            return HM_ENGINE_E_HIP;
-        st = linear_bf16_to_bf16(e, e.qr_full, L.wq_b, &L.wq_b_scale, B, e.q_buf);
-        if (st != HM_ENGINE_OK) return st;
-        st = mtp_full_bf16(e, e.x_norm, L.wkv, &L.wkv_scale, B, e.kv_full, kKVDim);
-        if (st != HM_ENGINE_OK) return st;
-        if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.kv_full),
-                            reinterpret_cast<const hm_bf16 *>(L.kv_norm.ptr),
-                            reinterpret_cast<hm_bf16 *>(e.kv_full), B, kKVDim, 1e-20f) != HM_OK)
-            return HM_ENGINE_E_HIP;
-        ops::rope_apply(e.kv_full, e.group_last_dev, B, kKVDim, kRopeDim, -1, 0);
-        if (hm_window_kv_quant_fp8(ctx, reinterpret_cast<const hm_bf16 *>(e.kv_full),
-                                   e.packed_qkv, B) != HM_OK ||
-            hm_window_kv_unpack_fp8(ctx, e.packed_qkv, reinterpret_cast<hm_bf16 *>(e.kv_full), B) !=
-                HM_OK)
-            return HM_ENGINE_E_HIP;
+        const bool paired_qkv = e.pair_qkv && B <= 16u && L.wq_a.replicated && L.wkv.replicated &&
+                                !L.wq_a_fp8 && !L.wkv_fp8 && L.wq_a.is_zip3 == L.wkv.is_zip3 &&
+                                L.wq_a.rows == kQLora && L.wkv.rows == kKVDim &&
+                                L.wq_a.cols == kHidden && L.wkv.cols == kHidden;
+        if (paired_qkv && e.tier1_fusions) {
+            auto rc = L.wq_a.is_zip3
+                          ? hm_zip3_gemm_pair_bf16(ctx, reinterpret_cast<const hm_bf16 *>(e.x_norm),
+                                                   L.wq_a.zip3, L.wkv.zip3,
+                                                   reinterpret_cast<hm_bf16 *>(e.qr_full),
+                                                   reinterpret_cast<hm_bf16 *>(e.kv_full), B,
+                                                   kQLora, kKVDim, kHidden)
+                          : hm_bf16_gemm_pair_bf16(ctx, reinterpret_cast<const hm_bf16 *>(e.x_norm),
+                                                   reinterpret_cast<const hm_bf16 *>(L.wq_a.ptr),
+                                                   reinterpret_cast<const hm_bf16 *>(L.wkv.ptr),
+                                                   reinterpret_cast<hm_bf16 *>(e.qr_full),
+                                                   reinterpret_cast<hm_bf16 *>(e.kv_full), B,
+                                                   kQLora, kKVDim, kHidden);
+            if (rc != HM_OK) return HM_ENGINE_E_HIP;
+            st = ops::qnorm_and_pack_window(
+                e.qr_full, reinterpret_cast<const uint16_t *>(L.q_norm.ptr), e.kv_full,
+                reinterpret_cast<const uint16_t *>(L.kv_norm.ptr), e.group_last_dev, B, -1,
+                nullptr, nullptr, /*write_unpacked=*/true);
+            if (st != HM_ENGINE_OK) return st;
+            st = linear_bf16_to_bf16(e, e.qr_full, L.wq_b, &L.wq_b_scale, B, e.q_buf);
+            if (st != HM_ENGINE_OK) return st;
+        } else {
+            st = mtp_full_bf16(e, e.x_norm, L.wq_a, &L.wq_a_scale, B, e.qr_full, kQLora);
+            if (st != HM_ENGINE_OK) return st;
+            if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.qr_full),
+                                reinterpret_cast<const hm_bf16 *>(L.q_norm.ptr),
+                                reinterpret_cast<hm_bf16 *>(e.qr_full), B, kQLora, 1e-20f) != HM_OK)
+                return HM_ENGINE_E_HIP;
+            st = linear_bf16_to_bf16(e, e.qr_full, L.wq_b, &L.wq_b_scale, B, e.q_buf);
+            if (st != HM_ENGINE_OK) return st;
+            st = mtp_full_bf16(e, e.x_norm, L.wkv, &L.wkv_scale, B, e.kv_full, kKVDim);
+            if (st != HM_ENGINE_OK) return st;
+            if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.kv_full),
+                                reinterpret_cast<const hm_bf16 *>(L.kv_norm.ptr),
+                                reinterpret_cast<hm_bf16 *>(e.kv_full), B, kKVDim, 1e-20f) != HM_OK)
+                return HM_ENGINE_E_HIP;
+            ops::rope_apply(e.kv_full, e.group_last_dev, B, kKVDim, kRopeDim, -1, 0);
+            if (hm_window_kv_quant_fp8(ctx, reinterpret_cast<const hm_bf16 *>(e.kv_full),
+                                       e.packed_qkv, B) != HM_OK ||
+                hm_window_kv_unpack_fp8(ctx, e.packed_qkv, reinterpret_cast<hm_bf16 *>(e.kv_full), B) !=
+                    HM_OK)
+                return HM_ENGINE_E_HIP;
+        }
         ops::draft_context(e,batch,stage);
         hm_attention pa{};
         pa.q = reinterpret_cast<const hm_bf16 *>(e.q_buf);
@@ -236,6 +274,8 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
         if (st != HM_ENGINE_OK) return st;
         st = allreduce_bf16_inplace(e, e.attn_out_x, B * kHidden);
         if (st != HM_ENGINE_OK) return st;
+        const bool fuse_hc_ffn =
+            e.tier1_fusions && L.hc_ffn_fn.replicated && L.hc_ffn_fn.rows == 24u && B <= 8u;
         if (e.tier1_fusions) {
             if (hm_hc_post_collapse_rmsnorm_bf16(
                     ctx, reinterpret_cast<const hm_bf16 *>(e.attn_out_x),
@@ -245,11 +285,20 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
                     B, kHidden, 1e-20f) != HM_OK)
                 return HM_ENGINE_E_HIP;
             std::swap(cur, nxt);
-            st = project_hc(e,cur,L.hc_ffn_fn,B);
-            if (st != HM_ENGINE_OK) return st;
-            if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix, reinterpret_cast<const float *>(L.hc_ffn_scale.ptr),
-                                     reinterpret_cast<const float *>(L.hc_ffn_base.ptr), e.hc_ffn24, B) != HM_OK)
-                return HM_ENGINE_E_HIP;
+            if (fuse_hc_ffn) {
+                st = ops::hc_proj_sinkhorn(
+                    cur, reinterpret_cast<const float *>(L.hc_ffn_fn.ptr), B,
+                    reinterpret_cast<const float *>(L.hc_ffn_scale.ptr),
+                    reinterpret_cast<const float *>(L.hc_ffn_base.ptr),
+                    e.hc_mix, e.hc_ffn24, e.hc_partial, e.hc_counters);
+                if (st != HM_ENGINE_OK) return st;
+            } else {
+                st = project_hc(e,cur,L.hc_ffn_fn,B);
+                if (st != HM_ENGINE_OK) return st;
+                if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix, reinterpret_cast<const float *>(L.hc_ffn_scale.ptr),
+                                         reinterpret_cast<const float *>(L.hc_ffn_base.ptr), e.hc_ffn24, B) != HM_OK)
+                    return HM_ENGINE_E_HIP;
+            }
         } else {
             ops::hc_post(e.attn_out_x, cur, e.hc_attn24, B, nxt);
             std::swap(cur, nxt);
@@ -298,6 +347,7 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
         SeqState *seqs[kSpecSlots];
         unsigned count = 0;
         bool greedy = false;
+        bool all_greedy = true;
         for (unsigned i = 0; i < batch.size; ++i) {
             auto &s = batch.slots[i];
             if (depth >= s.count) continue;
@@ -305,7 +355,9 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
             seqs[count] = &seq;
             e.arg_host_buf[count] = depth ? seq.pending_drafts[depth-1] : s.anchor;
             e.arg_host_buf[batch.size+count] = s.base+depth;
-            greedy |= spec_greedy(seq.sp);
+            const bool g = spec_greedy(seq.sp);
+            greedy |= g;
+            all_greedy &= g;
             ++count;
         }
         if (!count) break;
@@ -317,24 +369,45 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
         ops::embed_gather(e.w.markov_embed,count,e.group_start_dev,e.tmp_bf16,dim);
         st = allreduce_bf16_inplace(e,e.tmp_bf16,count*dim);
         if (st != HM_ENGINE_OK) return st;
-        // At 64 slots the bias exceeds coll_f32. Keep it above the output in tmp_f32.
-        const size_t logits = size_t(count)*e.w.head_rows;
-        if (2*logits*sizeof(float) > kTmpF32Bytes) return HM_ENGINE_E_CAPACITY;
-        float *bias = e.tmp_f32+logits;
-        st = linear_bf16_to_f32(e,e.tmp_bf16,e.w.markov_head,count,bias);
-        if (st != HM_ENGINE_OK) return st;
-        ops::head_add_markov(e.index_logits,bias,count,e.w.head_rows,
-                             e.group_start_dev+batch.size,e.tmp_f32);
         uint32_t picks[kSpecSlots]{};
-        if (greedy) {
-            ops::logits_local_argmax(e.tmp_f32,count,e.w.head_rows,e.w.head_off,e.tmp_u32,
-                                     reinterpret_cast<float *>(e.tmp_u32+count));
-            st = readback_args(e,count);
+        const bool fuse_markov_argmax =
+            e.tier1_fusions && all_greedy && count <= 16u &&
+            e.w.markov_head.rows == e.w.head_rows && e.w.markov_head.dtype == DType::BF16 &&
+            e.w.markov_head.cols == dim && e.w.head_rows > 0u && e.w.head_rows <= 65535u &&
+            (e.w.markov_head.is_zip3 || (uintptr_t(e.w.markov_head.ptr) & 15u) == 0u);
+        if (fuse_markov_argmax) {
+            st = ops::head_gemv_local_argmax(
+                e.w.markov_head, e.tmp_bf16, count, e.w.head_off, e.tmp_u32,
+                reinterpret_cast<float *>(e.tmp_u32 + count), e.hc_counters, e.index_logits,
+                e.group_start_dev + batch.size);
             if (st != HM_ENGINE_OK) return st;
+            st = readback_args(e, count);
+            if (st != HM_ENGINE_OK) return st;
+            for (unsigned i = 0; i < count; ++i)
+                if (e.arg_host_buf[i] >= kVocab) return HM_ENGINE_E_HIP;
             float scores[kSpecSlots];
-            std::memcpy(scores,e.arg_host_buf+count,count*sizeof(float));
-            st = inline_pick_batch(e,scores,e.arg_host_buf,count,picks);
+            std::memcpy(scores, e.arg_host_buf + count, count * sizeof(float));
+            st = inline_pick_batch(e, scores, e.arg_host_buf, count, picks);
             if (st != HM_ENGINE_OK) return st;
+        } else {
+            // At 64 slots the bias exceeds coll_f32. Keep it above the output in tmp_f32.
+            const size_t logits = size_t(count)*e.w.head_rows;
+            if (2*logits*sizeof(float) > kTmpF32Bytes) return HM_ENGINE_E_CAPACITY;
+            float *bias = e.tmp_f32+logits;
+            st = linear_bf16_to_f32(e,e.tmp_bf16,e.w.markov_head,count,bias);
+            if (st != HM_ENGINE_OK) return st;
+            ops::head_add_markov(e.index_logits,bias,count,e.w.head_rows,
+                                 e.group_start_dev+batch.size,e.tmp_f32);
+            if (greedy) {
+                ops::logits_local_argmax(e.tmp_f32,count,e.w.head_rows,e.w.head_off,e.tmp_u32,
+                                         reinterpret_cast<float *>(e.tmp_u32+count));
+                st = readback_args(e,count);
+                if (st != HM_ENGINE_OK) return st;
+                float scores[kSpecSlots];
+                std::memcpy(scores,e.arg_host_buf+count,count*sizeof(float));
+                st = inline_pick_batch(e,scores,e.arg_host_buf,count,picks);
+                if (st != HM_ENGINE_OK) return st;
+            }
         }
         for (unsigned i = 0; i < count; ++i) {
             auto &seq = *seqs[i];

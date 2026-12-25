@@ -1623,10 +1623,13 @@ hm_engine_status_t pack_window_fused(uint16_t *kv_full, const uint16_t *kv_norm,
 hm_engine_status_t qnorm_and_pack_window(uint16_t *qr_full, const uint16_t *q_norm,
                                          uint16_t *kv_full, const uint16_t *kv_norm,
                                          const uint32_t *positions, uint32_t rows, int layer,
-                                         uint8_t *packed_out, uint16_t *dfly_dst = nullptr);
+                                         uint8_t *packed_out, uint16_t *dfly_dst = nullptr,
+                                         bool write_unpacked = false);
 hm_engine_status_t head_gemv_local_argmax(const TensorRef &w, const uint16_t *x, uint32_t rows,
                                           uint32_t col_off, uint32_t *tokens, float *vals,
-                                          uint32_t *scratch_counters);
+                                          uint32_t *scratch_counters,
+                                          const float *main_logits = nullptr,
+                                          const uint32_t *indices = nullptr);
 // Match the four multiply-adds in the unfused gfx11 mix before squaring for RMSNorm.
 #if defined(__HIP__)
 __attribute__((host, device))
