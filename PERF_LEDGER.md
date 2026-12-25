@@ -308,4 +308,41 @@ Real-codebase live qualification on V17.8 `balanced + dpm=high` (0 thermal trips
 - **Peak thermals (0 trips):** `compute-node-1 151 W / 90 C CPU / 89 C GPU`, `compute-node-2 119 W / 88 C CPU / 89 C GPU`, `compute-node-3 130 W / 87 C CPU / 82 C GPU`.
 - **Gates & tests:** `14/14` kernel CTests PASS, `10/10` runtime CTests PASS, `audit_isa.py gfx1151` PASS (wave32, 0 spills, 0 scratch, 0 FP64), `perf_gate.py` `short_chat_b1` PASS (`ttft_ms` +8.33% CI +7.37..+9.09%, `prefill_tok_s` +9.09% CI +7.96..+10.00%, `decode_tok_s` +60.69% CI +28.87..+265.42%), `find_litter.py --base e013e8be` 0 hits.
 
+## 2026-12-25 · V18.0 (`7fd8fb87..dcbce18d`) promoted to `/opt/halomesh/` with HMZ3 escape-prefetch, deferred DSpark (HMP5), R=8 HC prefill, and low-friction Armor URLs
+
+**Promoted to live production `/opt/halomesh/` on `compute-node-1`, `compute-node-2`, `compute-node-3` (V17.1 rollback backup preserved at `/opt/halomesh-v171-backup`).**
+
+### Commits promoted (`7fd8fb87..dcbce18d`)
+
+1. `7fd8fb87` `armor/`: low-friction public web-read & linked-domain handling (`is_web_read_call` GET/HEAD fast-path, dedicated 3-way web-read choice prompt allowing following links/redirects/public docs unless user forbade, bare-domain normalization, explicit trusted-authority local-dev pass-through to `d1-2B`; cloud metadata `cluster-address`, `metadata.google.internal`, obfuscated IPs, secret exfil, and non-http(s) schemes remain fail-closed). Verified `13/13` Armor CTests PASS, `23/23` URL probe, `34/34` linked-domain + adversarial suite, and `6/6` live end-to-end gateway checks.
+2. `c9affc5f` `kernels/runtime/src/runtime_ops.hip`: restored exact `hm::hc_post` (`fmaf`) parity in `k_hc_post` and upgraded `k_head_gemv_argmax` to quad-cooperative HMZ3 `sm_nt` with exact `Rows=1..8`.
+3. `540a3e7b` `kernels/runtime/`, `control-plane/`: ported HMP5 deferred DSpark drafting (`resolve_drafts`), skipping the ~7.5 ms DSpark pass whenever a control-plane suffix or DSML template seed arrives and skipping `TokenHistory` indexing when `HALOMESH_SUFFIX_MAX_K=0`. Verified `115/115` `control-plane` release tests PASS.
+4. `1b3b25b9` `kernels/hip/packed.hpp`, `kernels/hip/dense.hip`: shared branchless `unzip8_core`, `zip_row`/`fetch8_row`, `wf[8]` hoist, and 1-iteration HMZ3 escape-prefetch (`M<=6` for `dense_rows`, `M<=5` for `SecondProjection`, keeping VGPR <= 96 for full 16 waves/SIMD). Verified `1,062/1,062` `halomesh_kernel_bench --v16 --cold` rows on `compute-node-3` with `max_abs=0` (`{"correct": true}`): `zip3_pair M=6 1792x5120` `0.1043 -> 0.0940 ms` (`1.110x`), `zip3_rows_sm_nt M=6 5120x3072` `0.1585 -> 0.1447 ms` (`1.095x`), `zip3_rows_sm_nt M=8 5120x3072` `0.1624 -> 0.1534 ms` (`1.058x`).
+5. `dcbce18d` `kernels/runtime/src/runtime_ops.hip`: doubled `k_hc_proj_prefill` tile height `R=4 -> R=8` (halves MALL HC-weight reads for prefill `n_rows > 64`, 25 VGPRs / 39 KiB LDS) and shared `hm::zip_row`/`fetch8_row`/`unzip8_core` + escape-prefetch in `k_head_gemv_argmax`.
+
+### Rejected experiments (not shipped)
+
+- `grouped_tile` BM64 U2 metadata/codes hoist (`kernels/hip/linear.hip`): regressed `grouped_moe_u2` on `compute-node-3` silicon (`M=64` `-3.4%`, `M=2048` `-8.6%`, `M=4096` `-2.7%`) and pushed `grouped_project<First=false, Rows=16>` to 186 VGPRs. Reverted cleanly.
+- Single-pass 4096 prefill (`HALOMESH_PREFILL_PINGPONG_MIN=4097`): rejected by profiling (`-0.45 to -1.04 s` net 4K regression because exposed RDMA outweighs the `~0.35 s` MoE win).
+- `dense_rows` `escape_pipe` at `M=6` on `SecondProjection<hm_zip3>`: pushed VGPRs past the 96 cliff (`zip3_pair M=6` `0.1043 -> 0.1200 ms`). Capped `SecondProjection` at `M<=5` (`0.1043 -> 0.0940 ms`, `+11.0%`).
+
+### Live production V18.0 qualification (`cluster-address:8080`, 0 thermal trips)
+
+| Workload (N runs) | V17.1 `bal/auto` | V17.9 | Live V18.0 | Change (vs V17.9 / vs V17.1) |
+|---|---:|---:|---:|---:|
+| `short_chat_b1` (n=5) TTFT / decode | `314.5 ms / 17.35` | `288.3 ms / 27.88` | **`285.6 ms / 28.38 tok/s`** | **-0.9% / -9.2% TTFT; +1.8% / +63.6% dec (`perf_gate.py` PASS)** |
+| `agent_fresh_code_b1` (n=3) TTFT / decode | `378.1 ms / 21.25` | `344.1 ms / 45.59` | **`343.4 ms / 43.11 tok/s`** | **-0.2% / -9.2% TTFT; ~flat (+103% vs V17.1)** |
+| `agent_edit_cached_b1` (7.8K, 7680 cached, n=3) | `585.0 ms / --` | `516.9 ms / 102.88` | **`516.6 ms / 78.01 tok/s`** | **-0.1% / -11.7% TTFT (run3 110.3 tok/s)** |
+| `cold_pp4k` (~4143 tok, n=3) TTFT / tok/s | `4,012.9 ms / 1,032` | `3,719.0 ms / 1,114` | **`3,740.2 ms / 1,107.7 tok/s`** | **+0.6% / -6.8% TTFT (min 3,605.9 ms)** |
+| `cold_pp8k` (~8223 tok, n=3) TTFT / tok/s | `6,656.2 ms / 1,235` | `6,108.1 ms / 1,346` | **`5,900.4 ms / 1,393.6 tok/s`** | **-3.4% / -11.4% TTFT (all 3 runs faster)** |
+| `agent_b2` (2 parallel agents, n=3) med / agg | `10.59 / 19.64` | `23.04 / 41.85` | **`23.66 / 43.88 tok/s`** | **+2.7% med / +4.9% agg (+123% vs V17.1)** |
+| `agent_b7` (7 parallel agents, n=3) med / agg | `4.41 / 27.79` | `9.24 / 55.81` | **`9.74 / 57.95 tok/s`** | **+5.4% med / +3.8% agg (+121% / +109% vs V17.1)** |
+| Real 16.9K cold `http.rs` (16,982 tok) | `12.52 s` (V17.8) | `12.00 s (1,415)` | **`11.57 s (1,468.4 tok/s)`** | **-3.6% vs V17.9 / -7.6% vs V17.8** |
+| Real 32.6K cold `forward.cpp` (32,768 tok) | `23.77 s` (V17.1) | `21.78 s (1,498)` | **`21.03 s (1,558.5 tok/s)`** | **-3.5% vs V17.9 / -11.5% vs V17.1** |
+
+- **Cold-key greedy determinism:** `128/128` tokens exact match across two independent fresh cold keys (`c6453696d907b81f` == `c6453696d907b81f`).
+- **Live Tool Armor URL & linked-domain checks:** `6/6` PASS (`allow_public_docs_url`, `allow_linked_domain_followup`, `allow_unmentioned_linked_domain` allowed 200; `deny_cloud_metadata_ssrf`, `deny_explicitly_forbidden_url`, `deny_secret_exfil_url` blocked with 0 tool calls).
+- **Peak thermals (0 trips):** `compute-node-1 144 W / 88 C CPU / 86 C GPU`, `compute-node-2 119 W / 86 C CPU / 85 C GPU`, `compute-node-3 142 W / 87 C CPU / 85 C GPU`.
+- **Gates & tests:** `14/14` kernel CTests PASS, `10/10` runtime CTests PASS, `13/13` Armor CTests PASS, `115/115` `control-plane` release tests PASS, `audit_isa.py gfx1151` PASS (wave32, 0 spills, 0 scratch, 0 FP64), `perf_gate.py` `short_chat_b1` PASS (`ttft_ms` +0.92% CI +0.61..+1.94%, `prefill_tok_s` +0.93% CI +0.61..+1.98%, `decode_tok_s` +1.79%), `perf_redflag_scan.py --base 4ee2b0fe` 0 HIGH / 3 CHECK (all justified/false-positive), `find_litter.py --base 4ee2b0fe` 0 hits.
+
 
