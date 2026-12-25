@@ -169,17 +169,6 @@ void reset_vad(hm_audio_stream_t *s) {
     s->trailing_min_rms_pos = 0;
 }
 
-// Drop consumed front samples in one amortized O(active) move instead of an O(N) erase per push.
-void compact_stream(hm_audio_stream_t *s) {
-    if (s->head == 0) return;
-    if (s->head < 8192 || s->head * 2 < s->buf.size()) return;
-    const size_t remaining = s->buf.size() - s->head;
-    if (remaining > 0)
-        std::memmove(s->buf.data(), s->buf.data() + s->head, remaining * sizeof(float));
-    s->buf.resize(remaining);
-    s->head = 0;
-}
-
 hm_audio_status_t emit_stream_chunk(hm_audio_stream_t *s, size_t len, std::string &err) {
     if (len == 0) return HM_AUDIO_OK;
     hm_audio_options_t opts{s->has_language ? s->language.c_str() : nullptr, s->transcript_mode};
@@ -313,7 +302,8 @@ hm_audio_status_t stream_begin_impl(hm_audio_worker_t *worker,
         s->rms_threshold = rms_threshold;
         reset_vad(s);
     }
-    s->buf.reserve(std::min(max_samples, target_samples + size_t(cfg.sampling_rate)));
+    // A split requires one sample past the target, even at the 35 s maximum.
+    s->buf.reserve(std::min(max_samples + 1, target_samples + size_t(cfg.sampling_rate)));
     *out = s;
     return HM_AUDIO_OK;
 }
@@ -478,12 +468,24 @@ HM_AUDIO_API hm_audio_status_t hm_audio_stream_push(hm_audio_stream_t *stream,
         set_err(err, err_len, "stream_push chunk exceeds 70 s cap");
         return HM_AUDIO_ERR_INVALID;
     }
-    stream->buf.insert(stream->buf.end(), pcm, pcm + n_samples);
+    auto &buf = stream->buf;
     std::string e;
+    auto fail = [&](hm_audio_status_t status) {
+        // A failed push still owns the entire unconsumed input for a retry.
+        buf.insert(buf.end(), pcm, pcm + n_samples);
+        set_err(err, err_len, e);
+        return status;
+    };
     for (;;) {
-        const size_t active_n = stream->buf.size() - stream->head;
-        if (active_n == 0) break;
-        const float *active = stream->buf.data() + stream->head;
+        // Drain large pushes through the reserved window before copying more PCM.
+        if (n_samples && buf.size() < buf.capacity()) {
+            const size_t take = std::min(n_samples, buf.capacity() - buf.size());
+            buf.insert(buf.end(), pcm, pcm + take);
+            pcm += take;
+            n_samples -= take;
+        }
+        const size_t active_n = buf.size() - stream->head;
+        const float *active = buf.data() + stream->head;
         if (stream->vad_enabled) {
             bool emitted = false;
             const size_t cap = stream->target_samples;
@@ -509,11 +511,10 @@ HM_AUDIO_API hm_audio_status_t hm_audio_stream_push(hm_audio_stream_t *stream,
                     size_t cut = stream->trailing_min_rms_pos;
                     if (cut == 0 || cut > active_n) cut = std::min(active_n, stream->vad_scanned);
                     hm_audio_status_t st = emit_stream_chunk(stream, cut, e);
-                    if (st != HM_AUDIO_OK) { set_err(err, err_len, e); return st; }
+                    if (st != HM_AUDIO_OK) return fail(st);
                     // Emit through the quietest pause frame; drop the rest of the confirmed pause.
                     stream->head += stream->vad_scanned;
                     reset_vad(stream);
-                    compact_stream(stream);
                     emitted = true;
                     break;
                 }
@@ -527,15 +528,16 @@ HM_AUDIO_API hm_audio_status_t hm_audio_stream_push(hm_audio_stream_t *stream,
                                                        w->mel.min_energy_window_samples);
             split = std::max<size_t>(1, std::min(split, active_n));
             hm_audio_status_t st = emit_stream_chunk(stream, split, e);
-            if (st != HM_AUDIO_OK) { set_err(err, err_len, e); return st; }
+            if (st != HM_AUDIO_OK) return fail(st);
             stream->head += split;
             reset_vad(stream);
-            compact_stream(stream);
             continue;
         }
-        break;
+        if (!n_samples) return HM_AUDIO_OK;
+        // The full window is larger than the unsplit tail. Move that tail only once per refill.
+        buf.erase(buf.begin(), buf.begin() + stream->head);
+        stream->head = 0;
     }
-    return HM_AUDIO_OK;
 }
 
 HM_AUDIO_API hm_audio_status_t hm_audio_stream_flush(hm_audio_stream_t *stream,
@@ -559,9 +561,9 @@ HM_AUDIO_API hm_audio_status_t hm_audio_stream_flush(hm_audio_stream_t *stream,
     }
     hm_audio_status_t st = emit_stream_chunk(stream, active_n, e);
     if (st != HM_AUDIO_OK) { set_err(err, err_len, e); return st; }
-    stream->head += active_n;
+    stream->buf.clear();
+    stream->head = 0;
     reset_vad(stream);
-    compact_stream(stream);
     return HM_AUDIO_OK;
 }
 
