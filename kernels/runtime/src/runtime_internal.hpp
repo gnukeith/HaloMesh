@@ -1900,6 +1900,8 @@ hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count)
 hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
                                       uint32_t col_off, float *host_full);
 hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uint64_t timeout_ns);
+hm_engine_status_t exchange_idle_worker(Engine &e, hm_rdma_inline_exchange_t &ex,
+                                        uint64_t timeout_ns, uint32_t step_cmd);
 hm_engine_status_t check_device_error(Engine &e);
 void clear_device_error(Engine &e);
 

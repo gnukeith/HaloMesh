@@ -1,4 +1,5 @@
-// Link with --wrap=hm_rdma_engine_exchange_inline and --wrap=hm_rdma_broadcast_bytes.
+// Link with --wrap=hm_rdma_engine_exchange_inline, --wrap=hm_rdma_exchange_idle_worker,
+// and --wrap=hm_rdma_broadcast_bytes.
 #include "vision_host.hpp"
 
 using namespace hmrt;
@@ -21,6 +22,16 @@ struct Wire {
         e.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(this);
     }
 };
+}
+
+extern "C" hm_transport_status_t __wrap_hm_rdma_engine_exchange_inline(
+    hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *ex, uint64_t timeout);
+
+extern "C" hm_transport_status_t __wrap_hm_rdma_exchange_idle_worker(
+    hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *ex, uint64_t timeout,
+    uint32_t step_cmd) {
+    CHECK(step_cmd == step);
+    return __wrap_hm_rdma_engine_exchange_inline(engine, ex, timeout);
 }
 
 extern "C" hm_transport_status_t __wrap_hm_rdma_engine_exchange_inline(

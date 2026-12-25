@@ -2962,6 +2962,8 @@ static void test_shared_kv_indices() {
 static bool real_fabric = false;
 extern "C" {
 decltype(hm_rdma_engine_exchange_inline) __real_hm_rdma_engine_exchange_inline;
+hm_transport_status_t __real_hm_rdma_exchange_idle_worker(
+    hm_rdma_engine_t *, hm_rdma_inline_exchange_t *, uint64_t, uint32_t);
 decltype(hm_rdma_engine_acquire_ex) __real_hm_rdma_engine_acquire_ex;
 decltype(hm_rdma_allgather_bytes) __real_hm_rdma_allgather_bytes;
 decltype(hm_rdma_allreduce_signal) __real_hm_rdma_allreduce_signal;
@@ -2987,6 +2989,17 @@ struct InlinePeers {
         return i%17 ? start+i : end-1;
     }
 };
+
+extern "C" hm_transport_status_t __wrap_hm_rdma_engine_exchange_inline(
+    hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *ex, uint64_t timeout);
+
+extern "C" hm_transport_status_t __wrap_hm_rdma_exchange_idle_worker(
+    hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *ex, uint64_t timeout,
+    uint32_t step_cmd) {
+    if (real_fabric) return __real_hm_rdma_exchange_idle_worker(engine, ex, timeout, step_cmd);
+    CHECK(step_cmd == 0x484D5354u);
+    return __wrap_hm_rdma_engine_exchange_inline(engine, ex, timeout);
+}
 
 // Replace only the network call. Validate the actual wire bytes and supply two peers.
 extern "C" hm_transport_status_t __wrap_hm_rdma_engine_exchange_inline(

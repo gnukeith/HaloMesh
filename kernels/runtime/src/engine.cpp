@@ -28,12 +28,16 @@ static constexpr uint32_t kCmdShutdown = 0x484D5344u;
 static constexpr uint64_t kCmdTimeoutNs = 5000000000ULL; /* 5 s liveness timeout */
 
 static hm_engine_status_t exchange_cmd(Engine &e, uint32_t cmd, uint32_t arg1, uint32_t arg2,
-                                       uint32_t *out_cmd, uint32_t *out_arg1, uint32_t *out_arg2) {
+                                       uint32_t *out_cmd, uint32_t *out_arg1, uint32_t *out_arg2,
+                                       bool idle_worker = false) {
     hm_rdma_inline_exchange_t ex{};
     uint32_t words[3] = {cmd, arg1, arg2};
     ex.length = sizeof(words);
     std::memcpy(ex.local, words, sizeof(words));
-    hm_engine_status_t st = exchange_inline(e, ex, kCmdTimeoutNs);
+    hm_engine_status_t st =
+        (idle_worker && e.cfg.rank != 0)
+            ? exchange_idle_worker(e, ex, kCmdTimeoutNs, kCmdStep)
+            : exchange_inline(e, ex, kCmdTimeoutNs);
     if (st != HM_ENGINE_OK) return st;
     if (e.cfg.rank == 0) {
         if (out_cmd) *out_cmd = cmd;
@@ -1457,7 +1461,7 @@ hm_engine_status_t run_worker(Engine &e) {
     for (;;) {
         uint32_t cmd = 0, word_count = 0, step_lo = 0;
         hm_engine_status_t st =
-            exchange_cmd(e, kCmdHeartbeat, 0, 0, &cmd, &word_count, &step_lo);
+            exchange_cmd(e, kCmdHeartbeat, 0, 0, &cmd, &word_count, &step_lo, true);
         if (st != HM_ENGINE_OK) return st;
         if (cmd == kCmdHeartbeat) continue;
         if (cmd == kCmdShutdown) return HM_ENGINE_OK;

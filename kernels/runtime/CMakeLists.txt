@@ -115,6 +115,7 @@ target_compile_definitions(test_runtime PRIVATE __HIP_PLATFORM_AMD__
     HM_TEST_BUILD_DIR="${CMAKE_CURRENT_BINARY_DIR}"
     HM_TEST_TOKEN_MAP_PATH="${ROOT}/../transport/data/engram_token_map.bin")
 target_link_options(test_runtime PRIVATE -Wl,--wrap=hm_rdma_engine_exchange_inline
+    -Wl,--wrap=hm_rdma_exchange_idle_worker
     -Wl,--wrap=hm_rdma_engine_acquire_ex -Wl,--wrap=hm_rdma_engine_allreduce
     -Wl,--wrap=hm_rdma_allreduce_signal -Wl,--wrap=hm_rdma_allgather_bytes)
 target_link_libraries(test_runtime PRIVATE
@@ -175,7 +176,8 @@ vision_runtime_test(test_vision_lifecycle tests/test_vision_lifecycle.cpp)
 vision_runtime_test(test_vision_eviction tests/test_vision_eviction.cpp)
 vision_runtime_test(test_vision_dispatch tests/test_vision_dispatch.cpp)
 target_link_options(test_vision_dispatch PRIVATE
-    -Wl,--wrap=hm_rdma_engine_exchange_inline -Wl,--wrap=hm_rdma_broadcast_bytes)
+    -Wl,--wrap=hm_rdma_engine_exchange_inline -Wl,--wrap=hm_rdma_exchange_idle_worker
+    -Wl,--wrap=hm_rdma_broadcast_bytes)
 vision_runtime_test(vision_pod13_integration tests/test_vision_pod13_integration.cpp)
 target_link_options(vision_pod13_integration PRIVATE
     -Wl,--wrap=hm_rdma_engine_exchange_inline -Wl,--wrap=hm_rdma_broadcast_bytes)

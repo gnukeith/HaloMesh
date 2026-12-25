@@ -1,4 +1,5 @@
 #include "runtime_internal.hpp"
+#include "worker_command.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -476,6 +477,15 @@ hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uin
     hm_transport_status_t st = hm_rdma_engine_exchange_inline(e.fabric.rdma, &ex, timeout_ns);
     if (__builtin_expect(st != HM_TRANSPORT_OK, 0))
         return map_t_at(st, "exchange_inline", ex.length, 0);
+    return HM_ENGINE_OK;
+}
+
+hm_engine_status_t exchange_idle_worker(Engine &e, hm_rdma_inline_exchange_t &ex,
+                                        uint64_t timeout_ns, uint32_t step_cmd) {
+    if (!e.fabric.rdma || !e.fabric.connected) return HM_ENGINE_E_RDMA;
+    hm_transport_status_t st = hm_rdma_exchange_idle_worker(e.fabric.rdma, &ex, timeout_ns, step_cmd);
+    if (__builtin_expect(st != HM_TRANSPORT_OK, 0))
+        return map_t_at(st, "exchange_idle_worker", ex.length, 0);
     return HM_ENGINE_OK;
 }
 
