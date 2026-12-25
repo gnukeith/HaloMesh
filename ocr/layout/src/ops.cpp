@@ -881,6 +881,12 @@ void depthwise_conv2d_f32(const ExecPool &pool,
     std::vector<float> bn_scale, bn_shift;
     if (bn) compute_bn_affine(*bn, c, bn_scale, bn_shift);
 
+    // A tap contributes where pad <= output * stride + tap < pad + input_size.
+    // Clip once per tap so adjacent outputs can use SIMD in the same FMA order.
+    const auto first_output = [stride](size_t bound, size_t tap) {
+        return bound <= tap ? 0u : 1u + (bound - tap - 1u) / stride;
+    };
+
     pool.parallel_for(c, [&](size_t /*tid*/, size_t cb, size_t ce) {
         for (size_t ch = cb; ch < ce; ++ch) {
             const float *x_ch = x + ch * hw_in;
@@ -888,25 +894,32 @@ void depthwise_conv2d_f32(const ExecPool &pool,
             float *y_ch = y + ch * hw_out;
             const float b0 = bias ? bias[ch] : 0.0f;
 
-            for (size_t oy = 0; oy < h_out; ++oy) {
-                const ptrdiff_t iy0 = static_cast<ptrdiff_t>(oy * stride) - static_cast<ptrdiff_t>(pad);
-                float *y_row = y_ch + oy * w_out;
-                for (size_t ox = 0; ox < w_out; ++ox) {
-                    const ptrdiff_t ix0 = static_cast<ptrdiff_t>(ox * stride) - static_cast<ptrdiff_t>(pad);
-                    float acc = b0;
-                    for (size_t ky = 0; ky < kh; ++ky) {
-                        const ptrdiff_t iy = iy0 + static_cast<ptrdiff_t>(ky);
-                        if (iy < 0 || iy >= static_cast<ptrdiff_t>(h_in)) continue;
-                        const float *x_row = x_ch + static_cast<size_t>(iy) * w_in;
-                        const float *w_row = w_ch + ky * kw;
-                        for (size_t kx = 0; kx < kw; ++kx) {
-                            const ptrdiff_t ix = ix0 + static_cast<ptrdiff_t>(kx);
-                            if (ix >= 0 && ix < static_cast<ptrdiff_t>(w_in)) {
-                                acc = std::fma(x_row[static_cast<size_t>(ix)], w_row[kx], acc);
+            std::fill_n(y_ch, hw_out, b0);
+            for (size_t ky = 0; ky < kh; ++ky) {
+                const size_t oy0 = first_output(pad, ky);
+                const size_t oy1 = std::min(h_out, first_output(pad + h_in, ky));
+                for (size_t kx = 0; kx < kw; ++kx) {
+                    const size_t ox0 = first_output(pad, kx);
+                    const size_t ox1 = std::min(w_out, first_output(pad + w_in, kx));
+                    const float weight = w_ch[ky * kw + kx];
+                    for (size_t oy = oy0; oy < oy1; ++oy) {
+                        const float *x_row = x_ch + (oy * stride + ky - pad) * w_in;
+                        float *y_row = y_ch + oy * w_out;
+                        size_t ox = ox0;
+#if HM_LAYOUT_AVX512
+                        if (stride == 1) {
+                            const __m512 coeff = _mm512_set1_ps(weight);
+                            for (; ox + 16 <= ox1; ox += 16) {
+                                const __m512 src = _mm512_loadu_ps(x_row + (ox + kx - pad));
+                                const __m512 dst = _mm512_loadu_ps(y_row + ox);
+                                _mm512_storeu_ps(y_row + ox, _mm512_fmadd_ps(src, coeff, dst));
                             }
                         }
+#endif
+                        for (; ox < ox1; ++ox) {
+                            y_row[ox] = std::fma(x_row[ox * stride + kx - pad], weight, y_row[ox]);
+                        }
                     }
-                    y_row[ox] = acc;
                 }
             }
 

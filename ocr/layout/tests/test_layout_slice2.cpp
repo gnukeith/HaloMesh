@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -223,6 +224,32 @@ void test_conv2d_dilated_and_dw() {
             }
         }
         CHECK(max_abs_diff(y, ref) < 1e-5f);
+    }
+
+    // Cross the vector boundary on either side and check padded tails with bias.
+    for (size_t w : {15u, 16u, 17u, 32u, 33u}) {
+        for (size_t stride : {1u, 2u}) {
+            constexpr size_t h = 7;
+            const size_t oh = (h - 1) / stride + 1, ow = (w - 1) / stride + 1;
+            std::vector<float> x(h * w), wt(25), y(oh * ow), ref(y.size());
+            for (float &v : x) v = dist(rng);
+            for (float &v : wt) v = dist(rng);
+            const float bias = dist(rng);
+            hm::layout::ops::depthwise_conv2d_f32(pool, x.data(), 1, h, w, wt.data(), &bias,
+                                                  5, 5, stride, 2, nullptr,
+                                                  hm::layout::ops::Act::None, y.data());
+            for (size_t i = 0; i < ref.size(); ++i) {
+                float acc = bias;
+                for (size_t tap = 0; tap < wt.size(); ++tap) {
+                    const size_t iy = (i / ow) * stride + tap / 5;
+                    const size_t ix = (i % ow) * stride + tap % 5;
+                    if (iy >= 2 && iy < h + 2 && ix >= 2 && ix < w + 2)
+                        acc = std::fma(x[(iy - 2) * w + ix - 2], wt[tap], acc);
+                }
+                ref[i] = acc;
+            }
+            CHECK(std::memcmp(y.data(), ref.data(), y.size() * sizeof(float)) == 0);
+        }
     }
 
     // Depthwise 5x5 stride 1 pad 2 (HGNetV2 light block).
