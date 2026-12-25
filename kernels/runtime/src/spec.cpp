@@ -179,6 +179,7 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
     uint16_t *nxt = e.h_bf16_b;
     const float *pre_src = e.pre_mix;
     uint32_t pre_stride = 4;
+    bool normalized = false;
     for (int stage = 0; stage < kMtpStages; ++stage) {
         auto &L = e.w.layers[kLayers + stage];
         st = project_hc(e,cur,L.hc_attn_fn,B);
@@ -186,9 +187,11 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
         if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix, reinterpret_cast<const float *>(L.hc_attn_scale.ptr),
                                  reinterpret_cast<const float *>(L.hc_attn_base.ptr), e.hc_attn24, B) != HM_OK)
             return HM_ENGINE_E_HIP;
-        st = ops::hc_pre_rmsnorm(cur, pre_src, pre_stride,
-                                 reinterpret_cast<const uint16_t *>(L.attn_norm.ptr), B, e.x_norm);
-        if (st != HM_ENGINE_OK) return st;
+        if (!normalized) {
+            st = ops::hc_pre_rmsnorm(cur, pre_src, pre_stride,
+                                     reinterpret_cast<const uint16_t *>(L.attn_norm.ptr), B, e.x_norm);
+            if (st != HM_ENGINE_OK) return st;
+        }
         st = mtp_full_bf16(e, e.x_norm, L.wq_a, &L.wq_a_scale, B, e.qr_full, kQLora);
         if (st != HM_ENGINE_OK) return st;
         if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.qr_full),
@@ -233,26 +236,60 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
         if (st != HM_ENGINE_OK) return st;
         st = allreduce_bf16_inplace(e, e.attn_out_x, B * kHidden);
         if (st != HM_ENGINE_OK) return st;
-        ops::hc_post(e.attn_out_x, cur, e.hc_attn24, B, nxt);
-        std::swap(cur, nxt);
-        st = project_hc(e,cur,L.hc_ffn_fn,B);
-        if (st != HM_ENGINE_OK) return st;
-        if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix, reinterpret_cast<const float *>(L.hc_ffn_scale.ptr),
-                                 reinterpret_cast<const float *>(L.hc_ffn_base.ptr), e.hc_ffn24, B) != HM_OK)
-            return HM_ENGINE_E_HIP;
-        st = ops::hc_pre_rmsnorm(cur, e.hc_attn24, 24,
-                                 reinterpret_cast<const uint16_t *>(L.ffn_norm.ptr), B, e.x_norm);
-        if (st != HM_ENGINE_OK) return st;
+        if (e.tier1_fusions) {
+            if (hm_hc_post_collapse_rmsnorm_bf16(
+                    ctx, reinterpret_cast<const hm_bf16 *>(e.attn_out_x),
+                    reinterpret_cast<const hm_bf16 *>(cur), e.hc_attn24,
+                    reinterpret_cast<const hm_bf16 *>(L.ffn_norm.ptr),
+                    reinterpret_cast<hm_bf16 *>(nxt), reinterpret_cast<hm_bf16 *>(e.x_norm),
+                    B, kHidden, 1e-20f) != HM_OK)
+                return HM_ENGINE_E_HIP;
+            std::swap(cur, nxt);
+            st = project_hc(e,cur,L.hc_ffn_fn,B);
+            if (st != HM_ENGINE_OK) return st;
+            if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix, reinterpret_cast<const float *>(L.hc_ffn_scale.ptr),
+                                     reinterpret_cast<const float *>(L.hc_ffn_base.ptr), e.hc_ffn24, B) != HM_OK)
+                return HM_ENGINE_E_HIP;
+        } else {
+            ops::hc_post(e.attn_out_x, cur, e.hc_attn24, B, nxt);
+            std::swap(cur, nxt);
+            st = project_hc(e,cur,L.hc_ffn_fn,B);
+            if (st != HM_ENGINE_OK) return st;
+            if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix, reinterpret_cast<const float *>(L.hc_ffn_scale.ptr),
+                                     reinterpret_cast<const float *>(L.hc_ffn_base.ptr), e.hc_ffn24, B) != HM_OK)
+                return HM_ENGINE_E_HIP;
+            st = ops::hc_pre_rmsnorm(cur, e.hc_attn24, 24,
+                                     reinterpret_cast<const uint16_t *>(L.ffn_norm.ptr), B, e.x_norm);
+            if (st != HM_ENGINE_OK) return st;
+        }
         st = mtp_moe_top3(e, L, B, e.x_norm, e.ffn_out_x);
         if (st != HM_ENGINE_OK) return st;
-        ops::hc_post(e.ffn_out_x, cur, e.hc_ffn24, B, nxt);
-        std::swap(cur, nxt);
+        if (e.tier1_fusions) {
+            const uint16_t *next_norm = reinterpret_cast<const uint16_t *>(
+                stage + 1 < kMtpStages ? e.w.layers[kLayers + stage + 1].attn_norm.ptr
+                                       : e.w.mtp_norm.ptr);
+            if (hm_hc_post_collapse_rmsnorm_bf16(
+                    ctx, reinterpret_cast<const hm_bf16 *>(e.ffn_out_x),
+                    reinterpret_cast<const hm_bf16 *>(cur), e.hc_ffn24,
+                    reinterpret_cast<const hm_bf16 *>(next_norm),
+                    reinterpret_cast<hm_bf16 *>(nxt), reinterpret_cast<hm_bf16 *>(e.x_norm),
+                    B, kHidden, 1e-20f) != HM_OK)
+                return HM_ENGINE_E_HIP;
+            std::swap(cur, nxt);
+            normalized = true;
+        } else {
+            ops::hc_post(e.ffn_out_x, cur, e.hc_ffn24, B, nxt);
+            std::swap(cur, nxt);
+            normalized = false;
+        }
         pre_src = e.hc_ffn24;
         pre_stride = 24;
     }
-    st = ops::hc_pre_rmsnorm(cur, pre_src, pre_stride,
-                             reinterpret_cast<const uint16_t *>(e.w.mtp_norm.ptr), B, e.x_norm);
-    if (st != HM_ENGINE_OK) return st;
+    if (!normalized) {
+        st = ops::hc_pre_rmsnorm(cur, pre_src, pre_stride,
+                                 reinterpret_cast<const uint16_t *>(e.w.mtp_norm.ptr), B, e.x_norm);
+        if (st != HM_ENGINE_OK) return st;
+    }
     st = linear_bf16_to_f32(e, e.x_norm, e.w.head, B, e.index_logits);
     if (st != HM_ENGINE_OK) return st;
     // The Markov term depends on the last pick. Advance a depth at a time,

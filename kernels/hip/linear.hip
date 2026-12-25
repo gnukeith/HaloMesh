@@ -92,6 +92,21 @@ __device__ inline float strict_fma(float x, float w, float acc) {
     return result;
 }
 
+__device__ __forceinline__ float dot_mxfp4_loaded(const Group &a, Words4 words, float s) {
+    float part[4]{};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (i == 2) __builtin_amdgcn_sched_barrier(0);
+        auto pairs = decode8(words[i]);
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            Pair weight = __builtin_bit_cast(Pair, pairs.v[j]);
+            part[j] = __builtin_amdgcn_fdot2(a.pairs[4 * i + j], weight, part[j], false);
+        }
+    }
+    return ((part[0] + part[1]) + (part[2] + part[3])) * a.scale * s;
+}
+
 template <bool EightBit, bool Strict = false, bool Moe = false,
           bench::Load Policy = bench::Load::nt>
 __device__ inline float dot(const Group &a, const auto &w, unsigned col, unsigned blocks, unsigned b,
@@ -409,7 +424,7 @@ struct WeightLoad {
     unsigned code; // U2 keeps the packed word until the panel is staged.
 };
 
-template <bool EightBit, unsigned Lanes = 4>
+template <bool EightBit, unsigned Lanes = 4, bench::Load Policy = bench::Load::normal>
 __device__ WeightLoad fetch_weight(const auto &w, unsigned c, unsigned n, unsigned blocks,
                                     unsigned z) {
     WeightPanel<EightBit, Lanes> pos(threadIdx.x);
@@ -418,9 +433,10 @@ __device__ WeightLoad fetch_weight(const auto &w, unsigned c, unsigned n, unsign
     size_t i = (size_t(c) * blocks + b) * (EightBit ? 2 : 1) + pos.half;
     if constexpr (requires { w.scales.codes; }) {
         static_assert(!EightBit);
-        return {load<uint4>(w.data + 16 * i), w.scales.codes[i / 16]};
+        return {weight_load<Policy, uint4>(w.data, 16 * i), w.scales.codes[i / 16]};
     } else
-        return {load<uint4>(w.data + 16 * i), w.scales[size_t(EightBit ? c / 32 : c) * blocks + b]};
+        return {weight_load<Policy, uint4>(w.data, 16 * i),
+                w.scales[size_t(EightBit ? c / 32 : c) * blocks + b]};
 }
 
 template <bool EightBit, bool IntegerDot = false, class Panel>
@@ -1449,6 +1465,16 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
     __shared__ W weights[projections][depth];
     Acc result[projections][2]{};
     WeightLoad next_w[projections][loads];
+    unsigned ex_idx[projections][loads];
+    hm_exceptions ex_cache[projections][loads]{};
+    if constexpr (requires { w.w1.scales.codes; }) {
+#pragma unroll
+        for (unsigned q = 0; q < projections; ++q)
+#pragma unroll
+            for (unsigned i = 0; i < loads; ++i)
+                ex_idx[q][i] = UINT32_MAX;
+    }
+    constexpr bench::Load w_policy = Shared ? bench::Load::normal : bench::Load::slc;
     auto fetch_panel = [&](unsigned z) {
         if constexpr (workers > 64 * loaders)
             if (t >= 64 * loaders) return;
@@ -1457,7 +1483,7 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
             auto matrix = q ? w.w3 : (First ? w.w1 : w.w2);
 #pragma unroll
             for (unsigned i = 0; i < loads; ++i)
-                next_w[q][i] = fetch_weight<Shared, loaders>(
+                next_w[q][i] = fetch_weight<Shared, loaders, w_policy>(
                     matrix, start + weight_row + i * (workers / loaders), n, blocks, z);
         }
     };
@@ -1486,8 +1512,21 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
                         auto &matrix = q ? w.w3 : (First ? w.w1 : w.w2);
                         unsigned b = z + WeightPanel<false, loaders>(t).block;
                         size_t index = size_t(start + c) * blocks + b;
-                        if (start + c < n && b < blocks)
-                            v.code = unpack_scale2(matrix.scales, index, v.code);
+                        if (start + c < n && b < blocks) {
+                            unsigned code = v.code >> (2 * (index & 15)) & 3;
+                            uint8_t raw = matrix.scales.lut >> (code * 8);
+                            if (matrix.scales.pages) {
+                                unsigned g = unsigned(index >> 5);
+                                if (g != ex_idx[q][i]) {
+                                    ex_idx[q][i] = g;
+                                    ex_cache[q][i] =
+                                        matrix.scales.exceptions[matrix.scales.pages[g >> 5] + (g & 31)];
+                                }
+                                v.code = patch(raw, 1u << (index & 31), ex_cache[q][i], matrix.scales.values);
+                            } else {
+                                v.code = raw;
+                            }
+                        }
                     }
                     stage_weight<Shared, !Shared>(weights[q], c, v, err);
                 }
@@ -1871,15 +1910,39 @@ __device__ __forceinline__ void dedup_rows(const auto &p, DecodeScratch<Size> s,
                              reinterpret_cast<const char *>(a) + offset * 4, 4);
         }
         sync_lds();
-        for (unsigned b = lane; b < count; b += lanes) {
-            if constexpr (!Shared && M == 1 && (First ? Capacity <= 192 : Capacity == 24)) {
-                // No other job needs these weights. Consume each 128-bit
-                // group directly instead of keeping 16 decoded pairs live.
-                gate[0] += dot<false, false, true, Policy>(cache[b], First ? w.w1 : w.w2, col,
-                                                           blocks, start + b, err);
-                if constexpr (First)
-                    up[0] += dot<false, false, true, Policy>(cache[b], w.w3, col, blocks, start + b, err);
-            } else {
+        if constexpr (!Shared && M == 1 && (First ? Capacity <= 192 : Capacity == 24)) {
+            // No other job needs these weights. Keep the next K-group in flight
+            // while consuming the current 128-bit group directly.
+            auto &m1 = First ? w.w1 : w.w2;
+            auto fetch_g = [&](const auto &mat, unsigned b) {
+                return weight_load<Policy, Words4>(mat.data, (size_t(col) * blocks + start + b) * 16);
+            };
+            Words4 w1_cur{}, w3_cur{};
+            float s1_cur = 0.f, s3_cur = 0.f;
+            if (lane < count) {
+                w1_cur = fetch_g(m1, lane);
+                s1_cur = factor<false>(m1, col, blocks, start + lane, err);
+                if constexpr (First) {
+                    w3_cur = fetch_g(w.w3, lane);
+                    s3_cur = factor<false>(w.w3, col, blocks, start + lane, err);
+                }
+            }
+            for (unsigned b = lane; b < count; b += lanes) {
+                Words4 cw1 = w1_cur, cw3 = w3_cur;
+                float cs1 = s1_cur, cs3 = s3_cur;
+                if (b + lanes < count) {
+                    w1_cur = fetch_g(m1, b + lanes);
+                    s1_cur = factor<false>(m1, col, blocks, start + b + lanes, err);
+                    if constexpr (First) {
+                        w3_cur = fetch_g(w.w3, b + lanes);
+                        s3_cur = factor<false>(w.w3, col, blocks, start + b + lanes, err);
+                    }
+                }
+                gate[0] += dot_mxfp4_loaded(cache[b], cw1, cs1);
+                if constexpr (First) up[0] += dot_mxfp4_loaded(cache[b], cw3, cs3);
+            }
+        } else {
+            for (unsigned b = lane; b < count; b += lanes) {
                 shared_dot<M, Shared, Policy, Full>(gate, cache + b * pitch, 1, First ? w.w1 : w.w2,
                                                     col, blocks, start + b, err, rows);
                 if constexpr (First)

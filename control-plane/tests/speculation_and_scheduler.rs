@@ -697,3 +697,35 @@ fn burst_guard_cancel_and_unwind_release_without_leaking_fabric() {
     drop(after);
     assert!(!gate.burst_active());
 }
+
+#[test]
+fn suffix_grades_continuation_and_prefers_longest_backward_match() {
+    let mut spec = SuffixSpeculator::new(SpecConfig {
+        capacity_tokens: 4096,
+        max_spec: 512,
+        scan_cap: 128,
+    });
+    // Earlier block: 24-token exact prefix followed by unique continuation 9000..9300
+    let mut history: Vec<u32> = (100..124).collect();
+    history.extend(9000..9300);
+    // Later block: repeats only the last 8 tokens (116..124) followed by wrong tokens 5000..5300
+    history.extend(116..124);
+    history.extend(5000..5300);
+    spec.commit_tokens(scope(9), &history);
+
+    // Query with 4-token context -> must grade cap to 16 (never gamble 512 rows on 4 tokens).
+    let short_plan = spec
+        .query(scope(9), &(120..124).collect::<Vec<_>>())
+        .expect("short match");
+    assert_eq!(short_plan.match_len, 4);
+    assert_eq!(short_plan.draft_tokens.len(), 16);
+
+    // Query with 24-token context -> must prefer earlier 24-token match (9000..) over newer 8-token match (5000..),
+    // and unlock full continuation up to max_spec.
+    let long_plan = spec
+        .query(scope(9), &(100..124).collect::<Vec<_>>())
+        .expect("long match");
+    assert_eq!(long_plan.match_len, 24);
+    assert_eq!(long_plan.draft_tokens.len(), 512);
+    assert_eq!(long_plan.draft_tokens[0], 9000);
+}

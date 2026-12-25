@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const DEFAULT_CAPACITY_TOKENS: usize = 65_536;
 pub const DEFAULT_MAX_SPEC: usize = 32;
-pub const DEFAULT_SCAN_CAP: usize = 32;
+pub const DEFAULT_SCAN_CAP: usize = 128;
 const MAX_SCOPES: usize = 64;
 const ANCHOR_LENS: [usize; 2] = [8, 4];
 
@@ -150,8 +150,26 @@ impl ScopeStore {
                 if !matches {
                     continue;
                 }
+                let mut ext_len = len;
+                let max_back = context.len().saturating_sub(len);
+                for back in 1..=max_back {
+                    let Some(seq) = start_seq.checked_sub(back as u64) else {
+                        break;
+                    };
+                    if self.token_at(seq) == Some(context[context.len() - len - back]) {
+                        ext_len += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let graded_cap = match ext_len {
+                    0..=5 => max_spec.min(16),
+                    6..=11 => max_spec.min(48),
+                    12..=19 => max_spec.min(128),
+                    _ => max_spec,
+                };
                 let mut continuation = Vec::new();
-                for step in 0..max_spec {
+                for step in 0..graded_cap {
                     match self.token_at(start_seq + len as u64 + step as u64) {
                         Some(token) => continuation.push(token),
                         None => break,
@@ -160,12 +178,12 @@ impl ScopeStore {
                 if continuation.is_empty() {
                     continue;
                 }
-                let score = continuation.len() * len;
-                let better = best
-                    .as_ref()
-                    .is_none_or(|(_, _, old_score)| score > *old_score);
+                let score = continuation.len() * ext_len;
+                let better = best.as_ref().is_none_or(|(old_cont, old_len, old_score)| {
+                    (ext_len, continuation.len(), score) > (*old_len, old_cont.len(), *old_score)
+                });
                 if better {
-                    best = Some((continuation, len, score));
+                    best = Some((continuation, ext_len, score));
                 }
             }
         }
