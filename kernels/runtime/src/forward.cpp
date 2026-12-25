@@ -1040,10 +1040,14 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
             pa.n = total_width;
             pa.layer = layer;
             pa.tree_start = 0;
-            // Keep the old 32/64-row launches and small tail reduction
-            // geometry even when the whole long run fits the shared bank.
+            // A shared bank has one stride for the whole run. Merge complete
+            // tiles only: even boundaries preserve the WMMA row pairs, and
+            // long_attention_rows still chooses the original small-tail kernel.
+            const unsigned bulk = e.pipe ? cnt - cnt % kAttnLongRowBatch : 0;
             for (unsigned off = 0; off < cnt;) {
-                pa.m = total_width <= 2*kAttnBatchRows ? cnt : long_attention_rows(p0+off,cnt-off,cr);
+                if (total_width <= 2*kAttnBatchRows) pa.m = cnt;
+                else if (off < bulk) pa.m = bulk;
+                else pa.m = long_attention_rows(p0+off,cnt-off,cr);
                 if (hm_sparse_mla(ctx, pa) != HM_OK) return HM_ENGINE_E_HIP;
                 off += pa.m;
                 pa.q = e.q_buf+size_t(r0+off)*local_heads*kHeadDim;
