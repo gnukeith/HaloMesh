@@ -467,11 +467,11 @@ __global__ void k_hc_proj_rows(const Bf8 *x, const Fl4 *fn, unsigned cols, unsig
     }
 }
 
-// Two groups of 256 threads share each four-row input tile for prefill (n_rows > 64).
-// Keeps fn resident in MALL while reading x once per four rows.
+// Two groups of 256 threads share each eight-row input tile for prefill (n_rows > 64).
+// Halves MALL HC-weight traffic vs R=4 while preserving exact per-row reduction order.
 __global__ void k_hc_proj_prefill(const Bf8 *x, const Fl4 *fn, unsigned local_rows, unsigned rows,
                                   unsigned col_off, unsigned out_cols, float *out) {
-    constexpr unsigned R = 4, C = 12, chunks = kHcDim/8;
+    constexpr unsigned R = 8, C = 12, chunks = kHcDim/8;
     static_assert(chunks % 256 == 0);
     __shared__ Bf8 tile[R][256];
     __shared__ float sums[R][2*C+1][8];
@@ -481,7 +481,7 @@ __global__ void k_hc_proj_prefill(const Bf8 *x, const Fl4 *fn, unsigned local_ro
         if (i >= 256) hm::sync_lds();
 #pragma unroll
         for (unsigned j = 0; j < R/2; ++j) {
-            unsigned r = 2*half+j;
+            unsigned r = (R/2)*half+j;
             tile[r][t] = first+r < rows ? x[(first+r)*chunks+i] : Bf8{};
         }
         hm::sync_lds();
@@ -516,11 +516,12 @@ __global__ void k_hc_proj_prefill(const Bf8 *x, const Fl4 *fn, unsigned local_ro
         }
     }
     hm::sync_lds();
-    unsigned j = threadIdx.x/128;
+    unsigned j = threadIdx.x/64;
     if (first+j >= rows) return;
     float ss_total = hm::sum_wave(lane < 8 ? sums[j][2*C][lane] : 0.f);
     float scale = rsqrtf(ss_total/kHcDim + 1e-20f);
-    for (unsigned m = threadIdx.x/32%4; m < local_rows; m += 4) {
+    unsigned out_warp = (threadIdx.x/32) & 1u;
+    for (unsigned m = out_warp; m < local_rows; m += 2) {
         float d = hm::sum_wave(lane < 8 ? sums[j][m][lane] : 0.f);
         if (!lane) out[(first+j)*out_cols+col_off+m] = d*scale;
     }
@@ -2742,35 +2743,10 @@ __global__ void k_dense_rows(const hm::ZipStrip *x, const uint16_t *raw, hm_zip3
 }
 
 #if HM_TIER1_EAGER_FUSIONS
-struct HeadZipLoad {
-    uint64_t sm;
-    unsigned word;
+struct HeadZipCur {
+    unsigned a, b, c;
+    uint64_t sm, esc;
 };
-
-template <unsigned Lane> __device__ __forceinline__ unsigned head_quad_word(unsigned word) {
-    static_assert(Lane < 4);
-    return __builtin_amdgcn_update_dpp(0, word, 0x55 * Lane, 15, 15, true);
-}
-
-template <bool NonTemporal>
-__device__ __forceinline__ HeadZipLoad head_fetch_zip8(hm_zip3 w, size_t i) {
-    const unsigned q = threadIdx.x & 3u;
-    const size_t block = i >> 5;
-    const unsigned *meta = (q == 3u) ? (w.prefix + block) : (w.planes + 3 * block + q);
-    uint64_t sm;
-    if constexpr (NonTemporal) {
-        sm = __builtin_nontemporal_load(reinterpret_cast<const uint64_t *>(w.sign_mantissa + i));
-    } else {
-        __builtin_memcpy(&sm, w.sign_mantissa + i, sizeof(sm));
-    }
-    return {sm, *meta};
-}
-
-__device__ __forceinline__ hm::ZipStrip head_unzip8(hm_zip3 w, size_t i, HeadZipLoad v) {
-    hm::ZipBlock p{head_quad_word<0>(v.word), head_quad_word<1>(v.word),
-                   head_quad_word<2>(v.word), head_quad_word<3>(v.word)};
-    return hm::unzip8(w, p, i, v.sm);
-}
 
 /* F6: Fused head GEMV + local argmax for all-greedy M<=16 decode.
  * Preserves the exact 4-chain dense_accumulate + dense_sum + sum_wave order of
@@ -2778,6 +2754,7 @@ __device__ __forceinline__ hm::ZipStrip head_unzip8(hm_zip3 w, size_t i, HeadZip
  * Uses 192 B inside the idle, self-resetting 256-byte hc_counters buffer. */
 template <unsigned Rows, bool Packed, bool AddMain = false, bool Exact = false,
           bool SmNt = true>
+__launch_bounds__(128, 8)
 __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, hm_zip3 packed,
                                    unsigned m, unsigned n_local, unsigned k, unsigned col_off,
                                    uint32_t *tokens, float *vals, uint64_t *best_keys,
@@ -2791,46 +2768,73 @@ __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, h
 
     if (col < n_local) {
         float sums[Rows][4]{};
-        constexpr bool pipeline2 = Packed && Rows <= 6;
-        auto load_raw = [&](size_t w) {
-            return __builtin_nontemporal_load(reinterpret_cast<const hm::ZipStrip *>(raw + w));
-        };
-        const size_t row_base = size_t(col) * k;
-        auto next_zip = [&] {
-            if constexpr (Packed)
-                return lane * 8 < k ? head_fetch_zip8<SmNt>(packed, row_base + lane * 8)
-                                    : HeadZipLoad{};
-            else
-                return lane * 8 < k ? load_raw(row_base + lane * 8) : hm::ZipStrip{};
-        }();
-        HeadZipLoad next_zip2{};
-        if constexpr (pipeline2) {
-            if (lane * 8 + 256 < k)
-                next_zip2 = head_fetch_zip8<SmNt>(packed, row_base + lane * 8 + 256);
-        }
-        for (unsigned j = lane * 8; j < k; j += 256) {
-            const size_t w = row_base + j;
-            hm::ZipStrip v;
-            if constexpr (pipeline2) {
-                HeadZipLoad cur = next_zip;
-                next_zip = next_zip2;
-                if (j + 512 < k) next_zip2 = head_fetch_zip8<SmNt>(packed, row_base + j + 512);
-                v = head_unzip8(packed, w, cur);
-            } else if constexpr (Packed) {
-                HeadZipLoad cur = next_zip;
-                if (j + 256 < k) next_zip = head_fetch_zip8<SmNt>(packed, row_base + j + 256);
-                v = head_unzip8(packed, w, cur);
-            } else {
-                v = next_zip;
-                if (j + 256 < k) next_zip = load_raw(row_base + j + 256);
-            }
+        const unsigned groups = k / 8;
+        const unsigned q = threadIdx.x & 3u;
+        const unsigned offset = q * 8;
+        auto accum = [&](unsigned step, const hm::ZipStrip &v) {
+            float wf[8];
+#pragma unroll
+            for (unsigned j = 0; j < 8; ++j) wf[j] = expand(v[j]);
 #pragma unroll
             for (unsigned r = 0; r < Rows; ++r) {
-                if constexpr (Exact) {
-                    hm::dense_accumulate(sums[r], v, x[((first + r) * k + j) / 8]);
-                } else if (first + r < m) {
-                    hm::dense_accumulate(sums[r], v, x[((first + r) * k + j) / 8]);
+                if constexpr (!Exact) {
+                    if (first + r >= m) continue;
                 }
+                hm::ZipStrip a;
+                __builtin_memcpy(&a, __builtin_assume_aligned(
+                    x + ((first + r) * k + step * 8) / 8, 16), sizeof(a));
+#pragma unroll
+                for (unsigned j = 0; j < 8; ++j)
+                    sums[r][j % 4] = fmaf(wf[j], expand(a[j]), sums[r][j % 4]);
+            }
+        };
+        if constexpr (Packed) {
+            constexpr auto Policy = SmNt ? hm::bench::Load::sm_nt : hm::bench::Load::normal;
+            const hm::ZipRow zr = hm::zip_row(packed, col, k, q);
+            if constexpr (Rows <= 6) {
+                hm::ZipLoad s0 = lane < groups ? hm::fetch8_row<Policy>(zr, lane) : hm::ZipLoad{};
+                hm::ZipLoad next = lane + 32 < groups ? hm::fetch8_row<Policy>(zr, lane + 32) : hm::ZipLoad{};
+                HeadZipCur cur{};
+                if (lane < groups) {
+                    hm::ZipBlock p0 = hm::zip_quad_block(s0.word);
+                    unsigned h0 = 0;
+                    cur = {p0.a, p0.b, p0.c, s0.sm, hm::load_escapes(packed, p0, offset, h0)};
+                }
+                for (unsigned step = lane; step < groups; step += 32) {
+                    hm::ZipStrip v = hm::unzip8_core(packed, cur.a, cur.b, cur.c, offset, cur.sm, cur.esc);
+                    hm::ZipBlock pn{};
+                    uint64_t en = 0;
+                    hm::ZipLoad next2{};
+                    if (step + 32 < groups) {
+                        pn = hm::zip_quad_block(next.word);
+                        unsigned hn = 0;
+                        en = hm::load_escapes(packed, pn, offset, hn);
+                        if (step + 64 < groups) next2 = hm::fetch8_row<Policy>(zr, step + 64);
+                    }
+                    accum(step, v);
+                    cur = {pn.a, pn.b, pn.c, next.sm, en};
+                    next = next2;
+                }
+            } else {
+                hm::ZipLoad next = lane < groups ? hm::fetch8_row<Policy>(zr, lane) : hm::ZipLoad{};
+                for (unsigned step = lane; step < groups; step += 32) {
+                    hm::ZipLoad cur = next;
+                    if (step + 32 < groups) next = hm::fetch8_row<Policy>(zr, step + 32);
+                    hm::ZipStrip v = hm::unzip8(packed, hm::zip_quad_block(cur.word), size_t(step) * 8, cur.sm);
+                    accum(step, v);
+                }
+            }
+        } else {
+            const size_t row_base = size_t(col) * k;
+            auto load_raw = [&](unsigned step) {
+                return __builtin_nontemporal_load(
+                    reinterpret_cast<const hm::ZipStrip *>(raw + row_base + size_t(step) * 8));
+            };
+            hm::ZipStrip next = lane < groups ? load_raw(lane) : hm::ZipStrip{};
+            for (unsigned step = lane; step < groups; step += 32) {
+                hm::ZipStrip v = next;
+                if (step + 32 < groups) next = load_raw(step + 32);
+                accum(step, v);
             }
         }
 #pragma unroll
@@ -3452,7 +3456,7 @@ void hc_proj(const uint16_t *x, const float *fn, uint32_t local_rows, uint32_t n
     auto *a = reinterpret_cast<const Bf8 *>(x);
     auto *w = reinterpret_cast<const Fl4 *>(fn);
     if (n_rows > 64 || original > 64) {
-        k_hc_proj_prefill<<<(n_rows+3)/4, 512, 0, g_stream>>>(
+        k_hc_proj_prefill<<<(n_rows+7)/8, 512, 0, g_stream>>>(
             a, w, local_rows, n_rows, col_off, out_cols, out);
         return;
     }
