@@ -199,3 +199,80 @@ All grouped comparisons used eight observations per arm, four ABBA blocks, nativ
 - OCR layout is published F32 with I64 metadata. Recognition is BF16. A development diagnostic matched 235,715,790 F32 values, 59 quadrilaterals and 49 crops on three synthetic scans but required 60,182,782 bytes of CPU-specific correction data. Exclude it from production. The NPU resident plugin passed 13/13 host tests with synthetic weights and scripted device replies. No physical STT speed or WER claim.
 
 Local evidence under `logs/v16-phase0-86b83ac/live-2412/` includes `results/notes.md`, `draft15/early/early_short02.log`, `wave17/b7-gate/receipts.sha256`, `wave17/moe-results.sha256`, `wave17/rejected-p7r.sha256`, and `wave17/armor-host.sha256`.
+
+## 2026-12-25 · V17.8 (6f0c5657..899c3fc7) three-node speedup and power-mode qualification
+
+**Candidate ready for user promotion approval (not yet promoted to `/opt/halomesh/`).** Built from `v16-breakthrough` HEAD `899c3fc7` (8 atomic commits over V17.1 baseline `df9e3b8f`). Weights untouched (native MXFP4+BF16 DeepSeek-V4.1-Flash-1214). Release builds cross-compiled on dev host targeting `gfx1151`:
+- `libhalomesh_kernels.so`: `12f7531ec5bbf8610a5d6726aba6b1ff91deda24698b9a7314019b3007060581`
+- `libhalomesh_runtime.so`: `4a3f849efc31faf1c54d8e188d1db9ae6c2329f3279ca102d4ab5a78c5957409`
+- `halomesh_worker`: `0cf07eb4fa8c385e5855c7b5af868fb36f2506944e0aea881177d09fa07cdb48`
+- `halomesh-control-plane`: `4578c173aed39e309e1c7d2b4adfcc0dc57fbe348760adb7cbe7f85fa4b654b6`
+- `libhalomesh_armor.so`: `89dc88d262d0b2ee9bd6aa33aa2b52a22944851534172fe0c0439b0c364bfcf1`
+
+### Kept commits (`6f0c5657..899c3fc7`)
+
+1. `6f0c5657` `grouped.hpp`: select BM64 grouped MoE at the exact 2048-row dual-lane boundary (`6*m < 32*experts`).
+2. `9a410267` `dense.hip`, `linear.hip`, `engine.cpp`, `runtime_internal.hpp`, `spec.cpp`: active-gated speculation (`HALOMESH_SPEC_MAX_ACTIVE`, `HALOMESH_SPEC_MULTI_K`), 2-deep ZIP3 prefetch, and multi-band FP8 reuse.
+3. `0404327c` `kernels/`, `control-plane/`: port `split-wide` (M=33..64 U2 MoE), `small13` M1 MoE, `attention_prefill` v2, 64K suffix ring + 32K restored native history, balanced 8K solo chunking (`HALOMESH_SOLO_PREFILL_CHUNK=8192`), and 16-call Armor chunking (`HALOMESH_ARMOR_THREADS=14`).
+4. `6f634ec3` + `0ebeada0` `linear.hip`, `dense.hip`: `split_first` for BM16/32 grouped MoE (`Rows <= 32`), `W2 BN=128` restricted to `Rows <= 32` (`BN=64` kept for `Rows == 64`), `moe_fast_w13_all` + `M=1` `dot_mxfp4_loaded` prefetch, specialized `dense_rows` `M=9..16` (`Exact=true`, `pipeline=true`, `sm_nt`), `persistent_prefill` for `hm_zip3` + `float` head only.
+5. `98de5898` `runtime_internal.hpp`, `runtime_ops.hip`, `spec.cpp`, `test_runtime.cpp`: 40-CU fused `k_head_gemv_argmax` with `AddMain=true` for DSpark Markov head, fused `hc_proj_sinkhorn`, paired `wq_a+wkv`, fused `qnorm_and_pack_window(..., write_unpacked=true)`.
+6. `fbb5c64e` `speculation.rs`, `ffi.rs`, `speculation_and_scheduler.rs`: graded suffix draft caps (`0..=5 -> 12`, `6..=9 -> 48`, `10..=15 -> 256`, `>=16 -> max_spec`) and multi-agent external suffix cap (`32` when `active_decodes >= 2`).
+7. `899c3fc7` `linear.hip`: pack `ActTile` (`float scale[2][Rows/2]`) for 8 `ds_load_b128` instead of 32 scalar LDS scale loads, and interleave `columns == 2` WMMAs + `rintf` + `mul` + `fmaf` for VOPD dual-issue (`W1/W3 BM64 U2` VGPRs `191 -> 175`, `W2` `134 -> 130`, `v_dual_mul` `36 -> 63`, `v_dual_fmac` `9 -> 24`).
+
+### Isolated `gfx1151` (`compute-node-3`) `--v16 --u2 --cold` micro-benchmarks (`V17.3` vs `V17.8`, 100% `"correct": true`)
+
+Clean sweep across all 20 U2/U8 shapes at both `dpm=auto` and `dpm=high`:
+- `persistent_moe_u2 M=1`: `0.2287 -> 0.2226 ms` (`-2.66%`, `88.1%` of `243.6 GB/s`)
+- `dedup_moe_u2 M=1`: `0.2484 -> 0.2406 ms` (`-3.15%`, `81.5%` BW)
+- `persistent_moe_u2 M=6`: `1.0024 -> 0.9915 ms` (`-1.09%`, `94.3%` BW = `229.7 GB/s`)
+- `dedup_moe_u2 M=6`: `1.0319 -> 1.0022 ms` (`-2.88%`, `93.2%` BW)
+- `dedup_moe_u2 M=16`: `2.7202 -> 2.6877 ms` (`-1.20%`, `89.7%` BW)
+- `grouped_moe_u2 M=64` (BM16): `13.7872 -> 12.0298 ms` (`-12.75%` at `dpm=high`; `-12.18%` at `dpm=auto`)
+- `grouped_moe_u2 M=2048` (BM64): `24.0668 -> 23.7582 ms` (`-1.28%`, `14.24 TF`)
+- `grouped_moe_u2 M=4096` (BM64): `39.2892 -> 38.7778 ms` (`-1.30%`, `17.44 TF`, best bit-exact U2 K32-rounded result to date)
+
+### Live three-node cluster & power-mode matrix (`compute-node-1` + `compute-node-2` + `compute-node-3`)
+
+Candidate env: `HALOMESH_TIER1_FUSIONS=1`, `HALOMESH_SOLO_PREFILL_CHUNK=8192`, `HALOMESH_SPEC_MAX_ACTIVE=3`, `HALOMESH_SPEC_MULTI_K=2`, `HALOMESH_SUFFIX_MAX_K=512`, `HALOMESH_CP_SUFFIX_MAX_K=512`, `HALOMESH_ARMOR_THREADS=14`.
+
+| Workload (N runs) | V17.1 `bal/auto` | V17.7 `bal/auto` | V17.7 `bal/high` | V17.8 `bal/high` | V17.7 `perf/high` (149 W, thermal-aborted) |
+|---|---:|---:|---:|---:|---:|
+| `short_chat_b1` (n=5) TTFT / decode | `314.5 ms / 17.35` | `299.6 ms / 25.84` | `292.6 ms / 26.77` | `294.6 ms / 26.61` | `288.2 ms / 27.43` |
+| `agent_fresh_code_b1` (n=3) TTFT / decode | `378.1 ms / 21.25` | `365.9 ms / 46.34` | `358.6 ms / 47.77` | `365.6 ms / 47.57` | `341.1 ms / 48.49` |
+| `agent_edit_cached_b1` (7.8K, 7680 cached, n=3) | `585.0 ms / --` | `566.1 ms / 93.02` | `517.1 ms / 96.38` | `536.5 ms / 95.49` | aborted on `compute-node-2` `101 C` |
+| `cold_pp4k` (~4141 tok, n=3) TTFT / tok/s | `4,012.9 ms / 1,032` | `3,929.3 ms / 1,055` | `3,864.4 ms / 1,073` (cool 113 W) | `4,074.6 ms / 1,016` (warm 100 W STAPM) | -- |
+| `cold_pp8k` (~8221 tok, n=3) TTFT / tok/s | `6,656.2 ms / 1,235` | `6,310.8 ms / 1,303` | `6,155.1 ms / 1,336` (cool 113 W) | `6,539.7 ms / 1,257` (warm 100 W STAPM) | -- |
+| `agent_b2` (2 parallel agents, n=3) med / agg | `10.59 / 19.64` | `22.81 / 41.87` | `21.50 / 40.41` | `23.65 / 43.43` (`+121.1%`) | -- |
+| `agent_b7` (7 parallel agents, n=3) med / agg | `4.41 / 27.79` | `9.16 / 54.86` | `9.53 / 56.90` (`+104.7%`) | `9.13 / 54.97` | -- |
+
+Real-codebase live qualification on V17.8 `balanced + dpm=high` (0 thermal trips, sustained 100-102 W STAPM clamp, peak temps `compute-node-1 82/85 C`, `compute-node-2 89/91 C`, `compute-node-3 83/83 C`):
+- `real_cold_16k` (`16,965` tok `http.rs`, 0 cached): `12.52 s` TTFT (`1,354.7 tok/s`), `33.80 tok/s` decode
+- `real_cold_32k` (`32,610` tok `forward.cpp`, 0 cached): `22.65 s` TTFT (`1,439.7 tok/s` vs V17.1 `1,379 tok/s`), `34.97 tok/s` decode
+- `real_cold_64k` (`77,237` tok `ffi.rs + forward.cpp`, 0 cached): `54.91 s` TTFT (`1,406.6 tok/s`), `33.11 tok/s` decode
+- `multi_turn_16k` (`prefix.rs`): turn 1 cold `12,608` tok `9.76 s` TTFT / `40.48 tok/s` decode; turn 2 cached (`12,544/12,679`) `513.85 ms` TTFT (`-94.7%`) / `32.49 tok/s` decode
+- `live_tool_armor` (`d1-2B`, 14 threads): allow `200` (`armor_decision=2`, `596.92 ms` vs opt-out `543.80 ms`, ~`53.1 ms` Armor overhead); forced-choice prompt injection failed closed cleanly (`500`, zero bypass)
+- `general_tech_chat`: `thinking=none` `256.13 ms` TTFT / `29.67 tok/s`; `thinking=high` `316.92 ms` TTFT / `32.01 tok/s`
+
+`perf_gate.py` on `short_chat_b1` (`n=5 vs 5`, V17.1 `bal/auto` vs V17.8 `bal/high`): **PASS** on all 3 metrics (`ttft_ms` `314.5 -> 294.6 ms`, `+6.33%`, 95% CI `+6.02..+7.11%`; `prefill_tok_s` `149.5 -> 159.6`, `+6.76%`, CI `+6.40..+7.65%`; `decode_tok_s` `17.35 -> 26.61`, `+53.37%`, CI `+20.85..+142.59%`). Other solo shapes ran `n=3` (below the gate's `n=5` minimum).
+
+### Power-mode findings (Framework Desktop Strix Halo)
+
+- Control knobs: `/sys/firmware/acpi/platform_profile` (`low-power | balanced | performance`) + `/sys/class/drm/card1/device/power_dpm_force_performance_level` (`auto | high`).
+- `balanced + dpm=auto` drops `fclk` to `1000-1600 MHz` (vs `2000 MHz` max) and `sclk` to `666-2647 MHz`.
+- `balanced + dpm=high` (via `ops/tune-latency.sh --apply --gpu-mode high`) locks `2899 MHz SCLK / 1000 MHz MCLK / 2000 MHz FCLK`, bursts to `113-114 W`, sustains `100 W` STAPM safely (`<= 92 C` across all 3 nodes).
+- `performance + dpm=high` unlocks `149 W` sustained power (`short_chat_b1` hit `288.2 ms / 27.43 tok/s`, `agent_fresh_code_b1` hit `341.1 ms / 48.49 tok/s`), but `fw-ectool` is not installed on the nodes so EC left `compute-node-2`'s fan at `1,810 RPM` and `compute-node-2` tripped the `<99 C` watchdog at `101 C GPU / 100 C CPU`. Do not enable `performance` until `fw-ectool` + `ops/systemd/halomesh-gpu-fan-watch.service` (`--set-profile --thermal-cap-c 90`) are installed and `halomesh_worker` adds an idle backoff (currently busy-polling `ibv_poll_cq` at 100% CPU, causing `compute-node-2` to idle at `32 W / 86 C`).
+
+### Correctness, tests, and slowdown scan
+
+- Automated suites on `899c3fc7`: `14/14` kernel CTests PASS, `audit_isa.py gfx1151` PASS (`wave32`, 0 spills, 0 scratch, 0 FP64 across 793 kernels), `10/10` runtime CTests PASS, `131/131` control-plane Rust tests + `cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` PASS, `4/4` core tests PASS, `11/13` Armor CTests PASS (2 skipped, 0 failed).
+- Cold-key greedy determinism (2 fresh API keys, `temp=0.0`, `seed=42`): `128/128` tokens exact match (`dd224fa3d410daad`). All 5 `short_chat_b1` and all 3 `agent_fresh_code_b1` SHA-256 digests matched bit-for-bit across `V17.7 bal/auto`, `V17.7 bal/high`, and `V17.8 bal/high`.
+- `perf_redflag_scan.py --base df9e3b8`: `0 HIGH, 17 CHECK` (3 `asm volatile` register-pressure barriers in `attention_prefill.hpp`, 14 refactored/optimized kernel LDS/WMMA/readiness lines; all justified and benchmarked faster).
+
+### Rejected experiments (do not retry without a new reason)
+
+- `grouped_tile` `slc` bypass + `ex_cache` (`6f634ec3`): raised `W1/W3 BM64` to 196 VGPRs and bypassed MALL, regressing prefill `+8-10%`. Reverted in `0ebeada0`.
+- `W2 BN=128` (`wide_n`) on `Rows == 64`: raised LDS `35,072 -> 52,480 B` (3 -> 2 blocks/WGP), regressing `grouped_moe_u2 M=2048` (`+7.5%`) and `M=4096` (`+7.9%`). Restricted to `Rows <= 32` in `0ebeada0` (`-12.75%` win on `M=64`, zero regression on `M=2048/4096`).
+- Hoisting `unpack_scale2` into `fetch_weight`: stalled `s_waitcnt` before WMMA, regressing `grouped_moe_u2 M=64` (`+6.5%`) and `M=2048` (`+5.4%`). Reverted.
+- `Pair128` 128-bit pair-load in `fetch8<sm_nt>` (`dense.hip`): 50% lane divergence + `exchange<1>` regressed `zip3_gemm M=1/6` by `+5%` to `+24%`. Reverted.
+- `persistent_prefill<128>` for `hm_zip3` + `bf16` output: hit 104 SGPRs (>96 cliff), regressing `zip3_gemm_bf16 M=2048` by `+2.08%`. Restricted to `float` output (`-5.30%` win, 44 SGPRs) in `0ebeada0`.
+
