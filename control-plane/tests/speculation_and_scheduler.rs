@@ -713,12 +713,20 @@ fn suffix_grades_continuation_and_prefers_longest_backward_match() {
     history.extend(5000..5300);
     spec.commit_tokens(scope(9), &history);
 
-    // Query with 4-token context -> must grade cap to 16 (never gamble 512 rows on 4 tokens).
+    // Query with 4-token context -> must grade cap to 12 (never gamble 512 rows on 4 tokens).
     let short_plan = spec
         .query(scope(9), &(120..124).collect::<Vec<_>>())
         .expect("short match");
     assert_eq!(short_plan.match_len, 4);
-    assert_eq!(short_plan.draft_tokens.len(), 16);
+    assert_eq!(short_plan.draft_tokens.len(), 12);
+
+    // Query with 12-token context -> must prefer earlier 12-token match (9000..) and grade cap to 256.
+    let mid_plan = spec
+        .query(scope(9), &(112..124).collect::<Vec<_>>())
+        .expect("mid match");
+    assert_eq!(mid_plan.match_len, 12);
+    assert_eq!(mid_plan.draft_tokens.len(), 256);
+    assert_eq!(mid_plan.draft_tokens[0], 9000);
 
     // Query with 24-token context -> must prefer earlier 24-token match (9000..) over newer 8-token match (5000..),
     // and unlock full continuation up to max_spec.

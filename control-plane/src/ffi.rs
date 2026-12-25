@@ -2433,7 +2433,7 @@ impl EngineWorker {
         }
     }
 
-    fn seed_drafts_for(&mut self, seq: &ActiveSeq) {
+    fn seed_drafts_for(&mut self, seq: &ActiveSeq, active_decodes: usize) {
         let Some(seed) = self.ext.seed_drafts else {
             return;
         };
@@ -2443,7 +2443,10 @@ impl EngineWorker {
         let Ok(guard) = speculator.lock() else {
             return;
         };
-        let max_k = guard.config().max_spec.clamp(1, MAX_SUFFIX_K as usize);
+        let mut max_k = guard.config().max_spec.clamp(1, MAX_SUFFIX_K as usize);
+        if active_decodes >= 2 {
+            max_k = max_k.min(32);
+        }
         let mut drafts: Vec<u32>;
         let source;
         if let Some(template) = &seq.template
@@ -2829,9 +2832,10 @@ impl EngineWorker {
         // Shared-prefix cohorts are contiguous while admission stays stable.
         self.decode_indices
             .sort_by_key(|&index| (active[index].cohort, index));
-        for slot_index in 0..self.decode_indices.len() {
+        let n_decodes = self.decode_indices.len();
+        for slot_index in 0..n_decodes {
             let seq_index = self.decode_indices[slot_index];
-            self.seed_drafts_for(&active[seq_index]);
+            self.seed_drafts_for(&active[seq_index], n_decodes);
         }
         let step_id = match self.peek_step_id() {
             Ok(step_id) => step_id,
@@ -2937,9 +2941,10 @@ impl EngineWorker {
         }
         self.decode_indices
             .sort_by_key(|&index| (active[index].cohort, index));
-        for slot_index in 0..self.decode_indices.len() {
+        let n_decodes = self.decode_indices.len();
+        for slot_index in 0..n_decodes {
             let seq_index = self.decode_indices[slot_index];
-            self.seed_drafts_for(&active[seq_index]);
+            self.seed_drafts_for(&active[seq_index], n_decodes);
         }
         let seq_id = active[chosen].seq_id;
         *cursor = seq_id.wrapping_add(1).max(1);

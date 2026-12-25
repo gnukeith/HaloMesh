@@ -163,9 +163,9 @@ impl ScopeStore {
                     }
                 }
                 let graded_cap = match ext_len {
-                    0..=5 => max_spec.min(16),
-                    6..=11 => max_spec.min(48),
-                    12..=19 => max_spec.min(128),
+                    0..=5 => max_spec.min(12),
+                    6..=9 => max_spec.min(48),
+                    10..=15 => max_spec.min(256),
                     _ => max_spec,
                 };
                 let mut continuation = Vec::new();
