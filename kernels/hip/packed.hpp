@@ -103,44 +103,102 @@ HM_PACK uint64_t escape_bytes(const uint8_t *data, size_t start, unsigned count)
     return word;
 }
 
-HM_PACK ZipStrip unzip8(hm_zip3 w, ZipBlock p, size_t i, uint64_t sign_mantissa) {
+// Decode helper: caller may preload escapes one pipeline stage earlier.
+HM_PACK uint64_t load_escapes(hm_zip3 w, ZipBlock p, unsigned offset, unsigned &hits) {
+    const unsigned mask = p.a & p.b & p.c;
+    hits = (mask >> offset) & 255;
+    if (!hits) return 0;
+    const size_t start = size_t(p.base) + __builtin_popcount(mask & ((1u << offset) - 1));
+    return escape_bytes(w.exponents, start, __builtin_popcount(hits));
+}
+
+HM_PACK ZipStrip unzip8_core(hm_zip3 w, unsigned a, unsigned b, unsigned c, unsigned offset,
+                             uint64_t sm, uint64_t escapes) {
     unsigned out[4];
-    unsigned mask = p.a & p.b & p.c, offset = i % 32;
-    unsigned hits = (mask >> offset) & 255;
-    uint64_t escapes = 0;
-    if (hits) {
-        size_t start = size_t(p.base) + __builtin_popcount(mask & ((1u << offset) - 1));
-        escapes = escape_bytes(w.exponents, start, __builtin_popcount(hits));
-    }
+    const unsigned mask = a & b & c;
+    const unsigned hits = (mask >> offset) & 255;
+    unsigned e[2], bits[2];
 #ifdef __HIPCC__
 #pragma unroll
 #endif
     for (unsigned h = 0; h < 2; ++h) {
-        unsigned shift = offset + 4 * h;
+        const unsigned shift = offset + 4 * h;
         // Bits 0..3 land at 0,8,16,24. Clearing the low bit of code 7
         // bounds every byte sum by 249 + 6, even before patching escapes.
         auto spread = [&](unsigned plane) {
             return (((plane >> shift) & 15) * 0x00204081u) & 0x01010101u;
         };
-        unsigned codes = spread(p.a & ~mask) | (spread(p.b) << 1) | (spread(p.c) << 2);
-        unsigned e = w.first * 0x01010101u + codes;
-        if (hits) {
-            // Multiplying the expanded hit bits by a prefix of ones
-            // gives each byte its index among the escaped exponents.
-            unsigned bits = spread(mask), select = bits * 255;
-            unsigned rank = bits * 0x01010100u;
-            unsigned pick = (0x03020100u & ~select) | ((0x04040404u + rank) & select);
-            unsigned skip = h ? __builtin_popcount(hits & 15) : 0;
-            e = perm(unsigned(escapes >> (skip * 8)), e, pick);
-        }
-        unsigned sm = sign_mantissa >> (32 * h);
-        unsigned lo = (sm & 0x7f7f7f7fu) | ((e << 7) & 0x80808080u);
-        unsigned hi = (sm & 0x80808080u) | ((e >> 1) & 0x7f7f7f7fu);
+        const unsigned codes = spread(a & ~mask) | (spread(b) << 1) | (spread(c) << 2);
+        e[h] = w.first * 0x01010101u + codes;
+        bits[h] = spread(mask);
+    }
+#ifdef __HIPCC__
+#pragma unroll
+#endif
+    for (unsigned h = 0; h < 2; ++h) {
+        // hits==0 => select=0, rank=0, pick=0x03020100, skip=0 => perm returns e[h].
+        const unsigned select = bits[h] * 255;
+        const unsigned rank = bits[h] * 0x01010100u;
+        const unsigned pick = (0x03020100u & ~select) | ((0x04040404u + rank) & select);
+        const unsigned skip = h ? __builtin_popcount(hits & 15) : 0;
+        const unsigned v = perm(unsigned(escapes >> (skip * 8)), e[h], pick);
+        const unsigned s = sm >> (32 * h);
+        const unsigned lo = (s & 0x7f7f7f7fu) | ((v << 7) & 0x80808080u);
+        const unsigned hi = (s & 0x80808080u) | ((v >> 1) & 0x7f7f7f7fu);
         out[2 * h] = perm(hi, lo, 0x05010400);
         out[2 * h + 1] = perm(hi, lo, 0x07030602);
     }
     return __builtin_bit_cast(ZipStrip, out);
 }
+
+HM_PACK ZipStrip unzip8(hm_zip3 w, ZipBlock p, size_t i, uint64_t sign_mantissa) {
+    unsigned hits = 0;
+    const unsigned offset = i % 32;
+    const uint64_t escapes = load_escapes(w, p, offset, hits);
+    return unzip8_core(w, p.a, p.b, p.c, offset, sign_mantissa, escapes);
+}
+#ifdef __HIPCC__
+struct ZipLoad {
+    uint64_t sm;
+    unsigned word;
+};
+
+struct ZipRow {
+    const uint8_t *sm;
+    const uint8_t *meta;
+    unsigned meta_step;
+};
+
+// Precomputed once per wave/lane; requires k % 32 == 0 and g % 4 == q.
+__device__ __forceinline__ ZipRow zip_row(hm_zip3 w, size_t row, unsigned k, unsigned q) {
+    const unsigned blocks = k / 32;
+    const size_t rb = size_t(row) * blocks;
+    return {w.sign_mantissa + size_t(row) * k,
+            q == 3 ? reinterpret_cast<const uint8_t *>(w.prefix + rb)
+                   : reinterpret_cast<const uint8_t *>(w.planes + 3 * rb) + 4 * q,
+            q == 3 ? 4u : 12u};
+}
+
+template <bench::Load Policy = bench::Load::normal>
+__device__ __forceinline__ ZipLoad fetch8_row(const ZipRow &r, unsigned g) {
+    using enum bench::Load;
+    static_assert(Policy != slc && Policy != slc_dlc);
+    constexpr auto data = (Policy == nt || Policy == sm_nt) ? nt : normal;
+    constexpr auto metadata = (Policy == nt || Policy == meta_nt) ? nt : normal;
+    const unsigned h = g >> 2;
+    return {weight_load<data, uint64_t>(r.sm, size_t(g) * 8),
+            weight_load<metadata, unsigned>(r.meta, size_t(h) * r.meta_step)};
+}
+
+template <unsigned Lane> __device__ __forceinline__ unsigned quad_word(unsigned word) {
+    static_assert(Lane < 4);
+    return __builtin_amdgcn_update_dpp(0, word, 0x55 * Lane, 15, 15, true);
+}
+
+__device__ __forceinline__ ZipBlock zip_quad_block(unsigned word) {
+    return {quad_word<0>(word), quad_word<1>(word), quad_word<2>(word), quad_word<3>(word)};
+}
+#endif
 HM_PACK ZipStrip unzip8(hm_zip3 w, ZipBlock p, size_t i) {
     uint64_t sm;
     __builtin_memcpy(&sm, w.sign_mantissa + i, sizeof(sm));

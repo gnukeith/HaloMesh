@@ -9,11 +9,6 @@ constexpr unsigned cached_k = 32 * 8;
 
 // Four lanes cooperate on each 32-weight block. Each loads one metadata
 // word and eight sign/mantissa bytes, including at the end of a short row.
-struct ZipLoad {
-    uint64_t sm;
-    unsigned word;
-};
-
 template <bench::Load Policy = bench::Load::normal>
 __device__ ZipLoad fetch8(hm_zip3 w, size_t i) {
     unsigned q = threadIdx.x % 4;
@@ -38,11 +33,6 @@ __device__ ZipLoad fetch8(hm_zip3 w, size_t i) {
         return {sm, meta};
     }
 }
-// Each complete quad holds planes 0..2 and the exception prefix.
-template <unsigned Lane> __device__ unsigned quad_word(unsigned word) {
-    static_assert(Lane < 4);
-    return __builtin_amdgcn_update_dpp(0, word, 0x55 * Lane, 15, 15, true);
-}
 template <bool Shuffle = false>
 __device__ Eight weights8(hm_zip3 w, size_t i, ZipLoad v) {
     if constexpr (Shuffle) {
@@ -50,8 +40,7 @@ __device__ Eight weights8(hm_zip3 w, size_t i, ZipLoad v) {
                    __shfl(v.word, 3, 4)};
         return __builtin_bit_cast(Eight, unzip8(w, p, i, v.sm));
     }
-    ZipBlock p{quad_word<0>(v.word), quad_word<1>(v.word), quad_word<2>(v.word), quad_word<3>(v.word)};
-    return __builtin_bit_cast(Eight, unzip8(w, p, i, v.sm));
+    return __builtin_bit_cast(Eight, unzip8(w, zip_quad_block(v.word), i, v.sm));
 }
 
 // Mode A uses the same four FMA chains as a materialized matrix. Rotate
@@ -89,8 +78,14 @@ template <class W> struct SecondProjection {
     hm_bf16 *output;
 };
 
+struct ZipCur {
+    unsigned a, b, c;
+    uint64_t sm, esc;
+};
+
 template <unsigned M, class W, class Y, bool Cached = false, bool Exact = true,
           bench::Load Policy = bench::Load::nt>
+__launch_bounds__(128, 8)
 __global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, unsigned k,
                            auto columns, unsigned total, unsigned *err) {
     unsigned out = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -113,51 +108,36 @@ __global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, 
     float acc[M][4]{};
     constexpr bool zip = std::is_same_v<W, hm_zip3>;
     constexpr bool shuffle_zip = false;
-    // A raw single row has little arithmetic to hide a second load.
-    // Pipeline HMZ3 through M=16 so 9..16 verify batches overlap global loads.
     constexpr bool pipeline = zip ? M <= 16 : M > 1;
-    // Keep two 256-element ZIP3 strips in flight for solo and small-batch decode.
-    constexpr bool pipeline2 = zip && M <= 6;
+    // Escape-prefetch hides the dependent escape load 1 iteration ahead while
+    // keeping VGPRs <= 96 for full 16 waves/SIMD (M<=5 for SecondProjection, M<=6 otherwise).
+    constexpr bool escape_pipe =
+        zip && (std::is_same_v<decltype(columns), SecondProjection<W>> ? M <= 5 : M <= 6);
     const unsigned groups = k / 8;
+    const unsigned q = threadIdx.x & 3u;
     // Break 2048B LPDDR5X DRAM channel camping across waves without extra memory.
     const unsigned shift = (!Cached && k >= 2048 && !(k % 1024)) ? ((row * 8u) % groups) : 0u;
     auto gidx = [&](unsigned step) {
         unsigned g = step + shift;
         return g >= groups ? g - groups : g;
     };
+    ZipRow zr{};
+    if constexpr (zip) zr = zip_row(w, row, k, q);
     auto fetch = [&](unsigned group) {
-        size_t i = size_t(row) * k + group * 8;
         if constexpr (Cached)
-            return load<Eight>(w + i);
-        else if constexpr (zip)
-            return fetch8<Policy>(w, i);
-        else
-            return weight_load<Policy, Eight>(w, i * sizeof(hm_bf16));
-    };
-    auto next = pipeline && lane < groups ? fetch(gidx(lane)) : decltype(fetch(lane)){};
-    auto next2 = pipeline2 && lane + 32 < groups ? fetch(gidx(lane + 32)) : decltype(fetch(lane)){};
-    for (unsigned step = lane; step < groups; step += 32) {
-        const unsigned group = gidx(step);
-        Eight v;
-        if constexpr (pipeline2) {
-            auto current = next;
-            next = next2;
-            if (step + 64 < groups) next2 = fetch(gidx(step + 64));
-            v = weights8(w, group * 8, current);
-        } else if constexpr (pipeline) {
-            auto current = next;
-            if (step + 32 < groups) next = fetch(gidx(step + 32));
-            if constexpr (zip)
-                v = weights8(w, group * 8, current);
+            return load<Eight>(w + size_t(row) * k + group * 8);
+        else if constexpr (zip) {
+            if constexpr (Policy != bench::Load::slc && Policy != bench::Load::slc_dlc)
+                return fetch8_row<Policy>(zr, group);
             else
-                v = current;
-        } else if constexpr (shuffle_zip) {
-            size_t i = size_t(row) * k + group * 8;
-            v = weights8<true>(w, i, fetch8(w, i));
-        } else if constexpr (zip)
-            v = weights8(w, group * 8, fetch(group));
-        else
-            v = fetch(group);
+                return fetch8<Policy>(w, size_t(row) * k + group * 8);
+        } else
+            return weight_load<Policy, Eight>(w, (size_t(row) * k + group * 8) * sizeof(hm_bf16));
+    };
+    auto accum_rows = [&](unsigned group, const Eight &v) {
+        float wf[8];
+#pragma unroll
+        for (unsigned j = 0; j < 8; ++j) wf[j] = expand(v[j]);
 #pragma unroll
         for (unsigned r = 0; r < M; r++) {
             if constexpr (!Exact) {
@@ -170,7 +150,58 @@ __global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, 
                 __builtin_memcpy(&a, src, sizeof(a));
             else
                 a = load<Eight>(src);
-            dense_accumulate(acc[r], v, a);
+#pragma unroll
+            for (unsigned j = 0; j < 8; ++j)
+                acc[r][j % 4] = fmaf(wf[j], expand(a[j]), acc[r][j % 4]);
+        }
+    };
+    if constexpr (escape_pipe) {
+        const unsigned offset = q * 8;
+        ZipLoad s0 = lane < groups ? fetch(gidx(lane)) : ZipLoad{};
+        ZipLoad next = lane + 32 < groups ? fetch(gidx(lane + 32)) : ZipLoad{};
+        ZipCur cur{};
+        if (lane < groups) {
+            ZipBlock p0 = zip_quad_block(s0.word);
+            unsigned h0 = 0;
+            cur = {p0.a, p0.b, p0.c, s0.sm, load_escapes(w, p0, offset, h0)};
+        }
+        for (unsigned step = lane; step < groups; step += 32) {
+            const unsigned group = gidx(step);
+            Eight v = __builtin_bit_cast(
+                Eight, unzip8_core(w, cur.a, cur.b, cur.c, offset, cur.sm, cur.esc));
+            ZipBlock pn{};
+            uint64_t en = 0;
+            ZipLoad next2{};
+            if (step + 32 < groups) {
+                pn = zip_quad_block(next.word);
+                unsigned hn = 0;
+                en = load_escapes(w, pn, offset, hn);
+                if (step + 64 < groups) next2 = fetch(gidx(step + 64));
+            }
+            accum_rows(group, v);
+            cur = {pn.a, pn.b, pn.c, next.sm, en};
+            next = next2;
+        }
+    } else {
+        auto next = pipeline && lane < groups ? fetch(gidx(lane)) : decltype(fetch(lane)){};
+        for (unsigned step = lane; step < groups; step += 32) {
+            const unsigned group = gidx(step);
+            Eight v;
+            if constexpr (pipeline) {
+                auto current = next;
+                if (step + 32 < groups) next = fetch(gidx(step + 32));
+                if constexpr (zip)
+                    v = weights8(w, group * 8, current);
+                else
+                    v = current;
+            } else if constexpr (shuffle_zip) {
+                size_t i = size_t(row) * k + group * 8;
+                v = weights8<true>(w, i, fetch8(w, i));
+            } else if constexpr (zip)
+                v = weights8(w, group * 8, fetch(group));
+            else
+                v = fetch(group);
+            accum_rows(group, v);
         }
     }
 #pragma unroll
@@ -288,45 +319,41 @@ __global__ void dense_pair(const hm_bf16 *x, hm_zip3 a, hm_zip3 b, hm_bf16 *ya, 
     unsigned col = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (col >= na && col >= nb) return;
     float first[Rows][4]{}, second[Rows][4]{};
-    constexpr bool pipeline2 = Rows == 1;
     const unsigned groups = k / 8;
+    const unsigned q = threadIdx.x & 3u;
     const unsigned shift = (k >= 2048 && !(k % 1024)) ? ((col * 8u) % groups) : 0u;
-    auto jidx = [&](unsigned step) {
+    auto gidx = [&](unsigned step) {
         unsigned g = step + shift;
-        if (g >= groups) g -= groups;
-        return size_t(g) * 8;
+        return g >= groups ? g - groups : g;
     };
-    auto fetch_a = [&](size_t j) { return col < na ? fetch8<Policy>(a, size_t(col) * k + j) : ZipLoad{}; };
-    auto fetch_b = [&](size_t j) { return col < nb ? fetch8<Policy>(b, size_t(col) * k + j) : ZipLoad{}; };
-    ZipLoad a0 = pipeline2 && lane < groups ? fetch_a(jidx(lane)) : ZipLoad{};
-    ZipLoad b0 = pipeline2 && lane < groups ? fetch_b(jidx(lane)) : ZipLoad{};
-    ZipLoad a1 = pipeline2 && lane + 32 < groups ? fetch_a(jidx(lane + 32)) : ZipLoad{};
-    ZipLoad b1 = pipeline2 && lane + 32 < groups ? fetch_b(jidx(lane + 32)) : ZipLoad{};
+    ZipRow za = col < na ? zip_row(a, col, k, q) : ZipRow{};
+    ZipRow zb = col < nb ? zip_row(b, col, k, q) : ZipRow{};
+    auto fetch_a = [&](unsigned g) { return col < na ? fetch8_row<Policy>(za, g) : ZipLoad{}; };
+    auto fetch_b = [&](unsigned g) { return col < nb ? fetch8_row<Policy>(zb, g) : ZipLoad{}; };
     for (unsigned step = lane; step < groups; step += 32) {
-        size_t j = jidx(step);
-        size_t offset = size_t(col) * k + j;
-        Eight wa{}, wb{};
-        if constexpr (pipeline2) {
-            ZipLoad ca = a0, cb = b0;
-            a0 = a1;
-            b0 = b1;
-            if (step + 64 < groups) {
-                size_t jn = jidx(step + 64);
-                a1 = fetch_a(jn);
-                b1 = fetch_b(jn);
-            }
-            if (col < na) wa = weights8(a, offset, ca);
-            if (col < nb) wb = weights8(b, offset, cb);
-        } else {
-            if (col < na) wa = weights8(a, offset, fetch_a(j));
-            if (col < nb) wb = weights8(b, offset, fetch_b(j));
+        const unsigned g = gidx(step);
+        Eight wa = col < na ? weights8(a, size_t(g) * 8, fetch_a(g)) : Eight{};
+        Eight wb = col < nb ? weights8(b, size_t(g) * 8, fetch_b(g)) : Eight{};
+        float wfa[8], wfb[8];
+#pragma unroll
+        for (unsigned j = 0; j < 8; ++j) {
+            wfa[j] = expand(wa[j]);
+            wfb[j] = expand(wb[j]);
         }
 #pragma unroll
         for (unsigned r = 0; r < Rows; ++r) {
             if (r >= m) continue;
-            auto input = load<Eight>(x + size_t(r) * k + j);
-            if (col < na) dense_accumulate(first[r], wa, input);
-            if (col < nb) dense_accumulate(second[r], wb, input);
+            auto input = load<Eight>(x + size_t(r) * k + size_t(g) * 8);
+            if (col < na) {
+#pragma unroll
+                for (unsigned j = 0; j < 8; ++j)
+                    first[r][j % 4] = fmaf(wfa[j], expand(input[j]), first[r][j % 4]);
+            }
+            if (col < nb) {
+#pragma unroll
+                for (unsigned j = 0; j < 8; ++j)
+                    second[r][j % 4] = fmaf(wfb[j], expand(input[j]), second[r][j % 4]);
+            }
         }
     }
 #pragma unroll
