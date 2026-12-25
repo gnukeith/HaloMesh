@@ -2447,20 +2447,26 @@ impl EngineWorker {
             return;
         };
         let mut max_k = guard.config().max_spec.clamp(1, MAX_SUFFIX_K as usize);
-        if active_decodes >= 2 {
-            max_k = max_k.min(32);
-        }
         let mut drafts: Vec<u32>;
         let source;
         if let Some(template) = &seq.template
             && let Some(draft) = template.match_tail(&seq.tail)
             && !draft.is_empty()
         {
+            if active_decodes >= 2 {
+                max_k = max_k.min(32);
+            }
             drafts = draft.to_vec();
             source = HM_DRAFT_SOURCE_TEMPLATE;
         } else if let Some(plan) = guard.query(seq.scope, &seq.tail) {
             if plan.draft_tokens.is_empty() {
                 return;
+            }
+            if active_decodes >= 2 {
+                if plan.match_len < 6 {
+                    return;
+                }
+                max_k = max_k.min(if plan.match_len < 10 { 8 } else { 32 });
             }
             drafts = plan.draft_tokens;
             source = HM_DRAFT_SOURCE_SUFFIX;
@@ -2679,7 +2685,12 @@ impl EngineWorker {
                 && let Ok(mut guard) = speculator.lock()
             {
                 let cap = guard.config().capacity_tokens.max(1);
-                let start = prefix_tokens.max(input_len.saturating_sub(cap));
+                let tail_start = input_len.saturating_sub(cap);
+                let start = if guard.posting_key_count(&scope) == 0 {
+                    tail_start
+                } else {
+                    prefix_tokens.max(tail_start)
+                };
                 if start < input_len {
                     guard.commit_tokens(scope, &request.input_tokens[start..]);
                 }
