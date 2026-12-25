@@ -40,6 +40,12 @@ target_compile_options(test_armor_unit PRIVATE ${ARMOR_CXX_FLAGS})
 target_link_libraries(test_armor_unit PRIVATE halomesh_armor_static OpenMP::OpenMP_CXX)
 add_test(NAME armor_unit COMMAND test_armor_unit)
 
+add_executable(test_tokenizer_merges tests/test_tokenizer_merges.cpp)
+target_include_directories(test_tokenizer_merges PRIVATE include src)
+target_compile_options(test_tokenizer_merges PRIVATE ${ARMOR_CXX_FLAGS})
+target_link_libraries(test_tokenizer_merges PRIVATE halomesh_armor_static)
+add_test(NAME tokenizer_merges COMMAND test_tokenizer_merges)
+
 add_executable(test_armor_c2 tests/test_armor_c2.cpp)
 target_include_directories(test_armor_c2 PRIVATE include src)
 target_compile_options(test_armor_c2 PRIVATE ${ARMOR_CXX_FLAGS})
