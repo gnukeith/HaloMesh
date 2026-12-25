@@ -56,9 +56,10 @@ bool read_header(std::string_view path, Header &out, std::string &err) {
     out.tensors.clear();
     out.data_base = 8 + hlen;
     out.data_end = 0;
-    for (const auto &kv : root.object) {
-        if (kv.first == "__metadata__") continue;
-        const json::Value &t = kv.second;
+    for (size_t entry = 0; entry < root.object_keys.size(); ++entry) {
+        const std::string &name = root.object_keys[entry];
+        if (name == "__metadata__") continue;
+        const json::Value &t = root.object_values[entry];
         try {
             Tensor tensor;
             tensor.dtype = std::string(t.at("dtype").string());
@@ -82,13 +83,13 @@ bool read_header(std::string_view path, Header &out, std::string &err) {
             if (es == 0) { err = "unsupported dtype " + tensor.dtype; return false; }
             if (tensor.end < tensor.begin || tensor.end - tensor.begin != elements * es ||
                 out.data_base + tensor.end > out.file_size) {
-                err = "tensor extent mismatch for " + kv.first;
+                err = "tensor extent mismatch for " + name;
                 return false;
             }
             out.data_end = std::max(out.data_end, tensor.end);
-            out.tensors.emplace(kv.first, std::move(tensor));
+            out.tensors.emplace(name, std::move(tensor));
         } catch (const std::exception &e) {
-            err = "bad tensor entry " + kv.first + ": " + e.what();
+            err = "bad tensor entry " + name + ": " + e.what();
             return false;
         }
     }

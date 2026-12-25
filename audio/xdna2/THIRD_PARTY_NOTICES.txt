@@ -1,0 +1,31 @@
+HaloMesh XDNA 2 Audio Backend - Third-Party Notices & Pinned Dependencies
+
+This backend is designed to integrate with the following third-party components
+when built on a developer workstation with the pinned AOT toolchain:
+
+1. FastFlowLM (v1.0.17, commit 4ea2b6c71d697e6b8514b27a2c655684e220766f, MIT License)
+   - Upstream: https://github.com/ROCm/FastFlowLM
+   - Official AIE build image:
+     ghcr.io/rocm/fastflowlm/aie-build@sha256:1a97324957a81178be1882570e40228aba1934e07fad8cfc2b12220a6908fc4c
+   - Scope: AOT xclbin/switches launch design (aie2p-launchlib) and Cohere ASR
+     rowops/subsample/dec_one architecture.
+   - Attribution requested by upstream README: "Powered by FastFlowLM".
+   - Files derived from mlir-aie retain their original Apache-2.0 with LLVM
+     exception license.
+
+2. Xilinx Runtime (XRT 2.25.0, 1:2.25.0-4~noble1) & libaiebu
+   - Upstream: https://github.com/Xilinx/XRT, https://github.com/Xilinx/aiebu
+   - License: Apache-2.0 (XRT) / MIT (libaiebu).
+   - Note: the FastFlowLM aie-build container includes libxrt-utils and libxrt2
+     for xclbinutil packaging, but omits libxrt-dev. Building host XRT execution
+     in libhalomesh_audio_xdna2.so requires host XRT 2.25.0 dev headers and libs.
+
+3. mlir-aie (pinned fork ngdxzy/mlir-aie@4143812c93bf205250a9b762fb09147410e87558)
+   & Peano (22.0.0.2026090201+a36c62b9)
+   - Upstream: https://github.com/Xilinx/mlir-aie, https://github.com/Xilinx/llvm-aie
+   - License: Apache-2.0 with LLVM Exception.
+   - Required on the dev PC only for AOT compilation of Pure Native BF16
+     mac_elem_64 AIE2p xclbin/switches artifacts. Never installed on compute nodes.
+
+4. Linux Kernel UAPI header <drm/amdxdna_accel.h>
+   - License: GPL-2.0 WITH Linux-syscall-note.

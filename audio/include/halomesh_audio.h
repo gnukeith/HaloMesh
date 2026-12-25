@@ -135,6 +135,40 @@ HM_AUDIO_API hm_audio_status_t hm_audio_stream_finish(hm_audio_stream_t *stream,
                                                       char *err, size_t err_len);
 HM_AUDIO_API void hm_audio_stream_free(hm_audio_stream_t *stream);
 
+/* Low-latency streaming options (additive; legacy hm_audio_stream_begin stays 35 s / no VAD).
+ * All-zero fields select the low-latency defaults when passed to hm_audio_stream_begin_ex.
+ */
+#define HM_AUDIO_STREAM_DEFAULT_TARGET_CHUNK_MS 3000
+#define HM_AUDIO_STREAM_DEFAULT_SILENCE_MS 350
+#define HM_AUDIO_STREAM_DEFAULT_MIN_SPEECH_MS 400
+#define HM_AUDIO_STREAM_DEFAULT_SILENCE_RMS 0.01f
+
+typedef struct {
+    /* Hard chunk cap after the quietest quiet-point split; 0 = default 3000 ms.
+     * Valid range: 1500..35000 ms and <= max_audio_clip_s from processor_config.json. */
+    int target_chunk_ms;
+    /* Trailing silence that ends an utterance once min_speech_ms of speech was seen.
+     * 0 = default 350 ms; < 0 disables VAD endpointing; >= 50 ms and <= target_chunk_ms. */
+    int silence_ms;
+    /* Per-10 ms frame RMS below this is silence; 0 = default 0.01; valid (0, 1]. */
+    float silence_rms_threshold;
+    /* Minimum speech before a silence pause can end a chunk; 0 = default 400 ms.
+     * Valid range: 50..target_chunk_ms ms. */
+    int min_speech_ms;
+    /* Optional language / verbatim-clean option forwarded to the NPU backend. */
+    const hm_audio_options_t *options;
+} hm_audio_stream_options_t;
+
+/* Low-latency streaming with VAD endpointing and a configurable chunk cap. */
+HM_AUDIO_API hm_audio_status_t hm_audio_stream_begin_ex(hm_audio_worker_t *worker,
+                                                        const hm_audio_stream_options_t *opts,
+                                                        hm_audio_text_cb cb, void *user,
+                                                        hm_audio_stream_t **out,
+                                                        char *err, size_t err_len);
+/* Force-emit currently buffered audio as a chunk without closing the stream. */
+HM_AUDIO_API hm_audio_status_t hm_audio_stream_flush(hm_audio_stream_t *stream,
+                                                     char *err, size_t err_len);
+
 /* Future TTS hook: returns HM_AUDIO_ERR_UNSUPPORTED until a vtable is supplied. */
 HM_AUDIO_API hm_audio_status_t hm_tts_synthesize(const hm_tts_vtable_t *vtable,
                                                  const char *text, const char *language,

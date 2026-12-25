@@ -16,12 +16,15 @@ struct Value {
     bool boolean = false;
     std::string text;
     std::vector<Value> array;
-    std::vector<std::pair<std::string, Value>> object;
+    // Parallel key/value storage keeps Value complete-vector-only, which Clang rejects for
+    // a vector of std::pair<std::string, Value> while Value is still being defined.
+    std::vector<std::string> object_keys;
+    std::vector<Value> object_values;
 
     const Value *find(std::string_view key) const {
         if (kind != Kind::Object) return nullptr;
-        for (const auto &kv : object)
-            if (kv.first == key) return &kv.second;
+        for (size_t i = 0; i < object_keys.size(); ++i)
+            if (object_keys[i] == key) return &object_values[i];
         return nullptr;
     }
     const Value &at(std::string_view key) const {
@@ -154,7 +157,9 @@ private:
                 std::string key = string_literal();
                 skip();
                 expect(':');
-                v.object.emplace_back(std::move(key), value(depth + 1));
+                Value member = value(depth + 1);
+                v.object_keys.push_back(std::move(key));
+                v.object_values.push_back(std::move(member));
                 skip();
                 if (consume('}')) return v;
                 expect(',');
