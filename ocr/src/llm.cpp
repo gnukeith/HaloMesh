@@ -5,11 +5,61 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(__AVX512BF16__) && defined(__AVX512F__) && defined(__AVX512VL__)
+#include <immintrin.h>
+#define HM_OCR_HAS_AVX512BF16 1
+#else
+#define HM_OCR_HAS_AVX512BF16 0
+#endif
+
 namespace hm::ocr {
 
 using kernels::round_bf16;
 
 namespace {
+
+#if HM_OCR_HAS_AVX512BF16
+__m512 load_bf16x16(const uint16_t *p) {
+    const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p));
+    return _mm512_cvtpbh_ps(reinterpret_cast<__m256bh>(v));
+}
+
+// Adjacent query heads in the same group share each widened K/V vector.
+// Keep the two FMA chains per dot and high-first value order of the generic kernels.
+bool attention_pair_128(const float *q, const uint16_t *keys, const uint16_t *values,
+                        size_t stride, uint32_t len, float scale, float *scores, float *out) {
+    float *other = scores + len;
+    for (uint32_t p = 0; p < len; ++p) {
+        __m512 a[2]{}, b[2]{};
+        for (int i = 0; i < 8; ++i) {
+            const __m512 k = load_bf16x16(keys + p * stride + 16 * i);
+            a[i % 2] = _mm512_fmadd_ps(_mm512_loadu_ps(q + 16 * i), k, a[i % 2]);
+            b[i % 2] = _mm512_fmadd_ps(_mm512_loadu_ps(q + 128 + 16 * i), k, b[i % 2]);
+        }
+        scores[p] = _mm512_reduce_add_ps(_mm512_add_ps(a[0], a[1]));
+        other[p] = _mm512_reduce_add_ps(_mm512_add_ps(b[0], b[1]));
+    }
+    if (!kernels::attention_probabilities(scores, len, scale, true) ||
+        !kernels::attention_probabilities(other, len, scale, true)) return false;
+
+    __m512 a[8]{}, b[8]{};
+    for (uint32_t step = 0; step < len; ++step) {
+        const uint32_t p = (step ^ 1u) < len ? (step ^ 1u) : step;
+        const __m512 x = _mm512_set1_ps(scores[p]);
+        const __m512 y = _mm512_set1_ps(other[p]);
+        for (int i = 0; i < 8; ++i) {
+            const __m512 v = load_bf16x16(values + p * stride + 16 * i);
+            a[i] = _mm512_fmadd_ps(x, v, a[i]);
+            b[i] = _mm512_fmadd_ps(y, v, b[i]);
+        }
+    }
+    for (int i = 0; i < 8; ++i) {
+        _mm512_storeu_ps(out + 16 * i, a[i]);
+        _mm512_storeu_ps(out + 128 + 16 * i, b[i]);
+    }
+    return true;
+}
+#endif
 
 template <typename T>
 void scrub_vec(std::vector<T> &v) {
@@ -125,7 +175,11 @@ void LlmWorkspace::ensure_capacity(uint32_t max_batch, uint32_t max_seq, const M
     if (proj_buf.size() < B * H) proj_buf.resize(B * H);
     if (gate_buf.size() < B * I) gate_buf.resize(B * I);
     if (up_buf.size() < B * I) up_buf.resize(B * I);
-    if (scores.size() < max_seq) scores.resize(max_seq);
+    size_t score_count = max_seq;
+#if HM_OCR_HAS_AVX512BF16
+    if (cfg.head_dim == 128) score_count *= 2;
+#endif
+    if (scores.size() < score_count) scores.resize(score_count);
     if (final_norm.size() < B * H) final_norm.resize(B * H);
     if (act_bf16.size() < B * max_k) act_bf16.resize(B * max_k);
     if (use_packed) {
@@ -375,12 +429,25 @@ hm_ocr_status_t run_llm_forward(const RecognitionModel &model, const PackedLlmWe
         }
 
         // 4. Causal GQA multi-head attention in FP32 (batch-invariant per-query reduction order).
-        std::fill_n(ws.attn_out.data(), static_cast<size_t>(B) * Q_DIM, 0.0f);
         for (uint32_t b = 0; b < B; ++b) {
             const uint32_t kv_len = start_pos + b + 1u;
             for (uint32_t qh = 0; qh < NH; ++qh) {
                 const uint32_t kvh = qh / GQA_GROUP;
                 const float *qvec = ws.q_buf.data() + static_cast<size_t>(b) * Q_DIM + qh * HD;
+                float *ovec = ws.attn_out.data() + static_cast<size_t>(b) * Q_DIM + qh * HD;
+#if HM_OCR_HAS_AVX512BF16
+                if (HD == 128 && GQA_GROUP % 2 == 0) {
+                    if (!attention_pair_128(qvec, kv.k_ptr(li, 0) + kvh * HD,
+                                            kv.v_ptr(li, 0) + kvh * HD, kv.kv_dim(),
+                                            kv_len, attn_scale, ws.scores.data(), ovec)) {
+                        err = "non-finite attention softmax in ERNIE layer " + std::to_string(li);
+                        return HM_OCR_ERR_NUMERIC;
+                    }
+                    ++qh;
+                    continue;
+                }
+#endif
+                std::fill_n(ovec, HD, 0.0f);
                 for (uint32_t kp = 0; kp < kv_len; ++kp) {
                     const uint16_t *krow = kv.k_ptr(li, kp) + kvh * HD;
                     ws.scores[kp] = kernels::dot_f32_bf16_vec(qvec, krow, HD);
@@ -389,7 +456,6 @@ hm_ocr_status_t run_llm_forward(const RecognitionModel &model, const PackedLlmWe
                     err = "non-finite attention softmax in ERNIE layer " + std::to_string(li);
                     return HM_OCR_ERR_NUMERIC;
                 }
-                float *ovec = ws.attn_out.data() + static_cast<size_t>(b) * Q_DIM + qh * HD;
                 // The BF16 value product consumes the high half of each
                 // pair first. A final unpaired token contributes once.
                 for (uint32_t step = 0; step < kv_len; ++step) {
