@@ -592,6 +592,225 @@ hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint3
     return HM_ENGINE_OK;
 }
 
+static bool valid_peer_links(const Engine &e, unsigned &me, unsigned offsets[3], unsigned sizes[3]) {
+    me = e.cfg.rank;
+    if (me >= HM_RDMA_WORLD_SIZE) return false;
+    const auto *links = e.fabric.peer_link;
+    int a = links[(me + 1) % 3], b = links[(me + 2) % 3];
+    if (a == b || unsigned(a) >= HM_RDMA_LINKS || unsigned(b) >= HM_RDMA_LINKS) return false;
+    int ext[3];
+    split32_extents(kVocab, ext);
+    sizes[0] = unsigned(ext[0]);
+    sizes[1] = unsigned(ext[1]);
+    sizes[2] = unsigned(ext[2]);
+    offsets[0] = 0u;
+    offsets[1] = sizes[0];
+    offsets[2] = sizes[0] + sizes[1];
+    return true;
+}
+
+bool combine_sharded_softmax_stats(const float local_max[3], const float local_sum[3],
+                                   ShardedSoftmaxGlobal &out) {
+    float global_max = -INFINITY;
+    for (int r = 0; r < 3; ++r) {
+        if (std::isnan(local_max[r]) || (std::isinf(local_max[r]) && local_max[r] > 0.f))
+            return false;
+        if (!std::isfinite(local_sum[r]) || local_sum[r] < 0.f) return false;
+        out.local_max[r] = local_max[r];
+        out.local_sum[r] = local_sum[r];
+        if (local_max[r] > global_max) global_max = local_max[r];
+    }
+    if (!std::isfinite(global_max)) return false;
+    double total = 0.0;
+    for (int r = 0; r < 3; ++r) {
+        double wr = (local_sum[r] > 0.f && std::isfinite(local_max[r]))
+                        ? double(local_sum[r]) * std::exp(double(local_max[r]) - double(global_max))
+                        : 0.0;
+        out.w[r] = wr;
+        total += wr;
+    }
+    if (!(total > 0.0) || !std::isfinite(total)) return false;
+    out.max_v = global_max;
+    out.sum_v = total;
+    out.draft_logit = -INFINITY;
+    out.has_draft = false;
+    return true;
+}
+
+void select_sharded_owner(const double w[3], const float local_sum[3], double u_unit,
+                          int &owner, float &local_target) {
+    const double total = w[0] + w[1] + w[2];
+    double rem = std::clamp(u_unit, 0.0, 1.0) * total;
+    owner = -1;
+    int last_pos = 0;
+    for (int r = 0; r < 3; ++r) {
+        if (w[r] > 0.0 && local_sum[r] > 0.f) {
+            last_pos = r;
+            if (owner < 0 && rem < w[r]) {
+                owner = r;
+                break;
+            }
+        }
+        rem -= w[r];
+    }
+    if (owner < 0) {
+        owner = last_pos;
+        rem = w[owner];
+    }
+    const double frac = w[owner] > 0.0 ? std::clamp(rem / w[owner], 0.0, 1.0) : 0.0;
+    local_target = float(frac * double(local_sum[owner]));
+}
+
+hm_engine_status_t exchange_softmax_stats(Engine &e, const float *local_max,
+                                          const float *local_sum,
+                                          const float *local_draft_logit,
+                                          const uint32_t *draft_tokens, uint32_t count,
+                                          ShardedSoftmaxGlobal *out) {
+    if (!count) return HM_ENGINE_OK;
+    if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
+    unsigned me = 0, offsets[3], sizes[3];
+    if (!valid_peer_links(e, me, offsets, sizes)) return HM_ENGINE_E_PROTOCOL;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (std::isnan(local_max[i]) || (std::isinf(local_max[i]) && local_max[i] > 0.f) ||
+            !std::isfinite(local_sum[i]) || local_sum[i] < 0.f)
+            return HM_ENGINE_E_HIP;
+        if (draft_tokens && draft_tokens[i] != UINT32_MAX) {
+            if (draft_tokens[i] >= kVocab || !local_draft_logit) return HM_ENGINE_E_PROTOCOL;
+            float dl = local_draft_logit[i];
+            if (std::isnan(dl) || (std::isinf(dl) && dl > 0.f)) return HM_ENGINE_E_HIP;
+        }
+    }
+    const auto *links = e.fabric.peer_link;
+    hm_rdma_inline_exchange_t ex{};
+    for (uint32_t off = 0; off < count;) {
+        uint32_t bytes = 0, end = off;
+        while (end < count) {
+            const bool hd = draft_tokens && draft_tokens[end] != UINT32_MAX;
+            const uint32_t need = hd ? 12u : 8u;
+            if (bytes + need > HM_RDMA_INLINE_MAX_BYTES) break;
+            std::memcpy(ex.local + bytes, local_max + end, sizeof(float));
+            std::memcpy(ex.local + bytes + 4u, local_sum + end, sizeof(float));
+            if (hd) std::memcpy(ex.local + bytes + 8u, local_draft_logit + end, sizeof(float));
+            bytes += need;
+            ++end;
+        }
+        ex.length = bytes;
+        auto st = exchange_inline(e, ex, 0);
+        if (st != HM_ENGINE_OK) return st;
+        uint32_t cursor = 0;
+        for (uint32_t i = off; i < end; ++i) {
+            const bool hd = draft_tokens && draft_tokens[i] != UINT32_MAX;
+            float m[3], s[3];
+            for (unsigned r = 0; r < 3; ++r) {
+                const uint8_t *src = (r == me ? ex.local : ex.peer[links[r]]) + cursor;
+                std::memcpy(&m[r], src, sizeof(float));
+                std::memcpy(&s[r], src + 4u, sizeof(float));
+            }
+            if (!combine_sharded_softmax_stats(m, s, out[i])) return HM_ENGINE_E_PROTOCOL;
+            if (hd) {
+                const uint32_t d = draft_tokens[i];
+                const unsigned owner_d = d < offsets[1] ? 0u : (d < offsets[2] ? 1u : 2u);
+                const uint8_t *src = (owner_d == me ? ex.local : ex.peer[links[owner_d]]) + cursor;
+                float dl = -INFINITY;
+                std::memcpy(&dl, src + 8u, sizeof(float));
+                if (std::isnan(dl) || (std::isinf(dl) && dl > 0.f)) return HM_ENGINE_E_PROTOCOL;
+                out[i].draft_logit = dl;
+                out[i].has_draft = true;
+            }
+            cursor += hd ? 12u : 8u;
+        }
+        off = end;
+    }
+    return HM_ENGINE_OK;
+}
+
+hm_engine_status_t exchange_sharded_samples(Engine &e, const int *owners,
+                                            const uint32_t *local_tokens,
+                                            const float *local_logits, bool with_logits,
+                                            uint32_t count, uint32_t *out_tokens,
+                                            float *out_logits) {
+    if (!count) return HM_ENGINE_OK;
+    if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
+    unsigned me = 0, offsets[3], sizes[3];
+    if (!valid_peer_links(e, me, offsets, sizes)) return HM_ENGINE_E_PROTOCOL;
+    if (with_logits && (!local_logits || !out_logits)) return HM_ENGINE_E_PROTOCOL;
+    const auto *links = e.fabric.peer_link;
+    const uint32_t stride = with_logits ? 8u : 4u;
+    const uint32_t per_call = HM_RDMA_INLINE_MAX_BYTES / stride;
+    hm_rdma_inline_exchange_t ex{};
+    for (uint32_t off = 0; off < count;) {
+        const uint32_t n = std::min(per_call, count - off);
+        ex.length = n * stride;
+        std::memset(ex.local, 0, ex.length);
+        for (uint32_t i = 0; i < n; ++i) {
+            const int ow = owners[off + i];
+            if (ow < 0 || ow >= 3) return HM_ENGINE_E_PROTOCOL;
+            if (unsigned(ow) == me) {
+                const uint32_t tok = local_tokens[off + i];
+                if (tok == kPickError) return HM_ENGINE_E_HIP;
+                if (tok < offsets[me] || tok - offsets[me] >= sizes[me])
+                    return HM_ENGINE_E_PROTOCOL;
+                std::memcpy(ex.local + i * stride, &tok, sizeof(uint32_t));
+                if (with_logits) {
+                    const float lg = local_logits[off + i];
+                    if (std::isnan(lg) || (std::isinf(lg) && lg > 0.f)) return HM_ENGINE_E_HIP;
+                    std::memcpy(ex.local + i * stride + 4u, &lg, sizeof(float));
+                }
+            }
+        }
+        auto st = exchange_inline(e, ex, 0);
+        if (st != HM_ENGINE_OK) return st;
+        for (uint32_t i = 0; i < n; ++i) {
+            const unsigned ow = unsigned(owners[off + i]);
+            const uint8_t *src = (ow == me ? ex.local : ex.peer[links[ow]]) + i * stride;
+            uint32_t tok = 0;
+            std::memcpy(&tok, src, sizeof(uint32_t));
+            if (tok < offsets[ow] || tok - offsets[ow] >= sizes[ow]) return HM_ENGINE_E_PROTOCOL;
+            out_tokens[off + i] = tok;
+            if (with_logits) {
+                float lg = 0.f;
+                std::memcpy(&lg, src + 4u, sizeof(float));
+                if (std::isnan(lg) || (std::isinf(lg) && lg > 0.f)) return HM_ENGINE_E_PROTOCOL;
+                out_logits[off + i] = lg;
+            }
+        }
+        off += n;
+    }
+    return HM_ENGINE_OK;
+}
+
+hm_engine_status_t exchange_residual_sums(Engine &e, const float *local_sums, uint32_t count,
+                                          float (*out_sums)[3]) {
+    if (!count) return HM_ENGINE_OK;
+    if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
+    unsigned me = 0, offsets[3], sizes[3];
+    if (!valid_peer_links(e, me, offsets, sizes)) return HM_ENGINE_E_PROTOCOL;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!std::isfinite(local_sums[i]) || local_sums[i] < 0.f) return HM_ENGINE_E_HIP;
+    }
+    const auto *links = e.fabric.peer_link;
+    const uint32_t per_call = HM_RDMA_INLINE_MAX_BYTES / sizeof(float);
+    hm_rdma_inline_exchange_t ex{};
+    for (uint32_t off = 0; off < count;) {
+        const uint32_t n = std::min(per_call, count - off);
+        ex.length = n * sizeof(float);
+        std::memcpy(ex.local, local_sums + off, ex.length);
+        auto st = exchange_inline(e, ex, 0);
+        if (st != HM_ENGINE_OK) return st;
+        for (uint32_t i = 0; i < n; ++i) {
+            for (unsigned r = 0; r < 3; ++r) {
+                const uint8_t *src = (r == me ? ex.local : ex.peer[links[r]]) + i * sizeof(float);
+                float v = 0.f;
+                std::memcpy(&v, src, sizeof(float));
+                if (!std::isfinite(v) || v < 0.f) return HM_ENGINE_E_PROTOCOL;
+                out_sums[off + i][r] = v;
+            }
+        }
+        off += n;
+    }
+    return HM_ENGINE_OK;
+}
+
 void clear_device_error(Engine &e) {
     if (e.device_error_mapped && e.device_error_host) {
         __atomic_store_n(e.device_error_host, 0u, __ATOMIC_RELEASE);

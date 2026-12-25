@@ -79,6 +79,9 @@ constexpr uint16_t kDraftProbeSteps = 4;
 constexpr uint32_t kSpecCompMaxRows = kSpecBatchRows;
 constexpr uint32_t kDsparkSlots = 64;
 constexpr uint32_t kDflySlots = 16;
+constexpr uint32_t kSpecQMaxHeadRows = 43104;
+constexpr uint32_t kSpecQSlabRows = 64;
+constexpr size_t kSpecQLogitsBytes = size_t(kSpecQSlabRows) * kSpecQMaxHeadRows * sizeof(float);
 constexpr int kPageTableStride = HM_CONTEXT_MAX / HM_PAGE_TOKENS; /* 8192 */
 constexpr int kWindowBytes = HM_WINDOW_BYTES;
 constexpr int kMtpStages = 3;
@@ -558,6 +561,17 @@ struct SeqState {
     uint32_t pending_drafts[kSpecCompMaxRows] = {};
     bool pending_q_deterministic = false;
     std::vector<double> pending_q_probs; /* K * kVocab draft distributions */
+    struct ShardedQDraft {
+        uint16_t slab_row = UINT16_MAX;
+        float max_q = 0.f;
+        double sum_q = 0.0;
+        double q_d = 0.0;
+    };
+    bool pending_q_sharded = false;
+    float pending_q_temp = 0.f;
+    uint32_t pending_q_sharded_count = 0;
+    ShardedQDraft pending_q_sharded_rows[kMtpBlock]{};
+    uint32_t sharded_q_count() const { return pending_q_sharded ? pending_q_sharded_count : 0u; }
     std::string pending_utf8;
 };
 
@@ -1138,6 +1152,8 @@ struct Engine {
     float *hc_partial = nullptr;   /* aliases tmp_f32, [rows][25][8] or [24][8][2][8] */
     uint32_t *hc_counters = nullptr; /* split-K arrival counters [24] */
     uint8_t *spec_snap = nullptr;
+    float *spec_q_logits = nullptr; /* [kSpecQSlabRows][kSpecQMaxHeadRows] FP32 local shard q */
+    uint64_t spec_q_slab_mask = 0;
     int32_t *dfly_topk_save = nullptr, *dfly_picks = nullptr;
     uint16_t *dfly_hidden = nullptr;
     uint16_t *dfly_window = nullptr, *dfly_staged = nullptr;
@@ -1245,9 +1261,18 @@ void moe_bucket_fill(const uint32_t *ids, const float *routes, uint32_t rows, ui
 MoeBucket moe_bucket_experts(const uint32_t *ids, const float *routes, uint32_t rows,
                              uint32_t topk, uint32_t experts);
 bool spec_greedy(const SampleParams &sp);
+inline bool spec_unfiltered(const SampleParams &sp) {
+    return sp.temperature > 0.f && sp.top_k == 0u && !(sp.top_p > 0.f && sp.top_p < 1.f);
+}
+inline float spec_inv_temp(float temperature) {
+    return 1.f / std::max(temperature, 1e-5f);
+}
+void spec_q_release(Engine &e, SeqState &s);
+int spec_q_alloc_row(Engine &e);
 enum class SpecVerifyMode { Greedy, OneHot, Lossless, Missing };
 SpecVerifyMode spec_verify_mode(const SampleParams &sp, bool pending_deterministic,
-                                size_t q_probs_size, uint32_t rows);
+                                size_t q_probs_size, uint32_t rows,
+                                uint32_t q_sharded_count = 0);
 // A one-hot proposal d needs just one draw y from the target. It accepts
 // with probability p(d). Conditioned on rejection, y has law p with d removed.
 template<class Sample>
@@ -1612,6 +1637,31 @@ static_assert(kInlinePicks >= kDflySlots && (kVocab/32+2)/3*32 <= UINT16_MAX);
 hm_engine_status_t agree_token(Engine &e, uint32_t token);
 hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint32_t *tokens,
                                      uint32_t count, uint32_t *chosen);
+struct ShardedSoftmaxGlobal {
+    float max_v = 0.f;
+    double sum_v = 0.0;
+    double w[3] = {0.0, 0.0, 0.0};
+    float local_max[3] = {0.f, 0.f, 0.f};
+    float local_sum[3] = {0.f, 0.f, 0.f};
+    float draft_logit = -INFINITY;
+    bool has_draft = false;
+};
+bool combine_sharded_softmax_stats(const float local_max[3], const float local_sum[3],
+                                   ShardedSoftmaxGlobal &out);
+void select_sharded_owner(const double w[3], const float local_sum[3], double u_unit,
+                          int &owner, float &local_target);
+hm_engine_status_t exchange_softmax_stats(Engine &e, const float *local_max,
+                                          const float *local_sum,
+                                          const float *local_draft_logit,
+                                          const uint32_t *draft_tokens, uint32_t count,
+                                          ShardedSoftmaxGlobal *out);
+hm_engine_status_t exchange_sharded_samples(Engine &e, const int *owners,
+                                            const uint32_t *local_tokens,
+                                            const float *local_logits, bool with_logits,
+                                            uint32_t count, uint32_t *out_tokens,
+                                            float *out_logits);
+hm_engine_status_t exchange_residual_sums(Engine &e, const float *local_sums, uint32_t count,
+                                          float (*out_sums)[3]);
 hm_engine_status_t readback_pick(Engine &e, uint32_t *chosen);
 hm_engine_status_t save_predecessor(Engine &e, SeqState &seq, uint32_t first, uint32_t count);
 hm_engine_status_t greedy_verify_picks(Engine &e, const StepPlan &plan, uint32_t remaining,
@@ -1908,6 +1958,45 @@ void logits_local_argmax(const float *logits, uint32_t rows, uint32_t n_local, u
 void logits_local_gumbel(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
                          float inv_temp, uint64_t seed, uint64_t step, uint32_t rank,
                          uint32_t *tokens, float *scores);
+struct SoftmaxStatsParams {
+    uint32_t src_row;
+    uint32_t save_row;
+    uint32_t draft_tok;
+    float inv_t;
+};
+struct SampleShardParams {
+    uint32_t src_row;
+    float inv_t;
+    float local_max;
+    float local_target;
+};
+struct ResidualRowParams {
+    uint32_t p_row;
+    uint32_t q_row;
+    float inv_t_p;
+    float max_p;
+    float inv_z_p;
+    float inv_t_q;
+    float max_q;
+    float inv_z_q;
+    float local_target;
+    uint32_t pad;
+};
+void logits_softmax_stats(const float *logits, const SoftmaxStatsParams *params, uint32_t count,
+                          uint32_t n_local, float *out_max, float *out_sum,
+                          float *save_dst = nullptr, uint32_t save_stride = 0);
+void logits_verify_stats(const float *logits, const SoftmaxStatsParams *params, uint32_t count,
+                         uint32_t n_local, uint32_t col_off, float *out_max, float *out_sum,
+                         float *out_draft_logit);
+void logits_sample_shard(const float *logits, const SampleShardParams *params, uint32_t count,
+                         uint32_t n_local, uint32_t col_off, uint32_t *out_tokens,
+                         float *out_logits);
+void logits_residual_sum(const float *p_logits, const float *q_logits,
+                         const ResidualRowParams *params, uint32_t count, uint32_t n_local,
+                         uint32_t q_stride, float *out_sums);
+void logits_sample_residual(const float *p_logits, const float *q_logits,
+                            const ResidualRowParams *params, uint32_t count, uint32_t n_local,
+                            uint32_t q_stride, uint32_t col_off, uint32_t *out_tokens);
 void draft_metadata(Engine &e, const DsparkBatch &batch);
 void draft_context(Engine &e, const DsparkBatch &batch, unsigned stage);
 void head_add_markov(const float *main_logits, const float *markov_bias, uint32_t rows,

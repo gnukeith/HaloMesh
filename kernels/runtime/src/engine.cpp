@@ -492,6 +492,7 @@ SeqState *seq_lookup(Engine &e, uint32_t seq_id, bool create) {
 }
 
 void seq_reset(Engine &e, SeqState &s) {
+    spec_q_release(e, s);
     for (uint32_t pg : s.pages)
         if (pg != UINT32_MAX) release_page(e, pg);
     if (s.slot >= 0 && s.slot < int(e.slot_seq.size()) && e.slot_seq[s.slot] == &s)

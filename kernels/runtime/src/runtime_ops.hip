@@ -85,6 +85,28 @@ __device__ __forceinline__ float block_sum(float v, float *sh) {
     __syncthreads();
     return out;
 }
+__device__ __forceinline__ float block_max(float v, float *sh) {
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_down(v, o, 32));
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (!lane) sh[warp] = v;
+    __syncthreads();
+    float t = (threadIdx.x < 8) ? sh[threadIdx.x] : -INFINITY;
+    for (int o = 16; o; o >>= 1) t = fmaxf(t, __shfl_down(t, o, 32));
+    if (threadIdx.x == 0) sh[0] = t;
+    __syncthreads();
+    float out = sh[0];
+    __syncthreads();
+    return out;
+}
+__device__ __forceinline__ bool block_any(bool v, uint32_t *sh) {
+    uint32_t m = uint32_t(__ballot(v));
+    int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (!lane) sh[warp] = m;
+    __syncthreads();
+    uint32_t any = sh[0] | sh[1] | sh[2] | sh[3] | sh[4] | sh[5] | sh[6] | sh[7];
+    __syncthreads();
+    return any != 0u;
+}
 __device__ __forceinline__ uint64_t splitmix(uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
@@ -1581,6 +1603,261 @@ __global__ void k_logits_gumbel(const float *logits, uint32_t n_local, uint32_t 
             tokens[r] = !r && *error ? kPickError : bt;
             scores[r] = bs;
         }
+    }
+}
+__global__ void k_logits_softmax_stats(const float *logits, const ops::SoftmaxStatsParams *params,
+                                       uint32_t n_local, float *out_max, float *out_sum,
+                                       float *save_dst, uint32_t save_stride, uint32_t *error) {
+    __shared__ float sh[8];
+    __shared__ uint32_t sh_bad[8];
+    const uint32_t b = blockIdx.x;
+    const ops::SoftmaxStatsParams p = params[b];
+    const float *row = logits + size_t(p.src_row) * n_local;
+    float *dst = (save_dst && p.save_row != UINT32_MAX)
+                     ? (save_dst + size_t(p.save_row) * save_stride)
+                     : nullptr;
+    float m = -INFINITY;
+    bool bad = false;
+    for (uint32_t c = threadIdx.x; c < n_local; c += blockDim.x) {
+        float x = row[c];
+        if (dst) dst[c] = x;
+        float v = x * p.inv_t;
+        if (isnan(v) || (isinf(v) && v > 0.f)) bad = true;
+        if (v > m) m = v;
+    }
+    if (block_any(bad, sh_bad)) {
+        if (threadIdx.x == 0) {
+            if (error) hm::reject(error);
+            out_max[b] = real(0x7fc00000u);
+            out_sum[b] = 0.f;
+        }
+        return;
+    }
+    m = block_max(m, sh);
+    float sum = 0.f;
+    if (isfinite(m)) {
+        for (uint32_t c = threadIdx.x; c < n_local; c += blockDim.x) {
+            sum += expf(row[c] * p.inv_t - m);
+        }
+        sum = block_sum(sum, sh);
+    }
+    if (threadIdx.x == 0) {
+        out_max[b] = (!b && error && *error) ? real(0x7fc00000u) : m;
+        out_sum[b] = sum;
+    }
+}
+__global__ void k_logits_verify_stats(const float *logits, const ops::SoftmaxStatsParams *params,
+                                      uint32_t n_local, uint32_t col_off, float *out_max,
+                                      float *out_sum, float *out_draft_logit, uint32_t *error) {
+    __shared__ float sh[8];
+    __shared__ uint32_t sh_bad[8];
+    const uint32_t b = blockIdx.x;
+    const ops::SoftmaxStatsParams p = params[b];
+    const float *row = logits + size_t(p.src_row) * n_local;
+    float m = -INFINITY;
+    bool bad = false;
+    for (uint32_t c = threadIdx.x; c < n_local; c += blockDim.x) {
+        float v = row[c] * p.inv_t;
+        if (isnan(v) || (isinf(v) && v > 0.f)) bad = true;
+        if (v > m) m = v;
+    }
+    if (block_any(bad, sh_bad)) {
+        if (threadIdx.x == 0) {
+            if (error) hm::reject(error);
+            out_max[b] = real(0x7fc00000u);
+            out_sum[b] = 0.f;
+            out_draft_logit[b] = -INFINITY;
+        }
+        return;
+    }
+    m = block_max(m, sh);
+    float sum = 0.f;
+    if (isfinite(m)) {
+        for (uint32_t c = threadIdx.x; c < n_local; c += blockDim.x) {
+            sum += expf(row[c] * p.inv_t - m);
+        }
+        sum = block_sum(sum, sh);
+    }
+    if (threadIdx.x == 0) {
+        out_max[b] = (!b && error && *error) ? real(0x7fc00000u) : m;
+        out_sum[b] = sum;
+        float dl = -INFINITY;
+        if (p.draft_tok >= col_off && p.draft_tok - col_off < n_local) {
+            dl = row[p.draft_tok - col_off];
+        }
+        out_draft_logit[b] = dl;
+    }
+}
+__global__ void k_logits_sample_shard(const float *logits, const ops::SampleShardParams *params,
+                                      uint32_t n_local, uint32_t col_off, uint32_t *out_tokens,
+                                      float *out_logits, const uint32_t *error) {
+    __shared__ float warp_sums[8];
+    __shared__ uint32_t sh_last[8];
+    __shared__ uint32_t sh_hit[8];
+    const uint32_t b = blockIdx.x;
+    const ops::SampleShardParams p = params[b];
+    const float *row = logits + size_t(p.src_row) * n_local;
+    const uint32_t t = threadIdx.x;
+    const uint32_t lane = t & 31u;
+    const uint32_t warp = t >> 5;
+    float running_sum = 0.f;
+    uint32_t last_pos = UINT32_MAX;
+    for (uint32_t base = 0; base < n_local; base += 256u) {
+        const uint32_t c = base + t;
+        const float w = (c < n_local) ? expf(row[c] * p.inv_t - p.local_max) : 0.f;
+        float scan = w;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            float prev = __shfl_up(scan, o, 32);
+            if (int(lane) >= o) scan += prev;
+        }
+        const uint32_t pos_mask = uint32_t(__ballot(c < n_local && w > 0.f));
+        if (lane == 31u) warp_sums[warp] = scan;
+        if (lane == 0u) {
+            sh_last[warp] = pos_mask
+                                ? (base + warp * 32u + (31u - uint32_t(__builtin_clz(pos_mask))))
+                                : UINT32_MAX;
+        }
+        __syncthreads();
+        float warp_off = running_sum;
+        float tile_total = 0.f;
+#pragma unroll
+        for (uint32_t k = 0; k < 8u; ++k) {
+            float ws = warp_sums[k];
+            if (k < warp) warp_off += ws;
+            tile_total += ws;
+            uint32_t lp = sh_last[k];
+            if (lp != UINT32_MAX) last_pos = lp;
+        }
+        const float inc = warp_off + scan;
+        if (running_sum + tile_total > p.local_target) {
+            const uint32_t hit_mask =
+                uint32_t(__ballot(c < n_local && w > 0.f && inc > p.local_target));
+            if (lane == 0u) {
+                sh_hit[warp] =
+                    hit_mask ? (warp * 32u + uint32_t(__builtin_ctz(hit_mask))) : 256u;
+            }
+            __syncthreads();
+            uint32_t best = 256u;
+#pragma unroll
+            for (uint32_t k = 0; k < 8u; ++k) {
+                uint32_t h = sh_hit[k];
+                if (best == 256u && h < 256u) best = h;
+            }
+            if (best < 256u) {
+                if (t == 0u) {
+                    uint32_t idx = base + best;
+                    out_tokens[b] = (!b && error && *error) ? kPickError : (col_off + idx);
+                    if (out_logits) out_logits[b] = row[idx];
+                }
+                return;
+            }
+        }
+        running_sum += tile_total;
+        __syncthreads();
+    }
+    if (t == 0u) {
+        uint32_t idx = (last_pos < n_local) ? last_pos : 0u;
+        out_tokens[b] = (!b && error && *error) ? kPickError : (col_off + idx);
+        if (out_logits) out_logits[b] = row[idx];
+    }
+}
+__global__ void k_logits_residual_sum(const float *p_logits, const float *q_logits,
+                                      const ops::ResidualRowParams *params, uint32_t n_local,
+                                      uint32_t q_stride, float *out_sums, const uint32_t *error) {
+    __shared__ float sh[8];
+    const uint32_t b = blockIdx.x;
+    const ops::ResidualRowParams p = params[b];
+    const float *prow = p_logits + size_t(p.p_row) * n_local;
+    const float *qrow = q_logits + size_t(p.q_row) * q_stride;
+    float sum = 0.f;
+    for (uint32_t c = threadIdx.x; c < n_local; c += blockDim.x) {
+        float pc = expf(prow[c] * p.inv_t_p - p.max_p) * p.inv_z_p;
+        float qc = expf(qrow[c] * p.inv_t_q - p.max_q) * p.inv_z_q;
+        sum += fmaxf(pc - qc, 0.f);
+    }
+    sum = block_sum(sum, sh);
+    if (threadIdx.x == 0u) {
+        out_sums[b] = (!b && error && *error) ? real(0x7fc00000u) : sum;
+    }
+}
+__global__ void k_logits_sample_residual(const float *p_logits, const float *q_logits,
+                                         const ops::ResidualRowParams *params, uint32_t n_local,
+                                         uint32_t q_stride, uint32_t col_off, uint32_t *out_tokens,
+                                         const uint32_t *error) {
+    __shared__ float warp_sums[8];
+    __shared__ uint32_t sh_last[8];
+    __shared__ uint32_t sh_hit[8];
+    const uint32_t b = blockIdx.x;
+    const ops::ResidualRowParams p = params[b];
+    const float *prow = p_logits + size_t(p.p_row) * n_local;
+    const float *qrow = q_logits + size_t(p.q_row) * q_stride;
+    const uint32_t t = threadIdx.x;
+    const uint32_t lane = t & 31u;
+    const uint32_t warp = t >> 5;
+    float running_sum = 0.f;
+    uint32_t last_pos = UINT32_MAX;
+    for (uint32_t base = 0; base < n_local; base += 256u) {
+        const uint32_t c = base + t;
+        float w = 0.f;
+        if (c < n_local) {
+            float pc = expf(prow[c] * p.inv_t_p - p.max_p) * p.inv_z_p;
+            float qc = expf(qrow[c] * p.inv_t_q - p.max_q) * p.inv_z_q;
+            w = fmaxf(pc - qc, 0.f);
+        }
+        float scan = w;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            float prev = __shfl_up(scan, o, 32);
+            if (int(lane) >= o) scan += prev;
+        }
+        const uint32_t pos_mask = uint32_t(__ballot(c < n_local && w > 0.f));
+        if (lane == 31u) warp_sums[warp] = scan;
+        if (lane == 0u) {
+            sh_last[warp] = pos_mask
+                                ? (base + warp * 32u + (31u - uint32_t(__builtin_clz(pos_mask))))
+                                : UINT32_MAX;
+        }
+        __syncthreads();
+        float warp_off = running_sum;
+        float tile_total = 0.f;
+#pragma unroll
+        for (uint32_t k = 0; k < 8u; ++k) {
+            float ws = warp_sums[k];
+            if (k < warp) warp_off += ws;
+            tile_total += ws;
+            uint32_t lp = sh_last[k];
+            if (lp != UINT32_MAX) last_pos = lp;
+        }
+        const float inc = warp_off + scan;
+        if (running_sum + tile_total > p.local_target) {
+            const uint32_t hit_mask =
+                uint32_t(__ballot(c < n_local && w > 0.f && inc > p.local_target));
+            if (lane == 0u) {
+                sh_hit[warp] =
+                    hit_mask ? (warp * 32u + uint32_t(__builtin_ctz(hit_mask))) : 256u;
+            }
+            __syncthreads();
+            uint32_t best = 256u;
+#pragma unroll
+            for (uint32_t k = 0; k < 8u; ++k) {
+                uint32_t h = sh_hit[k];
+                if (best == 256u && h < 256u) best = h;
+            }
+            if (best < 256u) {
+                if (t == 0u) {
+                    uint32_t idx = base + best;
+                    out_tokens[b] = (!b && error && *error) ? kPickError : (col_off + idx);
+                }
+                return;
+            }
+        }
+        running_sum += tile_total;
+        __syncthreads();
+    }
+    if (t == 0u) {
+        uint32_t idx = (last_pos < n_local) ? last_pos : 0u;
+        out_tokens[b] = (!b && error && *error) ? kPickError : (col_off + idx);
     }
 }
 __global__ void k_draft_metadata(DsparkBatch batch, unsigned *tokens, unsigned *positions) {
@@ -3917,6 +4194,41 @@ void logits_local_gumbel(const float *logits, uint32_t rows, uint32_t n_local, u
     if (rows)
         k_logits_gumbel<<<rows, 256, 0, g_stream>>>(logits, n_local, col_off, inv_temp, seed, step,
                                                     rank, tokens, scores, g_err);
+}
+void logits_softmax_stats(const float *logits, const SoftmaxStatsParams *params, uint32_t count,
+                          uint32_t n_local, float *out_max, float *out_sum,
+                          float *save_dst, uint32_t save_stride) {
+    if (count && n_local)
+        k_logits_softmax_stats<<<count, 256, 0, g_stream>>>(logits, params, n_local, out_max,
+                                                            out_sum, save_dst, save_stride, g_err);
+}
+void logits_verify_stats(const float *logits, const SoftmaxStatsParams *params, uint32_t count,
+                         uint32_t n_local, uint32_t col_off, float *out_max, float *out_sum,
+                         float *out_draft_logit) {
+    if (count && n_local)
+        k_logits_verify_stats<<<count, 256, 0, g_stream>>>(logits, params, n_local, col_off,
+                                                           out_max, out_sum, out_draft_logit, g_err);
+}
+void logits_sample_shard(const float *logits, const SampleShardParams *params, uint32_t count,
+                         uint32_t n_local, uint32_t col_off, uint32_t *out_tokens,
+                         float *out_logits) {
+    if (count && n_local)
+        k_logits_sample_shard<<<count, 256, 0, g_stream>>>(logits, params, n_local, col_off,
+                                                           out_tokens, out_logits, g_err);
+}
+void logits_residual_sum(const float *p_logits, const float *q_logits,
+                         const ResidualRowParams *params, uint32_t count, uint32_t n_local,
+                         uint32_t q_stride, float *out_sums) {
+    if (count && n_local)
+        k_logits_residual_sum<<<count, 256, 0, g_stream>>>(p_logits, q_logits, params, n_local,
+                                                           q_stride, out_sums, g_err);
+}
+void logits_sample_residual(const float *p_logits, const float *q_logits,
+                            const ResidualRowParams *params, uint32_t count, uint32_t n_local,
+                            uint32_t q_stride, uint32_t col_off, uint32_t *out_tokens) {
+    if (count && n_local)
+        k_logits_sample_residual<<<count, 256, 0, g_stream>>>(p_logits, q_logits, params, n_local,
+                                                              q_stride, col_off, out_tokens, g_err);
 }
 void draft_metadata(Engine &e, const DsparkBatch &batch) {
     k_draft_metadata<<<batch.size,32,0,g_stream>>>(batch,e.group_start_dev,e.group_last_dev);

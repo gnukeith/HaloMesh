@@ -119,6 +119,7 @@ WorkspaceBytes workspace_layout(Engine &e) {
     region(&Engine::dfly_window,dfly ? kMaxSeqSlots*kDflyWindowBytes : 0);
     region(&Engine::dfly_staged,dfly ? 3*rows*kKVDim*2 : 0);
     region(&Engine::spec_snap,kSpecSnapBytes);
+    region(&Engine::spec_q_logits,kSpecQLogitsBytes);
     const size_t pages = std::min<uint64_t>(HM_KV_PAGE_SLOTS,e.cfg.kv_pool_bytes/HM_KV_PAGE_BYTES);
     const size_t global = dfly ? std::min<size_t>(e.dfly_kv_page_cap,pages) : 0;
     region(&Engine::dfly_global_kv,global*kWindow*kKVDim*2);

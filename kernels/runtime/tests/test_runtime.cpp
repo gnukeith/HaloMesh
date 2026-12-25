@@ -3240,6 +3240,8 @@ struct InlinePeers {
     unsigned rank = 1;
     bool reversed = false, corrupt = false;
     uint64_t purge = 0;
+    hm_transport_status_t (*custom)(void *, hm_rdma_inline_exchange_t *, uint64_t) = nullptr;
+    void *custom_ctx = nullptr;
     unsigned link(unsigned r) const { return unsigned(r > rank ? r-1 : r) ^ reversed; }
     static float score(unsigned r, unsigned i) {
         float v = float(i)-64.25f;
@@ -3270,6 +3272,7 @@ extern "C" hm_transport_status_t __wrap_hm_rdma_engine_exchange_inline(
     hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *ex, uint64_t timeout) {
     if (real_fabric) return __real_hm_rdma_engine_exchange_inline(engine,ex,timeout);
     auto &peers = *reinterpret_cast<InlinePeers *>(engine);
+    if (peers.custom) return peers.custom(peers.custom_ctx, ex, timeout);
     if (peers.purge) {
         CHECK(ex->length == 12 && timeout);
         unsigned call = peers.calls++;
@@ -6347,6 +6350,482 @@ static void test_disabled_suffix_history() {
     CHECK(hm_engine_seed_drafts(&e,19,&token,1,HM_DRAFT_SOURCE_SUFFIX) == HM_ENGINE_E_INVALID);
 }
 
+static void test_sharded_gpu_spec_sampling() {
+    /* 1. Unfiltered predicate & spec_verify_mode with sharded q counts. */
+    {
+        SampleParams sp;
+        sp.temperature = 1.0f;
+        sp.top_k = 0;
+        sp.top_p = 1.0f;
+        CHECK(spec_unfiltered(sp));
+        sp.top_p = 0.0f;
+        CHECK(spec_unfiltered(sp));
+        sp.top_p = 1.5f;
+        CHECK(spec_unfiltered(sp));
+        sp.top_p = 0.95f;
+        CHECK(!spec_unfiltered(sp));
+        sp.top_p = 1.0f;
+        sp.top_k = 1;
+        CHECK(!spec_unfiltered(sp));
+        sp.top_k = 0;
+        sp.temperature = 0.0f;
+        CHECK(!spec_unfiltered(sp));
+        sp.temperature = 0.8f;
+        CHECK(spec_verify_mode(sp, false, 0, 6, 5) == SpecVerifyMode::Lossless);
+        CHECK(spec_verify_mode(sp, false, 0, 6, 4) == SpecVerifyMode::Missing);
+        CHECK(spec_verify_mode(sp, true, 0, 6, 5) == SpecVerifyMode::OneHot);
+        sp.temperature = 0.0f;
+        CHECK(spec_verify_mode(sp, false, 0, 6, 5) == SpecVerifyMode::Greedy);
+    }
+
+    /* 2. 64-row slab bitmask allocator & seq_reset reclamation. */
+    {
+        Engine e;
+        float dummy_slab = 0.f;
+        CHECK(spec_q_alloc_row(e) == -1);
+        e.spec_q_logits = &dummy_slab;
+        std::vector<SeqState *> seqs;
+        for (uint32_t i = 0; i < 16; ++i) {
+            auto *s = new SeqState();
+            s->seq_id = 100 + i;
+            s->slot = int(i);
+            e.seqs[s->seq_id] = s;
+            if (e.slot_seq.size() <= i) e.slot_seq.resize(i + 1, nullptr);
+            e.slot_seq[i] = s;
+            for (uint32_t j = 0; j < 4; ++j) {
+                int r = spec_q_alloc_row(e);
+                CHECK(r >= 0 && r < int(kSpecQSlabRows));
+                s->pending_q_sharded_rows[j].slab_row = uint16_t(r);
+            }
+            s->pending_q_sharded = true;
+            s->pending_q_sharded_count = 4;
+            seqs.push_back(s);
+        }
+        CHECK(e.spec_q_slab_mask == ~uint64_t(0));
+        CHECK(spec_q_alloc_row(e) == -1);
+        /* Release one sequence via spec_q_release and one via seq_reset. */
+        spec_q_release(e, *seqs[3]);
+        CHECK(!seqs[3]->pending_q_sharded && seqs[3]->sharded_q_count() == 0);
+        CHECK(std::popcount(e.spec_q_slab_mask) == 60);
+        for (int j = 0; j < 4; ++j) CHECK(spec_q_alloc_row(e) >= 0);
+        CHECK(e.spec_q_slab_mask == ~uint64_t(0));
+        e.spec_q_slab_mask &= ~(uint64_t(0xf) << 12);
+        for (SeqState *s : seqs) seq_reset(e, *s);
+        CHECK(e.spec_q_slab_mask == 0ULL);
+    }
+
+    /* 3. Exact probability, sampling, and residual equivalence vs CPU build_distribution
+     *    on synthetic 3-rank sharded kVocab (129,280) logits. */
+    int sizes[3];
+    split32_extents(kVocab, sizes);
+    const uint32_t offsets[3] = {0u, uint32_t(sizes[0]), uint32_t(sizes[0] + sizes[1])};
+    CHECK(offsets[2] + uint32_t(sizes[2]) == uint32_t(kVocab));
+
+    auto sim_softmax_stats = [](const float *shard, uint32_t n_local, float inv_t,
+                                float &out_max, float &out_sum) {
+        float m = -INFINITY;
+        for (uint32_t c = 0; c < n_local; ++c) {
+            float v = shard[c] * inv_t;
+            if (v > m) m = v;
+        }
+        float sum = 0.f;
+        if (std::isfinite(m)) {
+            /* Match k_logits_softmax_stats 256-thread block reduction (8 warps x 32 lanes). */
+            float lane_sum[256]{};
+            for (uint32_t c = 0; c < n_local; ++c)
+                lane_sum[c & 255u] += std::exp(shard[c] * inv_t - m);
+            float warp_sum[8]{};
+            for (uint32_t w = 0; w < 8u; ++w) {
+                float tmp[32];
+                for (uint32_t l = 0; l < 32u; ++l) tmp[l] = lane_sum[w * 32u + l];
+                for (uint32_t o = 16u; o; o >>= 1)
+                    for (uint32_t l = 0; l < o; ++l) tmp[l] += tmp[l + o];
+                warp_sum[w] = tmp[0];
+            }
+            for (uint32_t o = 4u; o; o >>= 1)
+                for (uint32_t w = 0; w < o; ++w) warp_sum[w] += warp_sum[w + o];
+            sum = warp_sum[0];
+        }
+        out_max = m;
+        out_sum = sum;
+    };
+    auto sim_sample_shard = [](const float *shard, uint32_t n_local, uint32_t col_off,
+                               float inv_t, float local_max, float local_target,
+                               uint32_t &out_tok, float &out_logit) {
+        float running = 0.f;
+        uint32_t last_pos = UINT32_MAX;
+        for (uint32_t base = 0; base < n_local; base += 256u) {
+            float tile_w[256]{};
+            float tile_inc[256]{};
+            float acc = 0.f;
+            for (uint32_t t = 0; t < 256u && base + t < n_local; ++t) {
+                float w = std::exp(shard[base + t] * inv_t - local_max);
+                tile_w[t] = w;
+                acc += w;
+                tile_inc[t] = running + acc;
+                if (w > 0.f) last_pos = base + t;
+            }
+            if (running + acc > local_target) {
+                for (uint32_t t = 0; t < 256u && base + t < n_local; ++t) {
+                    if (tile_w[t] > 0.f && tile_inc[t] > local_target) {
+                        out_tok = col_off + base + t;
+                        out_logit = shard[base + t];
+                        return;
+                    }
+                }
+            }
+            running += acc;
+        }
+        uint32_t idx = last_pos < n_local ? last_pos : 0u;
+        out_tok = col_off + idx;
+        out_logit = shard[idx];
+    };
+    auto sim_residual_sum = [](const float *p, const float *q, uint32_t n_local,
+                               float inv_t_p, float max_p, float inv_z_p,
+                               float inv_t_q, float max_q, float inv_z_q) -> float {
+        float lane_sum[256]{};
+        for (uint32_t c = 0; c < n_local; ++c) {
+            float pc = std::exp(p[c] * inv_t_p - max_p) * inv_z_p;
+            float qc = std::exp(q[c] * inv_t_q - max_q) * inv_z_q;
+            lane_sum[c & 255u] += std::fmax(pc - qc, 0.f);
+        }
+        float warp_sum[8]{};
+        for (uint32_t w = 0; w < 8u; ++w) {
+            float tmp[32];
+            for (uint32_t l = 0; l < 32u; ++l) tmp[l] = lane_sum[w * 32u + l];
+            for (uint32_t o = 16u; o; o >>= 1)
+                for (uint32_t l = 0; l < o; ++l) tmp[l] += tmp[l + o];
+            warp_sum[w] = tmp[0];
+        }
+        for (uint32_t o = 4u; o; o >>= 1)
+            for (uint32_t w = 0; w < o; ++w) warp_sum[w] += warp_sum[w + o];
+        return warp_sum[0];
+    };
+    auto sim_sample_residual = [](const float *p, const float *q, uint32_t n_local,
+                                  uint32_t col_off, float inv_t_p, float max_p, float inv_z_p,
+                                  float inv_t_q, float max_q, float inv_z_q,
+                                  float local_target) -> uint32_t {
+        float running = 0.f;
+        uint32_t last_pos = UINT32_MAX;
+        for (uint32_t base = 0; base < n_local; base += 256u) {
+            float tile_w[256]{};
+            float tile_inc[256]{};
+            float acc = 0.f;
+            for (uint32_t t = 0; t < 256u && base + t < n_local; ++t) {
+                float pc = std::exp(p[base + t] * inv_t_p - max_p) * inv_z_p;
+                float qc = std::exp(q[base + t] * inv_t_q - max_q) * inv_z_q;
+                float w = std::fmax(pc - qc, 0.f);
+                tile_w[t] = w;
+                acc += w;
+                tile_inc[t] = running + acc;
+                if (w > 0.f) last_pos = base + t;
+            }
+            if (running + acc > local_target) {
+                for (uint32_t t = 0; t < 256u && base + t < n_local; ++t) {
+                    if (tile_w[t] > 0.f && tile_inc[t] > local_target) return col_off + base + t;
+                }
+            }
+            running += acc;
+        }
+        return col_off + (last_pos < n_local ? last_pos : 0u);
+    };
+
+    std::vector<float> q_full(kVocab), p_full(kVocab);
+    Rng gen(0x5eed1234ULL);
+    for (int i = 0; i < kVocab; ++i) {
+        q_full[size_t(i)] = float((gen.uniform01() - 0.5) * 8.0) - 6.0f;
+        p_full[size_t(i)] = q_full[size_t(i)] + float((gen.uniform01() - 0.5) * 1.5);
+    }
+    /* Inject realistic peaks across all 3 shards + one -INFINITY entry. */
+    q_full[13] = 9.5f;
+    q_full[offsets[1] + 777] = 10.2f;
+    q_full[offsets[2] + 40000] = 9.8f;
+    q_full[offsets[0] + 100] = -INFINITY;
+    p_full[13] = 8.9f;
+    p_full[offsets[1] + 777] = 10.5f;
+    p_full[offsets[2] + 40000] = 10.7f;
+    p_full[offsets[2] + 1234] = 9.9f;
+    p_full[offsets[0] + 100] = -INFINITY;
+
+    std::vector<double> q_ref, p_ref, res_ref(kVocab);
+    for (auto [tq, tp] : std::array<std::pair<float, float>, 3>{{{1.0f, 1.0f}, {0.7f, 0.7f}, {1.2f, 0.8f}}}) {
+        build_distribution(q_full.data(), kVocab, tq, 0u, 1.f, q_ref);
+        build_distribution(p_full.data(), kVocab, tp, 0u, 1.f, p_ref);
+        const float inv_q = spec_inv_temp(tq), inv_p = spec_inv_temp(tp);
+        float mq[3], sq[3], mp[3], sp[3];
+        for (int r = 0; r < 3; ++r) {
+            sim_softmax_stats(q_full.data() + offsets[r], uint32_t(sizes[r]), inv_q, mq[r], sq[r]);
+            sim_softmax_stats(p_full.data() + offsets[r], uint32_t(sizes[r]), inv_p, mp[r], sp[r]);
+        }
+        ShardedSoftmaxGlobal gq{}, gp{};
+        CHECK(combine_sharded_softmax_stats(mq, sq, gq));
+        CHECK(combine_sharded_softmax_stats(mp, sp, gp));
+
+        /* Check full-vocab probability equivalence (max abs & L1 error). */
+        double max_abs_err = 0.0, l1_err = 0.0;
+        for (int t = 0; t < kVocab; ++t) {
+            double p_sh = std::isfinite(p_full[size_t(t)])
+                              ? std::exp(double(p_full[size_t(t)]) * double(inv_p) - double(gp.max_v)) /
+                                    gp.sum_v
+                              : 0.0;
+            double diff = std::abs(p_sh - p_ref[size_t(t)]);
+            max_abs_err = std::max(max_abs_err, diff);
+            l1_err += diff;
+        }
+        CHECK(max_abs_err < 1e-6 && l1_err < 1e-5);
+
+        /* Check exact CDF quantile equivalence across 100 draws + boundaries. */
+        std::vector<double> q_cdf(kVocab + 1, 0.0);
+        for (int t = 0; t < kVocab; ++t) q_cdf[size_t(t + 1)] = q_cdf[size_t(t)] + q_ref[size_t(t)];
+        Rng r_ref(9911u), r_sh(9911u);
+        int exact_matches = 0;
+        for (int trial = 0; trial < 100; ++trial) {
+            uint32_t tok_ref = sample_distribution(q_ref, r_ref);
+            double u = r_sh.uniform01();
+            int owner = -1;
+            float ltarget = 0.f;
+            select_sharded_owner(gq.w, gq.local_sum, u, owner, ltarget);
+            uint32_t tok_sh = 0;
+            float lg_sh = 0.f;
+            sim_sample_shard(q_full.data() + offsets[owner], uint32_t(sizes[owner]), offsets[owner],
+                             inv_q, gq.local_max[owner], ltarget, tok_sh, lg_sh);
+            CHECK(tok_sh < uint32_t(kVocab) && lg_sh == q_full[tok_sh]);
+            CHECK(q_cdf[tok_sh] <= u * q_cdf[kVocab] + 1e-5);
+            CHECK(q_cdf[tok_sh + 1] >= u * q_cdf[kVocab] - 1e-5);
+            if (tok_sh == tok_ref) ++exact_matches;
+        }
+        CHECK(exact_matches >= 90);
+
+        /* Boundary u = 0.0 and u = 1.0 - 1e-12 must stay in-bounds with positive weight. */
+        for (double u_edge : {0.0, 1.0 - 1e-12}) {
+            int owner = -1;
+            float ltarget = 0.f;
+            select_sharded_owner(gp.w, gp.local_sum, u_edge, owner, ltarget);
+            uint32_t tok_sh = 0;
+            float lg_sh = 0.f;
+            sim_sample_shard(p_full.data() + offsets[owner], uint32_t(sizes[owner]), offsets[owner],
+                             inv_p, gp.local_max[owner], ltarget, tok_sh, lg_sh);
+            CHECK(tok_sh >= offsets[owner] && tok_sh < offsets[owner] + uint32_t(sizes[owner]));
+            CHECK(p_ref[tok_sh] > 0.0);
+        }
+
+        /* Check exact residual norm(max(p - q, 0)) equivalence and sampling. */
+        double ref_res_total = 0.0;
+        for (int t = 0; t < kVocab; ++t) {
+            double rv = p_ref[size_t(t)] > q_ref[size_t(t)] ? p_ref[size_t(t)] - q_ref[size_t(t)] : 0.0;
+            res_ref[size_t(t)] = rv;
+            ref_res_total += rv;
+        }
+        float res_sh[3];
+        for (int r = 0; r < 3; ++r) {
+            res_sh[r] = sim_residual_sum(p_full.data() + offsets[r], q_full.data() + offsets[r],
+                                         uint32_t(sizes[r]), inv_p, gp.max_v, float(1.0 / gp.sum_v),
+                                         inv_q, gq.max_v, float(1.0 / gq.sum_v));
+        }
+        double sh_res_total = double(res_sh[0]) + double(res_sh[1]) + double(res_sh[2]);
+        CHECK(std::abs(sh_res_total - ref_res_total) < 1e-5);
+        std::vector<double> res_cdf(kVocab + 1, 0.0);
+        for (int t = 0; t < kVocab; ++t)
+            res_cdf[size_t(t + 1)] = res_cdf[size_t(t)] + res_ref[size_t(t)];
+        double rw[3] = {double(res_sh[0]), double(res_sh[1]), double(res_sh[2])};
+        Rng rr_ref(7733u), rr_sh(7733u);
+        int res_matches = 0;
+        for (int trial = 0; trial < 100; ++trial) {
+            uint32_t tok_ref = sample_distribution(res_ref, rr_ref);
+            double u = rr_sh.uniform01();
+            int owner = -1;
+            float ltarget = 0.f;
+            select_sharded_owner(rw, res_sh, u, owner, ltarget);
+            uint32_t tok_sh = sim_sample_residual(
+                p_full.data() + offsets[owner], q_full.data() + offsets[owner],
+                uint32_t(sizes[owner]), offsets[owner], inv_p, gp.max_v, float(1.0 / gp.sum_v),
+                inv_q, gq.max_v, float(1.0 / gq.sum_v), ltarget);
+            CHECK(tok_sh < uint32_t(kVocab) && p_ref[tok_sh] > q_ref[tok_sh]);
+            CHECK(res_cdf[tok_sh] <= u * ref_res_total + 1e-5);
+            CHECK(res_cdf[tok_sh + 1] >= u * ref_res_total - 1e-5);
+            if (tok_sh == tok_ref) ++res_matches;
+        }
+        CHECK(res_matches >= 90);
+    }
+
+    /* 4. Extreme rank offset (rank 2 max = M - 90) proves local_target avoids FP32 underflow. */
+    {
+        float lm[3] = {100.f, 50.f, 10.f};
+        float ls[3] = {1.5f, 2.0f, 3.0f};
+        ShardedSoftmaxGlobal g{};
+        CHECK(combine_sharded_softmax_stats(lm, ls, g));
+        CHECK(g.max_v == 100.f && g.w[2] > 0.0);
+        int owner = -1;
+        float ltarget = 0.f;
+        /* Force selection into rank 2 via direct weights check. */
+        double w_force[3] = {0.0, 0.0, g.w[2]};
+        select_sharded_owner(w_force, ls, 0.5, owner, ltarget);
+        CHECK(owner == 2 && std::abs(ltarget - 1.5f) < 1e-5f);
+    }
+
+    /* 5. Full 3-rank inline RDMA wire tests: 3-user 9-row verify = 1 call of 96 bytes! */
+    {
+        struct WireMock {
+            unsigned rank = 0;
+            bool reversed = false;
+            uint32_t calls = 0;
+            uint32_t last_len = 0;
+            std::vector<uint8_t> peer_payload[3];
+            uint32_t offset = 0;
+            unsigned link(unsigned r) const { return unsigned(r > rank ? r - 1 : r) ^ reversed; }
+        };
+        auto mock_fn = +[](void *ctx, hm_rdma_inline_exchange_t *ex, uint64_t timeout) -> hm_transport_status_t {
+            auto &m = *static_cast<WireMock *>(ctx);
+            CHECK(!timeout && ex->length > 0 && ex->length <= HM_RDMA_INLINE_MAX_BYTES);
+            CHECK(m.offset + ex->length <= m.peer_payload[m.rank].size());
+            CHECK(!std::memcmp(ex->local, m.peer_payload[m.rank].data() + m.offset, ex->length));
+            for (unsigned r = 0; r < 3; ++r) {
+                if (r == m.rank) continue;
+                std::memcpy(ex->peer[m.link(r)], m.peer_payload[r].data() + m.offset, ex->length);
+            }
+            m.offset += ex->length;
+            m.last_len = ex->length;
+            ++m.calls;
+            return HM_TRANSPORT_OK;
+        };
+
+        /* 3 users x (2 drafts + 1 bonus) = 9 rows -> 6*12 + 3*8 = 96 bytes = 1 exchange! */
+        constexpr uint32_t kRows = 9;
+        uint32_t drafts[kRows] = {13u, offsets[1] + 777u, UINT32_MAX,
+                                  offsets[2] + 40000u, 55u, UINT32_MAX,
+                                  offsets[1] + 10u, offsets[2] + 1234u, UINT32_MAX};
+        float m_all[3][kRows], s_all[3][kRows], dl_all[3][kRows];
+        for (unsigned r = 0; r < 3; ++r) {
+            for (uint32_t i = 0; i < kRows; ++i) {
+                m_all[r][i] = 5.0f + float(r) * 0.5f + float(i) * 0.1f;
+                s_all[r][i] = 10.0f + float(r) * 2.0f + float(i);
+                uint32_t d = drafts[i];
+                dl_all[r][i] = (d != UINT32_MAX && d >= offsets[r] && d - offsets[r] < uint32_t(sizes[r]))
+                                   ? (4.25f + float(i) * 0.25f)
+                                   : -INFINITY;
+            }
+        }
+        ShardedSoftmaxGlobal ref_out[kRows];
+        for (bool reversed : {false, true}) {
+            for (unsigned rank = 0; rank < 3; ++rank) {
+                WireMock wm;
+                wm.rank = rank;
+                wm.reversed = reversed;
+                for (unsigned r = 0; r < 3; ++r) {
+                    for (uint32_t i = 0; i < kRows; ++i) {
+                        auto append_f = [&](float v) {
+                            size_t old = wm.peer_payload[r].size();
+                            wm.peer_payload[r].resize(old + 4);
+                            std::memcpy(wm.peer_payload[r].data() + old, &v, 4);
+                        };
+                        append_f(m_all[r][i]);
+                        append_f(s_all[r][i]);
+                        if (drafts[i] != UINT32_MAX) append_f(dl_all[r][i]);
+                    }
+                }
+                CHECK(wm.peer_payload[rank].size() == 96u);
+                InlinePeers peers;
+                peers.custom = mock_fn;
+                peers.custom_ctx = &wm;
+                Engine e;
+                e.cfg.rank = rank;
+                e.fabric.connected = true;
+                e.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&peers);
+                for (unsigned r = 0; r < 3; ++r)
+                    e.fabric.peer_link[r] = r == rank ? -1 : int(wm.link(r));
+
+                ShardedSoftmaxGlobal got[kRows];
+                CHECK(exchange_softmax_stats(e, m_all[rank], s_all[rank], dl_all[rank], drafts,
+                                             kRows, got) == HM_ENGINE_OK);
+                CHECK(wm.calls == 1u && wm.last_len == 96u);
+                if (!reversed && rank == 0) {
+                    std::copy_n(got, kRows, ref_out);
+                } else {
+                    for (uint32_t i = 0; i < kRows; ++i) {
+                        CHECK(got[i].max_v == ref_out[i].max_v);
+                        CHECK(got[i].sum_v == ref_out[i].sum_v);
+                        CHECK(got[i].has_draft == ref_out[i].has_draft);
+                        CHECK(got[i].draft_logit == ref_out[i].draft_logit);
+                        for (int k = 0; k < 3; ++k) CHECK(got[i].w[k] == ref_out[i].w[k]);
+                    }
+                }
+                for (uint32_t i = 0; i < kRows; ++i) {
+                    if (drafts[i] != UINT32_MAX) {
+                        CHECK(got[i].has_draft && got[i].draft_logit == 4.25f + float(i) * 0.25f);
+                    } else {
+                        CHECK(!got[i].has_draft);
+                    }
+                }
+            }
+        }
+
+        /* Sample exchange (with_logits=true) and residual sum exchange across all 3 ranks. */
+        int owners[3] = {0, 2, 1};
+        uint32_t exp_tok[3] = {17u, offsets[2] + 99u, offsets[1] + 512u};
+        float exp_lg[3] = {6.5f, 7.25f, 8.0f};
+        float exp_rsum[3][3] = {{0.1f, 0.2f, 0.3f}, {0.4f, 0.0f, 0.15f}, {0.0f, 0.25f, 0.05f}};
+        for (unsigned rank = 0; rank < 3; ++rank) {
+            WireMock wm;
+            wm.rank = rank;
+            wm.reversed = true;
+            for (unsigned r = 0; r < 3; ++r) {
+                wm.peer_payload[r].resize(24, 0);
+                for (uint32_t i = 0; i < 3; ++i) {
+                    if (int(r) == owners[i]) {
+                        std::memcpy(wm.peer_payload[r].data() + i * 8, &exp_tok[i], 4);
+                        std::memcpy(wm.peer_payload[r].data() + i * 8 + 4, &exp_lg[i], 4);
+                    }
+                }
+            }
+            InlinePeers peers;
+            peers.custom = mock_fn;
+            peers.custom_ctx = &wm;
+            Engine e;
+            e.cfg.rank = rank;
+            e.fabric.connected = true;
+            e.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&peers);
+            for (unsigned r = 0; r < 3; ++r)
+                e.fabric.peer_link[r] = r == rank ? -1 : int(wm.link(r));
+
+            uint32_t out_tok[3]{};
+            float out_lg[3]{};
+            CHECK(exchange_sharded_samples(e, owners, exp_tok, exp_lg, true, 3, out_tok, out_lg) ==
+                  HM_ENGINE_OK);
+            CHECK(wm.calls == 1u && wm.last_len == 24u);
+            for (int i = 0; i < 3; ++i) CHECK(out_tok[i] == exp_tok[i] && out_lg[i] == exp_lg[i]);
+
+            /* Residual sums */
+            wm = {};
+            wm.rank = rank;
+            wm.reversed = true;
+            for (unsigned r = 0; r < 3; ++r) {
+                wm.peer_payload[r].resize(12, 0);
+                for (uint32_t i = 0; i < 3; ++i)
+                    std::memcpy(wm.peer_payload[r].data() + i * 4, &exp_rsum[i][r], 4);
+            }
+            float local_rs[3] = {exp_rsum[0][rank], exp_rsum[1][rank], exp_rsum[2][rank]};
+            float got_rs[3][3]{};
+            CHECK(exchange_residual_sums(e, local_rs, 3, got_rs) == HM_ENGINE_OK);
+            CHECK(wm.calls == 1u && wm.last_len == 12u);
+            for (int i = 0; i < 3; ++i)
+                for (int r = 0; r < 3; ++r) CHECK(got_rs[i][r] == exp_rsum[i][r]);
+
+            /* Error checks: NaN local_max, kPickError, negative residual sum. */
+            float bad_m = NAN, ok_s = 1.f;
+            ShardedSoftmaxGlobal bad_out{};
+            CHECK(exchange_softmax_stats(e, &bad_m, &ok_s, nullptr, nullptr, 1, &bad_out) ==
+                  HM_ENGINE_E_HIP);
+            int me_owner = int(rank);
+            uint32_t pick_err = kPickError, tmp_tok = 0;
+            CHECK(exchange_sharded_samples(e, &me_owner, &pick_err, nullptr, false, 1, &tmp_tok,
+                                           nullptr) == HM_ENGINE_E_HIP);
+            float neg_rs = -0.1f;
+            float tmp_rs[1][3]{};
+            CHECK(exchange_residual_sums(e, &neg_rs, 1, tmp_rs) == HM_ENGINE_E_HIP);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 1) {
         if (argc != 2 || std::string_view(argv[1]) != "--fabric-parity" || !gpu_tests() ||
@@ -6490,6 +6969,7 @@ int main(int argc, char **argv) {
     test_tier1_fusions();
     test_hc_proj_sinkhorn_m9_16();
     test_fused_dedup_m9_16();
+    test_sharded_gpu_spec_sampling();
     std::printf("runtime_tests: all checks passed\n");
     return 0;
 }
