@@ -1578,7 +1578,12 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
     constexpr unsigned workers = grouped_threads<Rows, Layout>;
     constexpr unsigned loads = (bn * loaders + workers - 1) / workers;
     unsigned weight_row = t / loaders;
-    using A = std::conditional_t<Layout == Panel::padded, Tile<Rows>, CompactTile<Rows>>;
+    struct ActTile {
+        BfTile<Rows> data;
+        float scale[2][Rows / 2];
+        unsigned padding[Layout == Panel::padded ? 8 : 1];
+    };
+    using A = ActTile;
     using W = std::conditional_t<Layout == Panel::padded, Tile<bn>, CompactTile<bn, loaders>>;
     __shared__ A a[depth];
     __shared__ W weights[projections][depth];
@@ -1633,7 +1638,7 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
 #pragma unroll
             for (unsigned b = 0; b < depth; ++b) {
                 a[b].data.put_strip(row, strip, next_x[b]);
-                if (!strip) a[b].scale[row] = next_scale[b];
+                if (!strip) a[b].scale[row & 1][row >> 1] = next_scale[b];
             }
         }
         sync_lds();
@@ -1644,18 +1649,53 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
             if (z + b >= blocks) break;
             auto lo = a[b].data.get(base + lane, 0);
             auto hi = a[b].data.get(base + lane, 1);
-            Acc sx;
+            const float *sp = &a[b].scale[half][base >> 1];
+            float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
+            Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
+            if constexpr (columns == 2) {
 #pragma unroll
-            for (unsigned i = 0; i < 8; ++i) sx[i] = a[b].scale[base + 2 * i + half];
+                for (unsigned q = 0; q < projections; ++q) {
+                    unsigned c0 = bc + lane, c1 = bc + 16 + lane;
+                    Acc p0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                        lo, weights[q][b].data.get(c0, 0), Acc{});
+                    p0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                        hi, weights[q][b].data.get(c0, 1), p0);
+                    Acc p1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                        lo, weights[q][b].data.get(c1, 0), Acc{});
+                    p1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                        hi, weights[q][b].data.get(c1, 1), p1);
+                    float sw0 = weights[q][b].scale[W::scale_row(c0, b)];
+                    float sw1 = weights[q][b].scale[W::scale_row(c1, b)];
+                    if constexpr (!Shared) {
 #pragma unroll
-            for (unsigned q = 0; q < projections; ++q)
+                        for (unsigned i = 0; i < 8; ++i) {
+                            p0[i] = __builtin_rintf(p0[i]);
+                            p1[i] = __builtin_rintf(p1[i]);
+                        }
+                    }
+                    Acc s0, s1;
 #pragma unroll
-                for (unsigned j = 0; j < columns; ++j) {
-                    if constexpr (wide_n && columns == 4)
-                        if (j == 2) __builtin_amdgcn_sched_barrier(0);
-                    grouped_dot<Shared>(result[q][j], lo, hi, sx, weights[q][b],
-                                        bc + 16 * j + lane, b);
+                    for (unsigned i = 0; i < 8; ++i) {
+                        s0[i] = p0[i] * sx[i];
+                        s1[i] = p1[i] * sx[i];
+                    }
+#pragma unroll
+                    for (unsigned i = 0; i < 8; ++i) {
+                        result[q][0][i] = fmaf(s0[i], sw0, result[q][0][i]);
+                        result[q][1][i] = fmaf(s1[i], sw1, result[q][1][i]);
+                    }
                 }
+            } else {
+#pragma unroll
+                for (unsigned q = 0; q < projections; ++q)
+#pragma unroll
+                    for (unsigned j = 0; j < columns; ++j) {
+                        if constexpr (wide_n && columns == 4)
+                            if (j == 2) __builtin_amdgcn_sched_barrier(0);
+                        grouped_dot<Shared>(result[q][j], lo, hi, sx, weights[q][b],
+                                            bc + 16 * j + lane, b);
+                    }
+            }
         }
     }
     if constexpr (narrow || split_first) {
