@@ -518,6 +518,197 @@ noncomputable def entryKvEvictAllowed : ContractEntry :=
                         params := [tyBool, tyBool, tyBool], ret := tyBool }
     requireInhabited := true }
 
+/-! ## Purge, scheduling, Armor and speculative rollback
+The entry signature and ValidEntryArgs already enforce scalar widths. Every
+bit pattern of those types is covered. Nat subtraction in the lead allowance
+is deliberately saturating. The chunk cost and rollback divisor are positive
+wherever the contracts use division. -/
+
+noncomputable def purgeFenceBlocksPost (q : Query) (out : Out) : Prop :=
+  match q.args with
+  | [a, b] =>
+    match valBool a, valBool b, outBool out with
+    | some pending, some revoked, some r =>
+      r = true ↔ pending = true ∨ revoked = true
+    | _, _, _ => False
+  | _ => False
+
+noncomputable def entryPurgeFenceBlocks : ContractEntry :=
+  { identity := "rust-path-v1::tenancy::purge_fence_blocks"
+    contract := mkContract (fun _ => True) purgeFenceBlocksPost
+    signature := some { isUnsafe := false
+                        params := [tyBool, tyBool]
+                        ret := tyBool }
+    requireInhabited := true }
+
+noncomputable def purgeReclaimCompletePost (q : Query) (out : Out) : Prop :=
+  match q.args with
+  | [a, b, c] =>
+    match valU64 a, valU64 b, valU64 c, outBool out with
+    | some checkpoints, some pages, some refs, some r =>
+      r = true ↔ checkpoints = 0 ∧ pages = 0 ∧ refs = 0
+    | _, _, _, _ => False
+  | _ => False
+
+noncomputable def entryPurgeReclaimComplete : ContractEntry :=
+  { identity := "rust-path-v1::tenancy::purge_reclaim_complete"
+    contract := mkContract (fun _ => True) purgeReclaimCompletePost
+    signature := some { isUnsafe := false
+                        params := [tyU64, tyU64, tyU64]
+                        ret := tyBool }
+    requireInhabited := true }
+
+noncomputable def cacheEntryAdmitPost (q : Query) (out : Out) : Prop :=
+  match q.args with
+  | [a, b, c, d, e, f, g, h, i, j] =>
+    match valU32 a, valU32 b, valU64 c, valU64 d,
+          valBool e, valBool f, valBool g, valBool h, valBool i, valBool j, outBool out with
+    | some requester, some owner, some stored, some model, some live, some tokens,
+      some tokenizer, some image, some pending, some revoked, some r =>
+      r = true ↔ requester = owner ∧ stored = model ∧ live = true ∧ tokens = true ∧
+        tokenizer = true ∧ image = true ∧ pending = false ∧ revoked = false
+    | _, _, _, _, _, _, _, _, _, _, _ => False
+  | _ => False
+
+noncomputable def entryCacheEntryAdmit : ContractEntry :=
+  { identity := "rust-path-v1::tenancy::cache_entry_admit"
+    contract := mkContract (fun _ => True) cacheEntryAdmitPost
+    signature := some { isUnsafe := false
+                        params := [tyU32, tyU32, tyU64, tyU64, tyBool, tyBool, tyBool, tyBool, tyBool, tyBool]
+                        ret := tyBool }
+    requireInhabited := true }
+
+noncomputable def armorFinalDecisionPost (q : Query) (out : Out) : Prop :=
+  match q.args with
+  | [a, b, c, d] =>
+    match valU32 a, valBool b, valU32 c, valU32 d, outU32 out with
+    | some decision, some calls, some verdict, some failure, some r =>
+      (r = 1 ↔ decision = 1 ∨
+        decision = 2 ∧ (calls = false ∨ verdict = 0 ∧ failure = 0)) ∧
+      (r = 2 ↔ decision = 2 ∧ calls = true ∧ failure ≠ 0) ∧
+      (r = 0 ↔ (decision ≠ 1 ∧ decision ≠ 2) ∨
+        (decision = 2 ∧ calls = true ∧ failure = 0 ∧ verdict ≠ 0))
+    | _, _, _, _, _ => False
+  | _ => False
+
+noncomputable def entryArmorFinalDecision : ContractEntry :=
+  { identity := "rust-path-v1::tenancy::armor_final_decision"
+    contract := mkContract (fun _ => True) armorFinalDecisionPost
+    signature := some { isUnsafe := false
+                        params := [tyU32, tyBool, tyU32, tyU32]
+                        ret := tyU32 }
+    requireInhabited := true }
+
+noncomputable def prefillReserveFloorPost (q : Query) (out : Out) : Prop :=
+  match q.args with
+  | [a, b, c] =>
+    match valU32 a, valU32 b, valU32 c, outU32 out with
+    | some rows, some pending, some cap, some r =>
+      r = min rows (min pending cap) ∧ r ≤ rows ∧ r ≤ pending ∧ r ≤ cap ∧
+      (0 < rows → 0 < pending → 0 < cap → 1 ≤ r)
+    | _, _, _, _ => False
+  | _ => False
+
+noncomputable def entryPrefillReserveFloor : ContractEntry :=
+  { identity := "rust-path-v1::budget::prefill_reserve_floor"
+    contract := mkContract (fun _ => True) prefillReserveFloorPost
+    signature := some { isUnsafe := false
+                        params := [tyU32, tyU32, tyU32]
+                        ret := tyU32 }
+    requireInhabited := true }
+
+noncomputable def prefillChunkBudgetPost (q : Query) (out : Out) : Prop :=
+  match q.args with
+  | [a, b, c, d, e] =>
+    match valU64 a, valU64 b, valU32 c, valU32 d, valU32 e, outU32 out with
+    | some headroom, some cost, some floor, some cap, some remaining, some r =>
+      r = min remaining (min cap (max (max 1 floor) (headroom / max 10 cost))) ∧
+      r ≤ remaining ∧ r ≤ cap ∧ (r = 0 ↔ remaining = 0 ∨ cap = 0) ∧
+      (0 < cap → (r = 0 ↔ remaining = 0))
+    | _, _, _, _, _, _ => False
+  | _ => False
+
+noncomputable def entryPrefillChunkBudget : ContractEntry :=
+  { identity := "rust-path-v1::budget::prefill_chunk_budget"
+    contract := mkContract (fun _ => True) prefillChunkBudgetPost
+    signature := some { isUnsafe := false
+                        params := [tyU64, tyU64, tyU32, tyU32, tyU32]
+                        ret := tyU32 }
+    requireInhabited := true }
+
+noncomputable def fairnessLeadAllowPost (q : Query) (out : Out) : Prop :=
+  match q.args with
+  | [a, b, c, d] =>
+    match valU64 a, valU64 b, valU64 c, valU32 d, outU32 out with
+    | some user, some least, some cap, some offer, some r =>
+      r = min offer (cap - (user - least)) ∧ r ≤ offer ∧
+      (user ≤ least + cap → user + r ≤ least + cap)
+    | _, _, _, _, _ => False
+  | _ => False
+
+noncomputable def entryFairnessLeadAllow : ContractEntry :=
+  { identity := "rust-path-v1::budget::fairness_lead_allow"
+    contract := mkContract (fun _ => True) fairnessLeadAllowPost
+    signature := some { isUnsafe := false
+                        params := [tyU64, tyU64, tyU64, tyU32]
+                        ret := tyU32 }
+    requireInhabited := true }
+
+noncomputable def specValidRowsPost (q : Query) (out : Out) : Prop :=
+  match q.args with
+  | [a, b] =>
+    match valU32 a, valU32 b, outU32 out with
+    | some rows, some emitted, some r =>
+      r = min rows (max 1 emitted) ∧ (rows = 0 → r = 0) ∧
+      (0 < rows → 1 ≤ r ∧ r ≤ rows)
+    | _, _, _ => False
+  | _ => False
+
+noncomputable def entrySpecValidRows : ContractEntry :=
+  { identity := "rust-path-v1::schedule::spec_valid_rows"
+    contract := mkContract (fun _ => True) specValidRowsPost
+    signature := some { isUnsafe := false
+                        params := [tyU32, tyU32]
+                        ret := tyU32 }
+    requireInhabited := true }
+
+noncomputable def journalRestoreCountPost (q : Query) (out : Out) : Prop :=
+  match q.args with
+  | [a, b] =>
+    match valU32 a, valU32 b, outU32 out with
+    | some rejected, some window, some r =>
+      r = min rejected window ∧ r ≤ rejected ∧ r ≤ window
+    | _, _, _ => False
+  | _ => False
+
+noncomputable def entryJournalRestoreCount : ContractEntry :=
+  { identity := "rust-path-v1::schedule::journal_restore_count"
+    contract := mkContract (fun _ => True) journalRestoreCountPost
+    signature := some { isUnsafe := false
+                        params := [tyU32, tyU32]
+                        ret := tyU32 }
+    requireInhabited := true }
+
+noncomputable def specPageRollbackFirstPost (q : Query) (out : Out) : Prop :=
+  match q.args with
+  | [a, b, c] =>
+    match valU64 a, valU64 b, valU64 c, outU64 out with
+    | some pos, some keep, some window, some r =>
+      (keep = 0 ∨ window = 0 ∨ REJECT_U64 < pos + keep → r = REJECT_U64) ∧
+      (0 < keep → 0 < window → pos + keep ≤ REJECT_U64 →
+        r = (pos + keep - 1) / window + 1 ∧
+        ∀ p : Nat, r ≤ p → pos + keep ≤ p * window)
+    | _, _, _, _ => False
+  | _ => False
+
+noncomputable def entrySpecPageRollbackFirst : ContractEntry :=
+  { identity := "rust-path-v1::schedule::spec_page_rollback_first"
+    contract := mkContract (fun _ => True) specPageRollbackFirstPost
+    signature := some { isUnsafe := false
+                        params := [tyU64, tyU64, tyU64]
+                        ret := tyU64 }
+    requireInhabited := true }
+
 noncomputable def entries : List ContractEntry := [
   entryPageIdMake,
   entryPageIdOwner,
@@ -535,7 +726,17 @@ noncomputable def entries : List ContractEntry := [
   entryRdmaTag,
   entryRdmaCredit,
   entryKvQuotaAdmit,
-  entryKvEvictAllowed
+  entryKvEvictAllowed,
+  entryPurgeFenceBlocks,
+  entryPurgeReclaimComplete,
+  entryCacheEntryAdmit,
+  entryArmorFinalDecision,
+  entryPrefillReserveFloor,
+  entryPrefillChunkBudget,
+  entryFairnessLeadAllow,
+  entrySpecValidRows,
+  entryJournalRestoreCount,
+  entrySpecPageRollbackFirst
 ]
 
 noncomputable def specs : Specs := ContractSpecs entries
