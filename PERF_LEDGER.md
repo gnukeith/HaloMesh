@@ -382,3 +382,31 @@ Final CPU comparisons used one discarded warmup per side followed by three ABBA 
 - Audio drains large pushes in bounded windows. Callers must keep input unchanged through callbacks. Release 13/13 and host sanitizer 1/1. The streaming test uses a mock. Production NPU transcription remains unavailable pending graph integration. No transcription speed claim.
 
 Scan dispositions against fc699b73. Justified both CMake changes for test registration only. Both logging hits are false positives in a test executable. The attention storage warning is justified by the padded array and 32 shape measurements. All six evaluation-file hits are justified by added tokenizer, audio, layout, panel, decoder and vision parity coverage. No thresholds relaxed. Cleanup found no litter.
+
+## 2026-12-25 — Combined regular DSpark trial on three nodes
+
+Tested 4b19c1ea against the installed V18 binaries. Kept V18 in production and verified its files were unchanged. The main comparison uses the same isolated gateway, request body hashes, native weights, settings and three-node RDMA setup for both builds. Each process loaded fresh. We ran a live V18 baseline first, then the isolated candidate, then isolated V18. We checked the loaded runtime on each node and the guard library on the gateway.
+
+One warm-up round preceded six timed rounds per build. Each short request used an independent owner, no prompt cache hit, temperature 1, seed 42, reasoning disabled and 128 output tokens. Medians pool six solo streams or 18 concurrent streams per workload. For concurrent delivery we counted token offsets after the latest first event through the earliest final event. We checked the tokenizer counts against usage. Times to first token include queueing.
+
+| Workload | V18 tok/s per user | Candidate tok/s per user | Change (95% interval) | V18 first token (ms) | Candidate first token (ms) |
+|---|---:|---:|---:|---:|---:|
+| Chat, solo | 21.36 | 21.16 | −0.9% (−7.5 to +10.4%) | 241.2 | 241.1 |
+| Coding, solo | 35.63 | 34.73 | −2.5% (−15.8 to +17.5%) | 253.4 | 251.8 |
+| Chat, three | 14.07 | 14.76 | +4.9% (−1.1 to +8.3%) | 564.1 | 563.4 |
+| Coding, three | 18.54 | 18.67 | +0.7% (−5.5 to +6.0%) | 590.5 | 586.2 |
+
+The median slowest stream per three-user round changed from 13.74 to 14.32 tok/s for chat and 17.67 to 18.09 for coding. Both missed 40 tok/s per user.
+
+For 3,890 fresh input tokens and 16 output tokens, median time to first token was 3.871 s on isolated V18 and 3.813 s on the candidate. The new long-prefill grouping requires a combined attention width over 8,192. This input can reach at most 7,780. Longer contexts still need testing.
+
+The earlier live V18 control measured 22.02 and 35.54 tok/s solo, 14.68 and 18.95 per user with three concurrent streams. Relative to that control, the candidate took about 6 ms longer to start solo replies and about 15 ms longer for concurrent replies. The isolated V18 control also showed extra startup time. Use the isolated pair for comparison.
+
+### Verification and release decision
+
+- The first eight greedy replies matched the first V18 reference run exactly. A second set of eight also matched when grouped by request and observed first-token order. One extra V18 coding group supplied the missing order. We kept every comparison. Across both candidate sets, all 16 output strings and 2,048 re-tokenized output IDs matched. Five of six concurrent replies changed between the original V18 repeats with a different order. These checks do not establish batch invariance or full logit equality.
+- All six fixed prefill replies matched. Both builds passed a short arithmetic answer with a normal stop and a guarded synthetic tool request. No tool was executed. All temporary API owners were deleted. The gateway passed 141 host tests after setting the tokenizer path to the verified production version.
+- The strict performance gate rejected all 11 comparisons because per-node power profiles changed automatically and the profiles observed at request boundaries differed. We left thermal controls untouched. Per-round median decode changes had 95% bootstrap intervals spanning zero in all four workloads. The table uses pooled stream medians. Its intervals resample whole rounds independently for each build 10,000 times, keeping concurrent users together. They describe sampling variation and cannot correct for power changes or test order.
+- Both trials exited cleanly on all three ranks. Across both runs the minimum available memory was 4.66 GiB, peak CPU temperature was 91.4 °C and peak GPU temperature was 91 °C. The original services, executable and library hashes, and readiness were verified after restoration. A final request pair passed on the production gateway. All temporary test directories were removed from the nodes.
+- The performance scanner flagged this ledger as benchmark code. This is a false positive for a results-only edit. Both isolated builds used identical client code. The ML and cleanup scans found no issues.
+- No confirmed decode improvement and no rollout. The next useful measurement is time spent drafting, verifying, and moving expert weights per accepted token on the same short prompts, under matched power conditions.
