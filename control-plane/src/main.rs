@@ -27,6 +27,7 @@ use halomesh_control_plane::session::{
     MAX_SESSION_TTL_SECS, session_ttl,
 };
 use halomesh_control_plane::tokenizer::HfTokenizer;
+use halomesh_control_plane::trace_sink::TraceSink;
 
 const DEFAULT_KV_POOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const LIVE_LOAD_QUEUE_DEPTH: u32 = 16;
@@ -428,6 +429,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     config.max_tokens_limit = config.max_tokens_limit.min(max_context_tokens as u32);
     config.served_model = served_model;
     config.vision_enabled = vision_enabled;
+    if let Some(sink_url) = configured_env("HALOMESH_TRACE_SINK_URL")? {
+        let sink_token = configured_env("HALOMESH_TRACE_SINK_TOKEN")?;
+        config.trace_sink = Some(
+            TraceSink::spawn(&sink_url, sink_token)
+                .map_err(|err| format!("failed to configure trace sink: {err}"))?,
+        );
+    }
     let state = AppState {
         keys,
         cache,

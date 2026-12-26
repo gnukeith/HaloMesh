@@ -15,4 +15,5 @@ pub mod session;
 pub mod speculation;
 pub mod template;
 pub mod tokenizer;
+pub mod trace_sink;
 pub mod wire;
