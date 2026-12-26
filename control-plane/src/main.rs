@@ -2,7 +2,12 @@
 
 use std::env;
 use std::error::Error;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+unsafe extern "C" {
+    fn _exit(status: std::ffi::c_int) -> !;
+}
 
 use axum::serve::ListenerExt;
 use halomesh_control_plane::ffi::{
@@ -31,7 +36,7 @@ use halomesh_control_plane::trace_sink::TraceSink;
 
 const DEFAULT_KV_POOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const LIVE_LOAD_QUEUE_DEPTH: u32 = 16;
-const LIVE_FABRIC_TIMEOUT_MS: u32 = 30_000;
+const LIVE_FABRIC_TIMEOUT_MS: u32 = 60_000;
 const DEFAULT_MODEL_ID: &str = "halomesh-model";
 
 fn required_env(name: &str) -> Result<String, Box<dyn Error>> {
@@ -291,10 +296,13 @@ fn build_backend(tokenizer_path: &str) -> Result<Arc<dyn Backend>, Box<dyn Error
     let latency_budget = parse_latency_budget_env()?;
     let solo_prefill_chunk = parse_solo_prefill_chunk_env()?;
     let (session_max_parked, session_ttl) = parse_session_config_env()?;
+    let fabric_timeout_ms = parse_optional_u32_env("HALOMESH_RDMA_TIMEOUT_MS")?
+        .unwrap_or(LIVE_FABRIC_TIMEOUT_MS)
+        .clamp(1_000, 60_000);
     let fabric = LiveFabricConfig {
         node_id: 0,
         qps_per_peer,
-        timeout_ms: LIVE_FABRIC_TIMEOUT_MS,
+        timeout_ms: fabric_timeout_ms,
         key_path,
         links,
         engram_layer1_path: configured_env("HALOMESH_ENGRAM_L1_PATH")?,
@@ -404,6 +412,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // A configured live component must attach cleanly; never fall back to a
     // placeholder when its library, shards, fabric, model, or NPU is missing.
     let backend = build_backend(&tokenizer_path)?;
+    let monitor_backend = backend.is_available();
+    let watch_backend = backend.clone();
     let armor = build_armor()?;
     let audio = build_audio()?;
     let scheduler = Arc::new(Scheduler::new(
@@ -454,10 +464,50 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .set_nodelay(true)
             .expect("TCP_NODELAY is required for the streaming gateway");
     });
+    let fatal_exit = Arc::new(AtomicBool::new(false));
+    let fatal_exit_shutdown = fatal_exit.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+        .with_graceful_shutdown(async move {
+            let ctrl_c = async {
+                let _ = tokio::signal::ctrl_c().await;
+            };
+            if monitor_backend {
+                let fatal_watch = async {
+                    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
+                    loop {
+                        ticker.tick().await;
+                        if !watch_backend.is_available() {
+                            eprintln!(
+                                "halomesh-control-plane: backend entered fatal state; exiting for supervisor restart"
+                            );
+                            fatal_exit_shutdown.store(true, Ordering::Release);
+                            // Bound full shutdown + teardown so a wedged client or HIP/RDMA
+                            // driver cannot block systemd Restart=on-failure recovery.
+                            std::thread::spawn(|| {
+                                std::thread::sleep(std::time::Duration::from_secs(5));
+                                eprintln!(
+                                    "halomesh-control-plane: shutdown timed out after fatal backend fault; forcing exit"
+                                );
+                                // SAFETY: immediate process termination after bounded teardown grace.
+                                unsafe { _exit(1) };
+                            });
+                            // Allow in-flight HTTP 503 responses to flush before closing listener.
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    () = ctrl_c => {}
+                    () = fatal_watch => {}
+                }
+            } else {
+                ctrl_c.await;
+            }
         })
         .await?;
+    if fatal_exit.load(Ordering::Acquire) {
+        std::process::exit(1);
+    }
     Ok(())
 }
