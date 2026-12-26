@@ -6198,6 +6198,31 @@ static void test_tier1_fusions() {
     }
 }
 
+static void test_health_and_abort() {
+    CHECK(hm_engine_health(nullptr) == HM_ENGINE_E_INVALID);
+    hm_engine e{};
+    CHECK(hm_engine_health(&e) == HM_ENGINE_E_RDMA);
+    e.fabric_ready = true;
+    CHECK(hm_engine_health(&e) == HM_ENGINE_OK);
+    e.fabric_fatal.store(true, std::memory_order_release);
+    CHECK(hm_engine_health(&e) == HM_ENGINE_E_RDMA);
+
+    // wait_ready must abort immediately when fabric_fatal flips instead of burning 30s.
+    uint64_t signal = 0;
+    std::atomic<bool> abort{false};
+    auto t0 = std::chrono::steady_clock::now();
+    std::thread killer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        abort.store(true, std::memory_order_release);
+    });
+    CHECK(!wait_ready(&signal, 1, &abort));
+    killer.join();
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count();
+    CHECK(ms < 1000);
+}
+
 int run_fabric_parity();
 
 static void test_late_seeds() {
@@ -6922,6 +6947,7 @@ int main(int argc, char **argv) {
         CHECK(p.slots[6].token_count == 17 && p.slots[0].token_count == 1);
     }
     test_late_seeds();
+    test_health_and_abort();
     test_dspark_head_rows();
     test_disabled_suffix_history();
     test_engram_worker();

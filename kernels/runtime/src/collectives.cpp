@@ -73,7 +73,7 @@ bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool>
 static hm_engine_status_t run_pipe(Engine &e, PipeJob job, hm_rdma_collective_t &c) {
     auto &f = *job.signals;
     auto st = HM_ENGINE_E_HIP;
-    if (wait_ready(&f.produced,job.ticket) &&
+    if (wait_ready(&f.produced,job.ticket,&e.fabric_fatal) &&
         valid_signal(__atomic_load_n(&f.produced,__ATOMIC_ACQUIRE),job.ticket)) {
         if (!job.gather.buffer) {
             if (job.input < c.input_bytes)
@@ -88,6 +88,13 @@ static hm_engine_status_t run_pipe(Engine &e, PipeJob job, hm_rdma_collective_t 
         } else {
             st = gather_bytes(e,job.gather);
         }
+    } else {
+        auto seen = __atomic_load_n(&f.produced,__ATOMIC_ACQUIRE);
+        std::fprintf(stderr,
+                     "halomesh_runtime: pipe produced wait failed ticket=%llu seen=%llu fatal=%d\n",
+                     static_cast<unsigned long long>(job.ticket),
+                     static_cast<unsigned long long>(seen),
+                     int(e.fabric_fatal.load(std::memory_order_acquire)));
     }
     if (st != HM_ENGINE_OK) e.fabric_fatal.store(true,std::memory_order_release);
     __atomic_store_n(&f.done,st == HM_ENGINE_OK ? job.ticket : HM_RDMA_SIGNAL_ERROR,__ATOMIC_RELEASE);
@@ -223,7 +230,15 @@ static hm_engine_status_t post_transfer(Engine &lane, const void *src, void *dst
             !w.thread.joinable() || lane.ticket >= HM_RDMA_SIGNAL_ERROR-1)
             return fail(HM_ENGINE_E_PROTOCOL);
         auto &old = pipe.reads[pipe.cursor++ % e.fabric_slots];
-        if (old.consumed && !wait_ready(old.consumed,old.ticket)) return fail(HM_ENGINE_E_HIP);
+        if (old.consumed && !wait_ready(old.consumed,old.ticket,&e.fabric_fatal)) {
+            auto seen = __atomic_load_n(old.consumed,__ATOMIC_ACQUIRE);
+            std::fprintf(stderr,
+                         "halomesh_runtime: pipe consumed wait failed ticket=%llu seen=%llu fatal=%d\n",
+                         static_cast<unsigned long long>(old.ticket),
+                         static_cast<unsigned long long>(seen),
+                         int(e.fabric_fatal.load(std::memory_order_acquire)));
+            return fail(HM_ENGINE_E_HIP);
+        }
         auto &c = w.collective;
         const void *result = nullptr;
         void *tx = nullptr;

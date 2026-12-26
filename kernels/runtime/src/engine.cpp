@@ -154,9 +154,65 @@ static hipError_t scrub_vision(Engine &e, uint64_t scope, bool keep_cache = fals
     return result;
 }
 
+static bool wait_stream_quiesce(void *stream, std::chrono::steady_clock::time_point deadline) {
+    if (!stream) return true;
+    auto s = static_cast<hipStream_t>(stream);
+    for (;;) {
+        hipError_t st = hipStreamQuery(s);
+        if (st == hipSuccess) return true;
+        if (st != hipErrorNotReady) return false;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
+static void poison_fatal_signals(Engine &e) {
+    if (e.signals) {
+        __atomic_store_n(&e.signals[0].done, HM_RDMA_SIGNAL_ERROR, __ATOMIC_RELEASE);
+        __atomic_store_n(&e.signals[1].done, HM_RDMA_SIGNAL_ERROR, __ATOMIC_RELEASE);
+    }
+    if (e.cp) {
+        e.cp->aborted.store(true, std::memory_order_release);
+        for (auto &c : e.cp->calls) {
+            if (c.acquired) __atomic_store_n(c.acquired, HM_RDMA_SIGNAL_ERROR, __ATOMIC_RELEASE);
+            if (c.done) __atomic_store_n(c.done, HM_RDMA_SIGNAL_ERROR, __ATOMIC_RELEASE);
+        }
+    }
+}
+
 void workspace_free(Engine &e) {
     e.snapshots.reset();
     e.snapshot_files.reset();
+    if (e.fabric_fatal.load(std::memory_order_acquire)) {
+        poison_fatal_signals(e);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        const bool a_idle = wait_stream_quiesce(e.stream, deadline);
+        const bool b_idle = !e.lane_b || wait_stream_quiesce(e.lane_b->stream, deadline);
+        if (!a_idle || !b_idle) {
+            // A wedged GPU queue would block hipStreamSynchronize/hipFree forever
+            // and prevent systemd from restarting the rank. Let process exit trigger
+            // kernel KFD queue eviction and full memory reclamation instead.
+            std::fprintf(stderr,
+                         "halomesh_runtime: GPU stream did not quiesce after fatal error "
+                         "(lane_a=%d lane_b=%d); skipping blocking teardown\n",
+                         int(a_idle), int(b_idle));
+            std::fflush(stderr);
+            e.compute_lane.stop();
+            if (e.worker.thread.joinable()) {
+                auto ws = e.worker.state.load(std::memory_order_acquire);
+                if (ws == Engine::PrefillWorker::Idle || ws == Engine::PrefillWorker::Complete) {
+                    e.worker.state.store(Engine::PrefillWorker::Stop, std::memory_order_release);
+                    e.worker.state.notify_one();
+                    e.worker.thread.join();
+                    e.worker.state.store(Engine::PrefillWorker::Idle, std::memory_order_release);
+                } else {
+                    e.worker.thread.detach();
+                }
+            }
+            e.prefetch.stop();
+            return;
+        }
+    }
     e.compute_lane.stop();
     stop_prefill_worker(e);
     if (e.stream) report_cleanup(hipStreamSynchronize(static_cast<hipStream_t>(e.stream)));
@@ -871,7 +927,12 @@ void engine_release_fabric(Engine &e) {
         (void)exchange_cmd(e, kCmdShutdown, 0, 0, nullptr, nullptr, nullptr);
     }
     workspace_free(e);
-    if (e.fabric.rdma) { hm_rdma_engine_destroy(e.fabric.rdma); e.fabric.rdma = nullptr; }
+    // If workspace_free bailed out on a wedged GPU stream with a detached worker
+    // still referencing RDMA state, leave RDMA cleanup to OS process exit.
+    if (e.fabric.rdma && (!e.fabric_fatal.load(std::memory_order_acquire) || !e.ws)) {
+        hm_rdma_engine_destroy(e.fabric.rdma);
+        e.fabric.rdma = nullptr;
+    }
     e.fabric.connected = false;
     e.fabric_ready = false;
 }
@@ -1416,8 +1477,9 @@ hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb
     }
     st = execute_and_clear_images(e, plan, cb, ctx);
     if (st != HM_ENGINE_OK) {
-        std::fprintf(stderr, "halomesh_runtime: forward_execute failed: %d step=%llu\n", int(st),
-                     static_cast<unsigned long long>(batch.step_id));
+        std::fprintf(stderr, "halomesh_runtime: forward_execute failed: %d step=%llu hip_last=%d\n",
+                     int(st), static_cast<unsigned long long>(batch.step_id),
+                     int(hipPeekAtLastError()));
         e.fabric_fatal = true;
         return st;
     }
@@ -1516,8 +1578,11 @@ hm_engine_status_t run_worker(Engine &e) {
         clear_device_error(e);
         st = execute_and_clear_images(e, plan, nullptr, nullptr);
         if (st != HM_ENGINE_OK) {
-            std::fprintf(stderr, "halomesh_runtime: worker forward_execute failed: %d step=%llu\n",
-                         int(st), static_cast<unsigned long long>(plan.step_id));
+            std::fprintf(stderr,
+                         "halomesh_runtime: worker forward_execute failed: %d step=%llu hip_last=%d\n",
+                         int(st), static_cast<unsigned long long>(plan.step_id),
+                         int(hipPeekAtLastError()));
+            e.fabric_fatal.store(true, std::memory_order_release);
             return st;
         }
         snapshot_publish(e);
@@ -1876,11 +1941,21 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_set_text_mode(
     } catch (...) { return HM_ENGINE_E_CAPACITY; }
 }
 
+extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_health(const hm_engine_t *eng) {
+    if (!eng) return HM_ENGINE_E_INVALID;
+    if (!eng->fabric_ready || eng->fabric_fatal.load(std::memory_order_acquire))
+        return HM_ENGINE_E_RDMA;
+    return HM_ENGINE_OK;
+}
+
 extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_run_worker_loop(hm_engine_t *eng) {
     try {
         if (validate_engine(eng) != HM_ENGINE_OK) return HM_ENGINE_E_INVALID;
-        return run_worker(*eng);
+        auto st = run_worker(*eng);
+        if (st != HM_ENGINE_OK) eng->fabric_fatal.store(true, std::memory_order_release);
+        return st;
     } catch (...) {
+        eng->fabric_fatal.store(true, std::memory_order_release);
         return HM_ENGINE_E_CAPACITY;
     }
 }

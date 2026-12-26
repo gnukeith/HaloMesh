@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unistd.h>
 
 namespace {
 
@@ -121,10 +122,16 @@ inline int run_configured_rank(hm_engine_status_t (*run)(hm_engine_t *)) {
         return 1;
     }
     st = run(eng);
-    hm_engine_destroy(eng);
     if (st != HM_ENGINE_OK) {
         std::fprintf(stderr, "rank stopped: %d\n", int(st));
-        return 1;
+        std::fflush(stderr);
+    }
+    hm_engine_destroy(eng);
+    if (st != HM_ENGINE_OK) {
+        // Bypass ROCm/HSA static destructors on fatal exit so a wedged GPU queue
+        // cannot block process termination and systemd Restart=on-failure.
+        std::fflush(nullptr);
+        _exit(1);
     }
     return 0;
 }

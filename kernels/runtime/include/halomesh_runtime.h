@@ -126,6 +126,9 @@ HM_RUNTIME_API hm_engine_status_t hm_engine_seed_drafts(
  * mode == 1: engine omits event.text (NULL, len 0) for API-side detokenization. */
 HM_RUNTIME_API hm_engine_status_t hm_engine_set_text_mode(
     hm_engine_t *eng, uint32_t mode);
+/* Lock-free health probe: returns HM_ENGINE_OK while fabric is connected and healthy,
+ * HM_ENGINE_E_RDMA after any fatal GPU or RDMA fault, HM_ENGINE_E_INVALID on null. */
+HM_RUNTIME_API hm_engine_status_t hm_engine_health(const hm_engine_t *eng);
 HM_RUNTIME_API hm_engine_status_t hm_engine_run_worker_loop(hm_engine_t *eng);
 
 #ifdef __cplusplus
