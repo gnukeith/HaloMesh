@@ -1,0 +1,148 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  assignSplit,
+  classifyTrace,
+  parseIngestTrace,
+  TraceBucketStore,
+} from "./store";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeTempStore(): TraceBucketStore {
+  const dir = mkdtempSync(join(tmpdir(), "dfly-bucket-test-"));
+  tempDirs.push(dir);
+  return new TraceBucketStore(dir);
+}
+
+describe("TraceBucketStore", () => {
+  test("classifies coding, thinking, tool_call, and chat traces", () => {
+    const coding = parseIngestTrace({
+      request_id: "r1",
+      model: "deepseek-v4.1-flash-1214",
+      prompt_tokens: 9000,
+      completion_tokens: 400,
+      content: "```rust\npub fn add(a: u32, b: u32) -> u32 { a + b }\n```",
+    });
+    expect(coding.ok).toBe(true);
+    if (coding.ok) expect(classifyTrace(coding.trace)).toBe("coding");
+
+    const tool = parseIngestTrace({
+      request_id: "r2",
+      model: "deepseek-v4.1-flash-1214",
+      prompt_tokens: 2048,
+      completion_tokens: 180,
+      tool_calls: [{ name: "web_search", arguments: '{"q":"rocm"}' }],
+    });
+    expect(tool.ok).toBe(true);
+    if (tool.ok) expect(classifyTrace(tool.trace)).toBe("tool_call");
+
+    const thinking = parseIngestTrace({
+      request_id: "r3",
+      model: "deepseek-v4.1-flash-1214",
+      prompt_tokens: 1024,
+      completion_tokens: 600,
+      reasoning_tokens: 420,
+      reasoning_content: "Let me work through the derivation step by step.",
+      content: "The bound is 128.",
+    });
+    expect(thinking.ok).toBe(true);
+    if (thinking.ok) expect(classifyTrace(thinking.trace)).toBe("thinking");
+
+    const chat = parseIngestTrace({
+      request_id: "r4",
+      model: "deepseek-v4.1-flash-1214",
+      prompt_tokens: 512,
+      completion_tokens: 48,
+      content: "Sure, we can schedule that for tomorrow morning.",
+    });
+    expect(chat.ok).toBe(true);
+    if (chat.ok) expect(classifyTrace(chat.trace)).toBe("chat");
+  });
+
+  test("deduplicates identical traces and tracks stats accurately", () => {
+    const store = makeTempStore();
+    const raw = {
+      request_id: "req-1",
+      ts_ms: Date.now(),
+      model: "deepseek-v4.1-flash-1214",
+      user_id: 3,
+      stream: true,
+      finish_reason: "tool_calls",
+      prompt_tokens: 10_000,
+      cached_tokens: 8_192,
+      completion_tokens: 512,
+      reasoning_tokens: 220,
+      ttft_ms: 420,
+      decode_tok_s: 38.4,
+      prompt_token_ids: [1, 2, 3, 4],
+      completion_token_ids: [10, 11, 12],
+      prompt_preview: "Refactor the scheduler",
+      reasoning_content: "Inspecting the queue bounds first.",
+      content: "",
+      tool_calls: [{ name: "read_file", arguments: '{"path":"src/ffi.rs"}' }],
+    };
+    const parsed = parseIngestTrace(raw);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+
+    const first = store.ingest(parsed.trace);
+    expect(first.duplicate).toBe(false);
+    expect(first.supervised_tokens).toBe(512);
+
+    const second = store.ingest(parsed.trace);
+    expect(second.duplicate).toBe(true);
+    expect(second.supervised_tokens).toBe(0);
+
+    const stats = store.getStats();
+    expect(stats.totals.trajectories).toBe(1);
+    expect(stats.totals.duplicates_skipped).toBe(1);
+    expect(stats.totals.supervised_tokens).toBe(512);
+    expect(stats.totals.thinking_tokens).toBe(220);
+    expect(stats.totals.long_context_trajectories).toBe(1);
+    expect(stats.totals.exact_id_trajectories).toBe(1);
+    expect(stats.storage.shard_files).toBe(1);
+    store.close();
+  });
+
+  test("keeps multi-turn prompts with the same prefix in the same split", () => {
+    const a = parseIngestTrace({
+      request_id: "a",
+      model: "m",
+      user_id: 3,
+      prompt_tokens: 300,
+      completion_tokens: 20,
+      prompt_token_ids: Array.from({ length: 300 }, (_, i) => i + 1),
+      completion_token_ids: [9, 8],
+    });
+    const b = parseIngestTrace({
+      request_id: "b",
+      model: "m",
+      user_id: 3,
+      prompt_tokens: 320,
+      completion_tokens: 25,
+      prompt_token_ids: [...Array.from({ length: 300 }, (_, i) => i + 1), 999, 1000],
+      completion_token_ids: [7, 6],
+    });
+    expect(a.ok && b.ok).toBe(true);
+    if (a.ok && b.ok) {
+      expect(assignSplit(a.trace)).toBe(assignSplit(b.trace));
+    }
+  });
+
+  test("rejects malformed payloads cleanly", () => {
+    expect(parseIngestTrace(null).ok).toBe(false);
+    expect(parseIngestTrace({ model: "m" }).ok).toBe(false);
+    expect(parseIngestTrace({ request_id: "x", model: "m", prompt_tokens: -1, completion_tokens: 1 }).ok).toBe(
+      false,
+    );
+  });
+});
