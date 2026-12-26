@@ -16,6 +16,7 @@
 
 #ifdef HALOMESH_XDNA2_HAS_XRT
 #include <xrt/detail/version-slim.h>
+#include <xrt/detail/xclbin.h>
 #include <xrt/experimental/xrt_elf.h>
 #include <xrt/experimental/xrt_ext.h>
 #include <xrt/experimental/xrt_module.h>
@@ -695,18 +696,45 @@ public:
                 }
                 info.from_elf_module = false;
                 info.partition_cols = 0;
+                {
+                    std::vector<uint8_t> xb;
+                    std::string xerr;
+                    if (read_file_capped(xclbin_path, 64ull * 1024 * 1024, xb, xerr) &&
+                        xb.size() >= sizeof(axlf)) {
+                        const auto *top = reinterpret_cast<const axlf *>(xb.data());
+                        const uint64_t nsec = top->m_header.m_numSections;
+                        const uint64_t hdr_bytes =
+                            offsetof(axlf, m_sections) + nsec * sizeof(axlf_section_header);
+                        if (nsec > 0 && nsec <= 128 && hdr_bytes <= xb.size()) {
+                            for (uint64_t si = 0; si < nsec; ++si) {
+                                const auto &sec = top->m_sections[si];
+                                if (sec.m_sectionKind == AIE_PARTITION &&
+                                    sec.m_sectionSize >= sizeof(aie_partition) &&
+                                    sec.m_sectionOffset <= xb.size() - sizeof(aie_partition)) {
+                                    aie_partition part{};
+                                    std::memcpy(&part, xb.data() + sec.m_sectionOffset,
+                                                sizeof(part));
+                                    if (part.info.column_width > 0 && part.info.column_width <= 8) {
+                                        info.partition_cols = uint32_t(part.info.column_width);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 unit->kernel = xrt::kernel(unit->hw_ctx, chosen_kernel);
             }
 
             if (info.arg_count > 0 && info.arg_count <= kKernelAbiMaxArgs) {
-                try {
-                    info.arg_group_ids.assign(info.arg_count, -1);
-                    for (uint32_t i = 0; i < info.arg_count; ++i) {
-                        if (info.arg_metadata_known && !info.arg_is_buffer[i]) continue;
+                info.arg_group_ids.assign(info.arg_count, -1);
+                for (uint32_t i = 0; i < info.arg_count; ++i) {
+                    if (info.arg_metadata_known && !info.arg_is_buffer[i]) continue;
+                    try {
                         info.arg_group_ids[i] = unit->kernel.group_id(int(i));
+                    } catch (...) {
+                        info.arg_group_ids[i] = -2;
                     }
-                } catch (...) {
-                    info.arg_group_ids.clear();
                 }
             }
             const uint64_t id = next_id_++;

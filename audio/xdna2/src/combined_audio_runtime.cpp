@@ -1037,13 +1037,29 @@ hm_audio_status_t CombinedAudioBinder::open_resident_package(const std::string &
                              "combined HM_AUDIO argument metadata mismatch");
         }
     }
-    if (info.arg_group_ids.size() != 6u ||
-        !set_contains(info.arg_group_ids, 1, 1) ||
-        !set_contains(info.arg_group_ids, 3, 3) ||
-        !set_contains(info.arg_group_ids, 4, 4) ||
-        !set_contains(info.arg_group_ids, 5, 5)) {
+    const auto bank_idx = [&](uint32_t i) -> int32_t {
+        if (i >= info.arg_group_ids.size() || info.arg_group_ids[i] < 0) return -1;
+        return info.arg_group_ids[i] & 0xFFFF;
+    };
+    const bool real_xclbin_groups =
+        bank_idx(1) == 1 && bank_idx(3) == 0 && bank_idx(4) == 0 && bank_idx(5) == 0 &&
+        info.arg_group_ids[3] == info.arg_group_ids[4] &&
+        info.arg_group_ids[4] == info.arg_group_ids[5];
+    const bool arg_index_groups =
+        set_contains(info.arg_group_ids, 1, 1) &&
+        set_contains(info.arg_group_ids, 3, 3) &&
+        set_contains(info.arg_group_ids, 4, 4) &&
+        set_contains(info.arg_group_ids, 5, 5);
+    if (info.arg_group_ids.size() != 6u || (!real_xclbin_groups && !arg_index_groups)) {
+        std::string got = "[";
+        for (size_t i = 0; i < info.arg_group_ids.size(); ++i) {
+            if (i) got += ",";
+            got += std::to_string(info.arg_group_ids[i]);
+        }
+        got += "]";
         return fail_open(HM_AUDIO_ERR_NPU_UNAVAILABLE,
-                         "combined HM_AUDIO exact bank group IDs 1/3/4/5 are unproven");
+                         "combined HM_AUDIO exact bank group IDs (1/0/0/0 or 1/3/4/5) are unproven; got " +
+                             got + " meta_known=" + std::to_string(int(info.arg_metadata_known)));
     }
     if (info.partition_cols != 0 && info.partition_cols != kCombinedAudioPhysicalCols) {
         return fail_open(HM_AUDIO_ERR_NPU_UNAVAILABLE,

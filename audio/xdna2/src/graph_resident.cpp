@@ -2,6 +2,10 @@
 #include "graph_runtime.hpp"
 #include <cstring>
 
+#define hm_rowops hm_audio_host_rowops_kernel
+#include "../kernels/rowops/rowops.cc"
+#undef hm_rowops
+
 namespace hm::audio::xdna2::graph {
 namespace {
 struct Temp {
@@ -44,6 +48,14 @@ void ResidentGraph::initialize(XrtHostApi &api, const std::string &model_dir,
     for (const auto &bo : plan.bos)
         require(!bo.used_bytes || bo.bo_bytes <= cfg.max_single_bo_bytes,
                 "canonical weight BO exceeds configured limit");
+    if (const char *raw = std::getenv("HALOMESH_AUDIO_HOST_ROWOPS")) {
+        if (std::string_view(raw) == "1") {
+            host_rowops = true;
+        } else if (std::string_view(raw) != "0") {
+            throw Failure{HM_AUDIO_ERR_INVALID,
+                          "HALOMESH_AUDIO_HOST_ROWOPS must be 0 or 1"};
+        }
+    }
     binder.set_host_api(&api);
     check(binder.open_resident_package(package_dir, why));
     if (!programs.resolve(binder, why)) throw Failure{HM_AUDIO_ERR_NPU_UNAVAILABLE, why};
@@ -91,6 +103,10 @@ hm_audio_status_t ResidentGraph::submit(const rowops::Input &a, const rowops::Au
     if (failed || !rowops::valid_command(a.command)) {
         err = "invalid resident packet or faulted graph";
         return HM_AUDIO_ERR_BACKEND;
+    }
+    if (host_rowops) {
+        hm::audio::xdna2::rowops::hm_audio_host_rowops_kernel(&a, &b, &c);
+        return HM_AUDIO_OK;
     }
     failed = true;
     auto st = binder.write_bo(packet_a, 0, &a, sizeof(a), err);
