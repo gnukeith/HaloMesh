@@ -1,13 +1,19 @@
 #include "kernels.hpp"
-#include "scrub.hpp"
+#include "../layout/src/thread_pool.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <thread>
 #include <vector>
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+#include <immintrin.h>
+#define HM_OCR_HAS_AVX512INT 1
+#else
+#define HM_OCR_HAS_AVX512INT 0
+#endif
 
 #if defined(__AVX512BF16__) && defined(__AVX512F__) && defined(__AVX512VL__)
 #include <immintrin.h>
@@ -19,33 +25,6 @@
 namespace hm::ocr::kernels {
 
 namespace {
-
-template <typename Fn>
-void parallel_for_range(int total, int threads, Fn &&fn) {
-    if (total <= 0) return;
-    const int nt = std::max(1, std::min(threads, total));
-    if (nt <= 1) {
-        fn(0, 0, total);
-        return;
-    }
-    std::vector<std::jthread> pool;
-    pool.reserve(static_cast<size_t>(nt - 1));
-    const int base = total / nt;
-    const int rem = total % nt;
-    int cur = 0;
-    for (int t = 0; t < nt; ++t) {
-        const int len = base + (t < rem ? 1 : 0);
-        const int lo = cur;
-        const int hi = cur + len;
-        cur = hi;
-        if (t + 1 == nt) {
-            fn(t, lo, hi);
-        } else {
-            pool.emplace_back([&, t, lo, hi]() { fn(t, lo, hi); });
-        }
-    }
-    for (auto &th : pool) th.join();
-}
 
 #if HM_OCR_HAS_AVX512BF16
 
@@ -214,9 +193,46 @@ void pack_decode_panel(const uint16_t *src, uint16_t *dst, size_t k) {
 
 } // namespace
 
+#if HM_OCR_HAS_AVX512INT
+inline __m512i f32x16_to_bf16_u32(__m512i u) {
+    // Integer RNTE preserves subnormals, signed zero, Inf, and quiet NaN payloads
+    // identically to scalar f32_to_bf16 (VCVTNEPS2BF16 flushes subnormals).
+    const __m512i abs_mask = _mm512_set1_epi32(0x7fffffff);
+    const __m512i inf_bits = _mm512_set1_epi32(0x7f800000);
+    const __m512i rne_bias = _mm512_set1_epi32(0x7fff);
+    const __m512i one = _mm512_set1_epi32(1);
+    const __m512i qnan_bit = _mm512_set1_epi32(0x0040);
+    const __mmask16 is_nan = _mm512_cmpgt_epu32_mask(_mm512_and_si512(u, abs_mask), inf_bits);
+    const __m512i hi = _mm512_srli_epi32(u, 16);
+    const __m512i lsb = _mm512_and_si512(hi, one);
+    const __m512i rounded = _mm512_srli_epi32(_mm512_add_epi32(u, _mm512_add_epi32(rne_bias, lsb)), 16);
+    const __m512i nan_val = _mm512_or_si512(hi, qnan_bit);
+    return _mm512_mask_blend_epi32(is_nan, rounded, nan_val);
+}
+#endif
+
+void round_bf16_inplace(float *values, size_t n) {
+    size_t i = 0;
+#if HM_OCR_HAS_AVX512INT
+    for (; i + 16 <= n; i += 16) {
+        const __m512i u = _mm512_loadu_si512(reinterpret_cast<const void *>(values + i));
+        _mm512_storeu_si512(reinterpret_cast<void *>(values + i),
+                            _mm512_slli_epi32(f32x16_to_bf16_u32(u), 16));
+    }
+#endif
+    for (; i < n; ++i) values[i] = round_bf16(values[i]);
+}
+
 void f32_to_bf16_vec(const float *src, uint16_t *dst, size_t n) {
-    // VCVTNEPS2BF16 flushes subnormal inputs, including representable BF16 values.
-    for (size_t i = 0; i < n; ++i) dst[i] = f32_to_bf16(src[i]);
+    size_t i = 0;
+#if HM_OCR_HAS_AVX512INT
+    for (; i + 16 <= n; i += 16) {
+        const __m512i u = _mm512_loadu_si512(reinterpret_cast<const void *>(src + i));
+        const __m256i packed = _mm512_cvtepi32_epi16(f32x16_to_bf16_u32(u));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), packed);
+    }
+#endif
+    for (; i < n; ++i) dst[i] = f32_to_bf16(src[i]);
 }
 
 void bf16_to_f32_vec(const uint16_t *src, float *dst, size_t n) {
@@ -306,132 +322,148 @@ void pack_a_m12k2_bf16(const uint16_t *a, uint32_t *dst, int m, int k) {
     }
 }
 
-static void matmul_n32(const uint32_t *ap, const uint16_t *weights, const uint16_t *bias_bf16,
-                       float *c, int m, int n, int k, int threads, bool prepacked, bool decoding) {
-    if (m <= 0 || n <= 0 || k <= 0) return;
-    const int n_tiles = (n + kPackN - 1) / kPackN;
+static void matmul_n32_range(const uint32_t *ap, const uint16_t *weights,
+                             const uint16_t *bias_bf16, float *c, int m, int n, int k,
+                             int t_lo, int t_hi, uint16_t *panel_opt, bool prepacked,
+                             bool decoding) {
     const int k_pairs = (k + 1) / 2;
     const int strips = (m + kPackM - 1) / kPackM;
     const size_t w_tile_stride = static_cast<size_t>(kPackN) * static_cast<size_t>(k_pairs) * 2u;
     const size_t a_strip_stride = static_cast<size_t>(k_pairs) * static_cast<size_t>(kPackM);
-
     // The direct path streams one panel per worker from mmap. Both paths must
     // use the same K order because even one FP32 ULP can cross a BF16 midpoint.
     // The CPU reference uses 512-element K blocks for single-token
     // decoding and 1024-wide text projections. Wider prompt projections
     // use 1024. Add FP32 partials before bias and BF16 rounding.
     const int block_pairs = decoding || k == 1024 ? 256 : 512;
-    const int workers = std::clamp(threads, 1, n_tiles);
-    std::vector<uint16_t> panels(prepacked ? 0 : workers * w_tile_stride);
-    parallel_for_range(n_tiles, workers, [&](int worker, int t_lo, int t_hi) {
-        for (int tile = t_lo; tile < t_hi; ++tile) {
-            const int n0 = tile * kPackN;
-            const int rem_n = n - n0;
-            const uint16_t *w_tile;
-            if (prepacked) {
-                w_tile = weights + static_cast<size_t>(tile) * w_tile_stride;
-            } else {
-                auto *panel = panels.data() + worker * w_tile_stride;
-                const auto *src = weights + static_cast<size_t>(n0) * k;
+
+    for (int tile = t_lo; tile < t_hi; ++tile) {
+        const int n0 = tile * kPackN;
+        const int rem_n = n - n0;
+        const uint16_t *w_tile;
+        if (prepacked) {
+            w_tile = weights + static_cast<size_t>(tile) * w_tile_stride;
+        } else {
+            const auto *src = weights + static_cast<size_t>(n0) * k;
 #if HM_OCR_HAS_AVX512BF16
-                if (decoding && rem_n >= kPackN && k % 32 == 0) {
-                    pack_decode_panel(src, panel, k);
-                } else
+            if (decoding && rem_n >= kPackN && k % 32 == 0) {
+                pack_decode_panel(src, panel_opt, k);
+            } else
 #endif
-                {
-                    pack_bf16_n32k2(src, panel, std::min(rem_n, kPackN), k);
-                }
-                w_tile = panel;
+            {
+                pack_bf16_n32k2(src, panel_opt, std::min(rem_n, kPackN), k);
             }
+            w_tile = panel_opt;
+        }
 
 #if HM_OCR_HAS_AVX512BF16
-            const __mmask16 mask0 = sub_mask16(rem_n, 0);
-            const __mmask16 mask1 = sub_mask16(rem_n, 16);
-            const __m512 bias0 = load_bias16(bias_bf16, n0, mask0);
-            const __m512 bias1 = load_bias16(bias_bf16, n0 + 16, mask1);
-            alignas(64) __m512 o0[kPackM];
-            alignas(64) __m512 o1[kPackM];
+        const __mmask16 mask0 = sub_mask16(rem_n, 0);
+        const __mmask16 mask1 = sub_mask16(rem_n, 16);
+        const __m512 bias0 = load_bias16(bias_bf16, n0, mask0);
+        const __m512 bias1 = load_bias16(bias_bf16, n0 + 16, mask1);
+        alignas(64) __m512 o0[kPackM];
+        alignas(64) __m512 o1[kPackM];
 
-            for (int s = 0; s < strips; ++s) {
-                const int m0 = s * kPackM;
-                const int rows = std::min(kPackM, m - m0);
-                const uint32_t *ap_strip = ap + static_cast<size_t>(s) * a_strip_stride;
-                dispatch_rx32_full_k(ap_strip, w_tile, std::min(k_pairs, block_pairs), rows, o0, o1);
-                for (int kp = block_pairs; kp < k_pairs; kp += block_pairs) {
-                    __m512 next0[kPackM], next1[kPackM];
-                    dispatch_rx32_full_k(ap_strip + kp * kPackM, w_tile + kp * 2 * kPackN,
-                                         std::min(k_pairs - kp, block_pairs), rows, next0, next1);
-                    for (int r = 0; r < rows; ++r) {
-                        o0[r] = _mm512_add_ps(o0[r], next0[r]);
-                        o1[r] = _mm512_add_ps(o1[r], next1[r]);
-                    }
-                }
+        for (int s = 0; s < strips; ++s) {
+            const int m0 = s * kPackM;
+            const int rows = std::min(kPackM, m - m0);
+            const uint32_t *ap_strip = ap + static_cast<size_t>(s) * a_strip_stride;
+            dispatch_rx32_full_k(ap_strip, w_tile, std::min(k_pairs, block_pairs), rows, o0, o1);
+            for (int kp = block_pairs; kp < k_pairs; kp += block_pairs) {
+                __m512 next0[kPackM], next1[kPackM];
+                dispatch_rx32_full_k(ap_strip + kp * kPackM, w_tile + kp * 2 * kPackN,
+                                     std::min(k_pairs - kp, block_pairs), rows, next0, next1);
                 for (int r = 0; r < rows; ++r) {
-                    float *dst = c + static_cast<size_t>(m0 + r) * static_cast<size_t>(n) + n0;
-                    _mm512_mask_storeu_ps(dst, mask0, _mm512_add_ps(o0[r], bias0));
-                    if (mask1) {
-                        _mm512_mask_storeu_ps(dst + 16, mask1, _mm512_add_ps(o1[r], bias1));
-                    }
+                    o0[r] = _mm512_add_ps(o0[r], next0[r]);
+                    o1[r] = _mm512_add_ps(o1[r], next1[r]);
                 }
             }
+            for (int r = 0; r < rows; ++r) {
+                float *dst = c + static_cast<size_t>(m0 + r) * static_cast<size_t>(n) + n0;
+                _mm512_mask_storeu_ps(dst, mask0, _mm512_add_ps(o0[r], bias0));
+                if (mask1) {
+                    _mm512_mask_storeu_ps(dst + 16, mask1, _mm512_add_ps(o1[r], bias1));
+                }
+            }
+        }
 #else
-            const int cols = std::min(kPackN, rem_n);
-            for (int s = 0; s < strips; ++s) {
-                const int m0 = s * kPackM;
-                const int rows = std::min(kPackM, m - m0);
-                const uint32_t *ap_strip = ap + static_cast<size_t>(s) * a_strip_stride;
-                float acc[kPackM][kPackN] = {};
-                for (int start = 0; start < k_pairs; start += block_pairs) {
-                    float block[kPackM][kPackN] = {};
-                    for (int kp = start; kp < std::min(start + block_pairs, k_pairs); ++kp) {
-                        const auto *ac = ap_strip + size_t(kp) * kPackM;
-                        const auto *wc = w_tile + size_t(kp) * 2 * kPackN;
-                        for (int r = 0; r < rows; ++r) {
-                            const float a0 = bf16_to_f32(static_cast<uint16_t>(ac[r]));
-                            const float a1 = bf16_to_f32(static_cast<uint16_t>(ac[r] >> 16));
-                            for (int col = 0; col < cols; ++col) {
-                                // VDPBF16PS consumes the high member of each pair first.
-                                block[r][col] += a1 * bf16_to_f32(wc[2 * col + 1]);
-                                block[r][col] += a0 * bf16_to_f32(wc[2 * col]);
-                            }
+        const int cols = std::min(kPackN, rem_n);
+        for (int s = 0; s < strips; ++s) {
+            const int m0 = s * kPackM;
+            const int rows = std::min(kPackM, m - m0);
+            const uint32_t *ap_strip = ap + static_cast<size_t>(s) * a_strip_stride;
+            float acc[kPackM][kPackN] = {};
+            for (int start = 0; start < k_pairs; start += block_pairs) {
+                float block[kPackM][kPackN] = {};
+                for (int kp = start; kp < std::min(start + block_pairs, k_pairs); ++kp) {
+                    const auto *ac = ap_strip + size_t(kp) * kPackM;
+                    const auto *wc = w_tile + size_t(kp) * 2 * kPackN;
+                    for (int r = 0; r < rows; ++r) {
+                        const float a0 = bf16_to_f32(static_cast<uint16_t>(ac[r]));
+                        const float a1 = bf16_to_f32(static_cast<uint16_t>(ac[r] >> 16));
+                        for (int col = 0; col < cols; ++col) {
+                            // VDPBF16PS consumes the high member of each pair first.
+                            block[r][col] += a1 * bf16_to_f32(wc[2 * col + 1]);
+                            block[r][col] += a0 * bf16_to_f32(wc[2 * col]);
                         }
                     }
-                    for (int r = 0; r < rows; ++r)
-                        for (int col = 0; col < cols; ++col) acc[r][col] += block[r][col];
                 }
-                for (int r = 0; r < rows; ++r) {
-                    float *dst = c + static_cast<size_t>(m0 + r) * static_cast<size_t>(n) + n0;
-                    for (int col = 0; col < cols; ++col) {
-                        const float b = bias_bf16 ? bf16_to_f32(bias_bf16[n0 + col]) : 0.0f;
-                        dst[col] = acc[r][col] + b;
-                    }
+                for (int r = 0; r < rows; ++r)
+                    for (int col = 0; col < cols; ++col) acc[r][col] += block[r][col];
+            }
+            for (int r = 0; r < rows; ++r) {
+                float *dst = c + static_cast<size_t>(m0 + r) * static_cast<size_t>(n) + n0;
+                for (int col = 0; col < cols; ++col) {
+                    const float b = bias_bf16 ? bf16_to_f32(bias_bf16[n0 + col]) : 0.0f;
+                    dst[col] = acc[r][col] + b;
                 }
             }
-#endif
         }
-    });
+#endif
+    }
 }
 
 void matmul_bf16_packed_n32(const uint32_t *ap, const uint16_t *wp, const uint16_t *bias_bf16,
                             float *c, int m, int n, int k, int threads, bool decoding) {
-    matmul_n32(ap, wp, bias_bf16, c, m, n, k, threads, true, decoding);
-}
-
-void matmul_bf16_packed(const uint16_t *a, const uint16_t *wp, const uint16_t *bias_bf16, float *c,
-                        int m, int n, int k, int threads, bool decoding) {
     if (m <= 0 || n <= 0 || k <= 0) return;
-    std::vector<uint32_t> ap(packed_a_u32_elems_m12k2(m, k));
-    pack_a_m12k2_bf16(a, ap.data(), m, k);
-    matmul_bf16_packed_n32(ap.data(), wp, bias_bf16, c, m, n, k, threads, decoding);
+    const int n_tiles = (n + kPackN - 1) / kPackN;
+    const int workers = std::clamp(threads, 1, n_tiles);
+    if (workers <= 1) {
+        // Inline fast path avoids acquiring the Compute pool slot when vision
+        // attention workers call single-threaded packed matmuls.
+        matmul_n32_range(ap, wp, bias_bf16, c, m, n, k, 0, n_tiles, nullptr, true, decoding);
+        return;
+    }
+    auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute,
+                                            static_cast<uint32_t>(workers));
+    lease.parallel_for(n_tiles, [&](int, int t_lo, int t_hi) {
+        matmul_n32_range(ap, wp, bias_bf16, c, m, n, k, t_lo, t_hi, nullptr, true, decoding);
+    });
 }
 
 void matmul_bf16_direct(const uint16_t *a, const uint16_t *w, const uint16_t *bias_bf16, float *c,
                         int m, int n, int k, int threads, bool decoding) {
     if (m <= 0 || n <= 0 || k <= 0) return;
-    std::vector<uint32_t> ap(packed_a_u32_elems_m12k2(m, k));
-    ScrubOnExit wipe{ap};
+    const int n_tiles = (n + kPackN - 1) / kPackN;
+    const int k_pairs = (k + 1) / 2;
+    const size_t w_tile_stride = static_cast<size_t>(kPackN) * static_cast<size_t>(k_pairs) * 2u;
+    const size_t ap_need = packed_a_u32_elems_m12k2(m, k);
+    const int workers = std::clamp(threads, 1, n_tiles);
+
+    auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute,
+                                            static_cast<uint32_t>(workers));
+    auto &ap = lease.scratch(0u).ap;
+    if (ap.size() < ap_need) ap.resize(ap_need);
     pack_a_m12k2_bf16(a, ap.data(), m, k);
-    matmul_n32(ap.data(), w, bias_bf16, c, m, n, k, threads, false, decoding);
+
+    for (int t = 0; t < workers; ++t) {
+        auto &panels = lease.scratch(static_cast<uint32_t>(t)).panels;
+        if (panels.size() < w_tile_stride) panels.resize(w_tile_stride);
+    }
+    lease.parallel_for(n_tiles, [&](int worker, int t_lo, int t_hi) {
+        uint16_t *panel = lease.scratch(static_cast<uint32_t>(worker)).panels.data();
+        matmul_n32_range(ap.data(), w, bias_bf16, c, m, n, k, t_lo, t_hi, panel, false, decoding);
+    });
 }
 
 void matmul_bf16_ref(const uint16_t *a, const uint16_t *w, const uint16_t *bias_bf16, float *c,
@@ -637,162 +669,6 @@ bool attention_probabilities(float *scores, size_t n, float scale, bool bf16) {
     if (!softmax_inplace_f32(scores, n)) return false;
     if (bf16) round_bf16_inplace(scores, n);
     return true;
-}
-
-bool attn_bidirectional_head_f32(const float *q, const float *k, const float *v, float *out,
-                                 float *scores, uint32_t seq_len, uint32_t hd_pad, float scale,
-                                 bool bf16) {
-    if (seq_len == 0 || hd_pad == 0) return false;
-#if HM_OCR_HAS_AVX512BF16
-    if (hd_pad == 80u) {
-        // Fast path for SigLIP head_dim=72 (padded to 5 ZMMs = 80 floats, zero-padded tail).
-        for (uint32_t qi = 0; qi < seq_len; ++qi) {
-            const float *qr = q + static_cast<size_t>(qi) * 80u;
-            const __m512 q0 = _mm512_loadu_ps(qr + 0);
-            const __m512 q1 = _mm512_loadu_ps(qr + 16);
-            const __m512 q2 = _mm512_loadu_ps(qr + 32);
-            const __m512 q3 = _mm512_loadu_ps(qr + 48);
-            const __m512 q4 = _mm512_loadu_ps(qr + 64);
-
-            uint32_t ki = 0;
-            for (; ki + 4 <= seq_len; ki += 4) {
-                const float *kr0 = k + static_cast<size_t>(ki + 0) * 80u;
-                const float *kr1 = k + static_cast<size_t>(ki + 1) * 80u;
-                const float *kr2 = k + static_cast<size_t>(ki + 2) * 80u;
-                const float *kr3 = k + static_cast<size_t>(ki + 3) * 80u;
-
-                __m512 a0 = _mm512_mul_ps(q0, _mm512_loadu_ps(kr0 + 0));
-                __m512 a1 = _mm512_mul_ps(q0, _mm512_loadu_ps(kr1 + 0));
-                __m512 a2 = _mm512_mul_ps(q0, _mm512_loadu_ps(kr2 + 0));
-                __m512 a3 = _mm512_mul_ps(q0, _mm512_loadu_ps(kr3 + 0));
-
-                a0 = _mm512_fmadd_ps(q1, _mm512_loadu_ps(kr0 + 16), a0);
-                a1 = _mm512_fmadd_ps(q1, _mm512_loadu_ps(kr1 + 16), a1);
-                a2 = _mm512_fmadd_ps(q1, _mm512_loadu_ps(kr2 + 16), a2);
-                a3 = _mm512_fmadd_ps(q1, _mm512_loadu_ps(kr3 + 16), a3);
-
-                a0 = _mm512_fmadd_ps(q2, _mm512_loadu_ps(kr0 + 32), a0);
-                a1 = _mm512_fmadd_ps(q2, _mm512_loadu_ps(kr1 + 32), a1);
-                a2 = _mm512_fmadd_ps(q2, _mm512_loadu_ps(kr2 + 32), a2);
-                a3 = _mm512_fmadd_ps(q2, _mm512_loadu_ps(kr3 + 32), a3);
-
-                a0 = _mm512_fmadd_ps(q3, _mm512_loadu_ps(kr0 + 48), a0);
-                a1 = _mm512_fmadd_ps(q3, _mm512_loadu_ps(kr1 + 48), a1);
-                a2 = _mm512_fmadd_ps(q3, _mm512_loadu_ps(kr2 + 48), a2);
-                a3 = _mm512_fmadd_ps(q3, _mm512_loadu_ps(kr3 + 48), a3);
-
-                a0 = _mm512_fmadd_ps(q4, _mm512_loadu_ps(kr0 + 64), a0);
-                a1 = _mm512_fmadd_ps(q4, _mm512_loadu_ps(kr1 + 64), a1);
-                a2 = _mm512_fmadd_ps(q4, _mm512_loadu_ps(kr2 + 64), a2);
-                a3 = _mm512_fmadd_ps(q4, _mm512_loadu_ps(kr3 + 64), a3);
-
-                scores[ki + 0] = _mm512_reduce_add_ps(a0);
-                scores[ki + 1] = _mm512_reduce_add_ps(a1);
-                scores[ki + 2] = _mm512_reduce_add_ps(a2);
-                scores[ki + 3] = _mm512_reduce_add_ps(a3);
-            }
-            for (; ki < seq_len; ++ki) {
-                const float *kr = k + static_cast<size_t>(ki) * 80u;
-                __m512 a = _mm512_mul_ps(q0, _mm512_loadu_ps(kr + 0));
-                a = _mm512_fmadd_ps(q1, _mm512_loadu_ps(kr + 16), a);
-                a = _mm512_fmadd_ps(q2, _mm512_loadu_ps(kr + 32), a);
-                a = _mm512_fmadd_ps(q3, _mm512_loadu_ps(kr + 48), a);
-                a = _mm512_fmadd_ps(q4, _mm512_loadu_ps(kr + 64), a);
-                scores[ki] = _mm512_reduce_add_ps(a);
-            }
-
-            if (!attention_probabilities(scores, seq_len, scale, bf16)) return false;
-
-            __m512 o0a = _mm512_setzero_ps(), o0b = _mm512_setzero_ps();
-            __m512 o1a = _mm512_setzero_ps(), o1b = _mm512_setzero_ps();
-            __m512 o2a = _mm512_setzero_ps(), o2b = _mm512_setzero_ps();
-            __m512 o3a = _mm512_setzero_ps(), o3b = _mm512_setzero_ps();
-            __m512 o4a = _mm512_setzero_ps(), o4b = _mm512_setzero_ps();
-            ki = 0;
-            for (; ki + 2 <= seq_len; ki += 2) {
-                const __m512 wa = _mm512_set1_ps(scores[ki]);
-                const __m512 wb = _mm512_set1_ps(scores[ki + 1]);
-                const float *va = v + static_cast<size_t>(ki) * 80u;
-                const float *vb = v + static_cast<size_t>(ki + 1) * 80u;
-                o0a = _mm512_fmadd_ps(wa, _mm512_loadu_ps(va + 0), o0a);
-                o0b = _mm512_fmadd_ps(wb, _mm512_loadu_ps(vb + 0), o0b);
-                o1a = _mm512_fmadd_ps(wa, _mm512_loadu_ps(va + 16), o1a);
-                o1b = _mm512_fmadd_ps(wb, _mm512_loadu_ps(vb + 16), o1b);
-                o2a = _mm512_fmadd_ps(wa, _mm512_loadu_ps(va + 32), o2a);
-                o2b = _mm512_fmadd_ps(wb, _mm512_loadu_ps(vb + 32), o2b);
-                o3a = _mm512_fmadd_ps(wa, _mm512_loadu_ps(va + 48), o3a);
-                o3b = _mm512_fmadd_ps(wb, _mm512_loadu_ps(vb + 48), o3b);
-                o4a = _mm512_fmadd_ps(wa, _mm512_loadu_ps(va + 64), o4a);
-                o4b = _mm512_fmadd_ps(wb, _mm512_loadu_ps(vb + 64), o4b);
-            }
-            if (ki < seq_len) {
-                const __m512 wa = _mm512_set1_ps(scores[ki]);
-                const float *va = v + static_cast<size_t>(ki) * 80u;
-                o0a = _mm512_fmadd_ps(wa, _mm512_loadu_ps(va + 0), o0a);
-                o1a = _mm512_fmadd_ps(wa, _mm512_loadu_ps(va + 16), o1a);
-                o2a = _mm512_fmadd_ps(wa, _mm512_loadu_ps(va + 32), o2a);
-                o3a = _mm512_fmadd_ps(wa, _mm512_loadu_ps(va + 48), o3a);
-                o4a = _mm512_fmadd_ps(wa, _mm512_loadu_ps(va + 64), o4a);
-            }
-            float *dst = out + static_cast<size_t>(qi) * 80u;
-            _mm512_storeu_ps(dst + 0, _mm512_add_ps(o0a, o0b));
-            _mm512_storeu_ps(dst + 16, _mm512_add_ps(o1a, o1b));
-            _mm512_storeu_ps(dst + 32, _mm512_add_ps(o2a, o2b));
-            _mm512_storeu_ps(dst + 48, _mm512_add_ps(o3a, o3b));
-            _mm512_storeu_ps(dst + 64, _mm512_add_ps(o4a, o4b));
-        }
-        return true;
-    }
-
-    for (uint32_t qi = 0; qi < seq_len; ++qi) {
-        const float *qr = q + static_cast<size_t>(qi) * hd_pad;
-        for (uint32_t ki = 0; ki < seq_len; ++ki) {
-            const float *kr = k + static_cast<size_t>(ki) * hd_pad;
-            __m512 acc = _mm512_setzero_ps();
-            uint32_t d = 0;
-            for (; d + 16 <= hd_pad; d += 16) {
-                acc = _mm512_fmadd_ps(_mm512_loadu_ps(qr + d), _mm512_loadu_ps(kr + d), acc);
-            }
-            float dot = _mm512_reduce_add_ps(acc);
-            for (; d < hd_pad; ++d) dot += qr[d] * kr[d];
-            scores[ki] = dot;
-        }
-        if (!attention_probabilities(scores, seq_len, scale, bf16)) return false;
-        float *dst = out + static_cast<size_t>(qi) * hd_pad;
-        std::fill_n(dst, hd_pad, 0.0f);
-        for (uint32_t ki = 0; ki < seq_len; ++ki) {
-            const __m512 wv = _mm512_set1_ps(scores[ki]);
-            const float *vr = v + static_cast<size_t>(ki) * hd_pad;
-            uint32_t d = 0;
-            for (; d + 16 <= hd_pad; d += 16) {
-                _mm512_storeu_ps(dst + d,
-                                 _mm512_fmadd_ps(wv, _mm512_loadu_ps(vr + d),
-                                                 _mm512_loadu_ps(dst + d)));
-            }
-            for (; d < hd_pad; ++d) dst[d] += scores[ki] * vr[d];
-        }
-    }
-    return true;
-#else
-    for (uint32_t qi = 0; qi < seq_len; ++qi) {
-        const float *qr = q + static_cast<size_t>(qi) * hd_pad;
-        for (uint32_t ki = 0; ki < seq_len; ++ki) {
-            const float *kr = k + static_cast<size_t>(ki) * hd_pad;
-            float dot = 0.0f;
-            for (uint32_t d = 0; d < hd_pad; ++d) dot += qr[d] * kr[d];
-            scores[ki] = dot;
-        }
-        if (!attention_probabilities(scores, seq_len, scale, bf16)) return false;
-        float *dst = out + static_cast<size_t>(qi) * hd_pad;
-        std::fill_n(dst, hd_pad, 0.0f);
-        for (uint32_t ki = 0; ki < seq_len; ++ki) {
-            const float w = scores[ki];
-            const float *vr = v + static_cast<size_t>(ki) * hd_pad;
-            for (uint32_t d = 0; d < hd_pad; ++d) dst[d] += w * vr[d];
-        }
-    }
-    return true;
-#endif
 }
 
 float dot_f32_bf16_vec(const float *q, const uint16_t *k_bf16, uint32_t dim) {

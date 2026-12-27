@@ -279,14 +279,20 @@ void test_linear_shapes() {
                 auto x = make_values(m * k, static_cast<uint32_t>(400 + case_id), cancel);
                 auto w = make_values(n * k, static_cast<uint32_t>(500 + case_id), cancel);
                 auto bias = make_values(n, static_cast<uint32_t>(600 + case_id), cancel);
+                std::vector<float> w_packed(n * k);
+                hm::layout::ops::pack_linear_weight_f32(w.data(), w_packed.data(), k, n);
                 for (int bias_mode = 0; bias_mode < 2; ++bias_mode) {
                     std::vector<float> y(m * n, -999.0f);
+                    std::vector<float> yp(m * n, -888.0f);
                     hm::layout::ops::linear_f32(pool, x.data(), w.data(),
                                                 bias_mode ? bias.data() : nullptr, y.data(), m,
                                                 k, n, Act::None);
+                    hm::layout::ops::linear_f32(pool, x.data(), w.data(),
+                                                bias_mode ? bias.data() : nullptr, yp.data(), m,
+                                                k, n, Act::None, w_packed.data());
                     std::vector<uint32_t> ref_bits;
                     ref_linear(x, w, bias, bias_mode != 0, m, k, n, ref_bits);
-                    if (!same_bits_as_u32(y, ref_bits)) {
+                    if (!same_bits_as_u32(y, ref_bits) || !same_bits(y, yp)) {
                         std::fprintf(stderr, "linear mismatch m=%zu n=%zu k=%zu bias=%d at %zu\n",
                                      m, n, k, bias_mode, first_mismatch(y, ref_bits));
                         CHECK(false);
@@ -345,13 +351,16 @@ void test_thread_determinism() {
     auto x = make_values(ci * h * w, 1111, true);
     auto wt = make_values(co * ci * 3 * 3, 2222, true);
     auto bias = make_values(co, 3333, true);
-    std::vector<float> y1(co * h * w, -1.0f), y2(co * h * w, -2.0f);
-    ExecPool pool1(1), pool2(4);
+    std::vector<float> y1(co * h * w, -1.0f), y4(co * h * w, -2.0f), y16(co * h * w, -3.0f);
+    ExecPool pool1(1), pool4(4), pool16(16);
     hm::layout::ops::conv2d_f32(pool1, x.data(), ci, h, w, wt.data(), bias.data(), co, 3, 3, 1, 1,
                                 1, nullptr, Act::None, y1.data());
-    hm::layout::ops::conv2d_f32(pool2, x.data(), ci, h, w, wt.data(), bias.data(), co, 3, 3, 1, 1,
-                                1, nullptr, Act::None, y2.data());
-    CHECK(same_bits(y1, y2));
+    hm::layout::ops::conv2d_f32(pool4, x.data(), ci, h, w, wt.data(), bias.data(), co, 3, 3, 1, 1,
+                                1, nullptr, Act::None, y4.data());
+    hm::layout::ops::conv2d_f32(pool16, x.data(), ci, h, w, wt.data(), bias.data(), co, 3, 3, 1, 1,
+                                1, nullptr, Act::None, y16.data());
+    CHECK(same_bits(y1, y4));
+    CHECK(same_bits(y1, y16));
 }
 
 } // namespace

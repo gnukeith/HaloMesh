@@ -30,10 +30,12 @@ int main() {
         for (int rows : {1, 3, 5, 8, 12, 13}) {
             std::vector<uint16_t> a(rows * width);
             for (auto &x : a) x = sample();
+            std::vector<uint32_t> ap(packed_a_u32_elems_m12k2(rows, width));
+            pack_a_m12k2_bf16(a.data(), ap.data(), rows, width);
             std::vector<float> direct(rows * n), expected(rows * n);
-            matmul_bf16_packed(a.data(), packed.data(), bias.data(), expected.data(), rows, n,
-                               width, 1, true);
-            for (int threads : {1, 4}) {
+            matmul_bf16_packed_n32(ap.data(), packed.data(), bias.data(), expected.data(), rows, n,
+                                   width, 1, true);
+            for (int threads : {1, 4, 16}) {
                 matmul_bf16_direct(a.data(), w.data(), bias.data(), direct.data(), rows, n, width,
                                    threads, true);
                 HM_CHECK(std::memcmp(direct.data(), expected.data(), direct.size() * sizeof(float)) == 0);

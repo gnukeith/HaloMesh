@@ -55,6 +55,8 @@ struct CropBatchDecodeRow {
     int32_t first_token = -1;
     int32_t rope_delta = 0;
     uint32_t max_new_tokens = 0u;
+    hm_ocr_task_t task = HM_OCR_TASK_OCR;
+    bool disable_spec = false;
 };
 
 struct CropBatchDecodeResult {
@@ -62,6 +64,8 @@ struct CropBatchDecodeResult {
     bool hit_eos = false;
     bool hit_max_tokens = false;
     uint32_t forward_steps = 0u;
+    uint32_t spec_proposed = 0u;
+    uint32_t spec_accepted = 0u;
     double decode_ms = 0.0;
 };
 
@@ -85,7 +89,10 @@ hm_ocr_status_t batch_decode_greedy_exact(const RecognitionModel &model,
                                           int threads, const std::atomic<bool> *cancel_flag,
                                           std::chrono::steady_clock::time_point deadline,
                                           CropBatchDecodeResult *out_rows,
-                                          CropBatchDecodeStats &stats, std::string &err);
+                                          CropBatchDecodeStats &stats, std::string &err,
+                                          bool enable_speculative = false,
+                                          uint32_t draft_k = 0u,
+                                          const std::vector<int32_t> *owner_history = nullptr);
 
 // Request-level view owned by the OCR engine call site.
 struct CropBatchEngineView {
@@ -99,6 +106,9 @@ struct CropBatchEngineView {
     uint32_t worker_slots = 1u; // parallel per-crop vision/prefill slots within a plan group
     uint32_t threads_per_worker = 1u;
     float dram_cap_gbps = 0.0f;
+    bool enable_speculative = false;
+    uint32_t speculative_draft_k = HM_OCR_DEFAULT_SPEC_DRAFT_K;
+    const std::vector<int32_t> *owner_history = nullptr;
 };
 
 struct CropBatchResultItem {

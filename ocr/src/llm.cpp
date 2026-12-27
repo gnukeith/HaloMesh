@@ -189,6 +189,40 @@ void LlmWorkspace::ensure_capacity(uint32_t max_batch, uint32_t max_seq, const M
     }
 }
 
+void MropeTable::build(uint32_t num_tokens, uint32_t hd,
+                       const std::array<uint32_t, 3> &mrope_section, double theta,
+                       const int32_t *pos_t, const int32_t *pos_h, const int32_t *pos_w,
+                       bool bf16) {
+    const uint32_t half_dim = hd / 2u;
+    const uint32_t sec0 = mrope_section[0];
+    const uint32_t sec01 = sec0 + mrope_section[1];
+    if (head_dim != hd || rope_theta != theta || inv_freq.size() != half_dim) {
+        head_dim = hd;
+        rope_theta = theta;
+        inv_freq.resize(half_dim);
+        for (uint32_t k = 0; k < half_dim; ++k) {
+            inv_freq[k] = 1.0f / std::pow(static_cast<float>(theta), float(2u * k) / hd);
+        }
+    }
+    const size_t need = static_cast<size_t>(num_tokens) * half_dim;
+    if (cos_tbl.size() < need) cos_tbl.resize(need);
+    if (sin_tbl.size() < need) sin_tbl.resize(need);
+    for (uint32_t s = 0; s < num_tokens; ++s) {
+        const size_t off = static_cast<size_t>(s) * half_dim;
+        for (uint32_t k = 0; k < half_dim; ++k) {
+            const int32_t coord = (k < sec0) ? pos_t[s] : ((k < sec01) ? pos_h[s] : pos_w[s]);
+            const float angle = static_cast<float>(coord) * inv_freq[k];
+            cos_tbl[off + k] = bf16 ? round_bf16(std::cos(angle)) : std::cos(angle);
+            sin_tbl[off + k] = bf16 ? round_bf16(std::sin(angle)) : std::sin(angle);
+        }
+    }
+}
+
+void MropeTable::scrub() {
+    scrub_vec(cos_tbl);
+    scrub_vec(sin_tbl);
+}
+
 void LlmWorkspace::scrub() {
     scrub_vec(hidden);
     scrub_vec(norm_f32);
@@ -203,6 +237,7 @@ void LlmWorkspace::scrub() {
     scrub_vec(final_norm);
     scrub_vec(act_bf16);
     scrub_vec(ap_buf);
+    mrope.scrub();
 }
 
 hm_ocr_status_t build_mrope_positions(const std::vector<int32_t> &prompt_ids,
@@ -264,29 +299,13 @@ hm_ocr_status_t build_mrope_positions(const std::vector<int32_t> &prompt_ids,
     return HM_OCR_OK;
 }
 
-void apply_mrope_3d_inplace(float *qk, uint32_t num_tokens, uint32_t num_heads, uint32_t head_dim,
-                            const std::array<uint32_t, 3> &mrope_section, double rope_theta,
-                            const int32_t *pos_t, const int32_t *pos_h, const int32_t *pos_w,
-                            bool bf16) {
+void apply_mrope_3d_with_table(float *qk, uint32_t num_tokens, uint32_t num_heads,
+                               uint32_t head_dim, const MropeTable &table, bool bf16) {
     const uint32_t half_dim = head_dim / 2u;
-    const uint32_t sec0 = mrope_section[0];
-    const uint32_t sec01 = sec0 + mrope_section[1];
     const uint32_t total_dim = num_heads * head_dim;
-
-    std::vector<float> inv_freq(half_dim);
-    for (uint32_t k = 0; k < half_dim; ++k) {
-        inv_freq[k] = 1.0f / std::pow(static_cast<float>(rope_theta), float(2u * k) / head_dim);
-    }
-
-    std::vector<float> cos_v(half_dim);
-    std::vector<float> sin_v(half_dim);
     for (uint32_t s = 0; s < num_tokens; ++s) {
-        for (uint32_t k = 0; k < half_dim; ++k) {
-            const int32_t coord = (k < sec0) ? pos_t[s] : ((k < sec01) ? pos_h[s] : pos_w[s]);
-            const float angle = static_cast<float>(coord) * inv_freq[k];
-            cos_v[k] = bf16 ? round_bf16(std::cos(angle)) : std::cos(angle);
-            sin_v[k] = bf16 ? round_bf16(std::sin(angle)) : std::sin(angle);
-        }
+        const float *cos_v = table.cos_tbl.data() + static_cast<size_t>(s) * half_dim;
+        const float *sin_v = table.sin_tbl.data() + static_cast<size_t>(s) * half_dim;
         float *row = qk + static_cast<size_t>(s) * total_dim;
         for (uint32_t h = 0; h < num_heads; ++h) {
             float *v = row + static_cast<size_t>(h) * head_dim;
@@ -303,6 +322,15 @@ void apply_mrope_3d_inplace(float *qk, uint32_t num_tokens, uint32_t num_heads, 
             }
         }
     }
+}
+
+void apply_mrope_3d_inplace(float *qk, uint32_t num_tokens, uint32_t num_heads, uint32_t head_dim,
+                            const std::array<uint32_t, 3> &mrope_section, double rope_theta,
+                            const int32_t *pos_t, const int32_t *pos_h, const int32_t *pos_w,
+                            bool bf16) {
+    MropeTable table;
+    table.build(num_tokens, head_dim, mrope_section, rope_theta, pos_t, pos_h, pos_w, bf16);
+    apply_mrope_3d_with_table(qk, num_tokens, num_heads, head_dim, table, bf16);
 }
 
 hm_ocr_status_t gather_input_embeddings(const RecognitionModel &model, const int32_t *token_ids,
@@ -380,6 +408,7 @@ hm_ocr_status_t run_llm_forward(const RecognitionModel &model, const PackedLlmWe
     const bool use_packed = packed && packed->enabled;
 
     ws.ensure_capacity(B, start_pos + B, c, use_packed);
+    ws.mrope.build(B, HD, c.mrope_section, c.rope_theta, pos_t, pos_h, pos_w, true);
     std::memcpy(ws.hidden.data(), input_embeds, static_cast<size_t>(B) * H * sizeof(float));
 
     for (uint32_t li = 0; li < c.num_hidden_layers; ++li) {
@@ -413,10 +442,8 @@ hm_ocr_status_t run_llm_forward(const RecognitionModel &model, const PackedLlmWe
                            static_cast<int>(KV_DIM), static_cast<int>(H), threads, decoding);
 
         // ERNIE uses BF16 cos/sin, products and sums in multimodal RoPE.
-        apply_mrope_3d_inplace(ws.q_buf.data(), B, NH, HD, c.mrope_section, c.rope_theta, pos_t,
-                               pos_h, pos_w, true);
-        apply_mrope_3d_inplace(ws.k_buf.data(), B, NKV, HD, c.mrope_section, c.rope_theta, pos_t,
-                               pos_h, pos_w, true);
+        apply_mrope_3d_with_table(ws.q_buf.data(), B, NH, HD, ws.mrope, true);
+        apply_mrope_3d_with_table(ws.k_buf.data(), B, NKV, HD, ws.mrope, true);
 
         // 3. Commit K and V into BF16 KV cache BEFORE attention so M=1 and M=K+1 attend over
         //    identical BF16-rounded K/V entries (guaranteeing 0-ULP speculative parity).

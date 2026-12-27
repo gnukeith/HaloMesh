@@ -129,6 +129,10 @@ void run_conv_bn(const ops::ExecPool &pool,
     }
 }
 
+inline const float *packed_ptr(const LinearWeights &l) noexcept {
+    return l.packed_weight.empty() ? nullptr : l.packed_weight.data();
+}
+
 void run_mlp_head(const ops::ExecPool &pool,
                   const MlpHeadWeights &mlp,
                   const float *x,
@@ -141,7 +145,7 @@ void run_mlp_head(const ops::ExecPool &pool,
         const ops::Act act = (i + 1u < mlp.layers.size()) ? ops::Act::ReLU : ops::Act::None;
         nxt.resize(rows * l.out_features);
         ops::linear_f32(pool, cur.data(), l.weight, l.bias, nxt.data(),
-                        rows, l.in_features, l.out_features, act);
+                        rows, l.in_features, l.out_features, act, packed_ptr(l));
         cur.swap(nxt);
     }
     out.swap(cur);
@@ -179,8 +183,10 @@ void run_global_pointer(const ops::ExecPool &pool,
     const size_t hd = gp.q_proj.out_features;
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
     std::vector<float> q(n * hd), k(n * hd);
-    ops::linear_f32(pool, x, gp.q_proj.weight, gp.q_proj.bias, q.data(), n, d, hd);
-    ops::linear_f32(pool, x, gp.k_proj.weight, gp.k_proj.bias, k.data(), n, d, hd);
+    ops::linear_f32(pool, x, gp.q_proj.weight, gp.q_proj.bias, q.data(), n, d, hd,
+                    ops::Act::None, packed_ptr(gp.q_proj));
+    ops::linear_f32(pool, x, gp.k_proj.weight, gp.k_proj.bias, k.data(), n, d, hd,
+                    ops::Act::None, packed_ptr(gp.k_proj));
 
     std::vector<float> raw(n * n);
     for (size_t i = 0; i < n; ++i) {
@@ -252,6 +258,24 @@ void run_s2r_fusion(const std::vector<float> &rel_raw,
 void PPDocLayoutV4Model::close() noexcept {
     st_.close();
     loaded_ = false;
+    auto clear_linear = [](LinearWeights &lw) {
+        lw.packed_weight.clear();
+        lw.packed_weight.shrink_to_fit();
+    };
+    auto clear_mlp = [&](MlpHeadWeights &mlp) {
+        for (auto &l : mlp.layers) clear_linear(l);
+    };
+    clear_linear(enc_output_linear_);
+    clear_linear(enc_score_head_);
+    clear_mlp(enc_bbox_head_);
+    clear_mlp(query_pos_head_);
+    clear_linear(dec_class_embed_last_);
+    clear_linear(rel_order_proj_last_);
+    clear_linear(rel_global_pointer_.q_proj);
+    clear_linear(rel_global_pointer_.k_proj);
+    clear_linear(succ_order_proj_last_);
+    clear_linear(succ_global_pointer_.q_proj);
+    clear_linear(succ_global_pointer_.k_proj);
     stages_.clear();
     enc_in_proj_.clear();
     aifi_.clear();
@@ -272,7 +296,8 @@ void PPDocLayoutV4Model::close() noexcept {
 
 hm_ocr_status_t PPDocLayoutV4Model::load(std::string_view model_dir,
                                          bool check_f32_finite,
-                                         std::string &err) {
+                                         std::string &err,
+                                         bool prepack_linear) {
     close();
 
     hm_ocr_status_t st = load_model_config(model_dir, cfg_, err);
@@ -337,9 +362,16 @@ hm_ocr_status_t PPDocLayoutV4Model::load(std::string_view model_dir,
                            LinearWeights &out, bool is_dead = false) -> hm_ocr_status_t {
         out.in_features = in_f;
         out.out_features = out_f;
+        out.packed_weight.clear();
         hm_ocr_status_t r;
         if ((r = req_f32(prefix + ".weight", {out_f, in_f}, out.weight, is_dead)) != HM_OCR_OK) return r;
         if ((r = req_f32(prefix + ".bias", {out_f}, out.bias, is_dead)) != HM_OCR_OK) return r;
+        // Skip dead aux layers and the narrow 256->10 box head (which uses box_dot on raw weights).
+        const bool uses_box_dot = (out_f == 10u && in_f == 256u && out.bias != nullptr);
+        if (prepack_linear && !is_dead && !uses_box_dot && in_f > 0u && out_f > 0u) {
+            out.packed_weight.resize(static_cast<size_t>(out_f) * in_f);
+            ops::pack_linear_weight_f32(out.weight, out.packed_weight.data(), in_f, out_f);
+        }
         return HM_OCR_OK;
     };
 
@@ -904,14 +936,18 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
                                     layer.self_attn.k_proj.weight, layer.self_attn.k_proj.bias,
                                     layer.self_attn.v_proj.weight, layer.self_attn.v_proj.bias,
                                     layer.self_attn.out_proj.weight, layer.self_attn.out_proj.bias,
-                                    attn_out.data(), true);
+                                    attn_out.data(), true,
+                                    packed_ptr(layer.self_attn.q_proj),
+                                    packed_ptr(layer.self_attn.k_proj),
+                                    packed_ptr(layer.self_attn.v_proj),
+                                    packed_ptr(layer.self_attn.out_proj));
             for (size_t i = 0; i < seq * eh; ++i) x[i] += attn_out[i];
             ops::layer_norm_f32(x.data(), x.data(), seq, eh, layer.self_attn_ln);
 
             ops::linear_f32(pool, x.data(), layer.fc1.weight, layer.fc1.bias, mlp_mid.data(),
-                            seq, eh, cfg_.encoder_ffn_dim, ops::Act::GELU);
+                            seq, eh, cfg_.encoder_ffn_dim, ops::Act::GELU, packed_ptr(layer.fc1));
             ops::linear_f32(pool, mlp_mid.data(), layer.fc2.weight, layer.fc2.bias, mlp_out.data(),
-                            seq, cfg_.encoder_ffn_dim, eh, ops::Act::None);
+                            seq, cfg_.encoder_ffn_dim, eh, ops::Act::None, packed_ptr(layer.fc2));
             for (size_t i = 0; i < seq * eh; ++i) x[i] += mlp_out[i];
             ops::layer_norm_f32(x.data(), x.data(), seq, eh, layer.final_ln);
         }
@@ -1106,14 +1142,16 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
 
     std::vector<float> output_memory(total_seq * dm);
     ops::linear_f32(pool, memory.data(), enc_output_linear_.weight, enc_output_linear_.bias,
-                    output_memory.data(), total_seq, dm, dm);
+                    output_memory.data(), total_seq, dm, dm, ops::Act::None,
+                    packed_ptr(enc_output_linear_));
     ops::layer_norm_f32(output_memory.data(), output_memory.data(), total_seq, dm, enc_output_ln_);
     memory.clear();
     memory.shrink_to_fit();
 
     std::vector<float> enc_class(total_seq * cfg_.num_labels);
     ops::linear_f32(pool, output_memory.data(), enc_score_head_.weight, enc_score_head_.bias,
-                    enc_class.data(), total_seq, dm, cfg_.num_labels);
+                    enc_class.data(), total_seq, dm, cfg_.num_labels, ops::Act::None,
+                    packed_ptr(enc_score_head_));
 
     // Top-num_queries positions by max class logit (deterministic smaller-index tiebreak).
     std::vector<std::pair<float, size_t>> max_scores(total_seq);
@@ -1189,20 +1227,27 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
                                 dl.self_attn.k_proj.weight, dl.self_attn.k_proj.bias,
                                 dl.self_attn.v_proj.weight, dl.self_attn.v_proj.bias,
                                 dl.self_attn.out_proj.weight, dl.self_attn.out_proj.bias,
-                                sa_out.data());
+                                sa_out.data(), false,
+                                packed_ptr(dl.self_attn.q_proj),
+                                packed_ptr(dl.self_attn.k_proj),
+                                packed_ptr(dl.self_attn.v_proj),
+                                packed_ptr(dl.self_attn.out_proj));
         for (size_t i = 0; i < nq * dm; ++i) hidden_states[i] += sa_out[i];
         ops::layer_norm_f32(hidden_states.data(), hidden_states.data(), nq, dm, dl.self_attn_ln);
 
         // Multi-scale deformable cross-attention on quad_to_rect(ref_points).
         for (size_t i = 0; i < nq * dm; ++i) ca_q[i] = hidden_states[i] + qpos[i];
         ops::linear_f32(pool, source_flatten.data(), dl.encoder_attn.value_proj.weight,
-                        dl.encoder_attn.value_proj.bias, val_proj.data(), total_seq, dm, dm);
+                        dl.encoder_attn.value_proj.bias, val_proj.data(), total_seq, dm, dm,
+                        ops::Act::None, packed_ptr(dl.encoder_attn.value_proj));
         ops::linear_f32(pool, ca_q.data(), dl.encoder_attn.sampling_offsets.weight,
                         dl.encoder_attn.sampling_offsets.bias, samp_off.data(),
-                        nq, dm, n_heads * n_levels * n_pts * 2u);
+                        nq, dm, n_heads * n_levels * n_pts * 2u,
+                        ops::Act::None, packed_ptr(dl.encoder_attn.sampling_offsets));
         ops::linear_f32(pool, ca_q.data(), dl.encoder_attn.attention_weights.weight,
                         dl.encoder_attn.attention_weights.bias, attn_w.data(),
-                        nq, dm, n_heads * n_levels * n_pts);
+                        nq, dm, n_heads * n_levels * n_pts,
+                        ops::Act::None, packed_ptr(dl.encoder_attn.attention_weights));
         ops::softmax_rows_f32(attn_w.data(), nq * n_heads, n_levels * n_pts);
 
         for (size_t q = 0; q < nq; ++q) {
@@ -1239,15 +1284,16 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
         ops::ms_deform_attn_core_f32(pool, val_proj.data(), bb_shapes, samp_loc.data(), attn_w.data(),
                                      nq, n_heads, hd, n_pts, ca_core.data());
         ops::linear_f32(pool, ca_core.data(), dl.encoder_attn.output_proj.weight,
-                        dl.encoder_attn.output_proj.bias, ca_out.data(), nq, dm, dm);
+                        dl.encoder_attn.output_proj.bias, ca_out.data(), nq, dm, dm,
+                        ops::Act::None, packed_ptr(dl.encoder_attn.output_proj));
         for (size_t i = 0; i < nq * dm; ++i) hidden_states[i] += ca_out[i];
         ops::layer_norm_f32(hidden_states.data(), hidden_states.data(), nq, dm, dl.encoder_attn_ln);
 
         // FFN (ReLU).
         ops::linear_f32(pool, hidden_states.data(), dl.fc1.weight, dl.fc1.bias, ffn_mid.data(),
-                        nq, dm, cfg_.decoder_ffn_dim, ops::Act::ReLU);
+                        nq, dm, cfg_.decoder_ffn_dim, ops::Act::ReLU, packed_ptr(dl.fc1));
         ops::linear_f32(pool, ffn_mid.data(), dl.fc2.weight, dl.fc2.bias, ffn_out.data(),
-                        nq, cfg_.decoder_ffn_dim, dm, ops::Act::None);
+                        nq, cfg_.decoder_ffn_dim, dm, ops::Act::None, packed_ptr(dl.fc2));
         for (size_t i = 0; i < nq * dm; ++i) hidden_states[i] += ffn_out[i];
         ops::layer_norm_f32(hidden_states.data(), hidden_states.data(), nq, dm, dl.final_ln);
 
@@ -1265,16 +1311,17 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
     // ---- 8. Final Class Logits & Reading-Order Heads (S2R) ----
     out.logits.resize(nq * cfg_.num_labels);
     ops::linear_f32(pool, hidden_states.data(), dec_class_embed_last_.weight, dec_class_embed_last_.bias,
-                    out.logits.data(), nq, dm, cfg_.num_labels);
+                    out.logits.data(), nq, dm, cfg_.num_labels, ops::Act::None,
+                    packed_ptr(dec_class_embed_last_));
     out.pred_boxes = std::move(ref_points);
 
     std::vector<float> succ_h(nq * dm), rel_h(nq * dm);
     ops::linear_f32(pool, hidden_states.data(), succ_order_proj_last_.weight, succ_order_proj_last_.bias,
-                    succ_h.data(), nq, dm, dm);
+                    succ_h.data(), nq, dm, dm, ops::Act::None, packed_ptr(succ_order_proj_last_));
     run_global_pointer(pool, succ_global_pointer_, succ_h.data(), nq, false, out.successor_order_logits);
 
     ops::linear_f32(pool, hidden_states.data(), rel_order_proj_last_.weight, rel_order_proj_last_.bias,
-                    rel_h.data(), nq, dm, dm);
+                    rel_h.data(), nq, dm, dm, ops::Act::None, packed_ptr(rel_order_proj_last_));
     std::vector<float> rel_raw;
     run_global_pointer(pool, rel_global_pointer_, rel_h.data(), nq, true, rel_raw);
 

@@ -29,6 +29,7 @@ if(NOT EXISTS "${HALOMESH_OCR_ABI_DIR}/halomesh_ocr.h")
 endif()
 
 set(LAYOUT_SOURCES
+    src/thread_pool.cpp
     src/layout_log.cpp
     src/gelu.cpp
     src/safetensors.cpp

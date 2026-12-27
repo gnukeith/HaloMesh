@@ -1,10 +1,13 @@
 #include "kernels.hpp"
+#include "../layout/src/thread_pool.hpp"
 #include "test_common.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <utility>
 #include <vector>
@@ -65,11 +68,14 @@ void test_gemm_shapes_and_invariance() {
         std::vector<uint16_t> wp(packed_bf16_elems_n32k2(sh.n, sh.k));
         pack_bf16_n32k2(w.data(), wp.data(), sh.n, sh.k);
 
+        std::vector<uint32_t> ap_all(packed_a_u32_elems_m12k2(sh.m, sh.k));
+        pack_a_m12k2_bf16(a.data(), ap_all.data(), sh.m, sh.k);
+
         std::vector<float> c_ref(static_cast<size_t>(sh.m) * sh.n);
         std::vector<float> c_pack(static_cast<size_t>(sh.m) * sh.n);
         std::vector<float> c_dir(static_cast<size_t>(sh.m) * sh.n);
         matmul_bf16_ref(a.data(), w.data(), b.data(), c_ref.data(), sh.m, sh.n, sh.k);
-        matmul_bf16_packed(a.data(), wp.data(), b.data(), c_pack.data(), sh.m, sh.n, sh.k, 1);
+        matmul_bf16_packed_n32(ap_all.data(), wp.data(), b.data(), c_pack.data(), sh.m, sh.n, sh.k, 1);
         matmul_bf16_direct(a.data(), w.data(), b.data(), c_dir.data(), sh.m, sh.n, sh.k, 1);
 
         double max_abs_pack = 0.0, max_abs_dir = 0.0;
@@ -82,21 +88,27 @@ void test_gemm_shapes_and_invariance() {
         HM_CHECK(max_abs_dir < 1e-4);
         HM_CHECK(c_dir == c_pack);
 
-        // Multi-thread parity (threads=2 must match threads=1 bit-for-bit).
-        std::vector<float> c_pack_mt(c_ref.size());
-        std::vector<float> c_dir_mt(c_ref.size());
-        matmul_bf16_packed(a.data(), wp.data(), b.data(), c_pack_mt.data(), sh.m, sh.n, sh.k, 2);
-        matmul_bf16_direct(a.data(), w.data(), b.data(), c_dir_mt.data(), sh.m, sh.n, sh.k, 2);
-        HM_CHECK(std::memcmp(c_pack.data(), c_pack_mt.data(), c_pack.size() * sizeof(float)) == 0);
-        HM_CHECK(std::memcmp(c_dir.data(), c_dir_mt.data(), c_dir.size() * sizeof(float)) == 0);
+        // Multi-thread parity (threads=4 and threads=16 must match threads=1 bit-for-bit).
+        for (int threads : {4, 16}) {
+            std::vector<float> c_pack_mt(c_ref.size());
+            std::vector<float> c_dir_mt(c_ref.size());
+            matmul_bf16_packed_n32(ap_all.data(), wp.data(), b.data(), c_pack_mt.data(), sh.m, sh.n,
+                                   sh.k, threads);
+            matmul_bf16_direct(a.data(), w.data(), b.data(), c_dir_mt.data(), sh.m, sh.n, sh.k,
+                               threads);
+            HM_CHECK(std::memcmp(c_pack.data(), c_pack_mt.data(), c_pack.size() * sizeof(float)) == 0);
+            HM_CHECK(std::memcmp(c_dir.data(), c_dir_mt.data(), c_dir.size() * sizeof(float)) == 0);
+        }
 
         // 0-ULP batch-row invariance: M=1 single row MUST equal row `r` of batched M>1 bit-for-bit!
         if (sh.m > 1) {
             const int r = sh.m - 1;
+            std::vector<uint32_t> ap_row(packed_a_u32_elems_m12k2(1, sh.k));
+            pack_a_m12k2_bf16(a.data() + static_cast<size_t>(r) * sh.k, ap_row.data(), 1, sh.k);
             std::vector<float> row_pack(static_cast<size_t>(sh.n));
             std::vector<float> row_dir(static_cast<size_t>(sh.n));
-            matmul_bf16_packed(a.data() + static_cast<size_t>(r) * sh.k, wp.data(), b.data(),
-                               row_pack.data(), 1, sh.n, sh.k, 1);
+            matmul_bf16_packed_n32(ap_row.data(), wp.data(), b.data(), row_pack.data(), 1, sh.n,
+                                   sh.k, 1);
             matmul_bf16_direct(a.data() + static_cast<size_t>(r) * sh.k, w.data(), b.data(),
                                row_dir.data(), 1, sh.n, sh.k, 1);
             HM_CHECK(std::memcmp(row_pack.data(), c_pack.data() + static_cast<size_t>(r) * sh.n,
@@ -211,43 +223,6 @@ void test_norms_and_activations() {
         HM_CHECK(f_vec == f_ref);
     }
 
-    // Bidirectional SIMD attention parity vs exact scalar oracle on HD=72 (hd_pad=80) & HD=20 (hd_pad=32).
-    for (const auto [seq_len, hd] : {std::pair<uint32_t, uint32_t>{19u, 72u},
-                                     std::pair<uint32_t, uint32_t>{7u, 20u}}) {
-        const uint32_t hd_pad = (hd + 15u) & ~15u;
-        std::vector<float> q(seq_len * hd_pad, 0.0f), k(seq_len * hd_pad, 0.0f),
-            v(seq_len * hd_pad, 0.0f);
-        for (uint32_t i = 0; i < seq_len; ++i) {
-            for (uint32_t d = 0; d < hd; ++d) {
-                q[i * hd_pad + d] = dist(rng) * 0.25f;
-                k[i * hd_pad + d] = dist(rng) * 0.25f;
-                v[i * hd_pad + d] = dist(rng) * 0.25f;
-            }
-        }
-        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
-        std::vector<float> out_simd(seq_len * hd_pad, 0.0f), scores(seq_len, 0.0f);
-        HM_CHECK(attn_bidirectional_head_f32(q.data(), k.data(), v.data(), out_simd.data(),
-                                             scores.data(), seq_len, hd_pad, scale));
-        for (uint32_t qi = 0; qi < seq_len; ++qi) {
-            std::vector<float> s_ref(seq_len);
-            for (uint32_t ki = 0; ki < seq_len; ++ki) {
-                double dot = 0.0;
-                for (uint32_t d = 0; d < hd; ++d) {
-                    dot += static_cast<double>(q[qi * hd_pad + d]) * k[ki * hd_pad + d];
-                }
-                s_ref[ki] = static_cast<float>(dot * scale);
-            }
-            HM_CHECK(softmax_inplace_f32(s_ref.data(), seq_len));
-            for (uint32_t d = 0; d < hd; ++d) {
-                double ref = 0.0;
-                for (uint32_t ki = 0; ki < seq_len; ++ki) {
-                    ref += static_cast<double>(s_ref[ki]) * v[ki * hd_pad + d];
-                }
-                HM_CHECK_NEAR(out_simd[qi * hd_pad + d], ref, 1e-5);
-            }
-        }
-    }
-
     // Causal GQA dot/axpy FP32xBF16 parity across dim=128 (ERNIE) and odd dim=37.
     for (uint32_t dim : {128u, 37u, 8u}) {
         std::vector<float> q(dim), o_simd(dim, 0.5f), o_ref(dim, 0.5f);
@@ -265,7 +240,73 @@ void test_norms_and_activations() {
         for (uint32_t d = 0; d < dim; ++d) HM_CHECK_NEAR(o_simd[d], o_ref[d], 1e-5);
     }
 
-    std::cout << "[PASS] LayerNorm, RMSNorm, GELU (exact & tanh), SiLU, Softmax & SIMD attn tests\n";
+    std::cout << "[PASS] LayerNorm, RMSNorm, GELU (exact & tanh), SiLU, Softmax & GQA tests\n";
+}
+
+void test_bf16_vec_edges_and_pool_scrub() {
+    const uint32_t edge_bits[] = {
+        0x00000000u, // +0
+        0x80000000u, // -0
+        0x00000001u, // smallest +subnormal
+        0x80000001u, // smallest -subnormal
+        0x00007fffu, // just below subnormal tie
+        0x00008000u, // subnormal exact tie (even)
+        0x00008001u, // subnormal above tie
+        0x00018000u, // subnormal exact tie (odd -> round up)
+        0x007fffffu, // largest f32 subnormal
+        0x00800000u, // smallest f32 normal
+        0x3f808000u, // 1.0 tie-even
+        0x3f818000u, // 1.0 tie-odd
+        0x7f7fffffu, // FLT_MAX (overflows to +Inf)
+        0xff7fffffu, // -FLT_MAX (overflows to -Inf)
+        0x7f800000u, // +Inf
+        0xff800000u, // -Inf
+        0x7f800001u, // +sNaN
+        0x7fc00001u, // +qNaN
+        0xffc01234u, // -qNaN with payload
+        0xffffffffu, // all-ones NaN
+    };
+    const size_t n_edges = sizeof(edge_bits) / sizeof(edge_bits[0]);
+    for (size_t n : {size_t{0}, size_t{1}, size_t{15}, size_t{16}, size_t{17}, size_t{33}, size_t{64}}) {
+        std::vector<float> src(n), rounded(n), ref_f(n);
+        std::vector<uint16_t> dst(n), ref_b(n);
+        for (size_t i = 0; i < n; ++i) {
+            src[i] = std::bit_cast<float>(edge_bits[i % n_edges]);
+            rounded[i] = src[i];
+            ref_b[i] = f32_to_bf16(src[i]);
+            ref_f[i] = round_bf16(src[i]);
+        }
+        f32_to_bf16_vec(src.data(), dst.data(), n);
+        round_bf16_inplace(rounded.data(), n);
+        HM_CHECK(dst == ref_b);
+        for (size_t i = 0; i < n; ++i) {
+            HM_CHECK(std::bit_cast<uint32_t>(rounded[i]) == std::bit_cast<uint32_t>(ref_f[i]));
+        }
+    }
+
+    // Verify persistent worker scratch across all workers is zeroed on purge scrub.
+    {
+        auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute, 4u);
+        for (uint32_t t = 0; t < 4u; ++t) {
+            auto &ws = lease.scratch(t);
+            ws.panels.assign(64u, 0xABCDu);
+            ws.ap.assign(32u, 0xDEADBEEFu);
+            ws.col.assign(48u, 3.25f);
+            ws.bpack.assign(48u, -7.5f);
+        }
+    }
+    hm::ocr_pool::scrub_all_thread_pools();
+    {
+        auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute, 4u);
+        for (uint32_t t = 0; t < 4u; ++t) {
+            const auto &ws = lease.scratch(t);
+            for (uint16_t v : ws.panels) HM_CHECK(v == 0u);
+            for (uint32_t v : ws.ap) HM_CHECK(v == 0u);
+            for (float v : ws.col) HM_CHECK(std::bit_cast<uint32_t>(v) == 0u);
+            for (float v : ws.bpack) HM_CHECK(std::bit_cast<uint32_t>(v) == 0u);
+        }
+    }
+    std::cout << "[PASS] BF16 vector edge-case parity & pool scratch purge-scrub tests\n";
 }
 
 } // namespace
@@ -274,5 +315,6 @@ int main() {
     test_bf16_rne();
     test_gemm_shapes_and_invariance();
     test_norms_and_activations();
+    test_bf16_vec_edges_and_pool_scrub();
     return 0;
 }

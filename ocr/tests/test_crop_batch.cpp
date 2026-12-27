@@ -454,24 +454,26 @@ void test_batch_forward_parity_and_bytes() {
             HM_CHECK(std::memcmp(rev_logits.data() + j * c.vocab_size, ref_logits[r].data(),
                                  static_cast<size_t>(c.vocab_size) * sizeof(float)) == 0);
         }
-        // Multi-threaded projection threads must preserve the same per-row bits.
-        std::vector<std::unique_ptr<KvCache>> kv_mt;
-        std::vector<CropBatchForwardRow> mrows = frows;
-        for (size_t r = 0; r < kN; ++r) {
-            kv_mt.push_back(make_prefilled_kv(model, packed_ptr, prompts[r % prompts.size()], 32u,
-                                              err));
-            mrows[r].kv = kv_mt[r].get();
+        // Multi-threaded projection threads (4 and 16) must preserve the same per-row bits.
+        for (int threads : {4, 16}) {
+            std::vector<std::unique_ptr<KvCache>> kv_mt;
+            std::vector<CropBatchForwardRow> mrows = frows;
+            for (size_t r = 0; r < kN; ++r) {
+                kv_mt.push_back(make_prefilled_kv(model, packed_ptr, prompts[r % prompts.size()],
+                                                  32u, err));
+                mrows[r].kv = kv_mt[r].get();
+            }
+            std::vector<float> mt_logits;
+            CropBatchForwardStats mt_stats{};
+            HM_CHECK(run_llm_batch_forward(model, packed_ptr, mrows.data(), kN, threads, nullptr,
+                                           mt_logits, mt_stats, err) == HM_OCR_OK);
+            HM_CHECK(mt_logits.size() == batch_logits.size());
+            for (size_t r = 0; r < kN; ++r) {
+                HM_CHECK(std::memcmp(mt_logits.data() + r * c.vocab_size, ref_logits[r].data(),
+                                     static_cast<size_t>(c.vocab_size) * sizeof(float)) == 0);
+            }
+            HM_CHECK(mt_stats.weight_source_bytes == expected);
         }
-        std::vector<float> mt_logits;
-        CropBatchForwardStats mt_stats{};
-        HM_CHECK(run_llm_batch_forward(model, packed_ptr, mrows.data(), kN, 2, nullptr, mt_logits,
-                                       mt_stats, err) == HM_OCR_OK);
-        HM_CHECK(mt_logits.size() == batch_logits.size());
-        for (size_t r = 0; r < kN; ++r) {
-            HM_CHECK(std::memcmp(mt_logits.data() + r * c.vocab_size, ref_logits[r].data(),
-                                 static_cast<size_t>(c.vocab_size) * sizeof(float)) == 0);
-        }
-        HM_CHECK(mt_stats.weight_source_bytes == expected);
         (void)H;
         (void)kv_dim;
 
@@ -1021,17 +1023,72 @@ void test_full_request_equivalence_and_bytes() {
     HM_CHECK(model.load(dir.string(), false, err) == HM_OCR_OK);
     HM_CHECK(tok.load((dir / "tokenizer.json").string(), err) == HM_OCR_OK);
 
-    // Batch flag + speculative is rejected fail-closed at open.
+    // Unified batch decode + lossless speculative verification succeeds and
+    // preserves exact greedy parity across multi-region crops.
     {
-        hm_ocr_config_t cfg{};
-        cfg.abi_version = HM_OCR_ABI_VERSION;
-        cfg.struct_size = sizeof(cfg);
-        cfg.recognition_model_dir = dir.c_str();
-        cfg.flags = HM_OCR_FLAG_BATCH_DECODE | HM_OCR_FLAG_ENABLE_SPECULATIVE;
-        hm_ocr_engine_t *eng = nullptr;
-        char oerr[256]{};
-        HM_CHECK(hm_ocr_open(&cfg, &eng, oerr, sizeof(oerr)) == HM_OCR_ERR_UNSUPPORTED);
-        HM_CHECK(eng == nullptr && oerr[0] != '\0');
+        const CropSet spec_cs = make_crop_set(
+            {{8u, 8u}, {8u, 8u}, {8u, 8u}},
+            {HM_OCR_TASK_OCR, HM_OCR_TASK_OCR, HM_OCR_TASK_OCR},
+            {12u, 12u, 12u},
+            {0u, 0u, HM_OCR_CROP_FLAG_DISABLE_SPEC});
+        // Seed same-owner history with the Chain self-loop (token 21 repeated) so
+        // speculative suffix matching proposes and accepts multiple draft tokens.
+        hm_ocr_engine_t *spec_only =
+            open_test_engine(dir, HM_OCR_FLAG_PACK_N32 | HM_OCR_FLAG_ENABLE_SPECULATIVE, 2u, 12u);
+        hm_ocr_engine_t *unified = open_test_engine(
+            dir, HM_OCR_FLAG_PACK_N32 | HM_OCR_FLAG_BATCH_DECODE | HM_OCR_FLAG_ENABLE_SPECULATIVE,
+            2u, 12u);
+
+        auto seed = make_crop_set({{8u, 8u}}, {HM_OCR_TASK_OCR}, {12u}, {0u});
+        hm_ocr_result_t *r0 = nullptr;
+        hm_ocr_result_t *r1 = nullptr;
+        char e0[256]{}, e1[256]{};
+        HM_CHECK(hm_ocr_recognize_crops(spec_only, 901u, seed.crops.data(), 1u, 20000u, &r0, e0,
+                                        sizeof(e0)) == HM_OCR_OK && r0);
+        HM_CHECK(hm_ocr_recognize_crops(unified, 901u, seed.crops.data(), 1u, 20000u, &r1, e1,
+                                        sizeof(e1)) == HM_OCR_OK && r1);
+        hm_ocr_result_free(r0);
+        hm_ocr_result_free(r1);
+
+        r0 = r1 = nullptr;
+        HM_CHECK(hm_ocr_recognize_crops(spec_only, 901u, spec_cs.crops.data(),
+                                        spec_cs.crops.size(), 20000u, &r0, e0, sizeof(e0)) ==
+                     HM_OCR_OK && r0);
+        HM_CHECK(hm_ocr_recognize_crops(unified, 901u, spec_cs.crops.data(),
+                                        spec_cs.crops.size(), 20000u, &r1, e1, sizeof(e1)) ==
+                     HM_OCR_OK && r1);
+        HM_CHECK(hm_ocr_result_count(r0) == 3u && hm_ocr_result_count(r1) == 3u);
+        for (size_t i = 0; i < 3u; ++i) {
+            const auto s0 = snap_result(r0, i);
+            const auto s1 = snap_result(r1, i);
+            HM_CHECK(s0.tokens == s1.tokens);
+            HM_CHECK(s0.text == s1.text);
+            HM_CHECK(s1.stats.generated_tokens == 12u);
+            if (i < 2u) {
+                HM_CHECK(s1.stats.spec_proposed > 0u);
+                HM_CHECK(s1.stats.spec_accepted > 0u);
+                HM_CHECK(s1.stats.spec_verify_steps < 11u);
+            } else {
+                HM_CHECK(s1.stats.spec_proposed == 0u);
+                HM_CHECK(s1.stats.spec_accepted == 0u);
+            }
+        }
+        hm_ocr_result_free(r0);
+        hm_ocr_result_free(r1);
+
+        // Purging owner 901 isolates history: owner 902 starts clean without 901's seed.
+        HM_CHECK(hm_ocr_purge_owner(unified, 901u, e1, sizeof(e1)) == HM_OCR_OK);
+        hm_ocr_result_t *r_other = nullptr;
+        auto short_cs = make_crop_set({{8u, 8u}}, {HM_OCR_TASK_OCR}, {2u}, {0u});
+        HM_CHECK(hm_ocr_recognize_crops(unified, 902u, short_cs.crops.data(), 1u, 20000u, &r_other,
+                                        e1, sizeof(e1)) == HM_OCR_OK && r_other);
+        const auto so = snap_result(r_other, 0u);
+        HM_CHECK(so.stats.spec_proposed == 0u);
+        hm_ocr_result_free(r_other);
+        HM_CHECK(hm_ocr_purge_owner(unified, 902u, e1, sizeof(e1)) == HM_OCR_OK);
+        HM_CHECK(hm_ocr_purge_owner(spec_only, 901u, e0, sizeof(e0)) == HM_OCR_OK);
+        hm_ocr_close(spec_only);
+        hm_ocr_close(unified);
     }
 
     const std::vector<std::pair<uint32_t, uint32_t>> dims = {
@@ -1338,17 +1395,24 @@ void test_production_tile_batch_forward_parity() {
             }
             std::vector<float> batch_logits;
             CropBatchForwardStats stats{};
-            HM_CHECK(run_llm_batch_forward(model, pp, frows.data(), nrows, 1, nullptr,
-                                           batch_logits, stats, err) == HM_OCR_OK);
-            HM_CHECK(batch_logits.size() == nrows * c.vocab_size);
-            HM_CHECK(stats.projection_calls ==
-                     static_cast<uint64_t>(c.num_hidden_layers) * 7u + 1u);
-            HM_CHECK(stats.weight_source_bytes == expected);
-            for (size_t r = 0; r < nrows; ++r) {
-                HM_CHECK(std::memcmp(batch_logits.data() + r * c.vocab_size,
-                                     ref_logits[r].data(),
-                                     static_cast<size_t>(c.vocab_size) * sizeof(float)) == 0);
-                HM_CHECK(kv_equal(*kv_ref[r], *kv_batch[r]));
+            for (int threads : {1, 4, 16}) {
+                for (size_t r = 0; r < nrows; ++r) {
+                    if (kv_batch[r]->seq_len() > prompts[r % prompts.size()].size()) {
+                        kv_batch[r]->rollback(static_cast<uint32_t>(prompts[r % prompts.size()].size()));
+                    }
+                }
+                HM_CHECK(run_llm_batch_forward(model, pp, frows.data(), nrows, threads, nullptr,
+                                               batch_logits, stats, err) == HM_OCR_OK);
+                HM_CHECK(batch_logits.size() == nrows * c.vocab_size);
+                HM_CHECK(stats.projection_calls ==
+                         static_cast<uint64_t>(c.num_hidden_layers) * 7u + 1u);
+                HM_CHECK(stats.weight_source_bytes == expected);
+                for (size_t r = 0; r < nrows; ++r) {
+                    HM_CHECK(std::memcmp(batch_logits.data() + r * c.vocab_size,
+                                         ref_logits[r].data(),
+                                         static_cast<size_t>(c.vocab_size) * sizeof(float)) == 0);
+                    HM_CHECK(kv_equal(*kv_ref[r], *kv_batch[r]));
+                }
             }
         }
     }
