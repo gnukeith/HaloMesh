@@ -15,10 +15,12 @@ void EngramPrefetch::stop() {}
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 static int g_checks = 0;
@@ -463,6 +465,31 @@ static void test_deep_chain() {
     hmrt::tokenizer_free(engine);
 }
 
+static void test_width_bounds() {
+    // Exact arithmetic at the uint32_t ABI input boundary (4,294,967,295 bytes).
+    static_assert(std::is_same_v<decltype(hm_tokenize_req_t::text_len), uint32_t>);
+    constexpr uint64_t kMaxText = std::numeric_limits<uint32_t>::max();
+    constexpr uint64_t kMaxEncoded = kMaxText * 2;
+    constexpr uint64_t kMaxMergedSymbols = kMaxText - 1;
+    constexpr uint64_t kMaxSymbolId = 256 + kMaxMergedSymbols - 1;
+    constexpr uint64_t kMaxPieces = kMaxText / 2;
+    static_assert(kMaxText == 4294967295ull);
+    static_assert(kMaxEncoded == 8589934590ull);
+    static_assert(kMaxEncoded > uint64_t(UINT32_MAX));
+    static_assert(kMaxSymbolId == 4294967549ull);
+    static_assert(kMaxSymbolId > uint64_t(UINT32_MAX));
+    static_assert(kMaxPieces == 2147483647ull);
+    static_assert(kMaxPieces < uint64_t(UINT32_MAX));
+    static_assert(kMaxText <= std::numeric_limits<uint32_t>::max());
+    CHECK(kMaxText - 1 < uint64_t(UINT32_MAX));          // node index fits below sentinel
+    CHECK(kMaxText - 1 + 1 == uint64_t(UINT32_MAX));     // last node index + 1
+    CHECK(uint64_t(uint32_t(uint64_t(1) << 31)) == 2147483648ull);
+    CHECK(uint64_t(uint32_t(uint64_t(1) << 32)) == 0ull); // old uint32 offset wrap boundary
+    CHECK(kMaxEncoded == (uint64_t(UINT32_MAX) << 1));
+    CHECK(kMaxText - 2 + 2 == uint64_t(UINT32_MAX));      // generation bound fits uint32
+    CHECK(kMaxPieces < uint64_t(UINT32_MAX));            // epoch stays below sentinel
+}
+
 int main() {
     test_full_round_before_new_pairs();
     test_overlap_leftmost();
@@ -473,6 +500,7 @@ int main() {
     test_capacity_and_status();
     test_random_parity();
     test_deep_chain();
+    test_width_bounds();
     std::puts("test_tokenizer: all checks passed");
     return 0;
 }

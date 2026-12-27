@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <new>
 #include <sstream>
 #include <string_view>
@@ -166,7 +167,6 @@ struct Tok {
     std::vector<AddedTok> added;
     uint32_t b2u[256];
     int u2b[0x300];
-    uint32_t max_added_len = 0;
     std::array<std::vector<uint32_t>, 256> added_by_first;
     std::array<std::string, 256> byte_syms;
     std::array<uint32_t, 256> byte_vocab{};
@@ -360,25 +360,44 @@ static void initialize_byte_map(Tok &t) {
     }
 }
 
+using BpeSym = uint64_t;
+
 static constexpr uint32_t kBpeNoRank = UINT32_MAX;
-static constexpr uint32_t kBpeDeadSym = UINT32_MAX;
+static constexpr BpeSym kBpeDeadSym = UINT64_MAX;
 static constexpr uint32_t kBpeUnknownVocab = UINT32_MAX;
-static constexpr int32_t kBpeNoNode = -1;
+static constexpr uint32_t kBpeNoNode = UINT32_MAX;
+
+// Bounds for the full uint32_t ABI text length (4,294,967,295 bytes):
+// node indices fit in uint32_t below the sentinel; encoded offsets and symbol IDs need 33 bits.
+// A node's generation grows at most once per merge while live plus twice when it dies, <= n.
+// Each piece advancing epoch has at least two bytes, so epochs stay at floor(n / 2) < UINT32_MAX.
+static constexpr uint64_t kMaxAbiTextBytes = UINT32_MAX;
+static constexpr uint64_t kMaxEncodedPieceBytes = kMaxAbiTextBytes * 2;
+static constexpr uint64_t kMaxBpeMergedSymbols = kMaxAbiTextBytes - 1;
+static constexpr uint64_t kMaxBpeSymbolId = 256 + kMaxBpeMergedSymbols - 1;
+static constexpr uint64_t kMaxBpePieces = kMaxAbiTextBytes / 2;
+static constexpr uint64_t kMaxBpeNodeGeneration = kMaxAbiTextBytes;
+static_assert(kMaxBpeNodeGeneration <= uint64_t(UINT32_MAX));
+static_assert(kMaxAbiTextBytes - 1 < uint64_t(kBpeNoNode));
+static_assert(kMaxEncodedPieceBytes < std::numeric_limits<uint64_t>::max());
+static_assert(kMaxBpeSymbolId > uint64_t(UINT32_MAX));
+static_assert(kMaxBpeSymbolId < kBpeDeadSym);
+static_assert(kMaxBpePieces < uint64_t(UINT32_MAX));
 
 struct RankGreater {
     bool operator()(uint32_t a, uint32_t b) const { return a > b; }
 };
 
 struct BpeNode {
-    int32_t prev = kBpeNoNode;
-    int32_t next = kBpeNoNode;
-    int32_t bprev = kBpeNoNode;
-    int32_t bnext = kBpeNoNode;
-    uint32_t sym = kBpeDeadSym;
+    uint32_t prev = kBpeNoNode;
+    uint32_t next = kBpeNoNode;
+    uint32_t bprev = kBpeNoNode;
+    uint32_t bnext = kBpeNoNode;
+    BpeSym sym = kBpeDeadSym;
     uint32_t edge_rank = kBpeNoRank;
     uint32_t egen = 0;
-    uint32_t off = 0;
-    uint32_t len = 0;
+    // Encoded-byte start; the span ends at the next live node's off, or piece_data.size().
+    uint64_t off = 0;
 };
 
 struct BpeOcc {
@@ -393,13 +412,13 @@ struct BpePairEntry {
 };
 
 struct BpeDesc {
-    uint32_t off;
-    uint32_t len;
+    uint64_t off;
+    uint64_t len;
 };
 
 struct BpeBucket {
     uint32_t rank;
-    int32_t head;
+    uint32_t head;
 };
 
 struct RankCacheEntry {
@@ -431,7 +450,7 @@ struct BpeWorkspace {
     BpePairEntry *pair_entries = nullptr;
     std::string keybuf;
     uint32_t cache_bits = kSmallCacheBits;
-    uint32_t bucket_used = 0;
+    size_t bucket_used = 0;
     uint32_t skip_bucket_rank = kBpeNoRank;
     uint32_t epoch = 0;
     uint32_t live = 0;
@@ -501,7 +520,7 @@ struct BpeWorkspace {
         size_t slot = bucket_slot(rank);
         if (bucket_table[slot].rank == rank) bucket_table[slot].head = kBpeNoNode;
     }
-    int32_t bucket_head(uint32_t rank) {
+    uint32_t bucket_head(uint32_t rank) {
         RankCacheEntry &cached = cache_entry(rank);
         if (cached.rank == rank) return bucket_table[cached.slot].head;
         size_t slot = bucket_slot(rank);
@@ -509,7 +528,7 @@ struct BpeWorkspace {
         cached = RankCacheEntry{rank, slot};
         return bucket_table[slot].head;
     }
-    int32_t &bucket_head_ref(uint32_t rank) {
+    uint32_t &bucket_head_ref(uint32_t rank) {
         RankCacheEntry &cached = cache_entry(rank);
         if (cached.rank == rank) return bucket_table[cached.slot].head;
         size_t slot = bucket_slot(rank);
@@ -517,7 +536,7 @@ struct BpeWorkspace {
             cached = RankCacheEntry{rank, slot};
             return bucket_table[slot].head;
         }
-        if ((bucket_used + 1) * 2 > bucket_table.size()) {
+        if (bucket_used + 1 > bucket_table.size() / 2) {
             grow_buckets();
             return bucket_head_ref(rank);
         }
@@ -545,6 +564,8 @@ struct BpeWorkspace {
     uint32_t min_rank() const { return rank_heap.front(); }
 };
 
+static_assert(kMaxBpePieces < uint64_t(BpeWorkspace::kPersistentEpoch));
+
 struct LazyWorkspace {
     alignas(BpeWorkspace) unsigned char storage[sizeof(BpeWorkspace)];
     BpeWorkspace *ptr = nullptr;
@@ -562,17 +583,13 @@ struct LazyWorkspace {
     BpeWorkspace &operator*() { return *ptr; }
 };
 
-static std::string_view sym_view(const Tok &t, const BpeWorkspace &ws, uint32_t id) {
-    if (id < 256) return t.byte_syms[id];
-    const BpeDesc &desc = ws.merged_desc[id - 256];
-    return std::string_view(ws.piece_data.data() + desc.off, desc.len);
+static std::string_view sym_view(const Tok &t, const BpeWorkspace &ws, BpeSym id) {
+    if (id < 256) return t.byte_syms[size_t(id)];
+    const BpeDesc &desc = ws.merged_desc[size_t(id - 256)];
+    return std::string_view(ws.piece_data.data() + size_t(desc.off), size_t(desc.len));
 }
 
-static uint32_t pair_rank_ids(const Tok &t, BpeWorkspace &ws, uint32_t left, uint32_t right) {
-    uint64_t key = (uint64_t(left) << 32) | right;
-    BpePairEntry &entry = ws.pair_entry(key);
-    bool fresh = entry.epoch == ws.epoch || entry.epoch == BpeWorkspace::kPersistentEpoch;
-    if (fresh && entry.key == key) return entry.rank;
+static uint32_t lookup_pair_rank(const Tok &t, BpeWorkspace &ws, BpeSym left, BpeSym right) {
     std::string_view left_str = sym_view(t, ws, left);
     std::string_view right_str = sym_view(t, ws, right);
     ws.keybuf.clear();
@@ -580,11 +597,27 @@ static uint32_t pair_rank_ids(const Tok &t, BpeWorkspace &ws, uint32_t left, uin
     ws.keybuf.push_back('\0');
     ws.keybuf.append(right_str.data(), right_str.size());
     auto it = t.ranks.find(ws.keybuf);
-    uint32_t rank = it == t.ranks.end() ? kBpeNoRank : it->second;
-    entry.key = key;
-    entry.rank = rank;
-    entry.epoch = (left < 256 && right < 256) ? BpeWorkspace::kPersistentEpoch : ws.epoch;
-    return rank;
+    return it == t.ranks.end() ? kBpeNoRank : it->second;
+}
+
+static constexpr bool bpe_pair_cacheable(BpeSym left, BpeSym right) {
+    return left <= UINT32_MAX && right <= UINT32_MAX;
+}
+
+static uint32_t pair_rank_ids(const Tok &t, BpeWorkspace &ws, BpeSym left, BpeSym right) {
+    // The cache packs two cacheable IDs into 64 bits; rare IDs >= 2^32 bypass it exactly.
+    if (bpe_pair_cacheable(left, right)) {
+        uint64_t key = (uint64_t(left) << 32) | uint64_t(right);
+        BpePairEntry &entry = ws.pair_entry(key);
+        bool fresh = entry.epoch == ws.epoch || entry.epoch == BpeWorkspace::kPersistentEpoch;
+        if (fresh && entry.key == key) return entry.rank;
+        uint32_t rank = lookup_pair_rank(t, ws, left, right);
+        entry.key = key;
+        entry.rank = rank;
+        entry.epoch = (left < 256 && right < 256) ? BpeWorkspace::kPersistentEpoch : ws.epoch;
+        return rank;
+    }
+    return lookup_pair_rank(t, ws, left, right);
 }
 
 static uint32_t pair_rank(const Tok &t, BpeWorkspace &ws, uint32_t l, uint32_t r) {
@@ -596,8 +629,8 @@ static void edge_remove(BpeWorkspace &ws, uint32_t l) {
     uint32_t rank = node.edge_rank;
     if (rank != kBpeNoRank) {
         if (rank != ws.skip_bucket_rank) {
-            int32_t bp = node.bprev;
-            int32_t bn = node.bnext;
+            uint32_t bp = node.bprev;
+            uint32_t bn = node.bnext;
             if (bp != kBpeNoNode) ws.nodes[bp].bnext = bn;
             else ws.bucket_head_ref(rank) = bn;
             if (bn != kBpeNoNode) ws.nodes[bn].bprev = bp;
@@ -614,26 +647,26 @@ static void edge_add(const Tok &t, BpeWorkspace &ws, uint32_t l, uint32_t r) {
     BpeNode &node = ws.nodes[l];
     node.edge_rank = rank;
     if (rank != kBpeNoRank) {
-        int32_t &head = ws.bucket_head_ref(rank);
+        uint32_t &head = ws.bucket_head_ref(rank);
         bool was_empty = head == kBpeNoNode;
         node.bprev = kBpeNoNode;
         node.bnext = head;
-        if (head != kBpeNoNode) ws.nodes[head].bprev = int32_t(l);
-        head = int32_t(l);
+        if (head != kBpeNoNode) ws.nodes[head].bprev = l;
+        head = l;
         if (was_empty) ws.add_rank(rank);
     }
 }
 
-static uint32_t make_merged_symbol(BpeWorkspace &ws, uint32_t off, uint32_t len) {
-    uint32_t id = 256 + uint32_t(ws.merged_desc.size());
+static BpeSym make_merged_symbol(BpeWorkspace &ws, uint64_t off, uint64_t len) {
+    BpeSym id = BpeSym(256) + BpeSym(ws.merged_desc.size());
     ws.merged_desc.push_back({off, len});
     ws.merged_vocab.push_back(kBpeUnknownVocab);
     return id;
 }
 
-static uint32_t symbol_vocab_id(const Tok &t, BpeWorkspace &ws, uint32_t sym) {
-    if (sym < 256) return t.byte_vocab[sym];
-    uint32_t pool = sym - 256;
+static uint32_t symbol_vocab_id(const Tok &t, BpeWorkspace &ws, BpeSym sym) {
+    if (sym < 256) return t.byte_vocab[size_t(sym)];
+    size_t pool = size_t(sym - 256);
     uint32_t id = ws.merged_vocab[pool];
     if (id == kBpeUnknownVocab) {
         std::string_view view = sym_view(t, ws, sym);
@@ -656,19 +689,18 @@ static void prepare_piece_data(const Tok &t, const std::vector<uint8_t> &bytes,
     for (uint8_t b : bytes) ws.piece_data.append(t.byte_syms[b]);
 }
 
-static void merge_nodes(const Tok &t, BpeWorkspace &ws, uint32_t l, uint32_t merged_sym) {
+static void merge_nodes(const Tok &t, BpeWorkspace &ws, uint32_t l, BpeSym merged_sym) {
     BpeNode &left = ws.nodes[l];
-    uint32_t r = uint32_t(left.next);
+    uint32_t r = left.next;
     BpeNode &right = ws.nodes[r];
-    int32_t p = left.prev;
-    int32_t q = right.next;
+    uint32_t p = left.prev;
+    uint32_t q = right.next;
     edge_remove(ws, l);
     edge_remove(ws, r);
-    if (p != kBpeNoNode) edge_remove(ws, uint32_t(p));
+    if (p != kBpeNoNode) edge_remove(ws, p);
     left.sym = merged_sym;
-    left.len += right.len;
     left.next = q;
-    if (q != kBpeNoNode) ws.nodes[q].prev = int32_t(l);
+    if (q != kBpeNoNode) ws.nodes[q].prev = l;
     right.prev = kBpeNoNode;
     right.next = kBpeNoNode;
     right.bprev = kBpeNoNode;
@@ -677,14 +709,13 @@ static void merge_nodes(const Tok &t, BpeWorkspace &ws, uint32_t l, uint32_t mer
     right.sym = kBpeDeadSym;
     ++right.egen;
     --ws.live;
-    if (p != kBpeNoNode) edge_add(t, ws, uint32_t(p), l);
-    if (q != kBpeNoNode) edge_add(t, ws, l, uint32_t(q));
+    if (p != kBpeNoNode) edge_add(t, ws, p, l);
+    if (q != kBpeNoNode) edge_add(t, ws, l, q);
 }
 
 struct SmallSym {
-    uint32_t sym;
-    uint32_t off;
-    uint32_t len;
+    BpeSym sym;
+    uint64_t off;
 };
 
 static void bpe_small_piece(const Tok &t, const std::vector<uint8_t> &bytes,
@@ -692,10 +723,10 @@ static void bpe_small_piece(const Tok &t, const std::vector<uint8_t> &bytes,
     std::array<SmallSym, BpeWorkspace::kSmallPieceLimit> first;
     std::array<SmallSym, BpeWorkspace::kSmallPieceLimit> second;
     size_t n = bytes.size();
-    uint32_t off = 0;
+    uint64_t off = 0;
     for (size_t i = 0; i < n; ++i) {
-        uint32_t len = uint32_t(t.byte_syms[bytes[i]].size());
-        first[i] = {bytes[i], off, len};
+        uint64_t len = uint64_t(t.byte_syms[bytes[i]].size());
+        first[i] = {bytes[i], off};
         off += len;
     }
     SmallSym *cur = first.data();
@@ -712,13 +743,14 @@ static void bpe_small_piece(const Tok &t, const std::vector<uint8_t> &bytes,
             }
         }
         if (best == kBpeNoRank) break;
-        uint32_t merged = make_merged_symbol(
-            ws, cur[best_pos].off, cur[best_pos].len + cur[best_pos + 1].len);
+        uint64_t end = best_pos + 2 < count ? cur[best_pos + 2].off
+                                            : uint64_t(ws.piece_data.size());
+        BpeSym merged = make_merged_symbol(ws, cur[best_pos].off, end - cur[best_pos].off);
         size_t out_count = 0;
         for (size_t i = 0; i < count;) {
             if (i + 1 < count &&
                 pair_rank_ids(t, ws, cur[i].sym, cur[i + 1].sym) == best) {
-                next[out_count++] = {merged, cur[i].off, cur[i].len + cur[i + 1].len};
+                next[out_count++] = {merged, cur[i].off};
                 i += 2;
             } else {
                 next[out_count++] = cur[i++];
@@ -756,46 +788,46 @@ static void bpe_piece(const Tok &t, const std::vector<uint8_t> &bytes, std::vect
     }
     ws.prepare_large();
     if (ws.nodes.size() < n) ws.nodes.resize(n);
-    uint32_t off = 0;
+    uint64_t off = 0;
     for (size_t i = 0; i < n; ++i) {
         BpeNode &node = ws.nodes[i];
-        uint32_t len = uint32_t(t.byte_syms[bytes[i]].size());
-        node.prev = i ? int32_t(i - 1) : kBpeNoNode;
-        node.next = i + 1 < n ? int32_t(i + 1) : kBpeNoNode;
+        node.prev = i ? uint32_t(i - 1) : kBpeNoNode;
+        node.next = i + 1 < n ? uint32_t(i + 1) : kBpeNoNode;
         node.bprev = kBpeNoNode;
         node.bnext = kBpeNoNode;
         node.sym = bytes[i];
         node.edge_rank = kBpeNoRank;
         node.egen = 0;
         node.off = off;
-        node.len = len;
-        off += len;
+        off += t.byte_syms[bytes[i]].size();
     }
     ws.live = uint32_t(n);
     for (size_t i = 0; i + 1 < n; ++i) edge_add(t, ws, uint32_t(i), uint32_t(i + 1));
     while (!ws.ranks_empty()) {
         uint32_t winner = ws.min_rank();
-        int32_t head = ws.bucket_head(winner);
-        uint32_t first = uint32_t(head);
+        uint32_t head = ws.bucket_head(winner);
+        uint32_t first = head;
         BpeNode &first_node = ws.nodes[first];
-        uint32_t first_right = uint32_t(first_node.next);
-        uint32_t left_sym = first_node.sym;
-        uint32_t right_sym = ws.nodes[first_right].sym;
+        uint32_t first_right = first_node.next;
+        BpeSym left_sym = first_node.sym;
+        BpeSym right_sym = ws.nodes[first_right].sym;
         bool same_symbol =
             left_sym == right_sym || sym_view(t, ws, left_sym) == sym_view(t, ws, right_sym);
-        uint32_t merged_sym = make_merged_symbol(
-            ws, first_node.off, first_node.len + ws.nodes[first_right].len);
+        uint32_t after_right = ws.nodes[first_right].next;
+        uint64_t right_end =
+            after_right == kBpeNoNode ? uint64_t(ws.piece_data.size()) : ws.nodes[after_right].off;
+        BpeSym merged_sym =
+            make_merged_symbol(ws, first_node.off, right_end - first_node.off);
         ws.occ.clear();
-        for (int32_t x = head; x != kBpeNoNode; x = ws.nodes[x].bnext)
-            ws.occ.push_back({uint32_t(x), ws.nodes[x].egen});
+        for (uint32_t x = head; x != kBpeNoNode; x = ws.nodes[x].bnext)
+            ws.occ.push_back({x, ws.nodes[x].egen});
         if (ws.occ.size() * 4 >= ws.live) {
             ws.detach_rank(winner);
             ws.skip_bucket_rank = winner;
             uint32_t cur = 0;
-            while (cur != uint32_t(kBpeNoNode)) {
+            while (cur != kBpeNoNode) {
                 if (ws.nodes[cur].edge_rank == winner) merge_nodes(t, ws, cur, merged_sym);
-                int32_t next = ws.nodes[cur].next;
-                cur = next == kBpeNoNode ? uint32_t(kBpeNoNode) : uint32_t(next);
+                cur = ws.nodes[cur].next;
             }
             ws.skip_bucket_rank = kBpeNoRank;
         } else {
@@ -811,10 +843,9 @@ static void bpe_piece(const Tok &t, const std::vector<uint8_t> &bytes, std::vect
             }
         }
     }
-    for (uint32_t cur = 0; cur != uint32_t(kBpeNoNode);) {
+    for (uint32_t cur = 0; cur != kBpeNoNode;) {
         out.push_back(symbol_vocab_id(t, ws, ws.nodes[cur].sym));
-        int32_t next = ws.nodes[cur].next;
-        cur = next == kBpeNoNode ? uint32_t(kBpeNoNode) : uint32_t(next);
+        cur = ws.nodes[cur].next;
     }
 }
 
@@ -899,7 +930,6 @@ hm_engine_status_t tokenizer_load(Engine &e, const char *path) {
             if (at.id >= kVocab) return HM_ENGINE_E_TOKENIZER;
             tok->id_to_token[at.id] = at.content;
             tok->added.push_back(at);
-            tok->max_added_len = std::max<uint32_t>(tok->max_added_len, uint32_t(at.content.size()));
         }
     }
     std::sort(tok->added.begin(), tok->added.end(), [](const AddedTok &a, const AddedTok &b) {
