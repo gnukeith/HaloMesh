@@ -510,6 +510,11 @@ pub fn allocate_token_floor_drafts(
             max_committed,
         };
     }
+    // Reach uses each stream's desired per-sequence cap rather than its
+    // lead-capped allowance: an ahead/lead-capped leader must not drag the
+    // common target down and throttle laggard peers that need catch-up drafts.
+    // Streams denied by the lead cap (allowed == 0) cannot use drafts and are
+    // skipped; a fully capped set falls back to the 1.000 anchor floor.
     let mut upper = u64::MAX;
     for (stream, &allowed) in streams.iter().zip(&allowed_rows) {
         if stream.max_drafts == 0 || allowed == 0 || stream.weight == 0 {
@@ -519,9 +524,7 @@ pub fn allocate_token_floor_drafts(
         if acceptance == 0 {
             continue;
         }
-        let weight = u64::from(stream.weight);
-        let per_seq_cap = u64::from(allowed).div_ceil(weight);
-        let reach = 1000u64.saturating_add(acceptance.saturating_mul(per_seq_cap));
+        let reach = 1000u64.saturating_add(acceptance.saturating_mul(u64::from(stream.max_drafts)));
         upper = upper.min(reach);
     }
     let upper = upper.clamp(1000, u64::from(u32::MAX)) as u32;
@@ -582,17 +585,23 @@ pub fn allocate_token_floor_drafts(
         })
         .collect();
     if target_permille == 1000 && row_budget > 0 {
-        // Tiny-budget progress guarantee: hand out one draft row per eligible
-        // stream in order while the common floor stays at the anchor token.
+        // Tiny-budget progress guarantee: hand out at most one row per
+        // sequence (bounded by weight) to eligible streams in order while the
+        // common floor stays at the anchor token.
         let mut remaining = row_budget;
-        for (grant, &allowed) in grants.iter_mut().zip(&allowed_rows) {
+        for ((grant, &allowed), stream) in grants.iter_mut().zip(&allowed_rows).zip(streams.iter())
+        {
             if remaining == 0 {
                 break;
             }
-            if allowed == 0 {
+            if stream.acceptance_permille == 0
+                || stream.weight == 0
+                || stream.max_drafts == 0
+                || allowed == 0
+            {
                 continue;
             }
-            let rows = remaining.min(allowed);
+            let rows = remaining.min(allowed).min(stream.weight);
             if rows > 0 {
                 grant.drafts_per_seq = 1;
                 grant.draft_rows = rows;

@@ -18,8 +18,9 @@ use halomesh_control_plane::ffi::{
     HM_STEP_KIND_CANCEL, HM_STEP_KIND_DECODE, HM_STEP_KIND_PREFILL,
     HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS, HM_STEP_MAX_SLOTS, HM_TOKEN_FLAG_FINAL, HmRuntimeImage,
     HmRuntimeSampleParams, HmStepBatch, HmTokenCb, HmTokenEvent, ImageRecord, LiveArmorConfig,
-    LiveArmorGuard, LiveAudioBackend, LiveAudioConfig, PrefixAttach, PreparedArmor, SamplingParams,
-    StringSink, TokenSink, UnavailableArmor, UnavailableAudio, model_scope_id,
+    LiveArmorGuard, LiveAudioBackend, LiveAudioConfig, PrefixAttach, PreparedArmor,
+    PreparedToolCalls, SamplingParams, StringSink, TokenSink, UnavailableArmor, UnavailableAudio,
+    model_scope_id,
 };
 use halomesh_control_plane::http::{AppConfig, build_router};
 use halomesh_control_plane::keys::{AuthContext, KeyStore};
@@ -4429,6 +4430,105 @@ fn ffi_token_floor_seeds_are_bounded_and_metrics_exposed() {
 }
 
 #[test]
+fn ffi_staggered_arrival_keeps_early_decoder_speculation() {
+    let emitted: Vec<u32> = (2000..2400).collect();
+    let engine = BatchMockEngine::new(1000)
+        .with_step_delay(Duration::from_millis(1))
+        .with_emit_tokens(emitted.clone());
+    let backend = batch_backend_with(&engine, batch_ext_with_seed_drafts(), false, Some(16), None);
+    let (dir, auths, scheduler) = scheduler_with_users(backend, &[7, 8]);
+    let auth_a = auths[0].clone();
+    let auth_b = auths[1].clone();
+    let scope_a = SpecScope {
+        user_id: 7,
+        model_id: model_scope_id("halomesh-model"),
+        tokenizer_hash: scheduler.config().tokenizer_fingerprint,
+    };
+    let prompt_a = vec![1, 2, 3, 4, 5, 6, 7, 8];
+    let mut history = prompt_a.clone();
+    history.extend(&emitted);
+    {
+        let mut speculator = scheduler.speculator().lock().expect("speculator");
+        speculator.commit_tokens(scope_a, &history);
+    }
+    let scheduler_a = scheduler.clone();
+    let early = std::thread::spawn(move || {
+        let sink = StringSink::default();
+        scheduler_a
+            .submit_batch(
+                &auth_a,
+                7,
+                "halomesh-model",
+                prompt_a,
+                260,
+                false,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &sink,
+            )
+            .expect("early decoder")
+    });
+    engine.wait_for_steps(200);
+    let scheduler_b = scheduler.clone();
+    let late = std::thread::spawn(move || {
+        let sink = StringSink::default();
+        scheduler_b
+            .submit_batch(
+                &auth_b,
+                8,
+                "halomesh-model",
+                vec![9, 9, 9, 9],
+                10,
+                false,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &sink,
+            )
+            .expect("late arrival")
+    });
+    let early_result = early.join().expect("join early");
+    let late_result = late.join().expect("join late");
+    assert_eq!(early_result.output_tokens, 260);
+    assert_eq!(late_result.output_tokens, 10);
+
+    let records = engine.records();
+    let late_first_decode = records
+        .iter()
+        .enumerate()
+        .find_map(|(step, record)| {
+            record
+                .slots
+                .iter()
+                .any(|slot| slot.seq_id == 2 && slot.kind == HM_STEP_KIND_DECODE)
+                .then_some(step)
+        })
+        .expect("late sequence must enter decode");
+    assert!(
+        records.iter().enumerate().any(|(step, record)| {
+            step > late_first_decode
+                && record
+                    .slots
+                    .iter()
+                    .any(|slot| slot.seq_id == 1 && slot.kind == HM_STEP_KIND_DECODE)
+        }),
+        "early decoder must still be active after the late sequence enters decode"
+    );
+    let seeds = engine.seeds();
+    assert!(
+        seeds.iter().any(|seed| {
+            seed.seq_id == 1
+                && seed.step >= late_first_decode
+                && seed.source == HM_DRAFT_SOURCE_SUFFIX
+                && !seed.tokens.is_empty()
+        }),
+        "early decoder must keep speculation after a staggered arrival: late_decode={late_first_decode}, seeds={seeds:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn live_armor_prepared_consent_raii_cancel_timeout_and_fail_closed() {
     let lib = std::env::var("HALOMESH_ARMOR_LIB")
         .map(PathBuf::from)
@@ -4468,7 +4568,7 @@ fn live_armor_prepared_consent_raii_cancel_timeout_and_fail_closed() {
     // Prepared handles freed by Drop without evaluation must not leak or
     // corrupt the next single-use handle.
     for _ in 0..4 {
-        let cancel = ArmorCancel::new();
+        let cancel = Arc::new(ArmorCancel::new());
         match guard
             .prepare_tool_calls(&benign, long_deadline(), &cancel)
             .expect("prepare benign")
@@ -4488,7 +4588,7 @@ fn live_armor_prepared_consent_raii_cancel_timeout_and_fail_closed() {
         }],
         d1_attention: "set",
     };
-    let cancel = ArmorCancel::new();
+    let cancel = Arc::new(ArmorCancel::new());
     match guard
         .prepare_tool_calls(&rail, long_deadline(), &cancel)
         .expect("pre-rail is a closed verdict")
@@ -4499,6 +4599,51 @@ fn live_armor_prepared_consent_raii_cancel_timeout_and_fail_closed() {
         PreparedArmor::Ready(_) => panic!("destructive rail call was prepared"),
     }
 
+    // A mock/empty handle evaluated against destructive calls must fail closed
+    // instead of looping over zero handles and returning Allow.
+    let mock_err = guard
+        .evaluate_prepared_tool_calls(PreparedToolCalls::mock(), &rail, long_deadline(), &cancel)
+        .expect_err("mock prepared handle must fail closed against live guard");
+    assert!(
+        matches!(mock_err, ArmorError::Failed(_)),
+        "unexpected error: {mock_err:?}"
+    );
+
+    // A handle prepared for a benign job must never authorize a different job.
+    let cancel = Arc::new(ArmorCancel::new());
+    let prepared = match guard
+        .prepare_tool_calls(&benign, long_deadline(), &cancel)
+        .expect("prepare benign for wrong-job check")
+    {
+        PreparedArmor::Ready(prepared) => prepared,
+        PreparedArmor::PreRailDenied(reason) => panic!("benign call denied: {reason}"),
+    };
+    let wrong_job = guard
+        .evaluate_prepared_tool_calls(prepared, &rail, long_deadline(), &cancel)
+        .expect_err("prepared benign handle must fail closed on destructive job");
+    assert!(
+        matches!(wrong_job, ArmorError::Failed(_)),
+        "unexpected error: {wrong_job:?}"
+    );
+
+    // A different cancel flag than prepare-time must fail closed.
+    let cancel_a = Arc::new(ArmorCancel::new());
+    let cancel_b = Arc::new(ArmorCancel::new());
+    let prepared = match guard
+        .prepare_tool_calls(&benign, long_deadline(), &cancel_a)
+        .expect("prepare benign for wrong-cancel check")
+    {
+        PreparedArmor::Ready(prepared) => prepared,
+        PreparedArmor::PreRailDenied(reason) => panic!("benign call denied: {reason}"),
+    };
+    let wrong_cancel = guard
+        .evaluate_prepared_tool_calls(prepared, &benign, long_deadline(), &cancel_b)
+        .expect_err("prepared handle must fail closed on cancel flag mismatch");
+    assert!(
+        matches!(wrong_cancel, ArmorError::Failed(_)),
+        "unexpected error: {wrong_cancel:?}"
+    );
+
     // Token-budget overflow fails closed during prepare and frees any handle.
     let oversized = ArmorJob {
         user_id: 7,
@@ -4506,7 +4651,7 @@ fn live_armor_prepared_consent_raii_cancel_timeout_and_fail_closed() {
         calls: benign.calls.clone(),
         d1_attention: "set",
     };
-    let cancel = ArmorCancel::new();
+    let cancel = Arc::new(ArmorCancel::new());
     let overflow = guard
         .prepare_tool_calls(&oversized, long_deadline(), &cancel)
         .err()
@@ -4517,7 +4662,7 @@ fn live_armor_prepared_consent_raii_cancel_timeout_and_fail_closed() {
     );
 
     // Cancellation after prepare fails closed and still frees the handle.
-    let cancel = ArmorCancel::new();
+    let cancel = Arc::new(ArmorCancel::new());
     let prepared = match guard
         .prepare_tool_calls(&benign, long_deadline(), &cancel)
         .expect("prepare before cancel")
@@ -4532,7 +4677,7 @@ fn live_armor_prepared_consent_raii_cancel_timeout_and_fail_closed() {
     assert_eq!(cancelled, ArmorError::Cancelled);
 
     // Expired deadline fails closed and still frees the handle.
-    let cancel = ArmorCancel::new();
+    let cancel = Arc::new(ArmorCancel::new());
     let expired =
         guard.prepare_tool_calls(&benign, Instant::now() + Duration::from_millis(1), &cancel);
     match expired {
@@ -4553,7 +4698,7 @@ fn live_armor_prepared_consent_raii_cancel_timeout_and_fail_closed() {
     }
 
     // Real forward still succeeds after all error/free paths.
-    let cancel = ArmorCancel::new();
+    let cancel = Arc::new(ArmorCancel::new());
     let prepared = match guard
         .prepare_tool_calls(&benign, long_deadline(), &cancel)
         .expect("prepare final benign")
@@ -4565,4 +4710,16 @@ fn live_armor_prepared_consent_raii_cancel_timeout_and_fail_closed() {
         .evaluate_prepared_tool_calls(prepared, &benign, long_deadline(), &cancel)
         .expect("evaluate final benign");
     assert_eq!(verdict, ArmorVerdict::Allow);
+
+    // Dropping the guard before its prepared handle must keep armor + lib
+    // alive until hm_armor_free_prepared runs, then close and dlclose.
+    let prepared = match guard
+        .prepare_tool_calls(&benign, long_deadline(), &cancel)
+        .expect("prepare before guard drop")
+    {
+        PreparedArmor::Ready(prepared) => prepared,
+        PreparedArmor::PreRailDenied(reason) => panic!("benign call denied: {reason}"),
+    };
+    drop(guard);
+    drop(prepared);
 }

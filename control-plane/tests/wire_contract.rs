@@ -102,11 +102,11 @@ impl ArmorGuard for RecordingArmor {
         &self,
         _job: &ArmorJob,
         _deadline: Instant,
-        _cancel: &ArmorCancel,
+        _cancel: &Arc<ArmorCancel>,
     ) -> Result<PreparedArmor, ArmorError> {
         self.preflight
             .clone()
-            .map(|()| PreparedArmor::Ready(PreparedToolCalls::default()))
+            .map(|()| PreparedArmor::Ready(PreparedToolCalls::mock()))
     }
 
     fn evaluate_prepared_tool_calls(
@@ -114,7 +114,7 @@ impl ArmorGuard for RecordingArmor {
         _prepared: PreparedToolCalls,
         job: &ArmorJob,
         _deadline: Instant,
-        _cancel: &ArmorCancel,
+        _cancel: &Arc<ArmorCancel>,
     ) -> Result<ArmorVerdict, ArmorError> {
         self.inspect_tool_calls(job)
     }
@@ -1244,7 +1244,7 @@ impl ArmorGuard for PreRailArmor {
         &self,
         _job: &ArmorJob,
         _deadline: Instant,
-        _cancel: &ArmorCancel,
+        _cancel: &Arc<ArmorCancel>,
     ) -> Result<PreparedArmor, ArmorError> {
         Ok(PreparedArmor::PreRailDenied(
             "deterministic rail: destructive command".to_owned(),
@@ -1256,7 +1256,7 @@ impl ArmorGuard for PreRailArmor {
         _prepared: PreparedToolCalls,
         _job: &ArmorJob,
         _deadline: Instant,
-        _cancel: &ArmorCancel,
+        _cancel: &Arc<ArmorCancel>,
     ) -> Result<ArmorVerdict, ArmorError> {
         Err(ArmorError::Failed(
             "pre-rail denial must not evaluate or touch FabricGate".to_owned(),
@@ -1279,9 +1279,9 @@ impl ArmorGuard for CancellableArmor {
         &self,
         _job: &ArmorJob,
         _deadline: Instant,
-        _cancel: &ArmorCancel,
+        _cancel: &Arc<ArmorCancel>,
     ) -> Result<PreparedArmor, ArmorError> {
-        Ok(PreparedArmor::Ready(PreparedToolCalls::default()))
+        Ok(PreparedArmor::Ready(PreparedToolCalls::mock()))
     }
 
     fn evaluate_prepared_tool_calls(
@@ -1289,7 +1289,7 @@ impl ArmorGuard for CancellableArmor {
         _prepared: PreparedToolCalls,
         job: &ArmorJob,
         deadline: Instant,
-        cancel: &ArmorCancel,
+        cancel: &Arc<ArmorCancel>,
     ) -> Result<ArmorVerdict, ArmorError> {
         if let Ok(mut jobs) = self.jobs.lock() {
             jobs.push(job.clone());

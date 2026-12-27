@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::tokenizer;
 use halomesh_control_plane::scheduler::{
-    AcceptanceEma, DrrPlanner, FabricGate, FairnessStream, PendingUserWork,
+    AcceptanceEma, DrrPlanner, FabricGate, FairnessGrant, FairnessStream, PendingUserWork,
     allocate_token_floor_drafts,
 };
 use halomesh_control_plane::speculation::{
@@ -263,6 +263,120 @@ fn token_floor_allocator_matches_expected_floor_and_lead_cap() {
     ];
     let allocation = allocate_token_floor_drafts(&empty, 64, 4);
     assert!(allocation.grants.iter().all(|g| g.draft_rows == 0));
+}
+
+#[test]
+fn tiny_budget_allocator_does_not_overcharge_or_reward_zero_acceptance() {
+    // Three identical streams with 2 rows: one row per stream, never two rows
+    // charged to Stream 0 for a single draft.
+    let equal = vec![
+        FairnessStream {
+            committed: 0,
+            acceptance_permille: 500,
+            weight: 1,
+            max_drafts: 8,
+        };
+        3
+    ];
+    let allocation = allocate_token_floor_drafts(&equal, 2, 3);
+    assert_eq!(allocation.target_permille, 1000);
+    assert_eq!(
+        allocation.grants[0],
+        FairnessGrant {
+            drafts_per_seq: 1,
+            draft_rows: 1,
+        }
+    );
+    assert_eq!(
+        allocation.grants[1],
+        FairnessGrant {
+            drafts_per_seq: 1,
+            draft_rows: 1,
+        }
+    );
+    assert_eq!(
+        allocation.grants[2],
+        FairnessGrant {
+            drafts_per_seq: 0,
+            draft_rows: 0,
+        }
+    );
+    assert!(allocation.grants.iter().map(|g| g.draft_rows).sum::<u32>() <= 2);
+
+    // A zero-acceptance stream must never steal a tiny-budget row from
+    // eligible peers (three streams force the common target back to 1000).
+    let mixed = vec![
+        FairnessStream {
+            committed: 0,
+            acceptance_permille: 0,
+            weight: 1,
+            max_drafts: 8,
+        },
+        FairnessStream {
+            committed: 0,
+            acceptance_permille: 500,
+            weight: 1,
+            max_drafts: 8,
+        },
+        FairnessStream {
+            committed: 0,
+            acceptance_permille: 500,
+            weight: 1,
+            max_drafts: 8,
+        },
+    ];
+    let allocation = allocate_token_floor_drafts(&mixed, 1, 3);
+    assert_eq!(allocation.target_permille, 1000);
+    assert_eq!(
+        allocation.grants[0],
+        FairnessGrant {
+            drafts_per_seq: 0,
+            draft_rows: 0,
+        }
+    );
+    assert_eq!(
+        allocation.grants[1],
+        FairnessGrant {
+            drafts_per_seq: 1,
+            draft_rows: 1,
+        }
+    );
+    assert_eq!(
+        allocation.grants[2],
+        FairnessGrant {
+            drafts_per_seq: 0,
+            draft_rows: 0,
+        }
+    );
+}
+
+#[test]
+fn lead_capped_leader_does_not_throttle_laggard_catchup_drafts() {
+    let work = vec![
+        FairnessStream {
+            committed: 2,
+            acceptance_permille: 600,
+            weight: 1,
+            max_drafts: 8,
+        },
+        FairnessStream {
+            committed: 0,
+            acceptance_permille: 600,
+            weight: 1,
+            max_drafts: 8,
+        },
+    ];
+    let allocation = allocate_token_floor_drafts(&work, 16, 3);
+    assert_eq!(
+        allocation.grants[0].drafts_per_seq, 1,
+        "leader must stay capped at its lead room: {:?}",
+        allocation.grants
+    );
+    assert_eq!(
+        allocation.grants[1].drafts_per_seq, 3,
+        "laggard must receive full catch-up drafts: {:?}",
+        allocation.grants
+    );
 }
 
 #[derive(Clone, Copy)]
