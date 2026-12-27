@@ -6705,6 +6705,75 @@ static void test_late_seeds() {
     CHECK(hm_engine_seed_drafts(&e,17,tool,3,HM_DRAFT_SOURCE_TEMPLATE) == HM_ENGINE_OK);
     CHECK(step_plan_build(e,b,p) == HM_ENGINE_OK && !p.spec_verify);
     CHECK(p.rows.size() == 1 && !p.slots[0].draft_source && !p.slots[0].deferred);
+
+    // Unconditional deferred drafting: even with suffix_limit == 0, propose_batch defers
+    // drafting off the Token-0 critical path and resolve_drafts runs it on the next step.
+    {
+        hm_engine de;
+        de.suffix_limit = 0;
+        de.slot_seq.resize(4);
+        SeqState ds;
+        ds.slot = 2;
+        ds.seq_id = 41;
+        ds.processed = 96;
+        ds.emitted = 1;
+        ds.sp.flags = 1;
+        ds.sp.temperature = 0.f;
+        de.slot_seq[ds.slot] = de.seqs[ds.seq_id] = &ds;
+        DraftRequest dreq[1] = {{&ds, 314u}};
+        CHECK(propose_batch(de, dreq, 1, 7) == HM_ENGINE_OK);
+        CHECK(ds.offer.step == 7u && ds.offer.anchor == 314u && ds.offer.count == 5u);
+        CHECK(ds.pending_draft_count == 0u && ds.pending_q_probs.empty());
+
+        hm_step_batch_t db{};
+        db.abi_version = HM_ENGINE_ABI_VERSION;
+        db.world_size = HM_ENGINE_WORLD_SIZE;
+        db.step_id = 8;
+        db.n_slots = db.n_inline_tokens = 1;
+        db.slots[0].seq_id = 41;
+        db.slots[0].flags = db.slots[0].token_count = 1;
+        db.slots[0].token_offset = 0;
+        db.inline_tokens[0] = 314u;
+        de.last_step_id = 7;
+        StepPlan dp;
+        CHECK(step_plan_build(de, db, dp) == HM_ENGINE_OK && dp.spec_verify);
+        CHECK(dp.slots[0].deferred && !dp.slots[0].draft_source && dp.slots[0].token_count == 6u);
+        std::vector<uint32_t> dwords;
+        CHECK(plan_build_words(dp, dwords) == HM_ENGINE_OK);
+        StepPlan dpeer;
+        plan_parse_words(dwords, dpeer);
+        CHECK(dpeer.slots[0].deferred);
+        auto bad_unflagged = dpeer;
+        bad_unflagged.slots[0].deferred = false;
+        auto dmodel = +[](Engine &engine, const DraftBatch &batch, uint64_t step) {
+            CHECK(step == 7u && batch.size == 1u && batch.rows == 5u);
+            auto &s = *engine.slot_seq[batch.slots[0].slot];
+            for (unsigned j = 0; j < 5u; ++j) s.pending_drafts[j] = 500u + j;
+            s.pending_draft_count = 5u;
+            return HM_ENGINE_OK;
+        };
+        CHECK(resolve_drafts(de, bad_unflagged, *dmodel) == HM_ENGINE_E_PROTOCOL);
+        CHECK(resolve_drafts(de, dpeer, *dmodel) == HM_ENGINE_OK);
+        CHECK(!dpeer.slots[0].deferred);
+        for (unsigned j = 0; j < 5u; ++j)
+            CHECK(dpeer.spec_drafts[j] == 500u + j && dpeer.rows[j + 1u].token_id == 500u + j);
+    }
+
+    // Post-Token-0 ordering helper: emit fires strictly before save_predecessor/bookkeeping,
+    // and bookkeeping is skipped if emission returns an error.
+    {
+        std::vector<int> order;
+        auto st = run_emit_then_bookkeep(
+            [&]() { order.push_back(1); return HM_ENGINE_OK; },
+            [&]() { order.push_back(2); return HM_ENGINE_OK; });
+        CHECK(st == HM_ENGINE_OK && order.size() == 2u && order[0] == 1 && order[1] == 2);
+
+        order.clear();
+        auto err_st = run_emit_then_bookkeep(
+            [&]() { order.push_back(1); return HM_ENGINE_E_HIP; },
+            [&]() { order.push_back(2); return HM_ENGINE_OK; });
+        CHECK(err_st == HM_ENGINE_E_HIP && order.size() == 1u && order[0] == 1);
+    }
 }
 
 static void test_dspark_head_rows() {

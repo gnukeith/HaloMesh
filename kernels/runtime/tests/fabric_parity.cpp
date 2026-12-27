@@ -249,7 +249,9 @@ void compare_drafts(hm_engine &e, bool sampled) {
         seq->sp.top_k = sampled ? 37 : 0;
         seq->sp.top_p = sampled ? .95f : 0.f;
         requests[i] = {seq,91+i};
-        check(propose_batch(e,{requests.data()+i,1},1,e.last_step_id),"single draft");
+        DraftBatch single_batch;
+        check(plan_drafts(e,{requests.data()+i,1},1,single_batch,0),"single draft plan");
+        check(run_drafts(e,single_batch,e.last_step_id),"single draft");
         require(seq->pending_draft_count == 1+i%5,"single draft depth");
         expected[i].assign(seq->pending_drafts,seq->pending_drafts+seq->pending_draft_count);
         probabilities[i] = seq->pending_q_probs;
@@ -257,7 +259,9 @@ void compare_drafts(hm_engine &e, bool sampled) {
                 "single draft distribution length");
     }
     for (unsigned b : {2u,4u,8u,16u}) {
-        check(propose_batch(e,{requests.data(),b},b,e.last_step_id),"cohort draft");
+        DraftBatch cohort_batch;
+        check(plan_drafts(e,{requests.data(),b},b,cohort_batch,0),"cohort draft plan");
+        check(run_drafts(e,cohort_batch,e.last_step_id),"cohort draft");
         check(check_device_error(e),"draft device check");
         for (unsigned i = 0; i < b; ++i) {
             auto *s = requests[i].seq;

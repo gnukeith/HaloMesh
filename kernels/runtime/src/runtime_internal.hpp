@@ -1832,6 +1832,14 @@ hm_engine_status_t exchange_residual_sums(Engine &e, const float *local_sums, ui
                                           float (*out_sums)[3]);
 hm_engine_status_t readback_pick(Engine &e, uint32_t *chosen);
 hm_engine_status_t save_predecessor(Engine &e, SeqState &seq, uint32_t first, uint32_t count);
+// Guarantees Token-0 / verified token emission runs before post-emit
+// predecessor saving, MTP seeding, prefix capture, and deferred offer creation.
+template<class EmitFn, class PostFn>
+inline hm_engine_status_t run_emit_then_bookkeep(EmitFn &&emit, PostFn &&post) {
+    hm_engine_status_t st = emit();
+    if (st != HM_ENGINE_OK) return st;
+    return post();
+}
 hm_engine_status_t greedy_verify_picks(Engine &e, const StepPlan &plan, uint32_t remaining,
                                        uint32_t eos);
 hm_engine_status_t mtp_seed(Engine &e, uint32_t rows, std::span<const int> row_seqslot,
