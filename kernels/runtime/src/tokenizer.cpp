@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 
 namespace hmrt {
 
@@ -81,10 +83,16 @@ struct JP {
             case 't': out.push_back('\t'); break;
             case 'u': {
                 uint32_t cp = hex4();
-                if (cp >= 0xD800 && cp <= 0xDBFF && p + 1 < end && p[0] == '\\' && p[1] == 'u') {
+                if (fail) break;
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    if (end - p < 2 || p[0] != '\\' || p[1] != 'u') { fail = true; break; }
                     p += 2;
                     uint32_t lo = hex4();
+                    if (fail || lo < 0xDC00 || lo > 0xDFFF) { fail = true; break; }
                     cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    fail = true;
+                    break;
                 }
                 put_utf8(out, cp);
                 break;
@@ -95,7 +103,8 @@ struct JP {
         fail = true;
         return out;
     }
-    J val() {
+    J val(int depth = 0) {
+        if (depth > 128) { fail = true; return {}; }
         ws();
         J v;
         if (p >= end) { fail = true; return v; }
@@ -108,13 +117,27 @@ struct JP {
             ++p;
             ws();
             if (p < end && *p == '}') { ++p; return v; }
+            std::unordered_set<std::string> seen;
             while (!fail) {
                 ws();
                 std::string k = str();
+                if (fail) break;
+                if (v.o.size() < 16) {
+                    for (const auto &kv : v.o) {
+                        if (kv.first == k) { fail = true; break; }
+                    }
+                } else {
+                    if (seen.empty()) {
+                        seen.reserve(v.o.size() * 2);
+                        for (const auto &kv : v.o) seen.insert(kv.first);
+                    }
+                    if (!seen.insert(k).second) fail = true;
+                }
+                if (fail) break;
                 ws();
                 if (p >= end || *p != ':') { fail = true; break; }
                 ++p;
-                J x = val();
+                J x = val(depth + 1);
                 v.o.emplace_back(std::move(k), std::move(x));
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
@@ -127,24 +150,31 @@ struct JP {
             ws();
             if (p < end && *p == ']') { ++p; return v; }
             while (!fail) {
-                v.a.push_back(val());
+                v.a.push_back(val(depth + 1));
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
                 if (p < end && *p == ']') { ++p; break; }
                 fail = true;
             }
         } else if (c == 't') {
+            if (end - p < 4 || std::memcmp(p, "true", 4) != 0) { fail = true; return v; }
             v.t = J::BOOL; v.b = true; p += 4;
         } else if (c == 'f') {
+            if (end - p < 5 || std::memcmp(p, "false", 5) != 0) { fail = true; return v; }
             v.t = J::BOOL; v.b = false; p += 5;
         } else if (c == 'n') {
+            if (end - p < 4 || std::memcmp(p, "null", 4) != 0) { fail = true; return v; }
             v.t = J::NUL; p += 4;
         } else {
             v.t = J::NUM;
             const char *s = p;
             while (p < end && (std::isdigit((unsigned char)*p) || *p == '-' || *p == '+' || *p == '.' ||
                                *p == 'e' || *p == 'E')) ++p;
-            v.n = std::strtod(std::string(s, p).c_str(), nullptr);
+            if (p == s) { fail = true; return v; }
+            std::string num(s, p);
+            char *ep = nullptr;
+            v.n = std::strtod(num.c_str(), &ep);
+            if (ep != num.c_str() + num.size() || !std::isfinite(v.n)) { fail = true; return v; }
         }
         return v;
     }
@@ -310,10 +340,10 @@ static size_t match_main(const std::vector<uint32_t> &cps, size_t i) {
     if (is_WS(c)) {
         size_t j = i;
         while (j < n && is_WS(cps[j])) ++j;
-        /* alt d: \s*[\r\n]+ -> ends with one or more newlines */
-        size_t k = j;
-        while (k > i && (cps[k - 1] == '\r' || cps[k - 1] == '\n')) --k;
-        if (k < j) return j - i;
+        /* alt d: \s*[\r\n]+ -> greedily match up to the rightmost CR/LF in the whitespace run */
+        size_t last_nl = j;
+        while (last_nl > i && cps[last_nl - 1] != '\r' && cps[last_nl - 1] != '\n') --last_nl;
+        if (last_nl > i) return last_nl - i;
         /* alt e: \s+(?!\S): all but the last whitespace before non-space */
         if (j == n) return j - i;
         if (j - i >= 2) return (j - i) - 1;
@@ -451,28 +481,46 @@ hm_engine_status_t tokenizer_load(Engine &e, const char *path) {
     std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     JP parser{data.data(), data.data() + data.size()};
     J root = parser.val();
-    if (parser.fail || root.t != J::OBJ) return HM_ENGINE_E_TOKENIZER;
+    parser.ws();
+    if (parser.fail || parser.p != parser.end || root.t != J::OBJ) return HM_ENGINE_E_TOKENIZER;
     auto *model = root.get("model");
     auto *vocab = model ? model->get("vocab") : nullptr;
     auto *merges = model ? model->get("merges") : nullptr;
     auto *added = root.get("added_tokens");
     if (!vocab || vocab->t != J::OBJ || !merges || merges->t != J::ARR) return HM_ENGINE_E_TOKENIZER;
+    auto parse_token_id = [](const J &v, uint32_t &out_id) {
+        if (v.t != J::NUM || !std::isfinite(v.n) || v.n < 0.0 || v.n >= double(kVocab) ||
+            std::floor(v.n) != v.n)
+            return false;
+        out_id = static_cast<uint32_t>(v.n);
+        return true;
+    };
     auto tok = std::make_unique<Tok>();
     tok->id_to_token.resize(kVocab);
     initialize_byte_map(*tok);
     for (const auto &kv : vocab->o) {
-        uint32_t id = uint32_t(kv.second.n);
-        if (id >= kVocab) return HM_ENGINE_E_TOKENIZER;
+        uint32_t id = 0;
+        if (!parse_token_id(kv.second, id)) return HM_ENGINE_E_TOKENIZER;
         tok->vocab.emplace(kv.first, id);
         tok->id_to_token[id] = kv.first;
     }
     for (size_t i = 0; i < merges->a.size(); ++i) {
-        const std::string &m = merges->a[i].s;
-        size_t sp = m.find(' ');
-        if (sp == std::string::npos) return HM_ENGINE_E_TOKENIZER;
-        std::string key = m.substr(0, sp);
-        key.push_back('\0');
-        key += m.substr(sp + 1);
+        const J &entry = merges->a[i];
+        std::string key;
+        if (entry.t == J::STR) {
+            size_t sp = entry.s.find(' ');
+            if (sp == std::string::npos) return HM_ENGINE_E_TOKENIZER;
+            key = entry.s.substr(0, sp);
+            key.push_back('\0');
+            key += entry.s.substr(sp + 1);
+        } else if (entry.t == J::ARR && entry.a.size() == 2 &&
+                   entry.a[0].t == J::STR && entry.a[1].t == J::STR) {
+            key = entry.a[0].s;
+            key.push_back('\0');
+            key += entry.a[1].s;
+        } else {
+            return HM_ENGINE_E_TOKENIZER;
+        }
         tok->ranks.emplace(std::move(key), uint32_t(i));
     }
     if (added && added->t == J::ARR) {
@@ -480,9 +528,11 @@ hm_engine_status_t tokenizer_load(Engine &e, const char *path) {
             auto *id = a.get("id");
             auto *content = a.get("content");
             auto *special = a.get("special");
-            if (!id || !content || content->t != J::STR) return HM_ENGINE_E_TOKENIZER;
-            AddedTok at{uint32_t(id->n), content->s, special && special->t == J::BOOL && special->b};
-            if (at.id >= kVocab) return HM_ENGINE_E_TOKENIZER;
+            if (!id || !content || content->t != J::STR || content->s.empty())
+                return HM_ENGINE_E_TOKENIZER;
+            uint32_t tok_id = 0;
+            if (!parse_token_id(*id, tok_id)) return HM_ENGINE_E_TOKENIZER;
+            AddedTok at{tok_id, content->s, special && special->t == J::BOOL && special->b};
             tok->id_to_token[at.id] = at.content;
             tok->added.push_back(at);
             tok->max_added_len = std::max<uint32_t>(tok->max_added_len, uint32_t(at.content.size()));

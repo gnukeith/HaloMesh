@@ -1191,6 +1191,7 @@ struct Engine {
     uint32_t pingpong_min = 256;
     bool yoco_skip = true, pair_qkv = true, cp_graph = false, tier1_fusions = false;
     bool pingpong = true, rdma_zero_copy = true;
+    bool wedged_teardown = false;
     std::unique_ptr<CpProgram> cp;
     bool cp_capture() const { return cp && cp->capturing; }
     bool hip_graphs = true, adaptive = true, gpu_spin_sync = true;

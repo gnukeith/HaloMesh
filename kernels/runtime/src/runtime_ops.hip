@@ -3029,7 +3029,8 @@ struct HeadZipCur {
 
 /* F6: Fused head GEMV + local argmax for all-greedy M<=16 decode.
  * Preserves the exact 4-chain dense_accumulate + dense_sum + sum_wave order of
- * dense.hip and the exact tie-breaking / NaN / kPickError rules of k_logits_argmax.
+ * dense.hip and the tie-breaking rules of k_logits_argmax; any nonfinite logit
+ * latches err and poisons every affected row with kPickError / -INFINITY.
  * Uses 192 B inside the idle, self-resetting 256-byte hc_counters buffer. */
 template <unsigned Rows, bool Packed, bool AddMain = false, bool Exact = false,
           bool SmNt = true>
@@ -3126,7 +3127,6 @@ __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, h
                 const float value =
                     AddMain ? (main_logits[size_t(indices[first + r]) * n_local + col] + dot)
                             : dot;
-                if (!isfinite(value)) hm::reject(err);
                 sh_v[r][wave] = value;
                 sh_id[r][wave] = col;
             }
@@ -3144,18 +3144,27 @@ __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, h
     if (r >= Rows || (!Exact && first + r >= m)) return;
     float bv = -INFINITY;
     uint32_t bt = UINT32_MAX;
+    bool row_nonfinite = false;
 #pragma unroll
     for (unsigned w = 0; w < 4; ++w) {
         const float v = sh_v[r][w];
         const uint32_t id = sh_id[r][w];
-        if (id == UINT32_MAX || isnan(v)) continue;
+        if (id == UINT32_MAX) continue;
+        if (!isfinite(v)) {
+            row_nonfinite = true;
+            continue;
+        }
         if (bt == UINT32_MAX || v > bv || (v == bv && id < bt)) {
             bv = v;
             bt = id;
         }
     }
     const unsigned row_idx = first + r;
-    if (bt != UINT32_MAX) {
+    if (row_nonfinite) {
+        hm::reject(err);
+        atomicMax(reinterpret_cast<unsigned long long *>(best_keys + row_idx),
+                  static_cast<unsigned long long>(UINT64_MAX));
+    } else if (bt != UINT32_MAX) {
         const uint64_t key = shortlist_key(bv, bt);
         atomicMax(reinterpret_cast<unsigned long long *>(best_keys + row_idx),
                   static_cast<unsigned long long>(key));
@@ -3169,10 +3178,11 @@ __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, h
         done_counts[row_idx] = 0u;
         uint32_t tok = UINT32_MAX;
         float val = -INFINITY;
-        decode_shortlist_key(best, col_off, tok, val);
+        if (best != UINT64_MAX) decode_shortlist_key(best, col_off, tok, val);
         const uint32_t dev_err = __hip_atomic_load(err, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-        tokens[row_idx] = (!row_idx && dev_err) ? kPickError : tok;
-        vals[row_idx] = val;
+        const bool bad = (best == UINT64_MAX) || (dev_err != 0u);
+        tokens[row_idx] = bad ? kPickError : tok;
+        vals[row_idx] = bad ? -INFINITY : val;
     }
 }
 #endif

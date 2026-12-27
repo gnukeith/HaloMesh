@@ -264,6 +264,12 @@ static hm_engine_status_t post_transfer(Engine &lane, const void *src, void *dst
         if (!ops::wait_flag(lane.stream,&f.done,ticket,e.device_error)) return fail(HM_ENGINE_E_HIP);
         old = {};
         if (result) {
+            if (!e.rdma_zero_copy) {
+                // Pageable host memory stages synchronously on the CPU thread inside
+                // hipMemcpyAsync(H2D), so the RDMA worker must finish writing `result` first.
+                auto pst = drain_pipe(e);
+                if (pst != HM_ENGINE_OK) return fail(pst);
+            }
             copy = e.rdma_zero_copy ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice;
             if (hipMemcpyAsync(dst,result,output,copy,stream) != hipSuccess ||
                 !ops::signal_seq(lane.stream,&f.consumed,ticket)) return fail(HM_ENGINE_E_HIP);

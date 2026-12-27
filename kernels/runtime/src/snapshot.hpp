@@ -39,6 +39,7 @@ struct SnapshotFiles {
     // Each rank has one writer. Only its current scope needs a generation.
     std::mutex publication;
     uint64_t writing_scope = 0, generation = 0;
+    std::atomic<uint64_t> temp_seq{0};
     bool purge(uint64_t scope);
     SnapshotHeader header(PrefixKey key, unsigned tokens, const SnapshotMeta &meta) const;
     using Transfer = std::function<bool(void *,size_t)>;

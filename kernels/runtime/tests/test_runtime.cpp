@@ -6851,6 +6851,263 @@ static void test_sharded_gpu_spec_sampling() {
     }
 }
 
+static void test_audit_slice1_runtime_regressions() {
+    namespace fs = std::filesystem;
+    char tmp_dir[] = HM_TEST_BUILD_DIR "/audit-s1-XXXXXX";
+    CHECK(mkdtemp(tmp_dir));
+    fs::path dir(tmp_dir);
+
+    auto write_file = [](const fs::path &p, const std::string &content) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(content.data(), std::streamsize(content.size()));
+        CHECK(f.good());
+    };
+
+    // 1. High #22: parse_manifest must reject 64-bit multiplication overflow on local_shape.
+    {
+        fs::path ok_mf = dir / "valid.manifest.json";
+        write_file(ok_mf,
+            R"({"rank":0,"world_size":3,"sections":{"text":{"size":4096}},"tensors":[)"
+            R"({"name":"head.weight","dtype":"F32","axis":"full",)"
+            R"("local_shape":[1,1],"logical_shape":[1,1],)"
+            R"("destination":{"section":"text","offset":0,"length":4}}]})");
+        IndexFile ok_idx{};
+        CHECK(parse_index_file(ok_mf.c_str(), 0, &ok_idx) == HM_ENGINE_OK);
+
+        fs::path mf = dir / "overflow.manifest.json";
+        write_file(mf,
+            R"({"rank":0,"world_size":3,"sections":{"text":{"size":4096}},"tensors":[)"
+            R"({"name":"head.weight","dtype":"F32","axis":"full",)"
+            R"("local_shape":[2147418113,2147549185],"logical_shape":[2147418113,2147549185],)"
+            R"("destination":{"section":"text","offset":0,"length":4}}]})");
+        IndexFile idx{};
+        CHECK(parse_index_file(mf.c_str(), 0, &idx) == HM_ENGINE_E_LOAD);
+    }
+
+    // 2. High #21: resolve_layout must reject negative layer index (avoiding group_alloc stack OOB).
+    {
+        fs::path mf = dir / "neglayer.manifest.json";
+        write_file(mf,
+            R"({"rank":0,"world_size":3,"sections":{"text":{"size":4096}},"tensors":[)"
+            R"({"name":"layers.-1.attn.wq_b.weight","dtype":"F32","axis":"row",)"
+            R"("local_shape":[1,1],"logical_shape":[1,1],)"
+            R"("destination":{"section":"text","offset":0,"length":4}}]})");
+        IndexFile idx{};
+        CHECK(parse_index_file(mf.c_str(), 0, &idx) == HM_ENGINE_E_LOAD);
+    }
+
+    // 3. High #23: unpack_mda2 must reject wrapping offsets and multiplication overflows.
+    {
+        struct __attribute__((packed)) Mda2H {
+            char magic[4];
+            uint32_t version, rows, cols, rank, flags;
+            uint64_t data_len, scales_len, a_count, b_count, pages, exc, vals;
+            uint64_t data_off, scales_off, a_off, b_off, pages_off, exc_off, vals_off;
+        };
+        Mda2H h{};
+        std::memcpy(h.magic, "MDA2", 4);
+        h.version = 2; h.rows = 32; h.cols = 32; h.rank = 32; h.flags = 0;
+        h.data_len = 1024; h.scales_len = 1; h.a_count = 32 * 32; h.b_count = 32 * 32;
+        h.pages = 1; h.exc = (1ULL << 61) - 1; h.vals = 1;
+        h.data_off = 144; h.scales_off = 144; h.a_off = 144; h.b_off = 144;
+        h.pages_off = 144; h.exc_off = 144; h.vals_off = 144;
+        std::vector<uint8_t> buf(4096 + 4096 + 1024 + 512, 0);
+        std::memcpy(buf.data(), &h, sizeof(h));
+        std::vector<uint8_t> out;
+        CHECK(storage_unpack(HM_HMIDX_STORAGE_MODE_A, buf.data(), buf.size(), 2048, out) == 0);
+
+        // Wrapping data_off: 0xfffffffffffffc00ULL + 1024 == 0 <= len.
+        h.pages = 0; h.exc = 0; h.vals = 0;
+        h.data_off = 0xfffffffffffffc00ULL;
+        std::memcpy(buf.data(), &h, sizeof(h));
+        CHECK(storage_unpack(HM_HMIDX_STORAGE_MODE_A, buf.data(), buf.size(), 2048, out) == 0);
+    }
+
+    // 4. High #25: SnapshotFiles::purge and scan must unlink .hmps.tmp.<pid> leftovers.
+    {
+        fs::path snap_root = dir / "snaps";
+        fs::create_directories(snap_root);
+        CHECK(chmod(snap_root.c_str(), 0700) == 0);
+        Engine se;
+        SnapshotFiles sf(snap_root.c_str(), se);
+        CHECK(sf.root >= 0);
+        fs::path scope_dir = snap_root / "scope_0000000000000077";
+        fs::create_directories(scope_dir);
+        CHECK(chmod(scope_dir.c_str(), 0700) == 0);
+        std::string hex64(64, 'a');
+        fs::path tmp_file = scope_dir / (hex64 + ".hmps.tmp.99999");
+        write_file(tmp_file, "stale-tenant-kv");
+        CHECK(chmod(tmp_file.c_str(), 0600) == 0);
+        CHECK(sf.purge(0x77));
+        CHECK(!fs::exists(tmp_file));
+
+        // Re-create stale tmp file and verify startup scan() reaps it too.
+        write_file(tmp_file, "crashed-save");
+        CHECK(chmod(tmp_file.c_str(), 0600) == 0);
+        (void)sf.scan(16);
+        CHECK(!fs::exists(tmp_file));
+    }
+
+    // 5. High #26 & #27: tokenizer_load (empty added_tokens, HF array merges, truncated JSON,
+    //    bad surrogate, non-numeric ID) and match_main newline+indent splitting.
+    {
+        // 5a. Empty added_tokens content must be rejected (no infinite loop on NUL).
+        fs::path bad_empty = dir / "tok_empty_added.json";
+        write_file(bad_empty,
+            R"({"model":{"vocab":{"a":0},"merges":[]},)"
+            R"("added_tokens":[{"id":1,"content":"","special":false}]})");
+        Engine te;
+        CHECK(tokenizer_load(te, bad_empty.c_str()) == HM_ENGINE_E_TOKENIZER);
+
+        // 5b. Truncated literal, bad surrogates, trailing garbage, duplicate key, and non-numeric ID must be rejected.
+        fs::path bad_trunc = dir / "tok_trunc.json";
+        write_file(bad_trunc, R"({"a":t)");
+        CHECK(tokenizer_load(te, bad_trunc.c_str()) == HM_ENGINE_E_TOKENIZER);
+
+        fs::path bad_lo_surr = dir / "tok_lo_surr.json";
+        write_file(bad_lo_surr, R"({"model":{"vocab":{"\udc00":0},"merges":[]}})");
+        CHECK(tokenizer_load(te, bad_lo_surr.c_str()) == HM_ENGINE_E_TOKENIZER);
+
+        fs::path bad_hi_surr = dir / "tok_hi_surr.json";
+        write_file(bad_hi_surr, R"({"model":{"vocab":{"\ud83d":0},"merges":[]}})");
+        CHECK(tokenizer_load(te, bad_hi_surr.c_str()) == HM_ENGINE_E_TOKENIZER);
+
+        fs::path bad_hex = dir / "tok_bad_hex.json";
+        write_file(bad_hex, R"({"model":{"vocab":{"\u123g":0},"merges":[]}})");
+        CHECK(tokenizer_load(te, bad_hex.c_str()) == HM_ENGINE_E_TOKENIZER);
+
+        fs::path bad_trail = dir / "tok_trail.json";
+        write_file(bad_trail, R"({"model":{"vocab":{"a":0},"merges":[]}} trailing)");
+        CHECK(tokenizer_load(te, bad_trail.c_str()) == HM_ENGINE_E_TOKENIZER);
+
+        fs::path bad_dup = dir / "tok_dup_key.json";
+        write_file(bad_dup, R"({"model":{"vocab":{"a":0,"a":1},"merges":[]}})");
+        CHECK(tokenizer_load(te, bad_dup.c_str()) == HM_ENGINE_E_TOKENIZER);
+
+        fs::path bad_id = dir / "tok_bad_id.json";
+        write_file(bad_id, R"({"model":{"vocab":{"a":"not_a_num"},"merges":[]}})");
+        CHECK(tokenizer_load(te, bad_id.c_str()) == HM_ENGINE_E_TOKENIZER);
+
+        fs::path bad_neg = dir / "tok_neg_id.json";
+        write_file(bad_neg, R"({"model":{"vocab":{"a":-5},"merges":[]}})");
+        CHECK(tokenizer_load(te, bad_neg.c_str()) == HM_ENGINE_E_TOKENIZER);
+
+        // 5c. HF >= 0.20 array-format merges [["f","o"]] must load AND match_main must split
+        //     "foo\n    bar" as ["foo", "\n", "   ", " bar"] (NOT "\n   " + " bar").
+        fs::path hf_tok = dir / "tok_hf_merges.json";
+        // Byte-level BPE mapping: ' ' (0x20) -> U+0120 (\u0120), '\n' (0x0A) -> U+010A (\u010a)
+        write_file(hf_tok,
+            R"({"model":{"vocab":{)"
+            R"("f":1,"o":2,"fo":3,"foo":4,"b":5,"a":6,"r":7,"bar":8,)"
+            R"("\u010a":9,"\u0120":10,"\u0120\u0120":11,"\u0120\u0120\u0120":12,)"
+            R"("\u0120b":13,"\u0120ba":14,"\u0120bar":15,)"
+            R"("\u010a\u0120":16,"\u010a\u0120\u0120":17,"\u010a\u0120\u0120\u0120":18)"
+            R"(},"merges":[["f","o"],["fo","o"],["\u0120","b"],["\u0120b","a"],["\u0120ba","r"],)"
+            R"(["\u0120","\u0120"],["\u0120\u0120","\u0120"],)"
+            R"(["\u010a","\u0120"],["\u010a\u0120","\u0120"],["\u010a\u0120\u0120","\u0120"]]},)"
+            R"("added_tokens":[]})");
+        CHECK(tokenizer_load(te, hf_tok.c_str()) == HM_ENGINE_OK);
+        const char *sample = "foo\n    bar";
+        uint32_t ids[32]{};
+        hm_tokenize_req_t req{};
+        req.text = reinterpret_cast<const uint8_t *>(sample);
+        req.text_len = uint32_t(std::strlen(sample));
+        req.out_ids = ids;
+        req.out_cap = 32;
+        hm_tokenize_out_t out{};
+        CHECK(tokenizer_encode(te, req, &out) == HM_ENGINE_OK);
+        // Expected: "foo"(4), "\n"(9), "   "(12), " bar"(15)
+        CHECK(out.out_len == 4 && ids[0] == 4 && ids[1] == 9 && ids[2] == 12 && ids[3] == 15);
+        tokenizer_free(te);
+    }
+
+    // 6. High #20: step_plan_build must not leak SeqState slots or erase pending state on rejected step.
+    {
+        hm_engine pe;
+        pe.slot_seq.assign(kMaxSeqSlots, nullptr);
+        pe.last_step_id = 0;
+        pe.pending_sp[99] = SampleParams{};
+        hm_step_batch_t batch{};
+        batch.abi_version = HM_ENGINE_ABI_VERSION;
+        batch.world_size = HM_ENGINE_WORLD_SIZE;
+        batch.step_id = 1;
+        batch.n_slots = 1;
+        batch.n_inline_tokens = 2;
+        batch.inline_tokens[0] = 10;
+        batch.inline_tokens[1] = 20;
+        batch.slots[0].seq_id = 99;
+        batch.slots[0].kind = 1;
+        batch.slots[0].flags = 2; // first prefill expects pos == 0, pass bogus pos == 5
+        batch.slots[0].pos = 5;
+        batch.slots[0].token_offset = 0;
+        batch.slots[0].token_count = 2;
+        StepPlan plan;
+        CHECK(step_plan_build(pe, batch, plan) == HM_ENGINE_E_PROTOCOL);
+        CHECK(pe.seqs.empty());
+        CHECK(pe.pending_sp.count(99) == 1);
+        for (SeqState *slot : pe.slot_seq) CHECK(slot == nullptr);
+
+        // 6b. Late Phase-2 failure after slot 0 allocates a SeqState must roll back
+        //     created seqs, slot_seq, pending_sp, pending_images, and plan.
+        {
+            uint32_t *pt_dev = nullptr;
+            float *cs_dev = nullptr;
+            if (hipMalloc(&pt_dev, 2u * kPageTableStride * sizeof(uint32_t)) == hipSuccess &&
+                hipMalloc(&cs_dev, 2u * 3u * 4u * kKVDim * sizeof(float)) == hipSuccess) {
+                hm_engine pe2;
+                pe2.page_table_dev = pt_dev;
+                pe2.comp_state = cs_dev;
+                pe2.slot_seq.assign(kMaxSeqSlots, nullptr);
+                pe2.last_step_id = 0;
+                pe2.pending_sp[100] = SampleParams{};
+                pe2.pending_sp[101] = SampleParams{};
+                ImageStore img100{};
+                img100.seq_id = 100;
+                ImageStore img101{};
+                img101.seq_id = 101;
+                pe2.pending_images[100].push_back(img100);
+                pe2.pending_images[101].push_back(img101);
+                // Active vision_stage for seq 999 forces vision_embed on slot 1 (seq 101) to fail in Phase 2.
+                pe2.vision_stage.cursor = true;
+                pe2.vision_stage.seq_id = 999;
+                hm_step_batch_t batch2{};
+                batch2.abi_version = HM_ENGINE_ABI_VERSION;
+                batch2.world_size = HM_ENGINE_WORLD_SIZE;
+                batch2.step_id = 1;
+                batch2.n_slots = 2;
+                batch2.n_inline_tokens = 2;
+                batch2.inline_tokens[0] = 10;
+                batch2.inline_tokens[1] = kImageToken;
+                batch2.slots[0].seq_id = 100;
+                batch2.slots[0].kind = 1;
+                batch2.slots[0].flags = 2;
+                batch2.slots[0].pos = 0;
+                batch2.slots[0].token_offset = 0;
+                batch2.slots[0].token_count = 1;
+                batch2.slots[1].seq_id = 101;
+                batch2.slots[1].kind = 1;
+                batch2.slots[1].flags = 2;
+                batch2.slots[1].pos = 0;
+                batch2.slots[1].token_offset = 1;
+                batch2.slots[1].token_count = 1;
+                StepPlan plan2;
+                CHECK(step_plan_build(pe2, batch2, plan2) == HM_ENGINE_E_PROTOCOL);
+                CHECK(pe2.seqs.empty());
+                CHECK(pe2.pending_sp.count(100) == 1 && pe2.pending_sp.count(101) == 1);
+                CHECK(pe2.pending_images.count(100) == 1 && pe2.pending_images.count(101) == 1);
+                CHECK(plan2.slots.empty() && plan2.rows.empty());
+                for (SeqState *slot : pe2.slot_seq) CHECK(slot == nullptr);
+                (void)hipStreamSynchronize(nullptr);
+            }
+            if (pt_dev) (void)hipFree(pt_dev);
+            if (cs_dev) (void)hipFree(cs_dev);
+        }
+    }
+
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
 int main(int argc, char **argv) {
     if (argc != 1) {
         if (argc != 2 || std::string_view(argv[1]) != "--fabric-parity" || !gpu_tests() ||
@@ -6861,6 +7118,7 @@ int main(int argc, char **argv) {
         real_fabric = true;
         return run_fabric_parity();
     }
+    test_audit_slice1_runtime_regressions();
     CHECK(kRdmaMaxPayload == 80u * 1024 * 1024);
     CHECK(bf16_mode(4096*kHidden, true) == HM_RDMA_MODE_PREFILL_RS_BF16_AG);
     CHECK(bf16_mode(4096*kHidden, false) == HM_RDMA_MODE_PREFILL_BF16_RS_AG);

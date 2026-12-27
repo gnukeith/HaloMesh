@@ -162,6 +162,27 @@ SnapshotHeader SnapshotFiles::header(PrefixKey key, unsigned tokens, const Snaps
     return h;
 }
 
+static bool is_snapshot_temp(std::string_view file) {
+    // Matches `<64-hex>.hmps.tmp.<pid>[.<seq>]`.
+    if (file.size() <= 74 || file.substr(64, 10) != ".hmps.tmp.") return false;
+    for (size_t i = 0; i < 64; ++i) {
+        char c = file[i];
+        bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!hex) return false;
+    }
+    std::string_view suffix = file.substr(74);
+    size_t dot = suffix.find('.');
+    auto all_digits = [](std::string_view s) {
+        if (s.empty()) return false;
+        for (char c : s) {
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    };
+    if (dot == std::string_view::npos) return all_digits(suffix);
+    return all_digits(suffix.substr(0, dot)) && all_digits(suffix.substr(dot + 1));
+}
+
 bool SnapshotFiles::purge(uint64_t scope) {
     if (!scope || root < 0) return false;
     std::lock_guard lock(publication);
@@ -173,7 +194,8 @@ bool SnapshotFiles::purge(uint64_t scope) {
     if (dir.fd < 0) return false;
     bool ok = true;
     visit(dir.fd,[&](std::string_view file) {
-        if (file.ends_with(".hmps") && unlinkat(dir.fd,file.data(),0) && errno != ENOENT) ok = false;
+        if ((file.ends_with(".hmps") || is_snapshot_temp(file)) &&
+            unlinkat(dir.fd,file.data(),0) && errno != ENOENT) ok = false;
     });
     return !fsync(dir.fd) && ok;
 }
@@ -189,7 +211,8 @@ bool SnapshotFiles::save(SnapshotHeader h, SnapshotMeta meta, std::span<uint8_t>
     Fd dir(directory(root,scope_name(h.scope_hash).c_str(),true));
     if (dir.fd < 0) return false;
     auto name = file_name(h.key);
-    auto temp = name+".tmp."+std::to_string(getpid());
+    auto temp = name + ".tmp." + std::to_string(getpid()) + "." +
+                std::to_string(temp_seq.fetch_add(1, std::memory_order_relaxed));
     Fd file(openat(dir.fd,temp.c_str(),common|O_CREAT|O_EXCL|O_WRONLY,0600));
     if (file.fd < 0) return false;
     struct stat st{};
@@ -235,6 +258,10 @@ std::vector<SnapshotHeader> SnapshotFiles::scan(unsigned limit) const {
         Fd dir(directory(root,scope.data(),false));
         if (dir.fd < 0) return;
         visit(dir.fd,[&](std::string_view name) {
+            if (is_snapshot_temp(name)) {
+                (void)unlinkat(dir.fd, name.data(), 0);
+                return;
+            }
             if (name.size() != 69 || !name.ends_with(".hmps")) return;
             Fd file(openat(dir.fd,name.data(),common|O_RDONLY|O_NONBLOCK));
             struct stat st{};

@@ -32,7 +32,7 @@ int split_rows_any_offset(int rows, int rank) {
     return off;
 }
 void group_alloc(int layer_index, int rank, int *first_group, int *count) {
-    int special = layer_index % 3;
+    int special = ((layer_index % 3) + 3) % 3;
     if (rank == special) {
         *first_group = 0;
         *count = 2;

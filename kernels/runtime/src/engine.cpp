@@ -181,38 +181,30 @@ static void poison_fatal_signals(Engine &e) {
 }
 
 void workspace_free(Engine &e) {
-    e.snapshots.reset();
-    e.snapshot_files.reset();
     if (e.fabric_fatal.load(std::memory_order_acquire)) {
         poison_fatal_signals(e);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         const bool a_idle = wait_stream_quiesce(e.stream, deadline);
         const bool b_idle = !e.lane_b || wait_stream_quiesce(e.lane_b->stream, deadline);
         if (!a_idle || !b_idle) {
-            // A wedged GPU queue would block hipStreamSynchronize/hipFree forever
-            // and prevent systemd from restarting the rank. Let process exit trigger
-            // kernel KFD queue eviction and full memory reclamation instead.
+            // A wedged GPU queue would block hipStreamSynchronize, hipFree, or thread
+            // joins (snapshots, compute_lane, prefetch, worker) forever and prevent
+            // systemd from restarting the rank. Skip all blocking teardown and let
+            // process exit trigger kernel KFD queue eviction and full memory reclaim.
             std::fprintf(stderr,
                          "halomesh_runtime: GPU stream did not quiesce after fatal error "
                          "(lane_a=%d lane_b=%d); skipping blocking teardown\n",
                          int(a_idle), int(b_idle));
             std::fflush(stderr);
-            e.compute_lane.stop();
+            e.wedged_teardown = true;
             if (e.worker.thread.joinable()) {
-                auto ws = e.worker.state.load(std::memory_order_acquire);
-                if (ws == Engine::PrefillWorker::Idle || ws == Engine::PrefillWorker::Complete) {
-                    e.worker.state.store(Engine::PrefillWorker::Stop, std::memory_order_release);
-                    e.worker.state.notify_one();
-                    e.worker.thread.join();
-                    e.worker.state.store(Engine::PrefillWorker::Idle, std::memory_order_release);
-                } else {
-                    e.worker.thread.detach();
-                }
+                e.worker.thread.detach();
             }
-            e.prefetch.stop();
             return;
         }
     }
+    e.snapshots.reset();
+    e.snapshot_files.reset();
     e.compute_lane.stop();
     stop_prefill_worker(e);
     if (e.stream) report_cleanup(hipStreamSynchronize(static_cast<hipStream_t>(e.stream)));
@@ -929,7 +921,8 @@ void engine_release_fabric(Engine &e) {
     workspace_free(e);
     // If workspace_free bailed out on a wedged GPU stream with a detached worker
     // still referencing RDMA state, leave RDMA cleanup to OS process exit.
-    if (e.fabric.rdma && (!e.fabric_fatal.load(std::memory_order_acquire) || !e.ws)) {
+    if (e.fabric.rdma && !e.wedged_teardown &&
+        (!e.fabric_fatal.load(std::memory_order_acquire) || !e.ws)) {
         hm_rdma_engine_destroy(e.fabric.rdma);
         e.fabric.rdma = nullptr;
     }
@@ -1201,12 +1194,107 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
         if (tk >= uint32_t(kVocab)) return HM_ENGINE_E_INVALID;
     ops::set_ctx(e.stream, e.device_error);
     clear_device_error(e);
+
+    // Phase 1: Validate every slot before mutating Engine state, allocating SeqState slots,
+    // sending RDMA vision-cancel commands, or writing tenant embeddings to e.img_embed.
+    uint32_t needed_new_seqs = 0;
+    uint32_t non_image_rows = 0;
+    for (uint32_t si = 0; si < batch.n_slots; ++si) {
+        const hm_step_slot_t &slot = batch.slots[si];
+        if (slot.total_prompt_tokens > HM_CONTEXT_MAX ||
+            (slot.late_flags & ~HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS))
+            return HM_ENGINE_E_PROTOCOL;
+        for (unsigned j = 0; j < si; ++j)
+            if (batch.slots[j].seq_id == slot.seq_id) return HM_ENGINE_E_PROTOCOL;
+        if (slot.kind == 3) continue;
+        if (slot.kind > 2 || slot.token_count == 0 ||
+            slot.token_count > HM_STEP_PREFILL_RING_TOKENS)
+            return HM_ENGINE_E_PROTOCOL;
+        if (uint32_t(slot.token_offset) > tokens.size() ||
+            uint32_t(slot.token_count) > tokens.size() - uint32_t(slot.token_offset))
+            return HM_ENGINE_E_PROTOCOL;
+        SeqState *existing = seq_lookup(e, slot.seq_id, false);
+        if (!existing) ++needed_new_seqs;
+        const uint32_t processed = existing ? existing->processed : 0;
+        const uint32_t emitted = existing ? existing->emitted : 0;
+        const uint32_t pruned_target = existing ? existing->pruned_target : 0;
+        const uint32_t prefix_end = existing ? existing->prefix_end : 0;
+        const size_t avail_images = existing
+            ? (existing->images.size() > existing->next_image
+                   ? existing->images.size() - existing->next_image
+                   : 0)
+            : (e.pending_images.count(slot.seq_id) ? e.pending_images.at(slot.seq_id).size() : 0);
+        const bool has_any_images = existing
+            ? !existing->images.empty()
+            : (e.pending_images.count(slot.seq_id) && !e.pending_images.at(slot.seq_id).empty());
+        if (pruned_target &&
+            (slot.kind != 1 || slot.total_prompt_tokens != pruned_target ||
+             !(slot.late_flags & HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS) ||
+             slot.pos != processed || batch.n_slots != 1))
+            return HM_ENGINE_E_PROTOCOL;
+        PrefixRequest pending_req{};
+        auto pending = e.pending_prefix.find(slot.seq_id);
+        if (pending != e.pending_prefix.end()) {
+            if (slot.kind != 1 || !(slot.flags & 2u) || processed || has_any_images)
+                return HM_ENGINE_E_PROTOCOL;
+            pending_req = pending->second;
+            if (!pending_req.valid() ||
+                (slot.total_prompt_tokens && pending_req.target > slot.total_prompt_tokens))
+                return HM_ENGINE_E_PROTOCOL;
+        }
+        uint32_t start_pos = processed;
+        if (slot.kind == 1 && (slot.flags & 2u)) {
+            if (processed) return HM_ENGINE_E_PROTOCOL;
+            if (pending_req.id != kNoPrefix)
+                start_pos = uint32_t(e.prefixes[pending_req.id].pages.size()) * kWindow;
+            if (slot.pos != start_pos) return HM_ENGINE_E_PROTOCOL;
+        }
+        if ((pending_req.target || prefix_end) &&
+            (slot.kind != 1 || slot.pos != start_pos))
+            return HM_ENGINE_E_PROTOCOL;
+        const bool parked =
+            existing && slot.kind == 1 && emitted && existing->history.end == start_pos + 1;
+        const bool replay = parked && slot.pos == existing->history.end;
+        if (parked && !replay &&
+            (slot.pos != start_pos || tokens[slot.token_offset] != existing->history.at(start_pos)))
+            return HM_ENGINE_E_PROTOCOL;
+        if (uint64_t(start_pos) + replay + slot.token_count > HM_CONTEXT_MAX)
+            return HM_ENGINE_E_CAPACITY;
+        if (slot.kind == 1 && slot.total_prompt_tokens) {
+            uint64_t end = uint64_t(start_pos) + slot.token_count + replay;
+            if (end > slot.total_prompt_tokens ||
+                (slot.late_flags && (slot.flags & 4u) && end != slot.total_prompt_tokens))
+                return HM_ENGINE_E_PROTOCOL;
+        }
+        size_t img_placeholders = 0;
+        for (uint32_t t = 0; t < slot.token_count; ++t) {
+            uint32_t tok = tokens[slot.token_offset + t];
+            if (tok == kImageToken) {
+                if (pruned_target) return HM_ENGINE_E_PROTOCOL;
+                if (pending_req.target || prefix_end) return HM_ENGINE_E_INVALID;
+                ++img_placeholders;
+            }
+        }
+        if (img_placeholders > avail_images) return HM_ENGINE_E_INVALID;
+        if (!img_placeholders) {
+            const uint32_t slot_rows = slot.token_count + uint32_t(replay);
+            if (non_image_rows > uint32_t(kMaxRows) ||
+                slot_rows > uint32_t(kMaxRows) - non_image_rows)
+                return HM_ENGINE_E_CAPACITY;
+            non_image_rows += slot_rows;
+        }
+    }
+    if (needed_new_seqs > 0) {
+        uint32_t free_slots = 0;
+        for (SeqState *slot : e.slot_seq)
+            if (!slot) ++free_slots;
+        if (needed_new_seqs > free_slots) return HM_ENGINE_E_CAPACITY;
+    }
+
     uint32_t counts[HM_STEP_MAX_SLOTS]{};
     bool batch_verify = false;
     for (unsigned i = 0; i < batch.n_slots; ++i) {
         auto &slot = batch.slots[i];
-        if (slot.total_prompt_tokens > HM_CONTEXT_MAX ||
-            (slot.late_flags & ~HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS)) return HM_ENGINE_E_PROTOCOL;
         if (slot.kind || !e.suffix_limit) continue;
         if (auto *s = seq_lookup(e,slot.seq_id,false); s && (s->sp.flags & 1u))
             apply_external_seed(e,*s,e.suffix_limit);
@@ -1217,10 +1305,41 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
     // Image placeholders expand to a variable number of rows outside the spec budget.
     if (batch_verify && std::find(tokens.begin(),tokens.end(),kImageToken) != tokens.end())
         batch_verify = false;
+
+    // Track newly allocated SeqStates and embedded images so any late error (e.g.
+    // vision_embed failure or kMaxRows expansion overflow) rolls back cleanly.
+    std::vector<uint32_t> created_seqs;
+    std::vector<uint32_t> cancel_slots;
+    bool committed = false;
+    struct RollbackGuard {
+        Engine &e;
+        StepPlan &plan;
+        std::vector<uint32_t> &created_seqs;
+        bool &committed;
+        ~RollbackGuard() {
+            if (committed) return;
+            if (plan.n_image_rows && e.img_embed) {
+                if (hipMemsetAsync(e.img_embed, 0, size_t(plan.n_image_rows) * kHidden * 2,
+                                   static_cast<hipStream_t>(e.stream)) != hipSuccess)
+                    e.fabric_fatal = true;
+            }
+            for (uint32_t id : created_seqs) {
+                auto it = e.seqs.find(id);
+                if (it == e.seqs.end()) continue;
+                SeqState *s = it->second;
+                if (!s->images.empty()) e.pending_images[id] = std::move(s->images);
+                if (s->has_sample) e.pending_sp[id] = s->sp;
+                if (s->slot >= 0 && size_t(s->slot) < e.slot_seq.size() && e.slot_seq[s->slot] == s)
+                    e.slot_seq[s->slot] = nullptr;
+                e.seqs.erase(it);
+                delete s;
+            }
+            plan.clear();
+        }
+    } rollback{e, plan, created_seqs, committed};
+
     for (uint32_t si = 0; si < batch.n_slots; ++si) {
         const hm_step_slot_t &slot = batch.slots[si];
-        for (unsigned j = 0; j < si; ++j)
-            if (batch.slots[j].seq_id == slot.seq_id) return HM_ENGINE_E_PROTOCOL;
         SlotMeta meta{};
         meta.seq_id = slot.seq_id;
         meta.kind = slot.kind;
@@ -1230,65 +1349,54 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
         if (auto it = e.seeds.find(slot.seq_id); e.suffix_limit && it != e.seeds.end())
             meta.draft_source = it->second.source;
         if (slot.kind == 3) {
-            meta.pos = slot.pos;
-            auto &stage = e.vision_stage;
-            if (stage.cursor && stage.seq_id == slot.seq_id) {
-                auto st = stage.next == kVisionLayers ? HM_ENGINE_OK :
-                    vision_command(e,kCmdVisionCancel,stage.next,0);
-                if (scrub_vision(e,0,true) != hipSuccess) {
-                    e.fabric_fatal = true;
-                    return HM_ENGINE_E_HIP;
+            // If an active vision stage belongs to this cancelled seq and a later slot
+            // embeds a new image, clear the stage in slot order after Phase 1 validation
+            // so vision_embed does not reject a valid [cancel X, prefill Y+image] batch.
+            if (e.vision_stage.cursor && e.vision_stage.seq_id == slot.seq_id) {
+                bool later_image = false;
+                for (uint32_t sj = si + 1; sj < batch.n_slots && !later_image; ++sj) {
+                    const hm_step_slot_t &ns = batch.slots[sj];
+                    if (ns.kind == 3) continue;
+                    for (uint32_t t = 0; t < ns.token_count; ++t) {
+                        if (tokens[ns.token_offset + t] == kImageToken) {
+                            later_image = true;
+                            break;
+                        }
+                    }
                 }
-                if (st != HM_ENGINE_OK) return st;
+                if (later_image) {
+                    auto &stage = e.vision_stage;
+                    auto st = stage.next == kVisionLayers ? HM_ENGINE_OK :
+                        vision_command(e, kCmdVisionCancel, stage.next, 0);
+                    if (scrub_vision(e, 0, true) != hipSuccess) {
+                        e.fabric_fatal = true;
+                        return HM_ENGINE_E_HIP;
+                    }
+                    if (st != HM_ENGINE_OK) return st;
+                }
             }
-            e.pending_images.erase(slot.seq_id);
-            e.pending_sp.erase(slot.seq_id);
-            e.seeds.erase(slot.seq_id);
+            meta.pos = slot.pos;
+            cancel_slots.push_back(slot.seq_id);
             plan.slots.push_back(meta);
             continue;
         }
-        if (slot.kind > 2 || slot.token_count == 0 ||
-            slot.token_count > HM_STEP_PREFILL_RING_TOKENS)
-            return HM_ENGINE_E_PROTOCOL;
-        if (uint32_t(slot.token_offset) > tokens.size() ||
-            uint32_t(slot.token_count) > tokens.size() - uint32_t(slot.token_offset))
-            return HM_ENGINE_E_PROTOCOL;
+        const bool existed = e.seqs.contains(slot.seq_id);
         SeqState *s = seq_lookup(e, slot.seq_id, true);
         if (!s) return HM_ENGINE_E_CAPACITY;
-        if (s->pruned_target &&
-            (slot.kind != 1 || slot.total_prompt_tokens != s->pruned_target ||
-             !(slot.late_flags & HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS) ||
-             slot.pos != s->processed || batch.n_slots != 1)) return HM_ENGINE_E_PROTOCOL;
+        if (!existed) created_seqs.push_back(slot.seq_id);
         auto pending = e.pending_prefix.find(slot.seq_id);
         if (pending != e.pending_prefix.end()) {
-            if (slot.kind != 1 || !(slot.flags & 2u) || s->processed || !s->images.empty())
-                return HM_ENGINE_E_PROTOCOL;
             meta.prefix = pending->second;
-            if (!meta.prefix.valid() || (meta.total_prompt_tokens && meta.prefix.target > meta.total_prompt_tokens))
-                return HM_ENGINE_E_PROTOCOL;
         }
         meta.sp = s->sp;
         uint32_t start_pos = s->processed;
         if (slot.kind == 1 && (slot.flags & 2u)) {
-            if (s->processed) return HM_ENGINE_E_PROTOCOL;
             if (meta.prefix.id != kNoPrefix)
                 start_pos = uint32_t(e.prefixes[meta.prefix.id].pages.size())*kWindow;
-            if (slot.pos != start_pos) return HM_ENGINE_E_PROTOCOL;
         }
-        if ((meta.prefix.target || s->prefix_end) &&
-            (slot.kind != 1 || slot.pos != start_pos)) return HM_ENGINE_E_PROTOCOL;
         // Parked history includes the final emitted token. KV ends just before it.
         const bool parked = slot.kind == 1 && s->emitted && s->history.end == start_pos+1;
         const bool replay = parked && slot.pos == s->history.end;
-        if (parked && !replay && (slot.pos != start_pos ||
-            tokens[slot.token_offset] != s->history.at(start_pos))) return HM_ENGINE_E_PROTOCOL;
-        if (uint64_t(start_pos)+replay+slot.token_count > HM_CONTEXT_MAX) return HM_ENGINE_E_CAPACITY;
-        if (slot.kind == 1 && meta.total_prompt_tokens) {
-            uint64_t end = uint64_t(start_pos)+slot.token_count+replay;
-            if (end > meta.total_prompt_tokens ||
-                (meta.late_flags && (slot.flags & 4u) && end != meta.total_prompt_tokens))
-                return HM_ENGINE_E_PROTOCOL;
-        }
         meta.pos = start_pos;
         meta.prefix_start = meta.prefix.id != kNoPrefix ? start_pos : s->prefix_start;
         uint32_t slot_index = uint32_t(plan.slots.size());
@@ -1330,8 +1438,6 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
         }
         for (uint32_t t = 0; t < slot.token_count; ++t) {
             uint32_t tok = tokens[slot.token_offset + t];
-            if (tok == kImageToken && s->pruned_target) return HM_ENGINE_E_PROTOCOL;
-            if (tok == kImageToken && (meta.prefix.target || s->prefix_end)) return HM_ENGINE_E_INVALID;
             if (start_pos >= HM_CONTEXT_MAX || plan.rows.size() >= kMaxRows) return HM_ENGINE_E_CAPACITY;
             if (tok == kImageToken) {
                 auto index = s->next_image+consumed_images[si];
@@ -1389,11 +1495,28 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
         plan.slots[slot_index].token_count = uint32_t(plan.rows.size()) - row_start;
     }
     if (plan.rows.size() > uint32_t(kMaxRows)) return HM_ENGINE_E_CAPACITY;
+    // Commit cancel-slot side effects only after all slots and vision embeddings succeed.
+    for (uint32_t cancel_id : cancel_slots) {
+        auto &stage = e.vision_stage;
+        if (stage.cursor && stage.seq_id == cancel_id) {
+            auto st = stage.next == kVisionLayers ? HM_ENGINE_OK :
+                vision_command(e, kCmdVisionCancel, stage.next, 0);
+            if (scrub_vision(e, 0, true) != hipSuccess) {
+                e.fabric_fatal = true;
+                return HM_ENGINE_E_HIP;
+            }
+            if (st != HM_ENGINE_OK) return st;
+        }
+        e.pending_images.erase(cancel_id);
+        e.pending_sp.erase(cancel_id);
+        e.seeds.erase(cancel_id);
+    }
     for (unsigned i = 0; i < plan.slots.size(); ++i) {
         const auto &slot = plan.slots[i];
         if (!slot.kind) e.seeds.erase(slot.seq_id);
         if (consumed_images[i]) e.seqs.at(slot.seq_id)->next_image += consumed_images[i];
     }
+    committed = true;
     return HM_ENGINE_OK;
 }
 
@@ -1632,8 +1755,14 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_create(const hm_engine_co
 extern "C" HM_RUNTIME_API void hm_engine_destroy(hm_engine_t *eng) {
     if (!eng) return;
     try {
-        engine_release_fabric(static_cast<Engine &>(*eng));
-        tokenizer_free(static_cast<Engine &>(*eng));
+        auto &e = static_cast<Engine &>(*eng);
+        engine_release_fabric(e);
+        if (e.wedged_teardown) {
+            // Leave Engine alive until _exit(1) so a detached prefill worker cannot
+            // UAF Engine/Worker state and ~CpProgram() cannot block on a wedged GPU queue.
+            return;
+        }
+        tokenizer_free(e);
         delete static_cast<hm_engine *>(eng);
     } catch (...) {
     }

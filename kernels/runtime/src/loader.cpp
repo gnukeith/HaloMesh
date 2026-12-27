@@ -310,15 +310,25 @@ static bool resolve_layout(const std::string &name, uint32_t rank, IndexTensor &
     } else {
         int L = -1;
         std::string rest;
+        auto parse_nonneg_layer = [](std::string_view s, int &out_l) {
+            if (s.empty() || s.size() > 6) return false;
+            int v = 0;
+            for (char ch : s) {
+                if (ch < '0' || ch > '9') return false;
+                v = v * 10 + (ch - '0');
+            }
+            out_l = v;
+            return true;
+        };
         if (name.rfind("layers.", 0) == 0) {
             size_t dot = name.find('.', 7);
             if (dot == std::string::npos) return false;
-            L = std::atoi(name.substr(7, dot - 7).c_str());
+            if (!parse_nonneg_layer(std::string_view(name).substr(7, dot - 7), L)) return false;
             rest = name.substr(dot + 1);
         } else if (name.rfind("mtp.", 0) == 0) {
             size_t dot = name.find('.', 4);
             if (dot == std::string::npos) return false;
-            L = std::atoi(name.substr(4, dot - 4).c_str());
+            if (!parse_nonneg_layer(std::string_view(name).substr(4, dot - 4), L)) return false;
             rest = name.substr(dot + 1);
             /* mtp top-level tensors have rest such as main_proj.weight */
         } else {
@@ -718,9 +728,12 @@ static hm_engine_status_t parse_manifest(const std::string &text, uint32_t rank,
         }
         uint32_t isz = itemsize(t.dtype);
         if (!isz) return HM_ENGINE_E_LOAD;
-        uint64_t want = uint64_t(t.local_rows) * t.local_cols * isz;
-        if (t.axis != 3 && want != t.logical_len) return HM_ENGINE_E_LOAD;
-        if (t.axis == 3 && uint64_t(t.local_rows) * isz != t.logical_len) return HM_ENGINE_E_LOAD;
+        __uint128_t want128 = __uint128_t(t.local_rows) * __uint128_t(t.local_cols) * __uint128_t(isz);
+        if (t.axis != 3 && (want128 > UINT64_MAX || uint64_t(want128) != t.logical_len))
+            return HM_ENGINE_E_LOAD;
+        __uint128_t flat128 = __uint128_t(t.local_rows) * __uint128_t(isz);
+        if (t.axis == 3 && (flat128 > UINT64_MAX || uint64_t(flat128) != t.logical_len))
+            return HM_ENGINE_E_LOAD;
         uint64_t sec_sz = out->section_sizes[t.section];
         if (t.dest_off > sec_sz || t.stored_len > sec_sz - t.dest_off || (t.dest_off & 15u) != 0)
             return HM_ENGINE_E_LOAD;
@@ -1094,17 +1107,24 @@ static bool unpack_mda2(const uint8_t *src, size_t len, uint64_t logical, std::v
     if (len < sizeof(H)) return false;
     H h;
     std::memcpy(&h, src, sizeof(h));
+    const uint64_t total_elems = uint64_t(h.rows) * uint64_t(h.cols);
     if (std::memcmp(h.magic, "MDA2", 4) != 0 || h.version != 2 || h.rank != 32 || h.flags != 0 ||
-        h.rows == 0 || h.cols == 0 || h.rows % 32 || h.cols % 32 || h.data_len != uint64_t(h.rows) * h.cols ||
+        h.rows == 0 || h.cols == 0 || h.rows % 32 || h.cols % 32 ||
+        total_elems > UINT32_MAX || h.data_len != total_elems ||
         h.scales_len != uint64_t(h.rows / 32) * (h.cols / 32) || h.a_count != uint64_t(32) * h.cols ||
         h.b_count != uint64_t(h.rows) * 32)
         return false;
-    if (logical != uint64_t(h.rows) * h.cols * 2) return false;
-    auto check = [&](uint64_t off, uint64_t bytes) { return off >= sizeof(H) && (off % 16) == 0 && off + bytes <= len; };
-    if (!check(h.data_off, h.data_len) || !check(h.scales_off, h.scales_len) ||
-        !check(h.a_off, h.a_count * 4) || !check(h.b_off, h.b_count * 4) ||
-        !check(h.pages_off, h.pages * 4) || !check(h.exc_off, h.exc * 8) ||
-        !check(h.vals_off, h.vals * 2))
+    if (logical != total_elems * 2) return false;
+    if (h.pages > UINT32_MAX || h.exc > UINT32_MAX || h.vals > UINT32_MAX) return false;
+    auto check_mul = [&](uint64_t off, uint64_t count, uint64_t stride) {
+        if (off < sizeof(H) || (off % 16) != 0 || off > len) return false;
+        __uint128_t bytes = __uint128_t(count) * __uint128_t(stride);
+        return bytes <= __uint128_t(len - off);
+    };
+    if (!check_mul(h.data_off, h.data_len, 1) || !check_mul(h.scales_off, h.scales_len, 1) ||
+        !check_mul(h.a_off, h.a_count, 4) || !check_mul(h.b_off, h.b_count, 4) ||
+        !check_mul(h.pages_off, h.pages, 4) || !check_mul(h.exc_off, h.exc, 8) ||
+        !check_mul(h.vals_off, h.vals, 2))
         return false;
     const uint8_t *codes = src + h.data_off;
     const uint8_t *scales = src + h.scales_off;
