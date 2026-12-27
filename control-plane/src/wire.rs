@@ -1293,16 +1293,17 @@ pub fn build_prompt(
     }
 
     // 2. Reorder tool_result blocks to match preceding assistant tool_calls.
-    let mut last_ids: Vec<String> = Vec::new();
+    const INDEX_THRESHOLD: usize = 16;
+    let mut last_calls: &[NormalizedCall] = &[];
+    let mut call_order = None;
     for message in &mut merged {
         if message.role == "assistant" && !message.tool_calls.is_empty() {
-            last_ids = message
-                .tool_calls
-                .iter()
-                .map(|call| call.id.clone())
-                .collect();
+            last_calls = &message.tool_calls;
+            call_order = None;
         } else if message.role == "user"
+            && last_calls.len() > 1
             && let Some(blocks) = &mut message.content_blocks
+            && blocks.len() > 1
         {
             let tool_positions: Vec<usize> = blocks
                 .iter()
@@ -1313,21 +1314,32 @@ pub fn build_prompt(
                 .map(|(index, _)| index)
                 .collect();
             if tool_positions.len() > 1 {
+                // Index only when there are enough results to pay for building it.
+                if call_order.is_none()
+                    && last_calls.len() >= INDEX_THRESHOLD
+                    && tool_positions.len() >= INDEX_THRESHOLD
+                {
+                    let mut ranks = std::collections::HashMap::with_capacity(last_calls.len());
+                    for (i, call) in last_calls.iter().enumerate() {
+                        ranks.insert(call.id.as_str(), i);
+                    }
+                    call_order = Some(ranks);
+                }
                 let mut keyed: Vec<(usize, Value)> = tool_positions
                     .iter()
                     .map(|&pos| {
-                        let block = &blocks[pos];
-                        let block_id = block
+                        let block = &mut blocks[pos];
+                        // The last matching nonempty ID wins. Missing IDs tie at zero.
+                        let order = block
                             .get("tool_use_id")
                             .and_then(Value::as_str)
+                            .filter(|id| !id.is_empty())
+                            .and_then(|id| match &call_order {
+                                Some(ranks) => ranks.get(id).copied(),
+                                None => last_calls.iter().rposition(|call| call.id == id),
+                            })
                             .unwrap_or_default();
-                        let mut order = 0usize;
-                        for (i, id) in last_ids.iter().enumerate() {
-                            if !id.is_empty() && id == block_id {
-                                order = i;
-                            }
-                        }
-                        (order, block.clone())
+                        (order, block.take())
                     })
                     .collect();
                 keyed.sort_by_key(|(order, _)| *order);
