@@ -36,6 +36,23 @@ static void parity() {
     }
 }
 
+static void exceptions() {
+    for (unsigned s = 0; s <= 255; ++s) {
+        uint32_t word = 0xe4e4e4e4, page = 0;
+        hm_exceptions mask{0x80000001u, 0};
+        uint8_t values[] = {uint8_t(s), 254, 0};
+        hm_scales2 plain{&word, 0x7c7b7a00u | s, nullptr, nullptr, nullptr};
+        if (hm::plain_scales(plain) != (s >= 2 && s <= 252)) fail("U2 scale dispatch");
+        for (unsigned i = 0; i < 16; ++i)
+            if (hm::unpack_scale2<false>(plain, i, word) != hm::scale2(plain, i))
+                fail("unpatched U2 code mismatch");
+        hm_scales2 patched{&word, 0x79787776u, &page, &mask, values};
+        if (hm::plain_scales(patched) || hm::unpack_scale2(patched, 0, word) != s ||
+            hm::unpack_scale2(patched, 31, word) != 254 || hm::unpack_scale2(patched, 1, word) != 119)
+            fail("U2 exception lookup");
+    }
+}
+
 static void arguments() {
     alignas(16) uint8_t bytes[32]{};
     uint32_t word = 0;
@@ -72,6 +89,7 @@ static void arguments() {
 }
 
 int main() {
+    exceptions();
     arguments();
     parity();
 }

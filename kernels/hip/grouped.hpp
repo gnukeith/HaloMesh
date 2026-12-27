@@ -104,16 +104,17 @@ template <unsigned Lanes> HM_GROUPED unsigned weight_scale_row(unsigned row, uns
     return row ^ (slot * (32 / Lanes));
 }
 
-HM_GROUPED unsigned expert_rows(unsigned m, unsigned experts) {
+HM_GROUPED unsigned expert_rows(unsigned m, unsigned experts, bool u2 = false) {
     if (6 * m <= 16 * experts) return 16;
+    if (u2 && 6 * m == 32 * experts) return 32;
     return 6 * m < 32 * experts ? 32 : 64;
 }
 
-HM_GROUPED unsigned tile_limit(unsigned m, unsigned experts) {
+HM_GROUPED unsigned tile_limit(unsigned m, unsigned experts, bool u2 = false) {
     // One initial tile per active expert. Every further tile needs
     // another full tile's worth of jobs, even for skewed routing.
     unsigned active = 6 * m < experts ? 6 * m : experts;
-    return active + (6 * m - active) / expert_rows(m, experts);
+    return active + (6 * m - active) / expert_rows(m, experts, u2);
 }
 
 inline unsigned tile_capacity(unsigned m, unsigned experts) {
@@ -126,6 +127,18 @@ inline unsigned tile_capacity(unsigned m, unsigned experts) {
 HM_GROUPED bool valid_span(unsigned e, unsigned begin, unsigned end, unsigned m, unsigned experts) {
     return (e || !begin) && begin <= end && end <= 6 * m && end - begin <= m &&
            (e + 1 != experts || end == 6 * m);
+}
+
+// Keep six BF16 route slots within 24 MiB where a full 128-column tile fits.
+// Round down to whole W2 tiles so only the final stripe can have a tail.
+HM_GROUPED unsigned stripe_width(unsigned m, unsigned k) {
+    unsigned tiles = (24u << 20) / (6 * sizeof(hm_bf16) * m * 128);
+    unsigned width = 128 * (tiles ? tiles : 1);
+    return width < k ? width : k;
+}
+
+HM_GROUPED size_t stripe_index(unsigned job, unsigned width, unsigned column) {
+    return size_t(job) * width + column;
 }
 
 // The routed output replaces the quantized input after the first projection.

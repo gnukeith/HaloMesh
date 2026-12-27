@@ -138,8 +138,11 @@ template <bool Upper = false, bool IntegerDot = false> HM_INLINE BfPairs fp4_bf1
 
 // The smallest nonzero product is 2^-9 * 2^-1. WMMA can leave low
 // fractional bits even when every product is integral. Remove them at
-// the K32 boundary. Fold the inverse weight offset into the activation
-// scale when quantizing the row, before sharing it across output columns.
+// the K32 boundary. U2 puts the fixed offset on the activations instead
+// of the weights. Every finite E4M3 value times 1024 fits exactly in BF16.
+HM_INLINE uint16_t mx_prescale(uint16_t e4m3) {
+    return bits(expand(e4m3) * 0x1p10f) >> 16;
+}
 HM_INLINE float mx_group_scale(float sx) { return sx * 0x1p-10f; }
 HM_INLINE float mx_group_sum(float integer_dot, float adjusted_scale = mx_group_scale(1.f)) {
     return __builtin_rintf(integer_dot) * adjusted_scale;

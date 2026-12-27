@@ -311,64 +311,6 @@ hm_status_t stream_dense(hm_context c, const hm_bf16 *x, W w, hm_bf16 *y, unsign
     });
 }
 
-// A wave owns a column of each matrix. Matching columns share the one
-// activation load per strip. Excess columns touch only the larger matrix.
-template <unsigned Rows, bench::Load Policy = bench::Load::normal>
-__global__ void dense_pair(const hm_bf16 *x, hm_zip3 a, hm_zip3 b, hm_bf16 *ya, hm_bf16 *yb,
-                           unsigned m, unsigned na, unsigned nb, unsigned k, unsigned *err) {
-    unsigned col = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (col >= na && col >= nb) return;
-    float first[Rows][4]{}, second[Rows][4]{};
-    const unsigned groups = k / 8;
-    const unsigned q = threadIdx.x & 3u;
-    const unsigned shift = (k >= 2048 && !(k % 1024)) ? ((col * 8u) % groups) : 0u;
-    auto gidx = [&](unsigned step) {
-        unsigned g = step + shift;
-        return g >= groups ? g - groups : g;
-    };
-    ZipRow za = col < na ? zip_row(a, col, k, q) : ZipRow{};
-    ZipRow zb = col < nb ? zip_row(b, col, k, q) : ZipRow{};
-    auto fetch_a = [&](unsigned g) { return col < na ? fetch8_row<Policy>(za, g) : ZipLoad{}; };
-    auto fetch_b = [&](unsigned g) { return col < nb ? fetch8_row<Policy>(zb, g) : ZipLoad{}; };
-    for (unsigned step = lane; step < groups; step += 32) {
-        const unsigned g = gidx(step);
-        Eight wa = col < na ? weights8(a, size_t(g) * 8, fetch_a(g)) : Eight{};
-        Eight wb = col < nb ? weights8(b, size_t(g) * 8, fetch_b(g)) : Eight{};
-        float wfa[8], wfb[8];
-#pragma unroll
-        for (unsigned j = 0; j < 8; ++j) {
-            wfa[j] = expand(wa[j]);
-            wfb[j] = expand(wb[j]);
-        }
-#pragma unroll
-        for (unsigned r = 0; r < Rows; ++r) {
-            if (r >= m) continue;
-            auto input = load<Eight>(x + size_t(r) * k + size_t(g) * 8);
-            if (col < na) {
-#pragma unroll
-                for (unsigned j = 0; j < 8; ++j)
-                    first[r][j % 4] = fmaf(wfa[j], expand(input[j]), first[r][j % 4]);
-            }
-            if (col < nb) {
-#pragma unroll
-                for (unsigned j = 0; j < 8; ++j)
-                    second[r][j % 4] = fmaf(wfb[j], expand(input[j]), second[r][j % 4]);
-            }
-        }
-    }
-#pragma unroll
-    for (unsigned r = 0; r < Rows; ++r) {
-        if (r >= m) continue;
-        auto write = [&](hm_bf16 *out, unsigned n, const float (&acc)[4]) {
-            if (col >= n) return;
-            float sum = sum_wave(dense_sum(acc));
-            if (!lane) store(out, HM_BF16, size_t(r) * n + col, sum, err);
-        };
-        write(ya, na, first[r]);
-        write(yb, nb, second[r]);
-    }
-}
-
 template <class W>
 hm_status_t launch_pair(hm_context c, const hm_bf16 *x, W a, W b, hm_bf16 *ya, hm_bf16 *yb,
                         unsigned m, unsigned na, unsigned nb, unsigned k) {
@@ -386,16 +328,6 @@ hm_status_t launch_pair(hm_context c, const hm_bf16 *x, W a, W b, hm_bf16 *ya, h
                     x, a, ya, m, na, k, SecondProjection<W>{b, yb}, na + nb, c.device_error);
         };
         if constexpr (std::is_same_v<W, hm_zip3>) {
-            if constexpr (Rows == 1 || Rows > 8) {
-                unsigned grid = ((na > nb ? na : nb) + 3) / 4;
-                if (aligned(a.sign_mantissa, 8) && aligned(b.sign_mantissa, 8))
-                    dense_pair<Rows, bench::Load::sm_nt>
-                        <<<grid, 128, 0, stream(c)>>>(x, a, b, ya, yb, m, na, nb, k, c.device_error);
-                else
-                    dense_pair<Rows, bench::Load::normal>
-                        <<<grid, 128, 0, stream(c)>>>(x, a, b, ya, yb, m, na, nb, k, c.device_error);
-                return launched();
-            }
             using enum bench::Load;
             if (aligned(a.sign_mantissa, 8) && aligned(b.sign_mantissa, 8))
                 independent.template operator()<sm_nt>();
@@ -454,9 +386,9 @@ __global__ void dense_tile(const hm_bf16 *x, const hm_bf16 *w, Y *y, unsigned m,
 template <unsigned Rows, unsigned Cols, bool Full, bool Wide, bool Persistent, class Y, class W>
 __device__ __forceinline__ void prefill_tile(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n,
                                               unsigned k, uint32_t *err, TilePosition tile) {
-    constexpr unsigned groups = Cols / 32, height = Wide ? 16 : 32;
+    constexpr unsigned groups = Cols / 32, height = Wide || Rows == 32 ? 16 : 32;
     constexpr unsigned lanes = Persistent ? 8 : Wide ? 16 : 4;
-    constexpr unsigned stride = (Wide || Persistent) ? Rows / 4 : Rows / 2;
+    constexpr unsigned stride = (Wide || Persistent) ? Rows / 4 : Rows == 32 ? 32 : Rows / 2;
     constexpr unsigned depth = (Wide || Persistent) ? 2 : 1, step = lanes * 8;
     constexpr bool zip = std::is_same_v<W, hm_zip3>;
     using Weight = std::conditional_t<zip, ZipLoad, Eight>;
@@ -615,8 +547,11 @@ __device__ __forceinline__ void prefill_tile(const hm_bf16 *x, W w, Y *y, unsign
     if (invalid) reject(err);
 }
 
+template <unsigned Rows, bool Wide>
+constexpr unsigned prefill_threads = (Wide || Rows == 32) ? Rows * 4 : Rows * 2;
+
 template <unsigned Rows, unsigned Cols, bool Full, bool Wide, class Y, class W>
-__global__ __launch_bounds__(Wide ? Rows * 4 : Rows * 2)
+__global__ __launch_bounds__((prefill_threads<Rows, Wide>))
 void prefill(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, unsigned k, uint32_t *err) {
     auto tile = swizzle(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, Wide);
     prefill_tile<Rows, Cols, Full, Wide, false>(x, w, y, m, n, k, err, tile);
@@ -705,7 +640,7 @@ static hm_status_t launch_prefill(hm_context c, const hm_bf16 *x, W w, Y *y,
         }
     }
     if constexpr (std::is_pointer_v<W>) {
-        if (m >= 28 && m <= 48 && n <= 2048 && k >= 4096) {
+        if (m > 32 && m <= 48 && n <= 2048 && k >= 4096) {
             dim3 grid((n + 15) / 16, (m + 15) / 16);
             dense_tile<16><<<grid, 32, 0, hm::stream(c)>>>(x, w, y, m, n, k, c.device_error);
             return hm::launched();
@@ -713,7 +648,7 @@ static hm_status_t launch_prefill(hm_context c, const hm_bf16 *x, W w, Y *y,
     }
     auto run = [&]<unsigned Rows, unsigned Cols, bool Wide>() {
         dim3 grid((n + Cols - 1) / Cols, (m + Rows - 1) / Rows);
-        constexpr unsigned threads = Wide ? Rows * 4 : Rows * 2;
+        constexpr unsigned threads = prefill_threads<Rows, Wide>;
         if (!(m % Rows || n % Cols || k % (Wide ? 128 : 32)))
             prefill<Rows, Cols, true, Wide><<<grid, threads, 0, hm::stream(c)>>>(
                 x, w, y, m, n, k, c.device_error);
@@ -730,7 +665,9 @@ static hm_status_t launch_prefill(hm_context c, const hm_bf16 *x, W w, Y *y,
             return hm::launched();
         }
     }
-    if (wide) {
+    if (m >= 17 && m <= 32)
+        run.template operator()<32, 64, false>();
+    else if (wide) {
         if (m <= 64)
             run.template operator()<64, 64, true>();
         else

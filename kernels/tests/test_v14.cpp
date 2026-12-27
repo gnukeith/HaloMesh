@@ -20,7 +20,13 @@ static void attention_rows() {
             std::copy_n(&expected[(r * groups + g) * k], k, &group[r * k]);
             for (unsigned i = 0; i < k; i += 8) {
                 auto v = hm::attention_strip(src, r * groups * k + i);
-                for (unsigned j = 0; j < 8; ++j) direct[r * k + i + j] = v[j];
+                auto codes = hm::attention_codes<2>(src, r * groups * k + i);
+                for (unsigned j = 0; j < 8; ++j) {
+                    uint8_t u = codes.words[j / 4] >> (8 * (j % 4));
+                    auto value = ref::bf(ref::e4(u) * codes.scale);
+                    if (v[j] != value) fail("direct FP8 row changed BF16 input");
+                    direct[r * k + i + j] = value;
+                }
             }
         }
         if (direct != group) fail("packed attention changed BF16 input");
@@ -37,6 +43,32 @@ static void attention_rows() {
                 float value = ref::e4(i + j) * ref::power(s);
                 if (strip[j] != (std::isnan(value) ? 0x7fc0 : ref::bf(value)))
                     fail("packed attention scale or rounding mismatch");
+            }
+        }
+    }
+}
+
+static void direct_codes() {
+    // A deliberately unaligned record with all 256 byte patterns and all
+    // exponent codes, including scales below the native quantizer floor.
+    vector<uint8_t> bytes(HM_WINDOW_BYTES + 1);
+    auto *src = bytes.data() + 1;
+    for (unsigned s = 0; s < 256; ++s) {
+        for (unsigned i = 0; i < 512; ++i) src[i] = i;
+        std::fill_n(src + 512, 16, s);
+        for (unsigned i = 0; i < 512; i += 16) {
+            auto v = hm::attention_codes<4>(src, i);
+            for (unsigned j = 0; j < 16; ++j) {
+                float x = ref::e4(src[i + j]) * ref::power(s);
+                uint8_t code = v.words[j / 4] >> (8 * (j % 4));
+                if (!std::isfinite(x)) {
+                    if ((code & 127) != 127) fail("nonfinite attention escaped validation");
+                    continue;
+                }
+                float want = ref::expand(ref::bf(x));
+                if (s < 105) want = ref::e4(ref::nearest(want * 0x1p22f, true)) * 0x1p-22f;
+                if (hm::bits(ref::e4(code) * v.scale) != hm::bits(want))
+                    fail("direct attention changed activation");
             }
         }
     }
@@ -64,6 +96,7 @@ static void arguments() {
 }
 
 int main() {
+    direct_codes();
     arguments();
     attention_rows();
 }

@@ -153,6 +153,9 @@ static void grouped_rounding() {
         for (unsigned a = 0; a < 256; ++a) {
             if ((a & 127) == 127) continue;
             float product = ref::e4(a) * w;
+            float prescaled = hm::expand(hm::mx_prescale(ref::bf(ref::e4(a))));
+            if (hm::bits(prescaled * ref::e2(b)) != hm::bits(product))
+                fail("prescaled K32 product changed");
             if (std::trunc(product) != product ||
                 hm::mx_group_sum(product) != ref::e4(a) * ref::e2(b))
                 fail("inexact E4M3 times E2M1 product");
@@ -183,6 +186,38 @@ static void grouped_rounding() {
 }
 
 static void grouped_queue() {
+    if (hm::expert_rows(2048, 384, true) != 32) fail("exactly full BM32 expanded to BM64");
+    if (hm::tile_limit(2048, 384, true) != 756 ||
+        hm::tile_limit(2048, 384, true) > hm::tile_capacity(2048, 384))
+        fail("BM32 tile limit does not fit scratch");
+    if (hm::stripe_width(4096, 5120) != 512 || hm::stripe_width(8192, 5120) != 256)
+        fail("routed stripe exceeds cache budget");
+    for (unsigned m : {1, 6, 12, 16, 32, 1920, 1970, 2048, 3890, 4096, 8192}) {
+        for (unsigned k : {32, 160, 5120, 5152}) {
+            unsigned stride = hm::stripe_width(m, k);
+            if (!stride || stride > k || (stride < k && stride % 128))
+                fail("invalid routed output stride");
+            vector<float> stripe(6 * stride);
+            for (unsigned start = 0; start < k; start += stride) {
+                auto sample = [](unsigned job, unsigned c) {
+                    constexpr float values[] = {0x1p25f, 1, -0x1p25f, 3, -1, 2};
+                    return values[job] + float(c % 11);
+                };
+                unsigned ids[] = {3, 5, 0, 2, 4, 1};
+                unsigned order = hm::expert_order(ids, 6);
+                for (unsigned c = start; c < std::min(start + stride, k); ++c) {
+                    for (unsigned j = 0; j < 6; ++j)
+                        stripe.at(hm::stripe_index(j, stride, c - start)) = sample(j, c);
+                    float sum = 0, want = 0;
+                    for (unsigned e = 0; e < 6; ++e) {
+                        sum += stripe.at(((order >> (3 * e)) & 7) * stride + c - start);
+                        want += sample(std::find(ids, ids + 6, e) - ids, c);
+                    }
+                    if (hm::bits(sum) != hm::bits(want)) fail("striped reduction changed order");
+                }
+            }
+        }
+    }
     for (unsigned experts : {15, 16, 512}) {
         auto ids = v9::tail_ids(experts);
         for (unsigned r = 0; r < v9::tail_rows; ++r)
@@ -195,7 +230,7 @@ static void grouped_queue() {
     }
     // Force one expert to a specified live length, five hot experts,
     // and a sixth replacement outside that length. Vary the tile height.
-    for (unsigned m : {1, 15, 32, 48, 64, 65, 128, 512, 2048, 4096}) {
+    for (unsigned m : {1, 6, 12, 15, 16, 32, 48, 64, 65, 128, 512, 1920, 1970, 2048, 3890, 4096}) {
         for (unsigned experts : {7, 13, 25, 384}) {
             unsigned rows = hm::expert_rows(m, experts);
             for (unsigned len : {0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65}) {
@@ -209,7 +244,8 @@ static void grouped_queue() {
                     for (unsigned pos = begin; pos < end; pos += rows)
                         tiles.push_back(hm::expert_tile(e, pos, end, rows));
                 }
-                if (tiles.size() > hm::tile_capacity(m, experts))
+                if (tiles.size() > hm::tile_limit(m, experts) ||
+                    tiles.size() > hm::tile_capacity(m, experts))
                     fail("empty workgroup or expert queue overflow");
                 vector<unsigned> seen(ids.size());
                 for (auto t : tiles) {

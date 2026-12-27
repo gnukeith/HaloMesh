@@ -49,9 +49,20 @@ template <class T> HM_PACK T patch(T value, unsigned bit, hm_exceptions e, const
     size_t pos = size_t(e.base) + __builtin_popcount(e.mask & (bit - 1));
     return values[pos];
 }
+// A directory can patch any code, including an otherwise ordinary LUT entry.
+HM_PACK bool plain_scales(hm_scales2 s) {
+    if (s.pages) return false;
+    for (unsigned i = 0; i < 4; ++i) {
+        unsigned code = (s.lut >> (8 * i)) & 255;
+        if (code < 2 || code > 252) return false;
+    }
+    return true;
+}
+template <bool HasExceptions = true>
 HM_PACK uint8_t unpack_scale2(hm_scales2 s, size_t i, unsigned word) {
     unsigned code = word >> (2 * (i % 16)) & 3;
     uint8_t raw = s.lut >> (code * 8);
+    if constexpr (!HasExceptions) return raw;
     return s.pages
                ? patch(raw, 1u << (i % 32), s.exceptions[s.pages[i / 1024] + i / 32 % 32], s.values)
                : raw;
@@ -268,6 +279,43 @@ inline bool wide_prefill(bool zip, unsigned m, unsigned n, unsigned k) {
 
 // Logical offsets count channels. Eight aligned channels share one
 // UE8M0 scale and stay within the same 528-byte attention record.
+template <unsigned Words> struct AttentionCodes {
+    unsigned words[Words];
+    float scale;
+};
+
+// Native attention emits scales >= 2^-22. With exponents through 119,
+// every finite E4M3 byte expands exactly to BF16. Outside that interval
+// reproduce the BF16 round trip and the projection's minimum scale.
+template <unsigned Words>
+HM_PACK AttentionCodes<Words> attention_codes(const uint8_t *src, size_t i) {
+    static_assert(Words == 2 || Words == 4);
+    const uint8_t *head = src + i / 512 * HM_WINDOW_BYTES;
+    unsigned code = head[512 + i % 512 / 32];
+    AttentionCodes<Words> out;
+    __builtin_memcpy(out.words, head + i % 512, sizeof(out.words));
+    out.scale = scale(code);
+    if (code >= 105 && code <= 246) return out;
+    float original = out.scale;
+    out.scale = code < 105 ? 0x1p-22f : 0x1p120f;
+#ifdef __HIPCC__
+#pragma unroll
+#endif
+    for (unsigned j = 0; j < Words; ++j) {
+        unsigned word = out.words[j], result = 0;
+#ifdef __HIPCC__
+#pragma unroll
+#endif
+        for (unsigned b = 0; b < 4; ++b) {
+            float x = expand(bf16(fp8(uint8_t(word >> (8 * b))) * original));
+            unsigned u = __builtin_isfinite(x) ? encode8(x * inverse_activation_scale(out.scale)) : 127;
+            result |= u << (8 * b);
+        }
+        out.words[j] = result;
+    }
+    return out;
+}
+
 using AttentionStrip = hm_bf16 __attribute__((vector_size(16)));
 HM_PACK AttentionStrip attention_strip(const uint8_t *src, size_t i) {
     const uint8_t *head = src + i / 512 * HM_WINDOW_BYTES;

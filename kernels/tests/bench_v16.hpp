@@ -632,10 +632,66 @@ void time_expert_scales(Bench &b, hm_moe_grouped g, Buffer<float> &out, const ve
                 sizeof(unsigned) * (count + 1));
 }
 
+// Five hot experts and one rotating slot leave both empty and short spans.
+// Mirror the raw descriptors without duplicating the native weight buffers.
+void striped_parity(Bench &b, const v6::Moe &f, const vector<hm_expert> &raw,
+                    const vector<hm_expert_u2> &packed) {
+    constexpr unsigned experts = 384;
+    vector<hm_expert> all(experts + 1), shared(experts + 1);
+    vector<hm_expert_u2> routed(experts);
+    for (unsigned e = 0; e < experts; ++e) {
+        all[e] = raw[e % 6];
+        routed[e] = packed[e % 6];
+    }
+    shared.back() = all.back() = raw.back();
+    Buffer<hm_expert> weights(all), only_shared(shared);
+    Buffer<hm_expert_u2> table(routed);
+    for (unsigned m : {1920, 1970, 2048, 3890, 4096}) {
+        vector<unsigned> ids(6 * m);
+        vector<float> routes(6 * m);
+        vector<hm_bf16> input(m * f.k);
+        for (unsigned r = 0; r < m; ++r) {
+            for (unsigned j = 0; j < 6; ++j) {
+                unsigned slot = (j + r) % 6;
+                ids[6 * r + j] = slot ? slot - 1 : 5 + r % 127;
+                routes[6 * r + j] = f.routes[j];
+            }
+            for (unsigned c = 0; c < f.k; ++c) input[r * f.k + c] = f.x[(c + r) % f.k];
+        }
+        v9::Routes csr(ids, experts);
+        Buffer<unsigned> offsets(csr.offsets), jobs(csr.jobs);
+        Buffer<hm_bf16> x(input);
+        Buffer<float> route(routes), out(input.size());
+        Buffer<uint8_t> scratch(hm_moe_grouped_scratch_bytes(m, f.k, f.h, experts));
+        hm_moe_grouped g{x.p, weights.p, offsets.p, jobs.p, route.p, scratch.p,
+                         scratch.size, out.p, m, f.k, f.h, experts};
+        check(hm_moe_grouped_prefill(b.ctx, g));
+        auto want = out.read();
+        if (b.error.read()[0]) fail("skewed control rejected");
+        out.poison();
+        scratch.poison();
+        g.expert = only_shared.p;
+        check(hm_moe_grouped_prefill_u2(b.ctx, {g, table.p}));
+        Errors error;
+        exact_bits(error, out.read(), want);
+        if (b.error.read()[0]) fail("striped U2 rejected");
+    }
+}
+
 // Keep the raw and HMU2 views on the very same packed weight bytes.
 // Empty raw routed entries make an accidental use of base.expert visible.
 void expert_u2_checks(Bench &b, unsigned m, unsigned k, unsigned h) {
     v6::Moe f(m, h, k);
+    if (m == 12) {
+        // Keep the high-exponent products finite while exercising both
+        // subnormal scale codes and both upper endpoints in the directory.
+        for (unsigned e = 0; e < 6; ++e)
+            for (auto &w : f.w[e]) {
+                constexpr uint8_t edge[] = {0, 1, 253, 254};
+                std::copy_n(edge, 4, w.scales.begin());
+                std::fill_n(w.data.begin() + 32, 32, 0);
+            }
+    }
     v9::Routes csr(f.ids, 6);
     Buffer<unsigned> ids(f.ids), offsets(csr.offsets), jobs(csr.jobs);
     Buffer<hm_bf16> x(f.x);
@@ -676,11 +732,12 @@ void expert_u2_checks(Bench &b, unsigned m, unsigned k, unsigned h) {
                     s.exceptions = dev.entries.emplace(host.index).p;
                     s.values = dev.values.emplace(host.values).p;
                 }
-                if (bool(s.pages) != (lut == 0x797b7a76u)) fail("wrong U2 exception fixture");
+                if (bool(s.pages) != (m == 12 || lut == 0x797b7a76u)) fail("wrong U2 exception fixture");
                 return hm_weights_u2{w.data, s};
             };
             routed[i] = {pack(0, raw[i].w1), pack(1, raw[i].w3), pack(2, raw[i].w2)};
         }
+        if (m == 1 && k == 5120) striped_parity(b, f, raw, routed);
         Buffer<hm_expert_u2> table(routed);
         auto parity = [&](const char *name, auto base, auto control, auto packed) {
             scratch.poison();
@@ -734,9 +791,10 @@ void expert_u2_checks(Bench &b, unsigned m, unsigned k, unsigned h) {
 void grouped_checks(Bench &b) {
     for (unsigned m : {1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65}) grouped_errors(b, m);
     grouped_errors(b, v9::tail_rows);
-    for (unsigned m : {1, 3, 9, 17, 33, 64})
+    for (unsigned m : {1, 3, 6, 9, 12, 16, 17, 32, 33, 64})
         expert_u2_checks(b, m, m == 3 ? 256 : 96, m == 3 ? 160 : 64);
     expert_u2_checks(b, 1, 2080, 64);
+    expert_u2_checks(b, 1, 5120, 32);
 }
 
 void primitive_checks(Bench &b) {
@@ -767,6 +825,12 @@ void v16b_checks(Bench &b) {
     zip_bench(b, 1024, 1280, 2048, true);
     for (unsigned m : {8, 24, 64}) strided_fp8_bench(b, m, 3, 1024, 4096, m == 8);
     packed_fp8_bench(b, 64, 3, 1024, 4096);
+    for (unsigned m : {1, 6, 12, 16, 17, 32, 33, 48, 1920, 3890, 4096})
+        packed_fp8_bench(b, m, 2, 35, 512);
+    for (unsigned m : {17, 24, 32}) {
+        prefill_bench(b, m, 131, 2064);
+        zip_bench(b, m, 67, 2080, true);
+    }
     for (unsigned m : {1, 6, 9}) dedup_bench(b, m, 6, true);
 }
 
