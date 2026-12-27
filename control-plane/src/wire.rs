@@ -1688,10 +1688,50 @@ enum Tag<'a> {
     Close(&'a str),
 }
 
-/// Find the earliest tag by its `<` prefix, skipping runs of `<` that cannot
-/// start a tag.
+/// Find the earliest tag, checking the start of the buffer and the first `<`
+/// first, then falling back to a marker search and byte scan.
+#[inline(always)]
 fn next_tag<'a>(buf: &'a str, open: &str, close: &str) -> Option<Tag<'a>> {
+    if buf.as_bytes().first() == Some(&b'<') {
+        if let Some(rest) = buf.strip_prefix(open) {
+            return Some(Tag::Open(rest));
+        }
+        if let Some(rest) = buf.strip_prefix(close) {
+            return Some(Tag::Close(rest));
+        }
+    } else {
+        let tag = &buf[buf.find('<')?..];
+        if let Some(rest) = tag.strip_prefix(open) {
+            return Some(Tag::Open(rest));
+        }
+        if let Some(rest) = tag.strip_prefix(close) {
+            return Some(Tag::Close(rest));
+        }
+    }
+    next_tag_later(buf, open, close)
+}
+
+/// Fallback for tags found after the first `<` or malformed prefixes.
+// Keep the fallback inlined so the byte scan stays optimized at both call sites.
+#[inline(always)]
+fn next_tag_later<'a>(buf: &'a str, open: &str, close: &str) -> Option<Tag<'a>> {
     let bytes = buf.as_bytes();
+    // Every tag contains DSML, so a missing marker means no tag. If the first
+    // marker is not a complete tag, fall back to the byte scan.
+    let pos = buf.find(DSML)?;
+    if pos >= 1
+        && bytes[pos - 1] == b'<'
+        && let Some(rest) = buf[pos - 1..].strip_prefix(open)
+    {
+        return Some(Tag::Open(rest));
+    }
+    if pos >= 2
+        && bytes[pos - 2] == b'<'
+        && bytes[pos - 1] == b'/'
+        && let Some(rest) = buf[pos - 2..].strip_prefix(close)
+    {
+        return Some(Tag::Close(rest));
+    }
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'<' {
@@ -2469,6 +2509,64 @@ mod tests {
             let parsed = parser.parsed();
             assert_eq!(parsed.tool_calls.len(), 1, "step {step}");
             assert_eq!(parsed.tool_calls[0].name, "read", "step {step}");
+            assert_eq!(
+                parsed.tool_calls[0].arguments, "{\"path\":\"a.rs\"}",
+                "step {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn dsml_parser_ignores_whitespace_and_unrecognized_text_between_tags() {
+        let open = format!("<{DSML} calls>");
+        let close = format!("</{DSML} calls>");
+        let invoke = format!("<{DSML} invoke name=\"read\">");
+        let param =
+            format!("<{DSML} parameter name=\"path\" string=\"true\">a.rs</{DSML} parameter>");
+        let invoke_close = format!("</{DSML} invoke>");
+        let text = format!(
+            "{open}  note\n\t <foo><x> <<< {invoke}not a tag\n<bar> {param}\r\n  {invoke_close}\n<end> {close}"
+        );
+
+        let mut parser = OutputParser::new(false);
+        let events = parser.push(&text).expect("push");
+        assert!(parser.finish().expect("finish").is_empty());
+        assert_eq!(events.len(), 5, "events {events:?}");
+        assert!(matches!(
+            &events[0],
+            OutputEvent::ToolCallStart { index: 0, id, name }
+                if name == "read" && id.starts_with("call_")
+        ));
+        assert_eq!(
+            &events[1..],
+            [
+                OutputEvent::ToolCallArgs {
+                    index: 0,
+                    args: "{\"path\":\"a.rs\"".into()
+                },
+                OutputEvent::ToolCallArgs {
+                    index: 0,
+                    args: "}".into()
+                },
+                OutputEvent::ToolCallEnd { index: 0 },
+                OutputEvent::ToolCallsReady,
+            ]
+        );
+        assert_eq!(
+            parser.parsed().tool_calls[0].arguments,
+            "{\"path\":\"a.rs\"}"
+        );
+
+        let chars: Vec<char> = text.chars().collect();
+        for step in [1usize, 5, 9] {
+            let mut parser = OutputParser::new(false);
+            for chunk in chars.chunks(step) {
+                let piece: String = chunk.iter().collect();
+                parser.push(&piece).expect("push chunk");
+            }
+            assert!(parser.finish().expect("finish").is_empty());
+            let parsed = parser.parsed();
+            assert_eq!(parsed.tool_calls.len(), 1, "step {step}");
             assert_eq!(
                 parsed.tool_calls[0].arguments, "{\"path\":\"a.rs\"}",
                 "step {step}"
