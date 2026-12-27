@@ -258,4 +258,35 @@ void reduce3(const In *a, const In *b, const In *c, Out *out, size_t n) noexcept
     });
 }
 
+// Canonical rank-major reduction over one contiguous typed byte span. Each
+// element is independent, so callers may reduce 64-byte-aligned chunks in any
+// completion order and get byte-identical output to one full-span pass.
+// Pointers must be element-aligned and bytes a multiple of the element width.
+inline void reduce3_span(const void *p0, const void *p1, const void *p2,
+                         void *out, size_t bytes, bool input_bf16,
+                         bool output_bf16) noexcept {
+    const uint8_t *a = static_cast<const uint8_t *>(p0);
+    const uint8_t *b = static_cast<const uint8_t *>(p1);
+    const uint8_t *c = static_cast<const uint8_t *>(p2);
+    if (input_bf16) {
+        const auto *x = reinterpret_cast<const uint16_t *>(a);
+        const auto *y = reinterpret_cast<const uint16_t *>(b);
+        const auto *z = reinterpret_cast<const uint16_t *>(c);
+        if (output_bf16) {
+            reduce3(x, y, z, reinterpret_cast<uint16_t *>(out), bytes / 2);
+        } else {
+            reduce3(x, y, z, reinterpret_cast<float *>(out), bytes / 2);
+        }
+    } else {
+        const auto *x = reinterpret_cast<const float *>(a);
+        const auto *y = reinterpret_cast<const float *>(b);
+        const auto *z = reinterpret_cast<const float *>(c);
+        if (output_bf16) {
+            reduce3(x, y, z, reinterpret_cast<uint16_t *>(out), bytes / 4);
+        } else {
+            reduce3(x, y, z, reinterpret_cast<float *>(out), bytes / 4);
+        }
+    }
+}
+
 }  // namespace

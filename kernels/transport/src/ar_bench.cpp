@@ -50,6 +50,7 @@ struct Options {
     uint32_t rows = 0;
     uint32_t cols = 0;
     uint32_t tail_cols = 0;
+    uint32_t chunks = 0;
     uint64_t threshold_bytes = HM_RDMA_DEFAULT_THRESHOLD_BYTES;
     bool threshold_set = false;
     uint64_t timeout_ns = HM_RDMA_DEFAULT_TIMEOUT_NS * 5;
@@ -73,7 +74,7 @@ void usage(FILE *out) {
         "--local-ip0 IP --local-ip1 IP --peer-ip0 IP --peer-ip1 IP "
         "[--key-file PATH] [--payload-bytes N] [--iters N] [--warmup N] "
         "[--slots N] [--qps 1|2|4] [--threshold-bytes N] [--stripe-bytes N] "
-        "[--rows N --cols N [--tail-cols N]] "
+        "[--rows N --cols N [--tail-cols N]] [--chunks N] "
         "[--mode one_round_fp32|two_round_fp32|one_round_bf16|prefill_rs_bf16_ag|"
         "bf16_to_bf16|f32_to_bf16|prefill_bf16_rs_ag|allreduce|fp32|bf16|prefill] [--timeout-ms N] [--no-verify]\n"
         "HM_RDMA_TWO_ROUND_THRESHOLD overrides the automatic one-round threshold when --threshold-bytes is absent.\n");
@@ -149,6 +150,8 @@ bool parse_args(int argc, char **argv, Options &opt) {
             opt.threshold_set = true;
         } else if (arg == "--stripe-bytes" && parse_u64(val, num)) {
             opt.stripe_bytes = num;
+        } else if (arg == "--chunks" && parse_u32(val, u32, HM_RDMA_MAX_TILES)) {
+            opt.chunks = u32;
         } else if (arg == "--timeout-ms" && parse_u64(val, num) && num != 0 &&
                    num <= 3600000ULL) {
             opt.timeout_ns = num * 1000000ULL;
@@ -336,23 +339,25 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "--tail-cols requires --rows and --cols\n");
         return 2;
     }
-    bool automatic = !opt.mode && opt.rows == 0;
+    bool automatic = !opt.mode && opt.rows == 0 && opt.chunks == 0;
     if (!opt.mode) {
         int protocol = automatic ? hm_rdma_select_protocol(opt.payload_bytes, opt.threshold_bytes) : 0;
         opt.mode = &modes[protocol];
     }
-    uint64_t input_bytes = opt.payload_bytes / (opt.mode->input == bf16 ? 2 : 1);
-    uint64_t egress_bytes = 2 * input_bytes;
-    if (opt.mode->two_round) {
-        uint64_t bounds[4];
-        if (opt.rows != 0 || hm_rdma_shard_bounds(input_bytes, bounds) != HM_TRANSPORT_OK ||
-            bounds[2] == bounds[3]) {
-            std::fprintf(stderr, "two-round modes require three nonempty shards and no rows\n");
-            return 2;
-        }
-        uint64_t owned = bounds[opt.node_id + 1] - bounds[opt.node_id];
-        uint64_t gathered = opt.mode->input == opt.mode->output ? owned : owned / 2;
-        egress_bytes = input_bytes - owned + 2 * gathered;
+    if (opt.chunks > 0 && !opt.mode->two_round) {
+        std::fprintf(stderr, "--chunks requires a two-round mode\n");
+        return 2;
+    }
+    const uint64_t input_bytes = opt.payload_bytes / (opt.mode->input == bf16 ? 2 : 1);
+    uint64_t egress_bytes = 0;
+    if (opt.mode->two_round && opt.rows != 0) {
+        std::fprintf(stderr, "two-round modes require three nonempty shards and no rows\n");
+        return 2;
+    }
+    if (hm_rdma_mode_egress_bytes(opt.payload_bytes, opt.mode->id, opt.node_id,
+                                  &egress_bytes) != HM_TRANSPORT_OK) {
+        std::fprintf(stderr, "mode/payload has no valid egress layout\n");
+        return 2;
     }
     if (static_cast<uint64_t>(opt.warmup) + opt.iters > 0xffffffffULL) {
         std::fprintf(stderr, "warmup + iters overflow\n");
@@ -374,7 +379,7 @@ int main(int argc, char **argv) {
     }
     cfg.max_payload_bytes = opt.payload_bytes;
     cfg.slots = opt.slots;
-    cfg.inline_bytes = 96;
+    cfg.inline_bytes = HM_RDMA_INLINE_MAX_BYTES;
     cfg.one_round_threshold_bytes = opt.threshold_bytes;
     cfg.collective_timeout_ns = opt.timeout_ns;
     cfg.watchdog_period_ms = 5;
@@ -438,6 +443,9 @@ int main(int argc, char **argv) {
         clock_gettime(CLOCK_MONOTONIC, &t0);
         if (automatic) {
             st = hm_rdma_engine_acquire(engine, opt.payload_bytes, &coll);
+        } else if (opt.chunks > 0) {
+            st = hm_rdma_engine_acquire_chunked(
+                engine, opt.payload_bytes, opt.mode->id, opt.chunks, &coll);
         } else {
             st = hm_rdma_engine_acquire_ex(
                 engine, opt.payload_bytes, opt.mode->id, opt.rows, opt.cols,
@@ -495,7 +503,7 @@ int main(int argc, char **argv) {
     double gbps = egress_bytes * 8.0 / static_cast<double>(p50);
     std::printf(
         "{\"node_id\":%u,\"payload_bytes\":%u,\"mode\":\"%s\",\"protocol\":\"%s\","
-        "\"qps\":%u,\"rows\":%u,\"cols\":%u,\"iters\":%zu,"
+        "\"qps\":%u,\"chunks\":%u,\"rows\":%u,\"cols\":%u,\"iters\":%zu,"
         "\"min_us\":%.3f,\"p50_us\":%.3f,\"p99_us\":%.3f,"
         "\"acquire_p50_us\":%.3f,\"fill_p50_us\":%.3f,\"allreduce_p50_us\":%.3f,"
         "\"egress_bytes\":%llu,\"egress_gbps\":%.3f,\"verify\":%s}\n",
@@ -504,6 +512,7 @@ int main(int argc, char **argv) {
         opt.mode->name,
         opt.mode->two_round ? "two-round" : "one-round",
         opt.qps,
+        opt.chunks,
         opt.rows,
         opt.cols,
         n,

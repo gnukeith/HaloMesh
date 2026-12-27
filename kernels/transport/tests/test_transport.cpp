@@ -1738,6 +1738,701 @@ void test_bf16_output_modes() {
     }
 }
 
+uint16_t bf16_edge_bits(uint32_t i) {
+    static constexpr uint16_t edges[] = {
+        0x0000, 0x8000, 0x0001, 0x8001, 0x007f, 0x807f, 0x0080, 0x8080,
+        0x3f80, 0xbf80, 0x3f81, 0x7f7f, 0xff7f, 0x7f80, 0xff80, 0x7f81,
+        0xff81, 0x7fc0, 0xffc1, 0x7fff, 0xffff, 0x0100, 0x7bff, 0x3380,
+        0x0002, 0x8002, 0x0040, 0x8040, 0x3dcd, 0xbdcd, 0x7f00, 0xff00};
+    return edges[i % (sizeof(edges) / sizeof(edges[0]))];
+}
+
+uint32_t fp32_edge_bits(uint32_t i) {
+    static constexpr uint32_t edges[] = {
+        0x00000000, 0x80000000, 0x00000001, 0x80000001, 0x007fffff,
+        0x807fffff, 0x00800000, 0x80800000, 0x3f800000, 0xbf800000,
+        0x3f808000, 0xbf808000, 0x7f7fffff, 0xff7fffff, 0x7f800000,
+        0xff800000, 0x7f800001, 0xff800001, 0x7fc00000, 0xffc18001,
+        0x7fc5ffff, 0x3f818000, 0x00008000, 0x00008001, 0x00018000,
+        0x80018000, 0x3dcccccd, 0x3f333333, 0x0c000000, 0x8c000000,
+        0x00000002, 0x80000002};
+    return edges[i % (sizeof(edges) / sizeof(edges[0]))];
+}
+
+void check_mode_equivalence_case(
+    uint32_t payload, uint32_t input_dtype, uint32_t output_dtype) {
+    const bool in_bf16 = input_dtype == HM_RDMA_DTYPE_BF16;
+    const bool out_bf16 = output_dtype == HM_RDMA_DTYPE_BF16;
+    const uint64_t wire_bytes = in_bf16 ? payload / 2 : payload;
+    const uint64_t out_bytes = out_bf16 ? payload / 2 : payload;
+    const size_t elems = payload / 4;
+    std::vector<float> f0, f1, f2;
+    std::vector<uint16_t> b0, b1, b2;
+    if (in_bf16) {
+        b0.resize(elems); b1.resize(elems); b2.resize(elems);
+        for (size_t i = 0; i < elems; ++i) {
+            b0[i] = bf16_edge_bits(static_cast<uint32_t>(i * 3 + 3));
+            b1[i] = bf16_edge_bits(static_cast<uint32_t>(i * 3 + 17));
+            b2[i] = bf16_edge_bits(static_cast<uint32_t>(i * 3 + 31));
+        }
+        if (elems >= 4) {
+            b0[0] = 0x3dcd; b1[0] = 0x3dcd; b2[0] = 0x3f00;
+            b0[1] = 0x7f81; b1[1] = 0x7fc1; b2[1] = 0x3f80;
+            b0[2] = 0x8000; b1[2] = 0x0000; b2[2] = 0x8000;
+            b0[3] = 0x0001; b1[3] = 0x007f; b2[3] = 0x0080;
+        }
+    } else {
+        f0.resize(elems); f1.resize(elems); f2.resize(elems);
+        for (size_t i = 0; i < elems; ++i) {
+            f0[i] = from_bits(fp32_edge_bits(static_cast<uint32_t>(i * 3 + 1)));
+            f1[i] = from_bits(fp32_edge_bits(static_cast<uint32_t>(i * 3 + 11)));
+            f2[i] = from_bits(fp32_edge_bits(static_cast<uint32_t>(i * 3 + 23)));
+        }
+        if (elems >= 4) {
+            f0[0] = 0.1f; f1[0] = 0.1f; f2[0] = 0.5f;
+            f0[1] = from_bits(0x7f800001);
+            f1[1] = from_bits(0x7fc12345);
+            f2[1] = from_bits(0x3f800000);
+            f0[2] = from_bits(0x80000000);
+            f1[2] = from_bits(0x00000000);
+            f2[2] = from_bits(0x80000000);
+            f0[3] = from_bits(0x00000001);
+            f1[3] = from_bits(0x007fffff);
+            f2[3] = from_bits(0x00800000);
+        }
+    }
+    std::vector<float> one_f;
+    std::vector<uint16_t> one_b;
+    if (out_bf16) one_b.resize(elems);
+    else one_f.resize(elems);
+    uint8_t *one_bytes = out_bf16
+                             ? reinterpret_cast<uint8_t *>(one_b.data())
+                             : reinterpret_cast<uint8_t *>(one_f.data());
+    const uint32_t in_elem = in_bf16 ? 2u : 4u;
+    const uint32_t out_elem = out_bf16 ? 2u : 4u;
+    auto out_offset_for = [&](uint64_t in_off) -> uint64_t {
+        return (in_off / in_elem) * out_elem;
+    };
+    auto reduce_at = [&](uint64_t in_off, uint64_t len, uint8_t *out_base) {
+        uint8_t *dst = out_base + out_offset_for(in_off);
+        if (in_bf16) {
+            const uint16_t *a = b0.data() + in_off / 2;
+            const uint16_t *b = b1.data() + in_off / 2;
+            const uint16_t *c = b2.data() + in_off / 2;
+            if (out_bf16) {
+                hm_rdma_reduce3_bf16_to_bf16(
+                    a, b, c, reinterpret_cast<uint16_t *>(dst), len / 2);
+            } else {
+                hm_rdma_reduce3_bf16(
+                    a, b, c, reinterpret_cast<float *>(dst), len / 2);
+            }
+        } else {
+            const float *a = f0.data() + in_off / 4;
+            const float *b = f1.data() + in_off / 4;
+            const float *c = f2.data() + in_off / 4;
+            if (out_bf16) {
+                hm_rdma_reduce3_to_bf16(
+                    a, b, c, reinterpret_cast<uint16_t *>(dst), len / 4);
+            } else {
+                hm_rdma_reduce3_fp32(
+                    a, b, c, reinterpret_cast<float *>(dst), len / 4);
+            }
+        }
+    };
+    reduce_at(0, wire_bytes, one_bytes);
+    for (size_t i = 0; i < elems; ++i) {
+        const float x = in_bf16 ? hm_rdma_bf16_to_f32(b0[i]) : f0[i];
+        const float y = in_bf16 ? hm_rdma_bf16_to_f32(b1[i]) : f1[i];
+        const float z = in_bf16 ? hm_rdma_bf16_to_f32(b2[i]) : f2[i];
+        const float expect = ordered_add(ordered_add(x, y), z);
+        if (out_bf16) {
+            CHECK_EQ_INT(one_b[i], hm_rdma_f32_to_bf16_rne(expect));
+        } else {
+            CHECK_EQ_INT(float_bits(one_f[i]), float_bits(expect));
+        }
+    }
+
+    // Two-round ownership reduction must be byte-identical to one-round.
+    uint32_t two_mode = 0;
+    uint32_t divisor = 1;
+    if (!in_bf16 && !out_bf16) {
+        two_mode = HM_RDMA_MODE_TWO_ROUND_FP32;
+    } else if (!in_bf16 && out_bf16) {
+        two_mode = HM_RDMA_MODE_PREFILL_RS_BF16_AG;
+        divisor = 2;
+    } else if (in_bf16 && out_bf16) {
+        two_mode = HM_RDMA_MODE_PREFILL_BF16_RS_AG;
+    }
+    if (two_mode != 0) {
+        uint64_t bounds[4] = {0, 0, 0, 0};
+        hm_transport_status_t bst = hm_rdma_shard_bounds(wire_bytes, bounds);
+        CHECK_EQ_INT(bst, HM_TRANSPORT_OK);
+        bool shards_nonempty = bst == HM_TRANSPORT_OK;
+        for (uint32_t r = 0; r < 3 && shards_nonempty; ++r) {
+            if (bounds[r + 1] == bounds[r]) shards_nonempty = false;
+        }
+        if (shards_nonempty) {
+            std::vector<uint8_t> two(out_bytes, 0);
+            for (uint32_t rank = 0; rank < 3; ++rank) {
+                const uint64_t own_start = bounds[rank];
+                const uint64_t own_len = bounds[rank + 1] - own_start;
+                CHECK_EQ_INT(own_start % divisor, 0);
+                CHECK_EQ_INT(own_len % divisor, 0);
+                reduce_at(own_start, own_len, two.data());
+            }
+            CHECK(std::memcmp(one_bytes, two.data(), out_bytes) == 0);
+            if (std::memcmp(one_bytes, two.data(), out_bytes) != 0) {
+                for (uint64_t i = 0; i < out_bytes; ++i) {
+                    if (one_bytes[i] != two.data()[i]) {
+                        std::fprintf(stderr,
+                                     "mode equivalence mismatch payload=%u in=%u out=%u byte=%llu\n",
+                                     payload, input_dtype, output_dtype,
+                                     static_cast<unsigned long long>(i));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Reducing 64-byte-aligned chunks in reverse order is byte-identical.
+    hm_rdma_chunk_plan_t plan;
+    CHECK_EQ_INT(hm_rdma_plan_chunks(wire_bytes, 8, 4, &plan), HM_TRANSPORT_OK);
+    std::vector<uint8_t> chunked(out_bytes, 0);
+    for (uint32_t k = 0; k < plan.count; ++k) {
+        const uint32_t c = plan.count - 1 - k;
+        CHECK_EQ_INT(plan.offset[c] % in_elem, 0);
+        CHECK_EQ_INT(plan.length[c] % in_elem, 0);
+        reduce_at(plan.offset[c], plan.length[c], chunked.data());
+    }
+    CHECK(std::memcmp(one_bytes, chunked.data(), out_bytes) == 0);
+}
+
+void test_mode_equivalence_edge_cases() {
+    const uint32_t payloads[] = {192, 384, 436, 1024, 20480, 122880};
+    for (uint32_t payload : payloads) {
+        check_mode_equivalence_case(payload, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_FP32);
+        check_mode_equivalence_case(payload, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_BF16);
+        check_mode_equivalence_case(payload, HM_RDMA_DTYPE_BF16, HM_RDMA_DTYPE_BF16);
+        check_mode_equivalence_case(payload, HM_RDMA_DTYPE_BF16, HM_RDMA_DTYPE_FP32);
+    }
+}
+
+void test_chunk_plan_and_crossover_helpers() {
+    const uint64_t lengths[] = {1, 2, 63, 64, 65, 127, 128, 129, 192,
+                                193, 256, 1000, 3424, 6848, 20480, 122880};
+    for (uint64_t length : lengths) {
+        const uint64_t blocks = (length + 63) / 64;
+        for (uint32_t max_chunks : {1u, 2u, 3u, 4u, 8u, 16u, 64u}) {
+            for (uint32_t lanes : {1u, 2u, 3u, 4u}) {
+                hm_rdma_chunk_plan_t plan;
+                CHECK_EQ_INT(hm_rdma_plan_chunks(length, max_chunks, lanes, &plan),
+                             HM_TRANSPORT_OK);
+                const uint32_t want = static_cast<uint32_t>(
+                    std::min<uint64_t>(max_chunks, blocks));
+                CHECK_EQ_INT(plan.count, want);
+                if (plan.count != want) continue;
+                CHECK_EQ_INT(plan.offset[0], 0);
+                CHECK_EQ_INT(plan.offset[plan.count], length);
+                uint64_t cursor = 0;
+                for (uint32_t c = 0; c < plan.count; ++c) {
+                    CHECK_EQ_INT(plan.lane[c], c % lanes);
+                    CHECK_EQ_INT(plan.offset[c], cursor);
+                    if (c > 0) CHECK_EQ_INT(plan.offset[c] % 64, 0);
+                    CHECK(plan.length[c] > 0);
+                    CHECK_EQ_INT(plan.offset[c] + plan.length[c], plan.offset[c + 1]);
+                    cursor += plan.length[c];
+                }
+                CHECK_EQ_INT(cursor, length);
+            }
+        }
+    }
+    hm_rdma_chunk_plan_t bad{};
+    CHECK_EQ_INT(hm_rdma_plan_chunks(0, 4, 2, &bad), HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_plan_chunks(64, 0, 2, &bad), HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_plan_chunks(64, 65, 2, &bad), HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_plan_chunks(64, 4, 0, &bad), HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_plan_chunks(64, 4, 5, &bad), HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_plan_chunks(64, 4, 2, nullptr), HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_plan_chunks(UINT64_MAX - 62, 4, 2, &bad),
+                 HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_plan_chunks(static_cast<uint64_t>(UINT32_MAX) + 1, 1, 1, &bad),
+                 HM_TRANSPORT_E_CAPACITY);
+
+    uint64_t egress = 0;
+    CHECK_EQ_INT(hm_rdma_mode_egress_bytes(20480, HM_RDMA_MODE_ONE_ROUND_FP32, 0, &egress),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(egress, 40960);
+    CHECK_EQ_INT(hm_rdma_mode_egress_bytes(
+                     20480, HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16, 2, &egress),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(egress, 40960);
+    CHECK_EQ_INT(hm_rdma_mode_egress_bytes(
+                     20480, HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16, 1, &egress),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(egress, 20480);
+    CHECK_EQ_INT(hm_rdma_mode_egress_bytes(20480, HM_RDMA_MODE_ONE_ROUND_BF16, 0, &egress),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(egress, 20480);
+    for (uint32_t rank = 0; rank < 3; ++rank) {
+        for (uint32_t mode : {HM_RDMA_MODE_TWO_ROUND_FP32,
+                              HM_RDMA_MODE_PREFILL_RS_BF16_AG,
+                              HM_RDMA_MODE_PREFILL_BF16_RS_AG}) {
+            uint64_t divisor = mode == HM_RDMA_MODE_PREFILL_RS_BF16_AG ? 2 : 1;
+            uint64_t wire = mode == HM_RDMA_MODE_PREFILL_BF16_RS_AG ? 10240 : 20480;
+            uint64_t b[4];
+            CHECK_EQ_INT(hm_rdma_shard_bounds(wire, b), HM_TRANSPORT_OK);
+            uint64_t own = b[rank + 1] - b[rank];
+            uint64_t expect = (wire - own) + 2 * (own / divisor);
+            CHECK_EQ_INT(hm_rdma_mode_egress_bytes(20480, mode, rank, &egress),
+                         HM_TRANSPORT_OK);
+            CHECK_EQ_INT(egress, expect);
+        }
+    }
+    CHECK_EQ_INT(hm_rdma_mode_egress_bytes(0, HM_RDMA_MODE_ONE_ROUND_FP32, 0, &egress),
+                 HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_mode_egress_bytes(6, HM_RDMA_MODE_ONE_ROUND_FP32, 0, &egress),
+                 HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_mode_egress_bytes(20480, HM_RDMA_MODE_ONE_ROUND_FP32, 3, &egress),
+                 HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_mode_egress_bytes(20480, HM_RDMA_MODE_ENGRAM_GATHER, 0, &egress),
+                 HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_mode_egress_bytes(20480, HM_RDMA_MODE_ONE_ROUND_FP32, 0, nullptr),
+                 HM_TRANSPORT_E_INVALID);
+
+    uint64_t saving = 1;
+    CHECK_EQ_INT(hm_rdma_two_round_saving_bytes(
+                     20480, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_BF16, &saving),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(saving, 20480);
+    CHECK_EQ_INT(hm_rdma_two_round_saving_bytes(
+                     20480, HM_RDMA_DTYPE_BF16, HM_RDMA_DTYPE_BF16, &saving),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(saving, 6826);
+    CHECK_EQ_INT(hm_rdma_two_round_saving_bytes(
+                     20480, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_FP32, &saving),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(saving, 13653);
+    CHECK_EQ_INT(hm_rdma_two_round_saving_bytes(
+                     20480, HM_RDMA_DTYPE_BF16, HM_RDMA_DTYPE_FP32, &saving),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(saving, 0);
+    CHECK_EQ_INT(hm_rdma_two_round_saving_bytes(
+                     192, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_BF16, &saving),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(saving, 192);
+    CHECK_EQ_INT(hm_rdma_two_round_saving_bytes(
+                     256, HM_RDMA_DTYPE_BF16, HM_RDMA_DTYPE_BF16, &saving),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(saving, 0);
+    CHECK_EQ_INT(hm_rdma_two_round_saving_bytes(
+                     260, HM_RDMA_DTYPE_BF16, HM_RDMA_DTYPE_BF16, &saving),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(saving, 86);
+    CHECK_EQ_INT(hm_rdma_two_round_saving_bytes(
+                     122880, HM_RDMA_DTYPE_BF16, HM_RDMA_DTYPE_BF16, &saving),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(saving, 40960);
+    CHECK_EQ_INT(hm_rdma_two_round_saving_bytes(
+                     20480, 7, HM_RDMA_DTYPE_FP32, &saving),
+                 HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_two_round_saving_bytes(
+                     20480, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_FP32, nullptr),
+                 HM_TRANSPORT_E_INVALID);
+
+    uint32_t mode = 0;
+    const uint64_t cost = HM_RDMA_CROSSOVER_COST_BYTES_DEFAULT;
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     43008, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_BF16, cost, &mode),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(mode, HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     43012, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_BF16, cost, &mode),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(mode, HM_RDMA_MODE_PREFILL_RS_BF16_AG);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     129024, HM_RDMA_DTYPE_BF16, HM_RDMA_DTYPE_BF16, cost, &mode),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(mode, HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     129028, HM_RDMA_DTYPE_BF16, HM_RDMA_DTYPE_BF16, cost, &mode),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(mode, HM_RDMA_MODE_PREFILL_BF16_RS_AG);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     64512, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_FP32, cost, &mode),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(mode, HM_RDMA_MODE_ONE_ROUND_FP32);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     64516, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_FP32, cost, &mode),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(mode, HM_RDMA_MODE_TWO_ROUND_FP32);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     192, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_BF16, 0, &mode),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(mode, HM_RDMA_MODE_PREFILL_RS_BF16_AG);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     128, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_BF16, 0, &mode),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(mode, HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     256, HM_RDMA_DTYPE_BF16, HM_RDMA_DTYPE_BF16, 0, &mode),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(mode, HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     260, HM_RDMA_DTYPE_BF16, HM_RDMA_DTYPE_BF16, 0, &mode),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(mode, HM_RDMA_MODE_PREFILL_BF16_RS_AG);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     20480, HM_RDMA_DTYPE_BF16, HM_RDMA_DTYPE_FP32, 0, &mode),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(mode, HM_RDMA_MODE_ONE_ROUND_BF16);
+    // Dtype-aware byte cost: the same logical payload bytes pick different
+    // modes, independently of runtime element-count sync thresholds.
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     65536, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_BF16, cost, &mode),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(mode, HM_RDMA_MODE_PREFILL_RS_BF16_AG);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     65536, HM_RDMA_DTYPE_BF16, HM_RDMA_DTYPE_BF16, cost, &mode),
+                 HM_TRANSPORT_OK);
+    CHECK_EQ_INT(mode, HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     20480, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_BF16, cost, nullptr),
+                 HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     0, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_BF16, cost, &mode),
+                 HM_TRANSPORT_E_INVALID);
+    CHECK_EQ_INT(hm_rdma_select_mode_for_dtype(
+                     22, HM_RDMA_DTYPE_FP32, HM_RDMA_DTYPE_BF16, cost, &mode),
+                 HM_TRANSPORT_E_INVALID);
+}
+
+void test_chunk_ready_rx_out_of_order() {
+    struct ChunkCase {
+        uint32_t mode;
+        uint32_t payload;
+    };
+    const ChunkCase cases[] = {
+        {HM_RDMA_MODE_TWO_ROUND_FP32, 192},
+        {HM_RDMA_MODE_TWO_ROUND_FP32, 436},
+        {HM_RDMA_MODE_TWO_ROUND_FP32, 20480},
+        {HM_RDMA_MODE_PREFILL_RS_BF16_AG, 192},
+        {HM_RDMA_MODE_PREFILL_RS_BF16_AG, 436},
+        {HM_RDMA_MODE_PREFILL_RS_BF16_AG, 20480},
+        {HM_RDMA_MODE_PREFILL_BF16_RS_AG, 260},
+        {HM_RDMA_MODE_PREFILL_BF16_RS_AG, 384},
+        {HM_RDMA_MODE_PREFILL_BF16_RS_AG, 436},
+        {HM_RDMA_MODE_PREFILL_BF16_RS_AG, 122880},
+    };
+    for (const auto &tc : cases) {
+        const uint64_t wire =
+            tc.mode == HM_RDMA_MODE_PREFILL_BF16_RS_AG ? tc.payload / 2 : tc.payload;
+        const uint32_t divisor =
+            tc.mode == HM_RDMA_MODE_PREFILL_RS_BF16_AG ? 2 : 1;
+        uint64_t bounds[4] = {0, 0, 0, 0};
+        CHECK_EQ_INT(hm_rdma_shard_bounds(wire, bounds), HM_TRANSPORT_OK);
+        for (uint32_t qps : {1u, 2u, 4u}) {
+            for (uint32_t max_chunks : {1u, 2u, 3u, 4u, 8u, 16u}) {
+                for (uint32_t local = 0; local < 3; ++local) {
+                    for (uint32_t peer = 0; peer < 3; ++peer) {
+                        if (local == peer) continue;
+                        const uint64_t l1 = bounds[local + 1] - bounds[local];
+                        const uint64_t l2 =
+                            (bounds[peer + 1] - bounds[peer]) / divisor;
+                        hm_rdma_chunk_plan_t p1, p2;
+                        CHECK_EQ_INT(hm_rdma_plan_chunks(l1, max_chunks, qps, &p1),
+                                     HM_TRANSPORT_OK);
+                        CHECK_EQ_INT(hm_rdma_plan_chunks(l2, max_chunks, qps, &p2),
+                                     HM_TRANSPORT_OK);
+                        const uint64_t mask1 = p1.count == 64
+                                                   ? ~0ULL
+                                                   : ((1ULL << p1.count) - 1ULL);
+                        const uint64_t mask2 = p2.count == 64
+                                                   ? ~0ULL
+                                                   : ((1ULL << p2.count) - 1ULL);
+                        hm_rdma_rx_state_t rx;
+                        hm_rdma_rx_init(&rx, 8);
+                        for (uint32_t pass = 0; pass < 2; ++pass) {
+                            const uint64_t seq = pass;
+                            const uint8_t slot = static_cast<uint8_t>(seq % 8);
+                            auto params = make_rx_params(
+                                seq, tc.mode, wire, 1, local, peer, qps, 0,
+                                nullptr, UINT64_MAX);
+                            CHECK_EQ_INT(
+                                hm_rdma_rx_begin_chunked(&rx, &params, max_chunks),
+                                HM_TRANSPORT_OK);
+                            CHECK_EQ_INT(rx.data_lanes, qps);
+                            CHECK_EQ_INT(rx.phase2_lanes, qps);
+                            CHECK_EQ_INT(rx.data_expected_mask, mask1);
+                            CHECK_EQ_INT(rx.phase2_expected_mask, mask2);
+                            CHECK_EQ_INT(rx.data_expected_bytes, l1);
+                            CHECK_EQ_INT(rx.phase2_expected_bytes, l2);
+                            for (uint32_t c = 0; c < p1.count; ++c) {
+                                CHECK_EQ_INT(rx.data_chunk_len[c], p1.length[c]);
+                            }
+                            for (uint32_t c = 0; c < p2.count; ++c) {
+                                CHECK_EQ_INT(rx.phase2_chunk_len[c], p2.length[c]);
+                            }
+                            auto accept = [&](uint8_t op, uint32_t chunk,
+                                              uint32_t lane, uint32_t len) {
+                                return hm_rdma_rx_accept(
+                                    &rx, lane,
+                                    hm_rdma_tag_encode(
+                                        op, slot, static_cast<uint8_t>(chunk),
+                                        static_cast<uint16_t>(seq & 0xffffu)),
+                                    len, local, peer);
+                            };
+                            auto order_index = [&](uint32_t i, uint32_t count) -> uint32_t {
+                                if (pass == 0) return count - 1 - i;
+                                return (i & 1u) == 0 ? i / 2 : count - 1 - i / 2;
+                            };
+                            uint32_t p2_done_count = 0;
+                            uint32_t p2_bytes = 0;
+                            uint32_t d_done_count = 0;
+                            uint32_t d_bytes = 0;
+                            auto accept_p2 = [&](uint32_t idx) {
+                                const uint32_t c = order_index(idx, p2.count);
+                                const uint32_t lane = p2.lane[c];
+                                const uint32_t len = p2.length[c];
+                                if (idx == 0) {
+                                    CHECK_EQ_INT(
+                                        accept(HM_RDMA_TAG_OP_PHASE2, c, lane, len + 1),
+                                        HM_TRANSPORT_E_RDMA_TAG_MISMATCH);
+                                    if (qps > 1) {
+                                        CHECK_EQ_INT(
+                                            accept(HM_RDMA_TAG_OP_PHASE2, c,
+                                                   (lane + 1) % qps, len),
+                                            HM_TRANSPORT_E_RDMA_PROTOCOL);
+                                    }
+                                }
+                                CHECK_EQ_INT(
+                                    accept(HM_RDMA_TAG_OP_PHASE2, c, lane, len),
+                                    HM_TRANSPORT_OK);
+                                CHECK_EQ_INT(
+                                    accept(HM_RDMA_TAG_OP_PHASE2, c, lane, len),
+                                    HM_TRANSPORT_E_RDMA_PROTOCOL);
+                                ++p2_done_count;
+                                p2_bytes += len;
+                                const hm_rdma_rx_slot_t &s = rx.slot[slot];
+                                CHECK((s.phase2_mask & (1ULL << c)) != 0);
+                                CHECK_EQ_INT(s.phase2_bytes, p2_bytes);
+                                CHECK_EQ_INT(
+                                    s.phase2_done, p2_done_count == p2.count ? 1 : 0);
+                            };
+                            auto accept_data = [&](uint32_t idx) {
+                                const uint32_t c = order_index(idx, p1.count);
+                                const uint32_t lane = p1.lane[c];
+                                const uint32_t len = p1.length[c];
+                                if (idx == 0) {
+                                    CHECK_EQ_INT(
+                                        accept(HM_RDMA_TAG_OP_DATA, c, lane, len + 1),
+                                        HM_TRANSPORT_E_RDMA_TAG_MISMATCH);
+                                    if (qps > 1) {
+                                        CHECK_EQ_INT(
+                                            accept(HM_RDMA_TAG_OP_DATA, c,
+                                                   (lane + 1) % qps, len),
+                                            HM_TRANSPORT_E_RDMA_PROTOCOL);
+                                    }
+                                }
+                                CHECK_EQ_INT(
+                                    accept(HM_RDMA_TAG_OP_DATA, c, lane, len),
+                                    HM_TRANSPORT_OK);
+                                CHECK_EQ_INT(
+                                    accept(HM_RDMA_TAG_OP_DATA, c, lane, len),
+                                    HM_TRANSPORT_E_RDMA_PROTOCOL);
+                                ++d_done_count;
+                                d_bytes += len;
+                                const hm_rdma_rx_slot_t &s = rx.slot[slot];
+                                CHECK((s.data_mask & (1ULL << c)) != 0);
+                                CHECK_EQ_INT(s.data_bytes, d_bytes);
+                                CHECK_EQ_INT(s.data_done, d_done_count == p1.count ? 1 : 0);
+                            };
+                            uint32_t p2_i = 0;
+                            uint32_t d_i = 0;
+                            auto accept_p2_until = [&](uint32_t target) {
+                                while (p2_i < target) accept_p2(p2_i++);
+                            };
+                            auto accept_data_until = [&](uint32_t target) {
+                                while (d_i < target) accept_data(d_i++);
+                            };
+                            if (pass == 0) {
+                                accept_p2_until(p2.count);
+                                accept_data_until(p1.count);
+                            } else {
+                                accept_data_until(p1.count / 2);
+                                accept_p2_until(p2.count);
+                                accept_data_until(p1.count);
+                            }
+                            const hm_rdma_rx_slot_t &s = rx.slot[slot];
+                            CHECK_EQ_INT(s.data_mask, mask1);
+                            CHECK_EQ_INT(s.phase2_mask, mask2);
+                            CHECK_EQ_INT(s.data_bytes, l1);
+                            CHECK_EQ_INT(s.phase2_bytes, l2);
+                            CHECK_EQ_INT(s.data_done, 1);
+                            CHECK_EQ_INT(s.phase2_done, 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 16-bit sequence wrap and early next-sequence chunk validation.
+    const uint32_t wrap_payload = 20480;
+    const uint32_t wrap_qps = 4;
+    const uint32_t wrap_chunks = 8;
+    uint64_t wb[4] = {0, 0, 0, 0};
+    CHECK_EQ_INT(hm_rdma_shard_bounds(wrap_payload, wb), HM_TRANSPORT_OK);
+    const uint32_t local = 0;
+    const uint32_t peer = 1;
+    const uint64_t l1 = wb[local + 1] - wb[local];
+    const uint64_t l2 = wb[peer + 1] - wb[peer];
+    hm_rdma_chunk_plan_t p1, p2;
+    CHECK_EQ_INT(hm_rdma_plan_chunks(l1, wrap_chunks, wrap_qps, &p1), HM_TRANSPORT_OK);
+    CHECK_EQ_INT(hm_rdma_plan_chunks(l2, wrap_chunks, wrap_qps, &p2), HM_TRANSPORT_OK);
+    {
+        hm_rdma_rx_state_t rx;
+        hm_rdma_rx_init(&rx, 8);
+        rx.last_tag_seq = 65534;
+        rx.expected_seq = 65534;
+        auto params = make_rx_params(
+            65535, HM_RDMA_MODE_TWO_ROUND_FP32, wrap_payload, 1, local, peer,
+            wrap_qps, 0, nullptr, UINT64_MAX);
+        CHECK_EQ_INT(hm_rdma_rx_begin_chunked(&rx, &params, wrap_chunks),
+                     HM_TRANSPORT_OK);
+        for (uint32_t i = p2.count; i-- > 0;) {
+            CHECK_EQ_INT(
+                hm_rdma_rx_accept(
+                    &rx, p2.lane[i],
+                    hm_rdma_tag_encode(HM_RDMA_TAG_OP_PHASE2, 7,
+                                       static_cast<uint8_t>(i), 65535),
+                    p2.length[i], local, peer),
+                HM_TRANSPORT_OK);
+        }
+        for (uint32_t i = p1.count; i-- > 0;) {
+            CHECK_EQ_INT(
+                hm_rdma_rx_accept(
+                    &rx, p1.lane[i],
+                    hm_rdma_tag_encode(HM_RDMA_TAG_OP_DATA, 7,
+                                       static_cast<uint8_t>(i), 65535),
+                    p1.length[i], local, peer),
+                HM_TRANSPORT_OK);
+        }
+        CHECK_EQ_INT(rx.slot[7].data_done, 1);
+        CHECK_EQ_INT(rx.slot[7].phase2_done, 1);
+        // Sequence 65536 wraps the 16-bit tag to 0 and the ring slot to 0.
+        for (uint32_t i = p1.count; i-- > 0;) {
+            CHECK_EQ_INT(
+                hm_rdma_rx_accept(
+                    &rx, p1.lane[i],
+                    hm_rdma_tag_encode(HM_RDMA_TAG_OP_DATA, 0,
+                                       static_cast<uint8_t>(i), 0),
+                    p1.length[i], local, peer),
+                HM_TRANSPORT_OK);
+        }
+        auto next = make_rx_params(
+            65536, HM_RDMA_MODE_TWO_ROUND_FP32, wrap_payload, 1, local, peer,
+            wrap_qps, 0, nullptr, UINT64_MAX);
+        CHECK_EQ_INT(hm_rdma_rx_begin_chunked(&rx, &next, wrap_chunks),
+                     HM_TRANSPORT_OK);
+        CHECK_EQ_INT(rx.slot[0].data_done, 1);
+        CHECK_EQ_INT(rx.slot[0].data_bytes, l1);
+        for (uint32_t i = p2.count; i-- > 0;) {
+            CHECK_EQ_INT(
+                hm_rdma_rx_accept(
+                    &rx, p2.lane[i],
+                    hm_rdma_tag_encode(HM_RDMA_TAG_OP_PHASE2, 0,
+                                       static_cast<uint8_t>(i), 0),
+                    p2.length[i], local, peer),
+                HM_TRANSPORT_OK);
+        }
+        CHECK_EQ_INT(rx.slot[0].phase2_done, 1);
+        CHECK_EQ_INT(rx.slot[0].phase2_bytes, l2);
+    }
+    {
+        // Early next-sequence chunk with wrong length is rejected on begin.
+        hm_rdma_rx_state_t rx;
+        hm_rdma_rx_init(&rx, 8);
+        auto p0 = make_rx_params(
+            0, HM_RDMA_MODE_TWO_ROUND_FP32, wrap_payload, 1, local, peer,
+            wrap_qps, 0, nullptr, UINT64_MAX);
+        CHECK_EQ_INT(hm_rdma_rx_begin_chunked(&rx, &p0, wrap_chunks),
+                     HM_TRANSPORT_OK);
+        CHECK_EQ_INT(
+            hm_rdma_rx_accept(
+                &rx, p1.lane[0],
+                hm_rdma_tag_encode(HM_RDMA_TAG_OP_DATA, 0, 0, 0),
+                p1.length[0], local, peer),
+            HM_TRANSPORT_OK);
+        CHECK_EQ_INT(
+            hm_rdma_rx_accept(
+                &rx, p1.lane[0],
+                hm_rdma_tag_encode(HM_RDMA_TAG_OP_DATA, 1, 0, 1),
+                p1.length[0] + 1, local, peer),
+            HM_TRANSPORT_OK);
+        auto p1p = make_rx_params(
+            1, HM_RDMA_MODE_TWO_ROUND_FP32, wrap_payload, 1, local, peer,
+            wrap_qps, 0, nullptr, UINT64_MAX);
+        CHECK_EQ_INT(hm_rdma_rx_begin_chunked(&rx, &p1p, wrap_chunks),
+                     HM_TRANSPORT_E_RDMA_TAG_MISMATCH);
+        CHECK_EQ_INT(rx.slot[1].data_done, 0);
+    }
+    {
+        // Early next-sequence chunk on the wrong lane is rejected on begin.
+        hm_rdma_rx_state_t rx;
+        hm_rdma_rx_init(&rx, 8);
+        auto p0 = make_rx_params(
+            0, HM_RDMA_MODE_TWO_ROUND_FP32, wrap_payload, 1, local, peer,
+            wrap_qps, 0, nullptr, UINT64_MAX);
+        CHECK_EQ_INT(hm_rdma_rx_begin_chunked(&rx, &p0, wrap_chunks),
+                     HM_TRANSPORT_OK);
+        CHECK_EQ_INT(
+            hm_rdma_rx_accept(
+                &rx, p1.lane[0],
+                hm_rdma_tag_encode(HM_RDMA_TAG_OP_DATA, 0, 0, 0),
+                p1.length[0], local, peer),
+            HM_TRANSPORT_OK);
+        const uint32_t wrong_lane = (p1.lane[1] + 1) % wrap_qps;
+        CHECK_EQ_INT(
+            hm_rdma_rx_accept(
+                &rx, wrong_lane,
+                hm_rdma_tag_encode(HM_RDMA_TAG_OP_DATA, 1, 1, 1),
+                p1.length[1], local, peer),
+            HM_TRANSPORT_OK);
+        auto p1p = make_rx_params(
+            1, HM_RDMA_MODE_TWO_ROUND_FP32, wrap_payload, 1, local, peer,
+            wrap_qps, 0, nullptr, UINT64_MAX);
+        CHECK_EQ_INT(hm_rdma_rx_begin_chunked(&rx, &p1p, wrap_chunks),
+                     HM_TRANSPORT_E_RDMA_PROTOCOL);
+        CHECK_EQ_INT(rx.slot[1].data_done, 0);
+    }
+
+    // Validation and legacy compatibility.
+    hm_rdma_rx_state_t rx;
+    hm_rdma_rx_init(&rx, 8);
+    auto bad = make_rx_params(
+        0, HM_RDMA_MODE_TWO_ROUND_FP32, 20480, 1, 0, 1, 4, 0, nullptr,
+        UINT64_MAX);
+    CHECK_EQ_INT(hm_rdma_rx_begin_chunked(&rx, &bad, 65), HM_TRANSPORT_E_INVALID);
+    bad.mode = HM_RDMA_MODE_ONE_ROUND_FP32;
+    CHECK_EQ_INT(hm_rdma_rx_begin_chunked(&rx, &bad, 4), HM_TRANSPORT_E_INVALID);
+    bad.mode = HM_RDMA_MODE_ENGRAM_GATHER;
+    CHECK_EQ_INT(hm_rdma_rx_begin_chunked(&rx, &bad, 4), HM_TRANSPORT_E_INVALID);
+    hm_rdma_rx_init(&rx, 8);
+    auto legacy = make_rx_params(0, HM_RDMA_MODE_TWO_ROUND_FP32, 20480, 1, 0, 1, 4);
+    CHECK_EQ_INT(hm_rdma_rx_begin_chunked(&rx, &legacy, 0), HM_TRANSPORT_OK);
+    CHECK_EQ_INT(rx.data_expected_mask, 1ULL << 0);
+    CHECK_EQ_INT(rx.data_chunk_len[0], 6848);
+    CHECK_EQ_INT(rx.phase2_expected_mask, 1ULL << 1);
+    CHECK_EQ_INT(rx.phase2_chunk_len[1], 6848);
+    hm_rdma_rx_init(&rx, 8);
+    auto odd = make_rx_params(0, HM_RDMA_MODE_PREFILL_RS_BF16_AG, 1023, 1, 0, 1, 2);
+    CHECK_EQ_INT(hm_rdma_rx_begin_chunked(&rx, &odd, 4), HM_TRANSPORT_E_INVALID);
+    hm_rdma_rx_init(&rx, 8);
+    auto misaligned = make_rx_params(0, HM_RDMA_MODE_PREFILL_RS_BF16_AG, 1022, 1, 0, 1, 2);
+    CHECK_EQ_INT(hm_rdma_rx_begin_chunked(&rx, &misaligned, 4), HM_TRANSPORT_E_INVALID);
+}
+
 void test_inline_mailbox_wrap() {
     hm_rdma_inline_state_t state;
     hm_rdma_inline_init(&state, HM_RDMA_INLINE_MAX_BYTES);
@@ -2843,6 +3538,9 @@ int main() {
     test_signal_schedule_mixed_tiles();
     test_stripe_plan_and_delayed_bf16_phase();
     test_bf16_output_modes();
+    test_mode_equivalence_edge_cases();
+    test_chunk_plan_and_crossover_helpers();
+    test_chunk_ready_rx_out_of_order();
     test_inline_mailbox_wrap();
     test_early_next_sequence_validation();
     test_tier0_publication_and_interrupted_load();

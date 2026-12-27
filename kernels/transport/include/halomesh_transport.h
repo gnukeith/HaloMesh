@@ -70,6 +70,10 @@ typedef enum hm_transport_status {
 #define HM_RDMA_DEFAULT_QPS 4u
 #define HM_RDMA_STRIPE_MIN_BYTES 262144ULL /* 256 KiB */
 #define HM_RDMA_INLINE_MAX_BYTES 96u
+/* Byte-equivalent cost of an extra two-round round trip and shard reduction.
+ * Two-round mode wins when its saved egress bytes exceed this cost. This is a
+ * transport byte threshold, never a runtime element-count sync threshold. */
+#define HM_RDMA_CROSSOVER_COST_BYTES_DEFAULT 43008ULL
 #define HM_RDMA_CONTROL_STEPS 64u
 #define HM_RDMA_CONTROL_BYTES 4096u
 #define HM_RDMA_KEY_BYTES 32u
@@ -212,6 +216,18 @@ hm_transport_status_t hm_rdma_stripe_plan(
 int hm_rdma_stripe_eligible(
     uint64_t length, uint32_t lanes, uint32_t rows, uint64_t min_bytes);
 
+/* Deterministic 64-byte-aligned chunk partition for chunk-ready two-round
+ * collectives. Chunk c (0..count-1) travels on lane[c] = c % lanes. */
+typedef struct hm_rdma_chunk_plan {
+    uint32_t count;
+    uint32_t lane[HM_RDMA_MAX_TILES];
+    uint64_t offset[HM_RDMA_MAX_TILES + 1];
+    uint32_t length[HM_RDMA_MAX_TILES];
+} hm_rdma_chunk_plan_t;
+hm_transport_status_t hm_rdma_plan_chunks(
+    uint64_t length, uint32_t max_chunks, uint32_t lanes,
+    hm_rdma_chunk_plan_t *out_plan);
+
 /* Per-SQ signal state. Every chain's final WR is always signaled, and the
  * number of consecutive unsignaled WRs is strictly bounded. */
 typedef struct hm_rdma_sq_signal_state {
@@ -234,6 +250,23 @@ const void *hm_rdma_collective_result_storage(
 uint32_t hm_rdma_tag_encode(uint8_t op, uint8_t slot, uint8_t chunk, uint16_t seq_low16);
 void hm_rdma_tag_decode(uint32_t tag, uint8_t *op, uint8_t *slot, uint8_t *chunk, uint16_t *seq_low16);
 int hm_rdma_select_protocol(uint64_t payload_bytes, uint64_t threshold_bytes);
+/* Exact node egress bytes (TX to both peers) for a typed collective mode. */
+hm_transport_status_t hm_rdma_mode_egress_bytes(
+    uint64_t payload_bytes, uint32_t mode, uint32_t local_rank,
+    uint64_t *egress_bytes_out);
+/* Rank-symmetric average per-node egress bytes saved by two-round vs one-round
+ * for the dtype pair. Zero when no two-round mode exists (BF16 -> FP32) or the
+ * payload is too small for three nonempty 64-byte-aligned shards. */
+hm_transport_status_t hm_rdma_two_round_saving_bytes(
+    uint64_t payload_bytes, uint32_t input_dtype, uint32_t output_dtype,
+    uint64_t *saving_bytes_out);
+/* Select the bit-exact collective mode for the dtype pair. Chooses two-round
+ * when the saved egress bytes strictly exceed cost_bytes. cost_bytes is a byte
+ * threshold (see HM_RDMA_CROSSOVER_COST_BYTES_DEFAULT) and is independent of
+ * runtime GPU spin-sync element thresholds. */
+hm_transport_status_t hm_rdma_select_mode_for_dtype(
+    uint64_t payload_bytes, uint32_t input_dtype, uint32_t output_dtype,
+    uint64_t cost_bytes, uint32_t *mode_out);
 hm_transport_status_t hm_rdma_shard_bounds(uint64_t payload_bytes, uint64_t bounds[4]);
 int hm_rdma_credit_ok(uint64_t seq, int64_t peer_consumed_seq, uint32_t slots);
 int hm_rdma_ring_slot_reusable(uint64_t seq, uint32_t slots, int64_t peer_last_rx_seq);
@@ -328,6 +361,12 @@ typedef struct hm_rdma_inline_state {
 void hm_rdma_rx_init(hm_rdma_rx_state_t *rx, uint32_t slots);
 hm_transport_status_t hm_rdma_rx_begin(
     hm_rdma_rx_state_t *rx, const hm_rdma_rx_begin_params_t *params);
+/* Same as hm_rdma_rx_begin, with max_chunks > 0 enabling chunk-ready
+ * two-round layouts built by hm_rdma_plan_chunks(). max_chunks == 0 is
+ * identical to hm_rdma_rx_begin(). */
+hm_transport_status_t hm_rdma_rx_begin_chunked(
+    hm_rdma_rx_state_t *rx, const hm_rdma_rx_begin_params_t *params,
+    uint32_t max_chunks);
 hm_transport_status_t hm_rdma_rx_accept(
     hm_rdma_rx_state_t *rx,
     uint32_t lane,
@@ -471,6 +510,17 @@ hm_transport_status_t hm_rdma_engine_acquire_ex(
     uint32_t rows,
     uint32_t cols,
     uint32_t tail_cols,
+    hm_rdma_collective_t *out_collective);
+/* Acquire a two-round collective with deterministic chunk-ready pipelining.
+ * max_chunks in [1, HM_RDMA_MAX_TILES] splits each phase shard into up to
+ * max_chunks 64-byte-aligned chunks over cfg.qps_per_peer QPs; max_chunks == 0
+ * matches hm_rdma_engine_acquire_ex() for two-round modes. Every rank must pass
+ * the same max_chunks. */
+hm_transport_status_t hm_rdma_engine_acquire_chunked(
+    hm_rdma_engine_t *engine,
+    uint32_t payload_bytes,
+    uint32_t mode,
+    uint32_t max_chunks,
     hm_rdma_collective_t *out_collective);
 /* Run the collective already posted/filled by the caller in out_collective->tx. */
 hm_transport_status_t hm_rdma_engine_allreduce(
