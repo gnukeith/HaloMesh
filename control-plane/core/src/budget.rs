@@ -203,3 +203,167 @@ pub fn fairness_lead_allow(
         offer
     }
 }
+
+/// Choose how many speculative drafts to request for a committed-token floor.
+///
+/// Both `target_permille` (1000 = 1.000 expected committed token) and
+/// `acceptance_permille` (1000 = 1.000 expected token per draft) are scaled in
+/// permille, so their ratio is dimensionless. Returns `0` when
+/// `target_permille <= 1000` (the guaranteed anchor token alone meets the
+/// target) or when `acceptance_permille == 0`. Otherwise returns
+/// `ceil((target_permille - 1000) / acceptance_permille)` clamped to `max_k`,
+/// using `u64` intermediates so no `u32` input can overflow.
+#[inline]
+pub fn token_floor_drafts(target_permille: u32, acceptance_permille: u32, max_k: u32) -> u32 {
+    if (target_permille <= 1000) | (acceptance_permille == 0) {
+        return 0;
+    }
+    let need = target_permille as u64 - 1000;
+    let drafts = (need - 1) / (acceptance_permille as u64) + 1;
+    if drafts > max_k as u64 {
+        max_k
+    } else {
+        drafts as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_floor_returns_zero_at_or_below_one_token_or_zero_acceptance() {
+        assert_eq!(token_floor_drafts(0, 500, 8), 0);
+        assert_eq!(token_floor_drafts(999, 500, 8), 0);
+        assert_eq!(token_floor_drafts(1000, 500, 8), 0);
+        assert_eq!(token_floor_drafts(1000, 0, 8), 0);
+        assert_eq!(token_floor_drafts(2500, 0, 8), 0);
+        assert_eq!(token_floor_drafts(u32::MAX, 0, u32::MAX), 0);
+        assert_eq!(token_floor_drafts(2500, 500, 0), 0);
+    }
+
+    #[test]
+    fn token_floor_exact_ceiling_boundaries() {
+        assert_eq!(token_floor_drafts(1500, 500, 8), 1);
+        assert_eq!(token_floor_drafts(1499, 500, 8), 1);
+        assert_eq!(token_floor_drafts(1501, 500, 8), 2);
+        assert_eq!(token_floor_drafts(2500, 500, 8), 3);
+        assert_eq!(token_floor_drafts(3000, 800, 8), 3);
+        assert_eq!(token_floor_drafts(1001, 1000, 8), 1);
+        assert_eq!(token_floor_drafts(1001, 1, 8), 1);
+        assert_eq!(token_floor_drafts(2000, 1000, 8), 1);
+        assert_eq!(token_floor_drafts(2000, 999, 8), 2);
+        assert_eq!(token_floor_drafts(2000, 500, 8), 2);
+        assert_eq!(token_floor_drafts(2000, 499, 8), 3);
+        assert_eq!(token_floor_drafts(2000, 334, 8), 3);
+        assert_eq!(token_floor_drafts(2000, 333, 8), 4);
+    }
+
+    #[test]
+    fn token_floor_clamps_to_max_k() {
+        assert_eq!(token_floor_drafts(2500, 500, 0), 0);
+        assert_eq!(token_floor_drafts(2500, 500, 2), 2);
+        assert_eq!(token_floor_drafts(2500, 500, 3), 3);
+        assert_eq!(token_floor_drafts(2500, 500, 4), 3);
+        assert_eq!(token_floor_drafts(3000, 250, 7), 7);
+        assert_eq!(token_floor_drafts(3000, 250, 8), 8);
+        assert_eq!(token_floor_drafts(3000, 250, 9), 8);
+    }
+
+    #[test]
+    fn token_floor_u32_max_overflow_boundaries() {
+        // Maximum unclamped quotient is u32::MAX - 1000 without overflow.
+        assert_eq!(token_floor_drafts(u32::MAX, 1, u32::MAX), u32::MAX - 1000);
+        assert_eq!(token_floor_drafts(u32::MAX, 1, 1000), 1000);
+        // ceil((4_294_967_295 - 1000) / 2) = 2_147_483_148.
+        assert_eq!(token_floor_drafts(u32::MAX, 2, u32::MAX), 2_147_483_148);
+        // Exact boundary where acceptance equals or is one below need.
+        assert_eq!(token_floor_drafts(u32::MAX, u32::MAX, u32::MAX), 1);
+        assert_eq!(token_floor_drafts(u32::MAX, u32::MAX - 1000, u32::MAX), 1);
+        assert_eq!(token_floor_drafts(u32::MAX, u32::MAX - 1001, u32::MAX), 2);
+        assert_eq!(token_floor_drafts(1001, u32::MAX, u32::MAX), 1);
+    }
+
+    #[test]
+    fn token_floor_monotonicity_and_ceiling_bounds() {
+        let targets = [
+            0,
+            500,
+            999,
+            1000,
+            1001,
+            1002,
+            1499,
+            1500,
+            1501,
+            2000,
+            2500,
+            3000,
+            10_000,
+            u32::MAX / 2,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        let acceptances = [
+            0,
+            1,
+            2,
+            250,
+            333,
+            334,
+            500,
+            800,
+            999,
+            1000,
+            1001,
+            1500,
+            u32::MAX / 2,
+            u32::MAX - 1001,
+            u32::MAX - 1000,
+            u32::MAX,
+        ];
+        let caps = [0, 1, 2, 3, 4, 8, 500, 2000, u32::MAX / 2, u32::MAX];
+
+        for &cap in &caps {
+            for &acc in &acceptances {
+                let mut prev = 0;
+                for &t in &targets {
+                    let r = token_floor_drafts(t, acc, cap);
+                    assert!(r <= cap);
+                    assert!(
+                        r >= prev,
+                        "non-decreasing in target failed at t={t} acc={acc} cap={cap}"
+                    );
+                    prev = r;
+
+                    if t <= 1000 || acc == 0 {
+                        assert_eq!(r, 0);
+                    } else {
+                        let need = t as u128 - 1000;
+                        if cap > 0 {
+                            assert!(r >= 1);
+                            assert!((r as u128 - 1) * (acc as u128) < need);
+                        }
+                        if r < cap {
+                            assert!((r as u128) * (acc as u128) >= need);
+                        }
+                    }
+                }
+            }
+            for &t in &targets {
+                let mut prev = u32::MAX;
+                for &acc in &acceptances {
+                    if acc == 0 {
+                        continue;
+                    }
+                    let r = token_floor_drafts(t, acc, cap);
+                    assert!(
+                        r <= prev,
+                        "non-increasing in acceptance failed at t={t} acc={acc} cap={cap}"
+                    );
+                    prev = r;
+                }
+            }
+        }
+    }
+}

@@ -654,6 +654,43 @@ noncomputable def entryFairnessLeadAllow : ContractEntry :=
                         ret := tyU32 }
     requireInhabited := true }
 
+/-- Exact mathematical model for `token_floor_drafts` in unbounded `Nat`. -/
+def tokenFloorDraftsModel (target acceptance maxK : Nat) : Nat :=
+  if target ≤ 1000 ∨ acceptance = 0 then
+    0
+  else
+    min maxK ((target - 1000 - 1) / acceptance + 1)
+
+noncomputable def tokenFloorDraftsPost (q : Query) (out : Out) : Prop :=
+  match q.args with
+  | [a, b, c] =>
+    match valU32 a, valU32 b, valU32 c, outU32 out with
+    | some target, some acceptance, some maxK, some r =>
+      r = tokenFloorDraftsModel target acceptance maxK ∧
+      r ≤ maxK ∧
+      ((target ≤ 1000 ∨ acceptance = 0) → r = 0) ∧
+      (1000 < target → 0 < acceptance →
+        (r < maxK →
+          1 ≤ r ∧
+          target - 1000 ≤ r * acceptance ∧
+          (r - 1) * acceptance < target - 1000) ∧
+        (0 < maxK →
+          1 ≤ r ∧ (r - 1) * acceptance < target - 1000)) ∧
+      (∀ target' : Nat, target ≤ target' →
+        r ≤ tokenFloorDraftsModel target' acceptance maxK) ∧
+      (∀ acceptance' : Nat, 0 < acceptance → acceptance ≤ acceptance' →
+        tokenFloorDraftsModel target acceptance' maxK ≤ r)
+    | _, _, _, _ => False
+  | _ => False
+
+noncomputable def entryTokenFloorDrafts : ContractEntry :=
+  { identity := "rust-path-v1::budget::token_floor_drafts"
+    contract := mkContract (fun _ => True) tokenFloorDraftsPost
+    signature := some { isUnsafe := false
+                        params := [tyU32, tyU32, tyU32]
+                        ret := tyU32 }
+    requireInhabited := true }
+
 noncomputable def specValidRowsPost (q : Query) (out : Out) : Prop :=
   match q.args with
   | [a, b] =>
@@ -734,6 +771,7 @@ noncomputable def entries : List ContractEntry := [
   entryPrefillReserveFloor,
   entryPrefillChunkBudget,
   entryFairnessLeadAllow,
+  entryTokenFloorDrafts,
   entrySpecValidRows,
   entryJournalRestoreCount,
   entrySpecPageRollbackFirst

@@ -730,7 +730,7 @@ theorem simpleTys0 : SimpleTys tys0 :=
     (SimpleTys.int .i32 false [] SimpleTys.nil)
 
 theorem body0_tys :
-    (Captured.body_22.locals.drop 1).take Captured.body_22.argumentCount = tys0 := rfl
+    (Captured.body_23.locals.drop 1).take Captured.body_23.argumentCount = tys0 := rfl
 
 noncomputable def body0Scalar : SymScalar :=
   .binOp .add
@@ -760,10 +760,10 @@ theorem lit32_toNat_lt_half :
   decide
 
 theorem body0_run :
-    symRun Captured.body_22 32 (symEntry Captured.body_22 (symTemplateFrom 0 tys0)) =
+    symRun Captured.body_23 32 (symEntry Captured.body_23 (symTemplateFrom 0 tys0)) =
       .ret body0Out := by
-  have h : symRunSteps Captured.body_22 32
-      (symEntry Captured.body_22 (symTemplateFrom 0 tys0)) = .ret body0Out := rfl
+  have h : symRunSteps Captured.body_23 32
+      (symEntry Captured.body_23 (symTemplateFrom 0 tys0)) = .ret body0Out := rfl
   exact symRunSteps_ret_symRun h
 
 
@@ -884,7 +884,7 @@ theorem simpleTys1 : SimpleTys tys1 :=
   SimpleTys.int .i64 false [] SimpleTys.nil
 
 theorem body1_tys :
-    (Captured.body_23.locals.drop 1).take Captured.body_23.argumentCount = tys1 := rfl
+    (Captured.body_24.locals.drop 1).take Captured.body_24.argumentCount = tys1 := rfl
 
 noncomputable def body1Scalar : SymScalar :=
   .cast .i32 false (.shift .shr (.var 0 .i64 false) symLitI32S32)
@@ -892,10 +892,10 @@ noncomputable def body1Scalar : SymScalar :=
 noncomputable def body1Out : SymVal := .scalar body1Scalar
 
 theorem body1_run :
-    symRun Captured.body_23 32 (symEntry Captured.body_23 (symTemplateFrom 0 tys1)) =
+    symRun Captured.body_24 32 (symEntry Captured.body_24 (symTemplateFrom 0 tys1)) =
       .ret body1Out := by
-  have h : symRunSteps Captured.body_23 32
-      (symEntry Captured.body_23 (symTemplateFrom 0 tys1)) = .ret body1Out := rfl
+  have h : symRunSteps Captured.body_24 32
+      (symEntry Captured.body_24 (symTemplateFrom 0 tys1)) = .ret body1Out := rfl
   exact symRunSteps_ret_symRun h
 
 theorem shiftRight_eq_div (n k : Nat) : Nat.shiftRight n k = n / 2 ^ k := by
@@ -1053,7 +1053,7 @@ theorem simpleTys2 : SimpleTys tys2 :=
             (SimpleTys.bool _ (SimpleTys.bool [] SimpleTys.nil))))))
 
 theorem body2_tys :
-    (Captured.body_21.locals.drop 1).take Captured.body_21.argumentCount = tys2 := rfl
+    (Captured.body_22.locals.drop 1).take Captured.body_22.argumentCount = tys2 := rfl
 
 noncomputable def body2Bool : SymBool :=
   .bin .bitAnd
@@ -1069,11 +1069,11 @@ noncomputable def body2Bool : SymBool :=
 noncomputable def body2Out : SymVal := .bool body2Bool
 
 theorem body2_runSteps :
-    symRunSteps Captured.body_21 50 (symEntry Captured.body_21 (symTemplateFrom 0 tys2)) =
+    symRunSteps Captured.body_22 50 (symEntry Captured.body_22 (symTemplateFrom 0 tys2)) =
       .ret body2Out := rfl
 
 theorem body2_run :
-    symRun Captured.body_21 50 (symEntry Captured.body_21 (symTemplateFrom 0 tys2)) =
+    symRun Captured.body_22 50 (symEntry Captured.body_22 (symTemplateFrom 0 tys2)) =
       .ret body2Out := symRunSteps_ret_symRun body2_runSteps
 
 theorem body2_bool_eval (env : SymEnv) :
@@ -1155,7 +1155,7 @@ theorem simpleTys3 : SimpleTys tys3 :=
           (SimpleTys.bool _ (SimpleTys.bool [] SimpleTys.nil)))))
 
 theorem body3_tys :
-    (Captured.body_24.locals.drop 1).take Captured.body_24.argumentCount = tys3 := rfl
+    (Captured.body_25.locals.drop 1).take Captured.body_25.argumentCount = tys3 := rfl
 
 noncomputable def body3Bool : SymBool :=
   .bin .bitAnd
@@ -1167,11 +1167,11 @@ noncomputable def body3Bool : SymBool :=
 noncomputable def body3Out : SymVal := .bool body3Bool
 
 theorem body3_runSteps :
-    symRunSteps Captured.body_24 32 (symEntry Captured.body_24 (symTemplateFrom 0 tys3)) =
+    symRunSteps Captured.body_25 32 (symEntry Captured.body_25 (symTemplateFrom 0 tys3)) =
       .ret body3Out := rfl
 
 theorem body3_run :
-    symRun Captured.body_24 32 (symEntry Captured.body_24 (symTemplateFrom 0 tys3)) =
+    symRun Captured.body_25 32 (symEntry Captured.body_25 (symTemplateFrom 0 tys3)) =
       .ret body3Out := symRunSteps_ret_symRun body3_runSteps
 
 theorem body3_bool_eval (env : SymEnv) :
@@ -2694,7 +2694,7 @@ theorem simpleTys4 : SimpleTys tys4 :=
       (SimpleTys.bool _ (SimpleTys.bool [] SimpleTys.nil)))
 
 theorem body4_tys :
-    (Captured.body_18.locals.drop 1).take Captured.body_18.argumentCount = tys4 := rfl
+    (Captured.body_19.locals.drop 1).take Captured.body_19.argumentCount = tys4 := rfl
 
 noncomputable def armorNeq : SymBool :=
   .cmp .ne (.var 0 .i32 false) (.var 1 .i32 false)
@@ -2716,8 +2716,8 @@ noncomputable def armorOut2 : SymVal :=
   .conc (.scalar ⟨.i32, false, BitVec.ofNat 128 2⟩)
 
 theorem body4_paths :
-    symRunPathsF Captured.body_18 128 (.lit true)
-      (symEntry Captured.body_18 (symTemplateFrom 0 tys4)) =
+    symRunPathsF Captured.body_19 128 (.lit true)
+      (symEntry Captured.body_19 (symTemplateFrom 0 tys4)) =
       some [(armorP1, armorOut2), (armorP2, armorOut1),
             (armorNeq, armorOut0)] := rfl
 
@@ -3867,7 +3867,7 @@ theorem simpleTys13 : SimpleTys tys13 :=
   SimpleTys.int .i32 false _ (SimpleTys.int .i32 false [] SimpleTys.nil)
 
 theorem body13_tys :
-    (Captured.body_13.locals.drop 1).take Captured.body_13.argumentCount = tys13 := rfl
+    (Captured.body_14.locals.drop 1).take Captured.body_14.argumentCount = tys13 := rfl
 
 noncomputable def body13Bool : SymBool :=
   .bin .bitAnd
@@ -3877,11 +3877,11 @@ noncomputable def body13Bool : SymBool :=
 noncomputable def body13Out : SymVal := .bool body13Bool
 
 theorem body13_runSteps :
-    symRunSteps Captured.body_13 32 (symEntry Captured.body_13 (symTemplateFrom 0 tys13)) =
+    symRunSteps Captured.body_14 32 (symEntry Captured.body_14 (symTemplateFrom 0 tys13)) =
       .ret body13Out := rfl
 
 theorem body13_run :
-    symRun Captured.body_13 32 (symEntry Captured.body_13 (symTemplateFrom 0 tys13)) =
+    symRun Captured.body_14 32 (symEntry Captured.body_14 (symTemplateFrom 0 tys13)) =
       .ret body13Out := symRunSteps_ret_symRun body13_runSteps
 
 theorem body13_bool_eval (env : SymEnv) :
@@ -3942,7 +3942,7 @@ theorem simpleTys14 : SimpleTys tys14 :=
       (SimpleTys.bool [] SimpleTys.nil))
 
 theorem body14_tys :
-    (Captured.body_12.locals.drop 1).take Captured.body_12.argumentCount = tys14 := rfl
+    (Captured.body_13.locals.drop 1).take Captured.body_13.argumentCount = tys14 := rfl
 
 noncomputable def seqAdvEq : SymBool :=
   .cmp .eq (.var 1 .i64 false) (.var 0 .i64 false)
@@ -3963,8 +3963,8 @@ noncomputable def seqAdvRejectOut : SymVal :=
 
 set_option maxRecDepth 20000 in
 theorem body14_paths :
-    symRunPathsF Captured.body_12 256 (.lit true)
-      (symEntry Captured.body_12 (symTemplateFrom 0 tys14)) =
+    symRunPathsF Captured.body_13 256 (.lit true)
+      (symEntry Captured.body_13 (symTemplateFrom 0 tys14)) =
       some [(SymBool.simplify seqAdvCond, seqAdvNextOut),
             (.not (SymBool.simplify seqAdvCond), seqAdvRejectOut)] := rfl
 
@@ -4127,7 +4127,7 @@ theorem simpleTys15 : SimpleTys tys15 :=
               (SimpleTys.bool [] SimpleTys.nil))))))
 
 theorem body15_tys :
-    (Captured.body_14.locals.drop 1).take Captured.body_14.argumentCount = tys15 := rfl
+    (Captured.body_15.locals.drop 1).take Captured.body_15.argumentCount = tys15 := rfl
 
 theorem ofNat128_toNat_of_lt_pow64 {n : Nat} (hn : n < Nat.pow 2 64) :
     (BitVec.ofNat 128 n).toNat = n :=
@@ -4393,8 +4393,8 @@ noncomputable def body15Paths : List (SymBool × SymVal) :=
 
 set_option maxRecDepth 40000 in
 theorem body15_paths :
-    symRunPathsF Captured.body_14 512 (.lit true)
-      (symEntry Captured.body_14 (symTemplateFrom 0 tys15)) = some body15Paths := rfl
+    symRunPathsF Captured.body_15 512 (.lit true)
+      (symEntry Captured.body_15 (symTemplateFrom 0 tys15)) = some body15Paths := rfl
 
 theorem body15_main_post (env : SymEnv) (hn : envU32 env 5 ≠ 0) :
     Spec.rdmaTagContract.postReturn
@@ -4545,7 +4545,7 @@ theorem simpleTys16 : SimpleTys tys16 :=
                 (SimpleTys.int .i32 false [] SimpleTys.nil)))))))
 
 theorem body16_tys :
-    (Captured.body_11.locals.drop 1).take Captured.body_11.argumentCount = tys16 := rfl
+    (Captured.body_12.locals.drop 1).take Captured.body_12.argumentCount = tys16 := rfl
 
 noncomputable def body16Guard : SymBool :=
   .cmp .ge (.var 0 .i64 false) symLitU64RejectMinus1
@@ -4650,8 +4650,8 @@ noncomputable def body16Paths : List (SymBool × SymVal) :=
 
 set_option maxRecDepth 40000 in
 theorem body16_paths :
-    symRunPathsF Captured.body_11 512 (.lit true)
-      (symEntry Captured.body_11 (symTemplateFrom 0 tys16)) = some body16Paths := rfl
+    symRunPathsF Captured.body_12 512 (.lit true)
+      (symEntry Captured.body_12 (symTemplateFrom 0 tys16)) = some body16Paths := rfl
 
 theorem body16_main_post (env : SymEnv)
     (hlt : envU64 env 0 < 18446744073709551614) :
@@ -4781,34 +4781,34 @@ theorem body16_posts :
 
 /-! ## Per-body verification and contract satisfaction -/
 
-theorem bodyVerified_0 : BodyVerified Captured.program 22 Captured.body_22
-    (Spec.specs.safety Captured.body_22.identity) :=
-  bodyVerified_of_symRun (p := Captured.program) (defId := 22) (body := Captured.body_22)
-    (safetyPre := Spec.specs.safety Captured.body_22.identity)
-    rfl rfl rfl body0_tys simpleTys0 body0_run
-
-theorem bodyVerified_1 : BodyVerified Captured.program 23 Captured.body_23
+theorem bodyVerified_0 : BodyVerified Captured.program 23 Captured.body_23
     (Spec.specs.safety Captured.body_23.identity) :=
   bodyVerified_of_symRun (p := Captured.program) (defId := 23) (body := Captured.body_23)
     (safetyPre := Spec.specs.safety Captured.body_23.identity)
-    rfl rfl rfl body1_tys simpleTys1 body1_run
+    rfl rfl rfl body0_tys simpleTys0 body0_run
 
-theorem bodyVerified_2 : BodyVerified Captured.program 21 Captured.body_21
-    (Spec.specs.safety Captured.body_21.identity) :=
-  bodyVerified_of_symRun (p := Captured.program) (defId := 21) (body := Captured.body_21)
-    (safetyPre := Spec.specs.safety Captured.body_21.identity)
-    rfl rfl rfl body2_tys simpleTys2 body2_run
-
-theorem bodyVerified_3 : BodyVerified Captured.program 24 Captured.body_24
+theorem bodyVerified_1 : BodyVerified Captured.program 24 Captured.body_24
     (Spec.specs.safety Captured.body_24.identity) :=
   bodyVerified_of_symRun (p := Captured.program) (defId := 24) (body := Captured.body_24)
     (safetyPre := Spec.specs.safety Captured.body_24.identity)
+    rfl rfl rfl body1_tys simpleTys1 body1_run
+
+theorem bodyVerified_2 : BodyVerified Captured.program 22 Captured.body_22
+    (Spec.specs.safety Captured.body_22.identity) :=
+  bodyVerified_of_symRun (p := Captured.program) (defId := 22) (body := Captured.body_22)
+    (safetyPre := Spec.specs.safety Captured.body_22.identity)
+    rfl rfl rfl body2_tys simpleTys2 body2_run
+
+theorem bodyVerified_3 : BodyVerified Captured.program 25 Captured.body_25
+    (Spec.specs.safety Captured.body_25.identity) :=
+  bodyVerified_of_symRun (p := Captured.program) (defId := 25) (body := Captured.body_25)
+    (safetyPre := Spec.specs.safety Captured.body_25.identity)
     rfl rfl rfl body3_tys simpleTys3 body3_run
 
-theorem bodyVerified_4 : BodyVerified Captured.program 18 Captured.body_18
-    (Spec.specs.safety Captured.body_18.identity) :=
-  bodyVerified_of_symRunPathsF (p := Captured.program) (defId := 18) (body := Captured.body_18)
-    (safetyPre := Spec.specs.safety Captured.body_18.identity)
+theorem bodyVerified_4 : BodyVerified Captured.program 19 Captured.body_19
+    (Spec.specs.safety Captured.body_19.identity) :=
+  bodyVerified_of_symRunPathsF (p := Captured.program) (defId := 19) (body := Captured.body_19)
+    (safetyPre := Spec.specs.safety Captured.body_19.identity)
     rfl rfl rfl body4_tys simpleTys4 body4_paths
 
 theorem bodyVerified_5 : BodyVerified Captured.program 1 Captured.body_1
@@ -4859,53 +4859,53 @@ theorem bodyVerified_12 : BodyVerified Captured.program 4 Captured.body_4
     (safetyPre := Spec.specs.safety Captured.body_4.identity)
     rfl rfl rfl body10_tys simpleTys10 body10_paths
 
-theorem bodyVerified_rdmaSlot : BodyVerified Captured.program 13 Captured.body_13
-    (Spec.specs.safety Captured.body_13.identity) :=
-  bodyVerified_of_symRun (p := Captured.program) (defId := 13) (body := Captured.body_13)
-    (safetyPre := Spec.specs.safety Captured.body_13.identity)
+theorem bodyVerified_rdmaSlot : BodyVerified Captured.program 14 Captured.body_14
+    (Spec.specs.safety Captured.body_14.identity) :=
+  bodyVerified_of_symRun (p := Captured.program) (defId := 14) (body := Captured.body_14)
+    (safetyPre := Spec.specs.safety Captured.body_14.identity)
     rfl rfl rfl body13_tys simpleTys13 body13_run
 
-theorem bodyVerified_rdmaSeq : BodyVerified Captured.program 12 Captured.body_12
+theorem bodyVerified_rdmaSeq : BodyVerified Captured.program 13 Captured.body_13
+    (Spec.specs.safety Captured.body_13.identity) :=
+  bodyVerified_of_symRunPathsF (p := Captured.program) (defId := 13) (body := Captured.body_13)
+    (safetyPre := Spec.specs.safety Captured.body_13.identity)
+    rfl rfl rfl body14_tys simpleTys14 body14_paths
+
+theorem bodyVerified_rdmaTag : BodyVerified Captured.program 15 Captured.body_15
+    (Spec.specs.safety Captured.body_15.identity) :=
+  bodyVerified_of_symRunPathsF (p := Captured.program) (defId := 15) (body := Captured.body_15)
+    (safetyPre := Spec.specs.safety Captured.body_15.identity)
+    rfl rfl rfl body15_tys simpleTys15 body15_paths
+
+theorem bodyVerified_rdmaCredit : BodyVerified Captured.program 12 Captured.body_12
     (Spec.specs.safety Captured.body_12.identity) :=
   bodyVerified_of_symRunPathsF (p := Captured.program) (defId := 12) (body := Captured.body_12)
     (safetyPre := Spec.specs.safety Captured.body_12.identity)
-    rfl rfl rfl body14_tys simpleTys14 body14_paths
-
-theorem bodyVerified_rdmaTag : BodyVerified Captured.program 14 Captured.body_14
-    (Spec.specs.safety Captured.body_14.identity) :=
-  bodyVerified_of_symRunPathsF (p := Captured.program) (defId := 14) (body := Captured.body_14)
-    (safetyPre := Spec.specs.safety Captured.body_14.identity)
-    rfl rfl rfl body15_tys simpleTys15 body15_paths
-
-theorem bodyVerified_rdmaCredit : BodyVerified Captured.program 11 Captured.body_11
-    (Spec.specs.safety Captured.body_11.identity) :=
-  bodyVerified_of_symRunPathsF (p := Captured.program) (defId := 11) (body := Captured.body_11)
-    (safetyPre := Spec.specs.safety Captured.body_11.identity)
     rfl rfl rfl body16_tys simpleTys16 body16_paths
 
-theorem contract_0 : BodyContractSatisfied Captured.program 22 Captured.body_22
+theorem contract_0 : BodyContractSatisfied Captured.program 23 Captured.body_23
     Spec.pageIdMakeContract :=
-  contract_of_symRun (p := Captured.program) (defId := 22) (body := Captured.body_22)
+  contract_of_symRun (p := Captured.program) (defId := 23) (body := Captured.body_23)
     (c := Spec.pageIdMakeContract) rfl rfl rfl body0_tys simpleTys0 body0_run rfl body0_post
 
-theorem contract_1 : BodyContractSatisfied Captured.program 23 Captured.body_23
+theorem contract_1 : BodyContractSatisfied Captured.program 24 Captured.body_24
     Spec.pageIdOwnerContract :=
-  contract_of_symRun (p := Captured.program) (defId := 23) (body := Captured.body_23)
+  contract_of_symRun (p := Captured.program) (defId := 24) (body := Captured.body_24)
     (c := Spec.pageIdOwnerContract) rfl rfl rfl body1_tys simpleTys1 body1_run rfl body1_post
 
-theorem contract_2 : BodyContractSatisfied Captured.program 21 Captured.body_21
+theorem contract_2 : BodyContractSatisfied Captured.program 22 Captured.body_22
     Spec.pageAccessContract :=
-  contract_of_symRun (p := Captured.program) (defId := 21) (body := Captured.body_21)
+  contract_of_symRun (p := Captured.program) (defId := 22) (body := Captured.body_22)
     (c := Spec.pageAccessContract) rfl rfl rfl body2_tys simpleTys2 body2_run rfl body2_post
 
-theorem contract_3 : BodyContractSatisfied Captured.program 24 Captured.body_24
+theorem contract_3 : BodyContractSatisfied Captured.program 25 Captured.body_25
     Spec.prefixMatchContract :=
-  contract_of_symRun (p := Captured.program) (defId := 24) (body := Captured.body_24)
+  contract_of_symRun (p := Captured.program) (defId := 25) (body := Captured.body_25)
     (c := Spec.prefixMatchContract) rfl rfl rfl body3_tys simpleTys3 body3_run rfl body3_post
 
-theorem contract_4 : BodyContractSatisfied Captured.program 18 Captured.body_18
+theorem contract_4 : BodyContractSatisfied Captured.program 19 Captured.body_19
     Spec.armorDecisionContract :=
-  contract_of_symRunPathsF (p := Captured.program) (defId := 18) (body := Captured.body_18)
+  contract_of_symRunPathsF (p := Captured.program) (defId := 19) (body := Captured.body_19)
     (c := Spec.armorDecisionContract) rfl rfl rfl body4_tys simpleTys4 body4_paths rfl body4_posts
 
 theorem contract_5 : BodyContractSatisfied Captured.program 1 Captured.body_1
@@ -4948,24 +4948,24 @@ theorem contract_kvEvict : BodyContractSatisfied Captured.program 6 Captured.bod
   contract_of_symRun (p := Captured.program) (defId := 6) (body := Captured.body_6)
     (c := Spec.kvEvictAllowedContract) rfl rfl rfl body10e_tys simpleTys10e body10e_run rfl body10e_post
 
-theorem contract_rdmaSlot : BodyContractSatisfied Captured.program 13 Captured.body_13
+theorem contract_rdmaSlot : BodyContractSatisfied Captured.program 14 Captured.body_14
     Spec.rdmaSlotContract :=
-  contract_of_symRun (p := Captured.program) (defId := 13) (body := Captured.body_13)
+  contract_of_symRun (p := Captured.program) (defId := 14) (body := Captured.body_14)
     (c := Spec.rdmaSlotContract) rfl rfl rfl body13_tys simpleTys13 body13_run rfl body13_post
 
-theorem contract_rdmaSeq : BodyContractSatisfied Captured.program 12 Captured.body_12
+theorem contract_rdmaSeq : BodyContractSatisfied Captured.program 13 Captured.body_13
     Spec.rdmaSeqAdvanceContract :=
-  contract_of_symRunPathsF (p := Captured.program) (defId := 12) (body := Captured.body_12)
+  contract_of_symRunPathsF (p := Captured.program) (defId := 13) (body := Captured.body_13)
     (c := Spec.rdmaSeqAdvanceContract) rfl rfl rfl body14_tys simpleTys14 body14_paths rfl body14_posts
 
-theorem contract_rdmaTag : BodyContractSatisfied Captured.program 14 Captured.body_14
+theorem contract_rdmaTag : BodyContractSatisfied Captured.program 15 Captured.body_15
     Spec.rdmaTagContract :=
-  contract_of_symRunPathsF (p := Captured.program) (defId := 14) (body := Captured.body_14)
+  contract_of_symRunPathsF (p := Captured.program) (defId := 15) (body := Captured.body_15)
     (c := Spec.rdmaTagContract) rfl rfl rfl body15_tys simpleTys15 body15_paths rfl body15_posts
 
-theorem contract_rdmaCredit : BodyContractSatisfied Captured.program 11 Captured.body_11
+theorem contract_rdmaCredit : BodyContractSatisfied Captured.program 12 Captured.body_12
     Spec.rdmaCreditContract :=
-  contract_of_symRunPathsF (p := Captured.program) (defId := 11) (body := Captured.body_11)
+  contract_of_symRunPathsF (p := Captured.program) (defId := 12) (body := Captured.body_12)
     (c := Spec.rdmaCreditContract) rfl rfl rfl body16_tys simpleTys16 body16_paths rfl body16_posts
 
 /-! ## Inhabitation witnesses for every contract entry -/
@@ -5122,43 +5122,43 @@ theorem contract_inhabited (body : Body) (tys : List MirTy) (contract : FnContra
 
 theorem entry_0_sat : bodySatisfiesContractEntry Captured.program Spec.entryPageIdMake := by
   unfold bodySatisfiesContractEntry Spec.entryPageIdMake
-  refine ⟨22, Captured.body_22, rfl, ?_, ?_, contract_0, ?_⟩
+  refine ⟨23, Captured.body_23, rfl, ?_, ?_, contract_0, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_22 tys0 Spec.pageIdMakeContract body0_tys simpleTys0 rfl pre_0
+    exact contract_inhabited Captured.body_23 tys0 Spec.pageIdMakeContract body0_tys simpleTys0 rfl pre_0
 
 theorem entry_1_sat : bodySatisfiesContractEntry Captured.program Spec.entryPageIdOwner := by
   unfold bodySatisfiesContractEntry Spec.entryPageIdOwner
-  refine ⟨23, Captured.body_23, rfl, ?_, ?_, contract_1, ?_⟩
+  refine ⟨24, Captured.body_24, rfl, ?_, ?_, contract_1, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_23 tys1 Spec.pageIdOwnerContract body1_tys simpleTys1 rfl pre_1
+    exact contract_inhabited Captured.body_24 tys1 Spec.pageIdOwnerContract body1_tys simpleTys1 rfl pre_1
 
 theorem entry_2_sat : bodySatisfiesContractEntry Captured.program Spec.entryPageAccess := by
   unfold bodySatisfiesContractEntry Spec.entryPageAccess
-  refine ⟨21, Captured.body_21, rfl, ?_, ?_, contract_2, ?_⟩
+  refine ⟨22, Captured.body_22, rfl, ?_, ?_, contract_2, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_21 tys2 Spec.pageAccessContract body2_tys simpleTys2 rfl pre_2
+    exact contract_inhabited Captured.body_22 tys2 Spec.pageAccessContract body2_tys simpleTys2 rfl pre_2
 
 theorem entry_3_sat : bodySatisfiesContractEntry Captured.program Spec.entryPrefixMatch := by
   unfold bodySatisfiesContractEntry Spec.entryPrefixMatch
-  refine ⟨24, Captured.body_24, rfl, ?_, ?_, contract_3, ?_⟩
+  refine ⟨25, Captured.body_25, rfl, ?_, ?_, contract_3, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_24 tys3 Spec.prefixMatchContract body3_tys simpleTys3 rfl pre_3
+    exact contract_inhabited Captured.body_25 tys3 Spec.prefixMatchContract body3_tys simpleTys3 rfl pre_3
 
 theorem entry_4_sat : bodySatisfiesContractEntry Captured.program Spec.entryArmorDecision := by
   unfold bodySatisfiesContractEntry Spec.entryArmorDecision
-  refine ⟨18, Captured.body_18, rfl, ?_, ?_, contract_4, ?_⟩
+  refine ⟨19, Captured.body_19, rfl, ?_, ?_, contract_4, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_18 tys4 Spec.armorDecisionContract body4_tys simpleTys4 rfl pre_4
+    exact contract_inhabited Captured.body_19 tys4 Spec.armorDecisionContract body4_tys simpleTys4 rfl pre_4
 
 theorem entry_5_sat : bodySatisfiesContractEntry Captured.program Spec.entryKeyAdmit := by
   unfold bodySatisfiesContractEntry Spec.entryKeyAdmit
@@ -5210,35 +5210,35 @@ theorem entry_10_sat : bodySatisfiesContractEntry Captured.program Spec.entryCho
 
 theorem entry_11_sat : bodySatisfiesContractEntry Captured.program Spec.entryRdmaSlot := by
   unfold bodySatisfiesContractEntry Spec.entryRdmaSlot
-  refine ⟨13, Captured.body_13, rfl, ?_, ?_, contract_rdmaSlot, ?_⟩
+  refine ⟨14, Captured.body_14, rfl, ?_, ?_, contract_rdmaSlot, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_13 tys13 Spec.rdmaSlotContract body13_tys simpleTys13 rfl pre_rdmaSlot
+    exact contract_inhabited Captured.body_14 tys13 Spec.rdmaSlotContract body13_tys simpleTys13 rfl pre_rdmaSlot
 
 theorem entry_12_sat : bodySatisfiesContractEntry Captured.program Spec.entryRdmaSeqAdvance := by
   unfold bodySatisfiesContractEntry Spec.entryRdmaSeqAdvance
-  refine ⟨12, Captured.body_12, rfl, ?_, ?_, contract_rdmaSeq, ?_⟩
+  refine ⟨13, Captured.body_13, rfl, ?_, ?_, contract_rdmaSeq, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_12 tys14 Spec.rdmaSeqAdvanceContract body14_tys simpleTys14 rfl pre_rdmaSeq
+    exact contract_inhabited Captured.body_13 tys14 Spec.rdmaSeqAdvanceContract body14_tys simpleTys14 rfl pre_rdmaSeq
 
 theorem entry_13_sat : bodySatisfiesContractEntry Captured.program Spec.entryRdmaTag := by
   unfold bodySatisfiesContractEntry Spec.entryRdmaTag
-  refine ⟨14, Captured.body_14, rfl, ?_, ?_, contract_rdmaTag, ?_⟩
+  refine ⟨15, Captured.body_15, rfl, ?_, ?_, contract_rdmaTag, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_14 tys15 Spec.rdmaTagContract body15_tys simpleTys15 rfl pre_rdmaTag
+    exact contract_inhabited Captured.body_15 tys15 Spec.rdmaTagContract body15_tys simpleTys15 rfl pre_rdmaTag
 
 theorem entry_14_sat : bodySatisfiesContractEntry Captured.program Spec.entryRdmaCredit := by
   unfold bodySatisfiesContractEntry Spec.entryRdmaCredit
-  refine ⟨11, Captured.body_11, rfl, ?_, ?_, contract_rdmaCredit, ?_⟩
+  refine ⟨12, Captured.body_12, rfl, ?_, ?_, contract_rdmaCredit, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_11 tys16 Spec.rdmaCreditContract body16_tys simpleTys16 rfl pre_rdmaCredit
+    exact contract_inhabited Captured.body_12 tys16 Spec.rdmaCreditContract body16_tys simpleTys16 rfl pre_rdmaCredit
 
 theorem entry_15_sat : bodySatisfiesContractEntry Captured.program Spec.entryKvQuotaAdmit := by
   unfold bodySatisfiesContractEntry Spec.entryKvQuotaAdmit
@@ -5365,8 +5365,8 @@ theorem journalRestoreCountReturns : Makes journalRestoreCountTys Spec.journalRe
     omega
 
 theorem journalRestoreCountChecked :
-    BodyVerified Captured.program 15 Captured.body_15 (Spec.specs.safety Captured.body_15.identity) ∧
-    BodyContractSatisfied Captured.program 15 Captured.body_15 Spec.entryJournalRestoreCount.contract := by
+    BodyVerified Captured.program 16 Captured.body_16 (Spec.specs.safety Captured.body_16.identity) ∧
+    BodyContractSatisfied Captured.program 16 Captured.body_16 Spec.entryJournalRestoreCount.contract := by
   exact checkPaths (tys := journalRestoreCountTys) (post := Spec.journalRestoreCountPost)
     (paths := journalRestoreCountPaths) rfl rfl rfl rfl journalRestoreCountSimple rfl journalRestoreCountReturns
 
@@ -5393,8 +5393,8 @@ theorem specValidRowsReturns : Makes specValidRowsTys Spec.specValidRowsPost spe
     omega
 
 theorem specValidRowsChecked :
-    BodyVerified Captured.program 17 Captured.body_17 (Spec.specs.safety Captured.body_17.identity) ∧
-    BodyContractSatisfied Captured.program 17 Captured.body_17 Spec.entrySpecValidRows.contract := by
+    BodyVerified Captured.program 18 Captured.body_18 (Spec.specs.safety Captured.body_18.identity) ∧
+    BodyContractSatisfied Captured.program 18 Captured.body_18 Spec.entrySpecValidRows.contract := by
   exact checkPaths (tys := specValidRowsTys) (post := Spec.specValidRowsPost)
     (paths := specValidRowsPaths) rfl rfl rfl rfl specValidRowsSimple rfl specValidRowsReturns
 
@@ -5464,8 +5464,8 @@ theorem armorFinalDecisionReturns : Makes armorFinalDecisionTys Spec.armorFinalD
     cases hb : envBool e 1 <;> simp <;> omega
 
 theorem armorFinalDecisionChecked :
-    BodyVerified Captured.program 19 Captured.body_19 (Spec.specs.safety Captured.body_19.identity) ∧
-    BodyContractSatisfied Captured.program 19 Captured.body_19 Spec.entryArmorFinalDecision.contract := by
+    BodyVerified Captured.program 20 Captured.body_20 (Spec.specs.safety Captured.body_20.identity) ∧
+    BodyContractSatisfied Captured.program 20 Captured.body_20 Spec.entryArmorFinalDecision.contract := by
   exact checkPaths (tys := armorFinalDecisionTys) (post := Spec.armorFinalDecisionPost)
     (paths := armorFinalDecisionPaths) rfl rfl rfl rfl armorFinalDecisionSimple rfl armorFinalDecisionReturns
 
@@ -5506,8 +5506,8 @@ theorem cacheEntryAdmitReturns : Makes cacheEntryAdmitTys Spec.cacheEntryAdmitPo
     trivial
 
 theorem cacheEntryAdmitChecked :
-    BodyVerified Captured.program 20 Captured.body_20 (Spec.specs.safety Captured.body_20.identity) ∧
-    BodyContractSatisfied Captured.program 20 Captured.body_20 Spec.entryCacheEntryAdmit.contract := by
+    BodyVerified Captured.program 21 Captured.body_21 (Spec.specs.safety Captured.body_21.identity) ∧
+    BodyContractSatisfied Captured.program 21 Captured.body_21 Spec.entryCacheEntryAdmit.contract := by
   exact checkPaths (tys := cacheEntryAdmitTys) (post := Spec.cacheEntryAdmitPost)
     (paths := cacheEntryAdmitPaths) rfl rfl rfl rfl cacheEntryAdmitSimple rfl cacheEntryAdmitReturns
 
@@ -5532,8 +5532,8 @@ theorem purgeFenceBlocksReturns : Makes purgeFenceBlocksTys Spec.purgeFenceBlock
     trivial
 
 theorem purgeFenceBlocksChecked :
-    BodyVerified Captured.program 25 Captured.body_25 (Spec.specs.safety Captured.body_25.identity) ∧
-    BodyContractSatisfied Captured.program 25 Captured.body_25 Spec.entryPurgeFenceBlocks.contract := by
+    BodyVerified Captured.program 26 Captured.body_26 (Spec.specs.safety Captured.body_26.identity) ∧
+    BodyContractSatisfied Captured.program 26 Captured.body_26 Spec.entryPurgeFenceBlocks.contract := by
   exact checkPaths (tys := purgeFenceBlocksTys) (post := Spec.purgeFenceBlocksPost)
     (paths := purgeFenceBlocksPaths) rfl rfl rfl rfl purgeFenceBlocksSimple rfl purgeFenceBlocksReturns
 
@@ -5562,8 +5562,8 @@ theorem purgeReclaimCompleteReturns :
     trivial
 
 theorem purgeReclaimCompleteChecked :
-    BodyVerified Captured.program 26 Captured.body_26 (Spec.specs.safety Captured.body_26.identity) ∧
-    BodyContractSatisfied Captured.program 26 Captured.body_26 Spec.entryPurgeReclaimComplete.contract := by
+    BodyVerified Captured.program 27 Captured.body_27 (Spec.specs.safety Captured.body_27.identity) ∧
+    BodyContractSatisfied Captured.program 27 Captured.body_27 Spec.entryPurgeReclaimComplete.contract := by
   exact checkPaths (tys := purgeReclaimCompleteTys) (post := Spec.purgeReclaimCompletePost)
     (paths := purgeReclaimCompletePaths) rfl rfl rfl rfl purgeReclaimCompleteSimple rfl purgeReclaimCompleteReturns
 
@@ -5882,11 +5882,11 @@ def specPageRollbackFirstTys : List MirTy := [Spec.tyU64, Spec.tyU64, Spec.tyU64
 theorem specPageRollbackFirstSimple : SimpleTys specPageRollbackFirstTys :=
   .int .i64 false _ (.int .i64 false _ (.int .i64 false _ (.nil)))
 
-noncomputable def rollbackStart := symEntry Captured.body_16 (symTemplateFrom 0 specPageRollbackFirstTys)
-noncomputable def rollbackSwitch := afterSteps Captured.body_16 28 rollbackStart
+noncomputable def rollbackStart := symEntry Captured.body_17 (symTemplateFrom 0 specPageRollbackFirstTys)
+noncomputable def rollbackSwitch := afterSteps Captured.body_17 28 rollbackStart
 
 noncomputable def chunkAssert (yes : Bool) := afterSteps Captured.body_8 10 (switched Captured.body_8 chunkSwitch yes)
-noncomputable def rollbackAssert := afterSteps Captured.body_16 20 (switched Captured.body_16 rollbackSwitch false)
+noncomputable def rollbackAssert := afterSteps Captured.body_17 20 (switched Captured.body_17 rollbackSwitch false)
 theorem Reads64.output {e : SymEnv} {x : SymScalar} {a : Nat} (ha : Reads64 e x a) :
     Spec.outU64 ⟨SymVal.eval e (.scalar x), ⟨[]⟩⟩ = some a := by
   obtain ⟨u, hu, rfl, au⟩ := ha
@@ -5905,8 +5905,8 @@ theorem pageBoundary (pos keep window : Nat) (hk : 0 < keep) (hw : 0 < window) :
   omega
 
 theorem specPageRollbackFirstChecked :
-    BodyVerified Captured.program 16 Captured.body_16 (Spec.specs.safety Captured.body_16.identity) ∧
-    BodyContractSatisfied Captured.program 16 Captured.body_16 Spec.entrySpecPageRollbackFirst.contract := by
+    BodyVerified Captured.program 17 Captured.body_17 (Spec.specs.safety Captured.body_17.identity) ∧
+    BodyContractSatisfied Captured.program 17 Captured.body_17 Spec.entrySpecPageRollbackFirst.contract := by
   refine checkExecution (tys := specPageRollbackFirstTys) (post := Spec.specPageRollbackFirstPost)
     rfl rfl rfl rfl specPageRollbackFirstSimple ?_
   intro original
@@ -5918,8 +5918,8 @@ theorem specPageRollbackFirstChecked :
        Val.scalar (SymScalar.eval e (.var 2 .i64 false))] := rfl
   simp only [Spec.specPageRollbackFirstPost, args, valU64_symVar, reject64_eq]
   refine advance (e := e) (s := rollbackStart) (t := rollbackSwitch) (k := 28) rfl ?_
-  refine branch (c := rollbackBad) (f := switched Captured.body_16 rollbackSwitch false)
-    (t := switched Captured.body_16 rollbackSwitch true) rfl ?_ ?_
+  refine branch (c := rollbackBad) (f := switched Captured.body_17 rollbackSwitch false)
+    (t := switched Captured.body_17 rollbackSwitch true) rfl ?_ ?_
   all_goals
     intro h
     have hp := read64 e 0
@@ -5951,7 +5951,7 @@ theorem specPageRollbackFirstChecked :
     · refine checkedDiv 16 17 21 _ _ (divUnsigned num hw hwin result)
         rfl rfl rfl rfl rfl rfl ?_
       let out := SymVal.scalar (.binOp .add (v64 5) (lit64 1))
-      have run : symRunSteps Captured.body_16 8 (divided (pass rollbackAssert 22 3) 16 17 21) = .ret out := rfl
+      have run : symRunSteps Captured.body_17 8 (divided (pass rollbackAssert 22 3) 16 17 21) = .ret out := rfl
       refine ⟨out.eval e, symRun_executes (symRunSteps_ret_symRun run) e, ?_⟩
       have value := (result.add (read64Lit e 1 (by decide)) qbound).output
       unfold out
@@ -5960,7 +5960,7 @@ theorem specPageRollbackFirstChecked :
       dsimp only
       exact ⟨by omega, fun hk hw _ => ⟨rfl, pageBoundary _ _ _ hk hw⟩⟩
   · let out := SymVal.conc (.scalar ⟨.i64, false, BitVec.ofNat 128 18446744073709551615⟩)
-    have run : symRunSteps Captured.body_16 8 (switched Captured.body_16 rollbackSwitch true) = .ret out := rfl
+    have run : symRunSteps Captured.body_17 8 (switched Captured.body_17 rollbackSwitch true) = .ret out := rfl
     refine ⟨out.eval e, symRun_executes (symRunSteps_ret_symRun run) e, ?_⟩
     have value : Spec.outU64 ⟨out.eval e, ⟨[]⟩⟩ = some 18446744073709551615 :=
       outU64_conc_of_lt (by decide)
@@ -6074,40 +6074,286 @@ theorem prefillChunkBudgetChecked :
     exact checkedDiv 9 10 11 _ _ (divUnsigned (read64 e 0) ten (by decide) qread)
       rfl rfl rfl rfl rfl rfl (chunkReturns e true qval)
 
-theorem purgeFenceBlocksEntry : bodySatisfiesContractEntry Captured.program Spec.entryPurgeFenceBlocks := by
-  unfold bodySatisfiesContractEntry Spec.entryPurgeFenceBlocks
-  refine ⟨25, Captured.body_25, rfl, ?_, ?_, purgeFenceBlocksChecked.2, ?_⟩
+/-! ## Token-floor speculative draft count (`token_floor_drafts`) -/
+
+theorem Reads64.eq {e : SymEnv} {x y : SymScalar} {a b : Nat}
+    (ha : Reads64 e x a) (hb : Reads64 e y b) :
+    SymBool.eval e (.cmp .eq x y) = decide (a = b) := by
+  obtain ⟨_, hu, rfl, au⟩ := ha
+  obtain ⟨_, hv, rfl, bv⟩ := hb
+  exact symCmpEq_u64_eval e _ _ hu hv au bv
+
+theorem le32Lit1000 (e : SymEnv) (i : Nat) :
+    SymBool.eval e (.cmp .le (v32 i) (lit32 1000)) = decide (envU32 e i ≤ 1000) := by
+  have hlit : SymScalar.eval e (lit32 1000) = ⟨.i32, false, BitVec.ofNat 128 1000⟩ := rfl
+  have h := symBool_cmp_unsigned_eval e .le .i32 (v32 i) (lit32 1000)
+    (symVarU32_eval e i) hlit (symVarU32_bits_lt e i) (by decide)
+    (Or.inr (Or.inr (Or.inr (Or.inl rfl))))
+  have h1000 : (BitVec.ofNat 128 1000).toNat = 1000 := by decide
+  rw [h1000] at h
+  exact h
+
+theorem nat_min_cases (a b : Nat) : (min a b = a ∧ a ≤ b) ∨ (min a b = b ∧ b ≤ a) := by
+  change (if a ≤ b then a else b) = a ∧ a ≤ b ∨ (if a ≤ b then a else b) = b ∧ b ≤ a
+  split
+  · exact Or.inl ⟨rfl, ‹_›⟩
+  · exact Or.inr ⟨rfl, by omega⟩
+
+theorem nat_div_mono_left {m n d : Nat} (hd : 0 < d) (h : m ≤ n) : m / d ≤ n / d :=
+  (Nat.le_div_iff_mul_le hd).mpr (Nat.le_trans (Nat.div_mul_le_self m d) h)
+
+theorem nat_div_anti_right {m a b : Nat} (ha : 0 < a) (hle : a ≤ b) : m / b ≤ m / a := by
+  have hba : (m / b) * a ≤ (m / b) * b := Nat.mul_le_mul_left (m / b) hle
+  have hbm : (m / b) * b ≤ m := Nat.div_mul_le_self m b
+  exact (Nat.le_div_iff_mul_le ha).mpr (Nat.le_trans hba hbm)
+
+theorem ceilDiv_bounds (n a : Nat) (hn : 0 < n) (ha : 0 < a) :
+    n ≤ ((n - 1) / a + 1) * a ∧ ((n - 1) / a) * a < n := by
+  constructor
+  · have hlt : (n - 1) / a < (n - 1) / a + 1 := Nat.lt_succ_self _
+    have h := (Nat.div_lt_iff_lt_mul ha).mp hlt
+    omega
+  · have hle : ((n - 1) / a) * a ≤ n - 1 := Nat.div_mul_le_self (n - 1) a
+    omega
+
+theorem tokenFloorDraftsModel_spec_eq (target acceptance maxK r : Nat)
+    (hr : r = Spec.tokenFloorDraftsModel target acceptance maxK) :
+    r = Spec.tokenFloorDraftsModel target acceptance maxK ∧
+    r ≤ maxK ∧
+    ((target ≤ 1000 ∨ acceptance = 0) → r = 0) ∧
+    (1000 < target → 0 < acceptance →
+      (r < maxK →
+        1 ≤ r ∧
+        target - 1000 ≤ r * acceptance ∧
+        (r - 1) * acceptance < target - 1000) ∧
+      (0 < maxK →
+        1 ≤ r ∧ (r - 1) * acceptance < target - 1000)) ∧
+    (∀ target' : Nat, target ≤ target' →
+      r ≤ Spec.tokenFloorDraftsModel target' acceptance maxK) ∧
+    (∀ acceptance' : Nat, 0 < acceptance → acceptance ≤ acceptance' →
+      Spec.tokenFloorDraftsModel target acceptance' maxK ≤ r) := by
+  subst hr
+  refine ⟨rfl, ?_, ?_, ?_, ?_, ?_⟩
+  · unfold Spec.tokenFloorDraftsModel
+    split
+    · exact Nat.zero_le _
+    · rcases nat_min_cases maxK ((target - 1000 - 1) / acceptance + 1) with ⟨hm, _⟩ | ⟨hm, _⟩ <;> omega
+  · intro h
+    unfold Spec.tokenFloorDraftsModel
+    split
+    · rfl
+    · contradiction
+  · intro ht ha
+    have hmod : Spec.tokenFloorDraftsModel target acceptance maxK =
+        min maxK ((target - 1000 - 1) / acceptance + 1) := by
+      unfold Spec.tokenFloorDraftsModel
+      split
+      · omega
+      · rfl
+    rw [hmod]
+    have hcb := ceilDiv_bounds (target - 1000) acceptance (by omega) ha
+    rcases nat_min_cases maxK ((target - 1000 - 1) / acceptance + 1) with ⟨hmin, hle⟩ | ⟨hmin, hle⟩
+    · rw [hmin]
+      refine ⟨by intro hlt; omega, ?_⟩
+      intro hpos
+      refine ⟨by omega, ?_⟩
+      have hsub : maxK - 1 ≤ (target - 1000 - 1) / acceptance := by omega
+      exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_right acceptance hsub) hcb.2
+    · rw [hmin]
+      have hpos1 : 1 ≤ (target - 1000 - 1) / acceptance + 1 := Nat.succ_pos _
+      have hsub1 : ((target - 1000 - 1) / acceptance + 1 - 1) * acceptance < target - 1000 := by
+        rw [Nat.add_sub_cancel]
+        exact hcb.2
+      exact ⟨fun _ => ⟨hpos1, hcb.1, hsub1⟩, fun _ => ⟨hpos1, hsub1⟩⟩
+  · intro target' hle
+    unfold Spec.tokenFloorDraftsModel
+    split
+    · exact Nat.zero_le _
+    · split
+      · omega
+      · have hdiv : (target - 1000 - 1) / acceptance ≤ (target' - 1000 - 1) / acceptance :=
+          nat_div_mono_left (by omega) (by omega)
+        rcases nat_min_cases maxK ((target - 1000 - 1) / acceptance + 1) with ⟨h1, h1le⟩ | ⟨h1, h1le⟩ <;>
+        rcases nat_min_cases maxK ((target' - 1000 - 1) / acceptance + 1) with ⟨h2, h2le⟩ | ⟨h2, h2le⟩ <;>
+        omega
+  · intro acceptance' ha hle
+    unfold Spec.tokenFloorDraftsModel
+    split
+    · exact Nat.zero_le _
+    · split
+      · omega
+      · have hdiv : (target - 1000 - 1) / acceptance' ≤ (target - 1000 - 1) / acceptance :=
+          nat_div_anti_right ha hle
+        rcases nat_min_cases maxK ((target - 1000 - 1) / acceptance' + 1) with ⟨h1, h1le⟩ | ⟨h1, h1le⟩ <;>
+        rcases nat_min_cases maxK ((target - 1000 - 1) / acceptance + 1) with ⟨h2, h2le⟩ | ⟨h2, h2le⟩ <;>
+        omega
+
+def tokenFloorDraftsTys : List MirTy := [Spec.tyU32, Spec.tyU32, Spec.tyU32]
+theorem tokenFloorDraftsSimple : SimpleTys tokenFloorDraftsTys :=
+  .int .i32 false _ (.int .i32 false _ (.int .i32 false _ (.nil)))
+
+noncomputable def tokenFloorStart :=
+  symEntry Captured.body_11 (symTemplateFrom 0 tokenFloorDraftsTys)
+noncomputable def tokenFloorSwitch := afterSteps Captured.body_11 13 tokenFloorStart
+noncomputable def tokenFloorAssert :=
+  afterSteps Captured.body_11 26 (switched Captured.body_11 tokenFloorSwitch false)
+noncomputable def tokenFloorTail := divided (pass tokenFloorAssert 20 3) 15 16 18
+
+noncomputable def tokenFloorZero : SymBool :=
+  .bin .bitOr (.cmp .le (v32 0) (lit32 1000)) (.cmp .eq (v32 1) (lit32 0))
+
+noncomputable def tokenFloorDraftsPaths : List (SymBool × SymVal) :=
+  let drafts := SymScalar.binOp .add (v64 5) (lit64 1)
+  let over := SymBool.cmp .gt drafts (.cast .i64 false (v32 2))
+  [(over.not, .scalar (.cast .i32 false drafts)),
+   (over, .scalar (v32 2))]
+
+theorem tokenFloorRuns :
+    symRunPathsF Captured.body_11 40 (.lit true) tokenFloorTail = some tokenFloorDraftsPaths := rfl
+
+theorem tokenFloorDraftsReturns (e : SymEnv)
+    (ht : 1000 < envU32 e 0) (ha : 0 < envU32 e 1)
+    (hq : envU64 e 5 = (envU32 e 0 - 1000 - 1) / envU32 e 1) :
+    Finishes Captured.body_11 (tokenFloorTail.toState e)
+      (fun v => Spec.tokenFloorDraftsPost
+        { args := (symTemplateFrom 0 tokenFloorDraftsTys).map (SymVal.eval e) } ⟨v, ⟨[]⟩⟩) := by
+  obtain ⟨res, hm, hc, hr⟩ := symRunPathsF_sound (pc := .lit true) rfl tokenFloorRuns e rfl
+  refine ⟨_, hr, ?_⟩
+  have args : (symTemplateFrom 0 tokenFloorDraftsTys).map (SymVal.eval e) =
+      [Val.scalar (SymScalar.eval e (.var 0 .i32 false)),
+       Val.scalar (SymScalar.eval e (.var 1 .i32 false)),
+       Val.scalar (SymScalar.eval e (.var 2 .i32 false))] := rfl
+  simp only [Spec.tokenFloorDraftsPost, args, valU32_symVar]
+  have ht32 := envU32_lt e 0
+  have hk32 := envU32_lt e 2
+  have hqle : envU64 e 5 ≤ envU32 e 0 - 1000 - 1 := by
+    rw [hq]; exact Nat.div_le_self _ _
+  have hq1 : envU64 e 5 + 1 < Nat.pow 2 64 := by
+    rw [pow32] at ht32; rw [pow64]; omega
+  have hd := (read64 e 5).add (read64Lit e 1 (by decide)) hq1
+  have hmodel : Spec.tokenFloorDraftsModel (envU32 e 0) (envU32 e 1) (envU32 e 2) =
+      min (envU32 e 2) (envU64 e 5 + 1) := by
+    rw [hq]
+    unfold Spec.tokenFloorDraftsModel
+    split
+    · omega
+    · rfl
+  simp only [tokenFloorDraftsPaths, List.mem_cons, List.not_mem_nil, or_false] at hm
+  rcases hm with rfl | rfl
+  · simp only [symBool_not_eval, hd.gt (widen e 2), Bool.not_eq_true',
+      decide_eq_false_iff_not] at hc
+    rw [hd.narrow (by omega)]
+    dsimp only
+    have hEq : envU64 e 5 + 1 = Spec.tokenFloorDraftsModel (envU32 e 0) (envU32 e 1) (envU32 e 2) := by
+      rw [hmodel]
+      rcases nat_min_cases (envU32 e 2) (envU64 e 5 + 1) with ⟨hm, _⟩ | ⟨hm, _⟩ <;> omega
+    exact tokenFloorDraftsModel_spec_eq _ _ _ _ hEq
+  · rw [hd.gt (widen e 2), decide_eq_true_eq] at hc
+    rw [readVar32]
+    dsimp only
+    have hEq : envU32 e 2 = Spec.tokenFloorDraftsModel (envU32 e 0) (envU32 e 1) (envU32 e 2) := by
+      rw [hmodel]
+      rcases nat_min_cases (envU32 e 2) (envU64 e 5 + 1) with ⟨hm, _⟩ | ⟨hm, _⟩ <;> omega
+    exact tokenFloorDraftsModel_spec_eq _ _ _ _ hEq
+
+theorem tokenFloorDraftsChecked :
+    BodyVerified Captured.program 11 Captured.body_11 (Spec.specs.safety Captured.body_11.identity) ∧
+    BodyContractSatisfied Captured.program 11 Captured.body_11 Spec.entryTokenFloorDrafts.contract := by
+  refine checkExecution (tys := tokenFloorDraftsTys) (post := Spec.tokenFloorDraftsPost)
+    rfl rfl rfl rfl tokenFloorDraftsSimple ?_
+  intro original
+  let q := (envU32 original 0 - 1000 - 1) / envU32 original 1
+  let e := withQuotient original q
+  refine advance (e := e) (s := tokenFloorStart) (t := tokenFloorSwitch) (k := 13) rfl ?_
+  refine branch (c := tokenFloorZero) (f := switched Captured.body_11 tokenFloorSwitch false)
+    (t := switched Captured.body_11 tokenFloorSwitch true) rfl ?_ ?_
+  all_goals
+    intro h
+    simp only [tokenFloorZero, symBool_bitOr_eval, le32Lit1000, eq32Zero,
+      bool_or_false_iff, bool_or_true_iff, decide_eq_true_eq, decide_eq_false_iff_not] at h
+  · have ht32 := envU32_lt e 0
+    have hneed := (widen e 0).sub (read64Lit e 1000 (by decide)) (by omega)
+    have hnum := hneed.sub (read64Lit e 1 (by decide)) (by omega)
+    have hacc := widen e 1
+    have hqdef : q = (envU32 e 0 - 1000 - 1) / envU32 e 1 := rfl
+    have hqlt : q < Nat.pow 2 64 := by
+      rw [hqdef]
+      have hd := Nat.div_le_self (envU32 e 0 - 1000 - 1) (envU32 e 1)
+      rw [pow32] at ht32; rw [pow64]; omega
+    have hqval : envU64 e 5 = (envU32 e 0 - 1000 - 1) / envU32 e 1 := by
+      rw [← hqdef]
+      exact quotientValue original hqlt
+    have qread := read64 e 5
+    rw [hqval] at qread
+    refine advance (k := 26) (t := tokenFloorAssert) rfl ?_
+    refine passAssert 20 3 rfl ?_ ?_
+    · have zero : SymBool.eval e (.cmp .eq (.cast .i64 false (v32 1)) (lit64 0)) = false := by
+        rw [hacc.eq (read64Lit e 0 (by decide)), decide_eq_false (by omega)]
+      change Except.ok (Val.bool (SymBool.eval e (.cmp .eq (.cast .i64 false (v32 1)) (lit64 0))), _, _) = _
+      rw [zero]
+      rfl
+    · exact checkedDiv 15 16 18 _ _ (divUnsigned hnum hacc (by omega) qread)
+        rfl rfl rfl rfl rfl rfl (tokenFloorDraftsReturns e (by omega) (by omega) hqval)
+  · let out := out32 0
+    have run : symRunSteps Captured.body_11 8 (switched Captured.body_11 tokenFloorSwitch true) = .ret out := rfl
+    refine ⟨out.eval e, symRun_executes (symRunSteps_ret_symRun run) e, ?_⟩
+    have args : (symTemplateFrom 0 tokenFloorDraftsTys).map (SymVal.eval original) =
+        [Val.scalar (SymScalar.eval e (.var 0 .i32 false)),
+         Val.scalar (SymScalar.eval e (.var 1 .i32 false)),
+         Val.scalar (SymScalar.eval e (.var 2 .i32 false))] := rfl
+    simp only [Spec.tokenFloorDraftsPost, args, valU32_symVar]
+    rw [readZero]
+    dsimp only
+    have hEq : 0 = Spec.tokenFloorDraftsModel (envU32 e 0) (envU32 e 1) (envU32 e 2) := by
+      unfold Spec.tokenFloorDraftsModel
+      split
+      · rfl
+      · omega
+    exact tokenFloorDraftsModel_spec_eq _ _ _ _ hEq
+
+theorem tokenFloorDraftsEntry : bodySatisfiesContractEntry Captured.program Spec.entryTokenFloorDrafts := by
+  unfold bodySatisfiesContractEntry Spec.entryTokenFloorDrafts
+  refine ⟨11, Captured.body_11, rfl, ?_, ?_, tokenFloorDraftsChecked.2, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_25 purgeFenceBlocksTys Spec.entryPurgeFenceBlocks.contract
+    exact contract_inhabited Captured.body_11 tokenFloorDraftsTys Spec.entryTokenFloorDrafts.contract
+      rfl tokenFloorDraftsSimple rfl True.intro
+
+theorem purgeFenceBlocksEntry : bodySatisfiesContractEntry Captured.program Spec.entryPurgeFenceBlocks := by
+  unfold bodySatisfiesContractEntry Spec.entryPurgeFenceBlocks
+  refine ⟨26, Captured.body_26, rfl, ?_, ?_, purgeFenceBlocksChecked.2, ?_⟩
+  · decide
+  · decide
+  · intro _
+    exact contract_inhabited Captured.body_26 purgeFenceBlocksTys Spec.entryPurgeFenceBlocks.contract
       rfl purgeFenceBlocksSimple rfl True.intro
 
 theorem purgeReclaimCompleteEntry : bodySatisfiesContractEntry Captured.program Spec.entryPurgeReclaimComplete := by
   unfold bodySatisfiesContractEntry Spec.entryPurgeReclaimComplete
-  refine ⟨26, Captured.body_26, rfl, ?_, ?_, purgeReclaimCompleteChecked.2, ?_⟩
+  refine ⟨27, Captured.body_27, rfl, ?_, ?_, purgeReclaimCompleteChecked.2, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_26 purgeReclaimCompleteTys Spec.entryPurgeReclaimComplete.contract
+    exact contract_inhabited Captured.body_27 purgeReclaimCompleteTys Spec.entryPurgeReclaimComplete.contract
       rfl purgeReclaimCompleteSimple rfl True.intro
 
 theorem cacheEntryAdmitEntry : bodySatisfiesContractEntry Captured.program Spec.entryCacheEntryAdmit := by
   unfold bodySatisfiesContractEntry Spec.entryCacheEntryAdmit
-  refine ⟨20, Captured.body_20, rfl, ?_, ?_, cacheEntryAdmitChecked.2, ?_⟩
+  refine ⟨21, Captured.body_21, rfl, ?_, ?_, cacheEntryAdmitChecked.2, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_20 cacheEntryAdmitTys Spec.entryCacheEntryAdmit.contract
+    exact contract_inhabited Captured.body_21 cacheEntryAdmitTys Spec.entryCacheEntryAdmit.contract
       rfl cacheEntryAdmitSimple rfl True.intro
 
 theorem armorFinalDecisionEntry : bodySatisfiesContractEntry Captured.program Spec.entryArmorFinalDecision := by
   unfold bodySatisfiesContractEntry Spec.entryArmorFinalDecision
-  refine ⟨19, Captured.body_19, rfl, ?_, ?_, armorFinalDecisionChecked.2, ?_⟩
+  refine ⟨20, Captured.body_20, rfl, ?_, ?_, armorFinalDecisionChecked.2, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_19 armorFinalDecisionTys Spec.entryArmorFinalDecision.contract
+    exact contract_inhabited Captured.body_20 armorFinalDecisionTys Spec.entryArmorFinalDecision.contract
       rfl armorFinalDecisionSimple rfl True.intro
 
 theorem prefillReserveFloorEntry : bodySatisfiesContractEntry Captured.program Spec.entryPrefillReserveFloor := by
@@ -6139,29 +6385,29 @@ theorem fairnessLeadAllowEntry : bodySatisfiesContractEntry Captured.program Spe
 
 theorem specValidRowsEntry : bodySatisfiesContractEntry Captured.program Spec.entrySpecValidRows := by
   unfold bodySatisfiesContractEntry Spec.entrySpecValidRows
-  refine ⟨17, Captured.body_17, rfl, ?_, ?_, specValidRowsChecked.2, ?_⟩
+  refine ⟨18, Captured.body_18, rfl, ?_, ?_, specValidRowsChecked.2, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_17 specValidRowsTys Spec.entrySpecValidRows.contract
+    exact contract_inhabited Captured.body_18 specValidRowsTys Spec.entrySpecValidRows.contract
       rfl specValidRowsSimple rfl True.intro
 
 theorem journalRestoreCountEntry : bodySatisfiesContractEntry Captured.program Spec.entryJournalRestoreCount := by
   unfold bodySatisfiesContractEntry Spec.entryJournalRestoreCount
-  refine ⟨15, Captured.body_15, rfl, ?_, ?_, journalRestoreCountChecked.2, ?_⟩
+  refine ⟨16, Captured.body_16, rfl, ?_, ?_, journalRestoreCountChecked.2, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_15 journalRestoreCountTys Spec.entryJournalRestoreCount.contract
+    exact contract_inhabited Captured.body_16 journalRestoreCountTys Spec.entryJournalRestoreCount.contract
       rfl journalRestoreCountSimple rfl True.intro
 
 theorem specPageRollbackFirstEntry : bodySatisfiesContractEntry Captured.program Spec.entrySpecPageRollbackFirst := by
   unfold bodySatisfiesContractEntry Spec.entrySpecPageRollbackFirst
-  refine ⟨16, Captured.body_16, rfl, ?_, ?_, specPageRollbackFirstChecked.2, ?_⟩
+  refine ⟨17, Captured.body_17, rfl, ?_, ?_, specPageRollbackFirstChecked.2, ?_⟩
   · decide
   · decide
   · intro _
-    exact contract_inhabited Captured.body_16 specPageRollbackFirstTys Spec.entrySpecPageRollbackFirst.contract
+    exact contract_inhabited Captured.body_17 specPageRollbackFirstTys Spec.entrySpecPageRollbackFirst.contract
       rfl specPageRollbackFirstSimple rfl True.intro
 
 end
@@ -6175,8 +6421,8 @@ theorem entries_satisfied : ContractEntriesSatisfied Captured.program Spec.entri
     entry_15_sat, entry_16_sat,
     purgeFenceBlocksEntry, purgeReclaimCompleteEntry, cacheEntryAdmitEntry,
     armorFinalDecisionEntry, prefillReserveFloorEntry, prefillChunkBudgetEntry,
-    fairnessLeadAllowEntry, specValidRowsEntry, journalRestoreCountEntry,
-    specPageRollbackFirstEntry, True.intro⟩
+    fairnessLeadAllowEntry, tokenFloorDraftsEntry, specValidRowsEntry,
+    journalRestoreCountEntry, specPageRollbackFirstEntry, True.intro⟩
 
 theorem all_bodies_verified (defId : Nat) (body : Body)
     (h : Trusted.MirSemantics.getElem? Captured.program.bodies defId = some body) :
@@ -6185,11 +6431,12 @@ theorem all_bodies_verified (defId : Nat) (body : Body)
     ⟨bodyVerified_6, bodyVerified_5, bodyVerified_8, bodyVerified_7, bodyVerified_12,
      fairnessLeadAllowChecked.1, bodyVerified_kvEvict, bodyVerified_kvQuota,
      prefillChunkBudgetChecked.1, prefillReserveFloorChecked.1, bodyVerified_11,
-     bodyVerified_rdmaCredit, bodyVerified_rdmaSeq, bodyVerified_rdmaSlot,
-     bodyVerified_rdmaTag, journalRestoreCountChecked.1, specPageRollbackFirstChecked.1,
-     specValidRowsChecked.1, bodyVerified_4, armorFinalDecisionChecked.1,
-     cacheEntryAdmitChecked.1, bodyVerified_2, bodyVerified_0, bodyVerified_1, bodyVerified_3,
-     purgeFenceBlocksChecked.1, purgeReclaimCompleteChecked.1, True.intro⟩
+     tokenFloorDraftsChecked.1, bodyVerified_rdmaCredit, bodyVerified_rdmaSeq,
+     bodyVerified_rdmaSlot, bodyVerified_rdmaTag, journalRestoreCountChecked.1,
+     specPageRollbackFirstChecked.1, specValidRowsChecked.1, bodyVerified_4,
+     armorFinalDecisionChecked.1, cacheEntryAdmitChecked.1, bodyVerified_2,
+     bodyVerified_0, bodyVerified_1, bodyVerified_3, purgeFenceBlocksChecked.1,
+     purgeReclaimCompleteChecked.1, True.intro⟩
   have verified := bodiesVerified_getElem all defId body h
   rwa [Nat.zero_add] at verified
 

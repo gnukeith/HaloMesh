@@ -13,18 +13,18 @@
       "propext"
     ],
     "bindings": {
-      "captureSha256": "67862c9f9fd9574920137901fc188d31ac8933696bca38b9c4011bed3f8ec5ed",
+      "captureSha256": "fb292506020335bc50ca285a09b66d98fc76dc60c3d8be5e4cef6501719a3aae",
       "modelManifestSha256": "543beb42b392d67ced06287980df24793006cfa4fc851e118706df2fc02379ab",
-      "requestSha256": "24a2e3f370da7b012aee7cd9b2a33e3cdc16d999590caac3c1a12d1b5a814f25",
-      "specificationManifestSha256": "24577e1b4e9b06bdc990e835cb81b39ef95582c7979c3f82edd64debcf6020c7"
+      "requestSha256": "1803b0aea86c6f0632a5e7a7586a33e72a08f0bb32760e76c22795710e9f7808",
+      "specificationManifestSha256": "cac442d75bd9e14a9a31b93aed9fc3d9ecb379e95f0842df5e4b778091e5137a"
     },
     "canonicalRoot": "Trusted.MirSemantics.CrateTheorem",
     "checkedAlternateProofs": 0,
     "conRonSha256": "60f4ca9fb9436c323789fa49aae33af6dcd1b9b54b43a66b461779ce79fd8eec",
     "exactType": true,
     "expected": "Expected.claim",
-    "expectedConeDeclarations": 2267,
-    "expectedConeSha256": "79d6adf54cc1fad4fa67d54585c5d3cb04f64d430b99e544347a48a7014d2edd",
+    "expectedConeDeclarations": 2272,
+    "expectedConeSha256": "2b342acc4264f66184cdbcf5e2c15c925ef311b2da6944229cef7ab8e81b926c",
     "graph": {
       "Anneal.Framework.StepWp": [
         {
@@ -13358,18 +13358,18 @@
         "artifacts": [
           {
             "part": "Captured.olean",
-            "sha256": "d8d07b15e998386a2fa95c371297eb188263a7a96dce457665e6fb06aa037275"
+            "sha256": "c5c54b4adf7a62cd7606817a9c2680d3a25c4e2909f2d3227d103a1bf1697072"
           },
           {
             "part": "Captured.olean.server",
-            "sha256": "9e2a873983b66f6eafa354f488f565359624493e184bc058c51c667372aaeb57"
+            "sha256": "972d36194bcc3a36b1a4a8fe505b6246ccd7a38f00b76f12d4a4dd99052ab6bd"
           },
           {
             "part": "Captured.olean.private",
-            "sha256": "bac7d2731cd71f20dd320014a2661d63403299e52f88f055cda9d782285563a5"
+            "sha256": "541cd028d858b77f826df35910ac8092db7fa087f766a86ab01cb179f2d6452c"
           }
         ],
-        "sourceSha256": "e508a80b7877909310ffcfce88ef3f06e4b84d5c39e8ceac69c72b5a41209f9c"
+        "sourceSha256": "fc399e01d6db7e9ae53cdb1fbf9b403746f1dbec62983de3b67d6d1e50f2ca41"
       },
       "Captured.Shard_000": {
         "artifacts": [
@@ -13392,35 +13392,35 @@
         "artifacts": [
           {
             "part": "Shard_001.olean",
-            "sha256": "81d9c4a08e8ca759c55fabf7ad569a3fa0ad73d96491fa68a5ce7abcc3ef613a"
+            "sha256": "d18bdf03f26e1dcb3e7adff8bbfc237292a01272ce432cdd0a21310c72a3df6a"
           },
           {
             "part": "Shard_001.olean.server",
-            "sha256": "b0acaf931363fda7722dd02a0d98762fc642713ffffb12dfe184b6247e2a372f"
+            "sha256": "95d2ed914718ab830306597f60680d040733bba5ed66794fa829f97e2930042b"
           },
           {
             "part": "Shard_001.olean.private",
-            "sha256": "2c7f6f297a50abd39d2df1feeda119a9e105fe65ec28c7f6449f80bd7b1f0b45"
+            "sha256": "4bebd5e5763779110dfa27a334bbd592f8f78b66c1527af96466008f1be5b6fb"
           }
         ],
-        "sourceSha256": "c11b5f8ea97d8e22c73cf9114e4fcceef4854276b940ad2c412986fa668712a0"
+        "sourceSha256": "70d54f375c12d63ccab6d77f1a0ab1fa148754a08d2d02fa1cf44f9e7cc0958a"
       },
       "Captured.Shard_002": {
         "artifacts": [
           {
             "part": "Shard_002.olean",
-            "sha256": "81d633d6c1abc3436aed2e280e87225def57ccc2a86ed54d1e48a60414f260ff"
+            "sha256": "4e2f79615092d89a41f923684de148c465ea9b8f804cf65f5b35d55fad3be612"
           },
           {
             "part": "Shard_002.olean.server",
-            "sha256": "4fc038e50bd2c32acfc9184b33d9ee845bd14f4dfc12993f56ce90eda32229a2"
+            "sha256": "3735e43de447c1c70af48a62cc0822bf4d0e9cf7891eebfb68fed8b36db8c9a7"
           },
           {
             "part": "Shard_002.olean.private",
-            "sha256": "1a831993bc2560d5eb4ef8d6dabf4203fa4c1e270acd54b20f3cd71db12c045a"
+            "sha256": "233fb7fbf0d382996edb24e62b9daa1031a3181cc7ada24dd247925b90e52e0a"
           }
         ],
-        "sourceSha256": "51d0c3a8f5dac3757b69d289b5a067aea0745fb504102f132017802d4d689dad"
+        "sourceSha256": "3dbee75e92ba70fcbcdf69e1462ea1982ef4d0bac6098d83b502b5bfe279de6a"
       },
       "Init.Core": {
         "artifacts": [
@@ -13776,18 +13776,18 @@
         "artifacts": [
           {
             "part": "Spec.olean",
-            "sha256": "66c3cd90fb29e2b882e3d8ee35993ba1c9035af69dc17d93c480191319994c91"
+            "sha256": "1d1216ab6429732740f5777554d797716729267eaa2fd0ea57a3646233e43ab0"
           },
           {
             "part": "Spec.olean.server",
-            "sha256": "6c15ec68e8b4fba651a7b26b62d8b2dd48ba810af515ddd3dbe70edb39b96300"
+            "sha256": "93e26993b323d970a18697cf5f5ce8f55b89996a17d0052ac732f922bbedea2d"
           },
           {
             "part": "Spec.olean.private",
-            "sha256": "2c743014cb2af0dcab7eed6987a9ba636916d32cf76afa0269a7d550efc5305d"
+            "sha256": "9e16bb5ea5734b84d0a514ac2a42db200ce9d913fe2a7eb9900e3918bd2b2cf1"
           }
         ],
-        "sourceSha256": "85c981f54d7d63f04997e0016579cfaf2a279c1fe40a2808b4ed8a7ea401c3a3"
+        "sourceSha256": "838c4b74f47ff13cc5ea5adcaf2b25f883463889b9ae5d10ad3b03112ffaaf2d"
       },
       "Trusted.MirAst.Body": {
         "artifacts": [
@@ -14099,9 +14099,9 @@
     "nanodaBinSha256": "cbf13950fc4a48f635a0beceeb5ed32dd82568b870cfd081b6391c1f2cf02ba5",
     "paranoidQuorum": false,
     "pinnedPrimitivesCount": 39,
-    "proofNdjsonSha256": "395b997feb6cea647f043ea9a178d7bc53d0cafd604a03b2c33f2dc3862b8ddc",
+    "proofNdjsonSha256": "7c2e467fc2fd089b321d6ab8a0b6f1da52047a8b46bf75d22e5ac4ec5d1a84c8",
     "replay": true,
-    "replayedDeclarations": 5622,
+    "replayedDeclarations": 5683,
     "sorryDeclarations": [],
     "sources": [
       {
@@ -14971,98 +14971,98 @@
       {
         "artifacts": [
           {
-            "sha256": "81d9c4a08e8ca759c55fabf7ad569a3fa0ad73d96491fa68a5ce7abcc3ef613a"
+            "sha256": "d18bdf03f26e1dcb3e7adff8bbfc237292a01272ce432cdd0a21310c72a3df6a"
           },
           {
-            "sha256": "b0acaf931363fda7722dd02a0d98762fc642713ffffb12dfe184b6247e2a372f"
+            "sha256": "95d2ed914718ab830306597f60680d040733bba5ed66794fa829f97e2930042b"
           },
           {
-            "sha256": "2c7f6f297a50abd39d2df1feeda119a9e105fe65ec28c7f6449f80bd7b1f0b45"
+            "sha256": "4bebd5e5763779110dfa27a334bbd592f8f78b66c1527af96466008f1be5b6fb"
           }
         ],
         "module": "Captured.Shard_001",
         "role": "capture",
-        "sourceSha256": "c11b5f8ea97d8e22c73cf9114e4fcceef4854276b940ad2c412986fa668712a0"
+        "sourceSha256": "70d54f375c12d63ccab6d77f1a0ab1fa148754a08d2d02fa1cf44f9e7cc0958a"
       },
       {
         "artifacts": [
           {
-            "sha256": "81d633d6c1abc3436aed2e280e87225def57ccc2a86ed54d1e48a60414f260ff"
+            "sha256": "4e2f79615092d89a41f923684de148c465ea9b8f804cf65f5b35d55fad3be612"
           },
           {
-            "sha256": "4fc038e50bd2c32acfc9184b33d9ee845bd14f4dfc12993f56ce90eda32229a2"
+            "sha256": "3735e43de447c1c70af48a62cc0822bf4d0e9cf7891eebfb68fed8b36db8c9a7"
           },
           {
-            "sha256": "1a831993bc2560d5eb4ef8d6dabf4203fa4c1e270acd54b20f3cd71db12c045a"
+            "sha256": "233fb7fbf0d382996edb24e62b9daa1031a3181cc7ada24dd247925b90e52e0a"
           }
         ],
         "module": "Captured.Shard_002",
         "role": "capture",
-        "sourceSha256": "51d0c3a8f5dac3757b69d289b5a067aea0745fb504102f132017802d4d689dad"
+        "sourceSha256": "3dbee75e92ba70fcbcdf69e1462ea1982ef4d0bac6098d83b502b5bfe279de6a"
       },
       {
         "artifacts": [
           {
-            "sha256": "d8d07b15e998386a2fa95c371297eb188263a7a96dce457665e6fb06aa037275"
+            "sha256": "c5c54b4adf7a62cd7606817a9c2680d3a25c4e2909f2d3227d103a1bf1697072"
           },
           {
-            "sha256": "9e2a873983b66f6eafa354f488f565359624493e184bc058c51c667372aaeb57"
+            "sha256": "972d36194bcc3a36b1a4a8fe505b6246ccd7a38f00b76f12d4a4dd99052ab6bd"
           },
           {
-            "sha256": "bac7d2731cd71f20dd320014a2661d63403299e52f88f055cda9d782285563a5"
+            "sha256": "541cd028d858b77f826df35910ac8092db7fa087f766a86ab01cb179f2d6452c"
           }
         ],
         "module": "Captured",
         "role": "capture",
-        "sourceSha256": "e508a80b7877909310ffcfce88ef3f06e4b84d5c39e8ceac69c72b5a41209f9c"
+        "sourceSha256": "fc399e01d6db7e9ae53cdb1fbf9b403746f1dbec62983de3b67d6d1e50f2ca41"
       },
       {
         "artifacts": [
           {
-            "sha256": "b32ccf3d88d50373ae77ad64703095f2fec684782521cbd4d692500c48196cbd"
+            "sha256": "bea0124784513e1daffb597ea05d4724640a109059bd10a9a56dc6a6651e5b00"
           },
           {
-            "sha256": "7d9559a1b0fa79087d6282b3b004ffa81bda6995ba8a7d48402ea24c0759cb96"
+            "sha256": "e30106c64183a370d4a987a65cf1abe3b4ac2b56351e0d4a105b6191e0dfedb8"
           },
           {
-            "sha256": "c94075610a34429f194f284d7e9663a811ad1058910dda7fdbd4d20a004fa114"
+            "sha256": "fae4be737ea7980e35318d069c0f07b5037d962e060d09ddaf90b2e8f453f5c8"
           }
         ],
         "module": "Proof.IdTree",
         "role": "proof",
-        "sourceSha256": "68fe69f6c57f74d16525c82cea018a996eb80608cf969d3bdad32258dbbd1ad0"
+        "sourceSha256": "d1ca1b39f4c3a2240b36a7b4f960456f89126012ccefd78791ce820e8834dd16"
       },
       {
         "artifacts": [
           {
-            "sha256": "13e2e708d13421ff36c22430db915d5d142cc8ba2044e76778e28ef297a90830"
+            "sha256": "299d476e5824b6fa870dcc0a41cce62cf004ed663a26644410222dad94288edc"
           },
           {
-            "sha256": "023599a160930d5e334e2349d626e9db5aea495eacbac0bb743d491e854384fc"
+            "sha256": "ac02bee80e6ab8694fd321e020dc1e2a52bbca1badc31c07a40a9ebede1c66c1"
           },
           {
-            "sha256": "5208c47fe57c65dda02689ebf48ba1ff493d8ddf58ed1f5acbd30113598922f7"
+            "sha256": "e79e391508e99cd66160291b8b4f1a38a4d009a9d00bfe9899973652296e8b6d"
           }
         ],
         "module": "Proof",
         "role": "proof",
-        "sourceSha256": "f91b0a578d3511b299cd30e9fedb2eadfd39724c26c3ac1bbb52125c5e61bb95"
+        "sourceSha256": "244b71ae2f6a594c587f1c9c44dd637200512768237812759139f9969367ddfe"
       },
       {
         "artifacts": [
           {
-            "sha256": "66c3cd90fb29e2b882e3d8ee35993ba1c9035af69dc17d93c480191319994c91"
+            "sha256": "1d1216ab6429732740f5777554d797716729267eaa2fd0ea57a3646233e43ab0"
           },
           {
-            "sha256": "6c15ec68e8b4fba651a7b26b62d8b2dd48ba810af515ddd3dbe70edb39b96300"
+            "sha256": "93e26993b323d970a18697cf5f5ce8f55b89996a17d0052ac732f922bbedea2d"
           },
           {
-            "sha256": "2c743014cb2af0dcab7eed6987a9ba636916d32cf76afa0269a7d550efc5305d"
+            "sha256": "9e16bb5ea5734b84d0a514ac2a42db200ce9d913fe2a7eb9900e3918bd2b2cf1"
           }
         ],
         "module": "Spec",
         "role": "specification",
-        "sourceSha256": "85c981f54d7d63f04997e0016579cfaf2a279c1fe40a2808b4ed8a7ea401c3a3"
+        "sourceSha256": "838c4b74f47ff13cc5ea5adcaf2b25f883463889b9ae5d10ad3b03112ffaaf2d"
       },
       {
         "artifacts": [
@@ -17274,6 +17274,10 @@
       },
       {
         "module": "Spec",
+        "name": "Spec.entryTokenFloorDrafts"
+      },
+      {
+        "module": "Spec",
         "name": "Spec.fairnessLeadAllowPost"
       },
       {
@@ -17519,6 +17523,14 @@
       {
         "module": "Spec",
         "name": "Spec.specs"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.tokenFloorDraftsModel"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.tokenFloorDraftsPost"
       },
       {
         "module": "Spec",
@@ -23337,6 +23349,10 @@
       },
       {
         "module": "Captured.Shard_002",
+        "name": "Captured.Shard_002.body_6"
+      },
+      {
+        "module": "Captured.Shard_002",
         "name": "Captured.Shard_002.shard_bodies"
       },
       {
@@ -26324,20 +26340,20 @@
         "name": "trivial"
       }
     ],
-    "sysrootPinnedDeclarations": 2801,
-    "sysrootPinsSha256": "4034131e9ebdeccea4796a7c30b68af1c7712225e5106844dae38706b2ef9135",
+    "sysrootPinnedDeclarations": 2802,
+    "sysrootPinsSha256": "b55eafd0489362bf24e40e7bb1773fe5f8e932c8d85fde84bc68067d7bae1c17",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 4520,
-      "exportExpected": 480,
-      "exportProof": 1382,
-      "initPrimitives": 218,
+      "conRon": 8222,
+      "exportExpected": 1125,
+      "exportProof": 2321,
+      "initPrimitives": 297,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 591,
-      "sysrootPins": 475,
-      "targetConsts": 1,
-      "total": 6531
+      "rustCompare": 825,
+      "sysrootPins": 1039,
+      "targetConsts": 2,
+      "total": 11369
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -26346,8 +26362,8 @@
     "mir_semantics"
   ],
   "capture_binary_sha256": "8f780b08c09f89179b8e4e550662477397a1a3d82206502f7c04cc84310b9c2b",
-  "capture_sha256": "67862c9f9fd9574920137901fc188d31ac8933696bca38b9c4011bed3f8ec5ed",
-  "capture_shards_sha256": "9a1ae0659f93190388a68de6d098e1949abfb16c80e6f28e504f86d3025216ac",
+  "capture_sha256": "fb292506020335bc50ca285a09b66d98fc76dc60c3d8be5e4cef6501719a3aae",
+  "capture_shards_sha256": "8f3ca1ef5627359f6ad9e5419edd6089918a582ee0b7877f068b01858d959544",
   "census": [
     {
       "def_id": 0,
@@ -26575,6 +26591,14 @@
     },
     {
       "def_id": 28,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "budget::token_floor_drafts",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 29,
       "has_body": false,
       "kind": "Mod",
       "path": "rdma",
@@ -26582,7 +26606,7 @@
       "selected": false
     },
     {
-      "def_id": 29,
+      "def_id": 30,
       "has_body": true,
       "kind": "Const { is_type_const: false }",
       "path": "rdma::RDMA_REJECT_U64",
@@ -26590,7 +26614,7 @@
       "selected": true
     },
     {
-      "def_id": 30,
+      "def_id": 31,
       "has_body": true,
       "kind": "Fn",
       "path": "rdma::rdma_slot_allowed",
@@ -26598,7 +26622,7 @@
       "selected": true
     },
     {
-      "def_id": 31,
+      "def_id": 32,
       "has_body": true,
       "kind": "Fn",
       "path": "rdma::rdma_seq_advance",
@@ -26606,7 +26630,7 @@
       "selected": true
     },
     {
-      "def_id": 32,
+      "def_id": 33,
       "has_body": true,
       "kind": "Fn",
       "path": "rdma::rdma_tag_allowed",
@@ -26614,7 +26638,7 @@
       "selected": true
     },
     {
-      "def_id": 33,
+      "def_id": 34,
       "has_body": true,
       "kind": "Fn",
       "path": "rdma::rdma_credit_allowed",
@@ -26622,7 +26646,7 @@
       "selected": true
     },
     {
-      "def_id": 34,
+      "def_id": 35,
       "has_body": false,
       "kind": "Mod",
       "path": "schedule",
@@ -26630,7 +26654,7 @@
       "selected": false
     },
     {
-      "def_id": 35,
+      "def_id": 36,
       "has_body": true,
       "kind": "Fn",
       "path": "schedule::spec_valid_rows",
@@ -26638,7 +26662,7 @@
       "selected": true
     },
     {
-      "def_id": 36,
+      "def_id": 37,
       "has_body": true,
       "kind": "Fn",
       "path": "schedule::journal_restore_count",
@@ -26646,7 +26670,7 @@
       "selected": true
     },
     {
-      "def_id": 37,
+      "def_id": 38,
       "has_body": true,
       "kind": "Fn",
       "path": "schedule::spec_page_rollback_first",
@@ -26654,7 +26678,7 @@
       "selected": true
     },
     {
-      "def_id": 38,
+      "def_id": 39,
       "has_body": false,
       "kind": "Use",
       "path": "{use#1}",
@@ -26662,7 +26686,7 @@
       "selected": false
     },
     {
-      "def_id": 39,
+      "def_id": 40,
       "has_body": false,
       "kind": "Use",
       "path": "{use#2}",
@@ -26670,7 +26694,7 @@
       "selected": false
     },
     {
-      "def_id": 40,
+      "def_id": 41,
       "has_body": false,
       "kind": "Use",
       "path": "{use#3}",
@@ -26678,7 +26702,7 @@
       "selected": false
     },
     {
-      "def_id": 41,
+      "def_id": 42,
       "has_body": false,
       "kind": "Use",
       "path": "{use#4}",
@@ -26686,7 +26710,7 @@
       "selected": false
     },
     {
-      "def_id": 42,
+      "def_id": 43,
       "has_body": false,
       "kind": "Use",
       "path": "{use#5}",
@@ -26694,7 +26718,7 @@
       "selected": false
     },
     {
-      "def_id": 43,
+      "def_id": 44,
       "has_body": false,
       "kind": "Use",
       "path": "{use#6}",
@@ -26702,7 +26726,7 @@
       "selected": false
     },
     {
-      "def_id": 44,
+      "def_id": 45,
       "has_body": false,
       "kind": "Use",
       "path": "{use#7}",
@@ -26710,7 +26734,7 @@
       "selected": false
     },
     {
-      "def_id": 45,
+      "def_id": 46,
       "has_body": false,
       "kind": "Use",
       "path": "{use#8}",
@@ -26718,7 +26742,7 @@
       "selected": false
     },
     {
-      "def_id": 46,
+      "def_id": 47,
       "has_body": false,
       "kind": "Use",
       "path": "{use#9}",
@@ -26726,7 +26750,7 @@
       "selected": false
     },
     {
-      "def_id": 47,
+      "def_id": 48,
       "has_body": false,
       "kind": "Use",
       "path": "{use#10}",
@@ -26734,7 +26758,7 @@
       "selected": false
     },
     {
-      "def_id": 48,
+      "def_id": 49,
       "has_body": false,
       "kind": "Use",
       "path": "{use#11}",
@@ -26742,7 +26766,7 @@
       "selected": false
     },
     {
-      "def_id": 49,
+      "def_id": 50,
       "has_body": false,
       "kind": "Use",
       "path": "{use#12}",
@@ -26750,7 +26774,7 @@
       "selected": false
     },
     {
-      "def_id": 50,
+      "def_id": 51,
       "has_body": false,
       "kind": "Use",
       "path": "{use#13}",
@@ -26758,7 +26782,7 @@
       "selected": false
     },
     {
-      "def_id": 51,
+      "def_id": 52,
       "has_body": false,
       "kind": "Use",
       "path": "{use#14}",
@@ -26766,7 +26790,7 @@
       "selected": false
     },
     {
-      "def_id": 52,
+      "def_id": 53,
       "has_body": false,
       "kind": "Use",
       "path": "{use#15}",
@@ -26774,7 +26798,7 @@
       "selected": false
     },
     {
-      "def_id": 53,
+      "def_id": 54,
       "has_body": false,
       "kind": "Use",
       "path": "{use#16}",
@@ -26782,7 +26806,7 @@
       "selected": false
     },
     {
-      "def_id": 54,
+      "def_id": 55,
       "has_body": false,
       "kind": "Use",
       "path": "{use#17}",
@@ -26790,7 +26814,7 @@
       "selected": false
     },
     {
-      "def_id": 55,
+      "def_id": 56,
       "has_body": false,
       "kind": "Use",
       "path": "{use#18}",
@@ -26798,7 +26822,7 @@
       "selected": false
     },
     {
-      "def_id": 56,
+      "def_id": 57,
       "has_body": false,
       "kind": "Use",
       "path": "{use#19}",
@@ -26806,7 +26830,7 @@
       "selected": false
     },
     {
-      "def_id": 57,
+      "def_id": 58,
       "has_body": false,
       "kind": "Use",
       "path": "{use#20}",
@@ -26814,7 +26838,7 @@
       "selected": false
     },
     {
-      "def_id": 58,
+      "def_id": 59,
       "has_body": false,
       "kind": "Use",
       "path": "{use#21}",
@@ -26822,7 +26846,7 @@
       "selected": false
     },
     {
-      "def_id": 59,
+      "def_id": 60,
       "has_body": false,
       "kind": "Use",
       "path": "{use#22}",
@@ -26830,7 +26854,7 @@
       "selected": false
     },
     {
-      "def_id": 60,
+      "def_id": 61,
       "has_body": false,
       "kind": "Use",
       "path": "{use#23}",
@@ -26838,7 +26862,7 @@
       "selected": false
     },
     {
-      "def_id": 61,
+      "def_id": 62,
       "has_body": false,
       "kind": "Use",
       "path": "{use#24}",
@@ -26846,7 +26870,7 @@
       "selected": false
     },
     {
-      "def_id": 62,
+      "def_id": 63,
       "has_body": false,
       "kind": "Use",
       "path": "{use#25}",
@@ -26854,7 +26878,7 @@
       "selected": false
     },
     {
-      "def_id": 63,
+      "def_id": 64,
       "has_body": false,
       "kind": "Use",
       "path": "{use#26}",
@@ -26862,7 +26886,7 @@
       "selected": false
     },
     {
-      "def_id": 64,
+      "def_id": 65,
       "has_body": false,
       "kind": "Use",
       "path": "{use#27}",
@@ -26870,7 +26894,7 @@
       "selected": false
     },
     {
-      "def_id": 65,
+      "def_id": 66,
       "has_body": false,
       "kind": "Use",
       "path": "{use#28}",
@@ -26878,7 +26902,7 @@
       "selected": false
     },
     {
-      "def_id": 66,
+      "def_id": 67,
       "has_body": false,
       "kind": "Use",
       "path": "{use#29}",
@@ -26886,7 +26910,7 @@
       "selected": false
     },
     {
-      "def_id": 67,
+      "def_id": 68,
       "has_body": false,
       "kind": "Use",
       "path": "{use#30}",
@@ -26894,7 +26918,7 @@
       "selected": false
     },
     {
-      "def_id": 68,
+      "def_id": 69,
       "has_body": false,
       "kind": "Use",
       "path": "{use#31}",
@@ -26902,7 +26926,7 @@
       "selected": false
     },
     {
-      "def_id": 69,
+      "def_id": 70,
       "has_body": false,
       "kind": "Use",
       "path": "{use#32}",
@@ -26910,7 +26934,7 @@
       "selected": false
     },
     {
-      "def_id": 70,
+      "def_id": 71,
       "has_body": false,
       "kind": "Use",
       "path": "{use#33}",
@@ -26918,7 +26942,7 @@
       "selected": false
     },
     {
-      "def_id": 71,
+      "def_id": 72,
       "has_body": false,
       "kind": "Use",
       "path": "{use#34}",
@@ -26926,10 +26950,18 @@
       "selected": false
     },
     {
-      "def_id": 72,
+      "def_id": 73,
       "has_body": false,
       "kind": "Use",
       "path": "{use#35}",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 74,
+      "has_body": false,
+      "kind": "Use",
+      "path": "{use#36}",
       "required": false,
       "selected": false
     }
@@ -26984,54 +27016,54 @@
       "source": "cartridge"
     }
   ],
-  "request_sha256": "24a2e3f370da7b012aee7cd9b2a33e3cdc16d999590caac3c1a12d1b5a814f25",
+  "request_sha256": "1803b0aea86c6f0632a5e7a7586a33e72a08f0bb32760e76c22795710e9f7808",
   "schema_version": 3,
   "scope": {
     "kind": "crate"
   },
   "selected": [
     {
-      "body_index": 22,
+      "body_index": 23,
       "def_id": 4,
       "path": "tenancy::page_id_make"
     },
     {
-      "body_index": 23,
+      "body_index": 24,
       "def_id": 5,
       "path": "tenancy::page_id_owner"
     },
     {
-      "body_index": 21,
+      "body_index": 22,
       "def_id": 6,
       "path": "tenancy::page_access_allowed"
     },
     {
-      "body_index": 24,
+      "body_index": 25,
       "def_id": 7,
       "path": "tenancy::prefix_match_allowed"
     },
     {
-      "body_index": 18,
+      "body_index": 19,
       "def_id": 8,
       "path": "tenancy::armor_decision"
     },
     {
-      "body_index": 25,
+      "body_index": 26,
       "def_id": 9,
       "path": "tenancy::purge_fence_blocks"
     },
     {
-      "body_index": 26,
+      "body_index": 27,
       "def_id": 10,
       "path": "tenancy::purge_reclaim_complete"
     },
     {
-      "body_index": 20,
+      "body_index": 21,
       "def_id": 11,
       "path": "tenancy::cache_entry_admit"
     },
     {
-      "body_index": 19,
+      "body_index": 20,
       "def_id": 12,
       "path": "tenancy::armor_final_decision"
     },
@@ -27091,44 +27123,49 @@
       "path": "budget::fairness_lead_allow"
     },
     {
-      "body_index": 13,
-      "def_id": 30,
-      "path": "rdma::rdma_slot_allowed"
-    },
-    {
-      "body_index": 12,
-      "def_id": 31,
-      "path": "rdma::rdma_seq_advance"
+      "body_index": 11,
+      "def_id": 28,
+      "path": "budget::token_floor_drafts"
     },
     {
       "body_index": 14,
+      "def_id": 31,
+      "path": "rdma::rdma_slot_allowed"
+    },
+    {
+      "body_index": 13,
       "def_id": 32,
-      "path": "rdma::rdma_tag_allowed"
-    },
-    {
-      "body_index": 11,
-      "def_id": 33,
-      "path": "rdma::rdma_credit_allowed"
-    },
-    {
-      "body_index": 17,
-      "def_id": 35,
-      "path": "schedule::spec_valid_rows"
+      "path": "rdma::rdma_seq_advance"
     },
     {
       "body_index": 15,
+      "def_id": 33,
+      "path": "rdma::rdma_tag_allowed"
+    },
+    {
+      "body_index": 12,
+      "def_id": 34,
+      "path": "rdma::rdma_credit_allowed"
+    },
+    {
+      "body_index": 18,
       "def_id": 36,
-      "path": "schedule::journal_restore_count"
+      "path": "schedule::spec_valid_rows"
     },
     {
       "body_index": 16,
       "def_id": 37,
+      "path": "schedule::journal_restore_count"
+    },
+    {
+      "body_index": 17,
+      "def_id": 38,
       "path": "schedule::spec_page_rollback_first"
     }
   ],
   "shards": {
     "cyclic_sccs": 0,
-    "id_tree_sha256": "68fe69f6c57f74d16525c82cea018a996eb80608cf969d3bdad32258dbbd1ad0",
+    "id_tree_sha256": "d1ca1b39f4c3a2240b36a7b4f960456f89126012ccefd78791ce820e8834dd16",
     "is_lean_module": true,
     "schema_version": 1,
     "scope": "crate",
@@ -27173,10 +27210,10 @@
         "shard_idx": 0
       },
       {
-        "ast_nodes": 2413,
+        "ast_nodes": 2457,
         "callee_shards": [],
         "capture_module": "Captured.Shard_001",
-        "capture_sha256": "c11b5f8ea97d8e22c73cf9114e4fcceef4854276b940ad2c412986fa668712a0",
+        "capture_sha256": "70d54f375c12d63ccab6d77f1a0ab1fa148754a08d2d02fa1cf44f9e7cc0958a",
         "global_def_id_range": [
           10,
           20
@@ -27184,6 +27221,7 @@
         "has_cycle": false,
         "identities": [
           "rust-path-v1::budget::seq_try_admit",
+          "rust-path-v1::budget::token_floor_drafts",
           "rust-path-v1::rdma::rdma_credit_allowed",
           "rust-path-v1::rdma::rdma_seq_advance",
           "rust-path-v1::rdma::rdma_slot_allowed",
@@ -27192,8 +27230,7 @@
           "rust-path-v1::schedule::spec_page_rollback_first",
           "rust-path-v1::schedule::spec_valid_rows",
           "rust-path-v1::tenancy::armor_decision",
-          "rust-path-v1::tenancy::armor_final_decision",
-          "rust-path-v1::tenancy::cache_entry_admit"
+          "rust-path-v1::tenancy::armor_final_decision"
         ],
         "num_bodies": 11,
         "oversized_scc": false,
@@ -27214,16 +27251,17 @@
         "shard_idx": 1
       },
       {
-        "ast_nodes": 861,
+        "ast_nodes": 1092,
         "callee_shards": [],
         "capture_module": "Captured.Shard_002",
-        "capture_sha256": "51d0c3a8f5dac3757b69d289b5a067aea0745fb504102f132017802d4d689dad",
+        "capture_sha256": "3dbee75e92ba70fcbcdf69e1462ea1982ef4d0bac6098d83b502b5bfe279de6a",
         "global_def_id_range": [
           21,
-          26
+          27
         ],
         "has_cycle": false,
         "identities": [
+          "rust-path-v1::tenancy::cache_entry_admit",
           "rust-path-v1::tenancy::page_access_allowed",
           "rust-path-v1::tenancy::page_id_make",
           "rust-path-v1::tenancy::page_id_owner",
@@ -27231,7 +27269,7 @@
           "rust-path-v1::tenancy::purge_fence_blocks",
           "rust-path-v1::tenancy::purge_reclaim_complete"
         ],
-        "num_bodies": 6,
+        "num_bodies": 7,
         "oversized_scc": false,
         "proof_module": "Proof.Shard_002",
         "scc_ids": [
@@ -27240,13 +27278,14 @@
           23,
           24,
           25,
-          26
+          26,
+          27
         ],
         "shard_idx": 2
       }
     ],
-    "total_bodies": 27,
-    "total_sccs": 27,
+    "total_bodies": 28,
+    "total_sccs": 28,
     "total_shards": 3
   },
   "sources": [
@@ -27256,11 +27295,11 @@
     },
     {
       "relative_path": "src/budget.rs",
-      "sha256": "3c6166fb9696d7e604fa0f627c13fcac71947b51202563e4ae7db7d6218b5940"
+      "sha256": "9ef6770dcba1d348af0dd933f6aaa33fbb42ea2dd5549dc8035386cecb5d8d58"
     },
     {
       "relative_path": "src/lib.rs",
-      "sha256": "971824d24c9cc12f3c0ec229e745db53dd2a915cfdbb0fc6704b8f2ccd63f44c"
+      "sha256": "5508c8b51a951f7868f5d2e1afefd8095bd5d63f26dd63bea52399c9138c7f04"
     },
     {
       "relative_path": "src/rdma.rs",
@@ -27276,14 +27315,14 @@
     }
   ],
   "spec_warnings": [],
-  "specification_manifest_sha256": "24577e1b4e9b06bdc990e835cb81b39ef95582c7979c3f82edd64debcf6020c7",
+  "specification_manifest_sha256": "cac442d75bd9e14a9a31b93aed9fc3d9ecb379e95f0842df5e4b778091e5137a",
   "specification_manifest_version": 2,
   "status": "crate_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 203,
-    "proof_and_audit": 54041,
-    "total": 54271
+    "capture": 268,
+    "proof_and_audit": 90251,
+    "total": 90568
   },
   "toolchain_identity": {
     "sha256_locked": [
