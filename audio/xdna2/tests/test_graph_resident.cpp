@@ -62,7 +62,8 @@ struct ResidentHost final : XrtHostApi {
     rowops::Command command{};
     uint64_t output = 0;
     int next_token = 3;
-    int non_eos_left = 0;
+    uint32_t decoder_argmax_calls = 0;
+    uint32_t non_eos_decoder_argmax_count = 0;
 
     explicit ResidentHost(const std::string &dir) {
         ++g_resident_host_alive;
@@ -244,9 +245,13 @@ struct ResidentHost final : XrtHostApi {
             rowops::Output r{};
             r.reply = {rowops::Status::Ok, command.op, rowops::output_count(command), 0, {}};
             if (command.op == rowops::Op::Argmax) {
-                if (command.width == 14965) r.reply.argmax_id = kDefaultCtcBlankId;
-                else if (non_eos_left > 0) { --non_eos_left; r.reply.argmax_id = 10; }
-                else r.reply.argmax_id = next_token;
+                if (command.width == 14965) {
+                    r.reply.argmax_id = kDefaultCtcBlankId;
+                } else {
+                    const uint32_t call_idx = decoder_argmax_calls++;
+                    r.reply.argmax_id =
+                        call_idx < non_eos_decoder_argmax_count ? 10 : next_token;
+                }
             }
             if (corrupt_reply) ++r.reply.count;
             std::fill_n(r.data, rowops::output_count(command), 0x3f80);
@@ -859,10 +864,14 @@ void test_shared_context_abi(const std::string &model, const std::string &dir) {
     const uint64_t job_bytes_1 = estimate_chunk_bf16_bytes(sel, 1u, true, 1);
     CHECK(status.bytes_accounted == 2ULL * job_bytes_1);
     // Multi-pass utterance reconciles actual verify passes instead of charging kMaxVerifyK=8.
-    g_plugin_host->non_eos_left = 2;
+    // Prompt prefill performs 6 decoder argmax calls (1 per prompt token); keeping calls 0..5
+    // non-EOS makes decode_step pass 1 emit token 10 and pass 2 run call 6 returning EOS (3).
+    g_plugin_host->decoder_argmax_calls = 0;
+    g_plugin_host->non_eos_decoder_argmax_count = 6;
     CHECK(hm_audio_shared_context_transcribe(sc, &c1, mel.data(), 2, mask, 128, "en",
                                              HM_AUDIO_VERBATIM, text1, sizeof(text1),
                                              err, sizeof(err)) == HM_AUDIO_OK);
+    CHECK(g_plugin_host->decoder_argmax_calls == 7u);
     CHECK(hm_audio_shared_context_status(sc, &status, err, sizeof(err)) == HM_AUDIO_OK);
     const uint64_t job_bytes_2 = estimate_chunk_bf16_bytes(sel, 2u, true, 1);
     CHECK(status.bytes_accounted == 2ULL * job_bytes_1 + job_bytes_2);

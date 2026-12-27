@@ -424,7 +424,7 @@ struct OperationBudgetRequest {
     uint64_t cross_kv_bytes = 0;
     uint64_t self_kv_bytes = 0;
     uint64_t host_dma_bytes = 0;
-    uint64_t explicit_bytes = 0; // WeightLoad bytes
+    uint64_t explicit_bytes = 0; // WeightLoad bytes, or resident weight-read bytes for BiasGemm/RowOps
 };
 
 struct OperationBudget {

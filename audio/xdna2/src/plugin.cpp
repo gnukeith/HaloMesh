@@ -344,6 +344,15 @@ void xdna2_unload(void *raw_ctx) {
     delete ctx;
 }
 
+} // namespace
+
+uint64_t shared_context_extra_bytes(const BucketSelection &sel, uint32_t verify_passes,
+                                    uint64_t precharged_bytes) {
+    if (verify_passes <= 1u) return 0u;
+    const uint64_t actual_bytes = estimate_chunk_bf16_bytes(sel, verify_passes, true, 1u);
+    return actual_bytes > precharged_bytes ? actual_bytes - precharged_bytes : 0u;
+}
+
 hm_audio_status_t transcribe_features_impl(void *raw_ctx, const float *log_mel, int frames,
                                             const uint8_t *frame_mask, int num_mels,
                                             const char *language, int transcript_mode,
@@ -450,6 +459,8 @@ hm_audio_status_t transcribe_features_impl(void *raw_ctx, const float *log_mel, 
     }
 }
 
+namespace {
+
 hm_audio_status_t xdna2_transcribe_features(void *raw_ctx, const float *log_mel, int frames,
                                             const uint8_t *frame_mask, int num_mels,
                                             const char *language, int transcript_mode,
@@ -485,7 +496,9 @@ hm_audio_status_t xdna2_query_caps(void *raw_ctx, uint64_t *caps, uint32_t *max_
         const uint32_t resident_cols = ctx.graph ? ctx.graph->active_cols() : 0u;
         const bool resident_ready = ctx.graph && ctx.graph->is_ready() &&
                                     resident_cols > 0u && resident_cols <= 8u &&
-                                    ctx.device.is_open() && !ctx.executor.faulted();
+                                    ctx.device.is_open() &&
+                                    ctx.device.info().aie_cols >= resident_cols &&
+                                    !ctx.executor.faulted();
         const bool ready = legacy_ready || resident_ready;
         const uint32_t cols = resident_ready ? resident_cols : ctx.device.active_cols();
         *caps = HM_AUDIO_CAP_V2;
@@ -1214,25 +1227,26 @@ hm_audio_status_t shared_context_transcribe_impl(
     }
     // Pre-charge the 1-pass minimum before starting work, then reconcile any
     // additional verify passes so short clips are not over-paced by kMaxVerifyK=8
-    // and longer clips are not under-paced.
+    // and longer clips are not under-paced. Lock pacer updates with s->mu while
+    // keeping sleep_ns outside the lock so status queries stay race-free and responsive.
+    auto pace_bytes = [&](uint64_t bytes) {
+        uint64_t delay = 0;
+        {
+            std::lock_guard<std::mutex> lock(s->mu);
+            const uint64_t now = s->clock.now_ns ? s->clock.now_ns(s->clock.user) : 0;
+            delay = s->pacer.consume_bytes(bytes, now);
+        }
+        if (delay != 0 && s->clock.sleep_ns) (void)s->clock.sleep_ns(delay, s->clock.user);
+    };
     const uint64_t min_job_bytes = estimate_chunk_bf16_bytes(sel, 1u, true, 1u);
-    uint64_t now = s->clock.now_ns ? s->clock.now_ns(s->clock.user) : 0;
-    uint64_t delay = s->pacer.consume_bytes(min_job_bytes, now);
-    if (delay != 0 && s->clock.sleep_ns) (void)s->clock.sleep_ns(delay, s->clock.user);
+    pace_bytes(min_job_bytes);
     uint32_t verify_passes = 0;
     const hm_audio_status_t st = transcribe_features_impl(
         s->ctx, log_mel, frames, frame_mask, num_mels, language, transcript_mode, out_text,
         out_text_cap, &verify_passes, err, err_len);
-    if (verify_passes > 1u) {
-        const uint64_t actual_bytes = estimate_chunk_bf16_bytes(sel, verify_passes, true, 1u);
-        const uint64_t extra_bytes =
-            actual_bytes > min_job_bytes ? actual_bytes - min_job_bytes : 0u;
-        if (extra_bytes != 0u) {
-            now = s->clock.now_ns ? s->clock.now_ns(s->clock.user) : 0;
-            delay = s->pacer.consume_bytes(extra_bytes, now);
-            if (delay != 0 && s->clock.sleep_ns) (void)s->clock.sleep_ns(delay, s->clock.user);
-        }
-    }
+    const uint64_t extra_bytes =
+        shared_context_extra_bytes(sel, verify_passes, min_job_bytes);
+    if (extra_bytes != 0u) pace_bytes(extra_bytes);
     {
         std::lock_guard<std::mutex> lock(s->mu);
         const auto cit = s->callers.find(caller->caller_token);

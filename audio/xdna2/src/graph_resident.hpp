@@ -25,6 +25,8 @@ std::vector<ShapeKey> resident_shapes();
 
 // Development entry point only. Requires an injected host which outlives
 // the context. The plugin does not call or export this function.
+bool host_rowops_compiled_in();
+
 hm_audio_status_t prepare_resident_host_graph(PluginContext &, XrtHostApi &,
                                              const std::string &model_dir,
                                              const std::string &package_dir, std::string &err);
