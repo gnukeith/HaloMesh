@@ -1613,24 +1613,12 @@ pub fn build_prompt(
     })
 }
 
-fn calls_open() -> String {
-    format!("<{DSML} calls>")
-}
-fn calls_close() -> String {
-    format!("</{DSML} calls>")
-}
-fn invoke_open() -> String {
-    format!("<{DSML} invoke name=\"")
-}
-fn invoke_close() -> String {
-    format!("</{DSML} invoke>")
-}
-fn param_open() -> String {
-    format!("<{DSML} parameter name=\"")
-}
-fn param_close() -> String {
-    format!("</{DSML} parameter>")
-}
+const CALLS_OPEN: &str = "<｜DSML｜ calls>";
+const CALLS_CLOSE: &str = "</｜DSML｜ calls>";
+const INVOKE_OPEN: &str = "<｜DSML｜ invoke name=\"";
+const INVOKE_CLOSE: &str = "</｜DSML｜ invoke>";
+const PARAM_OPEN: &str = "<｜DSML｜ parameter name=\"";
+const PARAM_CLOSE: &str = "</｜DSML｜ parameter>";
 
 /// Length in bytes of the longest suffix of `buf` that is a prefix of `marker`.
 fn longest_suffix_prefix(buf: &str, marker: &str) -> usize {
@@ -1689,6 +1677,21 @@ enum Mode {
     ParamValue,
 }
 
+enum Tag<'a> {
+    Open(&'a str),
+    Close(&'a str),
+}
+
+/// Return the suffix after the first relevant tag, without scanning past it.
+fn next_tag<'a>(buf: &'a str, open: &str, close: &str) -> Option<Tag<'a>> {
+    buf.match_indices('<').find_map(|(pos, _)| {
+        let tag = &buf[pos..];
+        tag.strip_prefix(open)
+            .map(Tag::Open)
+            .or_else(|| tag.strip_prefix(close).map(Tag::Close))
+    })
+}
+
 static PARSER_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub struct OutputParser {
@@ -1701,7 +1704,6 @@ pub struct OutputParser {
     current_param_name: String,
     current_param_string: bool,
     param_buf: String,
-    args_buf: String,
     first_param: bool,
     param_names: HashSet<String>,
     id_prefix: u64,
@@ -1739,7 +1741,6 @@ impl OutputParser {
             current_param_name: String::new(),
             current_param_string: false,
             param_buf: String::new(),
-            args_buf: String::new(),
             first_param: true,
             param_names: HashSet::new(),
             id_prefix: (u64::from(std::process::id()) << 32)
@@ -1762,14 +1763,21 @@ impl OutputParser {
         self.events.push_back(event);
     }
 
-    pub fn push(&mut self, text: &str) -> Result<Vec<OutputEvent>, String> {
-        self.buf.push_str(text);
-        self.process(false)?;
+    pub fn push(&mut self, mut text: &str) -> Result<Vec<OutputEvent>, String> {
+        if self.buf.is_empty() {
+            // Keep the unread suffix even if parsing fails partway through a push.
+            let result = self.consume(&mut text, false);
+            self.buf.push_str(text);
+            result?;
+        } else {
+            self.buf.push_str(text);
+            self.consume_buffered(false)?;
+        }
         Ok(self.events.drain(..).collect())
     }
 
     pub fn finish(&mut self) -> Result<Vec<OutputEvent>, String> {
-        self.process(true)?;
+        self.consume_buffered(true)?;
         Ok(self.events.drain(..).collect())
     }
 
@@ -1781,133 +1789,134 @@ impl OutputParser {
         }
     }
 
-    fn dsml_bytes(&self) -> usize {
-        self.buf.len() + self.param_buf.len() + self.args_buf.len()
-    }
-
-    fn check_dsml_limit(&self) -> Result<(), String> {
-        if self.dsml_bytes() > MAX_DSML_BYTES {
+    fn check_dsml_limit(&self, unread: usize) -> Result<(), String> {
+        // Keep counting the last call until the next invoke starts.
+        let args = self
+            .tool_calls
+            .last()
+            .map_or(0, |call| call.arguments.len());
+        if unread + self.param_buf.len() + args > MAX_DSML_BYTES {
             return Err("DSML tool block exceeds 1 MiB".to_owned());
         }
         Ok(())
     }
 
-    fn process(&mut self, eof: bool) -> Result<(), String> {
+    fn consume_buffered(&mut self, eof: bool) -> Result<(), String> {
+        // Advance a slice per tag and compact once, including on parse errors.
+        let mut pending = std::mem::take(&mut self.buf);
+        let mut unread = pending.as_str();
+        let result = self.consume(&mut unread, eof);
+        if !eof || !unread.is_empty() {
+            pending.drain(..pending.len() - unread.len());
+            self.buf = pending;
+        }
+        result
+    }
+
+    fn consume(&mut self, buf: &mut &str, eof: bool) -> Result<(), String> {
         loop {
             match self.mode {
                 Mode::Start => {
-                    if self.buf.starts_with(THINK_OPEN) {
-                        self.buf.drain(..THINK_OPEN.len());
+                    if let Some(rest) = buf.strip_prefix(THINK_OPEN) {
+                        *buf = rest;
                         self.mode = Mode::Thinking;
                         continue;
                     }
-                    if self.buf.starts_with(THINK_CLOSE) {
-                        self.buf.drain(..THINK_CLOSE.len());
+                    if let Some(rest) = buf.strip_prefix(THINK_CLOSE) {
+                        *buf = rest;
                         self.mode = Mode::Content;
                         continue;
                     }
-                    if !eof && THINK_OPEN.starts_with(self.buf.as_str()) {
+                    if !eof && THINK_OPEN.starts_with(*buf) {
                         return Ok(());
                     }
                     self.mode = Mode::Content;
                 }
                 Mode::Thinking => {
                     if self.reasoning.is_empty() {
-                        if self.buf.starts_with(THINK_OPEN) {
-                            self.buf.drain(..THINK_OPEN.len());
+                        if let Some(rest) = buf.strip_prefix(THINK_OPEN) {
+                            *buf = rest;
                             continue;
                         }
-                        if !eof && THINK_OPEN.starts_with(self.buf.as_str()) {
+                        if !eof && THINK_OPEN.starts_with(*buf) {
                             return Ok(());
                         }
                     }
-                    if let Some(pos) = self.buf.find(THINK_CLOSE) {
-                        let text = self.buf[..pos].to_owned();
+                    if let Some((text, rest)) = buf.split_once(THINK_CLOSE) {
                         if !text.is_empty() {
-                            self.emit(OutputEvent::Reasoning(text));
+                            self.emit(OutputEvent::Reasoning(text.to_owned()));
                         }
-                        self.buf.drain(..pos + THINK_CLOSE.len());
+                        *buf = rest;
                         self.mode = Mode::Content;
                         continue;
                     }
                     if eof {
-                        let text = std::mem::take(&mut self.buf);
+                        let text = std::mem::take(buf).to_owned();
                         if !text.is_empty() {
                             self.emit(OutputEvent::Reasoning(text));
                         }
                         self.mode = Mode::Content;
                         return Ok(());
                     }
-                    let keep = longest_suffix_prefix(&self.buf, THINK_CLOSE);
-                    let drain = self.buf.len().saturating_sub(keep);
+                    let keep = longest_suffix_prefix(buf, THINK_CLOSE);
+                    let drain = buf.len().saturating_sub(keep);
                     if drain > 0 {
-                        let text = self.buf[..drain].to_owned();
-                        self.buf.drain(..drain);
+                        let text = buf[..drain].to_owned();
+                        *buf = &buf[drain..];
                         self.emit(OutputEvent::Reasoning(text));
                     }
                     return Ok(());
                 }
                 Mode::Content => {
-                    let marker = calls_open();
-                    if let Some(pos) = self.buf.find(&marker) {
-                        let mut text = self.buf[..pos].to_owned();
-                        if text.ends_with("\n\n") {
-                            text.truncate(text.len() - 2);
-                        }
+                    if let Some((text, rest)) = buf.split_once(CALLS_OPEN) {
+                        let text = text.strip_suffix("\n\n").unwrap_or(text);
                         if !text.is_empty() {
-                            self.emit(OutputEvent::Content(text));
+                            self.emit(OutputEvent::Content(text.to_owned()));
                         }
-                        self.buf.drain(..pos + marker.len());
+                        *buf = rest;
                         self.mode = Mode::CallsWaiting;
                         continue;
                     }
                     if eof {
-                        let text = std::mem::take(&mut self.buf);
+                        let text = std::mem::take(buf).to_owned();
                         if !text.is_empty() {
                             self.emit(OutputEvent::Content(text));
                         }
                         return Ok(());
                     }
-                    let keep = longest_suffix_prefix(&self.buf, &marker);
-                    let mut safe = self.buf.len().saturating_sub(keep);
+                    let keep = longest_suffix_prefix(buf, CALLS_OPEN);
+                    let mut safe = buf.len().saturating_sub(keep);
                     // Hold only the two template separator newlines across fragments.
                     let mut held = 0usize;
-                    while held < 2 && safe > 0 && self.buf.as_bytes()[safe - 1] == b'\n' {
+                    while held < 2 && safe > 0 && buf.as_bytes()[safe - 1] == b'\n' {
                         safe -= 1;
                         held += 1;
                     }
                     if safe > 0 {
-                        let text = self.buf[..safe].to_owned();
-                        self.buf.drain(..safe);
+                        let text = buf[..safe].to_owned();
+                        *buf = &buf[safe..];
                         self.emit(OutputEvent::Content(text));
                     }
                     return Ok(());
                 }
                 Mode::CallsWaiting => {
-                    self.check_dsml_limit()?;
-                    let close = calls_close();
-                    let open = invoke_open();
-                    let close_pos = self.buf.find(&close);
-                    let open_pos = self.buf.find(&open);
-                    match (open_pos, close_pos) {
-                        (Some(o), c) if c.is_none_or(|c| o < c) => {
-                            let after = o + open.len();
-                            let Some(rel_end) = self.buf[after..].find('>') else {
+                    self.check_dsml_limit(buf.len())?;
+                    match next_tag(buf, INVOKE_OPEN, CALLS_CLOSE) {
+                        Some(Tag::Open(after)) => {
+                            let Some((header, rest)) = after.split_once('>') else {
                                 return Ok(());
                             };
-                            let end = after + rel_end;
-                            let header = self.buf[after..end].to_owned();
-                            let Some(quote) = header.find('"') else {
+                            let Some((name, attrs)) = header.split_once('"') else {
                                 return Err("malformed DSML invoke name".to_owned());
                             };
-                            let name = header[..quote].to_owned();
                             if name.is_empty() {
                                 return Err("empty DSML invoke name".to_owned());
                             }
-                            if header[quote + 1..].trim() != "" {
+                            if !attrs.trim().is_empty() {
                                 return Err("unexpected attributes on DSML invoke".to_owned());
                             }
-                            self.buf.drain(..=end);
+                            let name = name.to_owned();
+                            *buf = rest;
                             let index = self.tool_calls.len() as u32;
                             let id = format!("call_{:x}_{}", self.id_prefix, index + 1);
                             self.tool_calls.push(ParsedToolCall {
@@ -1915,7 +1924,6 @@ impl OutputParser {
                                 name: name.clone(),
                                 arguments: String::new(),
                             });
-                            self.args_buf.clear();
                             self.param_buf.clear();
                             self.param_names.clear();
                             self.first_param = true;
@@ -1923,13 +1931,13 @@ impl OutputParser {
                             self.mode = Mode::Invoke;
                             continue;
                         }
-                        (_, Some(c)) => {
-                            self.buf.drain(..c + close.len());
+                        Some(Tag::Close(rest)) => {
+                            *buf = rest;
                             self.emit(OutputEvent::ToolCallsReady);
                             self.mode = Mode::Content;
                             continue;
                         }
-                        _ => {
+                        None => {
                             if eof {
                                 return Err("unterminated DSML calls block".to_owned());
                             }
@@ -1938,46 +1946,31 @@ impl OutputParser {
                     }
                 }
                 Mode::Invoke => {
-                    self.check_dsml_limit()?;
-                    let close = calls_close();
-                    let invoke = invoke_close();
-                    let popen = param_open();
-                    let ci = self.buf.find(&invoke);
-                    let cp = self.buf.find(&popen);
-                    let cc = self.buf.find(&close);
-                    match (cp, ci, cc) {
-                        (Some(p), i, _) if i.is_none_or(|i| p < i) => {
-                            self.buf.drain(..p + popen.len());
+                    self.check_dsml_limit(buf.len())?;
+                    match next_tag(buf, PARAM_OPEN, INVOKE_CLOSE) {
+                        Some(Tag::Open(rest)) => {
+                            *buf = rest;
                             self.mode = Mode::ParamHeader;
-                            self.parse_param_header(false)?;
                             continue;
                         }
-                        (_, Some(i), _) => {
-                            self.buf.drain(..i + invoke.len());
+                        Some(Tag::Close(rest)) => {
+                            *buf = rest;
                             let index = (self.tool_calls.len().saturating_sub(1)) as u32;
-                            let closing = if self.first_param {
-                                self.args_buf.push_str("{}");
-                                "{}"
-                            } else {
-                                self.args_buf.push('}');
-                                "}"
-                            };
+                            let closing = if self.first_param { "{}" } else { "}" };
                             self.emit(OutputEvent::ToolCallArgs {
                                 index,
                                 args: closing.to_owned(),
                             });
-                            if let Some(call) = self.tool_calls.get_mut(index as usize) {
-                                call.arguments = self.args_buf.clone();
-                            }
                             self.emit(OutputEvent::ToolCallEnd { index });
                             self.mode = Mode::CallsWaiting;
                             continue;
                         }
-                        (None, None, Some(c)) => {
-                            self.buf.drain(..c + close.len());
-                            return Err("DSML calls closed inside invoke".to_owned());
-                        }
-                        _ => {
+                        None => {
+                            // A stray calls end only matters if neither tag appears.
+                            if let Some((_, rest)) = buf.split_once(CALLS_CLOSE) {
+                                *buf = rest;
+                                return Err("DSML calls closed inside invoke".to_owned());
+                            }
                             if eof {
                                 return Err("incomplete DSML invoke".to_owned());
                             }
@@ -1986,19 +1979,22 @@ impl OutputParser {
                     }
                 }
                 Mode::ParamHeader => {
-                    self.parse_param_header(eof)?;
-                    if self.mode != Mode::ParamValue {
+                    let Some((header, rest)) = buf.split_once('>') else {
+                        if eof {
+                            return Err("unterminated DSML parameter header".to_owned());
+                        }
                         return Ok(());
-                    }
+                    };
+                    *buf = rest;
+                    self.parse_param_header(header)?;
                     continue;
                 }
                 Mode::ParamValue => {
-                    self.check_dsml_limit()?;
-                    let close = param_close();
-                    if let Some(pos) = self.buf.find(&close) {
-                        self.param_buf.push_str(&self.buf[..pos]);
-                        self.buf.drain(..pos + close.len());
-                        self.check_dsml_limit()?;
+                    self.check_dsml_limit(buf.len())?;
+                    if let Some((value, rest)) = buf.split_once(PARAM_CLOSE) {
+                        self.param_buf.push_str(value);
+                        *buf = rest;
+                        self.check_dsml_limit(buf.len())?;
                         let raw = std::mem::take(&mut self.param_buf);
                         let value = if self.current_param_string {
                             serde_json::to_string(&raw)
@@ -2017,7 +2013,6 @@ impl OutputParser {
                             format!(",{name_json}:{value}")
                         };
                         self.first_param = false;
-                        self.args_buf.push_str(&fragment);
                         let index = (self.tool_calls.len().saturating_sub(1)) as u32;
                         self.emit(OutputEvent::ToolCallArgs {
                             index,
@@ -2030,12 +2025,11 @@ impl OutputParser {
                         return Err("unterminated DSML parameter".to_owned());
                     }
                     // UTF-8-safe delimiter holdback (never split a code point).
-                    let keep = longest_suffix_prefix(&self.buf, &close);
-                    let drain = self.buf.len().saturating_sub(keep);
+                    let keep = longest_suffix_prefix(buf, PARAM_CLOSE);
+                    let drain = buf.len().saturating_sub(keep);
                     if drain > 0 {
-                        let chunk = self.buf[..drain].to_owned();
-                        self.buf.drain(..drain);
-                        self.param_buf.push_str(&chunk);
+                        self.param_buf.push_str(&buf[..drain]);
+                        *buf = &buf[drain..];
                     }
                     return Ok(());
                 }
@@ -2043,27 +2037,18 @@ impl OutputParser {
         }
     }
 
-    fn parse_param_header(&mut self, eof: bool) -> Result<(), String> {
-        let Some(end) = self.buf.find('>') else {
-            if eof {
-                return Err("unterminated DSML parameter header".to_owned());
-            }
-            return Ok(());
-        };
-        let header = self.buf[..end].to_owned();
-        self.buf.drain(..=end);
-        let Some(quote) = header.find('"') else {
+    fn parse_param_header(&mut self, header: &str) -> Result<(), String> {
+        let Some((name, attrs)) = header.split_once('"') else {
             return Err("malformed DSML parameter name".to_owned());
         };
-        let name = header[..quote].to_owned();
         if name.is_empty() {
             return Err("empty DSML parameter name".to_owned());
         }
+        let name = name.to_owned();
         if !self.param_names.insert(name.clone()) {
             return Err(format!("duplicate DSML parameter name: {name}"));
         }
-        let rest = header[quote + 1..].trim();
-        let Some(value_part) = rest.strip_prefix("string=\"") else {
+        let Some(value_part) = attrs.trim().strip_prefix("string=\"") else {
             return Err("DSML parameter requires an explicit string=\"true|false\"".to_owned());
         };
         let Some(raw_value) = value_part.strip_suffix('"') else {
@@ -2293,6 +2278,91 @@ mod tests {
                 "{\"path\":\"b.rs\",\"flags\":[true,false]}"
             );
         }
+    }
+
+    #[test]
+    fn dsml_delimiter_precedence_depends_on_the_current_block() {
+        let start = format!("<{DSML} calls><{DSML} invoke name=\"read\">");
+        let close = format!("</{DSML} calls>");
+        let outside = format!("<{DSML} invoke name=\"outside\">");
+        let mut parser = OutputParser::new(false);
+        parser.push(&start).unwrap();
+        let tail = format!(
+            "{close}<{DSML} parameter name=\"n\" string=\"false\">2</{DSML} parameter>\
+             {close}</{DSML} invoke>{close}{outside}"
+        );
+        assert_eq!(
+            parser.push(&tail).unwrap(),
+            [
+                OutputEvent::ToolCallArgs {
+                    index: 0,
+                    args: r#"{"n":2"#.into()
+                },
+                OutputEvent::ToolCallArgs {
+                    index: 0,
+                    args: "}".into()
+                },
+                OutputEvent::ToolCallEnd { index: 0 },
+                OutputEvent::ToolCallsReady,
+                OutputEvent::Content(outside),
+            ]
+        );
+        let mut parser = OutputParser::new(false);
+        parser.push(&start).unwrap();
+        assert_eq!(
+            parser.push(&close).unwrap_err(),
+            "DSML calls closed inside invoke"
+        );
+    }
+
+    #[test]
+    fn dsml_limit_counts_only_unread_input_and_buffered_arguments() {
+        let error = "DSML tool block exceeds 1 MiB";
+        let close = format!("</{DSML} calls>");
+        let padding = " ".repeat(MAX_DSML_BYTES - close.len());
+        let text = format!("<{DSML} calls>{padding}{close}");
+        let mut parser = OutputParser::new(false);
+        assert_eq!(parser.push(&text).unwrap(), [OutputEvent::ToolCallsReady]);
+        assert_eq!(
+            OutputParser::new(false).push(&(text + "!")).unwrap_err(),
+            error
+        );
+
+        // The previous call's "{}" still counts until the next invoke starts.
+        let mut parser = OutputParser::new(false);
+        parser
+            .push(&format!(
+                "<{DSML} calls><{DSML} invoke name=\"read\"></{DSML} invoke>"
+            ))
+            .unwrap();
+        assert!(
+            parser
+                .push(&" ".repeat(MAX_DSML_BYTES - 2))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(parser.push("!").unwrap_err(), error);
+
+        let start = format!(
+            "<{DSML} calls><{DSML} invoke name=\"read\">\
+             <{DSML} parameter name=\"x\" string=\"true\">"
+        );
+        let mut parser = OutputParser::new(false);
+        parser.push(&start).unwrap();
+        assert!(parser.push(&"x".repeat(MAX_DSML_BYTES)).unwrap().is_empty());
+        assert_eq!(parser.push("!").unwrap_err(), error);
+
+        // JSON escaping grows the argument past the limit as the parameter closes.
+        let mut parser = OutputParser::new(false);
+        parser.push(&start).unwrap();
+        parser.push(&"\n".repeat(MAX_DSML_BYTES / 2)).unwrap();
+        assert_eq!(
+            parser
+                .push(&format!("</{DSML} parameter>"))
+                .err()
+                .as_deref(),
+            Some(error)
+        );
     }
 
     #[test]
