@@ -222,7 +222,7 @@ export function computeDedupHash(trace: IngestTrace): string {
 const SPLIT_ANCHOR_MAX_CHARS = 16_384;
 
 function normalizeAnchor(text: string): string {
-  return text.replace(/\r\n/g, "\n").trim().slice(0, SPLIT_ANCHOR_MAX_CHARS);
+  return text.slice(0, SPLIT_ANCHOR_MAX_CHARS).replace(/\r\n/g, "\n").trim();
 }
 
 function extractMessageText(content: unknown, depth = 0): string {
@@ -253,9 +253,16 @@ function conversationAnchor(trace: IngestTrace): string | null {
     if (!isRecord(raw)) continue;
     const role = typeof raw.role === "string" ? raw.role : "";
     if (role === "system" || role === "developer") continue;
-    const content = normalizeAnchor(extractMessageText(raw.content));
+    let content = normalizeAnchor(extractMessageText(raw.content));
+    if (content.length === 0) {
+      content = normalizeAnchor(extractMessageText(raw.content_blocks));
+    }
     let toolCalls = "";
-    if (Array.isArray(raw.tool_calls) && raw.tool_calls.length > 0) {
+    if (
+      content.length === 0 &&
+      Array.isArray(raw.tool_calls) &&
+      raw.tool_calls.length > 0
+    ) {
       const serialized = JSON.stringify(raw.tool_calls);
       if (typeof serialized === "string") {
         toolCalls = normalizeAnchor(serialized);

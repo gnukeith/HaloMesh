@@ -387,8 +387,10 @@ impl SuffixSpeculator {
 
     /// Index one bounded document view for format-aware retrieval. Each call
     /// starts a new document so continuations never cross source boundaries.
+    /// Raw streams are owned by `commit_tokens`; ignore them here so callers
+    /// cannot reset raw continuity through the document-view entry point.
     pub fn commit_document(&mut self, scope: SpecScope, format: SpecFormat, tokens: &[u32]) {
-        if tokens.is_empty() {
+        if !format.is_document_view() || tokens.is_empty() {
             return;
         }
         let capacity = self
@@ -398,7 +400,10 @@ impl SuffixSpeculator {
         let scan_cap = self.config.scan_cap.max(1);
         let store = self.scope_mut(scope).store_mut(format);
         store.begin_document();
-        for token in tokens {
+        // Only the trailing capacity survives in the ring; slicing first
+        // avoids tens of thousands of insert+evict cycles under the mutex.
+        let start = tokens.len().saturating_sub(capacity);
+        for token in &tokens[start..] {
             store.insert(*token, capacity, scan_cap);
         }
     }
@@ -418,17 +423,13 @@ impl SuffixSpeculator {
             else {
                 continue;
             };
-            let better = best
-                .as_ref()
-                .is_none_or(|(old_draft, old_len, old_score, old_format)| {
-                    (match_len, draft.len(), score, format.is_document_view())
-                        > (
-                            *old_len,
-                            old_draft.len(),
-                            *old_score,
-                            old_format.is_document_view(),
-                        )
-                });
+            let better = best.as_ref().is_none_or(|best| {
+                format.is_better(
+                    (match_len, draft.len(), score),
+                    (best.1, best.0.len(), best.2),
+                    best.3,
+                )
+            });
             if better {
                 best = Some((draft, match_len, score, format));
             }
@@ -463,5 +464,98 @@ impl SuffixSpeculator {
             .get(scope)
             .map(|store| store.raw.postings.len())
             .unwrap_or(0)
+    }
+}
+
+impl SpecFormat {
+    /// Unified-diff views must win a match-length tie against the raw stream
+    /// so a diff that appeared verbatim still obeys `DEFAULT_DIFF_MAX_SPEC`.
+    fn is_better(
+        self,
+        candidate: (usize, usize, usize),
+        incumbent: (usize, usize, usize),
+        incumbent_format: Self,
+    ) -> bool {
+        let (match_len, draft_len, score) = candidate;
+        let (old_len, old_draft_len, old_score) = incumbent;
+        if match_len != old_len {
+            return match_len > old_len;
+        }
+        if self == Self::UnifiedDiff && incumbent_format == Self::Raw {
+            return true;
+        }
+        if incumbent_format == Self::UnifiedDiff && self == Self::Raw {
+            return false;
+        }
+        (draft_len, score, self.is_document_view())
+            > (
+                old_draft_len,
+                old_score,
+                incumbent_format.is_document_view(),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope(user_id: u32) -> SpecScope {
+        SpecScope {
+            user_id,
+            model_id: 1,
+            tokenizer_hash: [7; 32],
+        }
+    }
+
+    #[test]
+    fn commit_document_ignores_raw_format() {
+        let mut spec = SuffixSpeculator::new(SpecConfig {
+            capacity_tokens: 64,
+            max_spec: 8,
+            scan_cap: 4,
+        });
+        let tokens: Vec<u32> = (1..=100).collect();
+        spec.commit_document(scope(1), SpecFormat::Raw, &tokens);
+        assert_eq!(spec.store_count(), 0);
+        assert!(spec.query(scope(1), &tokens[..16]).is_none());
+
+        spec.commit_tokens(scope(1), &tokens[..32]);
+        spec.commit_document(scope(1), SpecFormat::Raw, &tokens[50..100]);
+        let plan = spec.query(scope(1), &tokens[..16]).expect("raw intact");
+        assert_eq!(plan.format, SpecFormat::Raw);
+        assert_eq!(plan.draft_tokens, tokens[16..24]);
+    }
+
+    #[test]
+    fn commit_document_slices_oversized_input_to_trailing_capacity() {
+        let mut spec = SuffixSpeculator::new(SpecConfig {
+            capacity_tokens: 64,
+            max_spec: 32,
+            scan_cap: 8,
+        });
+        let tokens: Vec<u32> = (1..=10_000).collect();
+        spec.commit_document(scope(1), SpecFormat::WholeFile, &tokens);
+        let store = spec
+            .stores
+            .get(&scope(1))
+            .expect("scope")
+            .store(SpecFormat::WholeFile);
+        assert_eq!(store.ring.len(), 64);
+        assert_eq!(
+            store.next_seq, 64,
+            "only the trailing capacity may be inserted"
+        );
+        assert_eq!(store.ring.front().expect("head").token, tokens[9936]);
+        assert_eq!(store.ring.back().expect("tail").token, tokens[9999]);
+        assert!(
+            spec.query(scope(1), &tokens[..32]).is_none(),
+            "evicted early tokens must not remain searchable"
+        );
+        let plan = spec
+            .query(scope(1), &tokens[9936..9968])
+            .expect("tail retained");
+        assert_eq!(plan.match_len, 32);
+        assert_eq!(plan.draft_tokens, tokens[9968..10_000]);
     }
 }

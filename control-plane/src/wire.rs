@@ -33,10 +33,15 @@ const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// untrusted tool text). Never silently truncated; larger history fails
 /// closed with `ArmorAuthorityError::OverTokenBudget`.
 pub const MAX_ARMOR_AUTHORITY_BYTES: usize = 8 * 1024;
-const MAX_EDIT_VIEW_SOURCE_BYTES: usize = 16 * 1024;
+pub const MAX_EDIT_VIEW_SOURCE_BYTES: usize = 16 * 1024;
 const MAX_EDIT_VIEW_TOTAL_SOURCE_BYTES: usize = 24 * 1024;
 const MAX_EDIT_VIEW_SOURCES: usize = 4;
 const MIN_EDIT_VIEW_SOURCE_BYTES: usize = 16;
+pub const MAX_EDIT_VIEW_TOTAL_GENERATED_BYTES: usize =
+    MAX_EDIT_VIEW_SOURCES * MAX_EDIT_VIEW_SOURCE_BYTES;
+const MAX_EDIT_SCAN_MESSAGES: usize = 64;
+const MAX_EDIT_SCAN_TOOL_CALLS: usize = 32;
+const MAX_EDIT_SCAN_BYTES: usize = 256 * 1024;
 
 const CALLS_OPEN: &str = "<｜DSML｜ calls>";
 const CALLS_CLOSE: &str = "</｜DSML｜ calls>";
@@ -539,10 +544,14 @@ fn parse_inline_image(block: &Value) -> Result<ImageRecord, String> {
 fn image_validation_key(block: &Value) -> Option<[u8; 32]> {
     let url = extract_image_url(block)?;
     let mut hasher = blake3::Hasher::new();
+    hasher.update(&(url.len() as u64).to_le_bytes());
     hasher.update(url.as_bytes());
-    hasher.update(b"\0");
     if let Some(detail) = image_detail(block) {
+        hasher.update(&[1u8]);
+        hasher.update(&(detail.len() as u64).to_le_bytes());
         hasher.update(detail.as_bytes());
+    } else {
+        hasher.update(&[0u8]);
     }
     Some(*hasher.finalize().as_bytes())
 }
@@ -1906,6 +1915,8 @@ pub struct EditViewDocument {
 struct EditSourceCollector {
     sources: Vec<String>,
     total_bytes: usize,
+    scanned_bytes: usize,
+    scanned_tool_calls: usize,
 }
 
 impl EditSourceCollector {
@@ -1913,6 +1924,8 @@ impl EditSourceCollector {
         Self {
             sources: Vec::new(),
             total_bytes: 0,
+            scanned_bytes: 0,
+            scanned_tool_calls: 0,
         }
     }
 
@@ -1921,8 +1934,34 @@ impl EditSourceCollector {
             || self.total_bytes >= MAX_EDIT_VIEW_TOTAL_SOURCE_BYTES
     }
 
+    fn scan_exhausted(&self) -> bool {
+        self.scanned_bytes >= MAX_EDIT_SCAN_BYTES
+            || self.scanned_tool_calls >= MAX_EDIT_SCAN_TOOL_CALLS
+    }
+
+    fn charge_scan(&mut self, bytes: usize) {
+        self.scanned_bytes = self.scanned_bytes.saturating_add(bytes);
+    }
+
+    fn reserve_tool_call(&mut self, argument_bytes: usize) -> bool {
+        if self.is_full() || self.scan_exhausted() {
+            return false;
+        }
+        let remaining = MAX_EDIT_SCAN_BYTES.saturating_sub(self.scanned_bytes);
+        if argument_bytes > remaining {
+            return false;
+        }
+        self.scanned_bytes += argument_bytes;
+        self.scanned_tool_calls += 1;
+        true
+    }
+
     fn push(&mut self, text: &str) {
-        if self.is_full() || text.trim().is_empty() || text.len() < MIN_EDIT_VIEW_SOURCE_BYTES {
+        if self.is_full() || self.scan_exhausted() {
+            return;
+        }
+        self.charge_scan(text.len().max(1));
+        if text.len() < MIN_EDIT_VIEW_SOURCE_BYTES {
             return;
         }
         let remaining = MAX_EDIT_VIEW_TOTAL_SOURCE_BYTES.saturating_sub(self.total_bytes);
@@ -1937,6 +1976,9 @@ impl EditSourceCollector {
             return;
         }
         let candidate = &text[..end];
+        if candidate.trim().is_empty() {
+            return;
+        }
         if self.sources.iter().any(|existing| existing == candidate) {
             return;
         }
@@ -1954,10 +1996,17 @@ fn block_text(block: &Value) -> Option<&str> {
 }
 
 fn push_content_texts(value: &Value, collector: &mut EditSourceCollector) {
+    if collector.is_full() || collector.scan_exhausted() {
+        return;
+    }
     match value {
         Value::String(text) => collector.push(text),
         Value::Array(blocks) => {
             for block in blocks {
+                if collector.is_full() || collector.scan_exhausted() {
+                    return;
+                }
+                collector.charge_scan(1);
                 if let Some(text) = block_text(block) {
                     collector.push(text);
                 }
@@ -1967,17 +2016,28 @@ fn push_content_texts(value: &Value, collector: &mut EditSourceCollector) {
     }
 }
 
-fn push_argument_strings(value: &Value, collector: &mut EditSourceCollector) {
+fn push_argument_strings(value: &Value, collector: &mut EditSourceCollector, depth: usize) {
+    if collector.is_full() || collector.scan_exhausted() || depth > 8 {
+        return;
+    }
     match value {
         Value::String(text) => collector.push(text),
         Value::Array(items) => {
             for item in items {
-                push_argument_strings(item, collector);
+                if collector.is_full() || collector.scan_exhausted() {
+                    return;
+                }
+                collector.charge_scan(1);
+                push_argument_strings(item, collector, depth + 1);
             }
         }
         Value::Object(map) => {
             for item in map.values() {
-                push_argument_strings(item, collector);
+                if collector.is_full() || collector.scan_exhausted() {
+                    return;
+                }
+                collector.charge_scan(1);
+                push_argument_strings(item, collector, depth + 1);
             }
         }
         _ => {}
@@ -1985,7 +2045,14 @@ fn push_argument_strings(value: &Value, collector: &mut EditSourceCollector) {
 }
 
 fn push_tool_result_blocks(blocks: &[Value], collector: &mut EditSourceCollector) {
+    if collector.is_full() || collector.scan_exhausted() {
+        return;
+    }
     for block in blocks {
+        if collector.is_full() || collector.scan_exhausted() {
+            return;
+        }
+        collector.charge_scan(1);
         if block.get("type").and_then(Value::as_str) == Some("tool_result")
             && let Some(content) = block.get("content")
         {
@@ -1995,10 +2062,17 @@ fn push_tool_result_blocks(blocks: &[Value], collector: &mut EditSourceCollector
 }
 
 fn collect_message_edit_sources(message: &ChatMessage, collector: &mut EditSourceCollector) {
+    if collector.is_full() || collector.scan_exhausted() {
+        return;
+    }
     match message.role.as_str() {
         "tool" => {
             if let Some(blocks) = &message.content_blocks {
                 for block in blocks {
+                    if collector.is_full() || collector.scan_exhausted() {
+                        return;
+                    }
+                    collector.charge_scan(1);
                     if let Some(text) = block_text(block) {
                         collector.push(text);
                     }
@@ -2020,13 +2094,24 @@ fn collect_message_edit_sources(message: &ChatMessage, collector: &mut EditSourc
         "assistant" => {
             if let Some(calls) = &message.tool_calls {
                 for call in calls {
+                    if collector.is_full() || collector.scan_exhausted() {
+                        return;
+                    }
                     match &call.function.arguments {
                         Value::String(raw) => {
+                            if !collector.reserve_tool_call(raw.len()) {
+                                return;
+                            }
                             if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
-                                push_argument_strings(&parsed, collector);
+                                push_argument_strings(&parsed, collector, 0);
                             }
                         }
-                        other => push_argument_strings(other, collector),
+                        other => {
+                            if !collector.reserve_tool_call(0) {
+                                return;
+                            }
+                            push_argument_strings(other, collector, 0);
+                        }
                     }
                 }
             }
@@ -2055,76 +2140,153 @@ fn looks_like_unified_diff(text: &str) -> bool {
 }
 
 fn json_escaped_view(text: &str) -> String {
-    match serde_json::to_string(text) {
-        Ok(quoted) if quoted.len() >= 2 && quoted.starts_with('"') && quoted.ends_with('"') => {
-            quoted[1..quoted.len() - 1].to_owned()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(text.len().min(MAX_EDIT_VIEW_SOURCE_BYTES));
+    for ch in text.chars() {
+        let needed = match ch {
+            '"' | '\\' | '\u{08}' | '\u{0c}' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+        if out.len() + needed > MAX_EDIT_VIEW_SOURCE_BYTES {
+            break;
         }
-        _ => String::new(),
-    }
-}
-
-fn prefix_diff_lines(text: &str, prefix: char) -> String {
-    let mut out = String::with_capacity(text.len() + 64);
-    for line in text.split_inclusive('\n') {
-        out.push(prefix);
-        out.push_str(line);
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str("\\u00");
+                let code = c as u32;
+                out.push(HEX[((code >> 4) & 0x0f) as usize] as char);
+                out.push(HEX[(code & 0x0f) as usize] as char);
+            }
+            c => out.push(c),
+        }
     }
     out
 }
 
-fn push_edit_view_documents(documents: &mut Vec<EditViewDocument>, source: &str) {
+fn prefix_diff_lines(text: &str, prefix: char) -> String {
+    let mut out = String::with_capacity(MAX_EDIT_VIEW_SOURCE_BYTES.min(text.len() + 64));
+    let mut mark = [0u8; 4];
+    let prefix = prefix.encode_utf8(&mut mark);
+    for line in text.split_inclusive('\n') {
+        if out.len() >= MAX_EDIT_VIEW_SOURCE_BYTES {
+            break;
+        }
+        let remaining = MAX_EDIT_VIEW_SOURCE_BYTES - out.len();
+        if remaining <= prefix.len() {
+            break;
+        }
+        out.push_str(prefix);
+        let available = MAX_EDIT_VIEW_SOURCE_BYTES - out.len();
+        if line.len() <= available {
+            out.push_str(line);
+        } else {
+            let mut end = available;
+            while end > 0 && !line.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push_str(&line[..end]);
+            break;
+        }
+    }
+    out
+}
+
+fn push_generated_view(
+    documents: &mut Vec<EditViewDocument>,
+    format: SpecFormat,
+    mut text: String,
+    total_generated: &mut usize,
+) {
+    let remaining_total = MAX_EDIT_VIEW_TOTAL_GENERATED_BYTES.saturating_sub(*total_generated);
+    let limit = MAX_EDIT_VIEW_SOURCE_BYTES.min(remaining_total);
+    if limit == 0 {
+        return;
+    }
+    if text.len() > limit {
+        let mut end = limit;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    if text.is_empty() {
+        return;
+    }
+    *total_generated += text.len();
+    documents.push(EditViewDocument { format, text });
+}
+
+fn push_edit_view_documents(
+    documents: &mut Vec<EditViewDocument>,
+    source: &str,
+    total_generated: &mut usize,
+) {
     if looks_like_unified_diff(source) {
-        documents.push(EditViewDocument {
-            format: SpecFormat::UnifiedDiff,
-            text: source.to_owned(),
-        });
+        push_generated_view(
+            documents,
+            SpecFormat::UnifiedDiff,
+            source.to_owned(),
+            total_generated,
+        );
         let escaped = json_escaped_view(source);
         if !escaped.is_empty() && escaped != source {
-            documents.push(EditViewDocument {
-                format: SpecFormat::UnifiedDiff,
-                text: escaped,
-            });
+            push_generated_view(documents, SpecFormat::UnifiedDiff, escaped, total_generated);
         }
         return;
     }
-    documents.push(EditViewDocument {
-        format: SpecFormat::WholeFile,
-        text: source.to_owned(),
-    });
+    push_generated_view(
+        documents,
+        SpecFormat::WholeFile,
+        source.to_owned(),
+        total_generated,
+    );
     let escaped = json_escaped_view(source);
     if !escaped.is_empty() && escaped != source {
-        documents.push(EditViewDocument {
-            format: SpecFormat::JsonEscaped,
-            text: escaped,
-        });
+        push_generated_view(documents, SpecFormat::JsonEscaped, escaped, total_generated);
     }
     if source.contains('\n') {
-        documents.push(EditViewDocument {
-            format: SpecFormat::DiffContext,
-            text: prefix_diff_lines(source, ' '),
-        });
-        documents.push(EditViewDocument {
-            format: SpecFormat::DiffDeletion,
-            text: prefix_diff_lines(source, '-'),
-        });
+        push_generated_view(
+            documents,
+            SpecFormat::DiffContext,
+            prefix_diff_lines(source, ' '),
+            total_generated,
+        );
+        push_generated_view(
+            documents,
+            SpecFormat::DiffDeletion,
+            prefix_diff_lines(source, '-'),
+            total_generated,
+        );
     }
 }
 
 /// Collect bounded format-aware document views from file/tool-result text in
-/// request messages. Newest sources win the byte budget; returned documents
+/// request messages. Newest sources win the byte budgets; returned documents
 /// are ordered oldest-first so the newest stay resident in bounded rings.
 pub fn collect_edit_view_documents(messages: &[ChatMessage]) -> Vec<EditViewDocument> {
     let mut collector = EditSourceCollector::new();
-    for message in messages.iter().rev() {
+    for message in messages.iter().rev().take(MAX_EDIT_SCAN_MESSAGES) {
         collect_message_edit_sources(message, &mut collector);
-        if collector.is_full() {
+        if collector.is_full() || collector.scan_exhausted() {
             break;
         }
     }
     let mut documents = Vec::new();
-    for source in collector.sources.iter().rev() {
-        push_edit_view_documents(&mut documents, source);
+    let mut total_generated = 0usize;
+    // Sources are newest-first; spend the generated-byte budget on them in
+    // that order, then reverse so newest documents take the ring tail.
+    for source in &collector.sources {
+        push_edit_view_documents(&mut documents, source, &mut total_generated);
     }
+    documents.reverse();
     documents
 }
 
