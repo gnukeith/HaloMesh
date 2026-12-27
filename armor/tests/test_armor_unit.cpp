@@ -40,19 +40,16 @@ static void matmul_parity() {
         std::vector<uint16_t> a(size_t(m) * k), w(size_t(n) * k);
         for (auto &x : a) x = hm::kernels::f32_to_bf16(dist(rng));
         for (auto &x : w) x = hm::kernels::f32_to_bf16(dist(rng));
-        std::vector<float> fast(size_t(m) * n), packed(size_t(m) * n), ref(size_t(m) * n);
+        std::vector<float> packed(size_t(m) * n), ref(size_t(m) * n);
         std::vector<uint16_t> wp(hm::kernels::packed_bf16_elems(n, k));
         hm::kernels::pack_bf16_n32k2(w.data(), wp.data(), n, k);
-        hm::kernels::matmul_bf16(a.data(), w.data(), fast.data(), m, n, k, 4);
         hm::kernels::matmul_bf16_packed(a.data(), wp.data(), packed.data(), m, n, k, 4);
         hm::kernels::matmul_fp32_ref(a.data(), w.data(), ref.data(), m, n, k);
-        float max_err = 0.0f, max_packed_err = 0.0f;
-        for (size_t i = 0; i < fast.size(); ++i) {
-            max_err = std::max(max_err, std::fabs(fast[i] - ref[i]));
+        float max_packed_err = 0.0f;
+        for (size_t i = 0; i < packed.size(); ++i) {
             max_packed_err = std::max(max_packed_err, std::fabs(packed[i] - ref[i]));
         }
         const float tol = 2e-3f * std::max(1.0f, std::sqrt(float(k)));
-        CHECK(max_err < tol);
         CHECK(max_packed_err < tol);
     }
     // Fused SwiGLU + pack-A parity against unfused matmul_fp32_ref -> silu*y -> BF16 -> matmul_fp32_ref.
@@ -98,8 +95,10 @@ static void matmul_parity() {
     }
     // Exact small case: all ones, K=64 -> 64.
     std::vector<uint16_t> one(64 * 4, hm::kernels::f32_to_bf16(1.0f));
+    std::vector<uint16_t> one_p(hm::kernels::packed_bf16_elems(4, 64));
+    hm::kernels::pack_bf16_n32k2(one.data(), one_p.data(), 4, 64);
     std::vector<float> out(4 * 4, 0.0f);
-    hm::kernels::matmul_bf16(one.data(), one.data(), out.data(), 4, 4, 64, 2);
+    hm::kernels::matmul_bf16_packed(one.data(), one_p.data(), out.data(), 4, 4, 64, 2);
     for (float v : out) CHECK(v == 64.0f);
 }
 

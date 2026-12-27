@@ -125,18 +125,6 @@ typedef struct {
     float p_no;
 } hm_armor_question_result_t;
 
-typedef struct {
-    const char *instructions;
-    const char *const *option_codes; /* e.g. {"A","B","C"} or {"A","B","C","D"} */
-    const char *const *option_descs; /* matching descriptions */
-    size_t n_options;                /* 2..HM_ARMOR_MAX_CHOICE_OPTIONS (4) */
-} hm_armor_choice_question_t;
-
-typedef struct {
-    size_t n_options;
-    float probs[HM_ARMOR_MAX_CHOICE_OPTIONS]; /* unused trailing slots are NaN */
-} hm_armor_choice_result_t;
-
 /* Conjunctive thresholds for single-pass scoped Choice consent.
  * Zero selects neutral 0.5f majority defaults (no threshold tuning). */
 typedef struct {
@@ -251,13 +239,6 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_preflight(
     hm_armor_t *armor, const char *trusted_user_request, const hm_armor_tool_call_t *calls,
     size_t n_calls, uint32_t *out_packed_tokens, const uint32_t *cancel_flag, char *err,
     size_t err_len);
-
-/* Scores 1..16 single-slot native Choice questions over one state in one packed forward pass.
- * Max-pools [code, " " + code] option logits and applies calibration temperature softmax. */
-HM_ARMOR_API hm_armor_status_t hm_armor_eval_choice(
-    hm_armor_t *armor, const char *state_text, const hm_armor_choice_question_t *questions,
-    size_t n_questions, hm_armor_choice_result_t *out, uint32_t timeout_ms,
-    const uint32_t *cancel_flag, char *err, size_t err_len);
 
 /* Pure deterministic conjunctive Choice decision evaluator (read_only 3-way A..C, mutating
  * 4-way A..D). Rejects NaN/Inf/out-of-range probabilities and invalid thresholds fail-closed. */

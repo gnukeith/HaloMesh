@@ -24,9 +24,6 @@ inline float bf16_to_f32(uint16_t x) {
     return f;
 }
 
-// C[M,N] = A[M,K] * W[N,K]^T. Inputs are BF16, accumulation is FP32 (VDPBF16PS).
-void matmul_bf16(const uint16_t *a, const uint16_t *w, float *c, int m, int n, int k, int threads);
-
 // Bit-exact N32_K2 weight packing (zero modification to BF16 values) and
 // packed-A 12x32 AVX-512 VDPBF16PS GEMM (24 accumulators + 2 W + 4 A = 30/32 ZMMs, 2 spare).
 constexpr int kPackN = 32;
@@ -66,9 +63,6 @@ void matmul_bf16_packed_ap(const uint32_t *ap, const uint16_t *wp, float *c, int
 void matmul_bf16_packed_ap_cols(const uint32_t *ap, const uint16_t *wp, float *c_chunk, int m,
                                 int n_total, int n_begin, int n_chunk, int ldc, int k,
                                 int threads);
-void matmul_bf16_packed_ap_cols(const uint32_t *ap, const uint16_t *wp, float *c_chunk, int m,
-                                int n_total, int n_begin, int n_chunk, int ldc, int k,
-                                pool::PersistentThreadPool *pool);
 void matmul_bf16_packed(const uint16_t *a, const uint16_t *wp, float *c, int m, int n, int k,
                         int threads);
 

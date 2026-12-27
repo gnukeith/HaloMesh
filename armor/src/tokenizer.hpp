@@ -55,7 +55,6 @@ private:
     std::vector<size_t> added_starts_[256];
     std::vector<std::string> specials_;
     uint32_t byte_symbol_id_[256]{};
-    std::string byte_symbol_utf8_[256];
 };
 
 } // namespace hm::tok

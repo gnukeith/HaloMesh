@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(halomesh_armor LANGUAGES CXX)
+project(halomesh_armor LANGUAGES C CXX)
 find_package(OpenMP REQUIRED)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -130,6 +130,8 @@ target_link_libraries(armor_tp3_compare PRIVATE halomesh_armor_tp3)
 add_test(NAME tp3_c2_synthetic COMMAND armor_tp3_compare --synthetic)
 
 option(HALOMESH_ARMOR_DEDICATED_ROCE "Build the dedicated Armor engine owner" OFF)
+set(HALOMESH_TRANSPORT_ARCHIVE "" CACHE FILEPATH
+    "Optional libhalomesh_transport.a built with -DHALOMESH_ARMOR_DEDICATED_ROCE=ON for RoCE link tests")
 if(HALOMESH_ARMOR_DEDICATED_ROCE)
     add_library(halomesh_armor_roce STATIC src/roce_lifecycle.cpp)
     target_compile_options(halomesh_armor_roce PRIVATE ${ARMOR_CXX_FLAGS})
@@ -140,4 +142,30 @@ if(HALOMESH_ARMOR_DEDICATED_ROCE)
     target_link_libraries(test_roce_lifecycle PRIVATE halomesh_armor_roce)
     add_test(NAME tp3_roce_lifecycle COMMAND test_roce_lifecycle)
     set_tests_properties(tp3_roce_lifecycle PROPERTIES TIMEOUT 15)
+
+    if(HALOMESH_TRANSPORT_ARCHIVE)
+        if(NOT EXISTS "${HALOMESH_TRANSPORT_ARCHIVE}")
+            message(FATAL_ERROR "Missing HALOMESH_TRANSPORT_ARCHIVE: ${HALOMESH_TRANSPORT_ARCHIVE}")
+        endif()
+        find_package(OpenSSL REQUIRED)
+        find_library(IBVERBS_LIB ibverbs REQUIRED)
+        add_executable(test_tp3_public tests/test_tp3_public.c)
+        target_compile_options(test_tp3_public PRIVATE -std=c11 -O2 -Wall -Wextra -Werror)
+        target_link_libraries(test_tp3_public PRIVATE halomesh_armor_tp3 "${HALOMESH_TRANSPORT_ARCHIVE}"
+            ${IBVERBS_LIB} OpenSSL::Crypto OpenMP::OpenMP_CXX pthread m)
+        add_test(NAME tp3_public_c_abi COMMAND test_tp3_public)
+
+        add_executable(test_roce_link tests/test_roce_link.cpp)
+        target_compile_options(test_roce_link PRIVATE ${ARMOR_CXX_FLAGS})
+        target_link_libraries(test_roce_link PRIVATE halomesh_armor_roce "${HALOMESH_TRANSPORT_ARCHIVE}"
+            ${IBVERBS_LIB} OpenSSL::Crypto)
+        add_test(NAME tp3_roce_link COMMAND test_roce_link)
+
+        add_executable(test_tp3_roce_stock tests/test_tp3_roce_stock.cpp)
+        target_compile_options(test_tp3_roce_stock PRIVATE ${ARMOR_CXX_FLAGS})
+        target_include_directories(test_tp3_roce_stock PRIVATE ../kernels/transport/include)
+        target_link_libraries(test_tp3_roce_stock PRIVATE "${HALOMESH_TRANSPORT_ARCHIVE}"
+            ${IBVERBS_LIB} OpenSSL::Crypto pthread)
+        add_test(NAME tp3_roce_stock COMMAND test_tp3_roce_stock)
+    endif()
 endif()

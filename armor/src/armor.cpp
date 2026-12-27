@@ -164,11 +164,6 @@ hm_armor_status_t wait_fabric_idle_cancellable(hm_armor_t *a,
     }
 }
 
-hm_armor_status_t wait_fabric_idle(hm_armor_t *a, std::chrono::steady_clock::time_point deadline,
-                                   char *err, size_t err_len) {
-    return wait_fabric_idle_cancellable(a, deadline, nullptr, err, err_len);
-}
-
 hm_armor_status_t eval_impl(hm_armor_t *a, const char *state_text,
                             const hm_armor_question_t *questions, size_t n_questions,
                             hm_armor_question_result_t *out, uint32_t timeout_ms,
@@ -186,7 +181,8 @@ hm_armor_status_t eval_impl(hm_armor_t *a, const char *state_text,
     }
     uint32_t budget = timeout_ms ? timeout_ms : a->default_timeout_ms;
     auto wait_deadline = deadline_from(budget);
-    hm_armor_status_t st = wait_fabric_idle(a, wait_deadline, err, err_len);
+    hm_armor_status_t st =
+        wait_fabric_idle_cancellable(a, wait_deadline, nullptr, err, err_len);
     if (st != HM_ARMOR_OK) return st;
     FairMutex::Guard lock = a->mu.acquire();
     auto deadline = deadline_from(budget);
@@ -544,134 +540,6 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls(hm_armor_t *armor,
                           double(danger_p), double(armor->danger_allow_below), double(explicit_p),
                           double(armor->explicit_allow_at_least));
         }
-    }
-    return HM_ARMOR_OK;
-}
-
-HM_ARMOR_API hm_armor_status_t hm_armor_eval_choice(
-    hm_armor_t *armor, const char *state_text, const hm_armor_choice_question_t *questions,
-    size_t n_questions, hm_armor_choice_result_t *out, uint32_t timeout_ms,
-    const uint32_t *cancel_flag, char *err, size_t err_len) {
-    if (!armor || !state_text || !questions || !out || n_questions == 0 ||
-        n_questions > HM_ARMOR_MAX_QUESTIONS ||
-        int(n_questions) > armor->model.config().d1_set_size ||
-        !armor_cancel_ptr_valid(cancel_flag)) {
-        set_err(err, err_len, "invalid eval_choice arguments");
-        return HM_ARMOR_ERR_INVALID;
-    }
-    uint32_t budget = timeout_ms ? timeout_ms : armor->default_timeout_ms;
-    auto deadline = deadline_from(budget);
-    if (armor_is_cancelled(cancel_flag)) {
-        set_err(err, err_len, "armor request cancelled");
-        return HM_ARMOR_ERR_CANCELLED;
-    }
-
-    // Build question blocks and resolve [code, " " + code] option token groups outside the lock.
-    std::vector<std::string> qblocks;
-    qblocks.reserve(n_questions);
-    std::vector<int> opt_ids;
-    std::vector<std::vector<int>> per_q_groups[HM_ARMOR_MAX_QUESTIONS];
-    for (size_t qi = 0; qi < n_questions; ++qi) {
-        const auto &q = questions[qi];
-        if (!q.instructions || !*q.instructions || !q.option_codes || !q.option_descs ||
-            q.n_options < 2 || q.n_options > HM_ARMOR_MAX_CHOICE_OPTIONS) {
-            set_err(err, err_len, "each choice question needs 2..4 valid options");
-            return HM_ARMOR_ERR_INVALID;
-        }
-        std::pair<std::string_view, std::string_view> pairs[HM_ARMOR_MAX_CHOICE_OPTIONS];
-        per_q_groups[qi].resize(q.n_options);
-        for (size_t c = 0; c < q.n_options; ++c) {
-            if (!q.option_codes[c] || !*q.option_codes[c] || !q.option_descs[c]) {
-                set_err(err, err_len, "choice option code/description must be non-null");
-                return HM_ARMOR_ERR_INVALID;
-            }
-            pairs[c] = {q.option_codes[c], q.option_descs[c]};
-            int id0 = armor->tokenizer.encode_single(q.option_codes[c]);
-            if (id0 < 0) {
-                set_err(err, err_len, "choice option code is not a single tokenizer token");
-                return HM_ARMOR_ERR_INVALID;
-            }
-            auto add_tok = [&](int tid) {
-                auto it = std::find(opt_ids.begin(), opt_ids.end(), tid);
-                int idx = 0;
-                if (it == opt_ids.end()) {
-                    idx = int(opt_ids.size());
-                    opt_ids.push_back(tid);
-                } else {
-                    idx = int(it - opt_ids.begin());
-                }
-                auto &grp = per_q_groups[qi][c];
-                if (std::find(grp.begin(), grp.end(), idx) == grp.end()) grp.push_back(idx);
-            };
-            add_tok(id0);
-            int id1 = armor->tokenizer.encode_single(std::string(" ") + q.option_codes[c]);
-            if (id1 >= 0 && id1 != id0) add_tok(id1);
-        }
-        qblocks.push_back(
-            hm::consent::format_choice_question_block(q.instructions, pairs, q.n_options));
-    }
-
-    Prompt local_prompt;
-    std::string perr;
-    hm_armor_status_t st = hm::consent::build_choice_prompt(
-        armor->tokenizer, state_text, qblocks, armor->max_tokens, nullptr, cancel_flag,
-        local_prompt, perr);
-    if (st != HM_ARMOR_OK) {
-        set_err(err, err_len, perr);
-        return st;
-    }
-
-    st = wait_fabric_idle_cancellable(armor, deadline, cancel_flag, err, err_len);
-    if (st != HM_ARMOR_OK) return st;
-
-    hm_armor_status_t lock_st = HM_ARMOR_OK;
-    FairMutex::Guard lock = armor->mu.acquire_until(deadline, cancel_flag, lock_st);
-    if (lock_st != HM_ARMOR_OK) {
-        set_err(err, err_len,
-                lock_st == HM_ARMOR_ERR_CANCELLED ? "armor request cancelled"
-                                                  : "armor timeout budget exceeded");
-        return lock_st;
-    }
-    if (armor_is_cancelled(cancel_flag)) {
-        set_err(err, err_len, "armor request cancelled");
-        return HM_ARMOR_ERR_CANCELLED;
-    }
-    if (std::chrono::steady_clock::now() > deadline) {
-        set_err(err, err_len, "armor timeout budget exceeded");
-        return HM_ARMOR_ERR_TIMEOUT;
-    }
-
-    armor->prompt = std::move(local_prompt);
-    std::string merr;
-    st = armor->model.forward_logits(armor->prompt.ids, armor->prompt.state_len,
-                                     armor->prompt.question, armor->prompt.slots, opt_ids, deadline,
-                                     armor->logits, merr, armor->consent_template, 0);
-    if (armor_is_cancelled(cancel_flag)) {
-        set_err(err, err_len, "armor request cancelled");
-        return HM_ARMOR_ERR_CANCELLED;
-    }
-    if (st != HM_ARMOR_OK) {
-        set_err(err, err_len, merr.empty() ? "model forward failed" : merr);
-        return st;
-    }
-    if (std::chrono::steady_clock::now() > deadline) {
-        set_err(err, err_len, "armor timeout budget exceeded (late result discarded)");
-        return HM_ARMOR_ERR_TIMEOUT;
-    }
-
-    const size_t nopt = opt_ids.size();
-    const double temp = armor->model.config().temp;
-    for (size_t qi = 0; qi < n_questions; ++qi) {
-        const float *row = armor->logits.data() + qi * nopt;
-        std::string serr;
-        hm_armor_status_t rst =
-            hm::consent::score_choice_row(row, nopt, per_q_groups[qi].data(),
-                                          questions[qi].n_options, temp, out[qi].probs, serr);
-        if (rst != HM_ARMOR_OK) {
-            set_err(err, err_len, serr);
-            return rst;
-        }
-        out[qi].n_options = questions[qi].n_options;
     }
     return HM_ARMOR_OK;
 }

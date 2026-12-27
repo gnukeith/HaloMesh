@@ -191,7 +191,6 @@ bool Tokenizer::load_json(std::string_view raw, std::string &err) {
     for (size_t i = 0; i < bs.size(); ++i) {
         std::string sym;
         append_utf8(sym, uint32_t(cs[i]));
-        byte_symbol_utf8_[bs[i]] = sym;
         auto it = vocab_.find(sym);
         if (it == vocab_.end()) {
             err = "tokenizer vocab lacks byte symbol for byte " + std::to_string(bs[i]);

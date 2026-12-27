@@ -1,6 +1,5 @@
 #include "halomesh_armor.h"
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>

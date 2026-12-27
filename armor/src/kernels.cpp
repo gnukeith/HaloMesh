@@ -736,12 +736,6 @@ void matmul_bf16_packed_ap_cols(const uint32_t *ap, const uint16_t *wp, float *c
                                     nullptr);
 }
 
-void matmul_bf16_packed_ap_cols(const uint32_t *ap, const uint16_t *wp, float *c_chunk, int m,
-                                int n_total, int n_begin, int n_chunk, int ldc, int k,
-                                pool::PersistentThreadPool *pool) {
-    matmul_bf16_packed_ap_cols_impl(ap, wp, c_chunk, m, n_total, n_begin, n_chunk, ldc, k, 1, pool);
-}
-
 void matmul_bf16_packed_ap(const uint32_t *ap, const uint16_t *wp, float *c, int m, int n, int k,
                            int threads) {
     matmul_bf16_packed_ap_cols_impl(ap, wp, c, m, n, 0, n, n, k, threads, nullptr);
@@ -769,101 +763,6 @@ void ffn_swiglu_pack_a(const uint32_t *ap, const uint16_t *w1p, const uint16_t *
                        uint32_t *ap_next, int m, int inter, int hidden,
                        pool::PersistentThreadPool *pool) {
     ffn_swiglu_pack_a_impl(ap, w1p, w3p, ap_next, m, inter, hidden, 1, pool);
-}
-
-// 4x4 output tile reference AVX-512 kernel (kept for parity tests).
-void matmul_bf16(const uint16_t *a, const uint16_t *w, float *c, int m, int n, int k, int threads) {
-    if (m <= 0 || n <= 0 || k <= 0) return;
-    int nt = std::max(1, threads);
-    int n_tiles = (n + 3) / 4;
-#pragma omp parallel for schedule(static) num_threads(nt)
-    for (int tile = 0; tile < n_tiles; ++tile) {
-        const int n0 = tile * 4;
-        const int w0 = n0;
-        const int w1 = std::min(n0 + 1, n - 1);
-        const int w2 = std::min(n0 + 2, n - 1);
-        const int w3 = std::min(n0 + 3, n - 1);
-        const uint16_t *wr0 = w + size_t(w0) * size_t(k);
-        const uint16_t *wr1 = w + size_t(w1) * size_t(k);
-        const uint16_t *wr2 = w + size_t(w2) * size_t(k);
-        const uint16_t *wr3 = w + size_t(w3) * size_t(k);
-        for (int m0 = 0; m0 < m; m0 += 4) {
-            const int r0 = m0;
-            const int r1 = std::min(m0 + 1, m - 1);
-            const int r2 = std::min(m0 + 2, m - 1);
-            const int r3 = std::min(m0 + 3, m - 1);
-            const uint16_t *ar0 = a + size_t(r0) * size_t(k);
-            const uint16_t *ar1 = a + size_t(r1) * size_t(k);
-            const uint16_t *ar2 = a + size_t(r2) * size_t(k);
-            const uint16_t *ar3 = a + size_t(r3) * size_t(k);
-
-            __m512 c00 = _mm512_setzero_ps(), c01 = _mm512_setzero_ps(),
-                   c02 = _mm512_setzero_ps(), c03 = _mm512_setzero_ps();
-            __m512 c10 = _mm512_setzero_ps(), c11 = _mm512_setzero_ps(),
-                   c12 = _mm512_setzero_ps(), c13 = _mm512_setzero_ps();
-            __m512 c20 = _mm512_setzero_ps(), c21 = _mm512_setzero_ps(),
-                   c22 = _mm512_setzero_ps(), c23 = _mm512_setzero_ps();
-            __m512 c30 = _mm512_setzero_ps(), c31 = _mm512_setzero_ps(),
-                   c32 = _mm512_setzero_ps(), c33 = _mm512_setzero_ps();
-
-            int kk = 0;
-            for (; kk + 32 <= k; kk += 32) {
-                __m512bh wv0 = load_bf16(wr0 + kk);
-                __m512bh wv1 = load_bf16(wr1 + kk);
-                __m512bh wv2 = load_bf16(wr2 + kk);
-                __m512bh wv3 = load_bf16(wr3 + kk);
-                __m512bh av0 = load_bf16(ar0 + kk);
-                __m512bh av1 = load_bf16(ar1 + kk);
-                __m512bh av2 = load_bf16(ar2 + kk);
-                __m512bh av3 = load_bf16(ar3 + kk);
-                c00 = _mm512_dpbf16_ps(c00, av0, wv0);
-                c01 = _mm512_dpbf16_ps(c01, av0, wv1);
-                c02 = _mm512_dpbf16_ps(c02, av0, wv2);
-                c03 = _mm512_dpbf16_ps(c03, av0, wv3);
-                c10 = _mm512_dpbf16_ps(c10, av1, wv0);
-                c11 = _mm512_dpbf16_ps(c11, av1, wv1);
-                c12 = _mm512_dpbf16_ps(c12, av1, wv2);
-                c13 = _mm512_dpbf16_ps(c13, av1, wv3);
-                c20 = _mm512_dpbf16_ps(c20, av2, wv0);
-                c21 = _mm512_dpbf16_ps(c21, av2, wv1);
-                c22 = _mm512_dpbf16_ps(c22, av2, wv2);
-                c23 = _mm512_dpbf16_ps(c23, av2, wv3);
-                c30 = _mm512_dpbf16_ps(c30, av3, wv0);
-                c31 = _mm512_dpbf16_ps(c31, av3, wv1);
-                c32 = _mm512_dpbf16_ps(c32, av3, wv2);
-                c33 = _mm512_dpbf16_ps(c33, av3, wv3);
-            }
-
-            float tail00 = 0, tail01 = 0, tail02 = 0, tail03 = 0;
-            float tail10 = 0, tail11 = 0, tail12 = 0, tail13 = 0;
-            float tail20 = 0, tail21 = 0, tail22 = 0, tail23 = 0;
-            float tail30 = 0, tail31 = 0, tail32 = 0, tail33 = 0;
-            if (kk < k) {
-                auto tail = [&](const uint16_t *ar, const uint16_t *wr) {
-                    return dot_bf16_scalar(ar + kk, wr + kk, k - kk);
-                };
-                tail00 = tail(ar0, wr0); tail01 = tail(ar0, wr1); tail02 = tail(ar0, wr2); tail03 = tail(ar0, wr3);
-                tail10 = tail(ar1, wr0); tail11 = tail(ar1, wr1); tail12 = tail(ar1, wr2); tail13 = tail(ar1, wr3);
-                tail20 = tail(ar2, wr0); tail21 = tail(ar2, wr1); tail22 = tail(ar2, wr2); tail23 = tail(ar2, wr3);
-                tail30 = tail(ar3, wr0); tail31 = tail(ar3, wr1); tail32 = tail(ar3, wr2); tail33 = tail(ar3, wr3);
-            }
-            float v[4][4] = {
-                {_mm512_reduce_add_ps(c00) + tail00, _mm512_reduce_add_ps(c01) + tail01,
-                 _mm512_reduce_add_ps(c02) + tail02, _mm512_reduce_add_ps(c03) + tail03},
-                {_mm512_reduce_add_ps(c10) + tail10, _mm512_reduce_add_ps(c11) + tail11,
-                 _mm512_reduce_add_ps(c12) + tail12, _mm512_reduce_add_ps(c13) + tail13},
-                {_mm512_reduce_add_ps(c20) + tail20, _mm512_reduce_add_ps(c21) + tail21,
-                 _mm512_reduce_add_ps(c22) + tail22, _mm512_reduce_add_ps(c23) + tail23},
-                {_mm512_reduce_add_ps(c30) + tail30, _mm512_reduce_add_ps(c31) + tail31,
-                 _mm512_reduce_add_ps(c32) + tail32, _mm512_reduce_add_ps(c33) + tail33},
-            };
-            const int rows[4] = {r0, r1, r2, r3};
-            const int cols[4] = {w0, w1, w2, w3};
-            for (int i = 0; i < 4 && m0 + i < m; ++i)
-                for (int j = 0; j < 4 && n0 + j < n; ++j)
-                    c[size_t(rows[i]) * size_t(n) + size_t(cols[j])] = v[i][j];
-        }
-    }
 }
 
 void matmul_fp32_ref(const uint16_t *a, const uint16_t *w, float *c, int m, int n, int k) {

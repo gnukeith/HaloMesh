@@ -87,9 +87,6 @@ public:
     void cancel();
 
     bool is_poisoned() const;
-    uint32_t participants() const { return participants_; }
-    uint32_t num_groups() const { return num_groups_; }
-    uint32_t max_spin_iters() const { return max_spin_iters_; }
     Stats stats() const;
 
 private:
@@ -144,9 +141,6 @@ public:
     void shutdown();
 
     uint32_t num_threads() const { return num_threads_; }
-    uint32_t num_ccds() const { return start_barrier_.num_groups(); }
-    BoundedSpinBarrier::Stats start_barrier_stats() const { return start_barrier_.stats(); }
-    BoundedSpinBarrier::Stats end_barrier_stats() const { return end_barrier_.stats(); }
 
     // Execute fn(int tid, int begin, int end) across static contiguous slices of [0, total_items).
     // Fails closed if called concurrently (ReentryForbidden) or after shutdown/poison.

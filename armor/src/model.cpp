@@ -1054,10 +1054,6 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                 transfer(qkvg_.data(), cache.qkvg.data(), qkvg_stride);
             } else {
                 gemm(ap_h_.data(), l.qkvg, qkvg_.data(), T);
-                if (li == 2 && req_slot) {
-                    std::copy_n(req_slot->hidden.data(), size_t(first) * H, h_.data());
-                    std::copy_n(req_slot->qkvg.data(), size_t(first) * qkvg_stride, qkvg_.data());
-                }
             }
             if (li == 2 && save_slot) {
                 std::copy_n(h_.data(), size_t(save_end) * H, save_slot->hidden.data());
