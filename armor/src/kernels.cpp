@@ -6,7 +6,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
-#include <omp.h>
 #include <stdexcept>
 #include <vector>
 
@@ -14,7 +13,7 @@ namespace hm::kernels {
 
 namespace {
 
-#if defined(__linux__)
+#if defined(__linux__) && defined(_OPENMP)
 struct OpenMpAffinityDefaults {
     OpenMpAffinityDefaults() {
         if (!std::getenv("OMP_PLACES")) ::setenv("OMP_PLACES", "cores", 0);
@@ -28,11 +27,13 @@ inline __m512bh load_bf16(const uint16_t *p) {
     return reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const void *>(p)));
 }
 
+#ifdef _OPENMP
 inline float dot_bf16_scalar(const uint16_t *a, const uint16_t *b, int k) {
     float sum = 0.0f;
     for (int i = 0; i < k; ++i) sum += bf16_to_f32(a[i]) * bf16_to_f32(b[i]);
     return sum;
 }
+#endif
 
 inline __m512 exp512_fast(__m512 x) {
     const __m512 lo = _mm512_set1_ps(-87.0f);
@@ -537,6 +538,7 @@ void run_range(int items, int threads, pool::PersistentThreadPool *pool, Fn &&fn
         });
         return;
     }
+#ifdef _OPENMP
     const int nt = std::max(1, std::min(threads, items));
     if (nt <= 1) {
         for (int i = 0; i < items; ++i) fn(i);
@@ -544,6 +546,10 @@ void run_range(int items, int threads, pool::PersistentThreadPool *pool, Fn &&fn
     }
 #pragma omp parallel for schedule(static) num_threads(nt)
     for (int i = 0; i < items; ++i) fn(i);
+#else
+    (void)threads;
+    throw std::invalid_argument("Armor inference requires a persistent thread pool");
+#endif
 }
 
 void pack_a_m12k2_bf16_impl(const uint16_t *a, uint32_t *dst, int m, int k, int threads,
@@ -771,6 +777,7 @@ void ffn_swiglu_pack_a(const uint32_t *ap, const uint16_t *w1p, const uint16_t *
     ffn_swiglu_pack_a_impl(ap, w1p, w3p, ap_next, m, inter, hidden, 1, pool);
 }
 
+#ifdef _OPENMP
 // 4x4 output tile reference AVX-512 kernel (kept for parity tests).
 void matmul_bf16(const uint16_t *a, const uint16_t *w, float *c, int m, int n, int k, int threads) {
     if (m <= 0 || n <= 0 || k <= 0) return;
@@ -972,5 +979,7 @@ void ffn_swiglu_bf16_oracle(const uint16_t *a, const uint16_t *w1, const uint16_
         }
     }
 }
+
+#endif
 
 } // namespace hm::kernels
