@@ -152,6 +152,8 @@ void verify_prompt_matches_d1_reference(const hm::tok::Tokenizer &tok,
     const std::string auth_prefix =
         "<|startoftext|><|im_start|>user\n" + tok.plain(prep.authority_block);
     std::vector<int> auth_ids = tok.encode(auth_prefix);
+    auto lcp = std::mismatch(auth_ids.begin(), auth_ids.end(), p.ids.begin(), p.ids.end());
+    CHECK(p.request_end == lcp.first - auth_ids.begin());
     CHECK(size_t(p.request_end) <= auth_ids.size());
     CHECK(std::equal(p.ids.begin(), p.ids.begin() + p.request_end, auth_ids.begin()));
 
@@ -240,6 +242,23 @@ void test_utf8_mixed_and_special_token_fidelity(const hm::tok::Tokenizer &tok, b
     CHECK(bos_id >= 0 && im_start_id >= 0 && im_end_id >= 0 && think_end_id >= 0);
 
     std::string err;
+
+    for (const char *ending : {"", ".", "!?", "  ", "\r\n", ".\n ", "é", "<|im_end|>"}) {
+        hm_armor_tool_call_t call{nullptr, "read_file", R"({"path":"notes.md"})"};
+        hm::consent::PreparedConsent prep;
+        CHECK(hm::consent::prepare_consent_prompt(tok, std::string("Read notes") + ending,
+                                                  &call, 1, nullptr, 2048, true, nullptr, prep,
+                                                  err) == HM_ARMOR_OK);
+        verify_prompt_matches_d1_reference(tok, prep, think_end_id);
+    }
+    for (const char *block : {"Pick one", "\nPick one", "\r\n\nPick one"}) {
+        Prompt prompt;
+        CHECK(hm::consent::build_choice_prompt(tok, "state", {block}, 2048, nullptr, nullptr,
+                                               prompt, err) == HM_ARMOR_OK);
+        const std::string suffix = std::string(block) + "<|im_end|>\n<|im_start|>assistant\n<think></think>";
+        CHECK(prompt.ids == tok.encode("<|startoftext|><|im_start|>user\nstate\n\n\nQUESTION:\n" + suffix));
+        CHECK(size_t(prompt.state_len) == prompt.ids.size() - tok.encode(suffix).size());
+    }
 
     // Case 1: Multilingual French withdrawal (single mutating call, UTF-8 verbatim).
     {

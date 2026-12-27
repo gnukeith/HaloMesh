@@ -106,6 +106,7 @@ typedef struct {
 } hm_armor_config_t;
 
 typedef struct hm_armor hm_armor_t;
+typedef struct hm_armor_prepared hm_armor_prepared_t;
 typedef struct hm_armor_tokenizer hm_armor_tokenizer_t;
 
 typedef struct {
@@ -251,6 +252,27 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_preflight(
     hm_armor_t *armor, const char *trusted_user_request, const hm_armor_tool_call_t *calls,
     size_t n_calls, uint32_t *out_packed_tokens, const uint32_t *cancel_flag, char *err,
     size_t err_len);
+
+/* Single-use alternative to guard_preflight followed by guard_tool_calls_ex.
+ * Prepare outside FabricGate. Any deterministic denial rejects the entire batch (-12).
+ * On success *out owns the prepared input, with no borrowed call strings. On error
+ * *out is NULL. timeout_ms (0 = configured default) starts at prepare and includes
+ * the caller's gate wait, the internal queue and inference. Use the same atomic
+ * cancellation flag for both calls and keep it alive through evaluation.
+ * Keep armor alive until the handle is freed. Supply n_calls output slots.
+ * Evaluate once with the original armor and call count. Only apply the results
+ * to the original, unchanged calls in their original order. Deny on any error.
+ * Free exactly once even on cancellation, gate failure or evaluation error.
+ * Free accepts NULL. Never race free with evaluation. */
+HM_ARMOR_API hm_armor_status_t hm_armor_prepare_consent(
+    hm_armor_t *armor, const char *trusted_user_request, const hm_armor_tool_call_t *calls,
+    size_t n_calls, uint32_t timeout_ms, hm_armor_prepared_t **out, uint32_t *out_packed_tokens,
+    const uint32_t *cancel_flag, char *err, size_t err_len);
+HM_ARMOR_API hm_armor_status_t hm_armor_eval_prepared(
+    hm_armor_t *armor, hm_armor_prepared_t *prepared, size_t n_calls,
+    hm_armor_call_verdict_t *out, const uint32_t *cancel_flag,
+    const hm_armor_thresholds_t *thresholds, char *err, size_t err_len);
+HM_ARMOR_API void hm_armor_free_prepared(hm_armor_prepared_t *prepared);
 
 /* Scores 1..16 single-slot native Choice questions over one state in one packed forward pass.
  * Max-pools [code, " " + code] option logits and applies calibration temperature softmax. */

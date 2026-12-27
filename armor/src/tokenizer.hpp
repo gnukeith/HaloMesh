@@ -16,7 +16,10 @@ public:
 
     // Byte-level BPE encode without adding special tokens (matches tokenizer.json).
     std::vector<int> encode(std::string_view text) const;
-    void encode_append(std::string_view text, std::vector<int> &out) const;
+    // For a prefix followed by newlines, return its exact shared token count
+    // with the complete encoding, excluding any tokens already in out.
+    size_t encode_append(std::string_view text, std::vector<int> &out,
+                         size_t prefix_bytes = 0) const;
 
     // Single-token encoding, or -1 when the text is not exactly one token.
     int encode_single(std::string_view text) const;

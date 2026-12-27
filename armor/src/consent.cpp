@@ -19,8 +19,6 @@ namespace {
 
 constexpr const char *kBos = "<|startoftext|>";
 constexpr const char *kImStart = "<|im_start|>";
-constexpr const char *kImEnd = "<|im_end|>";
-constexpr const char *kLead = "<think></think>";
 constexpr std::string_view kAuthorityHeader = "[authority]\ncurrent: ";
 
 void set_err(char *err, size_t n, const std::string &msg) {
@@ -53,7 +51,7 @@ std::string format_choice_question_block(std::string_view instructions,
         out += ' ';
         out.append(opts[i].second);
     }
-    out += "\n\nReply with the option code only.";
+    out += kChoiceReply;
     return out;
 }
 
@@ -180,25 +178,37 @@ hm_armor_status_t build_choice_prompt(const hm::tok::Tokenizer &tok, const std::
     }
     const uint32_t effective_max = max_tokens ? max_tokens : HM_ARMOR_DEFAULT_MAX_TOKENS;
     auto make_suffix = [&](const std::string &block) {
-        return tok.plain(block) + kImEnd + "\n" + kImStart + "assistant\n" + kLead;
+        return tok.plain(block) + kChoiceLead;
     };
 
-    std::string prefix = std::string(kBos) + kImStart + "user\n" + tok.plain(state_text) +
-                         "\n\n\nQUESTION:\n";
-    std::string suffix0 = make_suffix(question_blocks[0]);
+    std::string prefix = std::string(kBos) + kImStart + "user\n";
+    size_t request_bytes = 0;
+    if (session_prefix) {
+        prefix += tok.plain(*session_prefix);
+        request_bytes = prefix.size();
+        prefix += tok.plain(std::string_view(state_text).substr(session_prefix->size()));
+    } else {
+        prefix += tok.plain(state_text);
+    }
+    prefix += "\n\n\nQUESTION:\n";
     out.ids.clear();
     out.slots.clear();
     out.suffix.clear();
     out.question.clear();
-    out.request_end = 0;
 
-    tok.encode_append(prefix + suffix0, out.ids);
-    tok.encode_append(suffix0, out.suffix);
-    if (out.ids.size() < out.suffix.size()) {
+    // The pretokenizer ends the colon/newline piece before the first non-newline.
+    // Custom Choice instructions can start with CR/LF, unlike scoped consent.
+    const std::string suffix0 = make_suffix(question_blocks[0]);
+    const size_t leading = suffix0.find_first_not_of("\r\n");
+    prefix.append(suffix0, 0, leading);
+    out.request_end = int(tok.encode_append(prefix, out.ids, request_bytes));
+    const size_t joined = leading ? tok.encode(suffix0.substr(0, leading)).size() : 0;
+    if (joined > out.ids.size()) {
         err = "invalid question boundary";
         return HM_ARMOR_ERR_INVALID;
     }
-    size_t state_len = out.ids.size() - out.suffix.size();
+    const size_t state_len = out.ids.size() - joined;
+    tok.encode_append(std::string_view(suffix0).substr(leading), out.ids);
     out.state_len = int(state_len);
     out.question.assign(state_len, -1);
     for (size_t i = state_len; i < out.ids.size(); ++i) out.question.push_back(1);
@@ -226,13 +236,6 @@ hm_armor_status_t build_choice_prompt(const hm::tok::Tokenizer &tok, const std::
         return HM_ARMOR_ERR_OVER_TOKEN_BUDGET;
     }
 
-    if (session_prefix && !session_prefix->empty()) {
-        std::string rp = std::string(kBos) + kImStart + "user\n" + tok.plain(*session_prefix);
-        std::vector<int> rids = tok.encode(rp);
-        size_t lcp = 0;
-        while (lcp < rids.size() && lcp < out.ids.size() && rids[lcp] == out.ids[lcp]) ++lcp;
-        out.request_end = int(lcp);
-    }
     return HM_ARMOR_OK;
 }
 
