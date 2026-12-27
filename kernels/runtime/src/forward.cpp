@@ -548,9 +548,17 @@ static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base
     }
     const unsigned cap = index_chunk_rows(n,compact,cr);
     if (!cap) return HM_ENGINE_E_CAPACITY;
+    const auto &root = e.owner ? *e.owner : e;
+    const bool can_shard = root.fabric.connected && root.fabric.rdma && e.gather_buf && root.cfg.rank < 3u;
+    const IndexShardPlan sp = can_shard
+        ? plan_index_shards(int(layer), count, e.index_shard_min_rows)
+        : IndexShardPlan{};
+    const unsigned shard_begin = sp.sharded ? sp.start[root.cfg.rank] : 0u;
+    const unsigned shard_count = sp.sharded ? sp.count[root.cfg.rank] : count;
     auto ctx = ctx_of(e);
-    for (unsigned off = 0; off < count; off += cap) {
-        const unsigned m = std::min(cap,count-off), first = row+off;
+    for (unsigned off = 0; off < shard_count; off += cap) {
+        const unsigned m = std::min(cap, shard_count - off);
+        const unsigned first = row + shard_begin + off;
         if (batch) ops::multi_tables(e,batch,first,m,stride,false);
         else ops::table_fill_rows(e.seq_page_table_tmp,e.page_table_dev+slot*kPageTableStride,
                                   m,stride,stride);
@@ -584,6 +592,15 @@ static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base
             else sel.blocks = reinterpret_cast<uint8_t *>(maxima+blocks);
             if (hm_index_iu8_with_maxima(ctx,ip,maxima) != HM_OK ||
                 hm_select_tiled_with_maxima(ctx,sel,maxima) != HM_OK) return HM_ENGINE_E_HIP;
+        }
+    }
+    if (sp.sharded) {
+        auto st = allgather_index_rows(e, e.topk_pos + (base + row) * kIndexTopK, sp, kIndexTopK);
+        if (st != HM_ENGINE_OK) return st;
+        if (candidates) {
+            st = allgather_index_rows(e, e.cand_ids + (base + row) * kCandidateBlocks, sp,
+                                      kCandidateBlocks);
+            if (st != HM_ENGINE_OK) return st;
         }
     }
     return HM_ENGINE_OK;
@@ -672,6 +689,81 @@ static hm_engine_status_t pack_window(Engine &e, const ModelWeights::LayerW &L, 
         HM_OK)
         return HM_ENGINE_E_HIP;
     return HM_ENGINE_OK;
+}
+
+// Layer 20 CompOnly prologue: retains every YOCO global KV latent, index key,
+// DFly2 global KV row, and KV page write while skipping Q, window KV, MLA, O, and FFN.
+static hm_engine_status_t do_layer20_comp_prologue(Engine &e, const ModelWeights::LayerW &l,
+        unsigned base, const Run &run, const uint16_t *x_norm, unsigned original) {
+    auto ctx = ctx_of(e);
+    Run local_run = run;
+    local_run.row0 = 0;
+    auto st = project_compressor(e, l, x_norm, {&local_run, 1}, 1u);
+    if (st != HM_ENGINE_OK) return st;
+    if (hm_compress(ctx, e.comp_in, nullptr, bf_ptr(l.comp_norm),
+                    reinterpret_cast<hm_bf16 *>(e.comp_latent), run.count, 1, 1e-20f) != HM_OK)
+        return HM_ENGINE_E_HIP;
+    ops::fill_group_bounds(run.p0, 1u, run.count, e.group_last_dev, e.group_start_dev);
+    const auto prompt = prompt_projection(e, base);
+    const unsigned key_orig = prompt.original ? prompt.original : original;
+    st = linear_bf16_to_bf16(e, e.comp_latent, l.idx_wk, nullptr, run.count, e.comp_key, key_orig);
+    if (st != HM_ENGINE_OK) return st;
+    if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.comp_key), bf_ptr(l.idx_k_norm),
+                        reinterpret_cast<hm_bf16 *>(e.comp_key), run.count, kIndexDim, 1e-20f) != HM_OK)
+        return HM_ENGINE_E_HIP;
+    ops::rope_apply(e.comp_key, e.group_start_dev, run.count, kIndexDim, kRopeDim, kCandidateLayer, 0);
+    ops::rope_apply(e.comp_latent, e.group_start_dev, run.count, kKVDim, kRopeDim, kCandidateLayer, 0);
+    if (e.owner) {
+        st = cache_boundary(e, kCandidateLayer);
+        if (st != HM_ENGINE_OK) return st;
+    }
+    if (!e.pipe) {
+        st = ensure_pages(e, *e.slot_seq[run.seqslot], run.p0, run.count);
+        if (st != HM_ENGINE_OK) return st;
+    }
+    if (e.dfly_global_kv) ops::dfly_global_kv_store(e, run.seqslot, run.count, false);
+    const uint32_t src = uint32_t(source_enum(kCandidateLayer));
+    for (uint32_t g0 = 0; g0 < run.count; g0 += kSeqPageTableTmpRows) {
+        const uint32_t n = std::min<uint32_t>(kSeqPageTableTmpRows, run.count - g0);
+        ops::table_fill_rows(e.seq_page_table_tmp,
+                             e.page_table_dev + size_t(run.seqslot) * kPageTableStride,
+                             n, kPageTableStride, ops::used_pages(run.p0 + run.count));
+        hm_kv_pages pages{e.kv_pages, e.seq_page_table_tmp, uint32_t(kPageTableStride),
+                          e.kv_page_slot_count, src};
+        if (hm_kv_pack_pages(ctx, pages, e.group_last_dev + g0,
+                             reinterpret_cast<const hm_bf16 *>(e.comp_latent) + size_t(g0) * kKVDim,
+                             reinterpret_cast<const hm_bf16 *>(e.comp_key) + size_t(g0) * kIndexDim,
+                             n) != HM_OK)
+            return HM_ENGINE_E_HIP;
+    }
+    return HM_ENGINE_OK;
+}
+
+bool prepare_multi_attention_batch(Engine &e, std::span<const Run> runs, unsigned cr,
+                                   AttentionBatch &batch) {
+    batch = {};
+    if (runs.size() <= 1) return false;
+    std::bitset<kMaxSeqSlots> seen;
+    for (const auto &run : runs) {
+        if (unsigned(run.seqslot) >= kMaxSeqSlots || seen[run.seqslot]) return false;
+        seen.set(run.seqslot);
+        if (!batch.append(run, cr)) return false;
+    }
+    for (size_t i = 0; i < runs.size(); ++i) {
+        auto &a = batch.entries[i];
+        const auto *seq = e.slot_seq[a.slot];
+        if (!seq) return false;
+        a.capture_count = 0;
+        for (auto [end, id] : seq->captures) {
+            if (end <= a.pos || end > a.pos + a.count) continue;
+            if (a.capture_count >= kPrefixTargets) return false;
+            a.capture_end[a.capture_count] = end;
+            a.capture_prefix[a.capture_count] =
+                e.prefix_storage ? e.prefix_data(id) : reinterpret_cast<uint8_t *>(uintptr_t(id + 1u));
+            ++a.capture_count;
+        }
+    }
+    return true;
 }
 
 // These rows supply only window keys for the first live query. The previous
@@ -796,14 +888,11 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
     if (multi) {
         std::bitset<kMaxSeqSlots> seen;
         for (const auto &run : runs) {
-            if (unsigned(run.seqslot) >= kMaxSeqSlots) return HM_ENGINE_E_PROTOCOL;
-            if (seen[run.seqslot]) return HM_ENGINE_E_PROTOCOL;
+            if (unsigned(run.seqslot) >= kMaxSeqSlots || seen[run.seqslot])
+                return HM_ENGINE_E_PROTOCOL;
             seen.set(run.seqslot);
-            if (e.slot_seq[run.seqslot]->captures.size > 1 || !batch.append(run,cr)) {
-                multi = false;
-                break;
-            }
         }
+        multi = prepare_multi_attention_batch(e, runs, cr, batch);
     }
     // A single descriptor layout is stable until the next index refresh.
     // Other runs, partial batches and changing YOCO spans invalidate it.
@@ -823,11 +912,6 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
             auto &a = batch.entries[&run-runs.data()];
             auto &seq = *e.slot_seq[a.slot];
             a.save = e.plan.spec_verify && !e.plan.slots[run.slot_index].kind && a.count > 1;
-            for (auto [end,id] : seq.captures) {
-                if (end <= a.pos || end > a.pos+a.count) continue;
-                a.prefix = e.prefix_data(id);
-                a.prefix_end = end;
-            }
             if (kv_src) {
                 st = ensure_pages(e,seq,a.pos,a.count);
                 if (st != HM_ENGINE_OK) return st;
@@ -1395,7 +1479,7 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
     const auto spans = yoco.spans(layer,batch.start,batch.count);
     for (const auto &part : spans) {
         e.last_span = &part+1 == spans.end();
-        if (part.kv_only && ffn) continue;
+        if (!part.full() && ffn) continue;
         const unsigned base = part.first, n = part.count;
         std::span<const Run> runs(batch.storage.data(),batch.used);
         Run slice{};
@@ -1417,9 +1501,24 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
             return ops::hc_pre_rmsnorm(cur,pre,ffn || layer ? 24 : 4,
                                        bf_ptr(ffn ? L.ffn_norm : L.attn_norm),n,x);
         };
-        if (part.kv_only) {
+        if (part.comp_only()) {
             auto st = normalize();
             if (st != HM_ENGINE_OK) return st;
+            st = do_layer20_comp_prologue(e, L, base, runs.front(), x, source.original);
+            if (st != HM_ENGINE_OK) return st;
+            continue;
+        }
+        // Layers 37-39 feed MTP taps across the full 128-row window, including KvOnly prologue rows.
+        if (!ffn && !w.dfly && layer >= 37)
+            ops::hc_mean(cur,n,e.main_hidden+size_t(base)*kMtpLayers*kHidden,
+                         unsigned(layer-37)*kHidden,kMtpLayers*kHidden);
+        if (part.kv_only()) {
+            auto st = normalize();
+            if (st != HM_ENGINE_OK) return st;
+            if (layer == kCandidateLayer) {
+                st = do_layer20_comp_prologue(e, L, base, runs.front(), x, source.original);
+                if (st != HM_ENGINE_OK) return st;
+            }
             st = do_late_kv_prologue(e,L,layer,base,runs.front(),x,source.original);
             if (st != HM_ENGINE_OK) return st;
             continue;
@@ -1427,9 +1526,6 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
         const uint16_t *result = nullptr;
         auto **direct = &result;
         auto launch = [&](OutputReduction *reserved) -> hm_engine_status_t {
-            if (!ffn && !w.dfly && layer >= 37)
-                ops::hc_mean(cur,n,e.main_hidden+size_t(base)*kMtpLayers*kHidden,
-                             unsigned(layer-37)*kHidden,kMtpLayers*kHidden);
             auto &fn = ffn ? L.hc_ffn_fn : L.hc_attn_fn;
             const bool fuse_hc_8blk = ops::can_fuse_hc_m1_8blk(e, fn, n, source.original);
             const bool fuse_hc_sink = e.tier1_fusions && fn.replicated && fn.rows == 24u &&
@@ -1701,7 +1797,8 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
     return drain_reduction(e);
 }
 
-hm_engine_status_t save_predecessor(Engine &e, SeqState &s, uint32_t first, uint32_t count) {
+hm_engine_status_t save_predecessor(Engine &e, SeqState &s, uint32_t first, uint32_t count,
+                                    bool copy_tail) {
     auto stream = static_cast<hipStream_t>(e.stream);
     const uint32_t row = first + count - 1;
     for (unsigned stage = 0; stage < 3; ++stage) {
@@ -1726,6 +1823,7 @@ hm_engine_status_t save_predecessor(Engine &e, SeqState &s, uint32_t first, uint
         }
         scatter(count,count-cut);
     }
+    if (!copy_tail) return HM_ENGINE_OK;
     if (e.plan.spec_verify) {
         for (uint32_t i = 0; i < 3; ++i) {
             const auto *picks = e.dfly_topk_save + (i*kSpecCompMaxRows + row)*kIndexTopK;
@@ -2430,11 +2528,33 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         if (e.w.dfly) {
             for (const auto &run : runs) {
                 if (plan.spec_verify && !plan.slots[run.slot_index].kind) continue;
-                for (auto frame : yoco.spans(kLayers-1,run.row0,run.count)) {
-                    if (frame.kv_only) continue;
-                    auto pst = save_predecessor(e,*e.slot_seq[run.seqslot],frame.first,frame.count);
-                    if (pst != HM_ENGINE_OK) return pst;
+                // Merge adjacent KvOnly + Full spans at layer 39 so DFly2 scatters
+                // the full 128-row window and copies x_norm only when ending on a Full row.
+                const auto l39 = yoco.spans(kLayers - 1, run.row0, run.count);
+                unsigned cur_first = 0, cur_end = 0;
+                bool has_cur = false, cur_ends_full = false;
+                auto flush_dfly = [&]() -> hm_engine_status_t {
+                    if (!has_cur) return HM_ENGINE_OK;
+                    has_cur = false;
+                    return save_predecessor(e, *e.slot_seq[run.seqslot], cur_first,
+                                            cur_end - cur_first, cur_ends_full);
+                };
+                for (auto frame : l39) {
+                    if (frame.comp_only()) continue;
+                    if (has_cur && frame.first == cur_end) {
+                        cur_end = frame.first + frame.count;
+                        cur_ends_full = frame.full();
+                    } else {
+                        auto pst = flush_dfly();
+                        if (pst != HM_ENGINE_OK) return pst;
+                        cur_first = frame.first;
+                        cur_end = frame.first + frame.count;
+                        cur_ends_full = frame.full();
+                        has_cur = true;
+                    }
                 }
+                auto pst = flush_dfly();
+                if (pst != HM_ENGINE_OK) return pst;
             }
         }
         if (!plan.spec_verify && (spec_any || cache_prefill) && rows > 0) {
@@ -2463,7 +2583,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                 for (auto [end,id] : seq.captures) {
                     if (yoco.active()) {
                         auto live = yoco.spans(kLayers-1,end-run.p0-1,1);
-                        if (live.size() != 1 || live.begin()->kv_only) return HM_ENGINE_E_PROTOCOL;
+                        if (live.size() != 1 || !live.begin()->full()) return HM_ENGINE_E_PROTOCOL;
                     }
                     auto pst = capture_prefix(e, seq, id, run.row0 + end-run.p0-1);
                     if (pst != HM_ENGINE_OK) return pst;

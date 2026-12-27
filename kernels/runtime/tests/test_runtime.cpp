@@ -2882,9 +2882,9 @@ static void test_prefill_checkpoints() {
                                 value = kv;
                                 live[layer] = next[layer] == pos ? live[layer]+1 : 1;
                                 next[layer] = pos+1;
-                                if (span.kv_only) continue;
-                                CHECK(live[layer] >= std::min(unsigned(kWindow),pos+1));
                                 if (layer >= 37) taps[r] = taps[r]*3u+h[r];
+                                if (!span.full()) continue;
+                                CHECK(live[layer] >= std::min(unsigned(kWindow),pos+1));
                                 h[r] = h[r]*65537u+sum[layer];
                                 if (endpoint(pos+1)) {
                                     auto &out = checkpoints[layer];
@@ -5347,27 +5347,35 @@ static void test_spin_sync() {
 // as late attention. Bitwise parity here checks the schedule independently
 // of device numerics. Dead rows stay poisoned, including across chunk edges.
 static void test_yoco() {
-    struct Case { unsigned end, first, prologue, seed_blocks; };
-    for (auto [end,first,prologue,seeds] : {Case{3975,1536,1409,3},Case{4096,1664,1537,2},
-             Case{8192,5760,5633,2},Case{65536,63104,62977,2},Case{69650,67200,67073,3}}) {
-        CHECK(YocoPlan::begin(21,end) == first && YocoPlan::begin(21,end)-127 == prologue);
-        CHECK(YocoPlan::begin(39,end) == end/128*128-128);
-        for (unsigned resume : {0u,end/128*128-128}) {
-            const unsigned prefix = end/128*128;
+    // Exact tighter Pod 1 YOCO causal cone: Q_l(x) = [max(0, x - 1 - (39 - l)*127), x),
+    // extended through layer 20 (CompOnly retains all global YOCO KV + index keys).
+    CHECK(YocoPlan::begin(20, 3840) == 1426u);
+    CHECK(YocoPlan::begin(20, 4096) == 1682u);
+    CHECK(YocoPlan::begin(20, 8192) == 5778u);
+    CHECK(YocoPlan::begin(20, 69632) == 67218u);
+
+    struct Case { unsigned end, seed_blocks; };
+    for (auto [end, seeds] : {Case{3975, 3}, Case{4096, 2}, Case{8192, 2},
+                              Case{65536, 2}, Case{69650, 3}}) {
+        const unsigned prefix = end / 128 * 128;
+        const unsigned first21 = YocoPlan::begin(21, prefix);
+        const unsigned prologue21 = first21 - 127;
+        CHECK(YocoPlan::begin(39, end) == end - 1u);
+        for (unsigned resume : {0u, end / 128 * 128 - 128}) {
             struct Trace {
-                std::vector<uint32_t> checkpoints, logits, tokens;
-                unsigned seed_blocks = 0, skipped = 0;
+                std::vector<uint32_t> yoco_kv, checkpoints, logits, tokens;
+                unsigned seed_blocks = 0, skipped_l21 = 0, comp_only_l20 = 0;
             };
             auto run = [&](bool enabled) {
                 Trace t;
                 Engine e;
                 e.yoco_skip = enabled;
-                std::array<std::array<uint32_t,kWindow>,kLayers> ring{};
-                std::array<uint32_t,kWindow> draft{};
-                std::array<uint32_t,kLayers> sum{};
+                std::array<std::array<uint32_t, kWindow>, kLayers> ring{};
+                std::array<uint32_t, kWindow> draft{};
+                std::array<uint32_t, kLayers> sum{};
                 for (unsigned start = 0; start < end;) {
                     unsigned limit = resume && start < resume ? resume : end;
-                    unsigned stop = std::min(start+4096,limit), n = stop-start;
+                    unsigned stop = std::min(start + 4096, limit), n = stop - start;
                     auto &p = e.plan;
                     p.clear();
                     p.slots.resize(1);
@@ -5376,42 +5384,52 @@ static void test_yoco() {
                     s.total_prompt_tokens = end;
                     s.late_flags = 1;
                     for (unsigned i = start; i < stop; ++i)
-                        p.rows.push_back({5,i,23,0,0,UINT32_MAX,unsigned(i+1 == end ? 3 : 1)});
-                    YocoPlan y(p,start,prefix > start ? prefix : 0,enabled && start >= resume);
+                        p.rows.push_back({5, i, 23, 0, 0, UINT32_MAX, unsigned(i + 1 == end ? 3 : 1)});
+                    YocoPlan y(p, start, prefix > start ? prefix : 0, enabled && start >= resume);
                     std::vector<uint32_t> h(n), next(n), taps(n);
-                    for (unsigned i = 0; i < n; ++i) h[i] = (start+i)*197u+17;
-                    bool late = false;
-                    for (int layer = 21; layer < kLayers; ++layer) {
-                        std::fill(next.begin(),next.end(),0xdeadbeefu);
-                        auto spans = y.spans(layer,0,n);
+                    for (unsigned i = 0; i < n; ++i) h[i] = (start + i) * 197u + 17;
+                    bool late21 = false;
+                    for (int layer = kCandidateLayer; layer < kLayers; ++layer) {
+                        std::fill(next.begin(), next.end(), 0xdeadbeefu);
+                        auto spans = y.spans(layer, 0, n);
                         for (auto span : spans) {
-                            late = true;
-                            for (unsigned r = span.first; r < span.first+span.count; ++r) {
-                                unsigned q = start+r, col = q%kWindow;
-                                uint32_t kv = h[r]*33u+unsigned(layer);
-                                sum[layer] += kv-ring[layer][col];
+                            if (layer > kCandidateLayer) late21 = true;
+                            for (unsigned r = span.first; r < span.first + span.count; ++r) {
+                                unsigned q = start + r, col = q % kWindow;
+                                if (layer == kCandidateLayer) {
+                                    // Every row at layer 20 produces exact YOCO global KV regardless of span kind.
+                                    t.yoco_kv.push_back(h[r] * 17u + q);
+                                    if (span.comp_only()) {
+                                        ++t.comp_only_l20;
+                                        continue;
+                                    }
+                                }
+                                // Layers 37-39 record MTP taps on both KvOnly and Full rows.
+                                if (layer >= 37) taps[r] = taps[r] * 3u + h[r];
+                                uint32_t kv = h[r] * 33u + unsigned(layer);
+                                sum[layer] += kv - ring[layer][col];
                                 ring[layer][col] = kv;
-                                if (span.kv_only) continue;
-                                next[r] = h[r]*65537u + sum[layer];
-                                if (layer >= 37) taps[r] = taps[r]*3u+h[r];
-                                if (q+1 == prefix || q+1 == end)
-                                    t.checkpoints.insert(t.checkpoints.end(),ring[layer].begin(),ring[layer].end());
+                                if (q + 1 == prefix || q + 1 == end)
+                                    t.checkpoints.insert(t.checkpoints.end(),
+                                                         ring[layer].begin(), ring[layer].end());
+                                if (!span.full()) continue;
+                                next[r] = h[r] * 65537u + sum[layer];
                             }
                         }
                         h.swap(next);
                     }
-                    if (enabled && start >= resume) CHECK(late == (stop > prologue));
-                    if (!late) ++t.skipped;
+                    if (enabled && start >= resume) CHECK(late21 == (stop > prologue21));
+                    if (!late21) ++t.skipped_l21;
                     for (auto span : y.seeds(n)) {
-                        CHECK(span.first%64 == 0 && span.first+span.count <= n);
-                        if (start >= resume) t.seed_blocks += (span.count+63)/64;
-                        for (unsigned i = span.first; i < span.first+span.count; ++i) {
-                            unsigned q = start+i;
-                            draft[q%128] = taps[i];
-                            if (q+1 == prefix || q+1 == end) {
-                                t.checkpoints.insert(t.checkpoints.end(),draft.begin(),draft.end());
+                        CHECK(span.first % 64 == 0 && span.first + span.count <= n);
+                        if (start >= resume) t.seed_blocks += (span.count + 63) / 64;
+                        for (unsigned i = span.first; i < span.first + span.count; ++i) {
+                            unsigned q = start + i;
+                            draft[q % 128] = taps[i];
+                            if (q + 1 == prefix || q + 1 == end) {
+                                t.checkpoints.insert(t.checkpoints.end(), draft.begin(), draft.end());
                                 t.logits.push_back(h[i]);
-                                t.tokens.push_back(h[i]%kVocab);
+                                t.tokens.push_back(h[i] % kVocab);
                             }
                         }
                     }
@@ -5420,11 +5438,13 @@ static void test_yoco() {
                 return t;
             };
             auto full = run(false), sparse = run(true);
+            CHECK(full.yoco_kv == sparse.yoco_kv);
             CHECK(full.logits == sparse.logits && full.tokens == sparse.tokens);
             CHECK(full.checkpoints == sparse.checkpoints);
             if (!resume) {
                 CHECK(sparse.seed_blocks == seeds);
-                CHECK(sparse.skipped == prologue/4096);
+                CHECK(sparse.skipped_l21 == prologue21 / 4096);
+                CHECK(sparse.comp_only_l20 == YocoPlan::begin(20, prefix) - 127u);
             }
         }
     }
@@ -5464,6 +5484,167 @@ static void test_yoco() {
                 CHECK(padded == unsigned(!live));
             }
         }
+    }
+}
+
+static void test_multi_cut_attention_and_index_sharding() {
+    // 1. Multi-cut attention: captures.size in [2, kPrefixTargets] stays in multi-run batched attention.
+    {
+        Engine e;
+        e.slot_seq.resize(4, nullptr);
+        SeqState s0, s1;
+        s0.slot = 0;
+        s1.slot = 1;
+        e.slot_seq[0] = &s0;
+        e.slot_seq[1] = &s1;
+        // Populate 8 prefix cuts on s0 inside [0, 1024) and 2 cuts on s1 inside [0, 256).
+        for (unsigned c = 0; c < kPrefixTargets; ++c)
+            s0.captures.entries[c] = {(c + 1u) * 128u, c + 10u};
+        s0.captures.size = kPrefixTargets;
+        s1.captures.entries[0] = {128u, 30u};
+        s1.captures.entries[1] = {256u, 31u};
+        s1.captures.size = 2;
+        Run runs[2] = {{0, 0, 1024, 0, 0}, {1, 1024, 256, 0, 1}};
+        AttentionBatch batch{};
+        CHECK(prepare_multi_attention_batch(e, runs, 2u, batch));
+        CHECK(batch.size == 2u && batch.rows == 1280u);
+        CHECK(batch.entries[0].capture_count == kPrefixTargets);
+        for (unsigned c = 0; c < kPrefixTargets; ++c)
+            CHECK(batch.entries[0].capture_end[c] == (c + 1u) * 128u &&
+                  batch.entries[0].capture_prefix[c] != nullptr);
+        CHECK(batch.entries[1].capture_count == 2u &&
+              batch.entries[1].capture_end[0] == 128u &&
+              batch.entries[1].capture_end[1] == 256u);
+        // Fused M=1 multi-kv-window shortcut must still disable whenever capture_count > 0.
+        AttentionBatch m1{};
+        s0.captures.entries[0] = {128u, 10u};
+        s0.captures.size = 1;
+        s1.captures.size = 0;
+        Run m1_runs[2] = {{0, 0, 1, 127, 0}, {1, 1, 1, 64, 1}};
+        CHECK(prepare_multi_attention_batch(e, m1_runs, 0u, m1));
+        CHECK(!ops::can_fuse_multi_kv_window(m1, 0u, false));
+        s0.captures.size = 0;
+        CHECK(prepare_multi_attention_batch(e, m1_runs, 0u, m1));
+        CHECK(ops::can_fuse_multi_kv_window(m1, 0u, false));
+    }
+
+    // 2. Pod 5 index_owner() sharding: exact rank rotation, contiguous partition, and 0-ULP parity.
+    {
+        const int idx_layers[8] = {2, 8, 14, 20, 24, 28, 32, 36};
+        const uint32_t expected_owner[8] = {0, 1, 2, 0, 1, 2, 0, 1};
+        for (int i = 0; i < 8; ++i)
+            CHECK(index_owner_rank(idx_layers[i]) == expected_owner[i]);
+
+        // Verify partition invariants across count = 1, 2, 3, 7, 64, 4096 and min_rows = 0, 1, 3.
+        for (int layer : idx_layers) {
+            CHECK(!plan_index_shards(layer, 64, 0).sharded);
+            CHECK(!plan_index_shards(layer, 2, 3).sharded);
+            for (uint32_t cnt : {1u, 2u, 3u, 7u, 64u, 4096u}) {
+                auto p = plan_index_shards(layer, cnt, 1u);
+                CHECK(p.sharded && p.total() == cnt);
+                CHECK(p.start[0] == 0u && p.start[1] == p.count[0] &&
+                      p.start[2] == p.count[0] + p.count[1]);
+                for (uint32_t r = 0; r < 3u; ++r)
+                    CHECK(p.count[r] >= cnt / 3u && p.count[r] <= cnt / 3u + 1u);
+                if (cnt % 3u == 1u) CHECK(p.count[p.owner_rank] == cnt / 3u + 1u);
+            }
+        }
+
+        // Exact 0-ULP parity test: sharded 3-rank indexer + multi-chunk allgather vs unsharded reference.
+        auto score_row = [](int layer, uint32_t row, uint32_t *topk_out, uint32_t *cand_out) {
+            // Deterministic per-row scores (independent of batch size m, matching index.hip).
+            constexpr uint32_t kKeys = 640u;
+            std::vector<std::pair<float, uint32_t>> sc(kKeys);
+            for (uint32_t k = 0; k < kKeys; ++k) {
+                uint64_t h = (uint64_t(layer + 1) * 0x9e3779b97f4a7c15ULL) ^
+                             (uint64_t(row + 1) * 0xbf58476d1ce4e5b9ULL) ^
+                             (uint64_t(k + 1) * 0x94d049bb133111ebULL);
+                h ^= h >> 31;
+                float val = float(int32_t(h & 0xFFFFu) - 32768) * 0.015625f;
+                sc[k] = {val, k};
+            }
+            std::stable_sort(sc.begin(), sc.end(), [](const auto &a, const auto &b) {
+                return a.first != b.first ? a.first > b.first : a.second < b.second;
+            });
+            for (uint32_t i = 0; i < kIndexTopK; ++i) topk_out[i] = sc[i].second;
+            if (cand_out) {
+                for (uint32_t i = 0; i < kCandidateBlocks; ++i)
+                    cand_out[i] = sc[i % kKeys].second ^ (uint32_t(i / kKeys) << 16);
+            }
+        };
+
+        for (int layer : {2, 14, 20, 36}) {
+            const bool is_l20 = (layer == kCandidateLayer);
+            for (uint32_t count : {3u, 7u, 64u, is_l20 ? 1600u : 128u}) {
+                // Unsharded reference.
+                std::vector<uint32_t> ref_topk(size_t(count) * kIndexTopK, 0u);
+                std::vector<uint32_t> ref_cand(is_l20 ? size_t(count) * kCandidateBlocks : 0u, 0u);
+                for (uint32_t r = 0; r < count; ++r)
+                    score_row(layer, r, ref_topk.data() + size_t(r) * kIndexTopK,
+                              is_l20 ? ref_cand.data() + size_t(r) * kCandidateBlocks : nullptr);
+
+                // Sharded 3-rank compute + exact chunked allgather simulation matching allgather_index_rows.
+                auto plan = plan_index_shards(layer, count, 3u);
+                CHECK(plan.sharded);
+                std::vector<uint32_t> rank_topk[3];
+                std::vector<uint32_t> rank_cand[3];
+                for (uint32_t rk = 0; rk < 3u; ++rk) {
+                    rank_topk[rk].assign(size_t(count) * kIndexTopK, 0xDEADBEEFu);
+                    if (is_l20) rank_cand[rk].assign(size_t(count) * kCandidateBlocks, 0xDEADBEEFu);
+                    for (uint32_t i = 0; i < plan.count[rk]; ++i) {
+                        const uint32_t row = plan.start[rk] + i;
+                        score_row(layer, row, rank_topk[rk].data() + size_t(row) * kIndexTopK,
+                                  is_l20 ? rank_cand[rk].data() + size_t(row) * kCandidateBlocks
+                                         : nullptr);
+                    }
+                }
+                auto sim_gather = [&](std::vector<uint32_t> bufs[3], uint32_t row_elems) {
+                    const size_t row_bytes = size_t(row_elems) * sizeof(uint32_t);
+                    const uint32_t chunk_rows = uint32_t(kGatherBytes / row_bytes);
+                    CHECK(chunk_rows > 0u);
+                    unsigned chunks = 0;
+                    for (uint32_t c0 = 0; c0 < count; c0 += chunk_rows) {
+                        ++chunks;
+                        const uint32_t c1 = std::min(count, c0 + chunk_rows);
+                        std::vector<uint8_t> wire(size_t(c1 - c0) * row_bytes, 0);
+                        size_t cursor = 0;
+                        for (uint32_t rk = 0; rk < 3u; ++rk) {
+                            const uint32_t r0 = std::max(c0, plan.start[rk]);
+                            const uint32_t r1 = std::min(c1, plan.start[rk] + plan.count[rk]);
+                            const uint32_t cnt = r1 > r0 ? (r1 - r0) : 0u;
+                            if (cnt > 0u) {
+                                std::memcpy(wire.data() + cursor,
+                                            bufs[rk].data() + size_t(r0) * row_elems,
+                                            size_t(cnt) * row_bytes);
+                                cursor += size_t(cnt) * row_bytes;
+                            }
+                        }
+                        CHECK(cursor == wire.size());
+                        for (uint32_t rk = 0; rk < 3u; ++rk)
+                            std::memcpy(bufs[rk].data() + size_t(c0) * row_elems, wire.data(),
+                                        wire.size());
+                    }
+                    return chunks;
+                };
+                const unsigned tk_chunks = sim_gather(rank_topk, kIndexTopK);
+                CHECK(tk_chunks == 1u);
+                for (uint32_t rk = 0; rk < 3u; ++rk) CHECK(rank_topk[rk] == ref_topk);
+                if (is_l20) {
+                    const unsigned cd_chunks = sim_gather(rank_cand, kCandidateBlocks);
+                    if (count == 1600u) CHECK(cd_chunks == 2u); // exercises multi-chunk > kGatherBytes path!
+                    for (uint32_t rk = 0; rk < 3u; ++rk) CHECK(rank_cand[rk] == ref_cand);
+                }
+            }
+        }
+
+        // Verify HALOMESH_INDEX_SHARD_MIN_ROWS parsing.
+        Engine oe;
+        CHECK(oe.index_shard_min_rows == 3u);
+        CHECK(setenv("HALOMESH_INDEX_SHARD_MIN_ROWS", "0", 1) == 0 &&
+              runtime_options(oe) && oe.index_shard_min_rows == 0u);
+        CHECK(setenv("HALOMESH_INDEX_SHARD_MIN_ROWS", "16", 1) == 0 &&
+              runtime_options(oe) && oe.index_shard_min_rows == 16u);
+        CHECK(unsetenv("HALOMESH_INDEX_SHARD_MIN_ROWS") == 0);
     }
 }
 
@@ -6049,13 +6230,15 @@ static void test_prefix_boundaries() {
     CHECK(decoded.prefix_pins == p.prefix_pins);
     PrefixCuts all{256,512,2048,5888,8192,12032,24832};
     YocoPlan y(p,0,req.target,true,all);
-    for (unsigned l = 21; l < 40; ++l) {
+    for (unsigned l = kCandidateLayer; l < kLayers; ++l) {
         std::vector<bool> live(25000);
         for (auto span : y.spans(l,0,25000))
-            if (!span.kv_only) std::fill_n(live.begin()+span.first,span.count,true);
+            if (span.full()) std::fill_n(live.begin()+span.first,span.count,true);
+        const unsigned dist = 1u + (kLayers - 1u - l) * (kWindow - 1u);
         for (unsigned row = 0; row < live.size(); ++row) {
-            bool required = row >= 24960-(40-l)*128;
-            for (auto end : all) required |= row < end && row+(40-l)*128 >= end;
+            bool required = row >= 25000u - dist;
+            if (req.target > 0) required |= row < req.target && row + dist >= req.target;
+            for (auto end : all) required |= row < end && row + dist >= end;
             CHECK(live[row] == required);
         }
     }
@@ -6439,9 +6622,9 @@ static void test_tier1_fusions() {
         CHECK(ops::can_fuse_multi_kv_window(b, 0u, false));
         CHECK(!ops::can_fuse_multi_kv_window(b, 2u, false));
         CHECK(ops::can_fuse_multi_kv_window(b, 2u, true));
-        b.entries[3].prefix = reinterpret_cast<uint8_t *>(0x1000);
+        b.entries[3].capture_count = 1u;
         CHECK(!ops::can_fuse_multi_kv_window(b, 2u, true));
-        b.entries[3].prefix = nullptr;
+        b.entries[3].capture_count = 0u;
         b.entries[2].count = 2u;
         CHECK(!ops::can_fuse_multi_kv_window(b, 0u, false));
 
@@ -7383,6 +7566,7 @@ int main(int argc, char **argv) {
     test_engram_pipeline();
     test_spin_sync();
     test_yoco();
+    test_multi_cut_attention_and_index_sharding();
     test_raw_gather();
     test_pipe_turns();
     test_compute_lane();

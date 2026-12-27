@@ -1153,12 +1153,17 @@ __global__ void k_compress_multi(const AttentionBatch *batch, const float *kv, c
             if (!isfinite(g0) || !isfinite(g1)) hm::reject(err);
             v[i] = expand(bf16(hm::pool(x0,x1,g0,g1)));
             ss += v[i]*v[i];
-            if (a.prefix && pos+1 == a.prefix_end) {
-                auto *out = reinterpret_cast<float *>(a.prefix+kSpecSnapWinBytes)+compressor*4*kKVDim;
-                out[d] = x0;
-                out[kKVDim+d] = x1;
-                out[2*kKVDim+d] = g0;
-                out[3*kKVDim+d] = g1;
+            if (a.capture_count) {
+                for (unsigned ci = 0; ci < a.capture_count; ++ci) {
+                    if (pos + 1 == a.capture_end[ci]) {
+                        auto *out = reinterpret_cast<float *>(a.capture_prefix[ci] + kSpecSnapWinBytes) +
+                                    compressor * 4 * kKVDim;
+                        out[d] = x0;
+                        out[kKVDim + d] = x1;
+                        out[2 * kKVDim + d] = g0;
+                        out[3 * kKVDim + d] = g1;
+                    }
+                }
             }
         }
         if (!j) {
@@ -1212,15 +1217,22 @@ __global__ void k_multi_picks(const AttentionBatch *batch, unsigned stage, const
                               int32_t *saved, int32_t *previous) {
     unsigned r = blockIdx.x;
     const auto &a = find_run<false>(*batch,r);
-    bool end = r+1 == a.row+a.count, capture = a.prefix && a.pos+r+1-a.row == a.prefix_end;
+    bool end = r+1 == a.row+a.count;
+    bool capture = false;
+    for (unsigned ci = 0; ci < a.capture_count; ++ci)
+        if (a.pos + r + 1 - a.row == a.capture_end[ci]) { capture = true; break; }
     if (!saved && !end && !capture) return;
     for (unsigned j = threadIdx.x; j < kIndexTopK; j += blockDim.x) {
         int pick = int(topk[r*kIndexTopK+j]);
         if (saved) saved[r*kIndexTopK+j] = pick;
         else if (end) previous[(a.slot*3+stage)*kIndexTopK+j] = pick;
         if (capture) {
-            auto *dst = reinterpret_cast<int32_t *>(a.prefix+kPrefixDraftOffset+kHidden*2);
-            dst[stage*kIndexTopK+j] = pick;
+            for (unsigned ci = 0; ci < a.capture_count; ++ci) {
+                if (a.pos + r + 1 - a.row == a.capture_end[ci]) {
+                    auto *dst = reinterpret_cast<int32_t *>(a.capture_prefix[ci]+kPrefixDraftOffset+kHidden*2);
+                    dst[stage*kIndexTopK+j] = pick;
+                }
+            }
         }
     }
 }
@@ -1266,9 +1278,14 @@ __global__ void k_multi_kv(const AttentionBatch *desc, const uint8_t *ring, cons
         reinterpret_cast<unsigned *>(dst)[t] = pos < kWindow ? 0 :
             reinterpret_cast<const unsigned *>(old)[t];
     }
-    if (a.prefix && pos < a.prefix_end && pos+kWindow >= a.prefix_end && t < kWindowBytes/4) {
-        auto *dst = a.prefix+(layer*kWindow+pos%kWindow)*kWindowBytes;
-        reinterpret_cast<unsigned *>(dst)[t] = reinterpret_cast<const unsigned *>(src)[t];
+    if (a.capture_count && t < kWindowBytes / 4) {
+        for (unsigned ci = 0; ci < a.capture_count; ++ci) {
+            const unsigned cend = a.capture_end[ci];
+            if (pos < cend && pos + kWindow >= cend) {
+                auto *dst = a.capture_prefix[ci] + (layer * kWindow + pos % kWindow) * kWindowBytes;
+                reinterpret_cast<unsigned *>(dst)[t] = reinterpret_cast<const unsigned *>(src)[t];
+            }
+        }
     }
 }
 

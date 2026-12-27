@@ -286,6 +286,41 @@ inline int index_owner(int layer) {
     if (layer < 36) return 32;
     return 36;
 }
+inline uint32_t index_owner_rank(int layer) {
+    switch (index_owner(layer)) {
+        case 2:  return 0u;
+        case 8:  return 1u;
+        case 14: return 2u;
+        case 20: return 0u;
+        case 24: return 1u;
+        case 28: return 2u;
+        case 32: return 0u;
+        default: return 1u;
+    }
+}
+struct IndexShardPlan {
+    bool sharded = false;
+    uint32_t owner_rank = 0;
+    uint32_t start[3] = {0, 0, 0};
+    uint32_t count[3] = {0, 0, 0};
+    uint32_t total() const { return count[0] + count[1] + count[2]; }
+};
+inline IndexShardPlan plan_index_shards(int layer, uint32_t total_rows, uint32_t min_rows) {
+    IndexShardPlan p{};
+    p.owner_rank = index_owner_rank(layer);
+    if (!total_rows || !min_rows || total_rows < min_rows) return p;
+    p.sharded = true;
+    const uint32_t base = total_rows / 3u;
+    const uint32_t rem = total_rows % 3u;
+    uint32_t cursor = 0;
+    for (uint32_t r = 0; r < 3u; ++r) {
+        const uint32_t dist = (r + 3u - p.owner_rank) % 3u;
+        p.count[r] = base + (dist < rem ? 1u : 0u);
+        p.start[r] = cursor;
+        cursor += p.count[r];
+    }
+    return p;
+}
 inline int kv_owner(int layer) {
     if (layer < 8) return 2;
     if (layer < 14) return 8;
@@ -1378,6 +1413,7 @@ struct Engine {
     RhoTelemetry rho_stats{};
     uint32_t shortlist = 4096, grouped_min = 65;
     uint32_t pingpong_min = 256;
+    uint32_t index_shard_min_rows = 3;
     bool yoco_skip = true, pair_qkv = true, ffn_graph = false, tier1_fusions = false;
     bool hc_m1_8blk = false;
     bool pingpong = true, rdma_zero_copy = true;
@@ -1575,21 +1611,27 @@ inline bool split_prefill(const Engine &e, unsigned rows) {
 // Endpoints are exclusive absolute sequence positions. Returned spans are
 // local to the step, including on prefix hits and the second microbatch.
 struct YocoPlan {
-    struct Span { unsigned first, count; bool kv_only; };
+    enum class SpanKind : uint8_t { Full = 0, KvOnly = 1, CompOnly = 2 };
+    struct Span {
+        unsigned first, count;
+        SpanKind kind = SpanKind::Full;
+        bool kv_only() const { return kind == SpanKind::KvOnly; }
+        bool comp_only() const { return kind == SpanKind::CompOnly; }
+        bool full() const { return kind == SpanKind::Full; }
+    };
     struct Spans {
-        Span parts[2*(kPrefixTargets+2)]{};
+        Span parts[3 * (kPrefixTargets + 2)]{};
         unsigned used = 0;
         const Span *begin() const { return parts; }
-        const Span *end() const { return parts+used; }
+        const Span *end() const { return parts + used; }
         unsigned size() const { return used; }
-        void add(unsigned first, unsigned stop, bool kv_only);
+        void add(unsigned first, unsigned stop, SpanKind kind = SpanKind::Full);
     };
     YocoPlan(const StepPlan &plan, unsigned start, unsigned prefix, bool enabled, const PrefixCuts &cuts = {});
     bool active() const { return size != 0; }
     static constexpr unsigned begin(unsigned layer, unsigned end) {
-        unsigned distance = (kLayers-layer)*kWindow;
-        unsigned page = end/kWindow*kWindow;
-        return page > distance ? page-distance : 0;
+        const unsigned dist = 1u + (kLayers - 1u - layer) * (kWindow - 1u);
+        return end > dist ? end - dist : 0u;
     }
     Spans spans(unsigned layer, unsigned base, unsigned count) const;
     Spans seeds(unsigned rows) const;
@@ -1644,10 +1686,12 @@ struct Run {
 struct AttentionBatch {
     struct Entry {
         unsigned row, count, pos, slot, offset, start, span, groups;
-        unsigned prefix_end, first_group;
+        unsigned first_group;
         bool save, selected, dense;
         unsigned window_offset;
-        uint8_t *prefix;
+        unsigned capture_count;
+        unsigned capture_end[kPrefixTargets];
+        uint8_t *capture_prefix[kPrefixTargets];
     } entries[HM_STEP_MAX_SLOTS];
     unsigned size = 0, keys = 0, width = 0, rows = 0, completed = 0, max_groups = 0, windows = 0;
     unsigned reserved = 0;
@@ -1675,8 +1719,22 @@ struct AttentionBatch {
         reserved += needed;
         bool dense = selected && groups < limit*r.count;
         if (dense) needed = end-start+groups;
-        entries[size++] = {r.row0,r.count,r.p0,unsigned(r.seqslot),keys,start,end-start,limit,
-                           0,completed,false,selected && !dense,dense,windows,nullptr};
+        Entry e{};
+        e.row = r.row0;
+        e.count = r.count;
+        e.pos = r.p0;
+        e.slot = unsigned(r.seqslot);
+        e.offset = keys;
+        e.start = start;
+        e.span = end - start;
+        e.groups = limit;
+        e.first_group = completed;
+        e.save = false;
+        e.selected = selected && !dense;
+        e.dense = dense;
+        e.window_offset = windows;
+        e.capture_count = 0;
+        entries[size++] = e;
         windows += end-start;
         if (cr) {
             completed += end/cr-r.p0/cr;
@@ -1688,6 +1746,8 @@ struct AttentionBatch {
         return true;
     }
 };
+bool prepare_multi_attention_batch(Engine &e, std::span<const Run> runs, unsigned cr,
+                                   AttentionBatch &batch);
 
 // Keep the original reduction order when YOCO or a second stream clips a
 // matrix. BF16 changes from row dots to WMMA at 17. FP8 has split-K tiles
@@ -1855,7 +1915,8 @@ hm_engine_status_t exchange_sharded_samples(Engine &e, const int *owners,
 hm_engine_status_t exchange_residual_sums(Engine &e, const float *local_sums, uint32_t count,
                                           float (*out_sums)[3]);
 hm_engine_status_t readback_pick(Engine &e, uint32_t *chosen);
-hm_engine_status_t save_predecessor(Engine &e, SeqState &seq, uint32_t first, uint32_t count);
+hm_engine_status_t save_predecessor(Engine &e, SeqState &seq, uint32_t first, uint32_t count,
+                                    bool copy_tail = true);
 // Guarantees Token-0 / verified token emission runs before post-emit
 // predecessor saving, MTP seeding, prefix capture, and deferred offer creation.
 template<class EmitFn, class PostFn>
@@ -2108,7 +2169,7 @@ inline bool can_fuse_gate_route_m1(const Engine &e, const ModelWeights::LayerW &
 inline bool can_fuse_multi_kv_window(const AttentionBatch &batch, unsigned cr, bool reuse) {
     if (!batch.size || (cr != 0u && !reuse)) return false;
     for (unsigned i = 0; i < batch.size; ++i) {
-        if (batch.entries[i].count != 1u || batch.entries[i].prefix != nullptr) return false;
+        if (batch.entries[i].count != 1u || batch.entries[i].capture_count != 0u) return false;
     }
     return true;
 }
@@ -2286,6 +2347,8 @@ hm_engine_status_t allgather_columns(Engine &e, const float *local, uint32_t row
 hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t local_rows,
                                       uint32_t cols, uint32_t row_off, uint32_t total_rows,
                                       float *full);
+hm_engine_status_t allgather_index_rows(Engine &e, uint32_t *dev_buf, const IndexShardPlan &plan,
+                                        uint32_t row_elems);
 hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0);
 hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count);
 hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
