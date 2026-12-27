@@ -255,16 +255,34 @@ hm_transport_status_t setup_io_ring(IoRing &ring, int fixed_file_fd, unsigned en
 
 int submit_sqes(IoRing &ring, unsigned count) {
     if (ring.sqpoll) {
+        // Full barrier required by Linux io_uring SQPOLL protocol between
+        // publishing sq_tail and inspecting IORING_SQ_NEED_WAKEUP.
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
         const unsigned flags = __atomic_load_n(ring.sq_flags, __ATOMIC_ACQUIRE);
         if ((flags & IORING_SQ_NEED_WAKEUP) != 0) {
-            const int rc = uring_enter(ring.fd, 0, 0, IORING_ENTER_SQ_WAKEUP);
-            if (rc < 0) {
-                return rc;
+            for (;;) {
+                const int rc = uring_enter(ring.fd, 0, 0, IORING_ENTER_SQ_WAKEUP);
+                if (rc < 0 && errno == EINTR) continue;
+                if (rc < 0) return rc;
+                break;
             }
         }
         return static_cast<int>(count);
     }
-    return uring_enter(ring.fd, count, 0, 0);
+    unsigned submitted = 0;
+    while (submitted < count) {
+        const int rc = uring_enter(ring.fd, count - submitted, 0, 0);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return rc;
+        }
+        if (rc == 0) {
+            errno = EIO;
+            return -1;
+        }
+        submitted += static_cast<unsigned>(rc);
+    }
+    return static_cast<int>(submitted);
 }
 
 hm_transport_status_t submit_and_reap(

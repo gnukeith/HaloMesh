@@ -116,9 +116,9 @@ class ReductionPool {
     void (*run)(const void *, size_t, size_t) = nullptr;
     const void *job = nullptr;
     size_t chunk = 0;
-    std::atomic<uint64_t> epoch{0};
+    std::atomic<uint64_t> small_epoch{0};
+    std::atomic<uint64_t> extra_epoch{0};
     std::atomic<unsigned> pending{0};
-    std::atomic<unsigned> active{0};
     std::atomic<bool> stop_flag{false};
 
     static void pause() {
@@ -130,13 +130,14 @@ class ReductionPool {
     void worker(unsigned id, uint64_t start_epoch) {
         hm_affinity::apply_reducer_worker_affinity(id);
         uint64_t seen = start_epoch;
+        auto &my_epoch = id < kSmallWorkers ? small_epoch : extra_epoch;
         auto &wake = id < kSmallWorkers ? ready : extra_ready;
         for (;;) {
             bool dispatched = false;
             for (uint32_t spin = 0; spin < kWorkerSpin; ++spin) {
                 if (stop_flag.load(std::memory_order_acquire)) return;
-                uint64_t cur = epoch.load(std::memory_order_acquire);
-                if (cur != seen && id < active.load(std::memory_order_relaxed)) {
+                uint64_t cur = my_epoch.load(std::memory_order_acquire);
+                if (cur != seen) {
                     seen = cur;
                     dispatched = true;
                     break;
@@ -150,12 +151,11 @@ class ReductionPool {
                 ++sleepers;
                 wake.wait(lock, [&] {
                     return stop_flag.load(std::memory_order_acquire) ||
-                           (id < active.load(std::memory_order_relaxed) &&
-                            epoch.load(std::memory_order_relaxed) != seen);
+                           my_epoch.load(std::memory_order_acquire) != seen;
                 });
                 --sleepers;
                 if (stop_flag.load(std::memory_order_acquire)) return;
-                seen = epoch.load(std::memory_order_relaxed);
+                seen = my_epoch.load(std::memory_order_relaxed);
                 lock.unlock();
             }
             std::fesetenv(&env);
@@ -167,8 +167,9 @@ class ReductionPool {
     // Do not start the extra helpers for a decode-only process.
     void start_workers(unsigned target) {
         try {
-            const uint64_t current = epoch.load(std::memory_order_relaxed);
             for (; count < target; ++count) {
+                const uint64_t current = (count < kSmallWorkers ? small_epoch : extra_epoch)
+                                             .load(std::memory_order_relaxed);
                 workers[count] =
                     std::thread(&ReductionPool::worker, this, count, current);
             }
@@ -205,7 +206,6 @@ public:
             (*static_cast<const Fn *>(ptr))(start, len);
         };
         const unsigned act = std::min(count, target);
-        active.store(act, std::memory_order_relaxed);
         // The caller can start immediately. Give it a head start on medium
         // jobs to cover the time the other cores spend waking up.
         const size_t extra = large ? 0 : 16384;
@@ -215,7 +215,9 @@ public:
         job_active = true;
         const bool wake_small = sleeper_small != 0;
         const bool wake_extra = act > kSmallWorkers && sleeper_extra != 0;
-        epoch.fetch_add(1, std::memory_order_release);
+        // Publish each worker group's epoch strictly after env/job/run/chunk/pending.
+        small_epoch.fetch_add(1, std::memory_order_release);
+        if (act > kSmallWorkers) extra_epoch.fetch_add(1, std::memory_order_release);
         lock.unlock();
         if (wake_small) ready.notify_all();
         if (wake_extra) extra_ready.notify_all();

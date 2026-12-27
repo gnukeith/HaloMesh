@@ -286,6 +286,7 @@ bool netdev_driver_matches(const char *netdev, const char *driver) {
 static_assert(std::has_unique_object_representations_v<hm_rdma_local_info_t>);
 struct BootstrapBinding {
     hm_rdma_local_info_t local{};
+    hm_rdma_link_config_t link_cfg[HM_RDMA_LINKS]{};
     hm_rdma_link_info_t peer[HM_RDMA_LINKS]{};
     OutputSlots local_output[HM_RDMA_LINKS]{}, peer_output[HM_RDMA_LINKS]{};
 };
@@ -394,7 +395,7 @@ void destroy_resources(hm_rdma_engine_t *engine) {
     }
 }
 
-hm_transport_status_t validate_link_cfg(const hm_rdma_link_config_t &cfg) {
+hm_transport_status_t validate_link_cfg_fields(const hm_rdma_link_config_t &cfg) {
     if (!has_nul(cfg.dev_name, sizeof(cfg.dev_name)) ||
         !has_nul(cfg.netdev, sizeof(cfg.netdev)) ||
         !has_nul(cfg.local_ip, sizeof(cfg.local_ip)) ||
@@ -418,10 +419,19 @@ hm_transport_status_t validate_link_cfg(const hm_rdma_link_config_t &cfg) {
         !parse_ipv4_host(cfg.peer_ip, &peer_host)) {
         return HM_TRANSPORT_E_INVALID;
     }
-    hm_transport_status_t addr_st =
-        hm_rdma_validate_fabric_addrs(cfg.local_ip, cfg.peer_ip, cfg.fabric_prefix_len);
-    if (addr_st != HM_TRANSPORT_OK) {
-        return addr_st;
+    return hm_rdma_validate_fabric_addrs(cfg.local_ip, cfg.peer_ip, cfg.fabric_prefix_len);
+}
+
+hm_transport_status_t validate_link_cfg(const hm_rdma_link_config_t &cfg) {
+    hm_transport_status_t st = validate_link_cfg_fields(cfg);
+    if (st != HM_TRANSPORT_OK) {
+        return st;
+    }
+    uint32_t local_host = 0;
+    uint32_t peer_host = 0;
+    if (!parse_ipv4_host(cfg.local_ip, &local_host) ||
+        !parse_ipv4_host(cfg.peer_ip, &peer_host)) {
+        return HM_TRANSPORT_E_INVALID;
     }
     if (!netdev_driver_matches(cfg.netdev, cfg.driver)) {
         return HM_TRANSPORT_E_CONFINEMENT;
@@ -433,6 +443,16 @@ hm_transport_status_t validate_link_cfg(const hm_rdma_link_config_t &cfg) {
         return HM_TRANSPORT_E_CONFINEMENT;
     }
     return HM_TRANSPORT_OK;
+}
+
+bool link_cfg_matches(const hm_rdma_link_config_t &a, const hm_rdma_link_config_t &b) {
+    return a.peer_id == b.peer_id && a.port_num == b.port_num &&
+           a.gid_index == b.gid_index && a.fabric_prefix_len == b.fabric_prefix_len &&
+           std::strcmp(a.dev_name, b.dev_name) == 0 &&
+           std::strcmp(a.netdev, b.netdev) == 0 &&
+           std::strcmp(a.local_ip, b.local_ip) == 0 &&
+           std::strcmp(a.peer_ip, b.peer_ip) == 0 &&
+           std::strcmp(a.driver, b.driver) == 0;
 }
 
 struct ibv_context *open_device_by_name(const char *name) {
@@ -3053,6 +3073,7 @@ hm_transport_status_t hm_rdma_engine_local_info(
         auto &binding = bootstrap_links[out_info->links[0].rx_base];
         binding.local = *out_info;
         for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+            binding.link_cfg[i] = engine->links[i].cfg;
             auto &output = binding.local_output[i];
             output.out_base = reinterpret_cast<uint64_t>(engine->out_pool);
             for (uint32_t s = 0; s < engine->cfg.slots; ++s)
@@ -3070,8 +3091,23 @@ static hm_transport_status_t bootstrap_engine(
     hm_rdma_local_info_t peer_infos[HM_RDMA_WORLD_SIZE - 1],
     uint32_t timeout_ms, uint16_t port) {
     if (cfg == nullptr || local == nullptr || peer_infos == nullptr ||
-        local->node_id != cfg->node_id || timeout_ms == 0 || timeout_ms > 60000) {
+        cfg->node_id >= HM_RDMA_WORLD_SIZE || cfg->link_count != HM_RDMA_LINKS ||
+        local->node_id != cfg->node_id || timeout_ms == 0 || timeout_ms > 60000 ||
+        !has_nul(cfg->key_path, sizeof(cfg->key_path)) || cfg->key_path[0] == '\0') {
         return HM_TRANSPORT_E_INVALID;
+    }
+    if (cfg->links[0].peer_id == cfg->node_id ||
+        cfg->links[1].peer_id == cfg->node_id ||
+        cfg->links[0].peer_id == cfg->links[1].peer_id ||
+        cfg->links[0].peer_id >= HM_RDMA_WORLD_SIZE ||
+        cfg->links[1].peer_id >= HM_RDMA_WORLD_SIZE) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+        hm_transport_status_t vst = validate_link_cfg_fields(cfg->links[i]);
+        if (vst != HM_TRANSPORT_OK) {
+            return vst;
+        }
     }
     uint8_t key[HM_RDMA_KEY_BYTES];
     hm_transport_status_t st = hm_rdma_key_load(cfg->key_path, key);
@@ -3104,8 +3140,17 @@ static hm_transport_status_t bootstrap_engine(
                 std::memcmp(&it->second.local, local, sizeof(*local)) != 0)
                 return HM_TRANSPORT_E_HANDSHAKE;
             for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                if (!link_cfg_matches(cfg->links[i], it->second.link_cfg[i])) {
+                    return HM_TRANSPORT_E_CONFINEMENT;
+                }
                 local_hellos[i].output = it->second.local_output[i];
                 it->second.peer_output[i] = {};
+            }
+        }
+        for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+            hm_transport_status_t vst = validate_link_cfg(cfg->links[i]);
+            if (vst != HM_TRANSPORT_OK) {
+                return vst;
             }
         }
         for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {

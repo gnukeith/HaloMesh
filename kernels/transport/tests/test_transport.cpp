@@ -898,6 +898,104 @@ void test_concurrent_reducers() {
     for (size_t n : {65537u, 262145u, 131073u}) check_concurrent_reducers(n);
 }
 
+void test_reduce3_large_small_large_transition() {
+    // Reproduces extra-worker stale-seen / premature-wake race:
+    // large fp32 (262144 >= 1MiB/4 -> 7 workers) -> medium bf16 (524280 < 1MiB/2 -> 4 workers,
+    // chunk=101568) -> back-to-back large fp32 (262144 -> 7 workers).
+    constexpr size_t kLargeN = 262144;
+    constexpr size_t kGuard = 262144;
+    constexpr size_t kMedN = 524280;
+    std::vector<float> a1(kLargeN + kGuard, 1.0f), b1(kLargeN + kGuard, 2.0f),
+        c1(kLargeN + kGuard, 3.0f);
+    std::vector<float> out1(kLargeN + kGuard, -777.0f);
+    std::vector<uint16_t> a2(kMedN, 0x3f80), b2(kMedN, 0x4000), c2(kMedN, 0x4040);
+    std::vector<float> out2(kMedN, 0.0f);
+    const float canary = -777.0f;
+
+    for (int iter = 0; iter < 150; ++iter) {
+        const float expected1 = static_cast<float>(iter + 6);
+        std::fill(c1.begin(), c1.begin() + kLargeN, static_cast<float>(iter + 3));
+        std::fill(out1.begin(), out1.end(), canary);
+        hm_rdma_reduce3_fp32(a1.data(), b1.data(), c1.data(), out1.data(), kLargeN);
+        hm_rdma_reduce3_bf16(a2.data(), b2.data(), c2.data(), out2.data(), kMedN);
+        std::fill(out1.begin(), out1.end(), canary);
+        hm_rdma_reduce3_fp32(a1.data(), b1.data(), c1.data(), out1.data(), kLargeN);
+
+        bool bad_val = false;
+        for (size_t i = 0; i < kLargeN; ++i) {
+            if (out1[i] != expected1) {
+                bad_val = true;
+                break;
+            }
+        }
+        bool oob = false;
+        for (size_t i = kLargeN; i < kLargeN + kGuard; ++i) {
+            if (out1[i] != canary) {
+                oob = true;
+                break;
+            }
+        }
+        CHECK(!bad_val);
+        CHECK(!oob);
+        if (bad_val || oob) break;
+    }
+}
+
+void test_bootstrap_cfg_validation() {
+    hm_rdma_config_t cfg{};
+    CHECK_EQ_INT(hm_rdma_config_default(&cfg, 0), HM_TRANSPORT_OK);
+    cfg.links[0].peer_id = 1;
+    cfg.links[1].peer_id = 2;
+    std::snprintf(cfg.links[0].dev_name, sizeof(cfg.links[0].dev_name), "irdma0");
+    std::snprintf(cfg.links[0].netdev, sizeof(cfg.links[0].netdev), "enp1s0f0");
+    std::snprintf(cfg.links[0].local_ip, sizeof(cfg.links[0].local_ip), "10.10.12.1");
+    std::snprintf(cfg.links[0].peer_ip, sizeof(cfg.links[0].peer_ip), "10.10.12.2");
+    std::snprintf(cfg.links[1].dev_name, sizeof(cfg.links[1].dev_name), "irdma1");
+    std::snprintf(cfg.links[1].netdev, sizeof(cfg.links[1].netdev), "enp1s0f1");
+    std::snprintf(cfg.links[1].local_ip, sizeof(cfg.links[1].local_ip), "10.10.13.1");
+    std::snprintf(cfg.links[1].peer_ip, sizeof(cfg.links[1].peer_ip), "10.10.13.2");
+
+    // Create a valid temporary key file so bootstrap reaches link validation instead of failing on key load.
+    std::string key_path = make_temp_path("halomesh_boot_key");
+    CHECK(!key_path.empty());
+    int kfd = open(key_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    CHECK(kfd >= 0);
+    if (kfd >= 0) {
+        uint8_t key_bytes[HM_RDMA_KEY_BYTES];
+        std::memset(key_bytes, 0x42, sizeof(key_bytes));
+        CHECK(write_all_fd(kfd, key_bytes, sizeof(key_bytes)));
+        close(kfd);
+    }
+    std::snprintf(cfg.key_path, sizeof(cfg.key_path), "%s", key_path.c_str());
+
+    hm_rdma_local_info_t local{}, peers[HM_RDMA_LINKS]{};
+    local.node_id = 0;
+
+    // 1. Unterminated C string in cfg.links[0].netdev must be rejected as INVALID before handshake/lookup.
+    hm_rdma_config_t bad_nul = cfg;
+    std::memset(bad_nul.links[0].netdev, 'x', sizeof(bad_nul.links[0].netdev));
+    CHECK_EQ_INT(hm_rdma_engine_bootstrap(&bad_nul, &local, peers, 500), HM_TRANSPORT_E_INVALID);
+
+    // 2. Loopback netdev confinement violation must be rejected with E_CONFINEMENT.
+    hm_rdma_config_t bad_lo = cfg;
+    std::snprintf(bad_lo.links[0].netdev, sizeof(bad_lo.links[0].netdev), "lo");
+    CHECK_EQ_INT(hm_rdma_engine_bootstrap(&bad_lo, &local, peers, 500), HM_TRANSPORT_E_CONFINEMENT);
+
+    // 3. Non-ice driver confinement violation must be rejected with E_CONFINEMENT.
+    hm_rdma_config_t bad_drv = cfg;
+    std::snprintf(bad_drv.links[0].driver, sizeof(bad_drv.links[0].driver), "e1000");
+    CHECK_EQ_INT(hm_rdma_engine_bootstrap(&bad_drv, &local, peers, 500), HM_TRANSPORT_E_CONFINEMENT);
+
+    // 4. Loopback / non-fabric IP must fail validation before handshake lookup.
+    hm_rdma_config_t bad_ip = cfg;
+    std::snprintf(bad_ip.links[0].local_ip, sizeof(bad_ip.links[0].local_ip), "127.0.0.1");
+    std::snprintf(bad_ip.links[0].peer_ip, sizeof(bad_ip.links[0].peer_ip), "127.0.0.2");
+    hm_transport_status_t ip_st = hm_rdma_engine_bootstrap(&bad_ip, &local, peers, 500);
+    CHECK(ip_st == HM_TRANSPORT_E_INVALID || ip_st == HM_TRANSPORT_E_CONFINEMENT);
+
+    unlink(key_path.c_str());
+}
+
 void test_wave32_sampling_and_auth() {
     std::vector<uint16_t> weights(96);
     for (size_t i = 0; i < weights.size(); ++i) {
@@ -2634,6 +2732,8 @@ int main() {
     test_reduce3_bits();
     test_large_fp32_output();
     test_concurrent_reducers();
+    test_reduce3_large_small_large_transition();
+    test_bootstrap_cfg_validation();
     test_wave32_sampling_and_auth();
     test_engram_tier0_and_gather();
     test_engram_progressive_gather();
