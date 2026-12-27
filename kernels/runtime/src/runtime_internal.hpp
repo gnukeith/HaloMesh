@@ -62,6 +62,25 @@ constexpr int kMtpExperts = 128;
 constexpr int kMtpTopK = 3;
 constexpr int kMtpBlock = 5;
 constexpr unsigned kDflyRows = 6;
+constexpr int kDspine2Block = 8;
+constexpr unsigned kDspine2Rows = 8;
+constexpr uint32_t kDspine2AuxLayers = 4;
+constexpr uint32_t kDspine2AuxRank = 1024;
+constexpr uint32_t kDspine2CtxRank = 512;
+constexpr uint32_t kDspine2CoreK = 8192;
+constexpr uint32_t kDspine2TopM = 16;
+constexpr uint32_t kDspine2TransRank = 512;
+constexpr uint32_t kDspine2SpineDim = 512;
+constexpr uint32_t kDspine2SpineHeads = 8;
+constexpr uint32_t kDspine2TailInter = 5120;
+constexpr uint32_t kDspine2SparseTopK = 768;
+constexpr uint32_t kDspine2Pass1TopK = 1024;
+constexpr uint32_t kDspine2MaskToken = 128799;
+constexpr uint32_t kDspine2Slots = 16;
+constexpr uint32_t kDspine2ContextWidth = kWindow + kDspine2SparseTopK + kDspine2Block;
+constexpr float kDspine2BridgeEps = 1e-6f;
+constexpr uint32_t kMaxDraftBlock = 8;
+constexpr uint32_t kHmidxSections = 5;
 constexpr uint32_t kNoiseToken = 128799;
 constexpr uint32_t kImageToken = 129264;
 constexpr uint32_t kBosId = 0, kEosId = 1, kPadId = 2;
@@ -247,7 +266,7 @@ inline float *spec_comp_save_gate(uint8_t *snap, uint32_t cidx) {
     return base + size_t(cidx) * kSpecCompMaxRows * kKVDim;
 }
 
-enum class DType : uint8_t { BF16 = 0, F32 = 1, F8 = 2, I8 = 3, E8M0 = 4, OTHER = 5 };
+enum class DType : uint8_t { BF16 = 0, F32 = 1, F8 = 2, I8 = 3, E8M0 = 4, I64 = 5, OTHER = 6 };
 
 struct TensorRef {
     const uint8_t *ptr = nullptr;
@@ -536,7 +555,7 @@ struct SeqState {
         if (!adaptive || active <= 1) return kSpecMaxDrafts;
         if (suffix_hit) return active <= max_active ? kSpecMaxDrafts : 16u;
         if (active > max_active) return 0u;
-        unsigned limit = std::min(unsigned(kMtpBlock), multi_k);
+        unsigned limit = std::min(unsigned(kMaxDraftBlock), multi_k);
         if (!limit) return 0u;
         if (backed_off()) {
             // Probe with one draft every kDraftProbeSteps so a stream that
@@ -570,7 +589,13 @@ struct SeqState {
     bool pending_q_sharded = false;
     float pending_q_temp = 0.f;
     uint32_t pending_q_sharded_count = 0;
-    ShardedQDraft pending_q_sharded_rows[kMtpBlock]{};
+    ShardedQDraft pending_q_sharded_rows[kMaxDraftBlock]{};
+    struct SparseQRow {
+        uint32_t count = 0;
+        uint32_t ids[kDspine2Pass1TopK]{};
+        double probs[kDspine2Pass1TopK]{};
+    };
+    std::vector<SparseQRow> pending_q_sparse;
     uint32_t sharded_q_count() const { return pending_q_sharded ? pending_q_sharded_count : 0u; }
     std::string pending_utf8;
 };
@@ -667,6 +692,21 @@ struct DflyBatch {
     }
 };
 static_assert(sizeof(DflyBatch)+256 <= 4096);
+struct Dspine2Batch {
+    struct Slot {
+        unsigned count, anchor, slot, pos;
+        const uint16_t *previous;
+        const int32_t *picks;
+    } slots[kDspine2Slots]{};
+    unsigned size = 0;
+    unsigned rows() const { return size * kDspine2Rows; }
+    bool add(const DraftBatch::Slot &s, const uint16_t *previous, const int32_t *picks) {
+        if (size == kDspine2Slots || !s.count || s.count > kDspine2Block) return false;
+        slots[size++] = {s.count, s.anchor, s.slot, s.pos, previous, picks};
+        return true;
+    }
+};
+static_assert(sizeof(Dspine2Batch)+256 <= 4096);
 constexpr size_t dfly_partial_bytes(unsigned sequences, unsigned width) {
     return size_t(sequences)*kDflyRows*width*32*4*sizeof(float);
 }
@@ -849,7 +889,38 @@ struct ModelWeights {
         TensorRef hidden_norm, embed_norm, gate_proj, up_proj, down_proj;
         TensorRef block_gate, block_sink, rel_bias, gate_bias;
     };
+    struct Dspine2W {
+        TensorRef aux_norms[kDspine2AuxLayers], aux_l40_norm;
+        TensorRef aux_down, aux_gate, aux_gate_bias, aux_up;
+        LayerW layers[3];
+        TensorRef swa_in_norm[3], swa_wkv[3], swa_kv_norm[3], swa_gate[3];
+        TensorRef enorm, hnorm, gate, eh_proj;
+        TensorRef slot_embed;
+        TensorRef ctx_enorm, ctx_hnorm, ctx_down, ctx_up[kDspine2Block - 1];
+        TensorRef final_norm;
+        TensorRef core_ids;
+        TensorRef raw_inv_temp, read_res_scales, write_scales, tail_scales, rec_gate_biases;
+        TensorRef emb_norms[2], read_norms[2], state_norms[2];
+        TensorRef read_down[2], read_gate[2], read_up[2], write_projs[2];
+        TensorRef spine_pfx_q, spine_pfx_k, spine_pfx_v;
+        TensorRef tail_h_norm, tail_embed_norm;
+        TensorRef tail_gate_proj, tail_up_proj, tail_down_proj;
+        /* Load-time precomputed lossless fast-path tables (allocated on device/host). */
+        uint16_t *tail_gu_e_cache = nullptr;  /* [kVocab, 2 * tail_gate_proj.rows] bf16 */
+        uint16_t *tail_gu_h = nullptr;        /* [2 * tail_gate_proj.rows, kHidden] bf16 */
+        uint16_t *core_head_bal = nullptr;    /* [core_local_rows, kHidden] bf16 */
+        uint32_t core_local_rows = 0;
+        uint32_t core_local_off = 0;
+        uint16_t *core_embed_rep = nullptr;   /* [kDspine2CoreK, kHidden] bf16 */
+        float *fp32_controls_dev = nullptr;   /* resolved rec_gate sigmoid [kDspine2SpineDim] */
+        float ctrl_read_res[2] = {0.25f, 0.25f};
+        float ctrl_beta[2] = {2.0f, 2.0f};
+        float ctrl_write_scale[2] = {0.1f, 0.1f};
+        float ctrl_tail_scale1 = 0.1f;
+    };
     std::unique_ptr<DflyW> dfly;
+    std::unique_ptr<Dspine2W> dspine2;
+    bool has_ext_draft() const { return bool(dfly) || bool(dspine2); }
     struct Arena {
         uint8_t *host = nullptr, *dev = nullptr;
         size_t bytes = 0;
@@ -1046,7 +1117,7 @@ struct Engine {
     unsigned baseline_next = 0;
     uint32_t divergence(uint64_t scope, std::span<const uint32_t> tokens);
     uint8_t *prefix_storage = nullptr;
-    uint8_t *prefix_data(uint32_t id) { return prefix_storage + id*prefix_bytes(bool(weights().dfly)); }
+    uint8_t *prefix_data(uint32_t id) { return prefix_storage + id*prefix_bytes(weights().has_ext_draft()); }
 
     /* sequence slots */
     std::unordered_map<uint32_t, SeqState *> seqs;
@@ -1087,6 +1158,10 @@ struct Engine {
     std::vector<float> p_raw_batch_buf;
     std::vector<float> gather_stage_buf;
     std::vector<double> p_probs_buf, residual_buf;
+    /* Pre-allocated host scratch for zero-alloc DSpine2 Top-K & tail exchanges. */
+    std::vector<uint8_t> dspine2_pkt_local, dspine2_pkt_all;
+    std::vector<uint32_t> dspine2_rank_ids, dspine2_merged_ids, dspine2_step_ids;
+    std::vector<float> dspine2_rank_vals, dspine2_merged_vals, dspine2_step_scores;
     uint16_t *h_bf16_b = nullptr;
     uint16_t *kv_full = nullptr;
     uint16_t *qr_full = nullptr;
@@ -1157,6 +1232,14 @@ struct Engine {
     int32_t *dfly_topk_save = nullptr, *dfly_picks = nullptr;
     uint16_t *dfly_hidden = nullptr;
     uint16_t *dfly_window = nullptr, *dfly_staged = nullptr;
+    /* DSpine2 per-step scratch buffers (allocated only when w.dspine2 is loaded). */
+    float *dspine2_u_state = nullptr;      /* [kDspine2Slots * kDspine2Block * kDspine2SpineDim] */
+    uint32_t *dspine2_cand_ids = nullptr;  /* [kDspine2Slots * kDspine2Block * kDspine2Pass1TopK] */
+    float *dspine2_cand_vals = nullptr;    /* [kDspine2Slots * kDspine2Block * kDspine2Pass1TopK] */
+    uint16_t *dspine2_tail_gh = nullptr;   /* [kDspine2Slots * (kDspine2Block - 1) * local_inter] */
+    uint16_t *dspine2_tail_uh = nullptr;   /* [kDspine2Slots * (kDspine2Block - 1) * local_inter] */
+    float *dspine2_tail_rms = nullptr;     /* [kDspine2Slots * (kDspine2Block - 1)] */
+    uint16_t *dspine2_swa_tmp = nullptr;   /* [3 * kWindow * kKVDim] for Hybrid SWA projection */
     PrefixDigest manifest{}, index_digest{}, draft_digest{};
     VisionCache vision_cache;
     VisionStage vision_stage;
@@ -1186,6 +1269,7 @@ struct Engine {
     uint64_t kv_generation = 0;
     uint32_t suffix_limit = 128, suffix_min = 4;
     uint32_t dspark_k = kMtpBlock;
+    uint32_t dspine2_k = kDspine2Block;
     uint32_t spec_max_active = 3, spec_multi_k = 2;
     uint32_t shortlist = 4096, grouped_min = 65;
     uint32_t pingpong_min = 256;
@@ -1223,9 +1307,9 @@ struct IndexFile {
     uint32_t rank = 0;
     uint32_t digest_alg = HM_HMIDX_DIGEST_SHA256;
     std::vector<IndexTensor> tensors;
-    uint64_t section_sizes[4] = {0, 0, 0, 0};
-    uint8_t section_sha[4][32] = {};
-    bool section_has_sha[4] = {false, false, false, false};
+    uint64_t section_sizes[kHmidxSections] = {0, 0, 0, 0, 0};
+    uint8_t section_sha[kHmidxSections][32] = {};
+    bool section_has_sha[kHmidxSections] = {false, false, false, false, false};
 };
 hm_engine_status_t parse_index_file(const char *path, uint32_t rank, IndexFile *out);
 hm_engine_status_t build_model_table(Engine &e);
@@ -1233,18 +1317,22 @@ using EngramSizes = std::array<uint64_t,2>;
 bool resolve_engram_files(ModelWeights &w, const EngramSizes &bytes);
 bool bind_engram_layout(ModelWeights &w, const IndexFile &idx, unsigned rank);
 bool routed_u2(const IndexTensor &t);
-size_t tensor_side_bytes(const IndexTensor &t);
+using LayerU2Table = std::array<std::array<bool, kLayers>, kHmidxSections>;
+LayerU2Table compute_layer_u2_ok(std::span<const IndexTensor> tensors);
+bool layer_allows_u2(const LayerU2Table &ok, const IndexTensor &t);
+size_t tensor_side_bytes(const IndexTensor &t, bool allow_u2 = true);
 struct TensorSide {
     uint8_t *host;
     const uint8_t *device;
     size_t remaining;
     bool bind(const IndexTensor &t, const uint8_t *src, const uint8_t *dev,
-              std::vector<uint8_t> &raw, TensorRef &tr);
+              std::vector<uint8_t> &raw, TensorRef &tr, bool allow_u2 = true);
 };
 bool scales2_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t logical,
                   hm_scales2 &view);
 bool zip3_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t logical, hm_zip3 &view);
 bool bind_dfly(ModelWeights &w, uint32_t rank);
+bool bind_dspine2(ModelWeights &w, uint32_t rank);
 uint8_t storage_unpack(uint32_t storage, const uint8_t *src, uint64_t stored, uint64_t logical,
                        std::vector<uint8_t> &out);
 void blake3_digest(const uint8_t *data, size_t n, uint8_t out[32]);
@@ -1272,7 +1360,7 @@ int spec_q_alloc_row(Engine &e);
 enum class SpecVerifyMode { Greedy, OneHot, Lossless, Missing };
 SpecVerifyMode spec_verify_mode(const SampleParams &sp, bool pending_deterministic,
                                 size_t q_probs_size, uint32_t rows,
-                                uint32_t q_sharded_count = 0);
+                                uint32_t q_sharded_count = 0, uint32_t q_sparse_count = 0);
 // A one-hot proposal d needs just one draw y from the target. It accepts
 // with probability p(d). Conditioned on rejection, y has law p with d removed.
 template<class Sample>
@@ -1664,6 +1752,8 @@ hm_engine_status_t exchange_residual_sums(Engine &e, const float *local_sums, ui
                                           float (*out_sums)[3]);
 hm_engine_status_t readback_pick(Engine &e, uint32_t *chosen);
 hm_engine_status_t save_predecessor(Engine &e, SeqState &seq, uint32_t first, uint32_t count);
+hm_engine_status_t dspine2_init_caches(Engine &e);
+hm_engine_status_t dspine2_save_predecessor(Engine &e, SeqState &seq, uint32_t first, uint32_t count);
 hm_engine_status_t greedy_verify_picks(Engine &e, const StepPlan &plan, uint32_t remaining,
                                        uint32_t eos);
 hm_engine_status_t mtp_seed(Engine &e, uint32_t rows, std::span<const int> row_seqslot,
@@ -1677,6 +1767,9 @@ DraftRunner run_drafts;
 DsparkBatch dspark_backbone(const Engine &e, const DsparkBatch &head, unsigned *indices);
 hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run = run_drafts);
 hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool greedy, uint64_t step);
+hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, bool greedy, uint64_t step);
+void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32_t rows,
+                        uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals);
 hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
                                  unsigned active, uint64_t step);
 uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, uint32_t minimum);
@@ -1726,6 +1819,59 @@ void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos, unsi
 void dfly_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gate,
                      unsigned live = 1, unsigned sequences = 1);
 void dfly_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids, unsigned rows = 5);
+/* DSpine2 device kernels (runtime_ops.hip). */
+void dspine2_union_l32_l36(const int32_t *l36, const int32_t *l32, int32_t *out, uint32_t count = 1);
+void dspine2_aux_norm_cat(const uint16_t *aux, const uint16_t *w0, const uint16_t *w1,
+                          const uint16_t *w2, const uint16_t *w3, uint16_t *out, uint32_t rows);
+void dspine2_silu_sigmoid_mul(const uint16_t *a_in, const uint16_t *g_in, const uint16_t *g_bias,
+                              uint16_t *out, uint32_t rows, uint32_t cols);
+void dspine2_swa_residual_scatter(uint16_t *ring, const uint8_t *target_win_ring,
+                                  const uint16_t *swa_kv, const uint16_t *swa_kv_norm,
+                                  const uint16_t *swa_gate, const uint32_t *positions, uint32_t rows);
+void dspine2_prepare(Engine &e, const Dspine2Batch &batch);
+void dspine2_entry_norm_cat(const Dspine2Batch &batch, const uint16_t *x_blocks,
+                            const uint16_t *mtp_enorm, const uint16_t *mtp_hnorm,
+                            const uint16_t *ctx_enorm, const uint16_t *ctx_hnorm,
+                            uint16_t *mtp_eh_out, uint16_t *ctx_eh_out, float *raw_slot0_rms);
+void dspine2_entry_finish(const Dspine2Batch &batch, uint16_t *x_blocks,
+                          const uint16_t *mtp_delta, const uint16_t *mtp_gate,
+                          const uint16_t *slot_embed, const uint16_t *ctx_deltas,
+                          const float *raw_slot0_rms, uint16_t *hc_out);
+void dspine2_context(Engine &e, const Dspine2Batch &batch, unsigned stage);
+void dspine2_attention(Engine &e, const ModelWeights::LayerW &l, const Dspine2Batch &batch);
+void dspine2_hc_collapse(const uint16_t *streams, const float *hc24, uint16_t *out, uint32_t rows);
+void dspine2_silu_mul_unclipped(const uint16_t *gate, const uint16_t *up, uint16_t *out,
+                                uint32_t rows, uint32_t cols);
+void dspine2_silu_bf16(const uint16_t *in, uint16_t *out, size_t n);
+void dspine2_spine_res_add(const uint16_t *hn_s, const uint16_t *up_out, float res_scale,
+                           uint16_t *h_q, uint32_t rows);
+void dspine2_topk_local(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
+                        uint32_t k, uint32_t *ids_out, float *vals_out);
+void dspine2_spine_soft_embed(const uint32_t *top16_core_idx, const float *top16_vals,
+                              const uint16_t *core_embed_rep, const uint16_t *anchor_embeds,
+                              float beta, const uint16_t *emb_norm_w, uint16_t *en_out,
+                              uint32_t bs);
+void dspine2_spine_alibi_recur(const uint16_t *q, const uint16_t *k, const uint16_t *v,
+                               float *u_state, const float *rec_gate_sig, uint32_t bs,
+                               uint32_t hop, uint16_t *u_write_bf16);
+void dspine2_spine_write_lift(uint16_t *streams, const uint16_t *h_pre, const float *hc24,
+                              const uint16_t *w_out, float write_scale, uint32_t bs);
+void dspine2_tail_hoist_norm(const uint16_t *h_base, const uint16_t *tail_h_norm_w,
+                             uint16_t *hn_out, float *rms_base_out, uint32_t bs);
+void dspine2_tail_step_act(const uint16_t *tail_gu_e_cache, const uint32_t *prev_tokens,
+                           const uint16_t *gh_all, const uint16_t *uh_all, uint32_t slot,
+                           uint32_t local_inter, uint16_t *act_out, uint32_t bs);
+void dspine2_tail_rms_align(const uint16_t *h_base, const uint16_t *down_out,
+                            float tail_scale1, const float *rms_all, uint32_t slot,
+                            uint16_t *h_corr_out, uint32_t bs);
+void dspine2_gather_head_rows(const TensorRef &w, const uint32_t *global_ids, uint32_t count,
+                              uint32_t row_off, uint16_t *out);
+void dspine2_unzip_cols(const TensorRef &w, uint32_t col_start, uint32_t cols_out, uint16_t *out);
+void dspine2_interleave_gu(const uint16_t *g_in, const uint16_t *u_in, uint16_t *dst,
+                           uint32_t rows, uint32_t inter);
+hm_engine_status_t dspine2_cand_score_shard(const TensorRef &head, const uint16_t *h_corr,
+                                            const uint32_t *cand_ids, uint32_t bs, uint32_t k_cand,
+                                            uint32_t head_off, uint32_t head_rows, float *scores_out);
 void embed_gather(const TensorRef &weight, uint32_t rows, const uint32_t *tokens,
                   uint16_t *out, uint32_t out_cols, uint32_t token = 0);
 void pack_group_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t src_stride,
@@ -2048,6 +2194,14 @@ hm_engine_status_t vision_forward(Engine &e, int n_llm_h, int n_llm_w, int n_vit
 
 /* Fabric collectives over RDMA. */
 hm_engine_status_t allreduce_f32(Engine &e, float *dev, uint32_t count);
+struct F32HostReduction {
+    hm_rdma_collective_t slot{};
+    uint32_t count = 0;
+    uint32_t pad = 0;
+    hm_engine_status_t begin(Engine &e, uint32_t n);
+    float *dest(float *fallback) const { return slot.tx ? static_cast<float *>(slot.tx) : fallback; }
+    hm_engine_status_t finish(Engine &e, float *fallback, float *host_out);
+};
 hm_engine_status_t allreduce_f32_to_bf16(Engine &e, const float *dev, uint16_t *out_bf16,
                                          uint32_t count);
 hm_engine_status_t allreduce_bf16_inplace(Engine &e, uint16_t *dev, uint32_t count,
@@ -2060,6 +2214,8 @@ hm_engine_status_t allgather_columns(Engine &e, const float *local, uint32_t row
 hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t local_rows,
                                       uint32_t cols, uint32_t row_off, uint32_t total_rows,
                                       float *full);
+hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_t per_rank_bytes,
+                                         void *dst_3x);
 hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0);
 hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count);
 hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,

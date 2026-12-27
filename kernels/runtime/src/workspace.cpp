@@ -16,6 +16,8 @@ WorkspaceBytes workspace_layout(Engine &e) {
     constexpr size_t rows = kMaxRows;
     const bool dual = e.pingpong;
     const bool dfly = bool(e.w.dfly);
+    const bool dspine2 = bool(e.w.dspine2);
+    const bool ext = dfly || dspine2;
     WorkspaceBytes size{};
     auto pad = [](size_t bytes) { return (bytes+255)&~size_t(255); };
     auto region = [&]<class T>(T *Engine::*member, size_t bytes, size_t shift = 0) {
@@ -57,7 +59,8 @@ WorkspaceBytes workspace_layout(Engine &e) {
     scratch(&Engine::window_tmp,(kAttnBatchRows+kWindow)*kWindowBytes);
     region(&Engine::topk_pos,rows*kIndexTopK*4);
     region(&Engine::cand_ids,rows*kCandidateBlocks*4);
-    region(&Engine::main_hidden,dfly ? 0 : rows*kMtpLayers*kHidden*2);
+    region(&Engine::main_hidden,
+           dfly ? 0 : rows * (dspine2 ? kDspine2AuxLayers : kMtpLayers) * kHidden * 2);
     region(&Engine::img_embed,rows*kHidden*2);
     sliced(&Engine::hc_mix,24*4);
     region(&Engine::hc_attn24,rows*24*4);
@@ -110,20 +113,35 @@ WorkspaceBytes workspace_layout(Engine &e) {
     region(&Engine::gate_bias_buf,biases*4);
     region(&Engine::gate_bias_vl_buf,biases*4);
     region(&Engine::window_ring,kMaxSeqSlots*kSpecSnapWinBytes);
-    region(&Engine::mtp_ring,dfly ? 0 : size_t(kMaxSeqSlots)*kMtpStages*kWindow*kKVDim*2);
-    region(&Engine::dfly_hidden,dfly ? kMaxSeqSlots*kHidden*2 : 0);
-    region(&Engine::dfly_picks,dfly ? kMaxSeqSlots*3*kIndexTopK*4 : 0);
-    region(&Engine::dfly_topk_save,dfly ? kSpecCompMaxRows*3*kIndexTopK*4 : 0);
+    region(&Engine::mtp_ring,ext ? 0 : size_t(kMaxSeqSlots)*kMtpStages*kWindow*kKVDim*2);
+    region(&Engine::dfly_hidden,ext ? kMaxSeqSlots*kHidden*2 : 0);
+    region(&Engine::dfly_picks,ext ? kMaxSeqSlots*3*kIndexTopK*4 : 0);
+    region(&Engine::dfly_topk_save,ext ? kSpecCompMaxRows*3*kIndexTopK*4 : 0);
     region(&Engine::page_table_dev,size_t(kMaxSeqSlots)*kPageTableStride*4);
     region(&Engine::comp_state,kMaxSeqSlots*kSpecSnapCompBytes);
-    region(&Engine::dfly_window,dfly ? kMaxSeqSlots*kDflyWindowBytes : 0);
+    region(&Engine::dfly_window,ext ? kMaxSeqSlots*kDflyWindowBytes : 0);
     region(&Engine::dfly_staged,dfly ? 3*rows*kKVDim*2 : 0);
+    region(&Engine::dspine2_u_state,
+           dspine2 ? size_t(kDspine2Slots)*kDspine2Block*kDspine2SpineDim*sizeof(float) : 0);
+    region(&Engine::dspine2_cand_ids,
+           dspine2 ? size_t(kDspine2Slots)*kDspine2Block*kDspine2Pass1TopK*sizeof(uint32_t) : 0);
+    region(&Engine::dspine2_cand_vals,
+           dspine2 ? size_t(kDspine2Slots)*kDspine2Block*kDspine2Pass1TopK*sizeof(float) : 0);
+    const size_t tail_inter = dspine2 ? size_t(e.w.dspine2->tail_gate_proj.rows) : 0;
+    region(&Engine::dspine2_tail_gh,
+           dspine2 ? size_t(kDspine2Slots)*(kDspine2Block-1)*tail_inter*2 : 0);
+    region(&Engine::dspine2_tail_uh,
+           dspine2 ? size_t(kDspine2Slots)*(kDspine2Block-1)*tail_inter*2 : 0);
+    region(&Engine::dspine2_tail_rms,
+           dspine2 ? size_t(kDspine2Slots)*(kDspine2Block-1)*sizeof(float) : 0);
+    region(&Engine::dspine2_swa_tmp,
+           dspine2 ? size_t(3)*kWindow*kKVDim*2 : 0);
     region(&Engine::spec_snap,kSpecSnapBytes);
     region(&Engine::spec_q_logits,kSpecQLogitsBytes);
     const size_t pages = std::min<uint64_t>(HM_KV_PAGE_SLOTS,e.cfg.kv_pool_bytes/HM_KV_PAGE_BYTES);
-    const size_t global = dfly ? std::min<size_t>(e.dfly_kv_page_cap,pages) : 0;
+    const size_t global = ext ? std::min<size_t>(e.dfly_kv_page_cap,pages) : 0;
     region(&Engine::dfly_global_kv,global*kWindow*kKVDim*2);
-    region(&Engine::prefix_storage,kPrefixSlots*prefix_bytes(dfly));
+    region(&Engine::prefix_storage,kPrefixSlots*prefix_bytes(ext));
     size.pages = (pages+unsigned(e.hip_graphs))*HM_KV_PAGE_BYTES;
     auto descriptors = [&](const auto &layers) {
         for (const auto &l : layers)
@@ -131,6 +149,7 @@ WorkspaceBytes workspace_layout(Engine &e) {
     };
     descriptors(e.w.layers);
     if (dfly) descriptors(e.w.dfly->layers);
+    if (dspine2) descriptors(e.w.dspine2->layers);
     size.staging = rows*kTopK*4*4 + 2*kLayers*sizeof(AttentionBatch) + kMaxRows*2*4 +
                    kEngramLandingBytes + kGatherBytes*(1+unsigned(dual)) +
                    (dual ? 4096 : 0) + (e.gpu_spin_sync && e.rdma_zero_copy ? 4096 : 0);

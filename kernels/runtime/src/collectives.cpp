@@ -396,6 +396,36 @@ static hm_engine_status_t reduce(Engine &e, const Input *src, Output *dst, uint3
 hm_engine_status_t allreduce_f32(Engine &e, float *dev, uint32_t count) {
     return reduce(e, dev, dev, count);
 }
+hm_engine_status_t F32HostReduction::begin(Engine &e, uint32_t n) {
+    slot = {};
+    count = n;
+    pad = (n + 31u) & ~31u;
+    if (!e.rdma_zero_copy || e.pipe || !n || pad > kChunkElems) return HM_ENGINE_OK;
+    const uint32_t mode =
+        n * 4u >= kPrefillModeBytes ? HM_RDMA_MODE_TWO_ROUND_FP32 : HM_RDMA_MODE_ONE_ROUND_FP32;
+    return acquire(e, pad * 4u, mode, slot);
+}
+hm_engine_status_t F32HostReduction::finish(Engine &e, float *fallback, float *host_out) {
+    if (!count) return HM_ENGINE_OK;
+    if (!slot.tx) {
+        auto st = allreduce_f32(e, fallback, count);
+        if (st != HM_ENGINE_OK) return st;
+        if (hipMemcpyAsync(host_out, fallback, size_t(count) * sizeof(float), hipMemcpyDeviceToHost,
+                           static_cast<hipStream_t>(e.stream)) != hipSuccess ||
+            !sync_producer(e, count))
+            return HM_ENGINE_E_HIP;
+        return HM_ENGINE_OK;
+    }
+    if (!sync_producer(e, count)) return HM_ENGINE_E_HIP;
+    if (pad > count) std::memset(static_cast<float *>(slot.tx) + count, 0, (pad - count) * sizeof(float));
+    auto st = run(e, slot);
+    if (st != HM_ENGINE_OK) return st;
+    if (!slot.result || slot.output_dtype != HM_RDMA_DTYPE_FP32 ||
+        slot.output_bytes < size_t(count) * sizeof(float))
+        return HM_ENGINE_E_PROTOCOL;
+    std::memcpy(host_out, slot.result, size_t(count) * sizeof(float));
+    return HM_ENGINE_OK;
+}
 hm_engine_status_t allreduce_f32_to_bf16(Engine &e, const float *dev, uint16_t *out, uint32_t count) {
     return reduce(e, dev, out, count);
 }
@@ -445,6 +475,20 @@ hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t lo
                                       float *full) {
     if (cols != 1) return HM_ENGINE_E_PROTOCOL;
     return gather_columns(e,local,1,local_rows,row_off,total_rows,full,ShardSplit::Rows);
+}
+
+hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_t per_rank_bytes,
+                                         void *dst_3x) {
+    if (!e.fabric.connected || !e.fabric.rdma || !local_src || !dst_3x || !per_rank_bytes ||
+        per_rank_bytes * 3u > HM_RDMA_MAX_PAYLOAD_BYTES)
+        return HM_ENGINE_E_PROTOCOL;
+    size_t offsets[3] = {0u, per_rank_bytes, 2u * per_rank_bytes};
+    size_t bytes[3] = {per_rank_bytes, per_rank_bytes, per_rank_bytes};
+    auto *out = static_cast<uint8_t *>(dst_3x);
+    std::memcpy(out + offsets[e.cfg.rank], local_src, per_rank_bytes);
+    auto rc = hm_rdma_allgather_bytes(e.fabric.rdma, 0, offsets, bytes,
+                                      out + offsets[e.cfg.rank], out);
+    return map_t_at(rc, "allgather_equal", per_rank_bytes, 0);
 }
 
 hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0) {

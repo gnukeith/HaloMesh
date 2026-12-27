@@ -3050,7 +3050,12 @@ __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, h
         const unsigned groups = k / 8;
         const unsigned q = threadIdx.x & 3u;
         const unsigned offset = q * 8;
-        auto accum = [&](unsigned step, const hm::ZipStrip &v) {
+        const unsigned shift = (k >= 2048 && !(k % 1024)) ? ((col * 8u) % groups) : 0u;
+        auto gidx = [&](unsigned step) {
+            unsigned g = step + shift;
+            return g >= groups ? g - groups : g;
+        };
+        auto accum = [&](unsigned g, const hm::ZipStrip &v) {
             float wf[8];
 #pragma unroll
             for (unsigned j = 0; j < 8; ++j) wf[j] = expand(v[j]);
@@ -3061,7 +3066,7 @@ __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, h
                 }
                 hm::ZipStrip a;
                 __builtin_memcpy(&a, __builtin_assume_aligned(
-                    x + ((first + r) * k + step * 8) / 8, 16), sizeof(a));
+                    x + ((first + r) * k + g * 8) / 8, 16), sizeof(a));
 #pragma unroll
                 for (unsigned j = 0; j < 8; ++j)
                     sums[r][j % 4] = fmaf(wf[j], expand(a[j]), sums[r][j % 4]);
@@ -3071,8 +3076,8 @@ __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, h
             constexpr auto Policy = SmNt ? hm::bench::Load::sm_nt : hm::bench::Load::normal;
             const hm::ZipRow zr = hm::zip_row(packed, col, k, q);
             if constexpr (Rows <= 6) {
-                hm::ZipLoad s0 = lane < groups ? hm::fetch8_row<Policy>(zr, lane) : hm::ZipLoad{};
-                hm::ZipLoad next = lane + 32 < groups ? hm::fetch8_row<Policy>(zr, lane + 32) : hm::ZipLoad{};
+                hm::ZipLoad s0 = lane < groups ? hm::fetch8_row<Policy>(zr, gidx(lane)) : hm::ZipLoad{};
+                hm::ZipLoad next = lane + 32 < groups ? hm::fetch8_row<Policy>(zr, gidx(lane + 32)) : hm::ZipLoad{};
                 HeadZipCur cur{};
                 if (lane < groups) {
                     hm::ZipBlock p0 = hm::zip_quad_block(s0.word);
@@ -3088,32 +3093,33 @@ __global__ void k_head_gemv_argmax(const hm::ZipStrip *x, const uint16_t *raw, h
                         pn = hm::zip_quad_block(next.word);
                         unsigned hn = 0;
                         en = hm::load_escapes(packed, pn, offset, hn);
-                        if (step + 64 < groups) next2 = hm::fetch8_row<Policy>(zr, step + 64);
+                        if (step + 64 < groups) next2 = hm::fetch8_row<Policy>(zr, gidx(step + 64));
                     }
-                    accum(step, v);
+                    accum(gidx(step), v);
                     cur = {pn.a, pn.b, pn.c, next.sm, en};
                     next = next2;
                 }
             } else {
-                hm::ZipLoad next = lane < groups ? hm::fetch8_row<Policy>(zr, lane) : hm::ZipLoad{};
+                hm::ZipLoad next = lane < groups ? hm::fetch8_row<Policy>(zr, gidx(lane)) : hm::ZipLoad{};
                 for (unsigned step = lane; step < groups; step += 32) {
                     hm::ZipLoad cur = next;
-                    if (step + 32 < groups) next = hm::fetch8_row<Policy>(zr, step + 32);
-                    hm::ZipStrip v = hm::unzip8(packed, hm::zip_quad_block(cur.word), size_t(step) * 8, cur.sm);
-                    accum(step, v);
+                    if (step + 32 < groups) next = hm::fetch8_row<Policy>(zr, gidx(step + 32));
+                    const unsigned g = gidx(step);
+                    hm::ZipStrip v = hm::unzip8(packed, hm::zip_quad_block(cur.word), size_t(g) * 8, cur.sm);
+                    accum(g, v);
                 }
             }
         } else {
             const size_t row_base = size_t(col) * k;
-            auto load_raw = [&](unsigned step) {
+            auto load_raw = [&](unsigned g) {
                 return __builtin_nontemporal_load(
-                    reinterpret_cast<const hm::ZipStrip *>(raw + row_base + size_t(step) * 8));
+                    reinterpret_cast<const hm::ZipStrip *>(raw + row_base + size_t(g) * 8));
             };
-            hm::ZipStrip next = lane < groups ? load_raw(lane) : hm::ZipStrip{};
+            hm::ZipStrip next = lane < groups ? load_raw(gidx(lane)) : hm::ZipStrip{};
             for (unsigned step = lane; step < groups; step += 32) {
                 hm::ZipStrip v = next;
-                if (step + 32 < groups) next = load_raw(step + 32);
-                accum(step, v);
+                if (step + 32 < groups) next = load_raw(gidx(step + 32));
+                accum(gidx(step), v);
             }
         }
 #pragma unroll
@@ -3544,6 +3550,821 @@ __global__ void k_shortlist(const float *logits, unsigned n, unsigned k, uint32_
     __syncthreads();
     if (!t && written != k) hm::reject(err, HM_INVALID_ARGUMENT);
 }
+
+/* ========================= DSpine2-b8 Device Kernels ========================= */
+
+__global__ void k_dspine2_union_l32_l36(const int32_t *l36, const int32_t *l32, int32_t *out) {
+    constexpr unsigned kHashMask = 2047u;
+    __shared__ int32_t htab[2048];
+    __shared__ int32_t s36[kIndexTopK];
+    __shared__ int32_t s32[kIndexTopK];
+    __shared__ uint8_t novel[kIndexTopK];
+    __shared__ unsigned count;
+    const unsigned t = threadIdx.x;
+    const unsigned b = blockIdx.x;
+    const int32_t *p36 = l36 + size_t(b) * kIndexTopK;
+    const int32_t *p32 = l32 + size_t(b) * kIndexTopK;
+    int32_t *dst = out + size_t(b) * (3u * kIndexTopK);
+    for (unsigned i = t; i < 2048u; i += 256) htab[i] = -1;
+    for (unsigned i = t; i < kIndexTopK; i += 256) {
+        s36[i] = p36[i];
+        s32[i] = p32[i];
+    }
+    __syncthreads();
+    for (unsigned i = t; i < kIndexTopK; i += 256) {
+        int32_t v = s36[i];
+        if (v < 0) continue;
+        unsigned slot = (uint32_t(v) * 2654435761u) & kHashMask;
+        for (unsigned probe = 0; probe < 2048u; ++probe) {
+            int32_t prev = atomicCAS(&htab[slot], -1, v);
+            if (prev == -1 || prev == v) break;
+            slot = (slot + 1u) & kHashMask;
+        }
+    }
+    __syncthreads();
+    for (unsigned i = t; i < kIndexTopK; i += 256) {
+        int32_t v = s32[i];
+        bool keep = v >= 0;
+        if (keep) {
+            unsigned slot = (uint32_t(v) * 2654435761u) & kHashMask;
+            for (unsigned probe = 0; probe < 2048u; ++probe) {
+                int32_t cur = htab[slot];
+                if (cur == -1) break;
+                if (cur == v) { keep = false; break; }
+                slot = (slot + 1u) & kHashMask;
+            }
+        }
+        novel[i] = keep ? 1u : 0u;
+    }
+    __syncthreads();
+    for (unsigned i = t; i < kIndexTopK; i += 256) dst[i] = s36[i];
+    if (!t) {
+        unsigned n = 0;
+        for (unsigned i = 0; i < kIndexTopK && n < (kDspine2SparseTopK - kIndexTopK); ++i) {
+            if (novel[i]) dst[kIndexTopK + n++] = s32[i];
+        }
+        count = n;
+    }
+    __syncthreads();
+    for (unsigned i = kIndexTopK + count + t; i < 3u * kIndexTopK; i += 256) dst[i] = -1;
+}
+
+__global__ void k_dspine2_aux_norm_cat(const uint16_t *aux, const uint16_t *w0, const uint16_t *w1,
+                                       const uint16_t *w2, const uint16_t *w3, uint16_t *out) {
+    __shared__ float sums[8];
+    const unsigned r = blockIdx.x, a = blockIdx.y, t = threadIdx.x;
+    const uint16_t *w = a == 0 ? w0 : (a == 1 ? w1 : (a == 2 ? w2 : w3));
+    const uint16_t *src = aux + (size_t(r) * kDspine2AuxLayers + a) * kHidden;
+    uint16_t *dst = out + (size_t(r) * kDspine2AuxLayers + a) * kHidden;
+    float ss = 0.f;
+    for (unsigned i = t; i < kHidden; i += 256) {
+        float v = expand(src[i]);
+        ss = fmaf(v, v, ss);
+    }
+    float inv = rsqrtf(block_sum(ss, sums) / float(kHidden) + 1e-20f);
+    for (unsigned i = t; i < kHidden; i += 256)
+        dst[i] = bf16(expand(src[i]) * inv * expand(w[i]));
+}
+
+__global__ void k_dspine2_silu_sigmoid_mul(const uint16_t *a_in, const uint16_t *g_in,
+                                           const uint16_t *g_bias, uint16_t *out, uint32_t cols) {
+    const unsigned r = blockIdx.x;
+    const size_t base = size_t(r) * cols;
+    for (unsigned c = threadIdx.x; c < cols; c += 256) {
+        float a = expand(a_in[base + c]);
+        float g = expand(g_in[base + c]) + expand(g_bias[c]);
+        float silu_a = a / (1.f + expf(-a));
+        float sig_g = 1.f / (1.f + expf(-g));
+        out[base + c] = bf16(silu_a * sig_g);
+    }
+}
+
+__global__ void k_dspine2_swa_residual_scatter(uint16_t *ring, const uint8_t *target_win_ring,
+                                               const uint16_t *swa_kv, const uint16_t *swa_kv_norm,
+                                               const uint16_t *swa_gate, const uint32_t *positions,
+                                               uint32_t *err) {
+    __shared__ float sums[8];
+    __shared__ uint16_t res_sh[kKVDim];
+    __shared__ uint16_t tgt_sh[kKVDim];
+    const unsigned r = blockIdx.x, t = threadIdx.x;
+    const uint32_t pos = positions[r];
+    const uint16_t *src = swa_kv + size_t(r) * kKVDim;
+    float ss = 0.f;
+    for (unsigned i = t; i < kKVDim; i += 256) {
+        float v = expand(src[i]);
+        ss = fmaf(v, v, ss);
+    }
+    float inv = rsqrtf(block_sum(ss, sums) / float(kKVDim) + 1e-20f);
+    for (unsigned i = t; i < kKVDim; i += 256) {
+        uint16_t normed = bf16(expand(src[i]) * inv * expand(swa_kv_norm[i]));
+        res_sh[i] = bf16(expand(normed) * expand(swa_gate[i]));
+    }
+    __syncthreads();
+    if (t < kRopeDim / 2) {
+        float phase = float(pos) * frequency(28, int(t));
+        float sn, cs;
+        sincosf(phase, &sn, &cs);
+        uint16_t *p = res_sh + (kKVDim - kRopeDim) + 2u * t;
+        float a = expand(p[0]), b = expand(p[1]);
+        p[0] = bf16(a * cs - b * sn);
+        p[1] = bf16(b * cs + a * sn);
+    }
+    const uint8_t *win_rec = target_win_ring + size_t(pos % kWindow) * kWindowBytes;
+    unpack_window_row(win_rec, tgt_sh, t, err);
+    __syncthreads();
+    uint16_t *dst = ring + size_t(pos % kWindow) * kKVDim;
+    for (unsigned i = t; i < kKVDim; i += 256)
+        dst[i] = bf16(expand(tgt_sh[i]) + expand(res_sh[i]));
+}
+
+__global__ void k_dspine2_prepare(Dspine2Batch batch, uint32_t *tokens, uint32_t *positions) {
+    const unsigned b = blockIdx.x, slot = threadIdx.x;
+    if (slot >= kDspine2Block) return;
+    const unsigned r = b * kDspine2Block + slot;
+    tokens[r] = slot ? kDspine2MaskToken : batch.slots[b].anchor;
+    positions[r] = batch.slots[b].pos + slot;
+}
+
+__global__ void k_dspine2_entry_norm_cat(Dspine2Batch batch, const uint16_t *x_blocks,
+                                         const uint16_t *mtp_enorm, const uint16_t *mtp_hnorm,
+                                         const uint16_t *ctx_enorm, const uint16_t *ctx_hnorm,
+                                         uint16_t *mtp_eh_out, uint16_t *ctx_eh_out,
+                                         float *raw_slot0_rms) {
+    __shared__ float sums[8];
+    const unsigned b = blockIdx.x, part = blockIdx.y, t = threadIdx.x;
+    const bool has_prev = batch.slots[b].previous != nullptr;
+    const uint16_t *src = part == 0 ? (x_blocks + size_t(b) * kDspine2Block * kHidden)
+                                    : batch.slots[b].previous;
+    uint16_t *mtp_dst = mtp_eh_out + (size_t(b) * 2 + part) * kHidden;
+    uint16_t *ctx_dst = ctx_eh_out + (size_t(b) * 2 + part) * kHidden;
+    if (part == 1 && !has_prev) {
+        for (unsigned i = t; i < kHidden; i += 256) mtp_dst[i] = ctx_dst[i] = 0;
+        return;
+    }
+    float ss = 0.f;
+    for (unsigned i = t; i < kHidden; i += 256) {
+        float v = expand(src[i]);
+        ss = fmaf(v, v, ss);
+    }
+    float mean_sq = block_sum(ss, sums) / float(kHidden);
+    if (part == 0 && !t) raw_slot0_rms[b] = sqrtf(fmaxf(mean_sq, 1e-6f));
+    float inv = rsqrtf(mean_sq + 1e-20f);
+    const uint16_t *mw = part == 0 ? mtp_enorm : mtp_hnorm;
+    const uint16_t *cw = part == 0 ? ctx_enorm : ctx_hnorm;
+    for (unsigned i = t; i < kHidden; i += 256) {
+        float xn = expand(src[i]) * inv;
+        mtp_dst[i] = bf16(xn * expand(mw[i]));
+        ctx_dst[i] = bf16(xn * expand(cw[i]));
+    }
+}
+
+__global__ void k_dspine2_entry_finish(Dspine2Batch batch, uint16_t *x_blocks,
+                                       const uint16_t *mtp_delta, const uint16_t *mtp_gate,
+                                       const uint16_t *slot_embed, const uint16_t *ctx_deltas,
+                                       const float *raw_slot0_rms, uint16_t *hc_out) {
+    __shared__ float sums[8];
+    __shared__ float fused_rms;
+    const unsigned b = blockIdx.x, t = threadIdx.x;
+    const bool has_prev = batch.slots[b].previous != nullptr;
+    uint16_t *xb = x_blocks + size_t(b) * kDspine2Block * kHidden;
+    float ss = 0.f;
+    for (unsigned i = t; i < kHidden; i += 256) {
+        float x0 = expand(xb[i]);
+        if (has_prev) {
+            uint16_t d = bf16(expand(mtp_delta[size_t(b) * kHidden + i]) * expand(mtp_gate[i]));
+            x0 = expand(bf16(x0 + expand(d)));
+        }
+        uint16_t v0 = bf16(x0);
+        xb[i] = v0;
+        float vf = expand(v0);
+        ss = fmaf(vf, vf, ss);
+        for (unsigned h = 0; h < kHcMult; ++h)
+            hc_out[(size_t(b) * kDspine2Block) * kHcDim + h * kHidden + i] = v0;
+    }
+    float mean_sq = block_sum(ss, sums) / float(kHidden);
+    if (!t) fused_rms = sqrtf(fmaxf(mean_sq, 1e-6f));
+    __syncthreads();
+    const float f_rms = fused_rms;
+    const float r_rms = raw_slot0_rms[b];
+    for (unsigned s = 1; s < kDspine2Block; ++s) {
+        uint16_t *xs = xb + size_t(s) * kHidden;
+        const uint16_t *cd = ctx_deltas + (size_t(b) * (kDspine2Block - 1) + (s - 1)) * kHidden;
+        uint16_t *hc_row = hc_out + (size_t(b) * kDspine2Block + s) * kHcDim;
+        for (unsigned i = t; i < kHidden; i += 256) {
+            float v = expand(xs[i]);
+            float se = expand(slot_embed[size_t(i) * (kDspine2Block - 1) + (s - 1)]);
+            uint16_t after_slot = bf16(v + f_rms * se);
+            uint16_t final_v = bf16(expand(after_slot) + r_rms * expand(cd[i]));
+            xs[i] = final_v;
+            for (unsigned h = 0; h < kHcMult; ++h) hc_row[h * kHidden + i] = final_v;
+        }
+    }
+}
+
+__global__ void k_dspine2_context(Dspine2Batch batch, unsigned stage, const uint16_t *windows,
+                                  const uint8_t *pages, const uint32_t *tables,
+                                  uint32_t page_count, const uint16_t *side, unsigned cap,
+                                  const uint16_t *local, uint16_t *kv, int32_t *idx,
+                                  uint32_t *err) {
+    constexpr unsigned win_end = kWindow;
+    constexpr unsigned glob_end = kWindow + kDspine2SparseTopK;
+    const unsigned b = blockIdx.y, r = blockIdx.x, lane = threadIdx.x;
+    const auto &s = batch.slots[b];
+    const uint16_t *ring = windows + (size_t(s.slot) * 3 + stage) * kWindow * kHeadDim;
+    const uint32_t *table = tables + size_t(s.slot) * kPageTableStride;
+    const unsigned pos = s.pos;
+    uint16_t *dst = kv + (size_t(b) * kDspine2ContextWidth + r) * kHeadDim;
+    bool valid = true;
+    if (r < win_end) {
+        valid = pos + r >= win_end;
+        if (valid) {
+            const uint16_t *src = ring + ((pos + r - win_end) % kWindow) * kHeadDim;
+            dst[lane] = src[lane];
+            dst[lane + 256] = src[lane + 256];
+        }
+    } else if (r < glob_end) {
+        int32_t t = (pos > 0 && s.picks) ? s.picks[r - win_end] : -1;
+        valid = t >= 0 && unsigned(t) < pos;
+        if (valid) {
+            unsigned page = table[t / kWindow];
+            if (page >= page_count) {
+                if (!lane) atomicExch(err, uint32_t(HM_INVALID_ARGUMENT));
+                valid = false;
+            } else if (auto *exact = dfly_global_row(side, cap, page, t)) {
+                dst[lane] = exact[lane];
+                dst[lane + 256] = exact[lane + 256];
+            } else {
+                auto *record = pages + size_t(page) * HM_KV_PAGE_BYTES +
+                               (64 * HM_SOURCE_20 + t % kWindow) * HM_LATENT_BYTES;
+                unpack_latent_row(record, dst, lane, err);
+            }
+        } else if (t != -1 && !lane) {
+            atomicExch(err, uint32_t(HM_INVALID_ARGUMENT));
+        }
+    } else {
+        const uint16_t *src = local + (size_t(b) * kDspine2Block + (r - glob_end)) * kHeadDim;
+        dst[lane] = src[lane];
+        dst[lane + 256] = src[lane + 256];
+    }
+    if (!lane) idx[size_t(b) * kDspine2ContextWidth + r] = valid ? int32_t(r) : -1;
+}
+
+// Exact 4-head KV reuse: each wave reads every KV row once for 4 heads sharing the same slot.
+__global__ void k_dspine2_scores(const uint16_t *query, const uint16_t *context, const int32_t *idx,
+                                 unsigned local_heads, float *scores) {
+    constexpr unsigned glob_end = kWindow + kDspine2SparseTopK;
+    constexpr unsigned kH = 4;
+    const unsigned b = blockIdx.z, grp = blockIdx.y, t = threadIdx.x, lane = t % 32;
+    const unsigned groups_per_slot = local_heads / kH;
+    const unsigned slot = grp / groups_per_slot;
+    const unsigned qh0 = slot * local_heads + (grp % groups_per_slot) * kH;
+    const unsigned total_qh = kDspine2Block * local_heads;
+    context += size_t(b) * kDspine2ContextWidth * kHeadDim;
+    idx += size_t(b) * kDspine2ContextWidth;
+    const uint16_t *qbase = query + (size_t(b) * total_qh + qh0) * kHeadDim;
+    float *sbase = scores + (size_t(b) * total_qh + qh0) * kDspine2ContextWidth;
+    float q[kH][kHeadDim / 32];
+#pragma unroll
+    for (unsigned h = 0; h < kH; ++h) {
+        const uint16_t *qh = qbase + size_t(h) * kHeadDim;
+#pragma unroll
+        for (unsigned i = 0; i < kHeadDim / 32; ++i) q[h][i] = expand(qh[lane + i * 32]);
+    }
+    const float scale = rsqrtf(float(kHeadDim));
+    for (unsigned r = (blockIdx.x * blockDim.x + t) / 32; r < kDspine2ContextWidth;
+         r += gridDim.x * blockDim.x / 32) {
+        const bool is_block = r >= glob_end;
+        const bool valid = is_block ? ((r - glob_end) <= slot) : (idx[r] >= 0);
+        float dot[kH]{};
+        if (valid) {
+            const uint16_t *k = context + size_t(r) * kHeadDim;
+#pragma unroll
+            for (unsigned i = 0; i < kHeadDim / 32; ++i) {
+                const float kv = expand(k[lane + i * 32]);
+#pragma unroll
+                for (unsigned h = 0; h < kH; ++h) dot[h] = fmaf(q[h][i], kv, dot[h]);
+            }
+#pragma unroll
+            for (unsigned h = 0; h < kH; ++h) dot[h] = hm::sum_wave(dot[h]) * scale;
+        }
+        if (!lane) {
+#pragma unroll
+            for (unsigned h = 0; h < kH; ++h)
+                sbase[size_t(h) * kDspine2ContextWidth + r] = valid ? dot[h] : -INFINITY;
+        }
+    }
+}
+
+__global__ void k_dspine2_normalize(float *weights, const float *sink, unsigned local_heads) {
+    __shared__ float scores[kDspine2ContextWidth];
+    __shared__ float sums[8];
+    __shared__ float peak, denom;
+    const unsigned qh = blockIdx.x, b = blockIdx.y, t = threadIdx.x, lane = t % 32;
+    const unsigned h = qh % local_heads;
+    weights += (size_t(b) * gridDim.x + qh) * kDspine2ContextWidth;
+    float best = sink[h];
+    for (unsigned r = t; r < kDspine2ContextWidth; r += 256) {
+        float v = weights[r];
+        scores[r] = v;
+        best = fmaxf(best, v);
+    }
+    for (int off = 16; off; off >>= 1) best = fmaxf(best, __shfl_down(best, off, 32));
+    if (!lane) sums[t / 32] = best;
+    __syncthreads();
+    if (!t) {
+        float p = sums[0];
+        for (unsigned i = 1; i < 8; ++i) p = fmaxf(p, sums[i]);
+        peak = p;
+    }
+    __syncthreads();
+    float total = 0.f;
+    for (unsigned r = t; r < kDspine2ContextWidth; r += 256) {
+        float e = expf(scores[r] - peak);
+        scores[r] = e;
+        total += e;
+    }
+    float sum = block_sum(total, sums);
+    if (!t) denom = sum + expf(sink[h] - peak);
+    __syncthreads();
+    const float inv_d = 1.f / denom;
+    for (unsigned r = t; r < kDspine2ContextWidth; r += 256) weights[r] = scores[r] * inv_d;
+}
+
+// Exact 4-head KV reuse for PV accumulation + shared RoPE inverse rotation per slot.
+__global__ void k_dspine2_attn_out(uint16_t *query, const uint16_t *context, const int32_t *idx,
+                                   const float *weights, unsigned local_heads,
+                                   const uint32_t *positions) {
+    constexpr unsigned glob_end = kWindow + kDspine2SparseTopK;
+    constexpr unsigned kH = 4;
+    const unsigned b = blockIdx.z, grp = blockIdx.y, t = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned groups_per_slot = local_heads / kH;
+    const unsigned slot = grp / groups_per_slot;
+    const unsigned qh0 = slot * local_heads + (grp % groups_per_slot) * kH;
+    const unsigned total_qh = kDspine2Block * local_heads;
+    const uint32_t pos = positions[b * kDspine2Block + slot];
+    context += size_t(b) * kDspine2ContextWidth * kHeadDim;
+    idx += size_t(b) * kDspine2ContextWidth;
+    uint16_t *qbase = query + (size_t(b) * total_qh + qh0) * kHeadDim;
+    const float *wbase = weights + (size_t(b) * total_qh + qh0) * kDspine2ContextWidth;
+    float c0[kH]{}, c1[kH]{};
+    for (unsigned r = 0; r < kDspine2ContextWidth; ++r) {
+        if (r < glob_end ? (idx[r] < 0) : ((r - glob_end) > slot)) continue;
+        const uint16_t *v = context + size_t(r) * kHeadDim + 2u * t;
+        const float v0 = expand(v[0]), v1 = expand(v[1]);
+#pragma unroll
+        for (unsigned h = 0; h < kH; ++h) {
+            const float a = wbase[size_t(h) * kDspine2ContextWidth + r];
+            c0[h] = fmaf(a, v0, c0[h]);
+            c1[h] = fmaf(a, v1, c1[h]);
+        }
+    }
+    if (t >= 224) {
+        float sn, cs;
+        sincosf(float(pos) * frequency(28, int(t - 224)), &sn, &cs);
+#pragma unroll
+        for (unsigned h = 0; h < kH; ++h) {
+            const float x = expand(bf16(c0[h])), y = expand(bf16(c1[h]));
+            uint16_t *row = qbase + size_t(h) * kHeadDim;
+            row[2u * t] = bf16(x * cs + y * sn);
+            row[2u * t + 1u] = bf16(y * cs - x * sn);
+        }
+    } else {
+#pragma unroll
+        for (unsigned h = 0; h < kH; ++h) {
+            uint16_t *row = qbase + size_t(h) * kHeadDim;
+            row[2u * t] = bf16(c0[h]);
+            row[2u * t + 1u] = bf16(c1[h]);
+        }
+    }
+}
+
+__global__ void k_dspine2_hc_collapse(const uint16_t *streams, const float *hc24, uint16_t *out) {
+    const unsigned r = blockIdx.x;
+    const uint16_t *s = streams + size_t(r) * kHcDim;
+    const float *p = hc24 + size_t(r) * 24;
+    uint16_t *o = out + size_t(r) * kHidden;
+    for (unsigned d = threadIdx.x; d < kHidden; d += 256)
+        o[d] = hc_pre_value(p, s[d], s[kHidden + d], s[2 * kHidden + d], s[3 * kHidden + d]);
+}
+
+__global__ void k_dspine2_silu_mul_unclipped(const uint16_t *gate, const uint16_t *up,
+                                             uint16_t *out, uint32_t cols) {
+    const unsigned r = blockIdx.x;
+    const size_t base = size_t(r) * cols;
+    for (unsigned c = threadIdx.x; c < cols; c += 256) {
+        float g = expand(gate[base + c]);
+        float u = expand(up[base + c]);
+        out[base + c] = bf16((g / (1.f + expf(-g))) * u);
+    }
+}
+
+__global__ void k_dspine2_silu_bf16(const uint16_t *in, uint16_t *out, size_t n) {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float x = expand(in[i]);
+        out[i] = bf16(x / (1.f + expf(-x)));
+    }
+}
+
+__global__ void k_dspine2_spine_res_add(const uint16_t *hn_s, const uint16_t *up_out,
+                                        float res_scale, uint16_t *h_q) {
+    const unsigned r = blockIdx.x;
+    const size_t base = size_t(r) * kHidden;
+    for (unsigned d = threadIdx.x; d < kHidden; d += 256)
+        h_q[base + d] = bf16(expand(hn_s[base + d]) + res_scale * expand(up_out[base + d]));
+}
+
+__global__ void k_dspine2_topk_local(const float *logits, uint32_t n_local, uint32_t col_off,
+                                     uint32_t k, uint32_t *ids_out, float *vals_out,
+                                     uint32_t *err) {
+    __shared__ unsigned bins[256], remaining, written;
+    __shared__ uint64_t threshold;
+    const unsigned t = threadIdx.x, row = blockIdx.x;
+    const uint32_t k_eff = n_local < k ? n_local : k;
+    logits += size_t(row) * n_local;
+    ids_out += size_t(row) * k;
+    vals_out += size_t(row) * k;
+    if (!t) { remaining = k_eff; written = 0; threshold = 0; }
+    for (int shift = 40; shift >= 0; shift -= 8) {
+        bins[t] = 0;
+        __syncthreads();
+        const uint64_t prefix = threshold >> (shift + 8);
+        for (unsigned i = t; i < n_local; i += 256) {
+            float v = logits[i];
+            if (!isfinite(v)) hm::reject(err);
+            uint64_t key = shortlist_key(v, i);
+            if ((key >> (shift + 8)) == prefix) atomicAdd(&bins[(key >> shift) & 255], 1u);
+        }
+        __syncthreads();
+        if (!t) {
+            for (int b = 255; b >= 0; --b) {
+                if (remaining <= bins[b]) {
+                    threshold |= uint64_t(b) << shift;
+                    break;
+                }
+                remaining -= bins[b];
+            }
+        }
+        __syncthreads();
+    }
+    for (unsigned i = t; i < n_local; i += 256) {
+        if (shortlist_key(logits[i], i) < threshold) continue;
+        unsigned dst = atomicAdd(&written, 1u);
+        if (dst < k_eff) {
+            ids_out[dst] = col_off + i;
+            vals_out[dst] = logits[i];
+        }
+    }
+    for (unsigned i = k_eff + t; i < k; i += 256) {
+        ids_out[i] = UINT32_MAX;
+        vals_out[i] = -INFINITY;
+    }
+    __syncthreads();
+    if (!t && written != k_eff) hm::reject(err, HM_INVALID_ARGUMENT);
+}
+
+__global__ void k_dspine2_spine_soft_embed(const uint32_t *top16_core_idx, const float *top16_vals,
+                                           const uint16_t *core_embed_rep,
+                                           const uint16_t *anchor_embeds, float beta,
+                                           const uint16_t *emb_norm_w, uint16_t *en_out,
+                                           uint32_t *err) {
+    __shared__ float p_top[kDspine2TopM];
+    __shared__ uint32_t idx_top[kDspine2TopM];
+    __shared__ float sums[8];
+    const unsigned b = blockIdx.x, slot = blockIdx.y, t = threadIdx.x;
+    uint16_t *dst = en_out + (size_t(b) * kDspine2Block + slot) * kHidden;
+    if (slot == 0) {
+        const uint16_t *src = anchor_embeds + size_t(b) * kHidden;
+        float ss = 0.f;
+        for (unsigned d = t; d < kHidden; d += 256) {
+            float v = expand(src[d]);
+            ss = fmaf(v, v, ss);
+        }
+        float inv = rsqrtf(block_sum(ss, sums) / float(kHidden) + kDspine2BridgeEps);
+        for (unsigned d = t; d < kHidden; d += 256)
+            dst[d] = bf16(expand(src[d]) * inv * expand(emb_norm_w[d]));
+        return;
+    }
+    const unsigned snd = b * (kDspine2Block - 1) + (slot - 1);
+    if (t < kDspine2TopM) {
+        idx_top[t] = top16_core_idx[size_t(snd) * kDspine2TopM + t];
+        p_top[t] = top16_vals[size_t(snd) * kDspine2TopM + t] * beta;
+    }
+    __syncthreads();
+    if (!t) {
+        bool bad = false;
+        for (unsigned m = 0; m < kDspine2TopM; ++m)
+            if (idx_top[m] >= kDspine2CoreK || !isfinite(p_top[m])) bad = true;
+        if (bad) {
+            hm::reject(err, HM_INVALID_ARGUMENT);
+            for (unsigned m = 0; m < kDspine2TopM; ++m) {
+                idx_top[m] = 0;
+                p_top[m] = 0.f;
+            }
+        } else {
+            float mx = p_top[0];
+            for (unsigned m = 1; m < kDspine2TopM; ++m) mx = fmaxf(mx, p_top[m]);
+            float sm = 0.f;
+            for (unsigned m = 0; m < kDspine2TopM; ++m) {
+                p_top[m] = expf(p_top[m] - mx);
+                sm += p_top[m];
+            }
+            float inv_s = sm > 0.f ? 1.f / sm : 0.f;
+            for (unsigned m = 0; m < kDspine2TopM; ++m)
+                p_top[m] = expand(bf16(p_top[m] * inv_s));
+        }
+    }
+    __syncthreads();
+    float ss = 0.f;
+    for (unsigned d = t; d < kHidden; d += 256) {
+        float acc = 0.f;
+#pragma unroll
+        for (unsigned m = 0; m < kDspine2TopM; ++m)
+            acc = fmaf(p_top[m], expand(core_embed_rep[size_t(idx_top[m]) * kHidden + d]), acc);
+        uint16_t e = bf16(acc);
+        dst[d] = e;
+        float ef = expand(e);
+        ss = fmaf(ef, ef, ss);
+    }
+    float inv = rsqrtf(block_sum(ss, sums) / float(kHidden) + kDspine2BridgeEps);
+    for (unsigned d = t; d < kHidden; d += 256)
+        dst[d] = bf16(expand(dst[d]) * inv * expand(emb_norm_w[d]));
+}
+
+__device__ __constant__ float kAlibiSlopes[8] = {0.f, 0.f, 0.25f, 0.5f, 1.f, 1.5f, 2.5f, 4.f};
+
+__global__ void k_dspine2_spine_alibi_recur(const uint16_t *q, const uint16_t *k, const uint16_t *v,
+                                            float *u_state, const float *rec_gate_sig, uint32_t hop,
+                                            uint16_t *u_write_bf16) {
+    constexpr unsigned H = kDspine2SpineHeads;
+    constexpr unsigned D = kDspine2SpineDim / H;
+    const unsigned b = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    __shared__ float q_sh[kDspine2Block][D];
+    __shared__ float k_sh[kDspine2Block][D];
+    __shared__ float v_sh[kDspine2Block][D];
+    __shared__ float att[kDspine2Block][kDspine2Block];
+    const size_t base = size_t(b) * kDspine2Block * kDspine2SpineDim;
+    for (unsigned s = 0; s < kDspine2Block; ++s) {
+        size_t off = base + size_t(s) * kDspine2SpineDim + size_t(h) * D + d;
+        q_sh[s][d] = expand(q[off]);
+        k_sh[s][d] = expand(k[off]);
+        v_sh[s][d] = expand(v[off]);
+    }
+    __syncthreads();
+    if (d < kDspine2Block) {
+        const float slope = kAlibiSlopes[h];
+        const float scale = rsqrtf(float(D));
+        float row_sc[kDspine2Block];
+        float mx = -INFINITY;
+        for (unsigned j = 0; j < kDspine2Block; ++j) {
+            if (j <= d) {
+                float dot = 0.f;
+                for (unsigned c = 0; c < D; ++c) dot = fmaf(q_sh[d][c], k_sh[j][c], dot);
+                float sc = dot * scale - slope * float(d - j);
+                row_sc[j] = sc;
+                mx = fmaxf(mx, sc);
+            } else {
+                row_sc[j] = -INFINITY;
+            }
+        }
+        float sm = 0.f;
+        for (unsigned j = 0; j <= d; ++j) {
+            row_sc[j] = expf(row_sc[j] - mx);
+            sm += row_sc[j];
+        }
+        float inv_s = 1.f / sm;
+        for (unsigned j = 0; j < kDspine2Block; ++j)
+            att[d][j] = j <= d ? (row_sc[j] * inv_s) : 0.f;
+    }
+    __syncthreads();
+    const float rg = hop >= 1 ? rec_gate_sig[h * D + d] : 0.f;
+    for (unsigned s = 0; s < kDspine2Block; ++s) {
+        float msg = 0.f;
+        for (unsigned j = 0; j <= s; ++j) msg = fmaf(att[s][j], v_sh[j][d], msg);
+        size_t u_off = base + size_t(s) * kDspine2SpineDim + size_t(h) * D + d;
+        float u_next = hop >= 1 ? fmaf(rg, u_state[u_off], msg) : msg;
+        u_state[u_off] = u_next;
+        if (s >= 1) {
+            size_t w_off = (size_t(b) * (kDspine2Block - 1) + (s - 1)) * kDspine2SpineDim +
+                           size_t(h) * D + d;
+            u_write_bf16[w_off] = bf16(u_next);
+        }
+    }
+}
+
+__global__ void k_dspine2_spine_write_lift(uint16_t *streams, const uint16_t *h_pre,
+                                           const float *hc24, const uint16_t *w_out,
+                                           float write_scale) {
+    __shared__ float sums[8];
+    const unsigned b = blockIdx.x, s = blockIdx.y + 1, t = threadIdx.x;
+    const unsigned row = b * kDspine2Block + s;
+    const uint16_t *hp = h_pre + size_t(row) * kHidden;
+    const uint16_t *wo = w_out + (size_t(b) * (kDspine2Block - 1) + (s - 1)) * kHidden;
+    const float *pm = hc24 + size_t(row) * 24;
+    float ss = 0.f;
+    for (unsigned d = t; d < kHidden; d += 256) {
+        float v = expand(hp[d]);
+        ss = fmaf(v, v, ss);
+    }
+    const float rms_h = sqrtf(fmaxf(block_sum(ss, sums) / float(kHidden), 1e-6f));
+    const float denom = fmaxf(pm[0] + pm[1] + pm[2] + pm[3], 1e-6f);
+    const float inv_denom = 1.f / denom;
+    uint16_t *st = streams + size_t(row) * kHcDim;
+    for (unsigned d = t; d < kHidden; d += 256) {
+        float hp_f = expand(hp[d]);
+        uint16_t delta_b = bf16(rms_h * write_scale * expand(wo[d]));
+        uint16_t hpost_b = bf16(hp_f + expand(delta_b));
+        float actual_delta = (expand(hpost_b) - hp_f) * inv_denom;
+#pragma unroll
+        for (unsigned k = 0; k < kHcMult; ++k)
+            st[k * kHidden + d] = bf16(expand(st[k * kHidden + d]) + actual_delta);
+    }
+}
+
+__global__ void k_dspine2_tail_hoist_norm(const uint16_t *h_base, const uint16_t *tail_h_norm_w,
+                                          uint16_t *hn_out, float *rms_base_out) {
+    __shared__ float sums[8];
+    const unsigned b = blockIdx.x, s = blockIdx.y, t = threadIdx.x;
+    const uint16_t *src = h_base + (size_t(b) * kDspine2Block + (s + 1)) * kHidden;
+    uint16_t *dst = hn_out + (size_t(b) * (kDspine2Block - 1) + s) * kHidden;
+    float ss = 0.f;
+    for (unsigned d = t; d < kHidden; d += 256) {
+        float v = expand(src[d]);
+        ss = fmaf(v, v, ss);
+    }
+    float mean_sq = block_sum(ss, sums) / float(kHidden);
+    if (!t) rms_base_out[b * (kDspine2Block - 1) + s] = sqrtf(fmaxf(mean_sq, 1e-8f));
+    float inv = rsqrtf(mean_sq + kDspine2BridgeEps);
+    for (unsigned d = t; d < kHidden; d += 256)
+        dst[d] = bf16(expand(src[d]) * inv * expand(tail_h_norm_w[d]));
+}
+
+__global__ void k_dspine2_tail_step_act(const uint16_t *tail_gu_e_cache, const uint32_t *prev_tokens,
+                                        const uint16_t *gh_all, const uint16_t *uh_all,
+                                        uint32_t slot, uint32_t local_inter, uint16_t *act_out,
+                                        uint32_t *err) {
+    const unsigned b = blockIdx.x;
+    const uint32_t tok = prev_tokens[b];
+    if (tok >= uint32_t(kVocab)) {
+        if (!threadIdx.x) hm::reject(err, HM_INVALID_ARGUMENT);
+        return;
+    }
+    const uint16_t *ge = tail_gu_e_cache + size_t(tok) * (2u * local_inter);
+    const uint16_t *ue = ge + local_inter;
+    const size_t h_off = (size_t(b) * (kDspine2Block - 1) + slot) * local_inter;
+    const uint16_t *gh = gh_all + h_off;
+    const uint16_t *uh = uh_all + h_off;
+    uint16_t *dst = act_out + size_t(b) * local_inter;
+    for (unsigned c = threadIdx.x; c < local_inter; c += 256) {
+        float g = expand(bf16(expand(gh[c]) + expand(ge[c])));
+        float u = expand(bf16(expand(uh[c]) + expand(ue[c])));
+        dst[c] = bf16((g / (1.f + expf(-g))) * u);
+    }
+}
+
+__global__ void k_dspine2_tail_rms_align(const uint16_t *h_base, const uint16_t *down_out,
+                                         float tail_scale1, const float *rms_all, uint32_t slot,
+                                         uint16_t *h_corr_out) {
+    __shared__ float sums[8];
+    const unsigned b = blockIdx.x, t = threadIdx.x;
+    const uint16_t *hb = h_base + (size_t(b) * kDspine2Block + slot) * kHidden;
+    const uint16_t *dn = down_out + size_t(b) * kHidden;
+    uint16_t *dst = h_corr_out + size_t(b) * kHidden;
+    float ss = 0.f;
+    for (unsigned d = t; d < kHidden; d += 256) {
+        uint16_t m = bf16(expand(hb[d]) + tail_scale1 * expand(dn[d]));
+        dst[d] = m;
+        float mf = expand(m);
+        ss = fmaf(mf, mf, ss);
+    }
+    const float rms_corr = sqrtf(fmaxf(block_sum(ss, sums) / float(kHidden), 1e-8f));
+    const float scale = rms_all[size_t(b) * (kDspine2Block - 1) + (slot - 1)] / rms_corr;
+    for (unsigned d = t; d < kHidden; d += 256) dst[d] = bf16(expand(dst[d]) * scale);
+}
+
+__global__ void k_dspine2_gather_head_rows(const uint16_t *raw, hm_zip3 packed, uint32_t local_rows,
+                                           uint32_t cols, uint32_t row_off,
+                                           const uint32_t *global_ids, uint16_t *out) {
+    const unsigned r = blockIdx.x;
+    const uint32_t gid = global_ids[r];
+    uint16_t *dst = out + size_t(r) * cols;
+    if (gid < row_off || gid >= row_off + local_rows) {
+        for (unsigned c = threadIdx.x; c < cols; c += 256) dst[c] = 0;
+        return;
+    }
+    const uint32_t local_r = gid - row_off;
+    if (!packed.sign_mantissa) {
+        const uint16_t *src = raw + size_t(local_r) * cols;
+        for (unsigned c = threadIdx.x; c < cols; c += 256) dst[c] = src[c];
+        return;
+    }
+    for (unsigned c = threadIdx.x; c < cols; c += 256) {
+        size_t i = size_t(local_r) * cols + c, block = i / 32;
+        unsigned lane = i % 32, bit = 1u << lane;
+        const auto *plane = packed.planes + 3 * block;
+        unsigned code = ((plane[0] >> lane) & 1) | (((plane[1] >> lane) & 1) << 1) |
+                        (((plane[2] >> lane) & 1) << 2);
+        unsigned exponent = packed.first + code;
+        if (code == 7) {
+            unsigned mask = plane[0] & plane[1] & plane[2];
+            exponent = packed.exponents[packed.prefix[block] + __popc(mask & (bit - 1))];
+        }
+        unsigned sm = packed.sign_mantissa[i];
+        dst[c] = uint16_t(((sm & 0x80) << 8) | (exponent << 7) | (sm & 0x7f));
+    }
+}
+
+__global__ void k_dspine2_unzip_cols(const uint16_t *raw, hm_zip3 packed, uint32_t total_cols,
+                                     uint32_t col_start, uint32_t cols_out, uint16_t *out) {
+    const unsigned r = blockIdx.x;
+    uint16_t *dst = out + size_t(r) * cols_out;
+    if (!packed.sign_mantissa) {
+        const uint16_t *src = raw + size_t(r) * total_cols + col_start;
+        for (unsigned c = threadIdx.x; c < cols_out; c += 256) dst[c] = src[c];
+        return;
+    }
+    for (unsigned c = threadIdx.x; c < cols_out; c += 256) {
+        size_t i = size_t(r) * total_cols + col_start + c, block = i / 32;
+        unsigned lane = i % 32, bit = 1u << lane;
+        const auto *plane = packed.planes + 3 * block;
+        unsigned code = ((plane[0] >> lane) & 1) | (((plane[1] >> lane) & 1) << 1) |
+                        (((plane[2] >> lane) & 1) << 2);
+        unsigned exponent = packed.first + code;
+        if (code == 7) {
+            unsigned mask = plane[0] & plane[1] & plane[2];
+            exponent = packed.exponents[packed.prefix[block] + __popc(mask & (bit - 1))];
+        }
+        unsigned sm = packed.sign_mantissa[i];
+        dst[c] = uint16_t(((sm & 0x80) << 8) | (exponent << 7) | (sm & 0x7f));
+    }
+}
+
+__global__ void k_dspine2_interleave_gu(const uint16_t *g_in, const uint16_t *u_in, uint16_t *dst,
+                                        uint32_t inter) {
+    const unsigned r = blockIdx.x;
+    const uint16_t *g = g_in + size_t(r) * inter;
+    const uint16_t *u = u_in + size_t(r) * inter;
+    uint16_t *o = dst + size_t(r) * (2u * inter);
+    for (unsigned c = threadIdx.x; c < inter; c += 256) {
+        o[c] = g[c];
+        o[inter + c] = u[c];
+    }
+}
+
+template <bool Packed>
+__global__ void k_dspine2_cand_score_shard(const hm::ZipStrip *x, const uint16_t *raw,
+                                           hm_zip3 packed, const uint32_t *cand_ids,
+                                           uint32_t k_cand, uint32_t head_off, uint32_t head_rows,
+                                           float *scores_out, uint32_t *err) {
+    const unsigned wave = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const unsigned c = blockIdx.x * 4 + wave;
+    const unsigned b = blockIdx.y;
+    if (c >= k_cand) return;
+    const uint32_t gid = cand_ids[size_t(b) * k_cand + c];
+    if (gid >= uint32_t(kVocab)) {
+        if (!lane) scores_out[size_t(b) * k_cand + c] = -INFINITY;
+        return;
+    }
+    if (gid < head_off || gid >= head_off + head_rows) {
+        if (!lane) scores_out[size_t(b) * k_cand + c] = 0.f;
+        return;
+    }
+    const unsigned col = gid - head_off;
+    constexpr unsigned groups = kHidden / 8;
+    const unsigned shift = (col * 8u) % groups;
+    auto gidx = [&](unsigned step) {
+        unsigned g = step + shift;
+        return g >= groups ? g - groups : g;
+    };
+    const hm::ZipStrip *xb = x + size_t(b) * groups;
+    float sums[4]{};
+    if constexpr (Packed) {
+        const unsigned q = threadIdx.x & 3u;
+        const hm::ZipRow zr = hm::zip_row(packed, col, kHidden, q);
+        for (unsigned step = lane; step < groups; step += 32) {
+            const unsigned g = gidx(step);
+            hm::ZipLoad ld = hm::fetch8_row<hm::bench::Load::normal>(zr, g);
+            hm::ZipStrip v = hm::unzip8(packed, hm::zip_quad_block(ld.word), size_t(g) * 8, ld.sm);
+            hm::ZipStrip a;
+            __builtin_memcpy(&a, __builtin_assume_aligned(xb + g, 16), sizeof(a));
+            hm::dense_accumulate(sums, v, a);
+        }
+    } else {
+        const hm::ZipStrip *wr = reinterpret_cast<const hm::ZipStrip *>(raw + size_t(col) * kHidden);
+        for (unsigned step = lane; step < groups; step += 32) {
+            const unsigned g = gidx(step);
+            hm::ZipStrip v = wr[g];
+            hm::ZipStrip a;
+            __builtin_memcpy(&a, __builtin_assume_aligned(xb + g, 16), sizeof(a));
+            hm::dense_accumulate(sums, v, a);
+        }
+    }
+    float dot = hm::sum_wave(hm::dense_sum(sums));
+    if (!lane) {
+        if (!isfinite(dot)) hm::reject(err);
+        scores_out[size_t(b) * k_cand + c] = dot;
+    }
+}
 } // namespace
 
 static thread_local hipStream_t g_stream = nullptr;
@@ -3686,6 +4507,168 @@ void dfly_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gat
 }
 void dfly_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids, unsigned rows) {
     k_shortlist<<<rows,256,0,g_stream>>>(logits,n,k,ids,g_err);
+}
+void dspine2_union_l32_l36(const int32_t *l36, const int32_t *l32, int32_t *out, uint32_t count) {
+    if (count) k_dspine2_union_l32_l36<<<count, 256, 0, g_stream>>>(l36, l32, out);
+}
+void dspine2_aux_norm_cat(const uint16_t *aux, const uint16_t *w0, const uint16_t *w1,
+                          const uint16_t *w2, const uint16_t *w3, uint16_t *out, uint32_t rows) {
+    if (rows)
+        k_dspine2_aux_norm_cat<<<dim3(rows, kDspine2AuxLayers), 256, 0, g_stream>>>(
+            aux, w0, w1, w2, w3, out);
+}
+void dspine2_silu_sigmoid_mul(const uint16_t *a_in, const uint16_t *g_in, const uint16_t *g_bias,
+                              uint16_t *out, uint32_t rows, uint32_t cols) {
+    if (rows && cols)
+        k_dspine2_silu_sigmoid_mul<<<rows, 256, 0, g_stream>>>(a_in, g_in, g_bias, out, cols);
+}
+void dspine2_swa_residual_scatter(uint16_t *ring, const uint8_t *target_win_ring,
+                                  const uint16_t *swa_kv, const uint16_t *swa_kv_norm,
+                                  const uint16_t *swa_gate, const uint32_t *positions,
+                                  uint32_t rows) {
+    if (rows)
+        k_dspine2_swa_residual_scatter<<<rows, 256, 0, g_stream>>>(
+            ring, target_win_ring, swa_kv, swa_kv_norm, swa_gate, positions, g_err);
+}
+void dspine2_prepare(Engine &e, const Dspine2Batch &batch) {
+    if (batch.size)
+        k_dspine2_prepare<<<batch.size, 32, 0, g_stream>>>(batch, e.group_start_dev, e.group_last_dev);
+}
+void dspine2_entry_norm_cat(const Dspine2Batch &batch, const uint16_t *x_blocks,
+                            const uint16_t *mtp_enorm, const uint16_t *mtp_hnorm,
+                            const uint16_t *ctx_enorm, const uint16_t *ctx_hnorm,
+                            uint16_t *mtp_eh_out, uint16_t *ctx_eh_out, float *raw_slot0_rms) {
+    if (batch.size)
+        k_dspine2_entry_norm_cat<<<dim3(batch.size, 2), 256, 0, g_stream>>>(
+            batch, x_blocks, mtp_enorm, mtp_hnorm, ctx_enorm, ctx_hnorm, mtp_eh_out, ctx_eh_out,
+            raw_slot0_rms);
+}
+void dspine2_entry_finish(const Dspine2Batch &batch, uint16_t *x_blocks,
+                          const uint16_t *mtp_delta, const uint16_t *mtp_gate,
+                          const uint16_t *slot_embed, const uint16_t *ctx_deltas,
+                          const float *raw_slot0_rms, uint16_t *hc_out) {
+    if (batch.size)
+        k_dspine2_entry_finish<<<batch.size, 256, 0, g_stream>>>(
+            batch, x_blocks, mtp_delta, mtp_gate, slot_embed, ctx_deltas, raw_slot0_rms, hc_out);
+}
+void dspine2_context(Engine &e, const Dspine2Batch &batch, unsigned stage) {
+    static_assert(size_t(kDspine2Slots) * kDspine2ContextWidth * kHeadDim * 2 <= kAttnKvBytes);
+    static_assert(size_t(kDspine2Slots) * kDspine2ContextWidth * 4 <= kAttnIdxBatchBytes);
+    if (batch.size)
+        k_dspine2_context<<<dim3(kDspine2ContextWidth, batch.size), 256, 0, g_stream>>>(
+            batch, stage, e.dfly_window, e.kv_pages, e.page_table_dev, e.kv_page_slot_count,
+            e.dfly_global_kv, e.dfly_kv_page_cap, e.kv_full, e.attn_kv, e.attn_idx_batch, g_err);
+}
+void dspine2_attention(Engine &e, const ModelWeights::LayerW &l, const Dspine2Batch &batch) {
+    const unsigned n = kDspine2Block * l.local_heads;
+    const unsigned n_grp = n / 4u;
+    float *scores = e.tmp_f32;
+    static_assert(size_t(kDspine2Slots) * kDspine2Block * 24 * kDspine2ContextWidth * sizeof(float) <=
+                  kTmpF32Bytes);
+    k_dspine2_scores<<<dim3(16, n_grp, batch.size), 128, 0, g_stream>>>(
+        e.q_buf, e.attn_kv, e.attn_idx_batch, l.local_heads, scores);
+    k_dspine2_normalize<<<dim3(n, batch.size), 256, 0, g_stream>>>(
+        scores, reinterpret_cast<const float *>(l.sink.ptr), l.local_heads);
+    k_dspine2_attn_out<<<dim3(4, n_grp, batch.size), 64, 0, g_stream>>>(
+        e.q_buf, e.attn_kv, e.attn_idx_batch, scores, l.local_heads, e.group_last_dev);
+}
+void dspine2_hc_collapse(const uint16_t *streams, const float *hc24, uint16_t *out, uint32_t rows) {
+    if (rows) k_dspine2_hc_collapse<<<rows, 256, 0, g_stream>>>(streams, hc24, out);
+}
+void dspine2_silu_mul_unclipped(const uint16_t *gate, const uint16_t *up, uint16_t *out,
+                                uint32_t rows, uint32_t cols) {
+    if (rows && cols)
+        k_dspine2_silu_mul_unclipped<<<rows, 256, 0, g_stream>>>(gate, up, out, cols);
+}
+void dspine2_silu_bf16(const uint16_t *in, uint16_t *out, size_t n) {
+    if (n) k_dspine2_silu_bf16<<<(n + 255) / 256, 256, 0, g_stream>>>(in, out, n);
+}
+void dspine2_spine_res_add(const uint16_t *hn_s, const uint16_t *up_out, float res_scale,
+                           uint16_t *h_q, uint32_t rows) {
+    if (rows) k_dspine2_spine_res_add<<<rows, 256, 0, g_stream>>>(hn_s, up_out, res_scale, h_q);
+}
+void dspine2_topk_local(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
+                        uint32_t k, uint32_t *ids_out, float *vals_out) {
+    if (rows && n_local && k)
+        k_dspine2_topk_local<<<rows, 256, 0, g_stream>>>(logits, n_local, col_off, k, ids_out,
+                                                         vals_out, g_err);
+}
+void dspine2_spine_soft_embed(const uint32_t *top16_core_idx, const float *top16_vals,
+                              const uint16_t *core_embed_rep, const uint16_t *anchor_embeds,
+                              float beta, const uint16_t *emb_norm_w, uint16_t *en_out,
+                              uint32_t bs) {
+    if (bs)
+        k_dspine2_spine_soft_embed<<<dim3(bs, kDspine2Block), 256, 0, g_stream>>>(
+            top16_core_idx, top16_vals, core_embed_rep, anchor_embeds, beta, emb_norm_w, en_out,
+            g_err);
+}
+void dspine2_spine_alibi_recur(const uint16_t *q, const uint16_t *k, const uint16_t *v,
+                               float *u_state, const float *rec_gate_sig, uint32_t bs,
+                               uint32_t hop, uint16_t *u_write_bf16) {
+    if (bs)
+        k_dspine2_spine_alibi_recur<<<dim3(bs, kDspine2SpineHeads),
+                                      kDspine2SpineDim / kDspine2SpineHeads, 0, g_stream>>>(
+            q, k, v, u_state, rec_gate_sig, hop, u_write_bf16);
+}
+void dspine2_spine_write_lift(uint16_t *streams, const uint16_t *h_pre, const float *hc24,
+                              const uint16_t *w_out, float write_scale, uint32_t bs) {
+    if (bs)
+        k_dspine2_spine_write_lift<<<dim3(bs, kDspine2Block - 1), 256, 0, g_stream>>>(
+            streams, h_pre, hc24, w_out, write_scale);
+}
+void dspine2_tail_hoist_norm(const uint16_t *h_base, const uint16_t *tail_h_norm_w,
+                             uint16_t *hn_out, float *rms_base_out, uint32_t bs) {
+    if (bs)
+        k_dspine2_tail_hoist_norm<<<dim3(bs, kDspine2Block - 1), 256, 0, g_stream>>>(
+            h_base, tail_h_norm_w, hn_out, rms_base_out);
+}
+void dspine2_tail_step_act(const uint16_t *tail_gu_e_cache, const uint32_t *prev_tokens,
+                           const uint16_t *gh_all, const uint16_t *uh_all, uint32_t slot,
+                           uint32_t local_inter, uint16_t *act_out, uint32_t bs) {
+    if (bs && local_inter)
+        k_dspine2_tail_step_act<<<bs, 256, 0, g_stream>>>(
+            tail_gu_e_cache, prev_tokens, gh_all, uh_all, slot, local_inter, act_out, g_err);
+}
+void dspine2_tail_rms_align(const uint16_t *h_base, const uint16_t *down_out,
+                            float tail_scale1, const float *rms_all, uint32_t slot,
+                            uint16_t *h_corr_out, uint32_t bs) {
+    if (bs)
+        k_dspine2_tail_rms_align<<<bs, 256, 0, g_stream>>>(
+            h_base, down_out, tail_scale1, rms_all, slot, h_corr_out);
+}
+void dspine2_gather_head_rows(const TensorRef &w, const uint32_t *global_ids, uint32_t count,
+                              uint32_t row_off, uint16_t *out) {
+    if (count && w.rows && w.cols)
+        k_dspine2_gather_head_rows<<<count, 256, 0, g_stream>>>(
+            reinterpret_cast<const uint16_t *>(w.ptr), w.zip3, w.rows, w.cols, row_off,
+            global_ids, out);
+}
+void dspine2_unzip_cols(const TensorRef &w, uint32_t col_start, uint32_t cols_out, uint16_t *out) {
+    if (w.rows && cols_out)
+        k_dspine2_unzip_cols<<<w.rows, 256, 0, g_stream>>>(
+            reinterpret_cast<const uint16_t *>(w.ptr), w.zip3, w.cols, col_start, cols_out, out);
+}
+void dspine2_interleave_gu(const uint16_t *g_in, const uint16_t *u_in, uint16_t *dst,
+                           uint32_t rows, uint32_t inter) {
+    if (rows && inter) k_dspine2_interleave_gu<<<rows, 256, 0, g_stream>>>(g_in, u_in, dst, inter);
+}
+hm_engine_status_t dspine2_cand_score_shard(const TensorRef &head, const uint16_t *h_corr,
+                                            const uint32_t *cand_ids, uint32_t bs, uint32_t k_cand,
+                                            uint32_t head_off, uint32_t head_rows,
+                                            float *scores_out) {
+    if (!bs || !k_cand || !head_rows || !head.ptr || !h_corr || !cand_ids || !scores_out)
+        return HM_ENGINE_E_INVALID;
+    dim3 grid((k_cand + 3u) / 4u, bs);
+    if (head.is_zip3)
+        k_dspine2_cand_score_shard<true><<<grid, 128, 0, g_stream>>>(
+            reinterpret_cast<const hm::ZipStrip *>(h_corr), nullptr, head.zip3, cand_ids, k_cand,
+            head_off, head_rows, scores_out, g_err);
+    else
+        k_dspine2_cand_score_shard<false><<<grid, 128, 0, g_stream>>>(
+            reinterpret_cast<const hm::ZipStrip *>(h_corr),
+            reinterpret_cast<const uint16_t *>(head.ptr), head.zip3, cand_ids, k_cand, head_off,
+            head_rows, scores_out, g_err);
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 }
 void embed_gather(const TensorRef &w, uint32_t rows, const uint32_t *tokens, uint16_t *out,
                   uint32_t out_cols, uint32_t token) {
@@ -3883,6 +4866,7 @@ hm_engine_status_t head_gemv_local_argmax(const TensorRef &w, const uint16_t *x,
     case 6u: dispatch_mode.template operator()<6, true>(); break;
     case 7u: dispatch_mode.template operator()<7, true>(); break;
     case 8u: dispatch_mode.template operator()<8, true>(); break;
+    case 9u: dispatch_mode.template operator()<9, true>(); break;
     default: dispatch_mode.template operator()<8, false>(); break;
     }
     return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;

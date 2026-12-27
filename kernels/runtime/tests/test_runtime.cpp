@@ -729,6 +729,63 @@ static void test_dfly_shards() {
     }
 }
 
+static void test_dspine2_shards() {
+    const char *dir = std::getenv("HALOMESH_TEST_DSPINE2_SHARDS");
+    if (!dir || !*dir) return;
+    for (uint32_t rank = 0; rank < 3; ++rank) {
+        std::string base = std::string(dir) + "/rank" + std::to_string(rank) + ".dspine2.";
+        IndexFile binary, json;
+        CHECK(parse_index_file((base + "hmidx").c_str(), rank, &binary) == HM_ENGINE_OK);
+        CHECK(parse_index_file((base + "manifest.json").c_str(), rank, &json) == HM_ENGINE_OK);
+        CHECK(binary.tensors.size() == 2456 && json.tensors.size() == binary.tensors.size());
+        auto by_name = [](auto &x, auto &y) { return x.name < y.name; };
+        std::sort(binary.tensors.begin(), binary.tensors.end(), by_name);
+        std::sort(json.tensors.begin(), json.tensors.end(), by_name);
+        int fd = open((base + "bin").c_str(), O_RDONLY);
+        CHECK(fd >= 0);
+        size_t bytes = binary.section_sizes[HM_HMIDX_SECTION_DSPINE2];
+        CHECK(bytes > (2ull << 30) && bytes < (3ull << 30));
+        auto *data = static_cast<uint8_t *>(mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0));
+        CHECK(data != MAP_FAILED);
+        close(fd);
+        size_t side_bytes = 0;
+        for (const auto &t : binary.tensors) side_bytes += tensor_side_bytes(t);
+        std::vector<uint8_t> side_buf(side_bytes + 256, 0), raw;
+        TensorSide side{side_buf.data(), side_buf.data(), side_buf.size()};
+        ModelWeights w;
+        size_t packed_z3 = 0, packed_u2 = 0;
+        for (size_t i = 0; i < binary.tensors.size(); ++i) {
+            auto &a = binary.tensors[i], &b = json.tensors[i];
+            CHECK(a.name == b.name && a.dtype == b.dtype && a.axis == b.axis);
+            CHECK(a.local_rows == b.local_rows && a.local_cols == b.local_cols);
+            CHECK(a.row_off == b.row_off && a.col_off == b.col_off && a.storage == b.storage);
+            CHECK(a.dest_off == b.dest_off && a.stored_len == b.stored_len &&
+                  a.logical_len == b.logical_len && !std::memcmp(a.sha, b.sha, 32));
+            TensorRef tr;
+            CHECK(side.bind(a, data + a.dest_off, data + a.dest_off, raw, tr));
+            if (tr.is_zip3) ++packed_z3;
+            if (tr.scales2.codes) ++packed_u2;
+            CHECK(w.tensors.emplace(a.name, tr).second);
+        }
+        CHECK(packed_z3 > 20);
+        CHECK(packed_u2 == 1152);
+        CHECK(bind_dspine2(w, rank));
+        CHECK(w.dspine2 != nullptr);
+        CHECK(w.dspine2->core_ids.dtype == DType::I64 && w.dspine2->core_ids.rows == kDspine2CoreK);
+        CHECK(w.dspine2->tail_gate_proj.rows == w.dspine2->tail_down_proj.cols);
+        CHECK(w.dspine2->aux_down.rows == w.dspine2->aux_up.cols);
+        for (auto &layer : w.dspine2->layers) {
+            CHECK(layer.experts.size() == kMtpExperts + 1);
+            CHECK(layer.experts_u2.size() == kMtpExperts);
+            CHECK(layer.experts[kMtpExperts].w1.data != nullptr);
+            CHECK(layer.experts[kMtpExperts].w1.scales != nullptr);
+        }
+        w.tensors.erase("selected_prefix_bridge.tail_down_proj.weight");
+        CHECK(!bind_dspine2(w, rank));
+        CHECK(munmap(data, bytes) == 0);
+    }
+}
+
 static bool gpu_tests() {
     auto *flag = std::getenv("HALOMESH_TEST_GPU");
     return flag && std::string_view(flag) == "1";
@@ -6851,6 +6908,294 @@ static void test_sharded_gpu_spec_sampling() {
     }
 }
 
+static void test_dspine2_runtime_and_lossless() {
+    // 1. Distributed Top-K merge: ties, single-rank concentration, NaN/sentinel filtering.
+    {
+        constexpr uint32_t rows = 2, k = 16;
+        std::vector<uint32_t> rids(3 * rows * k, UINT32_MAX);
+        std::vector<float> rvals(3 * rows * k, -INFINITY);
+        // Row 0: all 16 winners live on rank 2, with deliberate equal-score ties across ranks.
+        for (uint32_t i = 0; i < k; ++i) {
+            rids[0 * rows * k + 0 * k + i] = 100 + i;
+            rvals[0 * rows * k + 0 * k + i] = (i == 0) ? 5.0f : float(i) * 0.1f;
+            rids[1 * rows * k + 0 * k + i] = 50 + i;
+            rvals[1 * rows * k + 0 * k + i] = (i == 0) ? 5.0f : float(i) * 0.05f;
+            rids[2 * rows * k + 0 * k + i] = 200 + i;
+            rvals[2 * rows * k + 0 * k + i] = 10.0f + float(i);
+        }
+        // Row 1: exact 3-way tie at score 7.0 -> lower global ID (10 < 20 < 30) must win first.
+        rids[0 * rows * k + 1 * k + 0] = 30; rvals[0 * rows * k + 1 * k + 0] = 7.0f;
+        rids[1 * rows * k + 1 * k + 0] = 10; rvals[1 * rows * k + 1 * k + 0] = 7.0f;
+        rids[2 * rows * k + 1 * k + 0] = 20; rvals[2 * rows * k + 1 * k + 0] = 7.0f;
+        rids[2 * rows * k + 1 * k + 1] = 99; rvals[2 * rows * k + 1 * k + 1] = NAN;
+
+        std::vector<uint32_t> oids(rows * k);
+        std::vector<float> ovals(rows * k);
+        dspine2_merge_topk(rids.data(), rvals.data(), rows, k, k, oids.data(), ovals.data());
+        for (uint32_t i = 0; i < k; ++i) {
+            CHECK(oids[i] == 200 + (k - 1 - i));
+            CHECK(ovals[i] == 10.0f + float(k - 1 - i));
+        }
+        CHECK(oids[k + 0] == 10 && oids[k + 1] == 20 && oids[k + 2] == 30);
+        CHECK(oids[k + 3] == UINT32_MAX && !std::isfinite(ovals[k + 3]));
+    }
+    // Pass-1 K=1024 distributed merge against brute-force reference.
+    {
+        constexpr uint32_t k = kDspine2Pass1TopK;
+        std::vector<uint32_t> rids(3 * k);
+        std::vector<float> rvals(3 * k);
+        std::vector<std::pair<float, uint32_t>> ref;
+        Rng rng(0x5150D592ULL);
+        for (uint32_t r = 0; r < 3; ++r) {
+            for (uint32_t i = 0; i < k; ++i) {
+                uint32_t id = r * 43104u + i * 7u;
+                float v = float((rng.next() % 20001u)) * 0.001f - 10.0f;
+                rids[r * k + i] = id;
+                rvals[r * k + i] = v;
+                ref.push_back({v, id});
+            }
+        }
+        std::sort(ref.begin(), ref.end(), [](const auto &a, const auto &b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        std::vector<uint32_t> oids(k);
+        std::vector<float> ovals(k);
+        dspine2_merge_topk(rids.data(), rvals.data(), 1, k, k, oids.data(), ovals.data());
+        for (uint32_t i = 0; i < k; ++i) {
+            CHECK(oids[i] == ref[i].second && ovals[i] == ref[i].first);
+        }
+    }
+
+    // 2. DSpine2 batch, M=9 verify plan, deferred wire roundtrip, sparse-Q mode, and workspace.
+    {
+        CHECK(decode_shape(9, 16) < 0); // Odd verify width must stay off fixed-pair decode graphs.
+        Dspine2Batch db{};
+        CHECK(!db.add({0, 0, 10, 0, 16}, nullptr, nullptr));
+        CHECK(!db.add({0, 9, 10, 0, 16}, nullptr, nullptr));
+        CHECK(db.add({0, 8, 10, 0, 16}, nullptr, nullptr));
+        CHECK(db.size == 1 && db.rows() == 8);
+
+        SampleParams sp{};
+        sp.temperature = 0.7f;
+        sp.top_p = 0.95f;
+        sp.top_k = 20;
+        CHECK(spec_verify_mode(sp, false, 0, 9, 0, 8) == SpecVerifyMode::Lossless);
+        CHECK(spec_verify_mode(sp, false, 0, 9, 0, 7) == SpecVerifyMode::Missing);
+
+        // Deferred M=9 plan serialization round-trip; M=10 deferred must fail closed.
+        StepPlan p;
+        p.step_id = 42;
+        p.spec_verify = 1;
+        SlotMeta sm{};
+        sm.seq_id = 7;
+        sm.pos = 128;
+        sm.token_count = 9;
+        sm.kind = 0;
+        sm.flags = 1;
+        sm.deferred = true;
+        sm.sp.flags = 1;
+        p.slots.push_back(sm);
+        for (uint32_t j = 0; j < 9; ++j) {
+            RowPlan rp{};
+            rp.seq_id = 7;
+            rp.abs_pos = 128 + j;
+            rp.token_id = j == 0 ? 100u : 0u;
+            rp.slot_index = 0;
+            rp.flags = 3;
+            p.rows.push_back(rp);
+        }
+        std::vector<uint32_t> words;
+        CHECK(plan_build_words(p, words) == HM_ENGINE_OK);
+        StepPlan parsed;
+        plan_parse_words(words, parsed);
+        CHECK(parsed.slots.size() == 1 && parsed.slots[0].token_count == 9 &&
+              parsed.slots[0].deferred);
+
+        p.slots[0].token_count = 10;
+        p.rows.push_back(p.rows.back());
+        p.rows.back().abs_pos = 137;
+        CHECK(plan_build_words(p, words) == HM_ENGINE_OK);
+        plan_parse_words(words, parsed);
+        CHECK(parsed.slots.empty()); // Fail-closed above kMaxDraftBlock + 1.
+
+        // DSpine2 plan_drafts grants 8 drafts solo and workspace allocates exact DSpine2 buffers.
+        Engine e;
+        e.cfg.kv_pool_bytes = 64ull * HM_KV_PAGE_BYTES;
+        e.w.dspine2 = std::make_unique<ModelWeights::Dspine2W>();
+        e.w.dspine2->tail_gate_proj.rows = 1728;
+        e.suffix_limit = 0;
+        SeqState s;
+        s.slot = 0;
+        s.seq_id = 1;
+        s.processed = 256;
+        s.sp.flags = 1;
+        s.sp.temperature = 0.f;
+        DraftRequest req{&s, 55};
+        DraftBatch b;
+        CHECK(plan_drafts(e, {&req, 1}, 1, b) == HM_ENGINE_OK);
+        CHECK(b.size == 1 && b.rows == 8 && b.slots[0].count == 8);
+
+        // Filtered sampled DSpine2 must NOT reserve 7.89 MiB of unused dense pending_q_probs.
+        SeqState s_filt;
+        s_filt.slot = 1;
+        s_filt.seq_id = 2;
+        s_filt.processed = 256;
+        s_filt.sp.flags = 1;
+        s_filt.sp.temperature = 0.7f;
+        s_filt.sp.top_p = 0.95f;
+        DraftRequest req_filt{&s_filt, 55};
+        DraftBatch b_filt;
+        CHECK(plan_drafts(e, {&req_filt, 1}, 1, b_filt) == HM_ENGINE_OK);
+        CHECK(b_filt.size == 1 && b_filt.rows == 8 && s_filt.pending_q_probs.capacity() == 0);
+
+        // Mixed-layer routed HMU2 classification, unpacking, and uniform-layer preservation.
+        {
+            std::vector<uint8_t> u2_blob(56 + 64, 0);
+            std::memcpy(u2_blob.data(), "HMU2", 4);
+            uint32_t ver = 1;
+            uint64_t logical = 256, n_codes = 16, n_pages = 0, n_masks = 0, n_vals = 0;
+            uint8_t pal[4] = {120, 121, 122, 123};
+            std::memcpy(u2_blob.data() + 4, &ver, 4);
+            std::memcpy(u2_blob.data() + 8, &logical, 8);
+            std::memcpy(u2_blob.data() + 16, pal, 4);
+            std::memcpy(u2_blob.data() + 24, &n_codes, 8);
+            std::memcpy(u2_blob.data() + 32, &n_pages, 8);
+            std::memcpy(u2_blob.data() + 40, &n_masks, 8);
+            std::memcpy(u2_blob.data() + 48, &n_vals, 8);
+            for (size_t i = 0; i < 64; ++i) u2_blob[56 + i] = 0xE4u; // 0,1,2,3 repeated -> 120..123
+            std::vector<uint8_t> expected_raw(256);
+            for (size_t i = 0; i < 256; ++i) expected_raw[i] = pal[i & 3u];
+
+            std::vector<IndexTensor> mix_idx(3);
+            // Layer 0 (mixed): expert 0 is ue8m0_2bit, expert 1 is raw.
+            mix_idx[0].section = HM_HMIDX_SECTION_DSPINE2;
+            mix_idx[0].layer = 0;
+            mix_idx[0].dtype = DType::E8M0;
+            mix_idx[0].storage = HM_HMIDX_STORAGE_UE8M0_2BIT;
+            mix_idx[0].name = "mtp.0.ffn.experts.0.w1.scale";
+            mix_idx[0].logical_len = 256;
+            mix_idx[0].stored_len = u2_blob.size();
+
+            mix_idx[1] = mix_idx[0];
+            mix_idx[1].storage = HM_HMIDX_STORAGE_RAW;
+            mix_idx[1].name = "mtp.0.ffn.experts.1.w1.scale";
+            mix_idx[1].stored_len = 256;
+
+            // Layer 1 (uniform): expert 0 is ue8m0_2bit.
+            mix_idx[2] = mix_idx[0];
+            mix_idx[2].layer = 1;
+            mix_idx[2].name = "mtp.1.ffn.experts.0.w1.scale";
+
+            const LayerU2Table u2_ok = compute_layer_u2_ok(mix_idx);
+            CHECK(!layer_allows_u2(u2_ok, mix_idx[0]));
+            CHECK(!layer_allows_u2(u2_ok, mix_idx[1]));
+            CHECK(layer_allows_u2(u2_ok, mix_idx[2]));
+            CHECK(tensor_side_bytes(mix_idx[0], layer_allows_u2(u2_ok, mix_idx[0])) == 256);
+            CHECK(tensor_side_bytes(mix_idx[2], layer_allows_u2(u2_ok, mix_idx[2])) == 0);
+
+            alignas(64) uint8_t side_buf[512]{};
+            TensorSide side{side_buf, side_buf, sizeof(side_buf)};
+            std::vector<uint8_t> scratch;
+            TensorRef tr_mixed{}, tr_uniform{};
+            CHECK(side.bind(mix_idx[0], u2_blob.data(), u2_blob.data(), scratch, tr_mixed,
+                            layer_allows_u2(u2_ok, mix_idx[0])));
+            CHECK(tr_mixed.scales2.codes == nullptr);
+            CHECK(tr_mixed.ptr == side_buf);
+            CHECK(std::memcmp(tr_mixed.ptr, expected_raw.data(), 256) == 0);
+
+            CHECK(side.bind(mix_idx[2], u2_blob.data(), u2_blob.data(), scratch, tr_uniform,
+                            layer_allows_u2(u2_ok, mix_idx[2])));
+            CHECK(tr_uniform.scales2.codes != nullptr);
+            CHECK(tr_uniform.ptr == u2_blob.data());
+        }
+
+        WorkspaceBytes wb = workspace_layout(e);
+        CHECK(wb.arena > 0);
+        std::vector<uint8_t> dummy_ws(256);
+        e.ws = dummy_ws.data();
+        workspace_layout(e);
+        CHECK(e.main_hidden != nullptr && e.dfly_staged == nullptr && e.mtp_ring == nullptr);
+        CHECK(e.dfly_hidden != nullptr && e.dfly_picks != nullptr && e.dfly_window != nullptr);
+        CHECK(e.dspine2_u_state != nullptr && e.dspine2_cand_ids != nullptr &&
+              e.dspine2_cand_vals != nullptr && e.dspine2_tail_gh != nullptr &&
+              e.dspine2_tail_uh != nullptr && e.dspine2_tail_rms != nullptr &&
+              e.dspine2_swa_tmp != nullptr);
+        e.ws = nullptr;
+    }
+
+    // 3. Analytical exactness proof of sparse-Q rejection sampling with top_k + top_p target.
+    {
+        constexpr int V = 64;
+        float t_logits[V], d_logits[16];
+        uint32_t d_ids[16];
+        for (int i = 0; i < V; ++i) t_logits[i] = float((i * 17) % 23) * 0.25f - 2.0f;
+        for (int i = 0; i < 16; ++i) {
+            d_ids[i] = uint32_t((i * 3) % V); // Partial overlap + disjoint support.
+            d_logits[i] = float((i * 11) % 19) * 0.3f - 1.5f;
+        }
+        std::vector<double> P, Q_sub;
+        build_distribution(t_logits, V, 0.7f, 20u, 0.95f, P);
+        build_distribution(d_logits, 16, 0.7f, 20u, 0.95f, Q_sub);
+        std::vector<double> Q(V, 0.0);
+        for (int i = 0; i < 16; ++i) Q[d_ids[i]] = Q_sub[i];
+        double accept_mass = 0.0, res_mass = 0.0;
+        std::vector<double> res(V, 0.0);
+        for (int t = 0; t < V; ++t) {
+            accept_mass += std::min(P[t], Q[t]);
+            res[t] = std::max(0.0, P[t] - Q[t]);
+            res_mass += res[t];
+        }
+        CHECK(std::fabs((1.0 - accept_mass) - res_mass) < 1e-12);
+        for (int t = 0; t < V; ++t) {
+            double emitted = std::min(P[t], Q[t]) +
+                             (res_mass > 0.0 ? (1.0 - accept_mass) * (res[t] / res_mass) : 0.0);
+            CHECK(std::fabs(emitted - P[t]) < 1e-12);
+        }
+
+        // Regression (P1.1): SparseQRow stores double probabilities so extreme-temperature
+        // tails (below float min_subnormal ~1.4e-45) stay exact and non-zero.
+        static_assert(sizeof(SeqState::SparseQRow::probs[0]) == sizeof(double));
+        SeqState::SparseQRow sq{};
+        float sharp_logits[4] = {0.0f, -6.0f, -10.0f, -15.0f};
+        std::vector<double> sharp_q;
+        build_distribution(sharp_logits, 4, 0.1f, 0u, 1.0f, sharp_q);
+        sq.count = 4;
+        for (uint32_t i = 0; i < 4; ++i) {
+            sq.ids[i] = 100u + i;
+            sq.probs[i] = sharp_q[i];
+        }
+        // exp(-15 / 0.1) = exp(-150) ~= 7.17e-66: flushes to 0.0f in float, exact in double.
+        CHECK(float(sq.probs[3]) == 0.0f);
+        CHECK(sq.probs[3] > 0.0 && sq.probs[3] < 1e-60);
+    }
+
+    // 4. Regression (P2.3 & P0.1): invalid candidate filtering and prefix window layout bounds.
+    {
+        uint32_t r_ids[3 * 4] = {
+            10, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+            20, 30, UINT32_MAX, UINT32_MAX,
+            UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX,
+        };
+        float r_vals[3 * 4] = {
+            -50.0f, -INFINITY, NAN, 0.0f,
+            -100.0f, -25.0f, -INFINITY, -INFINITY,
+            0.0f, 10.0f, NAN, -INFINITY,
+        };
+        uint32_t out_ids[4]{};
+        float out_vals[4]{};
+        dspine2_merge_topk(r_ids, r_vals, 1, 4, 4, out_ids, out_vals);
+        CHECK(out_ids[0] == 30u && out_vals[0] == -25.0f);
+        CHECK(out_ids[1] == 10u && out_vals[1] == -50.0f);
+        CHECK(out_ids[2] == 20u && out_vals[2] == -100.0f);
+        CHECK(out_ids[3] == UINT32_MAX && out_vals[3] == -INFINITY);
+
+        for (unsigned stage = 0; stage < 3u; ++stage) {
+            CHECK(size_t(37u + stage + 1u) * kWindow * kWindowBytes <= kSpecSnapWinBytes);
+        }
+        CHECK(kPrefixDflyWindow + kDflyWindowBytes <= prefix_bytes(true));
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 1) {
         if (argc != 2 || std::string_view(argv[1]) != "--fabric-parity" || !gpu_tests() ||
@@ -6882,6 +7227,8 @@ int main(int argc, char **argv) {
     test_engram_asset();
     test_loader_fail_closed();
     test_dfly_shards();
+    test_dspine2_shards();
+    test_dspine2_runtime_and_lossless();
     oracle::test();
     test_u2_shards();
     test_engram_layout();

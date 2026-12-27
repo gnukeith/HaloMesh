@@ -326,6 +326,14 @@ void workspace_free(Engine &e) {
     w.dfly_arena.release();
     w.dfly_side.release();
     w.dfly.reset();
+    if (w.dspine2) {
+        if (w.dspine2->tail_gu_e_cache) report_cleanup(hipFree(w.dspine2->tail_gu_e_cache));
+        if (w.dspine2->tail_gu_h) report_cleanup(hipFree(w.dspine2->tail_gu_h));
+        if (w.dspine2->core_head_bal) report_cleanup(hipFree(w.dspine2->core_head_bal));
+        if (w.dspine2->core_embed_rep) report_cleanup(hipFree(w.dspine2->core_embed_rep));
+        if (w.dspine2->fp32_controls_dev) report_cleanup(hipFree(w.dspine2->fp32_controls_dev));
+        w.dspine2.reset();
+    }
     w.layers.clear();
     w.tensors.clear();
     w.vision_blocks.clear();
@@ -410,6 +418,9 @@ hm_engine_status_t workspace_init(Engine &e) {
     if (e.w.dfly)
         for (auto &layer : e.w.dfly->layers)
             if (!append(layer, kMtpExperts)) return HM_ENGINE_E_LOAD;
+    if (e.w.dspine2)
+        for (auto &layer : e.w.dspine2->layers)
+            if (!append(layer, kMtpExperts + 1)) return HM_ENGINE_E_LOAD;
     if (hipMalloc(reinterpret_cast<void **>(&e.experts_dev), flat_ex.size() * sizeof(hm_expert)) !=
         hipSuccess)
         return HM_ENGINE_E_HIP;
@@ -434,6 +445,15 @@ hm_engine_status_t workspace_init(Engine &e) {
     }
     if (e.w.dfly)
         for (auto &layer : e.w.dfly->layers) {
+            layer.experts_dev = expert;
+            expert += layer.experts.size();
+        }
+    if (e.w.dspine2)
+        for (auto &layer : e.w.dspine2->layers) {
+            if (!layer.experts_u2.empty()) {
+                layer.experts_u2_dev = u2;
+                u2 += layer.experts_u2.size();
+            }
             layer.experts_dev = expert;
             expert += layer.experts.size();
         }
@@ -508,7 +528,7 @@ SeqState *seq_lookup(Engine &e, uint32_t seq_id, bool create) {
     SeqState *s = state.get();
     s->seq_id = seq_id;
     s->slot = slot;
-    if (e.w.dfly) {
+    if (e.w.has_ext_draft()) {
         s->dfly_prev_x_norm = e.dfly_hidden + slot * kHidden;
         s->dfly_prev_topk = e.dfly_picks + slot * 3 * kIndexTopK;
     }
@@ -707,8 +727,9 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_PREFILL_PINGPONG_MIN", e.pingpong_min, 1, kMaxRows) ||
         !number("HALOMESH_MOE_GROUPED_MIN_M", e.grouped_min, 17, kMoeGroupedMaxRows) ||
         !number("HALOMESH_DSPARK_K", e.dspark_k, 1, kMtpBlock) ||
+        !number("HALOMESH_DSPINE2_K", e.dspine2_k, 1, kDspine2Block) ||
         !number("HALOMESH_SPEC_MAX_ACTIVE", e.spec_max_active, 1, kSpecSlots) ||
-        !number("HALOMESH_SPEC_MULTI_K", e.spec_multi_k, 0, kMtpBlock) ||
+        !number("HALOMESH_SPEC_MULTI_K", e.spec_multi_k, 0, kMaxDraftBlock) ||
         !number("HALOMESH_SUFFIX_MAX_K", e.suffix_limit, 0, kSpecMaxDrafts) ||
         !number("HALOMESH_SUFFIX_MIN_MATCH", e.suffix_min, 4, 12) ||
         !number("HALOMESH_DFLY_KV_PAGES", e.dfly_kv_page_cap, 0, HM_KV_PAGE_SLOTS) ||
@@ -829,11 +850,38 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
         return st;
     }
     ops::set_ctx(e.stream, e.device_error);
+    /* Verify drafter/vision topology agrees across all 3 ranks before drafter-specific collectives. */
+    {
+        hm_rdma_inline_exchange_t ex{};
+        const uint32_t mode_bits =
+            uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
+            (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2);
+        uint32_t pre[2] = {kCmdReady, mode_bits};
+        ex.length = sizeof(pre);
+        std::memcpy(ex.local, pre, sizeof(pre));
+        st = exchange_inline(e, ex, 30000000000ULL);
+        if (st != HM_ENGINE_OK) {
+            std::fprintf(stderr, "halomesh_runtime: preflight barrier failed: %d\n", int(st));
+            return st;
+        }
+        for (int p = 0; p < 2; ++p) {
+            uint32_t peer[2]{};
+            std::memcpy(peer, ex.peer[p], sizeof(peer));
+            if (peer[0] != kCmdReady || peer[1] != mode_bits) return HM_ENGINE_E_PROTOCOL;
+        }
+    }
     st = fill_gate_biases(e);
     if (st != HM_ENGINE_OK) {
         std::fprintf(stderr, "halomesh_runtime: fill_gate_biases failed: %d rdma_health=%d\n",
                      int(st), int(hm_rdma_engine_health(e.fabric.rdma)));
         return st;
+    }
+    if (e.w.dspine2) {
+        st = dspine2_init_caches(e);
+        if (st != HM_ENGINE_OK) {
+            std::fprintf(stderr, "halomesh_runtime: dspine2_init_caches failed: %d\n", int(st));
+            return st;
+        }
     }
     if (e.w.tensors.count("vision.patch_embed.proj.weight")) {
         st = vision_gather_weights(e);
@@ -855,12 +903,12 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     /* Startup readiness barrier: verify all 3 ranks completed setup with matching QPs and geometry. */
     {
         hm_rdma_inline_exchange_t ex{};
-        uint32_t signature = uint32_t(bool(e.w.dfly));
+        uint32_t signature = uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1);
         for (uint32_t opt : {kPlanMagic, kCmdPurge, kCmdVisionSlice, kCmdVisionCancel,
                              unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
                              e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
                              e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
-                             uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.spec_max_active, e.spec_multi_k, e.shortlist,
+                             uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.dspine2_k, e.spec_max_active, e.spec_multi_k, e.shortlist,
                              e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
                              kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
                              uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync)})
@@ -1078,7 +1126,7 @@ void plan_parse_words(const std::vector<uint32_t> &words, StepPlan &plan) {
         sm.flags = uint8_t(kf >> 8);
         sm.deferred = (kf & (1u << 16)) != 0;
         if ((kf >> 17) || (sm.deferred && (!plan.spec_verify || sm.kind || sm.token_count < 2 ||
-                                           sm.token_count > kMtpBlock+1))) {
+                                           sm.token_count > kMaxDraftBlock+1))) {
             plan.clear();
             return;
         }

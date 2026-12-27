@@ -678,6 +678,12 @@ static hm_engine_status_t do_late_kv_prologue(Engine &e, const ModelWeights::Lay
     return HM_ENGINE_OK;
 }
 
+static inline int ext_draft_pick_stage(const ModelWeights &w, int layer) {
+    if (w.dfly && (layer == 28 || layer == 32 || layer == 36)) return (layer - 28) / 4;
+    if (w.dspine2 && (layer == 36 || layer == 32)) return layer == 36 ? 0 : 1;
+    return -1;
+}
+
 hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int layer,
                                       uint32_t rows, const uint16_t *x_norm,
                                       std::span<const Run> runs,
@@ -831,8 +837,8 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
         if (idx_src) {
             st = index_queries(e,layer,base,0,rows,batch.max_groups,desc);
             if (st != HM_ENGINE_OK) return st;
-            if (e.weights().dfly && (layer == 28 || layer == 32 || layer == 36))
-                ops::multi_picks(e,desc,(layer-28)/4,base);
+            if (int stage = ext_draft_pick_stage(e.weights(), layer); stage >= 0)
+                ops::multi_picks(e,desc,unsigned(stage),base);
         }
     }
     if (!multi) for (const Run &run : runs) {
@@ -960,7 +966,7 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
         if (graph) {
             // All short-context keys are in identity order. Mask unused columns
             // with -1 exactly as in the final partial tile of eager attention.
-            int stage = e.weights().dfly && (layer == 28 || layer == 32 || layer == 36) ? (layer-28)/4 : -1;
+            int stage = ext_draft_pick_stage(e.weights(), layer);
             ops::decode_gather(e,layer,src,cnt,stage,e.kv_unpack_reuse && layer > 2 && !idx_src);
             hm_attention pa{};
             pa.q = e.q_buf;
@@ -981,8 +987,8 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
             st = index_queries(e,layer,base,r0,cnt,(p0+cnt)/cr,nullptr,slot);
             if (st != HM_ENGINE_OK) return st;
         }
-        if (e.weights().dfly && (layer == 28 || layer == 32 || layer == 36)) {
-            const uint32_t stage = (layer - 28) / 4;
+        if (int stage_i = ext_draft_pick_stage(e.weights(), layer); stage_i >= 0) {
+            const uint32_t stage = uint32_t(stage_i);
             for (auto [end,id] : seq->captures) {
                 if (end <= p0 || end > p0+cnt) continue;
                 if (!copy_prefix(id,kPrefixDraftOffset+kHidden*2+stage*kIndexTopK*4,
@@ -1401,9 +1407,16 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
         const uint16_t *result = nullptr;
         auto **direct = &result;
         auto launch = [&](OutputReduction *reserved) -> hm_engine_status_t {
-            if (!ffn && !w.dfly && layer >= 37)
-                ops::hc_mean(cur,n,e.main_hidden+size_t(base)*kMtpLayers*kHidden,
-                             unsigned(layer-37)*kHidden,kMtpLayers*kHidden);
+            if (!ffn) {
+                if (w.dspine2 && (layer == 21 || layer >= 37)) {
+                    unsigned aux_slot = layer == 21 ? 0u : unsigned(layer - 36);
+                    ops::hc_mean(cur, n, e.main_hidden + size_t(base) * kDspine2AuxLayers * kHidden,
+                                 aux_slot * kHidden, kDspine2AuxLayers * kHidden);
+                } else if (!w.has_ext_draft() && layer >= 37) {
+                    ops::hc_mean(cur, n, e.main_hidden + size_t(base) * kMtpLayers * kHidden,
+                                 unsigned(layer - 37) * kHidden, kMtpLayers * kHidden);
+                }
+            }
             auto &fn = ffn ? L.hc_ffn_fn : L.hc_attn_fn;
             const bool fuse_hc_sink = e.tier1_fusions && fn.replicated && fn.rows == 24u &&
                                       n <= 16u && source.original <= 16u &&
@@ -1786,7 +1799,7 @@ struct HeadProjection {
 struct ShardedVerifyResult {
     bool handled = false;
     uint32_t count = 0;
-    uint32_t tokens[kMtpBlock + 1]{};
+    uint32_t tokens[kMaxDraftBlock + 1]{};
 };
 
 static hm_engine_status_t verify_sharded_unfiltered_batch(
@@ -1820,7 +1833,7 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
         SeqState *s = e.slot_seq[run.seqslot];
         if (!s || !s->pending_q_sharded || s->pending_q_deterministic || !spec_unfiltered(s->sp))
             continue;
-        if (run.count > kMtpBlock + 1u || s->pending_q_sharded_count < run.count - 1u) continue;
+        if (run.count > kMaxDraftBlock + 1u || s->pending_q_sharded_count < run.count - 1u) continue;
         if (s->sp.max_tokens != 0 && s->emitted >= s->sp.max_tokens) continue;
         if (n_qruns >= kMaxShardedRuns || n_vrows + run.count > kMaxShardedRows) continue;
         const uint32_t first = head.offset[run.slot_index];
@@ -2377,12 +2390,15 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     if (yoco.active())
         first_seq.pruned_target = runs.front().p0+rows < plan.slots[0].total_prompt_tokens ?
                                   plan.slots[0].total_prompt_tokens : 0;
-    if (e.w.dfly) {
+    const bool dspine2_pre_save = bool(e.w.dspine2) && plan.spec_verify;
+    if (e.w.dfly || dspine2_pre_save) {
         for (const auto &run : runs) {
             if (plan.spec_verify && !plan.slots[run.slot_index].kind) continue;
             for (auto frame : yoco.spans(kLayers-1,run.row0,run.count)) {
                 if (frame.kv_only) continue;
-                st = save_predecessor(e,*e.slot_seq[run.seqslot],frame.first,frame.count);
+                st = e.w.dspine2
+                         ? dspine2_save_predecessor(e, *e.slot_seq[run.seqslot], frame.first, frame.count)
+                         : save_predecessor(e, *e.slot_seq[run.seqslot], frame.first, frame.count);
                 if (st != HM_ENGINE_OK) return st;
             }
         }
@@ -2392,11 +2408,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     bool spec_any = false;
     for (const auto &sm : plan.slots)
         if (sm.kind != 3 && (sm.sp.flags & 1u)) spec_any = true;
-    if (!plan.spec_verify && (spec_any || cache_prefill) && rows > 0) {
+    if (!plan.spec_verify && !e.w.has_ext_draft() && (spec_any || cache_prefill) && rows > 0) {
         for (auto span : yoco.seeds(rows)) {
             // An unaligned chunk can round a seed block into dead rows.
             // Preserve the original GEMM shape without reading stale taps.
-            if (yoco.active() && !e.w.dfly)
+            if (yoco.active())
                 for (auto gap : yoco.seed_padding(span)) {
                     constexpr unsigned stride = kMtpLayers*kHidden;
                     ops::fill_zero(e.main_hidden+size_t(gap.first)*stride,size_t(gap.count)*stride*2);
@@ -2405,14 +2421,15 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             if (st != HM_ENGINE_OK) return st;
         }
     }
-    if (plan.spec_verify && !e.w.dfly && (spec_any || cache_prefill)) {
+    if (plan.spec_verify && !e.w.has_ext_draft() && (spec_any || cache_prefill)) {
         for (const auto &run : runs) {
             if (plan.slots[run.slot_index].kind != 1) continue;
             st = mtp_seed(e, run.count, row_seqslot, run.row0);
             if (st != HM_ENGINE_OK) return st;
         }
     }
-    if (cache_prefill) {
+    const bool defer_dspine2_capture = bool(e.w.dspine2) && !dspine2_pre_save;
+    if (cache_prefill && !defer_dspine2_capture) {
         for (const auto &run : runs) {
             auto &seq = *e.slot_seq[run.seqslot];
             for (auto [end,id] : seq.captures) {
@@ -2466,7 +2483,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             emitted_tokens.clear();
             SpecVerifyMode vmode = spec_verify_mode(
                 sp, s->pending_q_deterministic, s->pending_q_probs.size(), prefill ? 1 : count,
-                s->sharded_q_count());
+                s->sharded_q_count(), uint32_t(s->pending_q_sparse.size()));
             if (vmode == SpecVerifyMode::Missing) return HM_ENGINE_E_PROTOCOL;
             bool greedy = vmode == SpecVerifyMode::Greedy;
             uint32_t remaining = UINT32_MAX;
@@ -2544,7 +2561,40 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                                        0xD1B54A32D192ED03ULL));
                         if (r + 1 < count) {
                             uint32_t d = drafts[r];
-                            if (d >= kVocab || s->pending_q_probs.size() < size_t(r+1)*kVocab)
+                            if (d >= kVocab) return HM_ENGINE_E_PROTOCOL;
+                            if (!s->pending_q_sparse.empty()) {
+                                if (r >= s->pending_q_sparse.size()) return HM_ENGINE_E_PROTOCOL;
+                                const auto &sq = s->pending_q_sparse[r];
+                                double qd = 0.0;
+                                for (uint32_t ci = 0; ci < sq.count; ++ci) {
+                                    if (sq.ids[ci] == d) { qd = sq.probs[ci]; break; }
+                                }
+                                if (!(qd > 0.0 && qd <= 1.0)) return HM_ENGINE_E_PROTOCOL;
+                                double u = vrng.uniform01();
+                                if (u * qd < p_probs[d]) {
+                                    emitted_tokens.push_back(d);
+                                    if (sp.eos_token_id != 0 && d == sp.eos_token_id) {
+                                        stop = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                std::copy(p_probs.begin(), p_probs.end(), residual.begin());
+                                for (uint32_t ci = 0; ci < sq.count; ++ci) {
+                                    uint32_t tid = sq.ids[ci];
+                                    if (tid < uint32_t(kVocab)) {
+                                        double rv = residual[tid] - sq.probs[ci];
+                                        residual[tid] = rv > 0.0 ? rv : 0.0;
+                                    }
+                                }
+                                double z = 0.0;
+                                for (int t = 0; t < kVocab; ++t) z += residual[t];
+                                if (!(z > 0.0) || !std::isfinite(z)) return HM_ENGINE_E_PROTOCOL;
+                                emitted_tokens.push_back(sample_distribution(residual, vrng));
+                                stop = true;
+                                break;
+                            }
+                            if (s->pending_q_probs.size() < size_t(r+1)*kVocab)
                                 return HM_ENGINE_E_PROTOCOL;
                             const double *qp = &s->pending_q_probs[size_t(r) * kVocab];
                             double qd = qp[d];
@@ -2607,10 +2657,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                 else
                     std::memcpy(s->eng_hist, snap.hist, sizeof(snap.hist));
             }
-            if (!prefill && e.w.dfly) {
-                st = save_predecessor(e, *s, run.row0, valid_rows);
+            if (!prefill && e.w.has_ext_draft()) {
+                st = e.w.dspine2 ? dspine2_save_predecessor(e, *s, run.row0, valid_rows)
+                                 : save_predecessor(e, *s, run.row0, valid_rows);
                 if (st != HM_ENGINE_OK) return st;
-            } else if (!multi && spec_any) {
+            } else if (!multi && !e.w.has_ext_draft() && spec_any) {
                 st = mtp_seed(e, valid_rows, row_seqslot, run.row0);
                 if (st != HM_ENGINE_OK) return st;
             }
@@ -2633,7 +2684,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                 ++prefill_ready;
             }
         }
-        if (multi && !e.w.dfly && spec_any) {
+        if (multi && !e.w.has_ext_draft() && spec_any) {
             st = mtp_seed(e,rows,row_seqslot,0,true);
             if (st != HM_ENGINE_OK) return st;
         }
@@ -2678,6 +2729,35 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         }
     }
     for (const auto &run : runs) e.slot_seq[run.seqslot]->processed += run.count;
+    if (e.w.dspine2 && !dspine2_pre_save) {
+        // Keep aux_hidden_fusion + Hybrid Own-SWA completely off the Token-0 TTFT path,
+        // including for prefix-cached prefills.
+        for (const auto &run : runs) {
+            for (auto frame : yoco.spans(kLayers - 1, run.row0, run.count)) {
+                if (frame.kv_only) continue;
+                st = dspine2_save_predecessor(e, *e.slot_seq[run.seqslot], frame.first, frame.count);
+                if (st != HM_ENGINE_OK) return st;
+            }
+        }
+        if (cache_prefill) {
+            for (const auto &run : runs) {
+                auto &seq = *e.slot_seq[run.seqslot];
+                for (auto [end, id] : seq.captures) {
+                    if (yoco.active()) {
+                        auto live = yoco.spans(kLayers - 1, end - run.p0 - 1, 1);
+                        if (live.size() != 1 || live.begin()->kv_only) return HM_ENGINE_E_PROTOCOL;
+                    }
+                    st = capture_prefix(e, seq, id, run.row0 + end - run.p0 - 1);
+                    if (st != HM_ENGINE_OK) return st;
+                }
+                seq.captures.size = 0;
+                if (run.p0 + run.count >= seq.prefix_end) {
+                    seq.cuts = {};
+                    seq.prefix_end = 0;
+                }
+            }
+        }
+    }
     return finish();
 }
 

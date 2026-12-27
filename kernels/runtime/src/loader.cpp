@@ -30,6 +30,7 @@ static uint32_t itemsize(DType d) {
     case DType::BF16: return 2;
     case DType::F32: return 4;
     case DType::F8: case DType::I8: case DType::E8M0: return 1;
+    case DType::I64: return 8;
     default: return 0;
     }
 }
@@ -39,6 +40,7 @@ static DType dtype_from_name(const std::string &s) {
     if (s == "F8_E4M3") return DType::F8;
     if (s == "F8_E8M0") return DType::E8M0;
     if (s == "I8") return DType::I8;
+    if (s == "I64") return DType::I64;
     return DType::OTHER;
 }
 static DType dtype_from_code(uint32_t c) {
@@ -48,6 +50,7 @@ static DType dtype_from_code(uint32_t c) {
     case HM_HMIDX_DTYPE_I8: return DType::I8;
     case HM_HMIDX_DTYPE_F8_E4M3: return DType::F8;
     case HM_HMIDX_DTYPE_F8_E8M0: return DType::E8M0;
+    case HM_HMIDX_DTYPE_I64: return DType::I64;
     default: return DType::OTHER;
     }
 }
@@ -214,6 +217,210 @@ static bool resolve_dfly(uint32_t rank, IndexTensor &t, bool binary) {
     return true;
 }
 
+static bool dspine2_table(uint32_t rank, ModelWeights::Dspine2W &w, Layout *layout,
+                          const std::unordered_map<std::string, TensorRef> *refs) {
+    bool ok = true;
+    int layer = -1, expert = -1;
+    auto tensor = [&](const std::string &name, uint32_t rows, uint32_t cols = 1,
+                      DType dtype = DType::BF16, int axis = 0, int group = -1,
+                      uint32_t scale_div = 1) {
+        if (refs) {
+            auto it = refs->find(name);
+            if (it != refs->end()) return it->second;
+            ok = false;
+            return TensorRef{};
+        }
+        auto &t = (*layout)[name];
+        t.glob_rows = t.local_rows = rows;
+        t.glob_cols = t.local_cols = cols;
+        t.dtype = dtype;
+        t.scale = dtype == DType::E8M0;
+        t.layer = layer;
+        t.expert = expert;
+        t.axis = axis;
+        t.replicated = !axis;
+        if (axis) {
+            uint32_t dim = axis == 1 ? rows : cols;
+            uint32_t &offset = axis == 1 ? t.row_off : t.col_off;
+            uint32_t &local = axis == 1 ? t.local_rows : t.local_cols;
+            if (group >= 0) {
+                int first, count;
+                group_alloc(group, rank, &first, &count);
+                offset = uint32_t(first) * (dim / kOGroups);
+                local = uint32_t(count) * (dim / kOGroups);
+            } else if (expert >= 0) {
+                local = dim / 3;
+                offset = rank * local;
+            } else {
+                uint32_t logical_dim = dim * scale_div;
+                int widths[3];
+                split32_extents(int(logical_dim), widths);
+                offset = uint32_t(split32_offset(int(logical_dim), int(rank))) / scale_div;
+                local = uint32_t(widths[rank]) / scale_div;
+            }
+        }
+        return TensorRef{};
+    };
+    constexpr auto bf = DType::BF16, fp = DType::F32, f8 = DType::F8, e8 = DType::E8M0;
+    for (uint32_t i = 0; i < kDspine2AuxLayers; ++i)
+        w.aux_norms[i] = tensor("aux_hidden_fusion.aux_norms." + std::to_string(i) + ".weight", kHidden);
+    w.aux_l40_norm = tensor("aux_hidden_fusion.l40_norm.weight", kHidden);
+    w.aux_down = tensor("aux_hidden_fusion.down.weight", kDspine2AuxRank, kDspine2AuxLayers * kHidden, bf, 1);
+    w.aux_gate = tensor("aux_hidden_fusion.gate.weight", kDspine2AuxRank, kHidden, bf, 1);
+    w.aux_gate_bias = tensor("aux_hidden_fusion.gate.bias", kDspine2AuxRank, 1, bf, 1);
+    w.aux_up = tensor("aux_hidden_fusion.up.weight", kHidden, kDspine2AuxRank, bf, 2);
+
+    const std::string sb = "selected_prefix_bridge.";
+    w.core_ids = tensor(sb + "core_ids", kDspine2CoreK, 1, DType::I64);
+    w.raw_inv_temp = tensor(sb + "fp32_controls.raw_inv_temp", 2, 1, fp);
+    w.read_res_scales = tensor(sb + "fp32_controls.read_res_scales", 2, 1, fp);
+    w.write_scales = tensor(sb + "fp32_controls.write_scales", 2, 1, fp);
+    w.tail_scales = tensor(sb + "fp32_controls.tail_scales", 3, 1, fp);
+    w.rec_gate_biases = tensor(sb + "fp32_controls.rec_gate_biases", 1, kDspine2SpineDim, fp);
+    for (int h = 0; h < 2; ++h) {
+        std::string hs = std::to_string(h);
+        w.emb_norms[h] = tensor(sb + "emb_norms." + hs + ".weight", kHidden);
+        w.read_norms[h] = tensor(sb + "read_norms." + hs + ".weight", kHidden);
+        w.state_norms[h] = tensor(sb + "state_norms." + hs + ".weight", kHidden);
+        w.read_down[h] = tensor(sb + "read_down." + hs + ".weight", kDspine2TransRank, kHidden, bf, 1);
+        w.read_gate[h] = tensor(sb + "read_gate." + hs + ".weight", kDspine2TransRank, kHidden, bf, 1);
+        w.read_up[h] = tensor(sb + "read_up." + hs + ".weight", kHidden, kDspine2TransRank, bf, 2);
+        w.write_projs[h] = tensor(sb + "write_projs." + hs + ".weight", kHidden, kDspine2SpineDim, bf, 2);
+    }
+    w.spine_pfx_q = tensor(sb + "spine_pfx_q.weight", kDspine2SpineDim, kHidden, bf, 2);
+    w.spine_pfx_k = tensor(sb + "spine_pfx_k.weight", kDspine2SpineDim, kHidden, bf, 2);
+    w.spine_pfx_v = tensor(sb + "spine_pfx_v.weight", kDspine2SpineDim, kHidden, bf, 2);
+    w.tail_h_norm = tensor(sb + "tail_h_norm.weight", kHidden);
+    w.tail_embed_norm = tensor(sb + "tail_embed_norm.weight", kHidden);
+    w.tail_gate_proj = tensor(sb + "tail_gate_proj.weight", kDspine2TailInter, 2 * kHidden, bf, 1);
+    w.tail_up_proj = tensor(sb + "tail_up_proj.weight", kDspine2TailInter, 2 * kHidden, bf, 1);
+    w.tail_down_proj = tensor(sb + "tail_down_proj.weight", kHidden, kDspine2TailInter, bf, 2);
+
+    for (layer = 0; layer < 3; ++layer) {
+        auto &a = w.layers[layer];
+        std::string p = "mtp." + std::to_string(layer) + ".";
+        group_alloc(layer, int(rank), &a.first_group, &a.n_groups);
+        a.local_heads = uint32_t(a.n_groups) * kHeadsPerGroup;
+        a.wq_a = tensor(p + "attn.wq_a.weight", kQLora, kHidden, f8);
+        a.wq_a_scale = tensor(p + "attn.wq_a.scale", kQLora / 32, kHidden / 32, e8);
+        a.wkv = tensor(p + "attn.wkv.weight", kKVDim, kHidden, f8);
+        a.wkv_scale = tensor(p + "attn.wkv.scale", kKVDim / 32, kHidden / 32, e8);
+        a.q_norm = tensor(p + "attn.q_norm.weight", kQLora);
+        a.kv_norm = tensor(p + "attn.kv_norm.weight", kKVDim);
+        a.wq_b = tensor(p + "attn.wq_b.weight", kHeads * kHeadDim, kQLora, f8, 1, layer);
+        a.wq_b_scale = tensor(p + "attn.wq_b.scale", (kHeads * kHeadDim) / 32, kQLora / 32, e8, 1, layer);
+        a.sink = tensor(p + "attn.attn_sink", kHeads, 1, fp, 1, layer);
+        a.wo_a = tensor(p + "attn.wo_a.weight", kOGroups * kOLora, kGroupRows, f8, 1, layer);
+        a.wo_a_scale = tensor(p + "attn.wo_a.scale", (kOGroups * kOLora) / 32, kGroupRows / 32, e8, 1, layer);
+        a.wo_b = tensor(p + "attn.wo_b.weight", kHidden, kOGroups * kOLora, f8, 2, layer);
+        a.wo_b_scale = tensor(p + "attn.wo_b.scale", kHidden / 32, (kOGroups * kOLora) / 32, e8, 2, layer);
+        a.wq_a_fp8 = a.wq_b_fp8 = a.wkv_fp8 = a.wo_a_fp8 = a.wo_b_fp8 = true;
+        w.swa_in_norm[layer] = tensor(p + "attn.swa_in_norm.weight", kHidden);
+        w.swa_wkv[layer] = tensor(p + "attn.swa_wkv.weight", kKVDim, kHidden, bf, 2);
+        w.swa_kv_norm[layer] = tensor(p + "attn.swa_kv_norm.weight", kKVDim);
+        w.swa_gate[layer] = tensor(p + "attn.swa_gate", kKVDim);
+        a.attn_norm = tensor(p + "attn_norm.weight", kHidden);
+        a.ffn_norm = tensor(p + "ffn_norm.weight", kHidden);
+        a.hc_attn_fn = tensor(p + "hc_attn_fn", 24, kHcDim, fp);
+        a.hc_ffn_fn = tensor(p + "hc_ffn_fn", 24, kHcDim, fp);
+        a.hc_attn_base = tensor(p + "hc_attn_base", 24, 1, fp);
+        a.hc_ffn_base = tensor(p + "hc_ffn_base", 24, 1, fp);
+        a.hc_attn_scale = tensor(p + "hc_attn_scale", 3, 1, fp);
+        a.hc_ffn_scale = tensor(p + "hc_ffn_scale", 3, 1, fp);
+        if (layer == 0) {
+            w.enorm = tensor(p + "mtp_fusion.enorm.weight", kHidden);
+            w.hnorm = tensor(p + "mtp_fusion.hnorm.weight", kHidden);
+            w.gate = tensor(p + "mtp_fusion.gate", kHidden);
+            w.eh_proj = tensor(p + "mtp_fusion.eh_proj.weight", kHidden, 2 * kHidden, bf, 2);
+            w.slot_embed = tensor(p + "slot_conv.slot_embed", kHidden, kDspine2Block - 1, bf);
+            w.ctx_enorm = tensor(p + "ctx_slot_init.enorm.weight", kHidden);
+            w.ctx_hnorm = tensor(p + "ctx_slot_init.hnorm.weight", kHidden);
+            w.ctx_down = tensor(p + "ctx_slot_init.down.weight", (kDspine2Block - 1) * kDspine2CtxRank, 2 * kHidden, bf, 2);
+            for (int j = 0; j < kDspine2Block - 1; ++j)
+                w.ctx_up[j] = tensor(p + "ctx_slot_init.up." + std::to_string(j) + ".weight", kHidden, kDspine2CtxRank, bf, 2);
+        }
+        if (layer == 2) w.final_norm = tensor(p + "norm.weight", kHidden);
+        std::string fp_pre = p + "ffn.";
+        a.experts_count = kMtpExperts;
+        a.moe_topk = kMtpTopK;
+        a.gate_w = tensor(fp_pre + "gate.weight", kMtpExperts, kHidden);
+        a.gate_bias = tensor(fp_pre + "gate.bias", kMtpExperts, 1, fp);
+        a.gate_bias_all = reinterpret_cast<const float *>(a.gate_bias.ptr);
+        a.sh_w1 = tensor(fp_pre + "shared_experts.w1.weight", kMoeInter, kHidden, f8, 1);
+        a.sh_s1 = tensor(fp_pre + "shared_experts.w1.scale", kMoeInter / 32, kHidden / 32, e8, 1, -1, 32);
+        a.sh_w3 = tensor(fp_pre + "shared_experts.w3.weight", kMoeInter, kHidden, f8, 1);
+        a.sh_s3 = tensor(fp_pre + "shared_experts.w3.scale", kMoeInter / 32, kHidden / 32, e8, 1, -1, 32);
+        a.sh_w2 = tensor(fp_pre + "shared_experts.w2.weight", kHidden, kMoeInter, f8, 2);
+        a.sh_s2 = tensor(fp_pre + "shared_experts.w2.scale", kHidden / 32, kMoeInter / 32, e8, 2, -1, 32);
+        if (refs) {
+            a.experts.resize(kMtpExperts + 1);
+            a.experts_u2.clear();
+        }
+        for (expert = 0; expert < kMtpExperts; ++expert) {
+            std::string ep = fp_pre + "experts." + std::to_string(expert) + ".";
+            TensorRef w1 = tensor(ep + "w1.weight", kMoeInter, kHidden / 2, DType::I8, 1);
+            TensorRef s1 = tensor(ep + "w1.scale", kMoeInter, kHidden / 32, e8, 1);
+            TensorRef w3 = tensor(ep + "w3.weight", kMoeInter, kHidden / 2, DType::I8, 1);
+            TensorRef s3 = tensor(ep + "w3.scale", kMoeInter, kHidden / 32, e8, 1);
+            TensorRef w2 = tensor(ep + "w2.weight", kHidden, kMoeInter / 2, DType::I8, 2);
+            TensorRef s2 = tensor(ep + "w2.scale", kHidden, kMoeInter / 32, e8, 2);
+            if (refs) {
+                bool packed = s1.scales2.codes != nullptr;
+                if (packed != bool(s3.scales2.codes) || packed != bool(s2.scales2.codes) ||
+                    (expert && packed != !a.experts_u2.empty())) {
+                    ok = false;
+                } else if (packed) {
+                    hm_expert_u2 u{{w1.ptr, s1.scales2}, {w3.ptr, s3.scales2}, {w2.ptr, s2.scales2}};
+                    if (!hm::valid_u2(u.w1) || !hm::valid_u2(u.w3) || !hm::valid_u2(u.w2)) ok = false;
+                    a.experts_u2.push_back(u);
+                    a.experts[expert] = {};
+                } else {
+                    a.experts[expert] = hm_expert{{w1.ptr, s1.ptr}, {w3.ptr, s3.ptr}, {w2.ptr, s2.ptr}};
+                }
+            }
+        }
+        if (refs) {
+            a.experts[kMtpExperts] = hm_expert{{a.sh_w1.ptr, a.sh_s1.ptr},
+                                               {a.sh_w3.ptr, a.sh_s3.ptr},
+                                               {a.sh_w2.ptr, a.sh_s2.ptr}};
+        }
+        expert = -1;
+    }
+    return ok;
+}
+
+bool bind_dspine2(ModelWeights &w, uint32_t rank) {
+    w.dspine2 = std::make_unique<ModelWeights::Dspine2W>();
+    return dspine2_table(rank, *w.dspine2, nullptr, &w.tensors);
+}
+
+static bool resolve_dspine2(uint32_t rank, IndexTensor &t, bool binary) {
+    static const auto layouts = [] {
+        std::array<Layout, 3> tables;
+        for (uint32_t i = 0; i < 3; ++i) {
+            ModelWeights::Dspine2W w;
+            dspine2_table(i, w, &tables[i], nullptr);
+        }
+        return tables;
+    }();
+    auto it = layouts[rank].find(t.name);
+    if (it == layouts[rank].end()) return false;
+    const auto &ref = it->second;
+    if (t.axis != ref.axis || t.replicated != ref.replicated || t.dtype != ref.dtype ||
+        (binary && (t.scale != ref.scale || t.layer != ref.layer || t.expert != ref.expert)))
+        return false;
+    t.glob_rows = ref.glob_rows;
+    t.glob_cols = ref.glob_cols;
+    t.local_rows = ref.local_rows;
+    t.local_cols = ref.local_cols;
+    t.row_off = ref.row_off;
+    t.col_off = ref.col_off;
+    t.scale = ref.scale;
+    t.layer = ref.layer;
+    t.expert = ref.expert;
+    return true;
+}
+
 /* Resolve global/local shapes and shard offsets for one tensor name. */
 static bool resolve_layout(const std::string &name, uint32_t rank, IndexTensor &t) {
     uint32_t gr = 1, gc = 1, lr = 1, lc = 1, ro = 0, co = 0;
@@ -324,6 +531,7 @@ static bool resolve_layout(const std::string &name, uint32_t rank, IndexTensor &
         } else {
             return false;
         }
+        t.layer = int16_t(L);
         bool text = name.rfind("layers.", 0) == 0;
         uint32_t experts = text ? kExperts : kMtpExperts;
         auto is = [&](const char *s) { return rest == s; };
@@ -599,8 +807,8 @@ static hm_engine_status_t parse_manifest(const std::string &text, uint32_t rank,
     if (sec != std::string::npos) {
         size_t send = 0;
         if (find_matching(text, text.find('{', sec), '{', '}', &send)) {
-            const char *names[4] = {"text", "mtp", "vision", "dfly"};
-            for (int k = 0; k < 4; ++k) {
+            const char *names[kHmidxSections] = {"text", "mtp", "vision", "dfly", "dspine2"};
+            for (int k = 0; k < int(kHmidxSections); ++k) {
                 std::string pat = std::string("\"") + names[k] + "\":{";
                 size_t p = text.find(pat, sec);
                 if (p == std::string::npos || p >= send) continue;
@@ -674,6 +882,7 @@ static hm_engine_status_t parse_manifest(const std::string &text, uint32_t rank,
         else if (secname == "mtp") t.section = HM_HMIDX_SECTION_MTP;
         else if (secname == "vision") t.section = HM_HMIDX_SECTION_VISION;
         else if (secname == "dfly") t.section = HM_HMIDX_SECTION_DFLY;
+        else if (secname == "dspine2") t.section = HM_HMIDX_SECTION_DSPINE2;
         else return HM_ENGINE_E_LOAD;
         if (axis == "full") t.axis = 0;
         else if (axis == "row") t.axis = 1;
@@ -681,9 +890,12 @@ static hm_engine_status_t parse_manifest(const std::string &text, uint32_t rank,
         else if (axis == "flat") t.axis = 3;
         else return HM_ENGINE_E_LOAD;
         parse_slice_origins(text, i, end, t.slice_origins);
-        if (t.section == HM_HMIDX_SECTION_DFLY) {
+        if (t.section == HM_HMIDX_SECTION_DFLY || t.section == HM_HMIDX_SECTION_DSPINE2) {
             uint32_t physical[2];
-            if (!resolve_dfly(rank, t, false) || !has_ls || !has_gs ||
+            const bool resolved = t.section == HM_HMIDX_SECTION_DSPINE2
+                                      ? resolve_dspine2(rank, t, false)
+                                      : resolve_dfly(rank, t, false);
+            if (!resolved || !has_ls || !has_gs ||
                 !get_shape(text, i, end, "stored_shape", physical) ||
                 physical[0] != t.glob_rows || std::max(1u, physical[1]) != t.glob_cols ||
                 gs[0] != t.glob_rows || std::max(1u, gs[1]) != t.glob_cols * (t.dtype == DType::I8 ? 2u : 1u) ||
@@ -712,7 +924,7 @@ static hm_engine_status_t parse_manifest(const std::string &text, uint32_t rank,
             t.local_rows = ls[0];
             t.local_cols = has_gs && gs[1] != 0 && ls[1] != 0 ? ls[1] : (ls[1] ? ls[1] : 1);
         }
-        if (has_gs && t.section != HM_HMIDX_SECTION_DFLY) {
+        if (has_gs && t.section != HM_HMIDX_SECTION_DFLY && t.section != HM_HMIDX_SECTION_DSPINE2) {
             t.glob_rows = gs[0];
             t.glob_cols = gs[1] ? gs[1] : 1;
         }
@@ -823,7 +1035,7 @@ hm_engine_status_t parse_index_file(const char *path, uint32_t rank, IndexFile *
         for (uint32_t k = 0; k < h.section_count; ++k) {
             hm_hmidx_section_t s;
             std::memcpy(&s, data.data() + h.section_offset + uint64_t(k) * sizeof(s), sizeof(s));
-            if (s.reserved != 0 || s.reserved2 != 0 || s.section > 3 || out->section_has_sha[s.section]) return HM_ENGINE_E_LOAD;
+            if (s.reserved != 0 || s.reserved2 != 0 || s.section >= kHmidxSections || out->section_has_sha[s.section]) return HM_ENGINE_E_LOAD;
             out->section_sizes[s.section] = s.size;
             std::memcpy(out->section_sha[s.section], s.sha256, 32);
             out->section_has_sha[s.section] = true;
@@ -834,7 +1046,7 @@ hm_engine_status_t parse_index_file(const char *path, uint32_t rank, IndexFile *
         for (uint32_t k = 0; k < h.tensor_count; ++k) {
             hm_hmidx_tensor_t t;
             std::memcpy(&t, data.data() + tensor_off + uint64_t(k) * sizeof(t), sizeof(t));
-            if (t.tensor_id != k || t.section > 3) return HM_ENGINE_E_LOAD;
+            if (t.tensor_id != k || t.section >= kHmidxSections) return HM_ENGINE_E_LOAD;
             std::string name;
             if (!str_at(t.name_offset, t.name_len, &name)) return HM_ENGINE_E_LOAD;
             if (!seen_names.emplace(name, true).second) return HM_ENGINE_E_LOAD;
@@ -855,8 +1067,11 @@ hm_engine_status_t parse_index_file(const char *path, uint32_t rank, IndexFile *
             it.expert = t.expert == UINT32_MAX ? -1 : int(t.expert);
             if (t.axis > 3 || t.storage > HM_HMIDX_STORAGE_MODE_A) return HM_ENGINE_E_LOAD;
             it.axis = int(t.axis);
-            if (it.section == HM_HMIDX_SECTION_DFLY) {
-                if (!resolve_dfly(rank, it, true) || t.flags > 3 ||
+            if (it.section == HM_HMIDX_SECTION_DFLY || it.section == HM_HMIDX_SECTION_DSPINE2) {
+                const bool resolved = it.section == HM_HMIDX_SECTION_DSPINE2
+                                          ? resolve_dspine2(rank, it, true)
+                                          : resolve_dfly(rank, it, true);
+                if (!resolved || t.flags > 3 ||
                     t.source_length != uint64_t(it.glob_rows)*it.glob_cols*itemsize(it.dtype))
                     return HM_ENGINE_E_LOAD;
             } else if (!resolve_layout(name, rank, it)) return HM_ENGINE_E_LOAD;
@@ -932,11 +1147,30 @@ static bool apply_patches(std::vector<uint8_t> &out, size_t off, uint32_t total,
     }
     return total_masks == uint64_t(vals_count - 1);
 }
-bool routed_u2(const IndexTensor &t) {
-    return t.storage == HM_HMIDX_STORAGE_UE8M0_2BIT && t.dtype == DType::E8M0 &&
-           t.section <= HM_HMIDX_SECTION_MTP && t.name.find(".ffn.experts.") != std::string::npos &&
+static bool is_routed_scale(const IndexTensor &t) {
+    return t.dtype == DType::E8M0 &&
+           (t.section <= HM_HMIDX_SECTION_MTP || t.section == HM_HMIDX_SECTION_DSPINE2) &&
+           t.name.find(".ffn.experts.") != std::string::npos &&
            (t.name.ends_with(".w1.scale") || t.name.ends_with(".w3.scale") ||
             t.name.ends_with(".w2.scale"));
+}
+bool routed_u2(const IndexTensor &t) {
+    return t.storage == HM_HMIDX_STORAGE_UE8M0_2BIT && is_routed_scale(t);
+}
+LayerU2Table compute_layer_u2_ok(std::span<const IndexTensor> tensors) {
+    LayerU2Table ok;
+    for (auto &sec : ok) sec.fill(true);
+    for (const auto &t : tensors) {
+        if (is_routed_scale(t) && t.storage != HM_HMIDX_STORAGE_UE8M0_2BIT &&
+            t.section < kHmidxSections && t.layer >= 0 && t.layer < kLayers) {
+            ok[t.section][t.layer] = false;
+        }
+    }
+    return ok;
+}
+bool layer_allows_u2(const LayerU2Table &ok, const IndexTensor &t) {
+    return !(is_routed_scale(t) && t.section < kHmidxSections && t.layer >= 0 &&
+             t.layer < kLayers && !ok[t.section][t.layer]);
 }
 
 // Validate host bytes before publishing a device address. Page offsets are
@@ -1445,15 +1679,15 @@ static bool native_zip3(const IndexTensor &t) {
            !(t.section == HM_HMIDX_SECTION_DFLY && t.name.find(".shared_experts.") != std::string::npos);
 }
 
-size_t tensor_side_bytes(const IndexTensor &t) {
-    if (t.storage == HM_HMIDX_STORAGE_RAW || native_zip3(t) || routed_u2(t)) return 0;
+size_t tensor_side_bytes(const IndexTensor &t, bool allow_u2) {
+    if (t.storage == HM_HMIDX_STORAGE_RAW || native_zip3(t) || (allow_u2 && routed_u2(t))) return 0;
     return (t.logical_len+255)&~size_t(255);
 }
 
 // Only formats without a device reader consume the side arena. The host
 // and device addresses can differ, including for the native scale directory.
 bool TensorSide::bind(const IndexTensor &t, const uint8_t *src, const uint8_t *dev,
-                      std::vector<uint8_t> &raw, TensorRef &tr) {
+                      std::vector<uint8_t> &raw, TensorRef &tr, bool allow_u2) {
     if (!src || !dev || !t.stored_len || t.stored_len > t.logical_len) return false;
     tr = {dev,t.logical_len,t.dtype,t.axis,t.local_rows,t.local_cols,t.glob_rows,
           t.glob_cols,t.row_off,t.col_off,t.replicated,t.scale};
@@ -1466,12 +1700,12 @@ bool TensorSide::bind(const IndexTensor &t, const uint8_t *src, const uint8_t *d
         }
     }
     if (t.storage == HM_HMIDX_STORAGE_RAW) return t.stored_len == t.logical_len;
-    if (routed_u2(t)) return scales2_view(src,dev,t.stored_len,t.logical_len,tr.scales2);
+    if (allow_u2 && routed_u2(t)) return scales2_view(src,dev,t.stored_len,t.logical_len,tr.scales2);
     if (native_zip3(t)) {
         tr.is_zip3 = zip3_view(src,dev,t.stored_len,t.logical_len,tr.zip3);
         return tr.is_zip3;
     }
-    const auto advance = tensor_side_bytes(t);
+    const auto advance = tensor_side_bytes(t, allow_u2);
     if (!host || !device || advance > remaining ||
         !storage_unpack(t.storage,src,t.stored_len,t.logical_len,raw) || raw.size() != t.logical_len)
         return false;
@@ -1506,7 +1740,7 @@ hm_engine_status_t build_model_table(Engine &e) {
     if (!ok) return HM_ENGINE_E_LOAD;
     w.head_rows = w.head.rows;
     w.head_off = w.head.row_off;
-    w.layers.resize(w.dfly ? kLayers : kLayers + kMtpLayers);
+    w.layers.resize(w.has_ext_draft() ? kLayers : kLayers + kMtpLayers);
     for (int l = 0; l < int(w.layers.size()); ++l) {
         auto &L = w.layers[l];
         bool text = l < kLayers;
@@ -1705,6 +1939,7 @@ static hm_engine_status_t load_fail(Engine &e, hm_load_shards_out_t *out, hm_eng
     w.dfly_arena.release();
     w.dfly_side.release();
     w.dfly.reset();
+    w.dspine2.reset();
     w.arena_host = w.side_host = nullptr;
     w.arena_dev = w.side_dev = nullptr;
     w.tensors.clear();
@@ -1792,34 +2027,51 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
     if (st != HM_ENGINE_OK) return load_fail(e, out, st, 1, 0, 0);
     e.manifest = idx.manifest;
     e.index_digest = idx.digest;
-    const char *index = std::getenv("HALOMESH_DFLY_INDEX");
-    const char *shard = std::getenv("HALOMESH_DFLY_SHARD");
-    if (bool(index) != bool(shard) || (index && (!*index || !*shard))) return HM_ENGINE_E_INVALID;
-    const char *paths[4] = {req.text_path, req.mtp_path, req.vision_path, shard};
-    if (idx.section_sizes[HM_HMIDX_SECTION_DFLY] != 0) return load_fail(e, out, HM_ENGINE_E_LOAD, 1, 3, 0);
+    const char *dfly_index = std::getenv("HALOMESH_DFLY_INDEX");
+    const char *dfly_shard = std::getenv("HALOMESH_DFLY_SHARD");
+    const char *ds2_index = std::getenv("HALOMESH_DSPINE2_INDEX");
+    const char *ds2_shard = std::getenv("HALOMESH_DSPINE2_SHARD");
+    if (bool(dfly_index) != bool(dfly_shard) || (dfly_index && (!*dfly_index || !*dfly_shard)))
+        return HM_ENGINE_E_INVALID;
+    if (bool(ds2_index) != bool(ds2_shard) || (ds2_index && (!*ds2_index || !*ds2_shard)))
+        return HM_ENGINE_E_INVALID;
+    if (dfly_index && ds2_index) return HM_ENGINE_E_INVALID;
+    const bool use_dspine2 = ds2_index != nullptr;
+    const char *index = use_dspine2 ? ds2_index : dfly_index;
+    const char *shard = use_dspine2 ? ds2_shard : dfly_shard;
+    const uint32_t draft_sec = use_dspine2 ? HM_HMIDX_SECTION_DSPINE2 : HM_HMIDX_SECTION_DFLY;
+    const char *paths[kHmidxSections] = {req.text_path, req.mtp_path, req.vision_path,
+                                         use_dspine2 ? nullptr : shard,
+                                         use_dspine2 ? shard : nullptr};
+    if (idx.section_sizes[HM_HMIDX_SECTION_DFLY] != 0 ||
+        idx.section_sizes[HM_HMIDX_SECTION_DSPINE2] != 0)
+        return load_fail(e, out, HM_ENGINE_E_LOAD, 1, 3, 0);
     if (index) {
         IndexFile draft;
         st = parse_index_file(index, e.cfg.rank, &draft);
         e.draft_digest = draft.digest;
-        constexpr uint32_t section = HM_HMIDX_SECTION_DFLY;
-        if (st != HM_ENGINE_OK || draft.tensors.size() != 2392 || !draft.section_sizes[section] ||
+        const size_t want_tensors = use_dspine2 ? 2456u : 2392u;
+        if (st != HM_ENGINE_OK || draft.tensors.size() != want_tensors ||
+            !draft.section_sizes[draft_sec] ||
             draft.digest_alg != HM_HMIDX_DIGEST_SHA256 ||
-            draft.section_sizes[section] > (uint64_t(4) << 30))
-            return load_fail(e, out, HM_ENGINE_E_LOAD, 1, section, 0);
+            draft.section_sizes[draft_sec] > (uint64_t(4) << 30))
+            return load_fail(e, out, HM_ENGINE_E_LOAD, 1, draft_sec, 0);
         std::erase_if(idx.tensors, [](const auto &t) { return t.section == HM_HMIDX_SECTION_MTP; });
         idx.section_sizes[HM_HMIDX_SECTION_MTP] = 0;
-        idx.section_sizes[section] = draft.section_sizes[section];
-        idx.section_has_sha[section] = draft.section_has_sha[section];
-        std::memcpy(idx.section_sha[section], draft.section_sha[section], 32);
+        idx.section_sizes[draft_sec] = draft.section_sizes[draft_sec];
+        idx.section_has_sha[draft_sec] = draft.section_has_sha[draft_sec];
+        std::memcpy(idx.section_sha[draft_sec], draft.section_sha[draft_sec], 32);
         std::sort(draft.tensors.begin(), draft.tensors.end(),
                   [](auto &x, auto &y) { return x.dest_off < y.dest_off; });
         uint64_t prev = 0;
         for (auto &t : draft.tensors) {
-            if (t.section != section || t.dest_off < prev || !t.stored_len ||
-                t.stored_len > t.logical_len || !t.has_sha ||
-                (t.storage != HM_HMIDX_STORAGE_RAW &&
-                 !(t.storage == HM_HMIDX_STORAGE_ZIPSERV3B && t.dtype == DType::BF16)))
-                return load_fail(e, out, HM_ENGINE_E_LOAD, 1, section, 0);
+            const bool valid_storage =
+                t.storage == HM_HMIDX_STORAGE_RAW ||
+                (t.storage == HM_HMIDX_STORAGE_ZIPSERV3B && t.dtype == DType::BF16) ||
+                (use_dspine2 && t.storage == HM_HMIDX_STORAGE_UE8M0_2BIT && t.dtype == DType::E8M0);
+            if (t.section != draft_sec || t.dest_off < prev || !t.stored_len ||
+                t.stored_len > t.logical_len || !t.has_sha || !valid_storage)
+                return load_fail(e, out, HM_ENGINE_E_LOAD, 1, draft_sec, 0);
             prev = t.dest_off + t.stored_len;
             idx.tensors.push_back(std::move(t));
         }
@@ -1841,10 +2093,11 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
     };
     if (!allocate(w.vision_arena, idx.section_sizes[2]))
         return load_fail(e, out, HM_ENGINE_E_HIP, 2, 2, 0);
-    if (!allocate(w.dfly_arena, idx.section_sizes[3]))
-        return load_fail(e, out, HM_ENGINE_E_HIP, 2, 3, 0);
-    uint8_t *host[4] = {nullptr, nullptr, nullptr, nullptr};
-    uint8_t *dev[4] = {nullptr, nullptr, nullptr, nullptr};
+    const uint64_t ext_draft_bytes = idx.section_sizes[3] + idx.section_sizes[4];
+    if (!allocate(w.dfly_arena, ext_draft_bytes))
+        return load_fail(e, out, HM_ENGINE_E_HIP, 2, draft_sec, 0);
+    uint8_t *host[kHmidxSections] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    uint8_t *dev[kHmidxSections] = {nullptr, nullptr, nullptr, nullptr, nullptr};
     for (int k = 0; k < 2; ++k) {
         if (!idx.section_sizes[k]) continue;
         host[k] = w.arena_host + bases[k];
@@ -1852,17 +2105,17 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
     }
     host[2] = w.vision_arena.host;
     dev[2] = w.vision_arena.dev;
-    host[3] = w.dfly_arena.host;
-    dev[3] = w.dfly_arena.dev;
+    host[draft_sec] = w.dfly_arena.host;
+    dev[draft_sec] = w.dfly_arena.dev;
     struct FdGuard {
-        int fds[4] = {-1, -1, -1, -1};
+        int fds[kHmidxSections] = {-1, -1, -1, -1, -1};
         ~FdGuard() {
             for (int &fd : fds)
                 if (fd >= 0) { close(fd); fd = -1; }
         }
     } direct_guard;
-    int (&direct_fd)[4] = direct_guard.fds;
-    bool files_present[4] = {};
+    int (&direct_fd)[kHmidxSections] = direct_guard.fds;
+    bool files_present[kHmidxSections] = {};
     std::vector<ReadJob> jobs;
     uint64_t dense_end = 0;
     for (const auto &t : idx.tensors) {
@@ -1871,7 +2124,7 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
             dense_end = std::max(dense_end, t.dest_off + t.stored_len);
     }
     dense_end = (dense_end + 4095) & ~uint64_t(4095);
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < int(kHmidxSections); ++k) {
         uint64_t sz = idx.section_sizes[k];
         if (!sz) continue;
         if (!paths[k]) return load_fail(e, out, HM_ENGINE_E_LOAD, 2, uint32_t(k), 0);
@@ -1901,6 +2154,7 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
     if (files_present[0] && direct_fd[0] >= 0) add_jobs(0, 0, dense_end);
     if (files_present[2] && direct_fd[2] >= 0) add_jobs(2, 0, idx.section_sizes[2]);
     if (files_present[3] && direct_fd[3] >= 0) add_jobs(3, 0, idx.section_sizes[3]);
+    if (files_present[4] && direct_fd[4] >= 0) add_jobs(4, 0, idx.section_sizes[4]);
     if (files_present[1] && direct_fd[1] >= 0) add_jobs(1, 0, idx.section_sizes[1]);
     if (files_present[0] && direct_fd[0] >= 0 && dense_end < idx.section_sizes[0])
         add_jobs(0, dense_end, idx.section_sizes[0]);
@@ -1912,7 +2166,7 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
         if (!ring.init(depth) || !uring_read_jobs(ring, jobs, &nvme_bytes))
             return load_fail(e, out, HM_ENGINE_E_LOAD, 2, 0, 0);
     }
-    for (int k = 0; k < 4; ++k) {
+    for (int k = 0; k < int(kHmidxSections); ++k) {
         if (!files_present[k]) continue;
         uint64_t sz = idx.section_sizes[k];
         uint64_t aligned = sz / 4096 * 4096;
@@ -1945,10 +2199,10 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
     if (req.verify_blake3) {
         uint32_t alg = idx.binary ? idx.digest_alg : HM_HMIDX_DIGEST_SHA256;
         auto digest = [&](uint32_t section, const uint8_t *p, size_t n, uint8_t o[32]) {
-            if (section != 3 && alg == HM_HMIDX_DIGEST_BLAKE3) blake3_digest(p, n, o);
+            if (section < 3 && alg == HM_HMIDX_DIGEST_BLAKE3) blake3_digest(p, n, o);
             else sha256(p, n, o);
         };
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < int(kHmidxSections); ++k) {
             if (!idx.section_sizes[k]) continue;
             if (!idx.section_has_sha[k]) return load_fail(e, out, HM_ENGINE_E_LOAD, 3, uint32_t(k), 0);
             uint8_t got[32];
@@ -1965,8 +2219,12 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
                 return load_fail(e, out, HM_ENGINE_E_LOAD, 3, d.section, t);
         }
     }
+    // Layers with any raw routed-expert scale unpack all routed scales in that layer so
+    // the MoE kernel always sees uniform storage per layer.
+    const LayerU2Table layer_u2_ok = compute_layer_u2_ok(idx.tensors);
+    auto allow_u2_for = [&](const IndexTensor &t) { return layer_allows_u2(layer_u2_ok, t); };
     uint64_t side[2] = {};
-    for (const auto &t : idx.tensors) side[t.section == 3] += tensor_side_bytes(t);
+    for (const auto &t : idx.tensors) side[t.section >= 3] += tensor_side_bytes(t, allow_u2_for(t));
     w.side_bytes = arena_align_2m(side[0]);
     if ((side[0] && !alloc_arena(w.side_bytes, &w.side_host, &w.side_dev,
                                  &w.side_host_malloc, &w.side_registered)) ||
@@ -1979,13 +2237,15 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
         const auto &t = idx.tensors[i];
         const auto *src = host[t.section] + t.dest_off;
         TensorRef tr;
-        if (!extra[t.section == 3].bind(t,src,dev[t.section]+t.dest_off,raw,tr))
+        if (!extra[t.section >= 3].bind(t,src,dev[t.section]+t.dest_off,raw,tr,allow_u2_for(t)))
             return load_fail(e,out,HM_ENGINE_E_LOAD,4,t.section,i);
         if (!w.tensors.emplace(t.name, tr).second)
             return load_fail(e, out, HM_ENGINE_E_LOAD, 4, t.section, i);
     }
-    if (index && !bind_dfly(w, e.cfg.rank))
-        return load_fail(e, out, HM_ENGINE_E_LOAD, 5, 3, 0);
+    if (index) {
+        const bool bound = use_dspine2 ? bind_dspine2(w, e.cfg.rank) : bind_dfly(w, e.cfg.rank);
+        if (!bound) return load_fail(e, out, HM_ENGINE_E_LOAD, 5, draft_sec, 0);
+    }
     if (!bind_engram_layout(w,idx,e.cfg.rank)) return load_fail(e,out,HM_ENGINE_E_LOAD,5,0,0);
     st = build_model_table(e);
     if (st != HM_ENGINE_OK) return load_fail(e, out, st, 5, 0, 0);
@@ -2001,7 +2261,8 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
         out->elapsed_ns = uint64_t(elapsed);
         for (int k = 0; k < 3; ++k)
             out->per_file_ns[k] = files_present[k] ? uint64_t(elapsed) : 0;
-        out->files_loaded = uint32_t(files_present[0] + files_present[1] + files_present[2] + files_present[3]);
+        out->files_loaded = uint32_t(files_present[0] + files_present[1] + files_present[2] +
+                                     files_present[3] + files_present[4]);
         out->verify_ok = req.verify_blake3 ? 1u : 0u;
         out->vocab_size = kVocab;
         out->eos_token_id = kEosId;

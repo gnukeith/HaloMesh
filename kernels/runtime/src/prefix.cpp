@@ -193,7 +193,7 @@ hm_engine_status_t restore_prefix(Engine &e, SeqState &s, const SlotMeta &slot) 
         !copy(e.window_ring + size_t(s.slot)*kSpecSnapWinBytes, 0, kSpecSnapWinBytes) ||
         !copy(e.comp_state + size_t(s.slot)*3*4*kKVDim, kSpecSnapWinBytes, kSpecSnapCompBytes))
         return HM_ENGINE_E_HIP;
-    if (e.w.dfly) {
+    if (e.w.has_ext_draft()) {
         if (!copy(s.dfly_prev_x_norm, kPrefixDraftOffset, kHidden*2) ||
             !copy(s.dfly_prev_topk, kPrefixDraftOffset+kHidden*2, 3*kIndexTopK*4) ||
             !copy(e.dfly_window + size_t(s.slot)*3*kWindow*kKVDim, kPrefixDflyWindow, kDflyWindowBytes))

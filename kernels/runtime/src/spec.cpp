@@ -24,7 +24,7 @@ static inline hm_context sctx(Engine &e) {
 bool spec_greedy(const SampleParams &sp) { return !(sp.temperature > 0.f); }
 
 void spec_q_release(Engine &e, SeqState &s) {
-    for (uint32_t j = 0; j < kMtpBlock; ++j) {
+    for (uint32_t j = 0; j < kMaxDraftBlock; ++j) {
         uint16_t row = s.pending_q_sharded_rows[j].slab_row;
         if (row < kSpecQSlabRows) {
             e.spec_q_slab_mask &= ~(uint64_t(1) << row);
@@ -34,6 +34,7 @@ void spec_q_release(Engine &e, SeqState &s) {
     s.pending_q_sharded = false;
     s.pending_q_temp = 0.f;
     s.pending_q_sharded_count = 0;
+    s.pending_q_sparse.clear();
 }
 
 int spec_q_alloc_row(Engine &e) {
@@ -45,7 +46,7 @@ int spec_q_alloc_row(Engine &e) {
 
 static bool spec_q_reserve(Engine &e, SeqState &s, uint32_t count, uint32_t head_rows) {
     spec_q_release(e, s);
-    if (!spec_unfiltered(s.sp) || !count || count > kMtpBlock || !e.spec_q_logits ||
+    if (!spec_unfiltered(s.sp) || !count || count > kMaxDraftBlock || !e.spec_q_logits ||
         !head_rows || head_rows > kSpecQMaxHeadRows || e.cfg.rank >= 3)
         return false;
     if (uint32_t(std::popcount(~e.spec_q_slab_mask)) < count) return false;
@@ -185,13 +186,15 @@ static hm_engine_status_t draft_sample_sharded_depth(Engine &e, const float *loc
 }
 
 SpecVerifyMode spec_verify_mode(const SampleParams &sp, bool pending_deterministic,
-                                size_t q_probs_size, uint32_t rows, uint32_t q_sharded_count) {
+                                size_t q_probs_size, uint32_t rows, uint32_t q_sharded_count,
+                                uint32_t q_sparse_count) {
     if (spec_greedy(sp)) return SpecVerifyMode::Greedy;
     /* The last row (V - 1) samples a pure target bonus token; only the V - 1
      * draft rows consume proposal distributions. */
     if (rows <= 1) return SpecVerifyMode::Lossless;
     if (pending_deterministic) return SpecVerifyMode::OneHot;
     if (q_sharded_count >= rows - 1u) return SpecVerifyMode::Lossless;
+    if (q_sparse_count >= rows - 1u) return SpecVerifyMode::Lossless;
     if (q_probs_size < size_t(rows - 1) * kVocab) return SpecVerifyMode::Missing;
     return SpecVerifyMode::Lossless;
 }
@@ -1036,12 +1039,12 @@ void allocate_drafts(std::span<DraftQuota> slots, unsigned budget) {
 }
 
 static void pack_drafts(std::span<const DraftRequest> requests, const DraftQuota *quotas,
-                        DraftBatch &batch) {
+                        DraftBatch &batch, bool sparse_q = false) {
     for (unsigned i = 0; i < requests.size(); ++i) {
         auto [s, anchor] = requests[i];
         unsigned k = quotas[i].granted;
         if (!k || s->suffix_hit) continue;
-        if (!spec_greedy(s->sp) && !spec_unfiltered(s->sp))
+        if (!sparse_q && !spec_greedy(s->sp) && !spec_unfiltered(s->sp))
             s->pending_q_probs.reserve(size_t(k) * kVocab);
         auto &slot = batch.slots[batch.size++];
         slot = {batch.rows, k, anchor, unsigned(s->slot), s->processed};
@@ -1092,8 +1095,9 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
             }
         }
         unsigned k = std::min({remaining,s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k),
-                               e.w.dfly ? kDflyRows-1 : e.dspark_k});
-        if (!k || (e.w.dfly && s->processed+kDflyRows > HM_CONTEXT_MAX)) continue;
+                               e.w.dfly ? kDflyRows-1 : (e.w.dspine2 ? e.dspine2_k : e.dspark_k)});
+        if (!k || (e.w.dfly && s->processed+kDflyRows > HM_CONTEXT_MAX) ||
+            (e.w.dspine2 && s->processed+kDspine2Rows > HM_CONTEXT_MAX)) continue;
         quotas[i] = DraftQuota(*s,k,e.adaptive);
     }
     // Bound trained proposals before either the dense Q allocation or the
@@ -1101,7 +1105,7 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
     // External seeds stay rank-local until the verification plan is broadcast.
     allocate_drafts({quotas,requests.size()},kSpecBatchRows-std::max(active,unsigned(requests.size())));
     if (!defer_step) {
-        pack_drafts(requests, quotas, batch);
+        pack_drafts(requests, quotas, batch, bool(e.w.dspine2));
         return HM_ENGINE_OK;
     }
     for (unsigned i = 0; i < requests.size(); ++i) {
@@ -1147,8 +1151,8 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
             !(slot.sp.flags & 1u) || !s || unsigned(s->slot) >= e.slot_seq.size() ||
             e.slot_seq[s->slot] != s || s->seq_id != slot.seq_id || s->processed != slot.pos ||
             s->finished || s->suffix_hit || s->pending_draft_count || !s->pending_q_probs.empty() ||
-            s->pending_q_sharded || !s->offer.step || s->offer.step >= plan.step_id ||
-            s->offer.count > kMtpBlock ||
+            s->pending_q_sharded || !s->pending_q_sparse.empty() || !s->offer.step ||
+            s->offer.step >= plan.step_id || s->offer.count > kMaxDraftBlock ||
             slot.token_count - 1 > s->offer.count || n >= kSpecSlots ||
             base > kSpecBatchRows || plan.rows[first].slot_index != i ||
             plan.rows[first].token_id != s->offer.anchor) return HM_ENGINE_E_PROTOCOL;
@@ -1179,7 +1183,7 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
             quotas[size++].granted = meta(w).token_count - 1;
         }
         DraftBatch batch;
-        pack_drafts({requests, size}, quotas, batch);
+        pack_drafts({requests, size}, quotas, batch, bool(e.w.dspine2));
         auto st = run(e, batch, step);
         for (auto w : std::span(pending + begin, size)) w.seq->sp = meta(w).sp;
         if (st != HM_ENGINE_OK) return st;
@@ -1189,7 +1193,8 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
             auto &s = *w.seq;
             if (s.pending_draft_count != quotas[i].granted ||
                 spec_verify_mode(s.offer.sp, false, s.pending_q_probs.size(), slot.token_count,
-                                 s.sharded_q_count()) == SpecVerifyMode::Missing)
+                                 s.sharded_q_count(), uint32_t(s.pending_q_sparse.size())) ==
+                    SpecVerifyMode::Missing)
                 return HM_ENGINE_E_PROTOCOL;
             for (unsigned j = 1; j < slot.token_count; ++j) {
                 auto token = s.pending_drafts[j - 1];
@@ -1206,6 +1211,32 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
 
 hm_engine_status_t run_drafts(Engine &e, const DraftBatch &batch, uint64_t step) {
     hm_engine_status_t st;
+    if (e.w.dspine2) {
+        for (bool greedy : {true, false}) {
+            Dspine2Batch group;
+            for (unsigned i = 0; i < batch.size; ++i) {
+                const auto &s = batch.slots[i];
+                auto &seq = *e.slot_seq[s.slot];
+                if (spec_greedy(seq.sp) != greedy) continue;
+                bool prev = s.pos && seq.dfly_prev_valid;
+                if (prev && (seq.dfly_prev_pos != s.pos - 1 || !seq.dfly_prev_x_norm || !seq.dfly_prev_topk))
+                    return HM_ENGINE_E_PROTOCOL;
+                if (!group.add(s, prev ? seq.dfly_prev_x_norm : nullptr,
+                               prev ? seq.dfly_prev_topk : nullptr))
+                    return HM_ENGINE_E_PROTOCOL;
+                if (group.size == kDspine2Slots) {
+                    st = dspine2_draft_batch(e, group, greedy, step);
+                    if (st != HM_ENGINE_OK) return st;
+                    group = {};
+                }
+            }
+            if (group.size) {
+                st = dspine2_draft_batch(e, group, greedy, step);
+                if (st != HM_ENGINE_OK) return st;
+            }
+        }
+        return HM_ENGINE_OK;
+    }
     if (!e.w.dfly) {
         for (unsigned first = 0; first < batch.size; first += kDsparkSlots) {
             DsparkBatch group;
