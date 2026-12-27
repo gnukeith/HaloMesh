@@ -1,14 +1,17 @@
 #include "../src/json.hpp"
 #include "../src/kernels.hpp"
 #include "../src/model.hpp"
+#include "../src/safetensors.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <random>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 #define CHECK(expr)                                                                                \
@@ -150,11 +153,49 @@ static void json_pretty() {
     CHECK(hm::json::escape_string(s.string()) == "\"a\\n\\\"b\\\\ \\u001f\"");
 }
 
+static void write_raw_st(const std::string &path, const std::string &hdr, size_t payload_bytes) {
+    uint64_t hlen = uint64_t(hdr.size());
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char *>(&hlen), 8);
+    f.write(hdr.data(), std::streamsize(hdr.size()));
+    std::vector<char> zeros(payload_bytes, 0);
+    if (payload_bytes) f.write(zeros.data(), std::streamsize(payload_bytes));
+    CHECK(f.good());
+}
+
+static void safetensors_bounds_hardening() {
+    std::string p = "/tmp/hm_armor_st_test_" + std::to_string(::getpid()) + ".safetensors";
+    hm::st::Header h;
+    std::string err;
+
+    // 1. Negative data_offsets wrapping out.data_base + tensor.end past file_size.
+    std::string neg = R"({"w":{"dtype":"BF16","shape":[2048],"data_offsets":[-8192,-4096]}})";
+    neg.resize(4088, ' ');
+    write_raw_st(p, neg, 0);
+    CHECK(!hm::st::read_header(p, h, err));
+
+    // 2. Shape multiplication wrapping uint64_t to 0.
+    write_raw_st(p, R"({"w":{"dtype":"BF16","shape":[4611686018427387904,4],"data_offsets":[0,0]}})", 0);
+    CHECK(!hm::st::read_header(p, h, err));
+
+    // 3. elements * elem_size wrapping uint64_t to 0.
+    write_raw_st(p, R"({"w":{"dtype":"BF16","shape":[2147483648,4294967296],"data_offsets":[0,0]}})", 0);
+    CHECK(!hm::st::read_header(p, h, err));
+
+    // 4. Valid small tensor still parses.
+    write_raw_st(p, R"({"w":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}})", 8);
+    CHECK(hm::st::read_header(p, h, err));
+    CHECK(h.tensors.count("w") == 1);
+
+    ::unlink(p.c_str());
+}
+
 int main() {
     bf16_rounding();
     matmul_parity();
     set_mask_semantics();
     json_pretty();
+    safetensors_bounds_hardening();
     std::printf("armor_unit: ok\n");
     return 0;
 }

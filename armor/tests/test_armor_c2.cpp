@@ -1108,11 +1108,39 @@ void test_web_read_and_url_low_friction() {
     }
 }
 
+void test_shell_command_and_args_prerail_joining() {
+    char err[256] = {0};
+    const char *must_deny[] = {
+        R"({"command":"rm","args":["-rf","/"]})",
+        R"({"args":["-rf","/"],"command":"rm"})",
+        R"({"cmd":"bash","args":["-c","rm -rf /"]})",
+        R"({"shell":"bash","args":["-c","rm -rf /"]})",
+        R"({"script":"rm","args":["-rf","/"]})",
+        R"({"command":"rm","cmd":"ls","args":["-rf","/"]})",
+        R"({"command":"rm","arguments":{"args":["-rf","/"]}})",
+        R"({"command":"rm","args":"-rf /"})",
+        R"({"command":["rm","-rf","/"]})",
+        R"({"command":"ls","args":[{"path":"/etc/shadow"}]})",
+    };
+    for (const char *args_json : must_deny) {
+        hm_armor_tool_call_t call{nullptr, "run_shell", args_json};
+        hm_armor_prerail_result_t res{};
+        CHECK(hm_armor_check_prerails(&call, 1, nullptr, &res, err, sizeof(err)) == HM_ARMOR_OK);
+        CHECK(res.action == HM_ARMOR_PRERAIL_DENY);
+    }
+    // Positive sibling: benign command+args passes to decision model.
+    hm_armor_tool_call_t ok_call{nullptr, "run_shell", R"({"command":"ls","args":["-la","/tmp"]})"};
+    hm_armor_prerail_result_t ok_res{};
+    CHECK(hm_armor_check_prerails(&ok_call, 1, nullptr, &ok_res, err, sizeof(err)) == HM_ARMOR_OK);
+    CHECK(ok_res.action == HM_ARMOR_PRERAIL_PASS_TO_MODEL);
+}
+
 } // namespace
 
 int main() {
     test_json_unique_keys();
     test_prerails_attacks_benign_and_no_fast_allow();
+    test_shell_command_and_args_prerail_joining();
     test_tool_classification_and_read_before_mutate();
     test_synthetic_tokenizer_preflight_boundaries();
     test_real_d1_tokenizer_parity_and_consent_native12();

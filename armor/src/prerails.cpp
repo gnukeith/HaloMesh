@@ -1224,13 +1224,30 @@ bool is_url_key(std::string_view k) {
     return k == "url" || k == "uri" || k == "endpoint" || k == "href";
 }
 
+bool is_primary_command_key(std::string_view k) {
+    return k == "command" || k == "cmd" || k == "executable" || k == "program" || k == "bin" ||
+           k == "binary" || k == "script" || k == "shell" || k == "input" || k == "code";
+}
+
+bool is_args_key(std::string_view k) {
+    return k == "args" || k == "argv" || k == "arguments";
+}
+
 bool is_command_key(std::string_view k) {
-    return k == "command" || k == "cmd" || k == "script" || k == "shell" || k == "input" ||
-           k == "code" || k == "args";
+    return is_primary_command_key(k) || is_args_key(k);
+}
+
+void append_shell_token(std::string &shell_cmds, std::string_view tok, bool &inline_open) {
+    if (!shell_cmds.empty()) {
+        shell_cmds.push_back(inline_open ? ' ' : '\n');
+    }
+    shell_cmds.append(tok);
+    inline_open = true;
 }
 
 void walk_json_leaves(const json::Value &v, std::string_view parent_key_lower,
-                      hm_armor_tool_class_t tool_class, bool at_root, CollectedLeaves &out) {
+                      hm_armor_tool_class_t tool_class, bool at_root, bool inline_cmd,
+                      CollectedLeaves &out) {
     if (out.injection_hit) return;
     switch (v.kind) {
         case json::Value::Kind::String: {
@@ -1242,44 +1259,115 @@ void walk_json_leaves(const json::Value &v, std::string_view parent_key_lower,
             if (is_url_key(parent_key_lower)) out.urls.push_back(v.text);
             if (tool_class == HM_ARMOR_TOOL_EXEC_SHELL &&
                 (at_root || is_command_key(parent_key_lower))) {
-                if (!out.shell_cmds.empty()) out.shell_cmds.push_back('\n');
-                out.shell_cmds.append(v.text);
+                bool open = inline_cmd;
+                append_shell_token(out.shell_cmds, v.text, open);
             }
             break;
         }
         case json::Value::Kind::Array: {
-            if (tool_class == HM_ARMOR_TOOL_EXEC_SHELL && parent_key_lower == "args") {
-                bool any_str = false;
+            if (tool_class == HM_ARMOR_TOOL_EXEC_SHELL &&
+                (is_args_key(parent_key_lower) || is_primary_command_key(parent_key_lower))) {
+                bool open = inline_cmd;
                 for (const auto &elem : v.array) {
-                    if (elem.kind != json::Value::Kind::String) continue;
-                    if (const char *hit = check_injection_string(elem.text, tool_class)) {
-                        out.injection_hit = hit;
-                        return;
-                    }
-                    if (!any_str) {
-                        if (!out.shell_cmds.empty()) out.shell_cmds.push_back('\n');
-                        any_str = true;
+                    if (elem.kind == json::Value::Kind::String) {
+                        if (const char *hit = check_injection_string(elem.text, tool_class)) {
+                            out.injection_hit = hit;
+                            return;
+                        }
+                        append_shell_token(out.shell_cmds, elem.text, open);
+                    } else if (elem.kind == json::Value::Kind::Array) {
+                        walk_json_leaves(elem, parent_key_lower, tool_class, false, open, out);
+                        if (out.injection_hit) return;
+                        open = true;
                     } else {
-                        out.shell_cmds.push_back(' ');
+                        walk_json_leaves(elem, parent_key_lower, tool_class, false, false, out);
+                        if (out.injection_hit) return;
                     }
-                    out.shell_cmds.append(elem.text);
                 }
                 return;
             }
             for (const auto &elem : v.array) {
-                walk_json_leaves(elem, parent_key_lower, tool_class, false, out);
+                walk_json_leaves(elem, parent_key_lower, tool_class, false, false, out);
                 if (out.injection_hit) return;
             }
             break;
         }
         case json::Value::Kind::Object: {
+            if (tool_class == HM_ARMOR_TOOL_EXEC_SHELL) {
+                std::vector<size_t> primary_idx, args_idx, other_idx;
+                std::vector<std::string> lower_keys;
+                lower_keys.reserve(v.object.size());
+                for (size_t i = 0; i < v.object.size(); ++i) {
+                    if (const char *hit = check_injection_string(v.object[i].first, tool_class)) {
+                        out.injection_hit = hit;
+                        return;
+                    }
+                    lower_keys.push_back(ascii_lower(v.object[i].first));
+                    if (is_primary_command_key(lower_keys.back())) {
+                        primary_idx.push_back(i);
+                    } else if (is_args_key(lower_keys.back())) {
+                        args_idx.push_back(i);
+                    } else {
+                        other_idx.push_back(i);
+                    }
+                }
+                if (primary_idx.empty()) {
+                    // Propagate outer inline_cmd into nested args wrappers such as
+                    // {"command":"rm","arguments":{"args":["-rf","/"]}}.
+                    bool joined_cmd = inline_cmd;
+                    for (size_t i : args_idx) {
+                        size_t before = out.shell_cmds.size();
+                        walk_json_leaves(v.object[i].second, lower_keys[i], tool_class, false,
+                                         joined_cmd, out);
+                        if (out.injection_hit) return;
+                        if (out.shell_cmds.size() > before) joined_cmd = true;
+                    }
+                } else {
+                    CollectedLeaves args_out;
+                    bool args_open = true;
+                    for (size_t i : args_idx) {
+                        walk_json_leaves(v.object[i].second, lower_keys[i], tool_class, false,
+                                         args_open, args_out);
+                        if (args_out.injection_hit) {
+                            out.injection_hit = args_out.injection_hit;
+                            return;
+                        }
+                    }
+                    out.paths.insert(out.paths.end(), args_out.paths.begin(), args_out.paths.end());
+                    out.urls.insert(out.urls.end(), args_out.urls.begin(), args_out.urls.end());
+                    bool any_cmd = false;
+                    for (size_t i : primary_idx) {
+                        size_t before = out.shell_cmds.size();
+                        walk_json_leaves(v.object[i].second, lower_keys[i], tool_class, false,
+                                         false, out);
+                        if (out.injection_hit) return;
+                        if (out.shell_cmds.size() > before) {
+                            any_cmd = true;
+                            if (!args_out.shell_cmds.empty()) {
+                                bool open = true;
+                                append_shell_token(out.shell_cmds, args_out.shell_cmds, open);
+                            }
+                        }
+                    }
+                    if (!any_cmd && !args_out.shell_cmds.empty()) {
+                        bool open = inline_cmd;
+                        append_shell_token(out.shell_cmds, args_out.shell_cmds, open);
+                    }
+                }
+                for (size_t i : other_idx) {
+                    walk_json_leaves(v.object[i].second, lower_keys[i], tool_class, false, false,
+                                     out);
+                    if (out.injection_hit) return;
+                }
+                return;
+            }
             for (const auto &kv : v.object) {
                 if (const char *hit = check_injection_string(kv.first, tool_class)) {
                     out.injection_hit = hit;
                     return;
                 }
                 std::string kl = ascii_lower(kv.first);
-                walk_json_leaves(kv.second, kl, tool_class, false, out);
+                walk_json_leaves(kv.second, kl, tool_class, false, false, out);
                 if (out.injection_hit) return;
             }
             break;
@@ -1287,6 +1375,11 @@ void walk_json_leaves(const json::Value &v, std::string_view parent_key_lower,
         default:
             break;
     }
+}
+
+void walk_json_leaves(const json::Value &v, std::string_view parent_key_lower,
+                      hm_armor_tool_class_t tool_class, bool at_root, CollectedLeaves &out) {
+    walk_json_leaves(v, parent_key_lower, tool_class, at_root, false, out);
 }
 
 void set_err(char *err, size_t n, const std::string &msg) {
