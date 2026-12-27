@@ -28,7 +28,8 @@ static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t), "atomic<uint32_
 static_assert(std::atomic<uint32_t>::is_always_lock_free, "atomic<uint32_t> must be lock-free");
 
 constexpr uint32_t kStateInUse = 1u;
-constexpr uint32_t kStateScrubPending = 2u;
+constexpr uint32_t kStateScrubbing = 2u;
+constexpr uint32_t kScrubReqStep = 4u;
 
 inline void cpu_relax() {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -121,13 +122,17 @@ void scrub_vector(std::vector<T> &v) noexcept {
 
 struct SlotRegistry {
     std::mutex mu;
-    std::vector<PoolSlot *> slots;
+    std::vector<std::shared_ptr<PoolSlot>> slots;
     bool destroyed = false;
 
     ~SlotRegistry() {
-        std::lock_guard<std::mutex> lk(mu);
-        destroyed = true;
-        slots.clear();
+        std::vector<std::shared_ptr<PoolSlot>> dead;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            destroyed = true;
+            dead.swap(slots);
+        }
+        // Drop remaining slots outside mu so joins and scrubs never hold mu.
     }
 };
 
@@ -147,18 +152,9 @@ void WorkerScratch::scrub() noexcept {
 
 class PoolSlot {
 public:
-    PoolSlot() {
-        std::lock_guard<std::mutex> lk(registry().mu);
-        if (!registry().destroyed) registry().slots.push_back(this);
-    }
+    explicit PoolSlot(PoolRole role) : role_(role) {}
 
     ~PoolSlot() {
-        {
-            std::lock_guard<std::mutex> lk(registry().mu);
-            if (!registry().destroyed) {
-                std::erase(registry().slots, this);
-            }
-        }
         pool_.reset();
         scrub_all_unlocked();
     }
@@ -166,11 +162,14 @@ public:
     PoolSlot(const PoolSlot &) = delete;
     PoolSlot &operator=(const PoolSlot &) = delete;
 
+    PoolRole role() const noexcept { return role_; }
+
     void acquire_for(uint32_t active_threads) {
         if (active_threads == 0u || active_threads > BoundedSpinBarrier::kMaxParticipants) {
             throw DispatchError("OCR pool thread count out of range");
         }
-        if (local_active_) {
+        const auto self = std::this_thread::get_id();
+        if (owner_tid_.load(std::memory_order_acquire) == self) {
             throw DispatchError("OCR pool reentry forbidden");
         }
         for (;;) {
@@ -182,12 +181,18 @@ public:
             }
             state_.wait(expected, std::memory_order_relaxed);
         }
-        local_active_ = true;
+        owner_tid_.store(self, std::memory_order_release);
         try {
             if (scratches_.size() < active_threads) {
                 scratches_.resize(active_threads);
             }
-            if (active_threads > 1u && (!pool_ || pool_->num_threads() != active_threads)) {
+            const bool need_pool =
+                active_threads > 1u &&
+                (!pool_ || pool_->is_poisoned() || active_threads > pool_->num_threads());
+            if (need_pool) {
+                // Tear down any smaller or poisoned pool before spawning the replacement
+                // so old and new workers are never live at once.
+                pool_.reset();
                 std::unique_ptr<PersistentThreadPool> next;
                 std::string err;
                 PoolStatus st = PersistentThreadPool::create(active_threads, next, err);
@@ -195,6 +200,8 @@ public:
                     throw DispatchError(err.empty() ? "failed to create OCR thread pool" : err);
                 }
                 pool_ = std::move(next);
+            } else if (pool_ && pool_->is_poisoned()) {
+                pool_.reset();
             }
         } catch (...) {
             release();
@@ -203,22 +210,37 @@ public:
     }
 
     void release() noexcept {
-        local_active_ = false;
+        owner_tid_.store(std::thread::id{}, std::memory_order_release);
         const uint32_t prev = state_.fetch_and(~kStateInUse, std::memory_order_acq_rel);
-        if ((prev & kStateScrubPending) != 0u) {
+        if ((prev & ~kStateInUse) != 0u) {
             state_.notify_all();
         }
     }
 
+    void reset_pool() noexcept { pool_.reset(); }
+
     void scrub_sync() noexcept {
-        if (local_active_) return;
-        uint32_t s = state_.fetch_or(kStateScrubPending, std::memory_order_acq_rel);
-        while ((s & kStateInUse) != 0u) {
+        // Same-thread reentry guard: never self-deadlock if called while this
+        // thread actively holds the slot lease. Slots leased by other threads
+        // always wait until release and are scrubbed synchronously.
+        if (owner_tid_.load(std::memory_order_acquire) == std::this_thread::get_id()) {
+            return;
+        }
+        uint32_t s = state_.fetch_add(kScrubReqStep, std::memory_order_acq_rel) + kScrubReqStep;
+        for (;;) {
+            if ((s & (kStateInUse | kStateScrubbing)) == 0u) {
+                if (state_.compare_exchange_weak(s, s | kStateScrubbing,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_acquire)) {
+                    break;
+                }
+                continue;
+            }
             state_.wait(s, std::memory_order_relaxed);
             s = state_.load(std::memory_order_acquire);
         }
         scrub_all_unlocked();
-        state_.fetch_and(~kStateScrubPending, std::memory_order_acq_rel);
+        state_.fetch_sub(kStateScrubbing + kScrubReqStep, std::memory_order_acq_rel);
         state_.notify_all();
     }
 
@@ -230,18 +252,49 @@ private:
         for (auto &ws : scratches_) ws.scrub();
     }
 
+    PoolRole role_;
     std::atomic<uint32_t> state_{0u};
-    bool local_active_ = false;
+    std::atomic<std::thread::id> owner_tid_{std::thread::id{}};
     std::unique_ptr<PersistentThreadPool> pool_;
     std::vector<WorkerScratch> scratches_;
 };
 
 namespace {
 
+struct SlotHolder {
+    std::shared_ptr<PoolSlot> slot;
+
+    explicit SlotHolder(PoolRole role) {
+        SlotRegistry &reg = registry();
+        auto sp = std::make_shared<PoolSlot>(role);
+        {
+            std::lock_guard<std::mutex> lk(reg.mu);
+            if (!reg.destroyed) {
+                reg.slots.push_back(sp);
+            }
+        }
+        slot = std::move(sp);
+    }
+
+    ~SlotHolder() {
+        SlotRegistry &reg = registry();
+        {
+            std::lock_guard<std::mutex> lk(reg.mu);
+            if (!reg.destroyed) {
+                std::erase(reg.slots, slot);
+            }
+        }
+        slot.reset();
+    }
+};
+
 PoolSlot &thread_slot(PoolRole role) {
-    thread_local PoolSlot compute_slot;
-    thread_local PoolSlot prep_slot;
-    return role == PoolRole::CropPrep ? prep_slot : compute_slot;
+    if (role == PoolRole::CropPrep) {
+        thread_local SlotHolder prep_slot(PoolRole::CropPrep);
+        return *prep_slot.slot;
+    }
+    thread_local SlotHolder compute_slot(PoolRole::Compute);
+    return *compute_slot.slot;
 }
 
 } // namespace
@@ -258,13 +311,22 @@ WorkerScratch &SlotLease::scratch(uint32_t tid) noexcept { return slot_.scratch(
 void SlotLease::dispatch(int total_items, void (*fn)(void *, int, int, int), void *ctx) {
     PersistentThreadPool *p = slot_.pool();
     if (!p) throw DispatchError("OCR pool not initialized");
-    PoolStatus st = p->parallel_for(total_items, [&](int tid, int begin, int end) {
-        fn(ctx, tid, begin, end);
-    });
+    PoolStatus st = PoolStatus::Ok;
+    try {
+        st = p->parallel_for(total_items, active_threads_, [&](int tid, int begin, int end) {
+            fn(ctx, tid, begin, end);
+        });
+    } catch (...) {
+        if (p->is_poisoned()) slot_.reset_pool();
+        throw;
+    }
     if (st != PoolStatus::Ok) {
-        throw DispatchError(st == PoolStatus::ReentryForbidden
-                                ? "OCR pool reentry forbidden"
-                                : "OCR pool cancelled");
+        if (st != PoolStatus::ReentryForbidden || p->is_poisoned()) {
+            slot_.reset_pool();
+        }
+        if (st == PoolStatus::ReentryForbidden) throw DispatchError("OCR pool reentry forbidden");
+        if (st == PoolStatus::InvalidArgument) throw DispatchError("OCR pool invalid argument");
+        throw DispatchError("OCR pool cancelled");
     }
 }
 
@@ -273,10 +335,22 @@ SlotLease acquire_slot(PoolRole role, uint32_t threads) {
 }
 
 void scrub_all_thread_pools() noexcept {
-    std::lock_guard<std::mutex> lk(registry().mu);
-    if (registry().destroyed) return;
-    for (PoolSlot *slot : registry().slots) {
-        slot->scrub_sync();
+    // Scrub CropPrep (outer) slots before Compute (inner) slots so every
+    // pre-existing or newly first-touched Compute slot used by a drained
+    // CropPrep worker is scrubbed in pass 2 without holding registry().mu.
+    std::vector<std::shared_ptr<PoolSlot>> snapshot;
+    for (PoolRole role : {PoolRole::CropPrep, PoolRole::Compute}) {
+        snapshot.clear();
+        {
+            std::lock_guard<std::mutex> lk(registry().mu);
+            if (registry().destroyed) return;
+            for (const auto &slot : registry().slots) {
+                if (slot->role() == role) snapshot.push_back(slot);
+            }
+        }
+        for (const auto &slot : snapshot) {
+            slot->scrub_sync();
+        }
     }
 }
 
@@ -514,6 +588,7 @@ PoolStatus PersistentThreadPool::init(uint32_t num_threads, std::string &err) {
         return PoolStatus::InvalidArgument;
     }
 
+    // Assign barrier group IDs from detected CCD domains (workers are not pinned).
     const CpuTopology topo = detect_cpu_topology();
     std::vector<uint32_t> groups(num_threads, 0u);
     if (!topo.allowed_physical_cores.empty()) {
@@ -561,6 +636,10 @@ PoolStatus PersistentThreadPool::init(uint32_t num_threads, std::string &err) {
     return PoolStatus::Ok;
 }
 
+bool PersistentThreadPool::is_poisoned() const noexcept {
+    return start_barrier_.is_poisoned() || end_barrier_.is_poisoned();
+}
+
 void PersistentThreadPool::shutdown() {
     if (!initialized_) return;
     initialized_ = false;
@@ -569,6 +648,7 @@ void PersistentThreadPool::shutdown() {
         task_fn_ = nullptr;
         task_ctx_ = nullptr;
         task_items_ = 0;
+        task_active_threads_ = 0u;
         if (!start_barrier_.is_poisoned()) {
             (void)start_barrier_.arrive_and_wait(0u);
         } else {
@@ -583,8 +663,9 @@ void PersistentThreadPool::shutdown() {
     num_threads_ = 0;
 }
 
-void PersistentThreadPool::run_slice(uint32_t tid, int total_items, TaskFn fn, void *ctx) noexcept {
-    const int nt = static_cast<int>(num_threads_);
+void PersistentThreadPool::run_slice(uint32_t tid, uint32_t active_threads, int total_items,
+                                     TaskFn fn, void *ctx) noexcept {
+    const int nt = static_cast<int>(active_threads);
     const int base = total_items / nt;
     const int rem = total_items % nt;
     const int itid = static_cast<int>(tid);
@@ -603,8 +684,8 @@ void PersistentThreadPool::worker_loop(uint32_t tid) {
         if (st != PoolStatus::Ok || shutdown_flag_.load(std::memory_order_acquire)) {
             return;
         }
-        if (task_fn_) {
-            run_slice(tid, task_items_, task_fn_, task_ctx_);
+        if (task_fn_ && tid < task_active_threads_) {
+            run_slice(tid, task_active_threads_, task_items_, task_fn_, task_ctx_);
         }
         if (end_barrier_.arrive_and_wait(tid) != PoolStatus::Ok) {
             return;
@@ -612,9 +693,13 @@ void PersistentThreadPool::worker_loop(uint32_t tid) {
     }
 }
 
-PoolStatus PersistentThreadPool::dispatch_static(int total_items, TaskFn fn, void *ctx) {
+PoolStatus PersistentThreadPool::dispatch_static(int total_items, uint32_t active_threads,
+                                                 TaskFn fn, void *ctx) {
     if (!initialized_ || shutdown_flag_.load(std::memory_order_acquire)) {
         return PoolStatus::Cancelled;
+    }
+    if (active_threads == 0u || active_threads > num_threads_) {
+        return PoolStatus::InvalidArgument;
     }
     bool expected = false;
     if (!in_use_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
@@ -625,38 +710,47 @@ PoolStatus PersistentThreadPool::dispatch_static(int total_items, TaskFn fn, voi
         ~Guard() { flag.store(false, std::memory_order_release); }
     } guard{in_use_};
 
-    if (start_barrier_.is_poisoned()) return PoolStatus::Cancelled;
-    if (fn && (total_items <= 1 || num_threads_ == 1)) {
-        try {
-            if (total_items > 0) fn(ctx, 0, 0, total_items);
-        } catch (...) {
-            start_barrier_.cancel();
-            end_barrier_.cancel();
-            throw;
-        }
+    if (is_poisoned()) return PoolStatus::Cancelled;
+    if (fn && (total_items <= 1 || active_threads == 1u)) {
+        if (total_items > 0) fn(ctx, 0, 0, total_items);
         return PoolStatus::Ok;
     }
 
     task_fn_ = fn;
     task_ctx_ = ctx;
     task_items_ = total_items;
+    task_active_threads_ = active_threads;
+    failed_.clear(std::memory_order_relaxed);
+    failure_ = nullptr;
 
     PoolStatus st = start_barrier_.arrive_and_wait(0u);
     if (st != PoolStatus::Ok) {
+        task_fn_ = nullptr;
+        task_ctx_ = nullptr;
+        task_items_ = 0;
+        task_active_threads_ = 0u;
         end_barrier_.cancel();
         return st;
     }
     if (fn) {
-        run_slice(0u, total_items, fn, ctx);
+        run_slice(0u, active_threads, total_items, fn, ctx);
     }
     st = end_barrier_.arrive_and_wait(0u);
-    if (failure_) {
-        start_barrier_.cancel();
-        end_barrier_.cancel();
-        std::rethrow_exception(failure_);
-    }
+    // All workers have exited end_barrier_ when st == Ok, so resetting task state
+    // leaves the persistent pool healthy even if a worker threw an exception.
+    std::exception_ptr ex = std::move(failure_);
+    failure_ = nullptr;
+    failed_.clear(std::memory_order_relaxed);
+    task_fn_ = nullptr;
+    task_ctx_ = nullptr;
+    task_items_ = 0;
+    task_active_threads_ = 0u;
     if (st != PoolStatus::Ok) {
         start_barrier_.cancel();
+        end_barrier_.cancel();
+    }
+    if (ex) {
+        std::rethrow_exception(ex);
     }
     return st;
 }

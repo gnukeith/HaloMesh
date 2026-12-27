@@ -77,12 +77,14 @@ struct CropBatchDecodeStats {
     uint64_t baseline_weight_bytes_read = 0u;
 };
 
-// Greedy-only lossless decode matching decode_greedy_exact(..., enable_speculative=false)
-// per row: same first-token/EOS/max/KV-token rules, same per-row arithmetic, distinct
-// per-row EOS/max stopping points. All rows must share one non-zero owner_id and must
-// not share KV cache pointers. Malformed batches fail before any KV or output mutation.
-// On any failure/cancellation the output rows are cleared and each KV cache is rolled
-// back to its input seq_len.
+// Lossless batched decode matching greedy single-row decode bit-for-bit per row:
+// same first-token/EOS/max/KV-token rules, same per-row arithmetic, distinct
+// per-row EOS/max stopping points. When enable_speculative is true, lossless
+// suffix/structural drafting is unified with batched verification (honoring per-row
+// disable_spec and owner_history isolation). All rows must share one non-zero
+// owner_id and must not share KV cache pointers. Malformed batches fail before any
+// KV or output mutation. On any failure/cancellation the output rows are cleared
+// and each KV cache is rolled back to its input seq_len.
 hm_ocr_status_t batch_decode_greedy_exact(const RecognitionModel &model,
                                           const PackedLlmWeights *packed, const Tokenizer &tok,
                                           const CropBatchDecodeRow *rows, size_t n_rows,

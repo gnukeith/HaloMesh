@@ -122,7 +122,7 @@ typedef struct {
     const char *recognition_model_dir; /* dir with config.json, preprocessor_config.json,
                                           tokenizer.json, model.safetensors */
     uint32_t dp_workers;         /* 0 -> 1; parallel CPU DP crop workers */
-    uint32_t threads_per_worker; /* 0 -> 1; keep dp_workers * threads_per_worker <= physical cores (cap on GPU-active nodes) */
+    uint32_t threads_per_worker; /* 0 -> 1; max 256; keep dp_workers * threads_per_worker <= physical cores (cap on GPU-active nodes) */
     uint32_t max_in_flight_crops;/* 0 -> dp_workers * 4 */
     uint32_t min_pixels;         /* 0 -> preprocessor_config.json (112896) */
     uint32_t max_pixels;         /* 0 -> preprocessor_config.json (1003520) */

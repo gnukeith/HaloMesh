@@ -567,6 +567,19 @@ void test_c_abi_contracts_and_lifetime() {
 
     char err[256]{};
     hm_ocr_engine_t *eng = nullptr;
+    // Reject threads_per_worker > 256 fail-closed on both open entry points
+    // (before touching the layout directory on hm_ocr_open_native).
+    {
+        hm_ocr_config_t bad = cfg;
+        bad.threads_per_worker = 257u;
+        QA_CHECK(hm_ocr_open(&bad, &eng, err, sizeof(err)) == HM_OCR_ERR_INVALID);
+        QA_CHECK(eng == nullptr);
+        bad.layout = nullptr;
+        QA_CHECK(hm_ocr_open_native(&bad, "/nonexistent-layout-dir", &eng, err, sizeof(err)) ==
+                 HM_OCR_ERR_INVALID);
+        QA_CHECK(eng == nullptr);
+        QA_CHECK(std::strstr(err, "256") != nullptr);
+    }
     if (!QA_CHECK(hm_ocr_open(&cfg, &eng, err, sizeof(err)) == HM_OCR_OK && eng != nullptr)) return;
 
     // (a) hm_ocr_readiness must fail closed on non-native vtable / synthetic model.

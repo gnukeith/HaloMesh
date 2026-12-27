@@ -169,6 +169,11 @@ void test_c_abi_task_mapping_and_fail_closed() {
     CHECK(hm_layout_open(&cfg, &eng, err, sizeof(err)) == HM_OCR_ERR_INVALID);
     cfg.score_threshold = 1.0f;
     CHECK(hm_layout_open(&cfg, &eng, err, sizeof(err)) == HM_OCR_ERR_INVALID);
+    hm_layout_config_init(&cfg);
+    cfg.model_dir = "/nonexistent";
+    cfg.threads = 257u;
+    CHECK(hm_layout_open(&cfg, &eng, err, sizeof(err)) == HM_OCR_ERR_INVALID);
+    CHECK(eng == nullptr);
     hm_layout_close(nullptr);
 }
 

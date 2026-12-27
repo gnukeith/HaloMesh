@@ -779,8 +779,9 @@ HM_OCR_API hm_ocr_status_t hm_ocr_open(const hm_ocr_config_t *cfg,
         write_err(err, err_len, "unsupported OCR flags");
         return HM_OCR_ERR_UNSUPPORTED;
     }
-    if (cfg->threads_per_worker > INT32_MAX || cfg->dp_workers > UINT32_MAX / 4) {
-        write_err(err, err_len, "worker count out of range");
+    if (cfg->threads_per_worker > hm::ocr_pool::BoundedSpinBarrier::kMaxParticipants ||
+        cfg->dp_workers > UINT32_MAX / 4) {
+        write_err(err, err_len, "threads_per_worker exceeds 256 or dp_workers out of range");
         return HM_OCR_ERR_INVALID;
     }
     if (!std::isfinite(cfg->dram_cap_gbps) || cfg->dram_cap_gbps < 0.0f) {
@@ -861,6 +862,10 @@ HM_OCR_API hm_ocr_status_t hm_ocr_open_native(const hm_ocr_config_t *cfg,
         write_err(err, err_len, "native OCR requires v1 config, null layout and a layout model directory");
         return HM_OCR_ERR_INVALID;
     }
+    if (cfg->threads_per_worker > hm::ocr_pool::BoundedSpinBarrier::kMaxParticipants) {
+        write_err(err, err_len, "threads_per_worker exceeds maximum (256)");
+        return HM_OCR_ERR_INVALID;
+    }
     const uint32_t resolved_threads = cfg->threads_per_worker ? cfg->threads_per_worker : 1u;
     hm_layout_config_t layout_cfg;
     hm_layout_config_init(&layout_cfg);
@@ -930,7 +935,11 @@ HM_OCR_API void hm_ocr_close(hm_ocr_engine_t *engine) {
     engine->packed_vision.clear();
     engine->packed_llm.clear();
     engine->model.unload();
-    hm::ocr_pool::scrub_all_thread_pools();
+    const bool had_native_layout = static_cast<bool>(engine->native_layout);
+    engine->native_layout.reset();
+    if (!had_native_layout) {
+        hm::ocr_pool::scrub_all_thread_pools();
+    }
     delete engine;
 }
 
@@ -1214,14 +1223,20 @@ HM_OCR_API hm_ocr_status_t hm_ocr_purge_owner(hm_ocr_engine_t *engine,
         // persistent worker scratch is scrubbed.
         lock.unlock();
         hm_ocr_status_t status = HM_OCR_OK;
+        bool provider_scrubbed = false;
         if (engine->has_layout && engine->layout.purge_owner) {
             try {
                 status = engine->layout.purge_owner(engine->layout.ctx, owner_id, err, err_len);
+                if (status == HM_OCR_OK && engine->native_layout) {
+                    provider_scrubbed = true;
+                }
             } catch (...) {
                 status = HM_OCR_ERR_PURGE;
             }
         }
-        hm::ocr_pool::scrub_all_thread_pools();
+        if (!provider_scrubbed) {
+            hm::ocr_pool::scrub_all_thread_pools();
+        }
         lock.lock();
         if (--state.purging == 0) engine->owners.erase(owner_id);
         engine->owner_cv.notify_all();

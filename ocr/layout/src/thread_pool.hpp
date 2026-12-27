@@ -111,21 +111,23 @@ public:
 
     void shutdown();
     uint32_t num_threads() const { return num_threads_; }
+    bool is_poisoned() const noexcept;
 
     template <typename Fn>
-    PoolStatus parallel_for(int total_items, Fn &&fn) {
+    PoolStatus parallel_for(int total_items, uint32_t active_threads, Fn &&fn) {
         auto thunk = [](void *ctx, int tid, int begin, int end) {
             (*static_cast<std::remove_reference_t<Fn> *>(ctx))(tid, begin, end);
         };
-        return dispatch_static(total_items, thunk, static_cast<void *>(&fn));
+        return dispatch_static(total_items, active_threads, thunk, static_cast<void *>(&fn));
     }
 
 private:
     using TaskFn = void (*)(void *ctx, int tid, int begin, int end);
 
     PoolStatus init(uint32_t num_threads, std::string &err);
-    PoolStatus dispatch_static(int total_items, TaskFn fn, void *ctx);
-    void run_slice(uint32_t tid, int total_items, TaskFn fn, void *ctx) noexcept;
+    PoolStatus dispatch_static(int total_items, uint32_t active_threads, TaskFn fn, void *ctx);
+    void run_slice(uint32_t tid, uint32_t active_threads, int total_items, TaskFn fn,
+                   void *ctx) noexcept;
     void worker_loop(uint32_t tid);
 
     uint32_t num_threads_ = 0;
@@ -142,6 +144,7 @@ private:
     TaskFn task_fn_ = nullptr;
     void *task_ctx_ = nullptr;
     int task_items_ = 0;
+    uint32_t task_active_threads_ = 0;
 };
 
 // Separate roles guarantee crop-level workers never re-enter the calling
