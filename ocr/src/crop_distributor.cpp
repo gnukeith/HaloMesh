@@ -726,6 +726,21 @@ struct CropDistributor::Impl {
     uint64_t next_request_id = 1u;
     std::atomic<bool> purge_requested{false};
 
+    void mark_broken(std::string_view msg) {
+        std::lock_guard<std::mutex> lk(mu);
+        broken = true;
+        if (broken_msg.empty()) {
+            broken_msg = msg.empty() ? "distributed collective state broken" : std::string(msg);
+        }
+    }
+
+    bool check_broken(std::string &err) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!broken) return false;
+        err = broken_msg;
+        return true;
+    }
+
     hm_ocr_status_t exchange_headers(const FrameHeader &local_hdr,
                                      Clock::time_point deadline,
                                      std::array<FrameHeader, kWorldSize> &out,
@@ -733,10 +748,12 @@ struct CropDistributor::Impl {
         uint32_t timeout_ms = 0u;
         if (!deadline_remaining_ms(deadline, timeout_ms)) {
             err = "deadline expired before header exchange";
+            mark_broken(err);
             return HM_OCR_ERR_TIMEOUT;
         }
         if (transport->slots() == 0u) {
             err = "transport slots unavailable";
+            mark_broken(err);
             return HM_OCR_ERR_UNSUPPORTED;
         }
         const uint32_t slot = next_slot % transport->slots();
@@ -748,11 +765,15 @@ struct CropDistributor::Impl {
         std::vector<uint8_t> full(kWorldSize * kHeaderBytes);
         const hm_ocr_status_t st =
             transport->allgather(slot, offsets, bytes, in.data(), full.data(), timeout_ms, err);
-        if (st != HM_OCR_OK) return st;
+        if (st != HM_OCR_OK) {
+            mark_broken(err);
+            return st;
+        }
         for (uint32_t r = 0; r < kWorldSize; ++r) {
             std::string derr;
             if (!decode_header(full.data() + r * kHeaderBytes, out[r], derr)) {
                 err = "malformed header from rank " + std::to_string(r) + ": " + derr;
+                mark_broken(err);
                 return HM_OCR_ERR_INVALID;
             }
         }
@@ -769,11 +790,13 @@ struct CropDistributor::Impl {
         for (uint32_t r = 0; r < kWorldSize; ++r) {
             if (rank_bytes[r] > max_message) {
                 err = "payload slice exceeds max_message_bytes";
+                mark_broken(err);
                 return HM_OCR_ERR_BUSY;
             }
             offsets[r] = sum;
             if (rank_bytes[r] > std::numeric_limits<uint64_t>::max() - sum) {
                 err = "payload size overflow";
+                mark_broken(err);
                 return HM_OCR_ERR_INVALID;
             }
             sum += rank_bytes[r];
@@ -785,11 +808,13 @@ struct CropDistributor::Impl {
         if (sum > static_cast<uint64_t>(kWorldSize) * max_message ||
             sum > std::numeric_limits<size_t>::max()) {
             err = "aggregate payload exceeds bound";
+            mark_broken(err);
             return HM_OCR_ERR_BUSY;
         }
         uint32_t timeout_ms = 0u;
         if (!deadline_remaining_ms(deadline, timeout_ms)) {
             err = "deadline expired before payload exchange";
+            mark_broken(err);
             return HM_OCR_ERR_TIMEOUT;
         }
         const uint32_t slot = next_slot % transport->slots();
@@ -798,7 +823,10 @@ struct CropDistributor::Impl {
         const hm_ocr_status_t st =
             transport->allgather(slot, offsets, rank_bytes, local_src, full.data(), timeout_ms,
                                  err);
-        if (st != HM_OCR_OK) return st;
+        if (st != HM_OCR_OK) {
+            mark_broken(err);
+            return st;
+        }
         total_out = sum;
         return HM_OCR_OK;
     }
@@ -824,6 +852,7 @@ struct CropDistributor::Impl {
             hdrs[0].owner_id != owner_id || hdrs[0].request_id != request_id ||
             hdrs[0].status != abort_status) {
             err = "invalid purge command header";
+            mark_broken(err);
             return HM_OCR_ERR_PURGE;
         }
         for (uint32_t r = 1; r < kWorldSize; ++r) {
@@ -836,6 +865,7 @@ struct CropDistributor::Impl {
                                                  h.request_id == request_id);
             if (!common || !owner_ok) {
                 err = "invalid purge rank acknowledgement header";
+                mark_broken(err);
                 return HM_OCR_ERR_PURGE;
             }
         }
@@ -859,6 +889,7 @@ struct CropDistributor::Impl {
                 h.owner_id != owner_id || h.request_id != request_id ||
                 h.status != HM_OCR_OK) {
                 err = "rank purge acknowledgement failed";
+                mark_broken(err);
                 return HM_OCR_ERR_PURGE;
             }
         }
@@ -889,11 +920,13 @@ struct CropDistributor::Impl {
                 h.owner_id != owner_id || h.request_id != request_id ||
                 h.status != HM_OCR_OK) {
                 err = "rank purge acknowledgement failed";
+                mark_broken(err);
                 return HM_OCR_ERR_PURGE;
             }
         }
         if (local_purge != HM_OCR_OK) {
             err = purge_err.empty() ? "local rank purge failed" : purge_err;
+            mark_broken(err);
             return HM_OCR_ERR_PURGE;
         }
         if (local_final_status != HM_OCR_OK) {
@@ -961,6 +994,7 @@ struct CropDistributor::Impl {
                 hdrs[0].payload_bytes != payload.size() ||
                 hdrs[0].payload_digest != payload_digest) {
                 err = "invalid request command header";
+                mark_broken(err);
                 return HM_OCR_ERR_INVALID;
             }
             for (uint32_t r = 1; r < kWorldSize; ++r) {
@@ -973,6 +1007,7 @@ struct CropDistributor::Impl {
                                                h.request_id == request_id);
                 if (!common || !owner_ok) {
                     err = "rank not ready for request wave";
+                    mark_broken(err);
                     return HM_OCR_ERR_INVALID;
                 }
             }
@@ -1093,7 +1128,10 @@ struct CropDistributor::Impl {
                     break;
                 }
             }
-            if (!structural) return HM_OCR_ERR_INVALID;
+            if (!structural) {
+                mark_broken(err);
+                return HM_OCR_ERR_INVALID;
+            }
             if (any_error) {
                 abort_status = rank_error;
                 abort_err = wave_err.empty() ? "rank reported failure" : wave_err;
@@ -1213,6 +1251,7 @@ struct CropDistributor::Impl {
             dhdrs[0].status != HM_OCR_OK ||
             dhdrs[0].item_count != static_cast<uint32_t>(n)) {
             err = "invalid done header";
+            mark_broken(err);
             return HM_OCR_ERR_INVALID;
         }
         for (uint32_t r = 1; r < kWorldSize; ++r) {
@@ -1221,6 +1260,7 @@ struct CropDistributor::Impl {
                 h.sender_identity != identity[r] || h.owner_id != owner_id ||
                 h.request_id != request_id || h.status != HM_OCR_OK) {
                 err = "rank did not complete request";
+                mark_broken(err);
                 return HM_OCR_ERR_INVALID;
             }
         }
@@ -1342,8 +1382,7 @@ hm_ocr_status_t CropDistributor::recognize(uint64_t owner_id, const hm_ocr_crop_
         err = "only the coordinator rank may call recognize";
         return HM_OCR_ERR_INVALID;
     }
-    if (im.broken) {
-        err = im.broken_msg;
+    if (im.check_broken(err)) {
         return HM_OCR_ERR_MODEL;
     }
     if (n_crops > im.max_in_flight || n_crops > kCropPlanMaxRegions) {
@@ -1486,8 +1525,7 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
         err = "serve timeout must be positive";
         return HM_OCR_ERR_INVALID;
     }
-    if (im.broken) {
-        err = im.broken_msg;
+    if (im.check_broken(err)) {
         return HM_OCR_ERR_MODEL;
     }
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -1510,6 +1548,7 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
     for (uint32_t r = 0; r < kWorldSize; ++r) {
         if (hdrs[r].sender_rank != r || hdrs[r].sender_identity != im.identity[r]) {
             err = "rank identity mismatch in first header";
+            im.mark_broken(err);
             return HM_OCR_ERR_INVALID;
         }
     }
@@ -1518,6 +1557,7 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
             hdrs[r].status != HM_OCR_OK || hdrs[r].owner_id != 0u ||
             hdrs[r].request_id != 0u) {
             err = "worker rank not ready";
+            im.mark_broken(err);
             return HM_OCR_ERR_INVALID;
         }
     }
@@ -1525,11 +1565,13 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
     if (cmd0.sender_rank != im.coordinator_rank ||
         cmd0.sender_identity != im.identity[im.coordinator_rank]) {
         err = "coordinator identity mismatch";
+        im.mark_broken(err);
         return HM_OCR_ERR_INVALID;
     }
     if (cmd0.kind == static_cast<uint16_t>(MsgKind::Purge)) {
         if (cmd0.owner_id == 0u || cmd0.request_id == 0u) {
             err = "invalid purge owner";
+            im.mark_broken(err);
             return HM_OCR_ERR_INVALID;
         }
         return im.worker_purge_ack(cmd0.owner_id, cmd0.request_id, deadline, cmd0.status,
@@ -1537,10 +1579,12 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
     }
     if (cmd0.kind != static_cast<uint16_t>(MsgKind::RequestWave)) {
         err = "unexpected first command header";
+        im.mark_broken(err);
         return HM_OCR_ERR_INVALID;
     }
     if (health_status != HM_OCR_OK) {
         err = herr.empty() ? "rank transport health failed" : herr;
+        im.mark_broken(err);
         return health_status;
     }
     const uint64_t owner_id = cmd0.owner_id;
@@ -1550,6 +1594,7 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
         cmd0.wave_id != 0u || cmd0.status != HM_OCR_OK || cmd0.item_count == 0u ||
         cmd0.payload_bytes == 0u || cmd0.payload_bytes > im.max_message) {
         err = "invalid request command header";
+        im.mark_broken(err);
         return HM_OCR_ERR_INVALID;
     }
     uint32_t wave_total_crops = 0u;
@@ -1568,6 +1613,7 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
                 cmd.item_count == 0u || cmd.payload_bytes == 0u ||
                 cmd.payload_bytes > im.max_message || cmd.status != HM_OCR_OK) {
                 err = "invalid request wave header";
+                im.mark_broken(err);
                 return HM_OCR_ERR_INVALID;
             }
             const bool first_wave = (wave_id == 0u);
@@ -1580,6 +1626,7 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
                     h.sender_rank != r || h.sender_identity != im.identity[r] ||
                     h.status != HM_OCR_OK || !owner_ok) {
                     err = "worker rank head invalid";
+                    im.mark_broken(err);
                     return HM_OCR_ERR_INVALID;
                 }
             }
@@ -1735,7 +1782,10 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
                     }
                 }
             }
-            if (!structural) return HM_OCR_ERR_INVALID;
+            if (!structural) {
+                im.mark_broken(err);
+                return HM_OCR_ERR_INVALID;
+            }
             if (!any_error && wave_status != HM_OCR_OK) {
                 any_error = true;
             }
@@ -1777,6 +1827,7 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
             for (uint32_t r = 0; r < kWorldSize; ++r) {
                 if (hdrs[r].sender_rank != r || hdrs[r].sender_identity != im.identity[r]) {
                     err = "rank identity mismatch in header round";
+                    im.mark_broken(err);
                     return HM_OCR_ERR_INVALID;
                 }
             }
@@ -1785,6 +1836,7 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
                     hdrs[0].owner_id != owner_id || hdrs[0].request_id != request_id ||
                     hdrs[0].status != HM_OCR_OK || hdrs[0].item_count != wave_total_crops) {
                     err = "invalid done header";
+                    im.mark_broken(err);
                     return HM_OCR_ERR_INVALID;
                 }
                 for (uint32_t r = 1; r < kWorldSize; ++r) {
@@ -1793,6 +1845,7 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
                         h.status != HM_OCR_OK || h.owner_id != owner_id ||
                         h.request_id != request_id) {
                         err = "rank completion ack invalid";
+                        im.mark_broken(err);
                         return HM_OCR_ERR_INVALID;
                     }
                 }
@@ -1807,6 +1860,7 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
                     hdrs[0].owner_id != owner_id || hdrs[0].request_id != request_id ||
                     !valid_status(hdrs[0].status)) {
                     err = "invalid purge header";
+                    im.mark_broken(err);
                     return HM_OCR_ERR_INVALID;
                 }
                 for (uint32_t r = 1; r < kWorldSize; ++r) {
@@ -1816,6 +1870,7 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
                         h.status != HM_OCR_OK || h.owner_id != owner_id ||
                         h.request_id != request_id) {
                         err = "invalid purge ack header";
+                        im.mark_broken(err);
                         return HM_OCR_ERR_INVALID;
                     }
                 }
@@ -1824,12 +1879,14 @@ hm_ocr_status_t CropDistributor::serve(uint32_t timeout_ms, std::string &err) {
             }
             if (hdrs[0].kind != static_cast<uint16_t>(MsgKind::RequestWave)) {
                 err = "unexpected coordinator command";
+                im.mark_broken(err);
                 return HM_OCR_ERR_INVALID;
             }
             // Loop continues with hdrs[0] as the next wave command.
             continue;
         }
         err = "unexpected worker state";
+        im.mark_broken(err);
         return HM_OCR_ERR_INVALID;
     }
 }
@@ -1842,12 +1899,13 @@ hm_ocr_status_t CropDistributor::purge_owner(uint64_t owner_id, uint32_t timeout
         return HM_OCR_ERR_INVALID;
     }
     if (im.local_rank != im.coordinator_rank) {
+        // Worker ranks intentionally still purge local tenant RAM even if the
+        // fabric distributor latched broken, so local cleanup is never blocked.
         hm_ocr_status_t localStorage = HM_OCR_OK;
         run_local_purge(im.handler.get(), owner_id, localStorage, err);
         return localStorage;
     }
-    if (im.broken) {
-        err = im.broken_msg;
+    if (im.check_broken(err)) {
         return HM_OCR_ERR_MODEL;
     }
     {

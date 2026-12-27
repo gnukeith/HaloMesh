@@ -159,6 +159,42 @@ void test_config_fail_closed(const fs::path &tmp) {
         std::string err;
         CHECK(hm::layout::load_model_config(d.string(), mc, err) == HM_OCR_ERR_UNSUPPORTED);
     }
+    // num_queries > total encoder sequence length (100*100 + 50*50 + 25*25 = 13125) must fail closed.
+    {
+        fs::path d = tmp / "bad_queries";
+        fs::create_directories(d);
+        std::string id2l = "{";
+        for (int i = 0; i < 25; ++i) {
+            if (i) id2l += ",";
+            id2l += "\"" + std::to_string(i) + "\":\"c" + std::to_string(i) + "\"";
+        }
+        id2l += "}";
+        std::string cfg_json =
+            R"({"model_type":"pp_doclayout_v4","dtype":"float32",)"
+            R"("architectures":["PPDocLayoutV4ForObjectDetection"],)"
+            R"("activation_function":"silu","encoder_activation_function":"gelu","decoder_activation_function":"relu",)"
+            R"("hidden_size":256,"encoder_hidden_dim":256,"encoder_in_channels":[512,1024,2048],)"
+            R"("feat_strides":[8,16,32],"encode_proj_layers":[2],"encoder_layers":1,"encoder_ffn_dim":1024,)"
+            R"("encoder_attention_heads":8,"positional_encoding_temperature":10000.0,"normalize_before":false,)"
+            R"("hidden_expansion":1.0,"decoder_in_channels":[256,256,256],"decoder_layers":6,"decoder_ffn_dim":1024,)"
+            R"("decoder_attention_heads":8,"decoder_n_points":4,"num_feature_levels":3,"num_queries":13126,)"
+            R"("num_coords":10,"global_pointer_head_size":64,"batch_norm_eps":1e-5,"layer_norm_eps":1e-5,)"
+            R"("deform_pred":false,"use_s2r":true,"s2r_steps":3,"s2r_damping":0.5,"id2label":)" + id2l +
+            R"(,"backbone_config":{"model_type":"hgnet_v2","hidden_act":"relu","use_learnable_affine_block":false,)"
+            R"("num_channels":3,"stem_channels":[3,32,48],"stem_strides":[2,1,1,2,1],)"
+            R"("stage_in_channels":[48,128,512,1024],"stage_mid_channels":[48,96,192,384],)"
+            R"("stage_out_channels":[128,512,1024,2048],"stage_num_blocks":[1,1,3,1],)"
+            R"("stage_numb_of_layers":[6,6,6,6],"stage_kernel_size":[3,3,5,5],)"
+            R"("stage_downsample_strides":[1,2,2,2],"stage_downsample":[false,true,true,true],)"
+            R"("stage_light_block":[false,false,true,true],"out_features":["stage2","stage3","stage4"]}})";
+        std::string pre_cfg =
+            R"({"do_normalize":true,"do_rescale":true,"do_resize":true,"image_mean":[0,0,0],"image_std":[1,1,1],"resample":3,"rescale_factor":0.00392156862745098,"size":{"height":800,"width":800}})";
+        write_bytes(d / "config.json", cfg_json.data(), cfg_json.size());
+        write_bytes(d / "preprocessor_config.json", pre_cfg.data(), pre_cfg.size());
+        hm::layout::ModelConfig mc;
+        std::string err;
+        CHECK(hm::layout::load_model_config(d.string(), mc, err) == HM_OCR_ERR_MODEL);
+    }
 }
 
 void test_real_dev_model() {

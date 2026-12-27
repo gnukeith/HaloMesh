@@ -1126,6 +1126,10 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
         max_scores[p] = {mx, p};
     }
     const size_t nq = cfg_.num_queries;
+    if (nq == 0u || nq > total_seq) {
+        err = "num_queries exceeds encoder sequence length";
+        return HM_OCR_ERR_MODEL;
+    }
     std::partial_sort(max_scores.begin(), max_scores.begin() + static_cast<ptrdiff_t>(nq),
                       max_scores.end(), [](const auto &a, const auto &b) {
                           if (a.first != b.first) return a.first > b.first;

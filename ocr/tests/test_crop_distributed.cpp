@@ -1005,6 +1005,53 @@ void test_protocol_faults() {
         HM_CHECK(out.serve[0].status != HM_OCR_OK || out.serve[1].status != HM_OCR_OK ||
                  sc.name == std::string("unhealthy_rank"));
     }
+
+    // After a collective transport timeout or structural header failure, the distributor
+    // must latch broken=true and fail closed on subsequent recognize/serve/purge calls
+    // without touching transport->allgather again.
+    {
+        DistFixture fx;
+        fx.open(engines);
+        fx.fabric.set_fault({1, InProcFabric::Fault::ReturnStatus, 0u, HM_OCR_ERR_TIMEOUT, 0u});
+        const RunOutcome first = run_request(fx, 7100u, cs.crops.data(), cs.crops.size());
+        HM_CHECK(first.coord_status == HM_OCR_ERR_TIMEOUT);
+        const uint64_t after_fail = fx.fabric.exchange_count();
+
+        hm_ocr_result_t *res = nullptr;
+        char err[256]{};
+        HM_CHECK(hm_ocr_distributed_recognize(fx.dist[0], 7101u, cs.crops.data(), nullptr,
+                                              cs.crops.size(), 500u, &res, err, sizeof(err)) ==
+                 HM_OCR_ERR_MODEL);
+        HM_CHECK(res == nullptr);
+        HM_CHECK(hm_ocr_distributed_purge_owner(fx.dist[0], 7101u, 500u, err, sizeof(err)) ==
+                 HM_OCR_ERR_MODEL);
+        HM_CHECK(hm_ocr_distributed_serve(fx.dist[1], 500u, err, sizeof(err)) == HM_OCR_ERR_MODEL);
+        HM_CHECK(hm_ocr_distributed_serve(fx.dist[2], 500u, err, sizeof(err)) == HM_OCR_ERR_MODEL);
+        HM_CHECK(fx.fabric.exchange_count() == after_fail);
+        // Worker local purge remains allowed to drop local tenant RAM even when fabric is broken.
+        HM_CHECK(hm_ocr_distributed_purge_owner(fx.dist[1], 7101u, 500u, err, sizeof(err)) ==
+                 HM_OCR_OK);
+    }
+
+    // Structural header failure must also latch broken=true on follow-up calls.
+    {
+        DistFixture fx;
+        fx.open(engines);
+        fx.fabric.set_fault({0, InProcFabric::Fault::FlipHeaderMagic, 1u, HM_OCR_OK, 0u});
+        const RunOutcome first = run_request(fx, 7200u, cs.crops.data(), cs.crops.size());
+        HM_CHECK(first.coord_status == HM_OCR_ERR_INVALID);
+        const uint64_t after_fail = fx.fabric.exchange_count();
+
+        hm_ocr_result_t *res = nullptr;
+        char err[256]{};
+        HM_CHECK(hm_ocr_distributed_recognize(fx.dist[0], 7201u, cs.crops.data(), nullptr,
+                                              cs.crops.size(), 500u, &res, err, sizeof(err)) ==
+                 HM_OCR_ERR_MODEL);
+        HM_CHECK(res == nullptr);
+        HM_CHECK(hm_ocr_distributed_serve(fx.dist[1], 500u, err, sizeof(err)) == HM_OCR_ERR_MODEL);
+        HM_CHECK(fx.fabric.exchange_count() == after_fail);
+    }
+
     for (auto *e : engines) hm_ocr_close(e);
     std::printf("[PASS] test_protocol_faults\n");
 }

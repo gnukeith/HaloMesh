@@ -459,6 +459,22 @@ hm_ocr_status_t load_model_config(std::string_view model_dir, ModelConfig &out, 
             }
         }
 
+        uint64_t total_seq = 0;
+        for (uint32_t stride : mc.feat_strides) {
+            if (stride == 0u || (mc.preproc.height % stride) != 0u ||
+                (mc.preproc.width % stride) != 0u) {
+                err = "feat_stride does not evenly divide input resolution";
+                return HM_OCR_ERR_MODEL;
+            }
+            const uint64_t fh = mc.preproc.height / stride;
+            const uint64_t fw = mc.preproc.width / stride;
+            total_seq += fh * fw;
+        }
+        if (mc.num_queries == 0u || static_cast<uint64_t>(mc.num_queries) > total_seq) {
+            err = "num_queries exceeds total encoder sequence length";
+            return HM_OCR_ERR_MODEL;
+        }
+
         out = std::move(mc);
         return HM_OCR_OK;
     } catch (const std::exception &ex) {
