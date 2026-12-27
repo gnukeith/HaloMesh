@@ -4061,17 +4061,57 @@ static void test_draft_budget() {
 }
 
 static void test_confidence_waterfill_and_rho() {
-    // 1. DSpark confidence sigmoid clamping and temperature scaling.
+    // 1. DSpark confidence sigmoid clamping, temperature scaling, and NaN/Inf fail-closed.
     CHECK(std::abs(SeqState::confidence_prob(0.f, 1.f) - 0.5f) < 1e-6f);
     CHECK(SeqState::confidence_prob(1000.f, 1.f) > 0.999999f);
     CHECK(SeqState::confidence_prob(-1000.f, 1.f) < 1e-6f);
-    CHECK(SeqState::confidence_prob(NAN, 1.f) == 0.5f);
+    CHECK(SeqState::confidence_prob(NAN, 1.f) == 0.f);
+    CHECK(SeqState::confidence_prob(INFINITY, 1.f) == 0.f);
+    CHECK(SeqState::confidence_prob(-INFINITY, 1.f) == 0.f);
+    CHECK(SeqState::confidence_prob(2.f, 0.f) == 0.f);
+    CHECK(SeqState::confidence_prob(2.f, -1.f) == 0.f);
+    CHECK(SeqState::confidence_prob(2.f, NAN) == 0.f);
     CHECK(SeqState::confidence_prob(2.f, 2.f) < SeqState::confidence_prob(2.f, 1.f));
 
-    // 2. Online temperature calibration updates only visited positions.
+    // 1b. Dedicated DSpark confidence host/device buffer bounds and disjointness from arg_host_buf.
+    {
+        static_assert(size_t(kConfHostElems) * sizeof(float) <= kConfHostBytes);
+        static_assert(kConfHostElems >= kSpecSlots && kConfHostElems >= kDsparkSlots);
+        static_assert(kConfDevOffsetWords >= 32768u + 4096u);
+        static_assert(kConfDevOffsetWords + 2u * kConfHostElems <= (256u << 10) / sizeof(uint32_t));
+        std::vector<uint32_t> arg_buf(size_t(kMaxRows) * 2u, 0u);
+        std::vector<float> conf_buf(kConfHostElems, 0.f);
+        auto *h_in = reinterpret_cast<uint8_t *>(arg_buf.data() + kMaxRows);
+        auto *h_out = reinterpret_cast<uint8_t *>(arg_buf.data() + kMaxRows + 4096);
+        const uintptr_t arg_lo = reinterpret_cast<uintptr_t>(arg_buf.data());
+        const uintptr_t arg_hi = arg_lo + arg_buf.size() * sizeof(uint32_t);
+        const uintptr_t conf_lo = reinterpret_cast<uintptr_t>(conf_buf.data());
+        const uintptr_t conf_hi = conf_lo + conf_buf.size() * sizeof(float);
+        CHECK(reinterpret_cast<uintptr_t>(h_in) >= arg_lo &&
+              reinterpret_cast<uintptr_t>(h_out) + 4096u * sizeof(uint32_t) == arg_hi);
+        CHECK(conf_hi <= arg_lo || conf_lo >= arg_hi); // strictly disjoint from arg_host_buf
+        if (gpu_tests()) {
+            uint32_t *p_arg = nullptr;
+            float *p_conf = nullptr;
+            CHECK(hipHostMalloc(reinterpret_cast<void **>(&p_arg), kMaxRows * 2 * sizeof(uint32_t),
+                                hipHostMallocCoherent) == hipSuccess);
+            CHECK(hipHostMalloc(reinterpret_cast<void **>(&p_conf), kConfHostBytes,
+                                hipHostMallocCoherent) == hipSuccess);
+            const uintptr_t pa_lo = reinterpret_cast<uintptr_t>(p_arg);
+            const uintptr_t pa_hi = pa_lo + size_t(kMaxRows) * 2u * sizeof(uint32_t);
+            const uintptr_t pc_lo = reinterpret_cast<uintptr_t>(p_conf);
+            const uintptr_t pc_hi = pc_lo + size_t(kConfHostElems) * sizeof(float);
+            CHECK(pc_hi <= pa_lo || pc_lo >= pa_hi);
+            CHECK(hipHostFree(p_conf) == hipSuccess);
+            CHECK(hipHostFree(p_arg) == hipSuccess);
+        }
+    }
+
+    // 2. Online temperature calibration updates only visited positions and ONLY on DSpark conf steps.
     {
         SeqState s;
         s.conf_count = 4;
+        s.pending_from_conf = true;
         for (unsigned d = 0; d < 4; ++d) {
             s.conf_logits[d] = 2.0f;
             s.conf_probs[d] = SeqState::confidence_prob(2.0f, s.conf_temp[d]);
@@ -4079,9 +4119,40 @@ static void test_confidence_waterfill_and_rho() {
         const float orig_t = s.conf_temp[0];
         // Verify 5 rows (1 anchor + 4 drafts), accept 1 draft -> d=0 accepted, d=1 rejected, d=2,3 unvisited.
         s.observe(5, 2);
+        CHECK(!s.pending_from_conf);
         CHECK(s.conf_temp[0] < orig_t); // accepted positive logit lowers temperature (sharper)
         CHECK(s.conf_temp[1] > orig_t); // rejected positive logit raises temperature (softer)
         CHECK(s.conf_temp[2] == orig_t && s.conf_temp[3] == orig_t); // unvisited untouched
+
+        // Suffix hits and non-confidence steps must never pollute conf_temp / conf_probs.
+        const float saved_t[4] = {s.conf_temp[0], s.conf_temp[1], s.conf_temp[2], s.conf_temp[3]};
+        const float saved_p[4] = {s.conf_probs[0], s.conf_probs[1], s.conf_probs[2], s.conf_probs[3]};
+        s.suffix_hit = true;
+        s.pending_from_conf = true; // even if stale flag were set, suffix_hit blocks calibration
+        s.observe(5, 1);
+        for (int d = 0; d < 4; ++d)
+            CHECK(s.conf_temp[d] == saved_t[d] && s.conf_probs[d] == saved_p[d]);
+        // Subsequent non-confidence step (pending_from_conf == false) also leaves calibration untouched.
+        s.suffix_hit = false;
+        CHECK(!s.pending_from_conf);
+        s.observe(5, 1);
+        for (int d = 0; d < 4; ++d)
+            CHECK(s.conf_temp[d] == saved_t[d] && s.conf_probs[d] == saved_p[d]);
+    }
+
+    // 2b. Corrupted NaN/Inf confidence logits fail closed to 0 drafts even with min_marginal_prob=0.
+    {
+        SeqState bad;
+        bad.conf_count = 3;
+        bad.conf_probs[0] = SeqState::confidence_prob(NAN, 1.f);
+        bad.conf_probs[1] = SeqState::confidence_prob(INFINITY, 1.f);
+        bad.conf_probs[2] = SeqState::confidence_prob(-INFINITY, 1.f);
+        DraftQuota q_strict[1] = {DraftQuota(bad, 5, true, true)};
+        allocate_drafts(q_strict, 5, WaterfillConfig{1, 0, 0, 0.05f});
+        CHECK(q_strict[0].granted == 0u);
+        DraftQuota q_zero_thresh[1] = {DraftQuota(bad, 5, true, true)};
+        allocate_drafts(q_zero_thresh, 5, WaterfillConfig{1, 0, 0, 0.f});
+        CHECK(q_zero_thresh[0].granted == 0u);
     }
 
     // 3. Water-fill fairness: slower stream reaches common floor before faster/suffix stream.
@@ -4090,7 +4161,7 @@ static void test_confidence_waterfill_and_rho() {
         fast.suffix_hit = true;
         slow.ema_accept = 1.8f;
         DraftQuota q[2] = {DraftQuota(fast, 5, true, true), DraftQuota(slow, 5, true, true)};
-        allocate_drafts(q, 4, WaterfillConfig{2, 0, 0, 0.f, false});
+        allocate_drafts(q, 4, WaterfillConfig{2, 0, 0, 0.f});
         CHECK(q[0].granted == 1u && q[1].granted == 3u);
     }
 
@@ -4102,7 +4173,7 @@ static void test_confidence_waterfill_and_rho() {
         for (unsigned i = 0; i < 5; ++i) s.conf_probs[i] = probs[i];
         // Cumulative survival: S(1)=0.85, S(2)=0.595, S(3)=0.1785, S(4)=0.0268, S(5)=0.00268.
         DraftQuota q[1] = {DraftQuota(s, 5, true, true)};
-        allocate_drafts(q, 5, WaterfillConfig{1, 0, 0, 0.05f, false});
+        allocate_drafts(q, 5, WaterfillConfig{1, 0, 0, 0.05f});
         CHECK(q[0].granted == 3u);
     }
 
@@ -4113,7 +4184,7 @@ static void test_confidence_waterfill_and_rho() {
         b.ema_accept = 3.f;
         DraftQuota q[2] = {DraftQuota(a, 5, true, true), DraftQuota(b, 5, true, true)};
         // base_rows = 2 (U(2) = 11.91); cap = 40 experts => max M = 6 (U(6)=34.67, U(7)=40.11) => extra = 4.
-        allocate_drafts(q, 10, WaterfillConfig{2, 40, 0, 0.f, false});
+        allocate_drafts(q, 10, WaterfillConfig{2, 40, 0, 0.f});
         CHECK(q[0].granted + q[1].granted == 4u);
         CHECK(expected_unique_experts(2u + q[0].granted + q[1].granted) <= 40.0);
         CHECK(expected_unique_experts(2u + q[0].granted + q[1].granted + 1u) > 40.0);
@@ -4125,11 +4196,11 @@ static void test_confidence_waterfill_and_rho() {
         lead.fair_tokens = 4;
         lag.fair_tokens = 0;
         DraftQuota q[2] = {DraftQuota(lead, 5, true, true), DraftQuota(lag, 5, true, true)};
-        allocate_drafts(q, 10, WaterfillConfig{2, 0, 3, 0.f, false});
+        allocate_drafts(q, 10, WaterfillConfig{2, 0, 3, 0.f});
         CHECK(q[0].granted == 0u && q[1].granted == 5u);
         // Solo stream is never lead-capped.
         DraftQuota solo[1] = {DraftQuota(lead, 5, true, true)};
-        allocate_drafts(solo, 5, WaterfillConfig{1, 0, 3, 0.f, false});
+        allocate_drafts(solo, 5, WaterfillConfig{1, 0, 3, 0.f});
         CHECK(solo[0].granted == 5u);
     }
 

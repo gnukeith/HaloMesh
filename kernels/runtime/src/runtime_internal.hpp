@@ -140,6 +140,13 @@ inline void decode_shortlist_key(uint64_t key, uint32_t col_off, uint32_t &token
     token = col_off + local_id;
 }
 constexpr uint32_t kSpecSlots = HM_STEP_MAX_SLOTS;
+// Dedicated pinned coherent host readback for DSpark confidence logits (disjoint from arg_host_buf).
+constexpr uint32_t kConfHostElems = 512u;
+constexpr size_t kConfHostBytes = 4096u;
+constexpr uint32_t kConfDevOffsetWords = 49152u;
+static_assert(size_t(kConfHostElems) * sizeof(float) <= kConfHostBytes);
+static_assert(kConfHostElems >= kSpecSlots && kConfHostElems >= kDsparkSlots);
+static_assert(kConfDevOffsetWords + 2u * kConfHostElems <= (256u << 10) / sizeof(uint32_t));
 // A run shares its window span. After top-k saturation each query can
 // select different keys, so reserve a private 512-entry slice per query.
 constexpr uint32_t kAttnBatchWidth = kSpecSlots*(kWindow-1) + kSpecBatchRows*(1+kIndexTopK);
@@ -540,6 +547,7 @@ struct SeqState {
     bool dfly_prev_valid = false;
     float ema_accept = 3.f;
     bool suffix_hit = false;
+    bool pending_from_conf = false;
     uint16_t reject_streak = 0;
     uint16_t backoff_steps = 0;
     uint32_t fair_tokens = 0;
@@ -549,7 +557,9 @@ struct SeqState {
     float pos_accept[kMtpBlock] = {0.65f, 0.50f, 0.40f, 0.32f, 0.25f};
     uint8_t conf_count = 0;
     static float confidence_prob(float raw_logit, float temp = 1.f) {
-        if (!std::isfinite(raw_logit) || !(temp > 0.f) || !std::isfinite(temp)) return 0.5f;
+        // Fail closed on non-finite logits or invalid temperature so a corrupted
+        // confidence head never receives speculative drafts.
+        if (!std::isfinite(raw_logit) || !(temp > 0.f) || !std::isfinite(temp)) return 0.f;
         const float z = std::clamp(raw_logit / temp, -60.f, 60.f);
         return 1.f / (1.f + std::exp(-z));
     }
@@ -568,10 +578,11 @@ struct SeqState {
         const unsigned drafts = rows - 1u;
         const unsigned accepted = emitted > 1u ? std::min(emitted - 1u, drafts) : 0u;
         const unsigned visited = std::min<unsigned>(accepted + (accepted < drafts ? 1u : 0u), kMtpBlock);
+        const bool calibrate_conf = pending_from_conf && !suffix_hit;
         for (unsigned d = 0; d < visited; ++d) {
             const float y = d < accepted ? 1.f : 0.f;
             pos_accept[d] += 0.20f * (y - pos_accept[d]);
-            if (d < conf_count && std::isfinite(conf_logits[d])) {
+            if (calibrate_conf && d < conf_count && std::isfinite(conf_logits[d])) {
                 const float t = conf_temp[d];
                 const float p = confidence_prob(conf_logits[d], t);
                 const float u = std::clamp(conf_logits[d] / t, -8.f, 8.f);
@@ -581,6 +592,7 @@ struct SeqState {
                 conf_probs[d] = confidence_prob(conf_logits[d], conf_temp[d]);
             }
         }
+        pending_from_conf = false;
         const bool accepted_any = emitted > 1;
         if (accepted_any) {
             reject_streak = 0;
@@ -651,7 +663,6 @@ struct WaterfillConfig {
     uint32_t max_experts = 0;      // 0 = row-budget only; >0 enforces U(base + extra) <= max_experts
     uint32_t lead_cap = 0;         // 0 = disabled; >0 caps slots with committed - min >= lead_cap
     float min_marginal_prob = 0.f; // 0 = disabled; >0 trims tail drafts with survival < threshold
-    bool trim_uncalibrated = false;
 };
 
 struct DraftRequest {
@@ -684,7 +695,8 @@ struct DraftQuota {
         if (has_conf) {
             step_p_count = std::min<uint8_t>(s.conf_count, kMtpBlock);
             for (uint8_t i = 0; i < step_p_count; ++i)
-                step_p[i] = std::clamp(s.conf_probs[i], 0.01f, 0.995f);
+                step_p[i] = std::isfinite(s.conf_probs[i]) ? std::clamp(s.conf_probs[i], 0.f, 0.995f)
+                                                           : 0.f;
         }
     }
     double survival(unsigned k) const {
@@ -1297,6 +1309,7 @@ struct Engine {
     uint32_t *host_job_rows = nullptr;    /* [kMaxRows*kTopK] */
     float *host_job_routes = nullptr;     /* [kMaxRows*kTopK] */
     uint32_t *arg_host_buf = nullptr;     /* [tokens][FP32 scores], or draft inputs */
+    float *conf_host_buf = nullptr;       /* dedicated pinned DSpark confidence readback [kConfHostElems] */
     std::vector<uint32_t> plan_words_buf, emitted_buf;
     std::vector<float> p_raw_buf;
     std::vector<float> p_raw_batch_buf;
