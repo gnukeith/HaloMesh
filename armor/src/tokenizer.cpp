@@ -276,7 +276,10 @@ std::vector<int> Tokenizer::encode(std::string_view text) const {
     return out;
 }
 
-void Tokenizer::encode_append(std::string_view text, std::vector<int> &out) const {
+size_t Tokenizer::encode_append(std::string_view text, std::vector<int> &out,
+                                size_t prefix_bytes) const {
+    const size_t base = out.size();
+    size_t common = 0;
     std::byte storage[8192];
     std::pmr::monotonic_buffer_resource memory(storage, sizeof(storage));
     std::pmr::vector<Cp> cps(&memory);
@@ -382,14 +385,27 @@ void Tokenizer::encode_append(std::string_view text, std::vector<int> &out) cons
             }
             size_t b0 = cps[start].byte_off;
             size_t b1 = end < n ? cps[end].byte_off : seg.size();
+            const size_t before = out.size();
             encode_piece(seg.substr(b0, b1 - b0), out);
+            if (begin + b1 <= prefix_bytes) {
+                common = out.size() - base;
+            } else if (begin + b0 < prefix_bytes) {
+                // Only the final punctuation or whitespace piece can merge with
+                // the newlines separating authority from the calls section.
+                std::vector<int> tail;
+                encode_piece(seg.substr(b0, prefix_bytes - begin - b0), tail);
+                auto same = std::mismatch(tail.begin(), tail.end(), out.begin() + before, out.end());
+                common += size_t(same.first - tail.begin());
+            }
             q = end;
         }
         if (hit) {
             out.push_back(hit->id);
             i += hit->content.size();
+            if (i <= prefix_bytes) common = out.size() - base;
         }
     }
+    return common;
 }
 
 } // namespace hm::tok

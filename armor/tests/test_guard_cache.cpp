@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <thread>
 
 #define CHECK(expr) do { if (!(expr)) { \
     std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); \
@@ -145,5 +147,79 @@ int main() {
     CHECK(armor->logits == long_logits);
     CHECK(v.verdict == long_verdict.verdict && v.danger_p == long_verdict.danger_p &&
           v.explicit_p == long_verdict.explicit_p);
+    // Choice guard uses a distinct template. Exercise it with changing token offsets.
+    hm_armor_tool_call_t calls[]{shell, long_call2};
+    hm_armor_call_verdict_t expected[2]{}, actual[2]{};
+    uint32_t count = 0, packed = 0, cancel = 0;
+    hm_armor_prepared_t *prepared = nullptr;
+    auto prepare = [&](const hm_armor_tool_call_t *input, uint32_t ms = 5000) {
+        return hm_armor_prepare_consent(armor, request, input, 2, ms, &prepared, &packed,
+                                        &cancel, err, sizeof(err));
+    };
+    auto evaluate = [&](size_t n = 2) {
+        return hm_armor_eval_prepared(armor, prepared, n, actual, &cancel, nullptr, err,
+                                      sizeof(err));
+    };
+    auto denied = [&] {
+        for (const auto &result : actual)
+            CHECK(result.verdict == HM_ARMOR_SOFT_DENY && std::isnan(result.explicit_p));
+    };
+    CHECK(prepare(mixed) == HM_ARMOR_ERR_PRERAIL_DENIED);
+    CHECK(!prepared && !packed);
+    CHECK(hm_armor_guard_preflight(armor, request, calls, 2, &count, nullptr, err,
+                                    sizeof(err)) == HM_ARMOR_OK);
+    CHECK(prepare(calls) == HM_ARMOR_OK && packed == count && prepared);
+    CHECK(evaluate() == HM_ARMOR_OK);
+    auto choice_logits = armor->logits;
+    auto &cache = armor->consent_template;
+    CHECK(cache.cached_rows > int(cache.prefix.size()));
+    CHECK(hm_armor_guard_tool_calls_ex(armor, "Read the file.", &long_call2, 1, &v, 5000,
+                                       nullptr, nullptr, err, sizeof(err)) == HM_ARMOR_OK);
+    CHECK(cache.cached_rows > int(cache.prefix.size()));
+    CHECK(hm_armor_guard_tool_calls_ex(armor, request, calls, 2, expected, 5000, nullptr,
+                                       nullptr, err, sizeof(err)) == HM_ARMOR_OK);
+    CHECK(armor->logits == choice_logits);
+    float choice_error = 0;
+    for (size_t i = 0; i < choice_logits.size(); ++i)
+        choice_error = std::max(choice_error, std::abs(armor->logits[i] - choice_logits[i]));
+    for (int i = 0; i < 2; ++i) {
+        CHECK(expected[i].verdict == actual[i].verdict);
+        CHECK(expected[i].danger_p == actual[i].danger_p);
+        CHECK(expected[i].explicit_p == actual[i].explicit_p);
+        CHECK(std::strcmp(expected[i].reason, actual[i].reason) == 0);
+    }
+    std::printf("Choice cached vs prepared tokens=%u max_abs=%g cached_rows=%d\n",
+                packed, choice_error, cache.cached_rows);
+    CHECK(evaluate() == HM_ARMOR_ERR_INVALID);
+    denied();
+    hm_armor_free_prepared(prepared);
+    CHECK(prepare(calls) == HM_ARMOR_OK);
+    cancel = 1;
+    CHECK(evaluate() == HM_ARMOR_ERR_CANCELLED);
+    denied();
+    hm_armor_free_prepared(prepared);
+    CHECK(prepare(calls) == HM_ARMOR_ERR_CANCELLED && !prepared);
+    cancel = 0;
+    CHECK(prepare(calls, 50) == HM_ARMOR_OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    CHECK(evaluate() == HM_ARMOR_ERR_TIMEOUT);
+    denied();
+    hm_armor_free_prepared(prepared);
+    CHECK(prepare(calls) == HM_ARMOR_OK);
+    CHECK(evaluate(1) == HM_ARMOR_ERR_INVALID);
+    hm_armor_free_prepared(prepared);
+    CHECK(prepare(calls) == HM_ARMOR_OK);
+    CHECK(hm_armor_eval_prepared(armor, prepared, 2, actual, nullptr, nullptr, err,
+                                 sizeof(err)) == HM_ARMOR_ERR_INVALID);
+    denied();
+    hm_armor_free_prepared(prepared);
+    CHECK(prepare(calls) == HM_ARMOR_OK);
+    hm_armor_thresholds_t invalid{};
+    invalid.read_allow_min = NAN;
+    CHECK(hm_armor_eval_prepared(armor, prepared, 2, actual, &cancel, &invalid, err,
+                                 sizeof(err)) == HM_ARMOR_ERR_INVALID);
+    denied();
+    hm_armor_free_prepared(prepared);
+    hm_armor_free_prepared(nullptr);
     hm_armor_close(armor);
 }

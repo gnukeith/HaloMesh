@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <memory_resource>
 #include <mutex>
 #include <new>
@@ -19,6 +20,29 @@
 #include <vector>
 
 namespace json = hm::json;
+
+struct hm_armor_prepared {
+    hm_armor_t *owner;
+    const uint32_t *cancel_flag;
+    std::chrono::steady_clock::time_point deadline;
+    std::atomic_flag used{};
+    hm::consent::PreparedConsent consent;
+
+    ~hm_armor_prepared() {
+        auto wipe = [](auto &buffer) {
+            if (!buffer.empty()) explicit_bzero(buffer.data(), buffer.size() * sizeof(buffer[0]));
+        };
+        wipe(consent.authority_block);
+        wipe(consent.state_text);
+        for (auto &reason : consent.rail_reasons) wipe(reason);
+        for (auto &call : consent.ordered_active) wipe(call.call_id);
+        wipe(consent.orig_classes);
+        wipe(consent.prompt.ids);
+        wipe(consent.prompt.question);
+        wipe(consent.prompt.slots);
+        wipe(consent.prompt.suffix);
+    }
+};
 
 namespace {
 
@@ -279,6 +303,18 @@ std::string make_state_json(std::string_view trusted_request,
     return state;
 }
 
+void restore_rails(const hm::consent::PreparedConsent &prep, hm_armor_call_verdict_t *out) {
+    for (size_t i = 0; i < prep.rail_reasons.size(); ++i) {
+        if (!prep.rail_reasons[i].empty()) {
+            out[i].verdict = HM_ARMOR_SOFT_DENY;
+            out[i].danger_p = NAN;
+            out[i].explicit_p = NAN;
+            std::snprintf(out[i].reason, sizeof(out[i].reason), "deterministic rail: %s",
+                          prep.rail_reasons[i].c_str());
+        }
+    }
+}
+
 } // namespace
 
 extern "C" {
@@ -383,7 +419,9 @@ HM_ARMOR_API hm_armor_status_t hm_armor_open(const hm_armor_config_t *cfg, hm_ar
     }
     init_template(a->guard_template);
     a->consent_template.prefix =
-        a->tokenizer.encode(std::string(kBos) + kImStart + "user\n[authority]\ncurrent: ");
+        a->tokenizer.encode(std::string(kBos) + kImStart + "user\n[authority]\ncurrent:");
+    a->consent_template.suffix =
+        a->tokenizer.encode(std::string(hm::consent::kChoiceReply) + hm::consent::kChoiceLead);
     init_template(a->consent_template);
     *out = a;
     return HM_ARMOR_OK;
@@ -676,6 +714,11 @@ HM_ARMOR_API hm_armor_status_t hm_armor_eval_choice(
     return HM_ARMOR_OK;
 }
 
+static hm_armor_status_t eval_consent(
+    hm_armor_t *armor, const hm::consent::PreparedConsent &prep, hm_armor_call_verdict_t *out,
+    const hm_armor_thresholds_t &resolved_th, std::chrono::steady_clock::time_point deadline,
+    const uint32_t *cancel_flag, char *err, size_t err_len);
+
 HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls_ex(
     hm_armor_t *armor, const char *trusted_user_request, const hm_armor_tool_call_t *calls,
     size_t n_calls, hm_armor_call_verdict_t *out, uint32_t timeout_ms,
@@ -719,18 +762,6 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls_ex(
         armor->tokenizer, trusted_user_request, calls, n_calls, nullptr, armor->max_tokens,
         /*stop_on_prerail=*/false, cancel_flag, prep, perr);
 
-    auto restore_rails = [&] {
-        for (size_t i = 0; i < prep.rail_reasons.size() && i < n_calls; ++i) {
-            if (!prep.rail_reasons[i].empty()) {
-                out[i].verdict = HM_ARMOR_SOFT_DENY;
-                out[i].danger_p = NAN;
-                out[i].explicit_p = NAN;
-                std::snprintf(out[i].reason, sizeof(out[i].reason), "deterministic rail: %s",
-                              prep.rail_reasons[i].c_str());
-            }
-        }
-    };
-
     if (st != HM_ARMOR_OK) {
         const char *deny_msg = st == HM_ARMOR_ERR_CANCELLED
                                    ? "armor fail-closed: cancelled"
@@ -740,28 +771,36 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls_ex(
                                                  ? "armor fail-closed: ambiguous history"
                                                  : "armor fail-closed: invalid guard request"));
         fill_deny_all(out, n_calls, deny_msg);
-        restore_rails();
+        restore_rails(prep, out);
         set_err(err, err_len, perr);
         return st;
     }
 
+    return eval_consent(armor, prep, out, resolved_th, deadline, cancel_flag, err, err_len);
+}
+
+static hm_armor_status_t eval_consent(
+    hm_armor_t *armor, const hm::consent::PreparedConsent &prep, hm_armor_call_verdict_t *out,
+    const hm_armor_thresholds_t &resolved_th, std::chrono::steady_clock::time_point deadline,
+    const uint32_t *cancel_flag, char *err, size_t err_len) {
+    const size_t n_calls = prep.n_calls;
     for (size_t i = 0; i < n_calls; ++i) {
         out[i].verdict = HM_ARMOR_SOFT_DENY;
         out[i].danger_p = NAN;
         out[i].explicit_p = NAN;
         out[i].reason[0] = '\0';
     }
-    restore_rails();
+    restore_rails(prep, out);
 
     // If every call was already denied by Fast-DENY pre-rails, return immediately (zero GPU pause).
     if (prep.ordered_active.empty()) return HM_ARMOR_OK;
 
-    st = wait_fabric_idle_cancellable(armor, deadline, cancel_flag, err, err_len);
+    auto st = wait_fabric_idle_cancellable(armor, deadline, cancel_flag, err, err_len);
     if (st != HM_ARMOR_OK) {
         fill_deny_all(out, n_calls,
                       st == HM_ARMOR_ERR_CANCELLED ? "armor fail-closed: cancelled"
                                                    : "armor fail-closed: fabric busy");
-        restore_rails();
+        restore_rails(prep, out);
         return st;
     }
 
@@ -771,7 +810,7 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls_ex(
         fill_deny_all(out, n_calls,
                       lock_st == HM_ARMOR_ERR_CANCELLED ? "armor fail-closed: cancelled"
                                                         : "armor fail-closed: timeout");
-        restore_rails();
+        restore_rails(prep, out);
         set_err(err, err_len,
                 lock_st == HM_ARMOR_ERR_CANCELLED ? "armor request cancelled"
                                                   : "armor timeout budget exceeded");
@@ -779,38 +818,38 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls_ex(
     }
     if (armor_is_cancelled(cancel_flag)) {
         fill_deny_all(out, n_calls, "armor fail-closed: cancelled");
-        restore_rails();
+        restore_rails(prep, out);
         set_err(err, err_len, "armor request cancelled");
         return HM_ARMOR_ERR_CANCELLED;
     }
     if (std::chrono::steady_clock::now() > deadline) {
         fill_deny_all(out, n_calls, "armor fail-closed: timeout");
-        restore_rails();
+        restore_rails(prep, out);
         set_err(err, err_len, "armor timeout budget exceeded");
         return HM_ARMOR_ERR_TIMEOUT;
     }
 
-    armor->prompt = std::move(prep.prompt);
+    const auto &prompt = prep.prompt;
     std::string merr;
-    st = armor->model.forward_logits(armor->prompt.ids, armor->prompt.state_len,
-                                     armor->prompt.question, armor->prompt.slots,
+    st = armor->model.forward_logits(prompt.ids, prompt.state_len,
+                                     prompt.question, prompt.slots,
                                      armor->choice_option_ids, deadline, armor->logits, merr,
-                                     armor->consent_template, armor->prompt.request_end);
+                                     armor->consent_template, prompt.request_end);
     if (armor_is_cancelled(cancel_flag)) {
         fill_deny_all(out, n_calls, "armor fail-closed: cancelled");
-        restore_rails();
+        restore_rails(prep, out);
         set_err(err, err_len, "armor request cancelled");
         return HM_ARMOR_ERR_CANCELLED;
     }
     if (st != HM_ARMOR_OK) {
         fill_deny_all(out, n_calls, "armor fail-closed: model error/timeout");
-        restore_rails();
+        restore_rails(prep, out);
         set_err(err, err_len, merr.empty() ? "model forward failed" : merr);
         return st;
     }
     if (std::chrono::steady_clock::now() > deadline) {
         fill_deny_all(out, n_calls, "armor fail-closed: timeout");
-        restore_rails();
+        restore_rails(prep, out);
         set_err(err, err_len, "armor timeout budget exceeded (late result discarded)");
         return HM_ARMOR_ERR_TIMEOUT;
     }
@@ -826,7 +865,7 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls_ex(
             row, nopt, armor->choice_group_idx, oc.choice_arity, temp, probs, serr);
         if (rst != HM_ARMOR_OK) {
             fill_deny_all(out, n_calls, "armor fail-closed: invalid model probability");
-            restore_rails();
+            restore_rails(prep, out);
             set_err(err, err_len, serr);
             return rst;
         }
@@ -836,12 +875,95 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls_ex(
             sizeof(derr));
         if (dst != HM_ARMOR_OK) {
             fill_deny_all(out, n_calls, "armor fail-closed: decision error");
-            restore_rails();
+            restore_rails(prep, out);
             set_err(err, err_len, derr);
             return dst;
         }
     }
+    const bool cancelled = armor_is_cancelled(cancel_flag);
+    if (cancelled || std::chrono::steady_clock::now() > deadline) {
+        fill_deny_all(out, n_calls, "armor fail-closed: late result discarded");
+        restore_rails(prep, out);
+        set_err(err, err_len, cancelled ? "armor request cancelled" : "armor timeout budget exceeded");
+        return cancelled ? HM_ARMOR_ERR_CANCELLED : HM_ARMOR_ERR_TIMEOUT;
+    }
     return HM_ARMOR_OK;
 }
+
+HM_ARMOR_API hm_armor_status_t hm_armor_prepare_consent(
+    hm_armor_t *armor, const char *trusted_user_request, const hm_armor_tool_call_t *calls,
+    size_t n_calls, uint32_t timeout_ms, hm_armor_prepared_t **out, uint32_t *out_packed_tokens,
+    const uint32_t *cancel_flag, char *err, size_t err_len) try {
+    if (out) *out = nullptr;
+    if (out_packed_tokens) *out_packed_tokens = 0;
+    if (!armor || !trusted_user_request || !out || !out_packed_tokens ||
+        !armor_cancel_ptr_valid(cancel_flag)) {
+        set_err(err, err_len, "invalid prepare_consent arguments");
+        return HM_ARMOR_ERR_INVALID;
+    }
+    if (n_calls > size_t(armor->model.config().d1_set_size)) {
+        set_err(err, err_len, "too_many_calls: exceeds Choice set size");
+        return HM_ARMOR_ERR_OVER_TOKEN_BUDGET;
+    }
+    const auto deadline = deadline_from(timeout_ms ? timeout_ms : armor->default_timeout_ms);
+    auto prepared = std::make_unique<hm_armor_prepared>();
+    prepared->owner = armor;
+    prepared->cancel_flag = cancel_flag;
+    prepared->deadline = deadline;
+    std::string msg;
+    auto st = hm::consent::prepare_consent_prompt(
+        armor->tokenizer, trusted_user_request, calls, n_calls, nullptr, armor->max_tokens,
+        /*stop_on_prerail=*/true, cancel_flag, prepared->consent, msg);
+    *out_packed_tokens = prepared->consent.packed_tokens;
+    if (st != HM_ARMOR_OK) {
+        set_err(err, err_len, msg);
+        return st;
+    }
+    if (armor_is_cancelled(cancel_flag)) {
+        set_err(err, err_len, "armor request cancelled");
+        return HM_ARMOR_ERR_CANCELLED;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+        set_err(err, err_len, "armor timeout budget exceeded");
+        return HM_ARMOR_ERR_TIMEOUT;
+    }
+    *out = prepared.release();
+    return HM_ARMOR_OK;
+} catch (...) {
+    if (err && err_len) std::snprintf(err, err_len, "armor consent preparation failed");
+    return HM_ARMOR_ERR_MODEL;
+}
+
+HM_ARMOR_API hm_armor_status_t hm_armor_eval_prepared(
+    hm_armor_t *armor, hm_armor_prepared_t *prepared, size_t n_calls,
+    hm_armor_call_verdict_t *out, const uint32_t *cancel_flag,
+    const hm_armor_thresholds_t *thresholds, char *err, size_t err_len) try {
+    if (n_calls > HM_ARMOR_MAX_CHOICE_CALLS) {
+        set_err(err, err_len, "invalid prepared call count");
+        return HM_ARMOR_ERR_INVALID;
+    }
+    if (!prepared || prepared->used.test_and_set() || prepared->owner != armor ||
+        !out || prepared->consent.n_calls != n_calls || prepared->cancel_flag != cancel_flag) {
+        fill_deny_all(out, n_calls, "armor fail-closed: invalid prepared request");
+        set_err(err, err_len, "invalid or already used prepared consent");
+        return HM_ARMOR_ERR_INVALID;
+    }
+    hm_armor_thresholds_t resolved{};
+    std::string msg;
+    if (!hm::consent::resolve_thresholds(thresholds, resolved, msg)) {
+        fill_deny_all(out, n_calls, "armor fail-closed: invalid thresholds");
+        set_err(err, err_len, msg);
+        return HM_ARMOR_ERR_INVALID;
+    }
+    return eval_consent(armor, prepared->consent, out, resolved, prepared->deadline,
+                        cancel_flag, err, err_len);
+} catch (...) {
+    if (n_calls <= HM_ARMOR_MAX_CHOICE_CALLS)
+        fill_deny_all(out, n_calls, "armor fail-closed: evaluation failed");
+    if (err && err_len) std::snprintf(err, err_len, "armor consent evaluation failed");
+    return HM_ARMOR_ERR_MODEL;
+}
+
+HM_ARMOR_API void hm_armor_free_prepared(hm_armor_prepared_t *prepared) { delete prepared; }
 
 } // extern "C"

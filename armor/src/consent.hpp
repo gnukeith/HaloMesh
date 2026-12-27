@@ -13,6 +13,9 @@
 
 namespace hm::consent {
 
+inline constexpr char kChoiceReply[] = "\n\nReply with the option code only.";
+inline constexpr char kChoiceLead[] = "<|im_end|>\n<|im_start|>assistant\n<think></think>";
+
 struct OrderedCall {
     size_t orig_idx = 0;
     hm_armor_tool_class_t tool_class = HM_ARMOR_TOOL_DESTRUCTIVE_OR_UNKNOWN;
