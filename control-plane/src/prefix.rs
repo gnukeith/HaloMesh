@@ -1096,38 +1096,37 @@ impl PrefixCache {
     }
 
     fn reclaim_purged_owner(&mut self, owner: u32) -> Result<usize, PrefixError> {
-        let removable: Vec<u64> = self
-            .checkpoints
-            .values()
-            .filter(|cp| cp.owner == owner && cp.refcount == 0)
-            .map(|cp| cp.id)
-            .collect();
+        let mut removable = Vec::new();
+        let mut pinned_refs = None;
+        let mut pinned_bytes = 0;
+        let mut pinned_page = None;
+        for cp in self.checkpoints.values().filter(|cp| cp.owner == owner) {
+            if cp.refcount == 0 {
+                removable.push(cp.id);
+            } else {
+                pinned_refs.get_or_insert(cp.refcount);
+                pinned_bytes += CHECKPOINT_BYTES;
+                pinned_page = pinned_page.or_else(|| cp.pages.first().copied());
+            }
+        }
         let mut removed = 0;
         for id in removable {
             removed += usize::from(self.evict_checkpoint(id)?);
         }
-        let scopes: Vec<TreeKey> = self
-            .trees
-            .keys()
-            .filter(|key| key.scope.owner == owner)
-            .copied()
-            .collect();
-        for scope in scopes {
-            if let Some(root) = self.trees.get(&scope)
-                && root.checkpoint.is_none()
-                && root.children.is_empty()
-            {
-                self.trees.remove(&scope);
-            }
-        }
-        // Only zero/nonzero matters. Each surviving checkpoint has at least
-        // one reader, and every referenced page stays live until eviction.
-        let pinned = self.checkpoints.values().find(|cp| cp.owner == owner);
-        let pages = self.pages.values().any(|page| page.owner == owner);
+        self.trees.retain(|key, root| {
+            key.scope.owner != owner || root.checkpoint.is_some() || !root.children.is_empty()
+        });
+        // A tail-only checkpoint has a charge but no pages. A failed release can
+        // leave extra charges or orphaned pages, so check the map when in doubt.
+        let pages = pinned_page
+            .and_then(|id| self.pages.get(&id))
+            .is_some_and(|page| page.owner == owner)
+            || (self.user_used(owner) != pinned_bytes
+                && self.pages.values().any(|page| page.owner == owner));
         if halomesh_core::purge_reclaim_complete(
-            u64::from(pinned.is_some()),
+            u64::from(pinned_refs.is_some()),
             u64::from(pages),
-            pinned.map_or(0, |cp| u64::from(cp.refcount)),
+            u64::from(pinned_refs.unwrap_or(0)),
         ) {
             self.pending_purge.remove(&owner);
         }
