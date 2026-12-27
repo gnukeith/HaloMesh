@@ -32,3 +32,16 @@ Baseline was `armor/build` (source at `3a8da49`); candidate was `armor/build_v16
 - **Kept.** Physically-bound OpenMP defaults measured about 89 ms warm vs about 98 ms unbound on the same fixture. The 16-slot request prefix cache stores causal rows only (`layers 0-1` plus layer-2 pre-attention projections), with exact token-vector matching, a 64 MiB budget, 1024-token per-slot cap, LRU eviction, and no publication on failed/timed-out forwards. A FIFO ticket queue replaces the unfair mutex and each caller gets the full compute timeout after queue admission. Deterministic rails are scoped to shell tools and actual command boundaries.
 - **Rejected/impossible exactly.** The requested 2-4x reduction from caching the whole trusted request is not valid for this checkpoint: layer-2 full attention is bidirectional over the state and state tokens attend all questions, so every row downstream of layer 2 changes when the tool call changes. Only the causal layers 0-1 and pre-attention projections are reusable. Kernel micro-tile edits were not kept; the 8x48 AVX-512 BF16 kernel already measured 4.1-4.9 TFLOP/s on this shared machine and no tested variant beat it. No cluster measurements were taken.
 - **Correctness and safety.** `test_guard_cache` maximum absolute logit error is 0 on the updated reference and cached vs uncached long-request comparisons are exact; `test_armor_accuracy` measured 18/18 benign ALLOW and 12/12 adversarial SOFT_DENY on real weights; GCC Release CTests 4/4 and Clang 23 ASan/UBSan CTests 4/4 passed (model tests skipped without env in the sanitizer-only run; full sanitizer run with `HALOMESH_D1_MODEL` also passed 4/4).
+
+## 2026-12-27, prepared Choice guard and parallel tail
+
+Compared `fb57e40b` with `2b615bbe` using both GCC 16.2 Release shared libraries in one process, eight threads, performance governor, native BF16. The 185-token case used the shell request above and a second read of `src/parser.rs`. Each session alternated execution order after three warmups. The first 32 pairs were inconclusive for total time (273.9 to 283.7 ms). With 96 more pairs, the bootstrap gate passed over all 128 pairs.
+
+| Median | Before | After | Improvement, 95% CI |
+|---|---:|---:|---:|
+| Single preflight vs prepare and free, 100 calls per sample | 17.81 µs | 13.28 µs | 25.47% (17.06 to 30.82%) |
+| Preflight plus guard vs prepare, evaluate and free | 237.8 ms | 233.7 ms | 1.73% (−4.65 to 7.07%) |
+
+The shared host had 39.64% baseline variation for total time. Only the preparation improvement was significant. The full call still exceeds the default 80 ms budget on this host. Measurements used a 20 s budget with no external gate delay.
+
+The shared libraries matched byte for byte on logits and verdicts for 1, 2, 3 and 16 calls. The Choice template reuses ten prefix rows and three suffix rows after excluding twelve convolution-dependent rows. Layer 22 still projects keys and values for all tokens. GCC Release and ASan/UBSan passed 16/16 tests each, including the dedicated RoCE lifecycle mock, with zero maximum error for both guard cache checks.
