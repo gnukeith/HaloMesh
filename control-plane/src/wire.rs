@@ -2020,6 +2020,10 @@ impl OutputParser {
                                 index,
                                 args: closing.to_owned(),
                             });
+                            if let Some(call) = self.tool_calls.get_mut(index as usize) {
+                                // Completed calls stay retained; drop growth slack once.
+                                call.arguments.shrink_to_fit();
+                            }
                             self.emit(OutputEvent::ToolCallEnd { index });
                             self.mode = Mode::CallsWaiting;
                             continue;
@@ -2622,6 +2626,80 @@ mod tests {
                 .unwrap_err(),
             "malformed DSML invoke name"
         );
+    }
+
+    #[test]
+    fn dsml_completed_calls_drop_argument_growth_slack() {
+        let open = format!("<{DSML} calls>\n");
+        let close = format!("</{DSML} calls>");
+        let invoke_close = format!("</{DSML} invoke>\n");
+
+        let mut text = open.clone();
+        for _ in 0..2 {
+            text.push_str(&format!(
+                "<{DSML} invoke name=\"write_file\">\n\
+                 <{DSML} parameter name=\"body\" string=\"true\">{}</{DSML} parameter>\n\
+                 {invoke_close}",
+                "x".repeat(256)
+            ));
+        }
+        text.push_str(&close);
+        let mut parser = OutputParser::new(false);
+        let mut start = 0;
+        while let Some(pos) = text[start..].find(&invoke_close) {
+            let end = start + pos + invoke_close.len();
+            parser.push(&text[start..end]).expect("push call");
+            let index = parser.tool_calls.len() - 1;
+            let args = &parser.tool_calls[index].arguments;
+            assert!(
+                args.capacity() <= args.len() + 16,
+                "call {index}: capacity {} len {}",
+                args.capacity(),
+                args.len()
+            );
+            start = end;
+        }
+        parser.push(&text[start..]).expect("close calls");
+        assert!(parser.finish().expect("finish").is_empty());
+        let parsed = parser.parsed();
+        assert_eq!(parsed.tool_calls.len(), 2);
+        assert_eq!(
+            parsed.tool_calls[0].arguments,
+            format!("{{\"body\":\"{}\"}}", "x".repeat(256))
+        );
+
+        let mut text = format!("<{DSML} calls>\n<{DSML} invoke name=\"write\">\n");
+        let mut expected = String::from("{");
+        for p in 0..128 {
+            let value = format!("value-{p:03}-{}", "y".repeat(32));
+            if p > 0 {
+                expected.push(',');
+            }
+            expected.push_str(&format!("\"p{p:03}\":\"{value}\""));
+            text.push_str(&format!(
+                "<{DSML} parameter name=\"p{p:03}\" string=\"true\">{value}</{DSML} parameter>\n"
+            ));
+        }
+        expected.push('}');
+        text.push_str(&format!("{invoke_close}{close}"));
+        let param_close = format!("</{DSML} parameter>\n");
+        let mut parser = OutputParser::new(false);
+        let mut start = 0;
+        while let Some(pos) = text[start..].find(&param_close) {
+            let end = start + pos + param_close.len();
+            parser.push(&text[start..end]).expect("push parameter");
+            start = end;
+        }
+        parser.push(&text[start..]).expect("push invoke close");
+        assert!(parser.finish().expect("finish").is_empty());
+        let args = &parser.tool_calls[0].arguments;
+        assert!(
+            args.capacity() <= args.len() + 16,
+            "capacity {} len {}",
+            args.capacity(),
+            args.len()
+        );
+        assert_eq!(args, &expected);
     }
 
     const TEST_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
