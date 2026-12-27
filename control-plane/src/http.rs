@@ -834,7 +834,7 @@ fn build_response_message(parsed: &ParsedOutput) -> Value {
 
 #[allow(clippy::too_many_arguments)]
 fn build_non_stream_response(
-    request: &ChatRequest,
+    model: &str,
     parsed: &ParsedOutput,
     result: &crate::ffi::BatchResult,
     prompt_tokens: u64,
@@ -848,7 +848,7 @@ fn build_non_stream_response(
         "id": completion_id(),
         "object": "chat.completion",
         "created": unix_secs(),
-        "model": request.model,
+        "model": model,
         "choices": [{
             "index": 0,
             "message": build_response_message(parsed),
@@ -1043,22 +1043,55 @@ fn commit_edit_views_with_gate(
     }
 }
 
-/// Tokenize bounded edit document views and index them under the user's
-/// speculation scope. Only called when the backend consumes seed drafts; the
-/// scope mirrors the scheduler/worker scope so owner, model, and tokenizer
-/// isolation plus key-revocation purge cover document views too.
-fn commit_edit_views(
+/// Spawn bounded background edit-view tokenization and commit. The outer key
+/// dispatch gate and per-user purge epoch snapshot run before spawning; each
+/// commit re-checks both under the speculator mutex so a concurrent revoke or
+/// purge cannot be repopulated by an in-flight task.
+fn schedule_edit_view_task<F>(
+    keys: Arc<KeyStore>,
+    scheduler: Arc<Scheduler>,
+    auth: AuthContext,
+    scope: SpecScope,
+    tokenize: F,
+) -> Option<tokio::task::JoinHandle<()>>
+where
+    F: FnOnce() -> Vec<(SpecFormat, Vec<u32>)> + Send + 'static,
+{
+    let purge_epoch = scheduler.user_purge_epoch(scope.user_id);
+    if !keys.dispatch_gate(&auth, scope.user_id) {
+        return None;
+    }
+    let permit = scheduler.try_edit_view_permit()?;
+    Some(tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let gate_keys = keys.clone();
+        let gate_scheduler = scheduler.clone();
+        let gate = move || {
+            gate_keys.dispatch_gate(&auth, scope.user_id)
+                && gate_scheduler.user_purge_epoch(scope.user_id) == purge_epoch
+        };
+        commit_edit_views_with_gate(scheduler.speculator(), scope, tokenize, gate);
+    }))
+}
+
+/// Tokenize bounded edit document views off the Tokio request path and index
+/// them under the user's speculation scope. Only called when the backend
+/// consumes seed drafts; the scope mirrors the scheduler/worker scope so
+/// owner, model, and tokenizer isolation plus revocation purge cover views.
+fn schedule_edit_view_commit(
     state: &AppState,
     auth: &AuthContext,
     scope: SpecScope,
-    messages: &[ChatMessage],
-) {
-    commit_edit_views_with_gate(
-        state.scheduler.speculator(),
+    messages: Vec<ChatMessage>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let tokenizer = state.tokenizer.clone();
+    schedule_edit_view_task(
+        state.keys.clone(),
+        state.scheduler.clone(),
+        auth.clone(),
         scope,
-        || tokenize_edit_views(&state.tokenizer, messages),
-        || state.keys.dispatch_gate(auth, scope.user_id),
-    );
+        move || tokenize_edit_views(&tokenizer, &messages),
+    )
 }
 
 async fn chat_completions(
@@ -1071,7 +1104,7 @@ async fn chat_completions(
     let auth = authenticate(&headers, &state)?;
     let opt_out = parse_armor_opt_out(&headers)?;
     let body = read_body(req, state.config.max_body_bytes).await?;
-    let request: ChatRequest = serde_json::from_slice(&body)
+    let mut request: ChatRequest = serde_json::from_slice(&body)
         .map_err(|err| ApiError::bad_request(format!("invalid JSON: {err}")))?;
     validate_model_name(&request.model)?;
     let max_tokens = resolve_max_tokens(
@@ -1213,8 +1246,9 @@ async fn chat_completions(
         }
         return Err(ApiError::unavailable("model backend is not available"));
     }
-    if state.scheduler.supports_seed_drafts() {
-        commit_edit_views(
+    let edit_view_task = if state.scheduler.supports_seed_drafts() {
+        let messages = std::mem::take(&mut request.messages);
+        schedule_edit_view_commit(
             &state,
             &auth,
             SpecScope {
@@ -1222,9 +1256,11 @@ async fn chat_completions(
                 model_id,
                 tokenizer_hash: state.scheduler.config().tokenizer_fingerprint,
             },
-            &request.messages,
-        );
-    }
+            messages,
+        )
+    } else {
+        None
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let include_usage = request
         .stream_options
@@ -1400,8 +1436,11 @@ async fn chat_completions(
                 &parsed,
             );
         }
+        if let Some(task) = edit_view_task {
+            let _ = task.await;
+        }
         let body = build_non_stream_response(
-            &request,
+            &request.model,
             &parsed,
             &result,
             prompt_tokens,
@@ -1512,6 +1551,7 @@ async fn chat_completions(
             state.config.stream_keepalive,
             use_engine_text,
             trace_capture,
+            edit_view_task,
         );
         let byte_stream = stream::unfold(sse, |mut sse| async move {
             sse.next_bytes().await.map(|bytes| (bytes, sse))
@@ -1572,6 +1612,7 @@ struct SseState {
     keepalive: Duration,
     trace_capture: Option<TraceCapture>,
     completion_token_ids: Vec<u32>,
+    edit_view_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for SseState {
@@ -1608,6 +1649,7 @@ impl SseState {
         keepalive: Duration,
         use_engine_text: bool,
         trace_capture: Option<TraceCapture>,
+        edit_view_task: Option<tokio::task::JoinHandle<()>>,
     ) -> Self {
         let mut queue = VecDeque::new();
         queue.push_back(Bytes::from(sse_frame(&role_chunk(&meta))));
@@ -1650,6 +1692,7 @@ impl SseState {
             keepalive,
             trace_capture,
             completion_token_ids: Vec::new(),
+            edit_view_task,
         }
     }
 
@@ -1914,6 +1957,9 @@ impl SseState {
                 completion_ids,
                 &parsed,
             );
+        }
+        if let Some(task) = self.edit_view_task.take() {
+            let _ = task.await;
         }
         self.finalized = true;
     }
@@ -2425,6 +2471,118 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn async_edit_view_commit_is_fenced_by_purge_epoch_and_bounded() {
+        use crate::ffi::MockBackend;
+        use crate::prefix::MemoryBudget;
+        use crate::scheduler::SchedulerConfig;
+        use std::sync::Condvar;
+
+        let dir = gate_test_dir("edit-view-purge-race");
+        let keys = Arc::new(
+            KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"),
+        );
+        let created = keys.add_key(Some(44), false, false).expect("key");
+        let auth = keys.verify(&created.raw_key).expect("verify");
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 500_000, 100_000).expect("budget"),
+        ));
+        let scheduler = Arc::new(Scheduler::new(
+            keys.clone(),
+            budget,
+            Arc::new(MockBackend::new()),
+            SchedulerConfig::default(),
+        ));
+        let scope = gate_scope(44);
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let task = schedule_edit_view_task(keys.clone(), scheduler.clone(), auth.clone(), scope, {
+            let started = started.clone();
+            let release = release.clone();
+            move || {
+                started.store(true, Ordering::Release);
+                let (lock, cv) = &*release;
+                let mut released = lock.lock().expect("release lock");
+                while !*released {
+                    released = cv.wait(released).expect("release wait");
+                }
+                gate_views()
+            }
+        })
+        .expect("permit available and key active");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !started.load(Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("edit-view tokenization started");
+        // Purge completes while the task is still tokenizing.
+        assert_eq!(scheduler.purge_user(scope.user_id), 0);
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().expect("release lock") = true;
+            cv.notify_all();
+        }
+        task.await.expect("join edit-view task");
+        {
+            let speculator = scheduler.speculator().lock().expect("speculator");
+            assert_eq!(
+                speculator.store_count(),
+                0,
+                "in-flight commit must not repopulate views after purge"
+            );
+            assert!(
+                speculator
+                    .query(scope, &(1..=24).collect::<Vec<_>>())
+                    .is_none()
+            );
+        }
+
+        // Control: a fresh snapshot without a purge commits normally.
+        let task = schedule_edit_view_task(
+            keys.clone(),
+            scheduler.clone(),
+            auth.clone(),
+            scope,
+            gate_views,
+        )
+        .expect("permit available");
+        task.await.expect("join control task");
+        {
+            let speculator = scheduler.speculator().lock().expect("speculator");
+            assert!(
+                speculator
+                    .query(scope, &(1..=24).collect::<Vec<_>>())
+                    .is_some(),
+                "active key must commit document views"
+            );
+        }
+
+        // Permit pool bounds concurrent blocking edit-view tasks.
+        let mut permits = Vec::new();
+        while let Some(permit) = scheduler.try_edit_view_permit() {
+            permits.push(permit);
+        }
+        assert_eq!(
+            permits.len(),
+            crate::scheduler::DEFAULT_EDIT_VIEW_CONCURRENCY
+        );
+        assert!(
+            schedule_edit_view_task(
+                keys.clone(),
+                scheduler.clone(),
+                auth.clone(),
+                scope,
+                gate_views,
+            )
+            .is_none(),
+            "saturated permit pool must skip rather than spawn an unbounded task"
+        );
+        drop(permits);
         let _ = fs::remove_dir_all(&dir);
     }
 }
