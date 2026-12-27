@@ -28,6 +28,20 @@ if(NOT EXISTS "${HALOMESH_OCR_ABI_DIR}/halomesh_ocr.h")
     message(FATAL_ERROR "halomesh_ocr.h missing in HALOMESH_OCR_ABI_DIR=${HALOMESH_OCR_ABI_DIR}")
 endif()
 
+set(HALOMESH_COMMON_DIR "" CACHE PATH "Shared HaloMesh C++ common directory")
+if(HALOMESH_COMMON_DIR STREQUAL "")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../common/include/halomesh_json.hpp")
+        set(HALOMESH_COMMON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../common")
+    else()
+        message(FATAL_ERROR
+            "Shared HaloMesh common directory not found in ../../common; set -DHALOMESH_COMMON_DIR=<dir>")
+    endif()
+endif()
+if(NOT EXISTS "${HALOMESH_COMMON_DIR}/include/halomesh_json.hpp" OR
+   NOT EXISTS "${HALOMESH_COMMON_DIR}/src/safetensors.cpp")
+    message(FATAL_ERROR "Missing shared HaloMesh common sources in HALOMESH_COMMON_DIR=${HALOMESH_COMMON_DIR}")
+endif()
+
 set(LAYOUT_SOURCES
     src/layout_log.cpp
     src/gelu.cpp
@@ -74,16 +88,26 @@ endif()
 
 add_library(halomesh_ocr_layout_objects OBJECT ${LAYOUT_SOURCES})
 set_target_properties(halomesh_ocr_layout_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(halomesh_ocr_layout_objects PRIVATE src include "${HALOMESH_OCR_ABI_DIR}")
+target_include_directories(halomesh_ocr_layout_objects PRIVATE src include "${HALOMESH_OCR_ABI_DIR}" "${HALOMESH_COMMON_DIR}/include")
 target_compile_options(halomesh_ocr_layout_objects PRIVATE ${LAYOUT_CXX_FLAGS})
 
 add_library(halomesh_ocr_layout SHARED $<TARGET_OBJECTS:halomesh_ocr_layout_objects>)
 add_library(halomesh_ocr_layout_static STATIC $<TARGET_OBJECTS:halomesh_ocr_layout_objects>)
+# Keep common/src/safetensors.cpp out of halomesh_ocr_layout_objects (parent ocr/
+# embeds those objects alongside its own common safetensors object), and attach it
+# directly to halomesh_ocr_layout and halomesh_ocr_layout_static so standalone and
+# layout-test targets remain self-contained.
+add_library(halomesh_layout_common_st OBJECT "${HALOMESH_COMMON_DIR}/src/safetensors.cpp")
+set_target_properties(halomesh_layout_common_st PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(halomesh_layout_common_st PRIVATE "${HALOMESH_COMMON_DIR}/include")
+target_compile_options(halomesh_layout_common_st PRIVATE ${LAYOUT_CXX_FLAGS})
 foreach(target halomesh_ocr_layout halomesh_ocr_layout_static)
+    target_sources(${target} PRIVATE $<TARGET_OBJECTS:halomesh_layout_common_st>)
     target_include_directories(${target} PUBLIC include "${HALOMESH_OCR_ABI_DIR}")
     target_link_options(${target} PRIVATE ${LAYOUT_LINK_FLAGS})
     target_link_libraries(${target} PRIVATE pthread)
 endforeach()
+target_include_directories(halomesh_ocr_layout_static PUBLIC "${HALOMESH_COMMON_DIR}/include")
 
 enable_testing()
 

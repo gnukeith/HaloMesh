@@ -1,6 +1,6 @@
 #include "tokenizer.hpp"
 #include "halomesh_audio.h"
-#include "json.hpp"
+#include "halomesh_json.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>

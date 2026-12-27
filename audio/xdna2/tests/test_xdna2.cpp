@@ -1,7 +1,7 @@
 #include "bucket_plan.hpp"
 #include "ctc_spec.hpp"
 #include "halomesh_audio_xdna2_abi.h"
-#include "json.hpp"
+#include "halomesh_json.hpp"
 #include "runtime.hpp"
 #include "sha256.hpp"
 #include "tokenizer.hpp"

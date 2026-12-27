@@ -1,5 +1,5 @@
 #include "config.hpp"
-#include "json.hpp"
+#include "halomesh_json.hpp"
 
 #include <cmath>
 #include <fcntl.h>
@@ -8,6 +8,8 @@
 #include <unistd.h>
 
 namespace hm::layout {
+
+namespace json = hm::json;
 
 namespace {
 
@@ -142,7 +144,7 @@ hm_ocr_status_t load_model_config(std::string_view model_dir, ModelConfig &out, 
     if (st != HM_OCR_OK) return st;
 
     try {
-        json::Value cfg = json::parse(cfg_raw);
+        json::Value cfg = json::parse(cfg_raw, true, 64);
         if (cfg.kind != json::Value::Kind::Object) {
             err = "config.json root must be an object";
             return HM_OCR_ERR_MODEL;
@@ -414,7 +416,7 @@ hm_ocr_status_t load_model_config(std::string_view model_dir, ModelConfig &out, 
         }
 
         // Parse preprocessor_config.json.
-        json::Value pre = json::parse(pre_raw);
+        json::Value pre = json::parse(pre_raw, true, 64);
         if (pre.kind != json::Value::Kind::Object) {
             err = "preprocessor_config.json root must be an object";
             return HM_OCR_ERR_MODEL;

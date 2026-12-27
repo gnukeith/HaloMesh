@@ -1,4 +1,4 @@
-#include "../src/json.hpp"
+#include "halomesh_json.hpp"
 #include "../src/tokenizer.hpp"
 
 #include <cstdio>

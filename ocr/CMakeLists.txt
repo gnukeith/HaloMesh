@@ -36,7 +36,15 @@ if(HALOMESH_OCR_AVX512BF16)
          -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512bf16 -mfma)
 endif()
 
+set(HALOMESH_COMMON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../common"
+    CACHE PATH "Shared HaloMesh C++ common directory")
+if(NOT EXISTS "${HALOMESH_COMMON_DIR}/include/halomesh_json.hpp" OR
+   NOT EXISTS "${HALOMESH_COMMON_DIR}/src/safetensors.cpp")
+    message(FATAL_ERROR "Missing shared HaloMesh common sources in HALOMESH_COMMON_DIR=${HALOMESH_COMMON_DIR}")
+endif()
+
 set(OCR_SOURCES
+    "${HALOMESH_COMMON_DIR}/src/safetensors.cpp"
     src/safetensors.cpp
     src/kernels.cpp
     src/model.cpp
@@ -51,7 +59,7 @@ set(OCR_SOURCES
 
 add_library(halomesh_ocr_objects OBJECT ${OCR_SOURCES})
 set_target_properties(halomesh_ocr_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_include_directories(halomesh_ocr_objects PRIVATE src include layout/include)
+target_include_directories(halomesh_ocr_objects PRIVATE src include layout/include "${HALOMESH_COMMON_DIR}/include")
 target_compile_options(halomesh_ocr_objects PRIVATE ${OCR_COMMON_FLAGS})
 
 add_library(halomesh_ocr SHARED $<TARGET_OBJECTS:halomesh_ocr_objects>)
@@ -61,6 +69,7 @@ foreach(target halomesh_ocr halomesh_ocr_static)
     target_link_options(${target} PRIVATE ${OCR_LINK_FLAGS})
     target_link_libraries(${target} PRIVATE Threads::Threads dl)
 endforeach()
+target_include_directories(halomesh_ocr_static PUBLIC "${HALOMESH_COMMON_DIR}/include")
 
 enable_testing()
 if(HALOMESH_OCR_SANITIZE)

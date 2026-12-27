@@ -1,6 +1,6 @@
 #include "halomesh_audio.h"
 #include "../src/mel.hpp"
-#include "../src/safetensors.hpp"
+#include "halomesh_safetensors.hpp"
 #include "../src/validate.hpp"
 #include "../src/wav.hpp"
 

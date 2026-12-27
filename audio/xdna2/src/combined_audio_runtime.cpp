@@ -1,7 +1,7 @@
 #include "combined_audio_runtime.hpp"
 
 #include "sha256.hpp"
-#include "json.hpp"
+#include "halomesh_json.hpp"
 #include "../kernels/resident/resident_abi.hpp"
 
 #include <algorithm>

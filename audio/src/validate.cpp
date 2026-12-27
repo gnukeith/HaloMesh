@@ -1,7 +1,7 @@
 #include "validate.hpp"
-#include "json.hpp"
+#include "halomesh_json.hpp"
 #include "mel.hpp"
-#include "safetensors.hpp"
+#include "halomesh_safetensors.hpp"
 
 #include <algorithm>
 #include <fstream>

@@ -14,7 +14,14 @@ endif()
 option(HALOMESH_BUILD_XDNA2 "Build XDNA 2 NPU audio backend plugin" ON)
 option(HALOMESH_AUDIO_SANITIZE "Enable ASan and UBSan for audio targets" OFF)
 
-set(AUDIO_SOURCES src/audio.cpp src/mel.cpp src/wav.cpp src/validate.cpp src/safetensors.cpp)
+set(HALOMESH_COMMON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../common"
+    CACHE PATH "Shared HaloMesh C++ common directory")
+if(NOT EXISTS "${HALOMESH_COMMON_DIR}/include/halomesh_json.hpp" OR
+   NOT EXISTS "${HALOMESH_COMMON_DIR}/src/safetensors.cpp")
+    message(FATAL_ERROR "Missing shared HaloMesh common sources in HALOMESH_COMMON_DIR=${HALOMESH_COMMON_DIR}")
+endif()
+
+set(AUDIO_SOURCES src/audio.cpp src/mel.cpp src/wav.cpp src/validate.cpp "${HALOMESH_COMMON_DIR}/src/safetensors.cpp")
 set(AUDIO_FLAGS -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Werror -fvisibility=hidden -fno-math-errno -fno-trapping-math -ffp-contract=off)
 set(AUDIO_LINK_FLAGS)
 if(HALOMESH_AUDIO_SANITIZE)
@@ -23,13 +30,13 @@ if(HALOMESH_AUDIO_SANITIZE)
 endif()
 
 add_library(halomesh_audio SHARED ${AUDIO_SOURCES})
-target_include_directories(halomesh_audio PUBLIC include PRIVATE src)
+target_include_directories(halomesh_audio PUBLIC include PRIVATE src "${HALOMESH_COMMON_DIR}/include")
 target_compile_options(halomesh_audio PRIVATE ${AUDIO_FLAGS})
 target_link_options(halomesh_audio PRIVATE ${AUDIO_LINK_FLAGS})
 target_link_libraries(halomesh_audio PRIVATE dl pthread)
 
 add_library(halomesh_audio_static STATIC ${AUDIO_SOURCES})
-target_include_directories(halomesh_audio_static PUBLIC include PRIVATE src)
+target_include_directories(halomesh_audio_static PUBLIC include "${HALOMESH_COMMON_DIR}/include" PRIVATE src)
 target_compile_options(halomesh_audio_static PRIVATE ${AUDIO_FLAGS})
 target_link_libraries(halomesh_audio_static PRIVATE dl pthread)
 

@@ -1,6 +1,6 @@
 #include "tp3_consent.hpp"
 #include "c1_fixture.hpp"
-#include "json.hpp"
+#include "halomesh_json.hpp"
 
 #include <array>
 #include <cmath>

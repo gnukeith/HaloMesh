@@ -1,5 +1,5 @@
 #include "halomesh_armor.h"
-#include "../src/safetensors.hpp"
+#include "halomesh_safetensors.hpp"
 #include "../src/tokenizer.hpp"
 
 #include <algorithm>

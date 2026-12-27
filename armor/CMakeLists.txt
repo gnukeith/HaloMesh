@@ -12,19 +12,26 @@ if(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/.gitignore")
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/.gitignore" "*\n")
 endif()
 
+set(HALOMESH_COMMON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../common"
+    CACHE PATH "Shared HaloMesh C++ common directory")
+if(NOT EXISTS "${HALOMESH_COMMON_DIR}/include/halomesh_json.hpp" OR
+   NOT EXISTS "${HALOMESH_COMMON_DIR}/src/safetensors.cpp")
+    message(FATAL_ERROR "Missing shared HaloMesh common sources in HALOMESH_COMMON_DIR=${HALOMESH_COMMON_DIR}")
+endif()
+
 set(ARMOR_SOURCES src/armor.cpp src/prerails.cpp src/consent.cpp src/kernels.cpp src/model.cpp src/thread_pool.cpp
-    src/tp3_transport.cpp src/tp3_model.cpp src/tokenizer.cpp src/safetensors.cpp)
+    src/tp3_transport.cpp src/tp3_model.cpp src/tokenizer.cpp "${HALOMESH_COMMON_DIR}/src/safetensors.cpp")
 set(ARMOR_CXX_FLAGS -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Werror -fvisibility=hidden
     -mtune=znver5 -fno-math-errno -fno-trapping-math
     -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512bf16 -mfma)
 
 add_library(halomesh_armor SHARED ${ARMOR_SOURCES})
-target_include_directories(halomesh_armor PUBLIC include PRIVATE src)
+target_include_directories(halomesh_armor PUBLIC include PRIVATE src "${HALOMESH_COMMON_DIR}/include")
 target_compile_options(halomesh_armor PRIVATE ${ARMOR_CXX_FLAGS})
 target_link_libraries(halomesh_armor PRIVATE OpenMP::OpenMP_CXX pthread)
 
 add_library(halomesh_armor_static STATIC ${ARMOR_SOURCES})
-target_include_directories(halomesh_armor_static PUBLIC include PRIVATE src)
+target_include_directories(halomesh_armor_static PUBLIC include "${HALOMESH_COMMON_DIR}/include" PRIVATE src)
 target_compile_options(halomesh_armor_static PRIVATE ${ARMOR_CXX_FLAGS})
 target_link_libraries(halomesh_armor_static PRIVATE OpenMP::OpenMP_CXX pthread)
 

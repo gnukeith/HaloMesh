@@ -1,5 +1,5 @@
 #include "tokenizer.hpp"
-#include "json.hpp"
+#include "halomesh_json.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -117,8 +117,10 @@ bool Tokenizer::load_json(std::string_view raw, std::string &err) {
         if (model.at("type").string() != "BPE") { err = "tokenizer is not BPE"; return false; }
         const json::Value &vocab = model.at("vocab");
         if (vocab.kind != json::Value::Kind::Object) { err = "tokenizer vocab is not an object"; return false; }
-        vocab_.reserve(vocab.object.size() * 2);
-        for (const auto &kv : vocab.object) vocab_.emplace(kv.first, int(kv.second.integer()));
+        vocab_.reserve(vocab.object_keys.size() * 2);
+        for (size_t i = 0; i < vocab.object_keys.size(); ++i) {
+            vocab_.emplace(vocab.object_keys[i], int(vocab.object_values[i].integer()));
+        }
 
         const json::Value &merges = model.at("merges");
         if (merges.kind != json::Value::Kind::Array) { err = "tokenizer merges missing"; return false; }

@@ -1,7 +1,7 @@
 #include "halomesh_armor.h"
 #include "../src/armor_internal.hpp"
 #include "../src/consent.hpp"
-#include "../src/json.hpp"
+#include "halomesh_json.hpp"
 #include "../src/prerails.hpp"
 
 #include <atomic>
@@ -127,7 +127,7 @@ void test_json_unique_keys() {
     std::string big_dup35 = big_ok + ",\"k35\":999}";
     big_ok += "}";
     hm::json::Value v = hm::json::parse(big_ok);
-    CHECK(v.object.size() == 40);
+    CHECK(v.object_keys.size() == 40);
     CHECK(v.at("k39").integer() == 39);
     expect_dup_throw(big_dup0);
     expect_dup_throw(big_dup35);

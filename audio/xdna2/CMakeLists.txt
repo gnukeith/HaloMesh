@@ -109,7 +109,7 @@ set(XDNA2_CORE_SOURCES
     src/bias_gemm_runtime.cpp
     src/combined_audio_runtime.cpp
     src/runtime.cpp
-    ../src/safetensors.cpp
+    "${HALOMESH_COMMON_DIR}/src/safetensors.cpp"
 )
 
 add_library(halomesh_audio_xdna2_core STATIC ${XDNA2_CORE_SOURCES})
@@ -118,6 +118,7 @@ target_include_directories(halomesh_audio_xdna2_core
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/include"
         "${CMAKE_CURRENT_SOURCE_DIR}/../include"
+        "${HALOMESH_COMMON_DIR}/include"
     PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/../src"
 )

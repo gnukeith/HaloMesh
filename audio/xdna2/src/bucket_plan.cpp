@@ -1,5 +1,5 @@
 #include "bucket_plan.hpp"
-#include "json.hpp"
+#include "halomesh_json.hpp"
 #include "sha256.hpp"
 
 #include <algorithm>

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "halomesh_armor.h"
-#include "safetensors.hpp"
+#include "halomesh_safetensors.hpp"
 #include "thread_pool.hpp"
 
 #include <chrono>

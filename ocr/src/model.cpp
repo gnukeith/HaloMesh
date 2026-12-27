@@ -1,5 +1,5 @@
 #include "model.hpp"
-#include "json.hpp"
+#include "halomesh_json.hpp"
 
 #include <cerrno>
 #include <cstring>
@@ -10,6 +10,8 @@
 #include <unordered_set>
 
 namespace hm::ocr {
+
+namespace json = hm::json;
 
 namespace {
 

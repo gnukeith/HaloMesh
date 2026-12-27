@@ -1,7 +1,7 @@
 #include "model.hpp"
-#include "json.hpp"
+#include "halomesh_json.hpp"
 #include "kernels.hpp"
-#include "safetensors.hpp"
+#include "halomesh_safetensors.hpp"
 
 #include <algorithm>
 #include <atomic>

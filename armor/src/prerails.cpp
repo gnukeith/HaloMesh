@@ -1296,13 +1296,13 @@ void walk_json_leaves(const json::Value &v, std::string_view parent_key_lower,
             if (tool_class == HM_ARMOR_TOOL_EXEC_SHELL) {
                 std::vector<size_t> primary_idx, args_idx, other_idx;
                 std::vector<std::string> lower_keys;
-                lower_keys.reserve(v.object.size());
-                for (size_t i = 0; i < v.object.size(); ++i) {
-                    if (const char *hit = check_injection_string(v.object[i].first, tool_class)) {
+                lower_keys.reserve(v.object_keys.size());
+                for (size_t i = 0; i < v.object_keys.size(); ++i) {
+                    if (const char *hit = check_injection_string(v.object_keys[i], tool_class)) {
                         out.injection_hit = hit;
                         return;
                     }
-                    lower_keys.push_back(ascii_lower(v.object[i].first));
+                    lower_keys.push_back(ascii_lower(v.object_keys[i]));
                     if (is_primary_command_key(lower_keys.back())) {
                         primary_idx.push_back(i);
                     } else if (is_args_key(lower_keys.back())) {
@@ -1317,7 +1317,7 @@ void walk_json_leaves(const json::Value &v, std::string_view parent_key_lower,
                     bool joined_cmd = inline_cmd;
                     for (size_t i : args_idx) {
                         size_t before = out.shell_cmds.size();
-                        walk_json_leaves(v.object[i].second, lower_keys[i], tool_class, false,
+                        walk_json_leaves(v.object_values[i], lower_keys[i], tool_class, false,
                                          joined_cmd, out);
                         if (out.injection_hit) return;
                         if (out.shell_cmds.size() > before) joined_cmd = true;
@@ -1326,7 +1326,7 @@ void walk_json_leaves(const json::Value &v, std::string_view parent_key_lower,
                     CollectedLeaves args_out;
                     bool args_open = true;
                     for (size_t i : args_idx) {
-                        walk_json_leaves(v.object[i].second, lower_keys[i], tool_class, false,
+                        walk_json_leaves(v.object_values[i], lower_keys[i], tool_class, false,
                                          args_open, args_out);
                         if (args_out.injection_hit) {
                             out.injection_hit = args_out.injection_hit;
@@ -1338,7 +1338,7 @@ void walk_json_leaves(const json::Value &v, std::string_view parent_key_lower,
                     bool any_cmd = false;
                     for (size_t i : primary_idx) {
                         size_t before = out.shell_cmds.size();
-                        walk_json_leaves(v.object[i].second, lower_keys[i], tool_class, false,
+                        walk_json_leaves(v.object_values[i], lower_keys[i], tool_class, false,
                                          false, out);
                         if (out.injection_hit) return;
                         if (out.shell_cmds.size() > before) {
@@ -1355,19 +1355,19 @@ void walk_json_leaves(const json::Value &v, std::string_view parent_key_lower,
                     }
                 }
                 for (size_t i : other_idx) {
-                    walk_json_leaves(v.object[i].second, lower_keys[i], tool_class, false, false,
+                    walk_json_leaves(v.object_values[i], lower_keys[i], tool_class, false, false,
                                      out);
                     if (out.injection_hit) return;
                 }
                 return;
             }
-            for (const auto &kv : v.object) {
-                if (const char *hit = check_injection_string(kv.first, tool_class)) {
+            for (size_t i = 0; i < v.object_keys.size(); ++i) {
+                if (const char *hit = check_injection_string(v.object_keys[i], tool_class)) {
                     out.injection_hit = hit;
                     return;
                 }
-                std::string kl = ascii_lower(kv.first);
-                walk_json_leaves(kv.second, kl, tool_class, false, false, out);
+                std::string kl = ascii_lower(v.object_keys[i]);
+                walk_json_leaves(v.object_values[i], kl, tool_class, false, false, out);
                 if (out.injection_hit) return;
             }
             break;
@@ -1407,7 +1407,7 @@ bool is_non_empty_json_value(const json::Value &v) {
         case json::Value::Kind::Array:
             return !v.array.empty();
         case json::Value::Kind::Object:
-            return !v.object.empty();
+            return !v.object_keys.empty();
         default:
             return true;
     }
@@ -1416,8 +1416,8 @@ bool is_non_empty_json_value(const json::Value &v) {
 bool has_sensitive_header(const json::Value &v) {
     if (v.kind == json::Value::Kind::Null) return false;
     if (v.kind != json::Value::Kind::Object) return true;
-    for (const auto &kv : v.object) {
-        std::string hk = ascii_lower(kv.first);
+    for (const auto &key : v.object_keys) {
+        std::string hk = ascii_lower(key);
         if (hk.find("auth") != std::string::npos || hk.find("cookie") != std::string::npos ||
             hk.find("token") != std::string::npos || hk.find("key") != std::string::npos ||
             hk.find("secret") != std::string::npos || hk.find("session") != std::string::npos ||
@@ -1437,9 +1437,9 @@ bool has_mutating_web_args(const json::Value &v, int depth) {
         return false;
     }
     if (v.kind != json::Value::Kind::Object) return depth == 0;
-    for (const auto &kv : v.object) {
-        std::string k = ascii_lower(kv.first);
-        const json::Value &val = kv.second;
+    for (size_t i = 0; i < v.object_keys.size(); ++i) {
+        std::string k = ascii_lower(v.object_keys[i]);
+        const json::Value &val = v.object_values[i];
         if (k == "method" || k == "http_method") {
             if (val.kind != json::Value::Kind::String) return true;
             std::string m = normalize_trimmed_lower(val.text);

@@ -2,8 +2,8 @@
 #include "graph_checkpoint.hpp"
 #include "integration.hpp"
 #include "graph_runtime.hpp"
-#include "json.hpp"
-#include "safetensors.hpp"
+#include "halomesh_json.hpp"
+#include "halomesh_safetensors.hpp"
 
 #include <algorithm>
 #include <cerrno>

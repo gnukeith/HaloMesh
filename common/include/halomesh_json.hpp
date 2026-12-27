@@ -1,27 +1,37 @@
-// Minimal strict JSON parser for OCR config, preprocessor_config, tokenizer.json,
-// and safetensors headers. Zero external dependencies, bounded recursion depth.
+// Minimal strict RFC 8259 JSON parser and serializer shared across HaloMesh C++
+// subsystems (armor, audio, ocr, ocr/layout). Zero external dependencies,
+// Clang-safe parallel object vectors, optional std::pmr arena storage, fast
+// unescaped string scanning, bounded depth, and O(N) duplicate-key rejection.
 #pragma once
 
 #include <charconv>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <memory_resource>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
-namespace hm::ocr::json {
+namespace hm::json {
 
 struct Value {
     enum class Kind { Null, Bool, Number, String, Array, Object };
     Kind kind = Kind::Null;
     bool boolean = false;
-    std::string text;
-    std::vector<Value> array;
-    // Parallel key/value vectors avoid std::pair<string, Value> incomplete-type issues under Clang.
-    std::vector<std::string> object_keys;
-    std::vector<Value> object_values;
+    std::string text; // string value, or exact number lexeme
+    std::pmr::vector<Value> array;
+    // Parallel key/value vectors avoid std::pair<std::string, Value> incomplete-type
+    // issues under Clang while keeping std::pmr stack-arena allocation intact.
+    std::pmr::vector<std::string> object_keys;
+    std::pmr::vector<Value> object_values;
+
+    explicit Value(std::pmr::memory_resource *memory = std::pmr::get_default_resource())
+        : array(memory), object_keys(memory), object_values(memory) {}
 
     const Value *find(std::string_view key) const {
         if (kind != Kind::Object) return nullptr;
@@ -41,11 +51,13 @@ struct Value {
         if (kind != Kind::String) throw std::runtime_error("JSON value is not a string");
         return text;
     }
+    std::string_view as_string() const { return string(); }
 
     bool boolean_value() const {
         if (kind != Kind::Bool) throw std::runtime_error("JSON value is not a bool");
         return boolean;
     }
+    bool as_bool() const { return boolean_value(); }
 
     int64_t integer() const {
         if (kind != Kind::Number) throw std::runtime_error("JSON value is not a number");
@@ -58,6 +70,7 @@ struct Value {
         }
         return v;
     }
+    int64_t as_int() const { return integer(); }
 
     uint64_t uinteger() const {
         if (kind != Kind::Number) throw std::runtime_error("JSON value is not a number");
@@ -75,17 +88,26 @@ struct Value {
         if (kind != Kind::Number) throw std::runtime_error("JSON value is not a number");
         char *end = nullptr;
         double v = std::strtod(text.c_str(), &end);
-        if (!end || static_cast<size_t>(end - text.c_str()) != text.size()) {
-            throw std::runtime_error("JSON number is not a valid double: " + text);
+        if (!end || static_cast<size_t>(end - text.c_str()) != text.size() || !std::isfinite(v)) {
+            throw std::runtime_error("JSON number is not a finite double: " + text);
         }
         return v;
     }
+    double as_double() const { return number(); }
 };
 
 class Parser {
 public:
-    explicit Parser(std::string_view input, bool reject_duplicate_keys = false)
-        : s_(input), reject_dup_(reject_duplicate_keys) {}
+    explicit Parser(std::string_view input,
+                    std::pmr::memory_resource *memory = std::pmr::get_default_resource(),
+                    bool reject_duplicate_keys = true, int max_depth = 128)
+        : s_(input),
+          memory_(memory ? memory : std::pmr::get_default_resource()),
+          reject_dup_(reject_duplicate_keys),
+          max_depth_(max_depth) {}
+
+    Parser(std::string_view input, bool reject_duplicate_keys, int max_depth = 128)
+        : Parser(input, std::pmr::get_default_resource(), reject_duplicate_keys, max_depth) {}
 
     Value parse() {
         skip();
@@ -97,8 +119,10 @@ public:
 
 private:
     std::string_view s_;
+    std::pmr::memory_resource *memory_;
     size_t p_ = 0;
-    bool reject_dup_ = false;
+    bool reject_dup_ = true;
+    int max_depth_ = 128;
 
     [[noreturn]] void fail(const char *what) const {
         throw std::runtime_error(std::string("JSON parse error at ") + std::to_string(p_) + ": " +
@@ -160,13 +184,24 @@ private:
         expect('"');
         std::string out;
         while (p_ < s_.size()) {
+            size_t chunk_start = p_;
+            while (p_ < s_.size()) {
+                unsigned char c = static_cast<unsigned char>(s_[p_]);
+                if (c == '"' || c == '\\') break;
+                if (c < 0x20u) fail("unescaped control character in string");
+                ++p_;
+            }
+            if (p_ > chunk_start) {
+                if (out.empty() && p_ < s_.size() && s_[p_] == '"') {
+                    std::string fast(s_.data() + chunk_start, p_ - chunk_start);
+                    ++p_;
+                    return fast;
+                }
+                out.append(s_.data() + chunk_start, p_ - chunk_start);
+            }
+            if (p_ >= s_.size()) break;
             unsigned char c = static_cast<unsigned char>(s_[p_++]);
             if (c == '"') return out;
-            if (c < 0x20u) fail("unescaped control character in string");
-            if (c != '\\') {
-                out.push_back(static_cast<char>(c));
-                continue;
-            }
             if (p_ >= s_.size()) fail("truncated escape");
             char e = s_[p_++];
             switch (e) {
@@ -201,22 +236,35 @@ private:
     }
 
     Value value(int depth) {
-        if (depth > 128) fail("nesting too deep");
+        if (depth > max_depth_) fail("nesting too deep");
         skip();
         if (p_ >= s_.size()) fail("unexpected end of input");
         char c = s_[p_];
-        Value v;
+        Value v(memory_);
         if (c == '{') {
             ++p_;
             v.kind = Value::Kind::Object;
             skip();
             if (consume('}')) return v;
+            // Small objects scan linearly without heap allocation; larger objects
+            // (e.g. tokenizer vocab) promote to a hash set to stay O(N).
+            constexpr size_t kHashThreshold = 16;
             std::unordered_set<std::string> seen;
             for (;;) {
                 skip();
                 std::string key = string_literal();
-                if (reject_dup_ && !seen.insert(key).second) {
-                    fail("duplicate JSON object key");
+                if (reject_dup_) {
+                    if (v.object_keys.size() < kHashThreshold) {
+                        for (const auto &existing : v.object_keys) {
+                            if (existing == key) fail("duplicate object key");
+                        }
+                    } else {
+                        if (seen.empty()) {
+                            seen.reserve(v.object_keys.size() * 2);
+                            for (const auto &existing : v.object_keys) seen.insert(existing);
+                        }
+                        if (!seen.insert(key).second) fail("duplicate object key");
+                    }
                 }
                 skip();
                 expect(':');
@@ -290,8 +338,121 @@ private:
     }
 };
 
-inline Value parse(std::string_view input, bool reject_duplicate_keys = false) {
-    return Parser(input, reject_duplicate_keys).parse();
+inline Value parse(std::string_view input, bool reject_duplicate_keys = true, int max_depth = 128) {
+    return Parser(input, std::pmr::get_default_resource(), reject_duplicate_keys, max_depth)
+        .parse();
 }
 
-} // namespace hm::ocr::json
+inline Value parse(std::string_view input, std::pmr::memory_resource *memory,
+                   bool reject_duplicate_keys = true, int max_depth = 128) {
+    return Parser(input, memory, reject_duplicate_keys, max_depth).parse();
+}
+
+// Python json.dumps(..., ensure_ascii=False, indent=2) compatible string escaping.
+inline std::string escape_string(std::string_view s) {
+    static const char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(s.size() + 2);
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    out += "\\u00";
+                    out.push_back(hex[c >> 4]);
+                    out.push_back(hex[c & 15]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+inline void dump_value(const Value &v, std::string &out, int indent, int level) {
+    auto newline = [&](int lv) {
+        out.push_back('\n');
+        out.append(static_cast<size_t>(lv) * static_cast<size_t>(indent), ' ');
+    };
+    switch (v.kind) {
+        case Value::Kind::Null: out += "null"; break;
+        case Value::Kind::Bool: out += v.boolean ? "true" : "false"; break;
+        case Value::Kind::Number: out += v.text; break;
+        case Value::Kind::String: out += escape_string(v.text); break;
+        case Value::Kind::Array: {
+            if (v.array.empty()) {
+                out += "[]";
+                break;
+            }
+            out.push_back('[');
+            for (size_t i = 0; i < v.array.size(); ++i) {
+                if (i) out.push_back(',');
+                newline(level + 1);
+                dump_value(v.array[i], out, indent, level + 1);
+            }
+            newline(level);
+            out.push_back(']');
+            break;
+        }
+        case Value::Kind::Object: {
+            if (v.object_keys.empty()) {
+                out += "{}";
+                break;
+            }
+            out.push_back('{');
+            for (size_t i = 0; i < v.object_keys.size(); ++i) {
+                if (i) out.push_back(',');
+                newline(level + 1);
+                out += escape_string(v.object_keys[i]);
+                out += ": ";
+                dump_value(v.object_values[i], out, indent, level + 1);
+            }
+            newline(level);
+            out.push_back('}');
+            break;
+        }
+    }
+}
+
+inline std::string dump_pretty(const Value &v) {
+    std::string out;
+    dump_value(v, out, 2, 0);
+    return out;
+}
+
+inline void dump_value_compact(const Value &v, std::string &out) {
+    switch (v.kind) {
+        case Value::Kind::Null: out += "null"; break;
+        case Value::Kind::Bool: out += v.boolean ? "true" : "false"; break;
+        case Value::Kind::Number: out += v.text; break;
+        case Value::Kind::String: out += escape_string(v.text); break;
+        case Value::Kind::Array:
+            out.push_back('[');
+            for (size_t i = 0; i < v.array.size(); ++i) {
+                if (i) out.push_back(',');
+                dump_value_compact(v.array[i], out);
+            }
+            out.push_back(']');
+            break;
+        case Value::Kind::Object:
+            out.push_back('{');
+            for (size_t i = 0; i < v.object_keys.size(); ++i) {
+                if (i) out.push_back(',');
+                out += escape_string(v.object_keys[i]);
+                out.push_back(':');
+                dump_value_compact(v.object_values[i], out);
+            }
+            out.push_back('}');
+            break;
+    }
+}
+
+} // namespace hm::json

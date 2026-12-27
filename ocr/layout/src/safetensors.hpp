@@ -2,6 +2,7 @@
 #pragma once
 
 #include "halomesh_ocr.h"
+#include "halomesh_safetensors.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -32,12 +33,29 @@ struct TensorView {
 class SafeTensorsFile {
 public:
     SafeTensorsFile() = default;
-    ~SafeTensorsFile();
+    ~SafeTensorsFile() = default;
 
     SafeTensorsFile(const SafeTensorsFile &) = delete;
     SafeTensorsFile &operator=(const SafeTensorsFile &) = delete;
-    SafeTensorsFile(SafeTensorsFile &&other) noexcept;
-    SafeTensorsFile &operator=(SafeTensorsFile &&other) noexcept;
+    SafeTensorsFile(SafeTensorsFile &&other) noexcept
+        : file_(std::move(other.file_)),
+          f32_count_(other.f32_count_),
+          i64_count_(other.i64_count_),
+          tensors_(std::move(other.tensors_)) {
+        other.f32_count_ = 0;
+        other.i64_count_ = 0;
+    }
+    SafeTensorsFile &operator=(SafeTensorsFile &&other) noexcept {
+        if (this != &other) {
+            file_ = std::move(other.file_);
+            f32_count_ = other.f32_count_;
+            i64_count_ = other.i64_count_;
+            tensors_ = std::move(other.tensors_);
+            other.f32_count_ = 0;
+            other.i64_count_ = 0;
+        }
+        return *this;
+    }
 
     // Maps `path` read-only (PROT_READ, MAP_PRIVATE) and strictly validates:
     // - regular file, valid header length <= 64 MiB, valid JSON header
@@ -47,10 +65,10 @@ public:
     hm_ocr_status_t open(std::string_view path, bool check_f32_finite, std::string &err);
     void close() noexcept;
 
-    bool is_open() const noexcept { return mapped_ != nullptr; }
-    uint64_t file_size() const noexcept { return file_size_; }
-    uint64_t header_bytes() const noexcept { return header_bytes_; }
-    uint64_t payload_bytes() const noexcept { return payload_bytes_; }
+    bool is_open() const noexcept { return file_.is_open(); }
+    uint64_t file_size() const noexcept { return file_.header().file_size; }
+    uint64_t header_bytes() const noexcept { return file_.header().header_bytes; }
+    uint64_t payload_bytes() const noexcept { return file_.header().payload_bytes; }
     uint32_t f32_count() const noexcept { return f32_count_; }
     uint32_t i64_count() const noexcept { return i64_count_; }
     const std::unordered_map<std::string, TensorView> &tensors() const noexcept { return tensors_; }
@@ -69,11 +87,7 @@ public:
                                        std::string &err) const;
 
 private:
-    void *mapped_ = nullptr;
-    size_t mapped_len_ = 0;
-    uint64_t file_size_ = 0;
-    uint64_t header_bytes_ = 0;
-    uint64_t payload_bytes_ = 0;
+    hm::st::MappedFile file_;
     uint32_t f32_count_ = 0;
     uint32_t i64_count_ = 0;
     std::unordered_map<std::string, TensorView> tensors_;

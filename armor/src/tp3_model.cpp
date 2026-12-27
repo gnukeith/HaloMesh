@@ -1,6 +1,6 @@
 #include "tp3_model.hpp"
 #include "kernels.hpp"
-#include "safetensors.hpp"
+#include "halomesh_safetensors.hpp"
 
 #include <algorithm>
 #include <atomic>

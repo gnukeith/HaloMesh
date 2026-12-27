@@ -1,5 +1,5 @@
 #include "graph_resident.hpp"
-#include "json.hpp"
+#include "halomesh_json.hpp"
 #include "sha256.hpp"
 #include <fstream>
 #include <set>

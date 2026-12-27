@@ -2,7 +2,7 @@
 #include "graph_package.hpp"
 #include "graph_bias.hpp"
 #include <cstring>
-#include "json.hpp"
+#include "halomesh_json.hpp"
 #include "sha256.hpp"
 
 #include <algorithm>

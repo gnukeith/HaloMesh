@@ -1,5 +1,5 @@
 #include "consent.hpp"
-#include "json.hpp"
+#include "halomesh_json.hpp"
 #include "prerails.hpp"
 
 #include <algorithm>

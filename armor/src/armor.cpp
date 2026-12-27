@@ -1,6 +1,6 @@
 #include "armor_internal.hpp"
 #include "consent.hpp"
-#include "json.hpp"
+#include "halomesh_json.hpp"
 #include "kernels.hpp"
 #include "prerails.hpp"
 
