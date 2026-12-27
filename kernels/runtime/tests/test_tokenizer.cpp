@@ -169,7 +169,7 @@ static std::vector<uint32_t> encode_ids(hmrt::Engine &engine, const std::string 
     CHECK(out.truncated == 0 && out.out_len <= cap);
     CHECK(buf.front() == kSentinel && buf.back() == kSentinel);
     std::vector<uint32_t> ids(buf.begin() + 1, buf.begin() + 1 + out.out_len);
-    for (uint32_t i = out.out_len + 1; i < cap; ++i) CHECK(buf[i] == kSentinel);
+    for (size_t i = size_t(out.out_len) + 1; i <= size_t(cap); ++i) CHECK(buf[i] == kSentinel);
     return ids;
 }
 
