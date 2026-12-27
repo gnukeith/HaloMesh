@@ -66,12 +66,6 @@ impl ScopeStore {
         self.next_seq.saturating_sub(self.ring.len() as u64)
     }
 
-    fn token_at(&self, seq: u64) -> Option<u32> {
-        let head = self.head_seq();
-        let idx = seq.checked_sub(head)? as usize;
-        self.ring.get(idx).copied()
-    }
-
     fn tail_hash(&self, len: usize) -> Option<u64> {
         if self.ring.len() < len {
             return None;
@@ -134,33 +128,35 @@ impl ScopeStore {
         max_spec: usize,
         scan_cap: usize,
     ) -> Option<(Vec<u32>, usize, usize)> {
-        let mut best: Option<(Vec<u32>, usize, usize)> = None;
-        for len in ANCHOR_LENS {
-            if context.len() < len {
-                continue;
-            }
-            let suffix = &context[context.len() - len..];
-            let hash = hash_window(suffix);
+        let anchors = ANCHOR_LENS.map(|len| {
+            let start = context.len().checked_sub(len)?;
+            Some((len, hash_window(&context[start..])))
+        });
+        let mut best_match = 0;
+        let mut best_range = 0..0;
+        'anchors: for (len, hash) in anchors.into_iter().flatten() {
             let Some(postings) = self.postings.get(&(len, hash)) else {
                 continue;
             };
             for &start_seq in postings.iter().rev().take(scan_cap) {
-                let matches =
-                    (0..len).all(|i| self.token_at(start_seq + i as u64) == Some(suffix[i]));
-                if !matches {
+                let Some(start) = start_seq.checked_sub(self.head_seq()) else {
+                    continue;
+                };
+                let draft_start = start as usize + len;
+                let available = self.ring.len().saturating_sub(draft_start);
+                if available == 0 || (context.len(), available) <= (best_match, best_range.len()) {
                     continue;
                 }
-                let mut ext_len = len;
-                let max_back = context.len().saturating_sub(len);
-                for back in 1..=max_back {
-                    let Some(seq) = start_seq.checked_sub(back as u64) else {
-                        break;
-                    };
-                    if self.token_at(seq) == Some(context[context.len() - len - back]) {
-                        ext_len += 1;
-                    } else {
-                        break;
-                    }
+                let ext_len = self
+                    .ring
+                    .range(..draft_start)
+                    .rev()
+                    .zip(context.iter().rev())
+                    .take_while(|(past, current)| past == current)
+                    .count();
+                // A hash hit must still match every token of the anchor.
+                if ext_len < len {
+                    continue;
                 }
                 let graded_cap = match ext_len {
                     0..=5 => max_spec.min(12),
@@ -168,26 +164,23 @@ impl ScopeStore {
                     10..=15 => max_spec.min(256),
                     _ => max_spec,
                 };
-                let mut continuation = Vec::new();
-                for step in 0..graded_cap {
-                    match self.token_at(start_seq + len as u64 + step as u64) {
-                        Some(token) => continuation.push(token),
-                        None => break,
+                let draft_len = graded_cap.min(available);
+                // The score is the product of these lengths, so it cannot break a tie.
+                if draft_len > 0 && (ext_len, draft_len) > (best_match, best_range.len()) {
+                    best_match = ext_len;
+                    best_range = draft_start..draft_start + draft_len;
+                    if ext_len == context.len() && draft_len == graded_cap {
+                        break 'anchors;
                     }
-                }
-                if continuation.is_empty() {
-                    continue;
-                }
-                let score = continuation.len() * ext_len;
-                let better = best.as_ref().is_none_or(|(old_cont, old_len, old_score)| {
-                    (ext_len, continuation.len(), score) > (*old_len, old_cont.len(), *old_score)
-                });
-                if better {
-                    best = Some((continuation, ext_len, score));
                 }
             }
         }
-        best
+        if best_range.is_empty() {
+            return None;
+        }
+        let score = best_match * best_range.len();
+        let draft = self.ring.range(best_range).copied().collect();
+        Some((draft, best_match, score))
     }
 }
 

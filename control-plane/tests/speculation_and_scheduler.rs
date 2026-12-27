@@ -7,7 +7,8 @@ use halomesh_control_plane::scheduler::{
     DrrPlanner, FabricGate, PendingUserWork, PlanEntry, adaptive_k_star,
 };
 use halomesh_control_plane::speculation::{
-    DraftNode, EcoSpecConfig, SpecConfig, SpecScope, SuffixSpeculator, eco_spec_select,
+    DraftNode, EcoSpecConfig, SpecConfig, SpecScope, SpeculationPlan, SuffixSpeculator,
+    eco_spec_select,
 };
 
 fn scope(user_id: u32) -> SpecScope {
@@ -53,6 +54,90 @@ fn suffix_speculator_is_per_user_model_tokenizer_and_purges() {
     assert_eq!(spec.purge_user(1), 1);
     assert!(spec.query(scope(1), &(1..=8).collect::<Vec<_>>()).is_none());
     assert_eq!(spec.store_count(), 0);
+}
+
+#[test]
+fn suffix_ties_keep_the_newest_draft_across_wrap() {
+    let mut spec = SuffixSpeculator::new(SpecConfig {
+        capacity_tokens: 16,
+        max_spec: 4,
+        ..SpecConfig::default()
+    });
+    spec.commit_tokens(scope(1), &[90, 91, 1, 2, 3, 4, 10, 11, 12, 13]);
+    spec.commit_tokens(scope(1), &[1, 2, 3, 4, 20, 21, 22, 23]);
+    spec.commit_tokens(scope(2), &[1, 2, 3, 4, 30, 31, 32, 33]);
+
+    for (user, first) in [(1, 20), (2, 30)] {
+        assert_eq!(
+            spec.query(scope(user), &[99, 1, 2, 3, 4]),
+            Some(SpeculationPlan {
+                draft_tokens: (first..first + 4).collect(),
+                match_len: 4,
+                score: 16,
+                k_star: 4,
+            })
+        );
+    }
+}
+
+#[test]
+fn suffix_scans_past_shorter_full_matches() {
+    let mut spec = SuffixSpeculator::new(SpecConfig {
+        max_spec: 128,
+        ..SpecConfig::default()
+    });
+    let context: Vec<u32> = (1..=16).collect();
+    let mut history = Vec::new();
+    for row in 0..7 {
+        history.extend_from_slice(&context);
+        history.extend([100 + row; 8]);
+    }
+    spec.commit_tokens(scope(1), &history);
+
+    // Only the oldest two matches have 128 tokens left. The second wins the tie.
+    let plan = spec.query(scope(1), &context).expect("full match");
+    assert_eq!(plan.draft_tokens, history[40..]);
+    assert_eq!((plan.match_len, plan.k_star, plan.score), (16, 128, 2048));
+}
+
+#[test]
+fn suffix_grades_at_each_boundary() {
+    let mut spec = SuffixSpeculator::new(SpecConfig {
+        max_spec: 512,
+        ..SpecConfig::default()
+    });
+    let history: Vec<u32> = (0..528).collect();
+    spec.commit_tokens(scope(1), &history);
+    for (matched, cap) in [(5, 12), (6, 48), (9, 48), (10, 256), (15, 256), (16, 512)] {
+        let plan = spec
+            .query(scope(1), &history[16 - matched..16])
+            .expect("graded match");
+        assert_eq!(plan.match_len, matched);
+        assert_eq!(plan.draft_tokens, history[16..16 + cap]);
+        assert_eq!(plan.k_star, cap as u32);
+        assert_eq!(plan.score, (matched * cap) as u64);
+    }
+}
+
+#[test]
+fn suffix_requires_an_enabled_nonempty_continuation() {
+    let history = [1, 2, 3, 4, 5];
+    for (max_spec, scan_cap) in [(0, 128), (128, 0), (128, 128)] {
+        let mut spec = SuffixSpeculator::new(SpecConfig {
+            max_spec,
+            scan_cap,
+            ..SpecConfig::default()
+        });
+        spec.commit_tokens(scope(1), &history);
+        assert_eq!(spec.query(scope(1), &[]), None);
+        assert_eq!(spec.query(scope(1), &history[..3]), None);
+        assert_eq!(spec.query(scope(1), &history), None);
+        let plan = spec.query(scope(1), &history[..4]);
+        assert_eq!(
+            plan.map(|p| p.draft_tokens),
+            (max_spec > 0 && scan_cap > 0).then(|| vec![5])
+        );
+    }
 }
 
 #[test]
