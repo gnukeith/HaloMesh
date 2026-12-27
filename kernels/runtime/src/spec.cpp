@@ -552,6 +552,23 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
                                  reinterpret_cast<const uint16_t *>(e.w.mtp_norm.ptr), B, e.x_norm);
         if (st != HM_ENGINE_OK) return st;
     }
+    const bool use_conf =
+        e.spec_confidence && e.w.confidence_proj.ptr &&
+        e.w.confidence_proj.cols == uint32_t(kHidden + 256) &&
+        (e.w.confidence_proj.dtype == DType::BF16 || e.w.confidence_proj.dtype == DType::F32) &&
+        B <= 512u;
+    float *d_conf_base = use_conf ? reinterpret_cast<float *>(e.tmp_u32 + 49152) : nullptr;
+    float *d_conf_step = use_conf ? d_conf_base + 512 : nullptr;
+    float *h_conf_step =
+        use_conf ? reinterpret_cast<float *>(e.arg_host_buf + kMaxRows + 8192) : nullptr;
+    uint32_t full_row_map[kDsparkSlots * kMtpBlock]{};
+    if (use_conf) {
+        // Capture collapsed pre-norm hidden dot product while cur & pre_src are intact
+        // (valid in both tier1_fusions=0 and tier1_fusions=1 paths).
+        ops::dspark_confidence_base(cur, pre_src, pre_stride, e.w.confidence_proj, B, d_conf_base);
+        for (unsigned r = 0; r < batch.rows; ++r)
+            full_row_map[r] = (B == batch.rows) ? r : source[r];
+    }
     const uint16_t *input = e.x_norm;
     if (B != batch.rows && source[batch.rows-1]+1 != batch.rows) {
         if (hipMemcpyAsync(e.group_start_dev, source, batch.rows*4, hipMemcpyHostToDevice, stream) != hipSuccess)
@@ -586,6 +603,7 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
             any_sharded |= (slot_sharded[i] != 0u);
             e.arg_host_buf[count] = depth ? seq.pending_drafts[depth-1] : s.anchor;
             e.arg_host_buf[batch.size+count] = s.base+depth;
+            if (use_conf) e.arg_host_buf[2*batch.size+count] = full_row_map[s.base+depth];
             const bool g = spec_greedy(seq.sp);
             greedy |= g;
             all_greedy &= g;
@@ -593,13 +611,22 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
         }
         if (!count) break;
         std::fill(e.arg_host_buf+count,e.arg_host_buf+batch.size,0u);
-        if (hipMemcpyAsync(e.group_start_dev, e.arg_host_buf, (batch.size+count)*4,
+        if (use_conf) std::fill(e.arg_host_buf+batch.size+count,e.arg_host_buf+2*batch.size,0u);
+        const size_t copy_words = use_conf ? (2*batch.size + count) : (batch.size + count);
+        if (hipMemcpyAsync(e.group_start_dev, e.arg_host_buf, copy_words*4,
                            hipMemcpyHostToDevice,stream) != hipSuccess) return HM_ENGINE_E_HIP;
         constexpr unsigned dim = 256;
         ops::fill_zero(e.tmp_bf16,count*dim*2);
         ops::embed_gather(e.w.markov_embed,count,e.group_start_dev,e.tmp_bf16,dim);
         st = allreduce_bf16_inplace(e,e.tmp_bf16,count*dim);
         if (st != HM_ENGINE_OK) return st;
+        if (use_conf) {
+            ops::dspark_confidence_step(d_conf_base, e.tmp_bf16, e.w.confidence_proj,
+                                        e.group_start_dev + 2*batch.size, count, d_conf_step);
+            if (hipMemcpyAsync(h_conf_step, d_conf_step, count * sizeof(float),
+                               hipMemcpyDeviceToHost, stream) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+        }
         uint32_t picks[kSpecSlots]{};
         const bool fuse_markov_argmax =
             e.tier1_fusions && all_greedy && count <= 16u &&
@@ -674,6 +701,12 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
                 seq.pending_drafts[depth] = picks[i];
                 seq.pending_draft_count = depth+1;
                 seq.pending_q_deterministic = spec_greedy(dp);
+                if (use_conf && depth < kMtpBlock) {
+                    const float raw_logit = h_conf_step[i];
+                    seq.conf_logits[depth] = raw_logit;
+                    seq.conf_probs[depth] = SeqState::confidence_prob(raw_logit, seq.conf_temp[depth]);
+                    seq.conf_count = uint8_t(depth + 1u);
+                }
             }
         }
     }
@@ -1034,30 +1067,116 @@ bool apply_external_seed(Engine &e, SeqState &s, unsigned limit) {
     return true;
 }
 
-// The caller has already reserved one anchor per live sequence. Give each
-// sequence one draft before allocating by weight / (anchor + drafts).
-// Stable ties use plan order, independent of a rank's physical slot IDs.
-void allocate_drafts(std::span<DraftQuota> slots, unsigned budget) {
+// Unified water-fill draft allocator:
+// 1. Enforces committed-token lead cap when >= 2 active streams compete.
+// 2. Trims discarded tail drafts whose calibrated survival probability drops
+//    below min_marginal_prob.
+// 3. Caps total extra rows so expected unique experts U(M) <= max_experts.
+// 4. Water-fills remaining budget to maximize the slowest stream's expected
+//    committed-token floor E_i(k_i), breaking ties by marginal gain then plan order.
+void allocate_drafts(std::span<DraftQuota> slots, unsigned budget, WaterfillConfig cfg) {
+    const size_t n = std::min(slots.size(), size_t(kSpecSlots));
+    if (!n) return;
+    unsigned eff_limit[kSpecSlots];
+    unsigned active = 0;
+    uint32_t min_committed = UINT32_MAX;
+    for (size_t i = 0; i < n; ++i) {
+        slots[i].granted = 0;
+        eff_limit[i] = slots[i].limit;
+        if (slots[i].active_slot) {
+            ++active;
+            if (slots[i].committed < min_committed) min_committed = slots[i].committed;
+        }
+    }
+    if (cfg.lead_cap > 0 && active >= 2) {
+        for (size_t i = 0; i < n; ++i) {
+            if (slots[i].active_slot && slots[i].committed - min_committed >= cfg.lead_cap)
+                eff_limit[i] = 0;
+        }
+    }
+    if (cfg.min_marginal_prob > 0.f) {
+        for (size_t i = 0; i < n; ++i) {
+            if (!slots[i].has_conf && !cfg.trim_uncalibrated) continue;
+            while (eff_limit[i] > 0 &&
+                   slots[i].survival(eff_limit[i]) < double(cfg.min_marginal_prob))
+                --eff_limit[i];
+        }
+    }
+    unsigned eff_budget = budget;
+    if (cfg.max_experts > 0 && cfg.max_experts < uint32_t(kExperts)) {
+        if (expected_unique_experts(cfg.base_rows) > double(cfg.max_experts)) {
+            eff_budget = 0;
+        } else {
+            unsigned lo = 0, hi = budget;
+            while (lo < hi) {
+                const unsigned mid = lo + (hi - lo + 1u) / 2u;
+                if (expected_unique_experts(cfg.base_rows + mid) <= double(cfg.max_experts))
+                    lo = mid;
+                else
+                    hi = mid - 1u;
+            }
+            eff_budget = lo;
+        }
+    }
     unsigned demand = 0;
-    for (auto &s : slots) demand += s.limit;
-    if (demand <= budget) {
-        for (auto &s : slots) s.granted = s.limit;
+    for (size_t i = 0; i < n; ++i) demand += eff_limit[i];
+    if (demand <= eff_budget) {
+        for (size_t i = 0; i < n; ++i) slots[i].granted = eff_limit[i];
         return;
     }
-    for (auto &s : slots) {
-        s.granted = s.limit && budget;
-        budget -= s.granted;
-    }
-    while (budget) {
-        DraftQuota *best = nullptr;
-        for (auto &s : slots) {
-            if (s.granted == s.limit) continue;
-            if (!best || s.weight*(1+best->granted) > best->weight*(1+s.granted)) best = &s;
+    for (size_t i = 0; i < n && eff_budget > 0; ++i) {
+        if (eff_limit[i] > 0) {
+            slots[i].granted = 1;
+            --eff_budget;
         }
-        if (!best) break;
-        ++best->granted;
-        --budget;
     }
+    double cur_e[kSpecSlots];
+    double next_surv[kSpecSlots];
+    for (size_t i = 0; i < n; ++i) {
+        cur_e[i] = slots[i].expected_tokens(slots[i].granted);
+        next_surv[i] = slots[i].granted < eff_limit[i]
+                           ? slots[i].survival(slots[i].granted + 1u)
+                           : 0.0;
+    }
+    while (eff_budget > 0) {
+        size_t best = n;
+        for (size_t i = 0; i < n; ++i) {
+            if (slots[i].granted >= eff_limit[i]) continue;
+            if (best == n) {
+                best = i;
+                continue;
+            }
+            constexpr double eps = 1e-9;
+            if (cur_e[i] + eps < cur_e[best] ||
+                (std::abs(cur_e[i] - cur_e[best]) <= eps && next_surv[i] > next_surv[best] + eps))
+                best = i;
+        }
+        if (best == n) break;
+        ++slots[best].granted;
+        --eff_budget;
+        cur_e[best] += next_surv[best];
+        next_surv[best] = slots[best].granted < eff_limit[best]
+                              ? slots[best].survival(slots[best].granted + 1u)
+                              : 0.0;
+    }
+}
+
+RhoStepStats compute_rho_stats(std::span<const uint32_t> gate_ids, uint32_t rows,
+                               uint32_t topk, uint32_t experts) {
+    RhoStepStats out{};
+    if (!rows || !topk || !experts || gate_ids.size() < size_t(rows) * topk) return out;
+    std::bitset<512> seen;
+    const uint32_t slots = rows * topk;
+    for (uint32_t i = 0; i < slots; ++i) {
+        const uint32_t id = gate_ids[i];
+        if (id < experts && id < 512u) seen.set(size_t(id));
+    }
+    out.unique_experts_sum = uint32_t(seen.count());
+    out.total_route_slots = slots;
+    out.layer_samples = 1u;
+    out.rho = double(out.unique_experts_sum) / double(slots);
+    out.mean_unique_experts = double(out.unique_experts_sum);
+    return out;
 }
 
 static void pack_drafts(std::span<const DraftRequest> requests, const DraftQuota *quotas,
@@ -1112,19 +1231,27 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
                 s->pending_q_deterministic = s->suffix_hit = true;
                 unsigned cap = s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k);
                 s->pending_draft_count = std::min({n,remaining,cap});
-                quotas[i] = DraftQuota(*s,s->pending_draft_count,e.adaptive);
+                quotas[i] = DraftQuota(*s,s->pending_draft_count,e.adaptive,e.spec_confidence);
                 continue;
             }
         }
         unsigned k = std::min({remaining,s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k),
                                e.w.dfly ? kDflyRows-1 : e.dspark_k});
         if (!k || (e.w.dfly && s->processed+kDflyRows > HM_CONTEXT_MAX)) continue;
-        quotas[i] = DraftQuota(*s,k,e.adaptive);
+        quotas[i] = DraftQuota(*s,k,e.adaptive,e.spec_confidence);
     }
     // Bound trained proposals before either the dense Q allocation or the
     // backbone. Keep cheap suffix matches intact for a changed next batch.
     // External seeds stay rank-local until the verification plan is broadcast.
-    allocate_drafts({quotas,requests.size()},kSpecBatchRows-std::max(active,unsigned(requests.size())));
+    const unsigned base_rows = std::max(active, unsigned(requests.size()));
+    const WaterfillConfig wf{
+        base_rows,
+        e.spec_expert_budget,
+        e.adaptive ? e.spec_lead_cap : 0u,
+        e.adaptive ? e.spec_min_prob : 0.f,
+        false,
+    };
+    allocate_drafts({quotas,requests.size()}, kSpecBatchRows - base_rows, wf);
     if (!defer_step) {
         pack_drafts(requests, quotas, batch);
         return HM_ENGINE_OK;

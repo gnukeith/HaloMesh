@@ -507,6 +507,17 @@ struct SeqState {
     bool suffix_hit = false;
     uint16_t reject_streak = 0;
     uint16_t backoff_steps = 0;
+    uint32_t fair_tokens = 0;
+    float conf_logits[kMtpBlock] = {};
+    float conf_probs[kMtpBlock] = {};
+    float conf_temp[kMtpBlock] = {1.f, 1.f, 1.f, 1.f, 1.f};
+    float pos_accept[kMtpBlock] = {0.65f, 0.50f, 0.40f, 0.32f, 0.25f};
+    uint8_t conf_count = 0;
+    static float confidence_prob(float raw_logit, float temp = 1.f) {
+        if (!std::isfinite(raw_logit) || !(temp > 0.f) || !std::isfinite(temp)) return 0.5f;
+        const float z = std::clamp(raw_logit / temp, -60.f, 60.f);
+        return 1.f / (1.f + std::exp(-z));
+    }
     bool backed_off() const {
         // A caller-supplied low EMA with no observed rejection still gets one
         // exploratory draft; real streams always carry rejection evidence.
@@ -518,6 +529,22 @@ struct SeqState {
             // Zero-draft steps advance the probe clock while backed off.
             if (backed_off() && backoff_steps < UINT16_MAX) ++backoff_steps;
             return;
+        }
+        const unsigned drafts = rows - 1u;
+        const unsigned accepted = emitted > 1u ? std::min(emitted - 1u, drafts) : 0u;
+        const unsigned visited = std::min<unsigned>(accepted + (accepted < drafts ? 1u : 0u), kMtpBlock);
+        for (unsigned d = 0; d < visited; ++d) {
+            const float y = d < accepted ? 1.f : 0.f;
+            pos_accept[d] += 0.20f * (y - pos_accept[d]);
+            if (d < conf_count && std::isfinite(conf_logits[d])) {
+                const float t = conf_temp[d];
+                const float p = confidence_prob(conf_logits[d], t);
+                const float u = std::clamp(conf_logits[d] / t, -8.f, 8.f);
+                const float log_t = std::clamp(std::log(t) - 0.05f * (y - p) * u,
+                                               std::log(0.25f), std::log(4.f));
+                conf_temp[d] = std::exp(log_t);
+                conf_probs[d] = confidence_prob(conf_logits[d], conf_temp[d]);
+            }
         }
         const bool accepted_any = emitted > 1;
         if (accepted_any) {
@@ -578,19 +605,102 @@ struct SeqState {
     std::string pending_utf8;
 };
 
+inline double expected_unique_experts(uint32_t rows) {
+    if (!rows) return 0.0;
+    return double(kExperts) *
+           (1.0 - std::pow(double(kExperts - kTopK) / double(kExperts), double(rows)));
+}
+
+struct WaterfillConfig {
+    uint32_t base_rows = 0;
+    uint32_t max_experts = 0;      // 0 = row-budget only; >0 enforces U(base + extra) <= max_experts
+    uint32_t lead_cap = 0;         // 0 = disabled; >0 caps slots with committed - min >= lead_cap
+    float min_marginal_prob = 0.f; // 0 = disabled; >0 trims tail drafts with survival < threshold
+    bool trim_uncalibrated = false;
+};
+
 struct DraftRequest {
     SeqState *seq;
     uint32_t anchor;
 };
 struct DraftQuota {
     unsigned limit = 0, granted = 0;
-    float weight = 1.f;
+    uint32_t committed = 0;
+    bool active_slot = false;
+    bool has_conf = false;
+    bool suffix_hit = false;
+    float fallback_p = 0.5f;
+    float step_p[kMtpBlock] = {};
+    uint8_t step_p_count = 0;
     DraftQuota() = default;
-    DraftQuota(const SeqState &s, unsigned k, bool adaptive) : limit(k) {
-        if (adaptive) weight = std::max(1.f,s.suffix_hit ? float(k) : s.ema_accept);
+    DraftQuota(const SeqState &s, unsigned k, bool adaptive, bool use_conf = true)
+        : limit(k), committed(s.fair_tokens), active_slot(true),
+          has_conf(use_conf && !s.suffix_hit && s.conf_count > 0), suffix_hit(s.suffix_hit) {
+        if (!adaptive) {
+            fallback_p = 0.5f;
+            return;
+        }
+        if (s.suffix_hit) {
+            fallback_p = 0.93f;
+            return;
+        }
+        const float ema = std::max(1.05f, s.ema_accept);
+        fallback_p = std::clamp((ema - 1.f) / ema, 0.05f, 0.90f);
+        if (has_conf) {
+            step_p_count = std::min<uint8_t>(s.conf_count, kMtpBlock);
+            for (uint8_t i = 0; i < step_p_count; ++i)
+                step_p[i] = std::clamp(s.conf_probs[i], 0.01f, 0.995f);
+        }
+    }
+    double survival(unsigned k) const {
+        if (k == 0) return 1.0;
+        double s = 1.0;
+        for (unsigned m = 0; m < k; ++m) {
+            const double p = m < step_p_count ? double(step_p[m]) : double(fallback_p);
+            s *= p;
+        }
+        return s;
+    }
+    double expected_tokens(unsigned k) const {
+        double total = 1.0, s = 1.0;
+        for (unsigned m = 0; m < k; ++m) {
+            const double p = m < step_p_count ? double(step_p[m]) : double(fallback_p);
+            s *= p;
+            total += s;
+        }
+        return total;
     }
 };
-void allocate_drafts(std::span<DraftQuota> slots, unsigned budget);
+void allocate_drafts(std::span<DraftQuota> slots, unsigned budget, WaterfillConfig cfg = {});
+
+struct RhoStepStats {
+    uint32_t unique_experts_sum = 0;
+    uint32_t total_route_slots = 0;
+    uint32_t layer_samples = 0;
+    double rho = 0.0;
+    double mean_unique_experts = 0.0;
+    uint32_t layer_unique[kLayers] = {};
+};
+struct RhoTelemetry {
+    RhoStepStats last{};
+    uint64_t total_unique_sum = 0;
+    uint64_t total_route_slots = 0;
+    uint64_t total_layer_samples = 0;
+    uint64_t total_steps = 0;
+    double mean_rho() const {
+        return total_route_slots ? double(total_unique_sum) / double(total_route_slots) : 0.0;
+    }
+    void record(const RhoStepStats &step) {
+        last = step;
+        if (!step.total_route_slots) return;
+        total_unique_sum += step.unique_experts_sum;
+        total_route_slots += step.total_route_slots;
+        total_layer_samples += step.layer_samples;
+        ++total_steps;
+    }
+};
+RhoStepStats compute_rho_stats(std::span<const uint32_t> gate_ids, uint32_t rows,
+                               uint32_t topk = kTopK, uint32_t experts = kExperts);
 
 template<unsigned N> struct DraftGroup {
     struct Slot {
@@ -1235,6 +1345,12 @@ struct Engine {
     uint32_t suffix_limit = 128, suffix_min = 4;
     uint32_t dspark_k = kMtpBlock;
     uint32_t spec_max_active = 3, spec_multi_k = 2;
+    uint32_t spec_lead_cap = 3, spec_expert_budget = 0;
+    float spec_min_prob = 0.05f;
+    bool spec_confidence = true;
+    bool rho_telemetry = false;
+    uint32_t *rho_counts = nullptr;
+    RhoTelemetry rho_stats{};
     uint32_t shortlist = 4096, grouped_min = 65;
     uint32_t pingpong_min = 256;
     bool yoco_skip = true, pair_qkv = true, cp_graph = false, tier1_fusions = false;
@@ -2076,6 +2192,13 @@ void draft_metadata(Engine &e, const DsparkBatch &batch);
 void draft_context(Engine &e, const DsparkBatch &batch, unsigned stage);
 void head_add_markov(const float *main_logits, const float *markov_bias, uint32_t rows,
                      uint32_t n_local, const uint32_t *indices, float *out);
+void dspark_confidence_base(const uint16_t *cur, const float *pre, uint32_t pre_stride,
+                            const TensorRef &w, uint32_t rows, float *base_out);
+void dspark_confidence_step(const float *base_dot, const uint16_t *markov_embed,
+                            const TensorRef &w, const uint32_t *full_idx, uint32_t rows,
+                            float *out);
+void count_unique_experts(const uint32_t *ids, uint32_t total_slots, uint32_t experts,
+                          uint32_t layer_idx, uint32_t *out);
 void image_merge(uint16_t *emb, const uint8_t *kinds, const uint32_t *embed_rows,
                  uint32_t rows, const uint16_t *img_start, const uint16_t *img_end,
                  const uint16_t *img_newline, const uint16_t *img_embeds);

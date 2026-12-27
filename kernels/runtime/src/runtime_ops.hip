@@ -1620,6 +1620,70 @@ __global__ void k_moe_route(const float *logits, const float *bias, const float 
         weights[size_t(r) * topk + lane] = round_bf16 ? expand(bf16(route)) : route;
     }
 }
+
+template<bool WeightF32>
+__global__ __launch_bounds__(256)
+void k_dspark_confidence_base(const uint16_t *cur, const float *pre, uint32_t pre_stride,
+                              const void *w_raw, float *base_out) {
+    const uint32_t r = blockIdx.x;
+    const uint32_t t = threadIdx.x;
+    const float p0 = pre[r * pre_stride + 0u];
+    const float p1 = pre[r * pre_stride + 1u];
+    const float p2 = pre[r * pre_stride + 2u];
+    const float p3 = pre[r * pre_stride + 3u];
+    const uint16_t *row = cur + size_t(r) * (4u * kHidden);
+    float acc = 0.f;
+    for (uint32_t d = t; d < kHidden; d += 256u) {
+        const float h = p0 * expand(row[d]) +
+                        p1 * expand(row[kHidden + d]) +
+                        p2 * expand(row[2u * kHidden + d]) +
+                        p3 * expand(row[3u * kHidden + d]);
+        const float w = WeightF32 ? static_cast<const float *>(w_raw)[d]
+                                  : expand(static_cast<const uint16_t *>(w_raw)[d]);
+        acc += h * w;
+    }
+    __shared__ float sh[8];
+    const float sum = block_sum(acc, sh);
+    if (t == 0u) base_out[r] = sum;
+}
+
+template<bool WeightF32>
+__global__ __launch_bounds__(256)
+void k_dspark_confidence_step(const float *base_dot, const uint16_t *markov_embed,
+                              const void *w_raw, const uint32_t *full_idx, float *out) {
+    const uint32_t r = blockIdx.x;
+    const uint32_t t = threadIdx.x;
+    const uint32_t src = full_idx ? full_idx[r] : r;
+    const float emb = expand(markov_embed[size_t(r) * 256u + t]);
+    const float w = WeightF32 ? static_cast<const float *>(w_raw)[kHidden + t]
+                              : expand(static_cast<const uint16_t *>(w_raw)[kHidden + t]);
+    __shared__ float sh[8];
+    const float mdot = block_sum(emb * w, sh);
+    if (t == 0u) out[r] = base_dot[src] + mdot;
+}
+
+__global__ __launch_bounds__(32)
+void k_count_unique_experts(const uint32_t *ids, uint32_t total_slots, uint32_t experts,
+                            uint32_t layer_idx, uint32_t *out) {
+    __shared__ uint32_t bits[16];
+    const uint32_t lane = threadIdx.x;
+    if (lane < 16u) bits[lane] = 0u;
+    __syncthreads();
+    for (uint32_t i = lane; i < total_slots; i += 32u) {
+        const uint32_t id = ids[i];
+        if (id < experts && id < 512u)
+            atomicOr(&bits[id >> 5], 1u << (id & 31u));
+    }
+    __syncthreads();
+    uint32_t c = lane < 16u ? __popc(bits[lane]) : 0u;
+    for (int o = 16; o; o >>= 1) c += __shfl_down(c, o, 32);
+    if (lane == 0u) {
+        atomicAdd(&out[0], c);
+        atomicAdd(&out[1], total_slots);
+        atomicAdd(&out[2], 1u);
+        if (layer_idx < uint32_t(kLayers)) atomicAdd(&out[3u + layer_idx], c);
+    }
+}
 using MoePair = _Float16 __attribute__((ext_vector_type(2)));
 struct MoeGroup {
     MoePair pairs[16];
@@ -4600,6 +4664,32 @@ void draft_context(Engine &e, const DsparkBatch &batch, unsigned stage) {
 void head_add_markov(const float *main_logits, const float *markov_bias, uint32_t rows,
                      uint32_t n_local, const uint32_t *indices, float *out) {
     if (rows) k_head_add<<<rows,256,0,g_stream>>>(main_logits,markov_bias,n_local,indices,out);
+}
+void dspark_confidence_base(const uint16_t *cur, const float *pre, uint32_t pre_stride,
+                            const TensorRef &w, uint32_t rows, float *base_out) {
+    if (!rows || !w.ptr || w.cols != uint32_t(kHidden + 256)) return;
+    if (w.dtype == DType::F32)
+        k_dspark_confidence_base<true><<<rows, 256, 0, g_stream>>>(cur, pre, pre_stride, w.ptr,
+                                                                   base_out);
+    else if (w.dtype == DType::BF16)
+        k_dspark_confidence_base<false><<<rows, 256, 0, g_stream>>>(cur, pre, pre_stride, w.ptr,
+                                                                    base_out);
+}
+void dspark_confidence_step(const float *base_dot, const uint16_t *markov_embed,
+                            const TensorRef &w, const uint32_t *full_idx, uint32_t rows,
+                            float *out) {
+    if (!rows || !w.ptr || w.cols != uint32_t(kHidden + 256)) return;
+    if (w.dtype == DType::F32)
+        k_dspark_confidence_step<true><<<rows, 256, 0, g_stream>>>(base_dot, markov_embed, w.ptr,
+                                                                   full_idx, out);
+    else if (w.dtype == DType::BF16)
+        k_dspark_confidence_step<false><<<rows, 256, 0, g_stream>>>(base_dot, markov_embed, w.ptr,
+                                                                    full_idx, out);
+}
+void count_unique_experts(const uint32_t *ids, uint32_t total_slots, uint32_t experts,
+                          uint32_t layer_idx, uint32_t *out) {
+    if (total_slots && out)
+        k_count_unique_experts<<<1, 32, 0, g_stream>>>(ids, total_slots, experts, layer_idx, out);
 }
 void slice_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t src_cols, uint32_t col_off,
                      uint32_t cols, uint16_t *dst) {

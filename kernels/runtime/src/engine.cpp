@@ -274,6 +274,7 @@ void workspace_free(Engine &e) {
     if (e.host_job_rows) { report_cleanup(hipHostFree(e.host_job_rows)); e.host_job_rows = nullptr; }
     if (e.host_job_routes) { report_cleanup(hipHostFree(e.host_job_routes)); e.host_job_routes = nullptr; }
     if (e.gpu_sync_flag) { report_cleanup(hipHostFree(e.gpu_sync_flag)); e.gpu_sync_flag = nullptr; }
+    if (e.rho_counts) { report_cleanup(hipHostFree(e.rho_counts)); e.rho_counts = nullptr; }
     if (e.attention_batches) { report_cleanup(hipHostFree(e.attention_batches)); e.attention_batches = nullptr; }
     if (e.arg_host_buf) { report_cleanup(hipHostFree(e.arg_host_buf)); e.arg_host_buf = nullptr; }
     if (e.kv_pages) { report_cleanup(hipFree(e.kv_pages)); e.kv_pages = nullptr; }
@@ -709,6 +710,7 @@ bool runtime_options(Engine &e) {
     };
     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
     uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0, hc_8blk = 0;
+    uint32_t spec_conf = 1, rho_tel = 0;
     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
         !number("HALOMESH_VISION_WMMA_ATTN",e.vision_wmma,0,1) ||
         !number("HALOMESH_VISION_SLICE_LAYERS",e.vision_slice,0,32) ||
@@ -731,6 +733,10 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_DSPARK_K", e.dspark_k, 1, kMtpBlock) ||
         !number("HALOMESH_SPEC_MAX_ACTIVE", e.spec_max_active, 1, kSpecSlots) ||
         !number("HALOMESH_SPEC_MULTI_K", e.spec_multi_k, 0, kMtpBlock) ||
+        !number("HALOMESH_SPEC_LEAD_CAP", e.spec_lead_cap, 0, 64) ||
+        !number("HALOMESH_SPEC_EXPERT_BUDGET", e.spec_expert_budget, 0, kExperts) ||
+        !number("HALOMESH_SPEC_CONFIDENCE", spec_conf, 0, 1) ||
+        !number("HALOMESH_RHO_TELEMETRY", rho_tel, 0, 1) ||
         !number("HALOMESH_SUFFIX_MAX_K", e.suffix_limit, 0, kSpecMaxDrafts) ||
         !number("HALOMESH_SUFFIX_MIN_MATCH", e.suffix_min, 4, 12) ||
         !number("HALOMESH_DFLY_KV_PAGES", e.dfly_kv_page_cap, 0, HM_KV_PAGE_SLOTS) ||
@@ -757,12 +763,20 @@ bool runtime_options(Engine &e) {
         if (r.ec != std::errc{} || r.ptr != end || !(e.prefix_budget >= 0 && e.prefix_budget <= 1))
             return false;
     }
+    if (const char *value = std::getenv("HALOMESH_SPEC_MIN_PROB")) {
+        const auto *end = value + std::strlen(value);
+        auto r = std::from_chars(value, end, e.spec_min_prob);
+        if (r.ec != std::errc{} || r.ptr != end || !(e.spec_min_prob >= 0.f && e.spec_min_prob <= 1.f))
+            return false;
+    }
     if (tier1 && (!HM_TIER1_EAGER_FUSIONS || cp)) return false;
     e.yoco_skip = yoco;
     e.pair_qkv = pair;
     e.cp_graph = cp;
     e.tier1_fusions = tier1;
     e.hc_m1_8blk = hc_8blk;
+    e.spec_confidence = spec_conf;
+    e.rho_telemetry = rho_tel;
     e.hip_graphs = graphs;
     e.adaptive = adaptive;
     e.gpu_spin_sync = spin;
@@ -804,6 +818,11 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     if (e.fabric_ready) return HM_ENGINE_E_INVALID;
     if (!runtime_options(e)) return HM_ENGINE_E_INVALID;
     if (init_gpu_sync(e) != HM_ENGINE_OK) return HM_ENGINE_E_HIP;
+    if (e.rho_telemetry && !e.rho_counts) {
+        e.rho_counts = static_cast<uint32_t *>(coherent_alloc(4096, nullptr));
+        if (!e.rho_counts) return HM_ENGINE_E_HIP;
+        std::memset(e.rho_counts, 0, (3u + kLayers) * sizeof(uint32_t));
+    }
     hm_rdma_config_t rc{};
     if (hm_rdma_config_default(&rc, cfg.node_id) != HM_TRANSPORT_OK) return HM_ENGINE_E_RDMA;
     if (!rc.slots || rc.slots > HM_RDMA_MAX_SLOTS) return HM_ENGINE_E_RDMA;
@@ -893,7 +912,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
                              unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
                              e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
                              e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
-                             uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), uint32_t(e.hc_m1_8blk), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.spec_max_active, e.spec_multi_k, e.shortlist,
+                             uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), uint32_t(e.hc_m1_8blk), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.spec_max_active, e.spec_multi_k, e.spec_lead_cap, e.spec_expert_budget, uint32_t(e.spec_confidence), uint32_t(e.spec_min_prob * 10000.f + 0.5f), uint32_t(e.rho_telemetry), e.shortlist,
                              e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
                              kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
                              uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), e.rdma_chunks,
@@ -1190,13 +1209,21 @@ static hm_engine_status_t batch_draft_counts(Engine &e, const hm_step_batch_t &b
                                         s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k)) : 0u;
         auto plan = spec_verify_plan(count,s->pending_drafts,s->processed,s->emitted,s->sp.max_tokens);
         if (!plan.rows) return HM_ENGINE_E_CAPACITY;
-        quotas[i] = DraftQuota(*s,plan.drafts,e.adaptive);
+        quotas[i] = DraftQuota(*s, plan.drafts, e.adaptive, e.spec_confidence);
+        if (!enabled) quotas[i].active_slot = false;
         counts[i] = 1;
         any |= plan.drafts != 0;
     }
     if (!any || prefill+decodes >= kSpecBatchRows) return HM_ENGINE_OK;
     verify = true;
-    allocate_drafts({quotas,batch.n_slots},kSpecBatchRows-prefill-decodes);
+    const WaterfillConfig wf{
+        prefill + decodes,
+        e.spec_expert_budget,
+        e.adaptive ? e.spec_lead_cap : 0u,
+        e.adaptive ? e.spec_min_prob : 0.f,
+        false,
+    };
+    allocate_drafts({quotas,batch.n_slots}, kSpecBatchRows - prefill - decodes, wf);
     for (unsigned i = 0; i < batch.n_slots; ++i) counts[i] += quotas[i].granted;
     return HM_ENGINE_OK;
 }
