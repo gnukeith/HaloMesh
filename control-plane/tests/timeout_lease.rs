@@ -1,7 +1,7 @@
 mod common;
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use common::{dechunk, make_state, temp_dir};
@@ -16,8 +16,8 @@ use tokio::net::{TcpListener, TcpStream};
 
 struct BlockingSecondCall {
     calls: AtomicU32,
-    started: (Mutex<bool>, Condvar),
-    release: (Mutex<bool>, Condvar),
+    started: tokio::sync::mpsc::Sender<Arc<AtomicBool>>,
+    release: Mutex<mpsc::Receiver<()>>,
 }
 
 impl Backend for BlockingSecondCall {
@@ -28,16 +28,15 @@ impl Backend for BlockingSecondCall {
         sink: &dyn TokenSink,
     ) -> Result<BatchResult, BackendError> {
         let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        self.started
+            .try_send(request.cancel.clone())
+            .expect("started");
         if call >= 2 {
-            {
-                let mut started = self.started.0.lock().expect("started");
-                *started = true;
-                self.started.1.notify_all();
-            }
-            let mut release = self.release.0.lock().expect("release");
-            while !*release {
-                release = self.release.1.wait(release).expect("wait release");
-            }
+            self.release
+                .lock()
+                .expect("release")
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| BackendError::TimedOut)?;
         }
         let text = if call >= 2 { "second" } else { "first" };
         let _ = sink.emit(1, text, 0, 0);
@@ -53,23 +52,38 @@ impl Backend for BlockingSecondCall {
 
 #[tokio::test]
 async fn timeout_keeps_prefix_lease_until_backend_actually_returns() {
+    check_cancelled_request(false).await;
+}
+
+#[tokio::test]
+async fn disconnect_cancels_non_streaming_request_without_releasing_its_lease() {
+    check_cancelled_request(true).await;
+}
+
+async fn check_cancelled_request(disconnect: bool) {
     let dir = temp_dir("timeout-lease");
     let keys =
         Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
     let user = keys.add_key(Some(80), true, false).expect("user");
     let key = user.raw_key.clone();
+    let (started, mut calls) = tokio::sync::mpsc::channel(1);
+    let (release, wait) = mpsc::channel();
     let backend = Arc::new(BlockingSecondCall {
         calls: AtomicU32::new(0),
-        started: (Mutex::new(false), Condvar::new()),
-        release: (Mutex::new(false), Condvar::new()),
+        started,
+        release: Mutex::new(wait),
     });
     let config = AppConfig {
-        backend_timeout: Duration::from_millis(120),
+        backend_timeout: if disconnect {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_millis(120)
+        },
         ..Default::default()
     };
     let state = make_state(
         keys,
-        backend.clone(),
+        backend,
         Arc::new(UnavailableArmor),
         Arc::new(UnavailableAudio),
         config,
@@ -79,14 +93,18 @@ async fn timeout_keeps_prefix_lease_until_backend_actually_returns() {
     let app = build_router(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
+    let (shutdown, stop) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async { stop.await.expect("shutdown signal") })
+            .await
+            .expect("serve");
     });
 
     let bearer = format!("Bearer {key}");
-    let body = r#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"timeout prefix safety test"}],"max_tokens":4}"#;
+    let body = r#"{"model":"fixture","messages":[{"role":"user","content":"prefix safety test"}],"max_tokens":4}"#;
 
-    async fn request(addr: std::net::SocketAddr, bearer: &str, body: &str) -> (u16, String) {
+    async fn request(addr: std::net::SocketAddr, bearer: &str, body: &str) -> TcpStream {
         let mut stream = TcpStream::connect(addr).await.expect("connect");
         let head = format!(
             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: {bearer}\r\nContent-Length: {}\r\n\r\n",
@@ -94,8 +112,15 @@ async fn timeout_keeps_prefix_lease_until_backend_actually_returns() {
         );
         stream.write_all(head.as_bytes()).await.expect("head");
         stream.write_all(body.as_bytes()).await.expect("body");
+        stream
+    }
+
+    async fn response(mut stream: TcpStream) -> (u16, String) {
         let mut bytes = Vec::new();
-        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut bytes)).await;
+        tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut bytes))
+            .await
+            .expect("response timed out")
+            .expect("read response");
         let text = String::from_utf8_lossy(&bytes).into_owned();
         let mut parts = text.splitn(2, "\r\n\r\n");
         let response_head = parts.next().unwrap_or_default().to_owned();
@@ -117,38 +142,42 @@ async fn timeout_keeps_prefix_lease_until_backend_actually_returns() {
         (status, response_body)
     }
 
-    let (status, _) = request(addr, &bearer, body).await;
+    let first = request(addr, &bearer, body).await;
+    let (status, _) = response(first).await;
     assert_eq!(status, 200);
+    let completed = calls.try_recv().expect("first call");
+    assert!(!completed.load(Ordering::Acquire));
     {
         let cache = cache.lock().expect("cache");
         assert_eq!(cache.checkpoint_count(), 1);
     }
 
-    let second = tokio::spawn({
-        let bearer = bearer.clone();
-        let body = body.to_owned();
-        async move { request(addr, &bearer, &body).await }
-    });
-    // Wait until the backend is inside the second call without blocking the
-    // single-threaded test runtime.
-    {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            if *backend.started.0.lock().expect("started") {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "backend did not start"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    let second = request(addr, &bearer, body).await;
+    let cancel = tokio::time::timeout(Duration::from_secs(2), calls.recv())
+        .await
+        .expect("backend did not start")
+        .expect("second call");
+    if disconnect {
+        assert!(!cancel.load(Ordering::Acquire));
+        second.set_zero_linger().expect("reset on close");
+        drop(second);
+    } else {
+        let (status, body) = response(second).await;
+        assert_eq!(status, 504);
+        let error: serde_json::Value = serde_json::from_str(&body).expect("error body");
+        assert_eq!(error["error"]["type"], "timeout");
     }
-    let (status, _) = second.await.expect("second task");
-    assert_eq!(status, 504);
+    shutdown.send(()).expect("shutdown");
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("server did not drain")
+        .expect("server task");
+    assert!(cancel.load(Ordering::Acquire), "backend work not cancelled");
+    // Retaining the scheduler here could make the worker join itself on shutdown.
+    let scheduler = Arc::into_inner(scheduler).expect("worker retained the scheduler");
 
-    // The handler timed out, but the lease is still held by the in-flight
-    // backend task: the cached checkpoint must remain pinned and unevictable.
+    // Cancellation signals the worker, which still owns the lease until it returns.
+    assert_eq!(scheduler.running(), 1);
     {
         let mut cache = cache.lock().expect("cache");
         assert_eq!(cache.checkpoint_refcount(1), Some(1));
@@ -157,11 +186,7 @@ async fn timeout_keeps_prefix_lease_until_backend_actually_returns() {
     }
 
     // Let the backend finish; the closure drops the lease only now.
-    {
-        let mut release = backend.release.0.lock().expect("release");
-        *release = true;
-        backend.release.1.notify_all();
-    }
+    release.send(()).expect("release worker");
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     loop {
         {
@@ -189,7 +214,6 @@ async fn timeout_keeps_prefix_lease_until_backend_actually_returns() {
         0
     );
 
-    server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
