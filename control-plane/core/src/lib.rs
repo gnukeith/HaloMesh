@@ -33,7 +33,7 @@ pub use auth::{dispatch_gate, key_admit};
 pub use budget::{
     REJECT_U32, REJECT_U64, budget_release, budget_try_reserve, choose_prefill_chunk,
     fairness_lead_allow, kv_evict_allowed, kv_quota_admit, prefill_chunk_budget,
-    prefill_reserve_floor, seq_try_admit,
+    prefill_reserve_floor, seq_try_admit, token_floor_drafts,
 };
 pub use rdma::{
     RDMA_REJECT_U64, rdma_credit_allowed, rdma_seq_advance, rdma_slot_allowed, rdma_tag_allowed,
