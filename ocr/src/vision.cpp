@@ -1,6 +1,7 @@
 #include "vision.hpp"
 #include "vision_values.hpp"
 #include "kernels.hpp"
+#include "../layout/src/thread_pool.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -9,7 +10,6 @@
 #include <dlfcn.h>
 #include <mutex>
 #include <stdexcept>
-#include <thread>
 
 namespace hm::ocr {
 
@@ -817,23 +817,12 @@ hm_ocr_status_t run_vision_encoder(const RecognitionModel &model,
         if (attn_workers <= 1) {
             run_head_range(0, 0, NH);
         } else {
-            std::vector<std::jthread> pool;
-            pool.reserve(attn_workers - 1);
-            const uint32_t base = NH / static_cast<uint32_t>(attn_workers);
-            const uint32_t rem = NH % static_cast<uint32_t>(attn_workers);
-            uint32_t cur = 0;
-            for (size_t w = 0; w < attn_workers; ++w) {
-                const uint32_t len = base + (w < rem ? 1u : 0u);
-                const uint32_t lo = cur;
-                const uint32_t hi = cur + len;
-                cur = hi;
-                if (w + 1 == attn_workers) {
-                    run_head_range(w, lo, hi);
-                } else {
-                    pool.emplace_back([&, w, lo, hi]() { run_head_range(w, lo, hi); });
-                }
-            }
-            for (auto &th : pool) th.join();
+            auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute,
+                                                    static_cast<uint32_t>(attn_workers));
+            lease.parallel_for(static_cast<int>(NH), [&](int wid, int lo, int hi) {
+                run_head_range(static_cast<size_t>(wid), static_cast<uint32_t>(lo),
+                               static_cast<uint32_t>(hi));
+            });
         }
         if (!attn_ok.load(std::memory_order_relaxed)) {
             cleanup_scratch();

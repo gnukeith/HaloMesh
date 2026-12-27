@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 #include <thread>
@@ -55,10 +57,14 @@ void check_page(hm_ocr_engine_t *engine, const Page &page, bool table) {
     image.data = page.data();
     image.data_len = page.size();
     hm_ocr_result_t *result = nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
     const auto status = hm_ocr_parse_page(engine, 7, &image, 0, &result, err, sizeof(err));
+    const double total_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (status != HM_OCR_OK) std::fprintf(stderr, "parse failed: %s\n", err);
     HM_CHECK(status == HM_OCR_OK && result);
     HM_CHECK(hm_ocr_result_count(result) == (table ? 1u : 2u));
+    double vision_ms = 0.0, prefill_ms = 0.0, decode_ms = 0.0;
     for (size_t i = 0; i < hm_ocr_result_count(result); ++i) {
         hm_ocr_layout_region_t r{};
         hm_ocr_crop_stats_t stats{};
@@ -68,6 +74,9 @@ void check_page(hm_ocr_engine_t *engine, const Page &page, bool table) {
         HM_CHECK(r.suggested_task == (table ? HM_OCR_TASK_TABLE : HM_OCR_TASK_OCR));
         HM_CHECK(hm_ocr_result_stats(result, i, &stats) == HM_OCR_OK);
         HM_CHECK(stats.status == HM_OCR_OK && stats.hit_eos && stats.visual_tokens > 0);
+        vision_ms += stats.vision_ms;
+        prefill_ms += stats.prefill_ms;
+        decode_ms += stats.decode_ms;
         const int32_t *ids = nullptr;
         size_t count = 0;
         HM_CHECK(hm_ocr_result_tokens(result, i, &ids, &count) == HM_OCR_OK);
@@ -80,6 +89,10 @@ void check_page(hm_ocr_engine_t *engine, const Page &page, bool table) {
                                           : i == 0 ? "HELLO 2026" : "OCR 120\nHELLO 10";
         HM_CHECK(std::string_view(text, len) == expected);
     }
+    const double layout_ms = std::max(0.0, total_ms - (vision_ms + prefill_ms + decode_ms));
+    std::fprintf(stderr,
+                 "timing (%s): total_ms=%.2f layout_ms=%.2f vision_ms=%.2f prefill_ms=%.2f decode_ms=%.2f\n",
+                 table ? "table" : "text", total_ms, layout_ms, vision_ms, prefill_ms, decode_ms);
     hm_ocr_result_free(result);
     HM_CHECK(hm_ocr_purge_owner(engine, 7, err, sizeof(err)) == HM_OCR_OK);
 }
@@ -138,6 +151,10 @@ int main() {
     const char *layout = std::getenv("HALOMESH_LAYOUT_MODEL_DIR");
     HM_CHECK(cfg.recognition_model_dir && layout);
     cfg.max_in_flight_crops = 1;
+    if (const char *thr_env = std::getenv("HALOMESH_OCR_TEST_THREADS")) {
+        const long parsed = std::strtol(thr_env, nullptr, 10);
+        if (parsed > 0 && parsed <= 256) cfg.threads_per_worker = static_cast<uint32_t>(parsed);
+    }
     cfg.flags = HM_OCR_FLAG_PACK_N32;
     cfg.default_timeout_ms = 300000;
     cfg.max_new_tokens = 64;

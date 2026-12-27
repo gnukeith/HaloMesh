@@ -24,7 +24,9 @@ void test_block_sum(int k, int block, bool decoding = false) {
 
     std::vector<uint16_t> packed(kernels::packed_bf16_elems_n32k2(1, k));
     kernels::pack_bf16_n32k2(w.data(), packed.data(), 1, k);
-    kernels::matmul_bf16_packed(x.data(), packed.data(), &bias, &result, 1, 1, k, 1, decoding);
+    std::vector<uint32_t> ap(kernels::packed_a_u32_elems_m12k2(1, k));
+    kernels::pack_a_m12k2_bf16(x.data(), ap.data(), 1, k);
+    kernels::matmul_bf16_packed_n32(ap.data(), packed.data(), &bias, &result, 1, 1, k, 1, decoding);
     HM_CHECK(result == 1.5f);
 }
 

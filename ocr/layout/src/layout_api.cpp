@@ -6,6 +6,7 @@
 #include "ops.hpp"
 #include "postprocess.hpp"
 #include "preprocess.hpp"
+#include "thread_pool.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -337,6 +338,8 @@ hm_ocr_status_t vtable_purge_owner(void *ctx,
         if (it != eng->owners.end() && it->second.live_tokens == 0) {
             eng->owners.erase(it);
         }
+        lk.unlock();
+        hm::ocr_pool::scrub_all_thread_pools();
         return HM_OCR_OK;
     } catch (...) {
         write_err(err, err_len, "unexpected failure in layout purge_owner");
@@ -397,7 +400,7 @@ HM_OCR_API hm_ocr_status_t hm_layout_validate_model(const char *model_dir,
     try {
         hm::layout::PPDocLayoutV4Model m;
         std::string err_str;
-        hm_ocr_status_t st = m.load(model_dir, true, err_str);
+        hm_ocr_status_t st = m.load(model_dir, true, err_str, false);
         if (st != HM_OCR_OK) {
             write_err(err, err_len, err_str);
             return st;
@@ -505,6 +508,7 @@ HM_OCR_API void hm_layout_close(hm_layout_engine_t *engine) {
         engine->owners.clear();
     }
     engine->model.close();
+    hm::ocr_pool::scrub_all_thread_pools();
     delete engine;
 }
 

@@ -31,10 +31,7 @@ inline float round_bf16(float value) {
     return bf16_to_f32(f32_to_bf16(value));
 }
 
-inline void round_bf16_inplace(float *values, size_t n) {
-    for (size_t i = 0; i < n; ++i) values[i] = round_bf16(values[i]);
-}
-
+void round_bf16_inplace(float *values, size_t n);
 void f32_to_bf16_vec(const float *src, uint16_t *dst, size_t n);
 void bf16_to_f32_vec(const uint16_t *src, float *dst, size_t n);
 
@@ -61,10 +58,6 @@ void pack_a_m12k2_bf16(const uint16_t *a, uint32_t *dst, int m, int k);
 // regardless of M. Prompt and vision projections use the default order.
 void matmul_bf16_packed_n32(const uint32_t *ap, const uint16_t *wp, const uint16_t *bias_bf16,
                             float *c, int m, int n, int k, int threads, bool decoding = false);
-
-// Convenience wrapper that packs A then runs matmul_bf16_packed_n32.
-void matmul_bf16_packed(const uint16_t *a, const uint16_t *wp, const uint16_t *bias_bf16, float *c,
-                        int m, int n, int k, int threads, bool decoding = false);
 
 // Direct read-only mmap BF16 matmul (one transient N32 panel per worker):
 // C[M, N] = A[M, K] * W[N, K]^T + optional bias[N] (BF16).
@@ -109,13 +102,6 @@ bool softmax_inplace_f32(float *x, size_t n);
 // Eager attention casts the matmul and scaled scores to BF16 independently,
 // computes softmax in FP32, then casts probabilities back to the query dtype.
 bool attention_probabilities(float *scores, size_t n, float scale, bool bf16);
-
-// Contiguous padded-head bidirectional FP32 self-attention:
-// q, k, v, out are [seq_len, hd_pad] (hd_pad % 16 == 0, tail cols zero-padded).
-// Returns false on non-finite attention softmax.
-bool attn_bidirectional_head_f32(const float *q, const float *k, const float *v, float *out,
-                                 float *scores, uint32_t seq_len, uint32_t hd_pad, float scale,
-                                 bool bf16 = false);
 
 // Deterministic single-query FP32 x BF16 dot product and weighted accumulation for causal GQA.
 // Accumulation order is independent of batch size M (preserves 0-ULP speculative parity).

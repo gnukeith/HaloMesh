@@ -98,8 +98,13 @@ void gemm_nn_f32(const float *a,
                  size_t ldc,
                  const float *row_bias = nullptr);
 
+// Prepack W[n, k] into exact kPanelN=32 transposed panels matching linear_f32.
+// Total size is exactly n * k floats (zero padding overhead).
+void pack_linear_weight_f32(const float *w, float *dst, size_t k, size_t n);
+
 // Y[M, N] = X[M, K] * W[N, K]^T (+ optional bias[N]).
 // Matches PyTorch nn.Linear weight layout [out_features, in_features] unmodified.
+// If packed_w is non-null, it must hold pack_linear_weight_f32(w, ..., k, n).
 void linear_f32(const ExecPool &pool,
                 const float *x,
                 const float *w,
@@ -108,7 +113,8 @@ void linear_f32(const ExecPool &pool,
                 size_t m,
                 size_t k,
                 size_t n,
-                Act act = Act::None);
+                Act act = Act::None,
+                const float *packed_w = nullptr);
 
 // General groups==1 Conv2d (NCHW, batch=1):
 // x[c_in, h_in, w_in], w[c_out, c_in, kh, kw], optional bias[c_out], optional BN + activation.
@@ -188,7 +194,11 @@ void self_attention_f32(const ExecPool &pool,
                         const float *wk, const float *bk,
                         const float *wv, const float *bv,
                         const float *wo, const float *bo,
-                        float *out, bool transposed_input = false);
+                        float *out, bool transposed_input = false,
+                        const float *packed_wq = nullptr,
+                        const float *packed_wk = nullptr,
+                        const float *packed_wv = nullptr,
+                        const float *packed_wo = nullptr);
 
 // Exact PyTorch F.grid_sample(mode="bilinear", padding_mode="zeros", align_corners=False)
 // specialized for MultiScaleDeformableAttention:

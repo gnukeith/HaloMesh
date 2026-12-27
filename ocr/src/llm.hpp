@@ -67,12 +67,29 @@ private:
     std::vector<uint16_t> v_data_;
 };
 
+// Precomputed exact 3D mRoPE frequency and per-position cos/sin tables reused
+// across all decoder layers in one forward call (zero per-layer allocations or trig).
+struct MropeTable {
+    uint32_t head_dim = 0;
+    double rope_theta = 0.0;
+    std::vector<float> inv_freq;
+    std::vector<float> cos_tbl;
+    std::vector<float> sin_tbl;
+
+    ~MropeTable() { scrub(); }
+    void build(uint32_t num_tokens, uint32_t hd, const std::array<uint32_t, 3> &mrope_section,
+               double theta, const int32_t *pos_t, const int32_t *pos_h, const int32_t *pos_w,
+               bool bf16);
+    void scrub();
+};
+
 // Reusable per-worker scratch workspace for ERNIE forward passes (zero hot-loop heap churn).
 struct LlmWorkspace {
     std::vector<float> hidden, norm_f32, q_buf, k_buf, v_buf, attn_out, proj_buf;
     std::vector<float> gate_buf, up_buf, scores, final_norm;
     std::vector<uint16_t> act_bf16;
     std::vector<uint32_t> ap_buf;
+    MropeTable mrope;
 
     ~LlmWorkspace() { scrub(); }
     void ensure_capacity(uint32_t max_batch, uint32_t max_seq, const ModelConfig &cfg,
@@ -92,6 +109,9 @@ void apply_mrope_3d_inplace(float *qk, uint32_t num_tokens, uint32_t num_heads, 
                             const std::array<uint32_t, 3> &mrope_section, double rope_theta,
                             const int32_t *pos_t, const int32_t *pos_h, const int32_t *pos_w,
                             bool bf16 = false);
+
+void apply_mrope_3d_with_table(float *qk, uint32_t num_tokens, uint32_t num_heads,
+                               uint32_t head_dim, const MropeTable &table, bool bf16);
 
 // Runs ERNIE-4.5-0.3B on `num_tokens` input embeddings [num_tokens, hidden_size], appends K/V to
 // `kv` starting at `kv.seq_len()`, and widens BF16 logits to FP32 for the last `logits_rows` tokens

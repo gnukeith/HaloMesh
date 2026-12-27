@@ -31,6 +31,7 @@ struct ConvBnWeights {
 struct LinearWeights {
     const float *weight = nullptr; // [out_features, in_features]
     const float *bias = nullptr;   // [out_features]
+    std::vector<float> packed_weight; // exact kLinearPanelN=32 panel-transposed copy (no padding)
     uint32_t in_features = 0;
     uint32_t out_features = 0;
 };
@@ -151,7 +152,8 @@ public:
     // active F32 tensor (858) and audits dead aux F32 (31) + I64 (42) tensors.
     hm_ocr_status_t load(std::string_view model_dir,
                          bool check_f32_finite,
-                         std::string &err);
+                         std::string &err,
+                         bool prepack_linear = true);
 
     void close() noexcept;
     bool is_loaded() const noexcept { return loaded_; }

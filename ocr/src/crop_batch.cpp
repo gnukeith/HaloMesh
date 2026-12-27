@@ -1,7 +1,9 @@
 #include "crop_batch.hpp"
 
+#include "../layout/src/thread_pool.hpp"
 #include "kernels.hpp"
 #include "scrub.hpp"
+#include "speculative.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -148,6 +150,7 @@ struct BatchScratch {
         up_buf, scores, final_norm;
     std::vector<uint16_t> act_bf16;
     std::vector<uint32_t> ap_buf;
+    MropeTable mrope;
 
     ~BatchScratch() { scrub(); }
 
@@ -190,6 +193,7 @@ struct BatchScratch {
         scrub_vec(final_norm);
         scrub_vec(act_bf16);
         scrub_vec(ap_buf);
+        mrope.scrub();
     }
 };
 
@@ -227,21 +231,22 @@ hm_ocr_status_t validate_packed_llm(const RecognitionModel &model, const PackedL
     return HM_OCR_OK;
 }
 
-void scrub_kv_slot(KvCache &kv, uint32_t pos, uint32_t num_layers, uint32_t kv_dim) {
-    if (pos >= kv.max_seq_len()) return;
-    const size_t bytes = static_cast<size_t>(kv_dim) * sizeof(uint16_t);
+void scrub_kv_span(KvCache &kv, uint32_t start_pos, uint32_t count,
+                   uint32_t num_layers, uint32_t kv_dim) {
+    const uint32_t end_pos = std::min(kv.max_seq_len(), start_pos + count);
+    if (start_pos >= end_pos) return;
+    const size_t bytes = static_cast<size_t>(end_pos - start_pos) * kv_dim * sizeof(uint16_t);
     for (uint32_t l = 0; l < num_layers; ++l) {
-        ::explicit_bzero(kv.k_ptr(l, pos), bytes);
-        ::explicit_bzero(kv.v_ptr(l, pos), bytes);
+        ::explicit_bzero(kv.k_ptr(l, start_pos), bytes);
+        ::explicit_bzero(kv.v_ptr(l, start_pos), bytes);
     }
 }
 
-// Restores every row's KV cache to its input seq_len if a batch forward/decode
-// exits without committing (error, cancellation, timeout, or allocation throw).
 struct KvRollbackGuard {
     struct Entry {
         KvCache *kv = nullptr;
         uint32_t start = 0u;
+        uint32_t count = 1u;
     };
     std::vector<Entry> entries;
     bool committed = true;
@@ -256,10 +261,17 @@ struct KvRollbackGuard {
             if (e.kv->seq_len() > e.start) {
                 e.kv->rollback(e.start);
             } else if (touched && *touched && e.start < e.kv->max_seq_len()) {
-                scrub_kv_slot(*e.kv, e.start, layers, kv_dim);
+                scrub_kv_span(*e.kv, e.start, e.count, layers, kv_dim);
             }
         }
     }
+};
+
+struct BatchTokenSpan {
+    KvCache *kv = nullptr;
+    uint32_t start_pos = 0u;
+    size_t row_offset = 0u;
+    uint32_t token_count = 0u;
 };
 
 hm_ocr_status_t gather_decode_embedding(const RecognitionModel &model, int32_t tid, float *dst,
@@ -284,7 +296,255 @@ void scrub_decoded_result(CropBatchDecodeResult &r) {
     r.hit_eos = false;
     r.hit_max_tokens = false;
     r.forward_steps = 0u;
+    r.spec_proposed = 0u;
+    r.spec_accepted = 0u;
     r.decode_ms = 0.0;
+}
+
+// Shared multi-region forward pass used by both 1-token-per-row batch decode
+// and multi-token batched speculative verification. Every span holds distinct
+// KV cache pointers; consecutive tokens within a span attend causally to that
+// span's KV history plus earlier tokens in the same span.
+hm_ocr_status_t run_llm_grouped_forward(const RecognitionModel &model,
+                                        const PackedLlmWeights *packed,
+                                        const BatchTokenSpan *spans, size_t n_spans,
+                                        const float *embeds, size_t total_rows,
+                                        const int32_t *pt, const int32_t *ph, const int32_t *pw,
+                                        bool decoding, int threads,
+                                        const std::atomic<bool> *cancel_flag,
+                                        std::vector<float> &out_logits,
+                                        CropBatchForwardStats &stats, std::string &err) {
+    const auto &c = model.config();
+    const uint32_t H = c.hidden_size;
+    const uint32_t I = c.intermediate_size;
+    const uint32_t NH = c.num_attention_heads;
+    const uint32_t NKV = c.num_key_value_heads;
+    const uint32_t HD = c.head_dim;
+    const uint32_t Q_DIM = NH * HD;
+    const uint32_t KV_DIM = NKV * HD;
+    const uint32_t GQA_GROUP = NH / NKV;
+    const size_t num_layers = model.llm_layers().size();
+    const bool use_packed = packed && packed->enabled;
+    const float rms_eps = static_cast<float>(c.rms_norm_eps);
+    const float attn_scale = static_cast<float>(1.0 / std::sqrt(HD));
+    const int nt = std::max(1, threads);
+
+    auto clear_output = [&]() {
+        if (!out_logits.empty()) {
+            ::explicit_bzero(out_logits.data(), out_logits.size() * sizeof(float));
+            out_logits.clear();
+        }
+        stats = CropBatchForwardStats{};
+    };
+
+    size_t max_kv_len = 0u;
+    for (size_t s = 0; s < n_spans; ++s) {
+        max_kv_len = std::max(max_kv_len,
+                              static_cast<size_t>(spans[s].start_pos) + spans[s].token_count);
+    }
+
+    BatchScratch scratch;
+    scratch.ensure(total_rows, max_kv_len, c, use_packed);
+    scratch.mrope.build(static_cast<uint32_t>(total_rows), HD, c.mrope_section, c.rope_theta,
+                        pt, ph, pw, true);
+    std::memcpy(scratch.hidden.data(), embeds, total_rows * H * sizeof(float));
+
+    bool touched = false;
+    KvRollbackGuard guard;
+    guard.committed = false;
+    guard.touched = &touched;
+    guard.layers = static_cast<uint32_t>(num_layers);
+    guard.kv_dim = KV_DIM;
+    guard.entries.reserve(n_spans);
+    for (size_t s = 0; s < n_spans; ++s) {
+        guard.entries.push_back({spans[s].kv, spans[s].start_pos, spans[s].token_count});
+    }
+    auto cleanup = [&]() {
+        guard.committed = true;
+        if (touched) {
+            for (size_t s = 0; s < n_spans; ++s) {
+                KvCache &kv = *spans[s].kv;
+                if (kv.seq_len() > spans[s].start_pos) {
+                    kv.rollback(spans[s].start_pos);
+                } else if (spans[s].start_pos < kv.max_seq_len()) {
+                    scrub_kv_span(kv, spans[s].start_pos, spans[s].token_count,
+                                  static_cast<uint32_t>(num_layers), KV_DIM);
+                }
+            }
+        }
+        clear_output();
+    };
+    auto fail_with = [&](hm_ocr_status_t st, std::string message) -> hm_ocr_status_t {
+        cleanup();
+        err = std::move(message);
+        return st;
+    };
+
+    for (size_t li = 0; li < num_layers; ++li) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            return fail_with(HM_OCR_ERR_CANCELLED, "LLM forward cancelled by owner purge");
+        }
+        const auto &L = model.llm_layers()[li];
+        const auto *PL = use_packed ? &packed->layers[li] : nullptr;
+
+        for (size_t r = 0; r < total_rows; ++r) {
+            kernels::rmsnorm_f32(scratch.hidden.data() + r * H, L.input_ln_w.data,
+                                 scratch.norm_f32.data() + r * H, static_cast<int>(H),
+                                 rms_eps, true);
+        }
+        kernels::f32_to_bf16_vec(scratch.norm_f32.data(), scratch.act_bf16.data(),
+                                 total_rows * H);
+        if (use_packed) {
+            kernels::pack_a_m12k2_bf16(scratch.act_bf16.data(), scratch.ap_buf.data(),
+                                       static_cast<int>(total_rows), static_cast<int>(H));
+        }
+        project_rows_bf16(scratch.act_bf16.data(),
+                          use_packed ? scratch.ap_buf.data() : nullptr, L.q_w.data,
+                          PL ? &PL->q_w : nullptr, scratch.q_buf.data(),
+                          static_cast<int>(total_rows), static_cast<int>(Q_DIM),
+                          static_cast<int>(H), nt, decoding, &stats);
+        project_rows_bf16(scratch.act_bf16.data(),
+                          use_packed ? scratch.ap_buf.data() : nullptr, L.k_w.data,
+                          PL ? &PL->k_w : nullptr, scratch.k_buf.data(),
+                          static_cast<int>(total_rows), static_cast<int>(KV_DIM),
+                          static_cast<int>(H), nt, decoding, &stats);
+        project_rows_bf16(scratch.act_bf16.data(),
+                          use_packed ? scratch.ap_buf.data() : nullptr, L.v_w.data,
+                          PL ? &PL->v_w : nullptr, scratch.v_buf.data(),
+                          static_cast<int>(total_rows), static_cast<int>(KV_DIM),
+                          static_cast<int>(H), nt, decoding, &stats);
+
+        apply_mrope_3d_with_table(scratch.q_buf.data(), static_cast<uint32_t>(total_rows), NH, HD,
+                                  scratch.mrope, true);
+        apply_mrope_3d_with_table(scratch.k_buf.data(), static_cast<uint32_t>(total_rows), NKV, HD,
+                                  scratch.mrope, true);
+
+        touched = true;
+        for (size_t s = 0; s < n_spans; ++s) {
+            const auto &sp = spans[s];
+            for (uint32_t j = 0; j < sp.token_count; ++j) {
+                const size_t r = sp.row_offset + j;
+                const uint32_t pos = sp.start_pos + j;
+                kernels::f32_to_bf16_vec(scratch.k_buf.data() + r * KV_DIM,
+                                         sp.kv->k_ptr(static_cast<uint32_t>(li), pos), KV_DIM);
+                kernels::f32_to_bf16_vec(scratch.v_buf.data() + r * KV_DIM,
+                                         sp.kv->v_ptr(static_cast<uint32_t>(li), pos), KV_DIM);
+            }
+        }
+
+        std::fill_n(scratch.attn_out.data(), total_rows * Q_DIM, 0.0f);
+        for (size_t s = 0; s < n_spans; ++s) {
+            const auto &sp = spans[s];
+            KvCache &kv = *sp.kv;
+            for (uint32_t j = 0; j < sp.token_count; ++j) {
+                const size_t r = sp.row_offset + j;
+                const uint32_t kv_len = sp.start_pos + j + 1u;
+                for (uint32_t qh = 0; qh < NH; ++qh) {
+                    const uint32_t kvh = qh / GQA_GROUP;
+                    const float *qvec = scratch.q_buf.data() + r * Q_DIM + qh * HD;
+                    for (uint32_t kp = 0; kp < kv_len; ++kp) {
+                        const uint16_t *krow =
+                            kv.k_ptr(static_cast<uint32_t>(li), kp) + kvh * HD;
+                        scratch.scores[kp] = kernels::dot_f32_bf16_vec(qvec, krow, HD);
+                    }
+                    if (!kernels::attention_probabilities(scratch.scores.data(), kv_len,
+                                                          attn_scale, true)) {
+                        return fail_with(HM_OCR_ERR_NUMERIC,
+                                         "non-finite attention softmax in ERNIE layer " +
+                                             std::to_string(li));
+                    }
+                    float *ovec = scratch.attn_out.data() + r * Q_DIM + qh * HD;
+                    for (uint32_t step = 0; step < kv_len; ++step) {
+                        const uint32_t kp = (step ^ 1u) < kv_len ? (step ^ 1u) : step;
+                        const uint16_t *vrow =
+                            kv.v_ptr(static_cast<uint32_t>(li), kp) + kvh * HD;
+                        kernels::axpy_f32_bf16_vec(ovec, scratch.scores[kp], vrow, HD);
+                    }
+                }
+            }
+        }
+
+        kernels::f32_to_bf16_vec(scratch.attn_out.data(), scratch.act_bf16.data(),
+                                 total_rows * Q_DIM);
+        if (use_packed) {
+            kernels::pack_a_m12k2_bf16(scratch.act_bf16.data(), scratch.ap_buf.data(),
+                                       static_cast<int>(total_rows), static_cast<int>(Q_DIM));
+        }
+        project_rows_bf16(scratch.act_bf16.data(),
+                          use_packed ? scratch.ap_buf.data() : nullptr, L.o_w.data,
+                          PL ? &PL->o_w : nullptr, scratch.proj_buf.data(),
+                          static_cast<int>(total_rows), static_cast<int>(H),
+                          static_cast<int>(Q_DIM), nt, decoding, &stats);
+        for (size_t i = 0; i < total_rows * H; ++i) {
+            scratch.hidden[i] = kernels::round_bf16(scratch.hidden[i] + scratch.proj_buf[i]);
+        }
+
+        for (size_t r = 0; r < total_rows; ++r) {
+            kernels::rmsnorm_f32(scratch.hidden.data() + r * H, L.post_attn_ln_w.data,
+                                 scratch.norm_f32.data() + r * H, static_cast<int>(H),
+                                 rms_eps, true);
+        }
+        kernels::f32_to_bf16_vec(scratch.norm_f32.data(), scratch.act_bf16.data(),
+                                 total_rows * H);
+        if (use_packed) {
+            kernels::pack_a_m12k2_bf16(scratch.act_bf16.data(), scratch.ap_buf.data(),
+                                       static_cast<int>(total_rows), static_cast<int>(H));
+        }
+        project_rows_bf16(scratch.act_bf16.data(),
+                          use_packed ? scratch.ap_buf.data() : nullptr, L.gate_w.data,
+                          PL ? &PL->gate_w : nullptr, scratch.gate_buf.data(),
+                          static_cast<int>(total_rows), static_cast<int>(I),
+                          static_cast<int>(H), nt, decoding, &stats);
+        project_rows_bf16(scratch.act_bf16.data(),
+                          use_packed ? scratch.ap_buf.data() : nullptr, L.up_w.data,
+                          PL ? &PL->up_w : nullptr, scratch.up_buf.data(),
+                          static_cast<int>(total_rows), static_cast<int>(I),
+                          static_cast<int>(H), nt, decoding, &stats);
+        for (size_t i = 0; i < total_rows * I; ++i) {
+            scratch.act_bf16[i] = kernels::f32_to_bf16(
+                kernels::round_bf16(kernels::silu_f32(scratch.gate_buf[i])) *
+                scratch.up_buf[i]);
+        }
+        if (use_packed) {
+            kernels::pack_a_m12k2_bf16(scratch.act_bf16.data(), scratch.ap_buf.data(),
+                                       static_cast<int>(total_rows), static_cast<int>(I));
+        }
+        project_rows_bf16(scratch.act_bf16.data(),
+                          use_packed ? scratch.ap_buf.data() : nullptr, L.down_w.data,
+                          PL ? &PL->down_w : nullptr, scratch.proj_buf.data(),
+                          static_cast<int>(total_rows), static_cast<int>(H),
+                          static_cast<int>(I), nt, decoding, &stats);
+        for (size_t i = 0; i < total_rows * H; ++i) {
+            scratch.hidden[i] = kernels::round_bf16(scratch.hidden[i] + scratch.proj_buf[i]);
+        }
+    }
+
+    for (size_t s = 0; s < n_spans; ++s) {
+        spans[s].kv->set_seq_len(spans[s].start_pos + spans[s].token_count);
+    }
+
+    for (size_t r = 0; r < total_rows; ++r) {
+        kernels::rmsnorm_f32(scratch.hidden.data() + r * H, model.llm_norm_w().data,
+                             scratch.final_norm.data() + r * H, static_cast<int>(H),
+                             rms_eps, true);
+    }
+    kernels::f32_to_bf16_vec(scratch.final_norm.data(), scratch.act_bf16.data(),
+                             total_rows * H);
+    if (use_packed) {
+        kernels::pack_a_m12k2_bf16(scratch.act_bf16.data(), scratch.ap_buf.data(),
+                                   static_cast<int>(total_rows), static_cast<int>(H));
+    }
+    out_logits.resize(total_rows * c.vocab_size);
+    project_rows_bf16(scratch.act_bf16.data(), use_packed ? scratch.ap_buf.data() : nullptr,
+                      model.lm_head_w().data, use_packed ? &packed->lm_head_w : nullptr,
+                      out_logits.data(), static_cast<int>(total_rows),
+                      static_cast<int>(c.vocab_size), static_cast<int>(H), nt, decoding,
+                      &stats);
+    if (!kernels::is_all_finite(out_logits.data(), out_logits.size())) {
+        return fail_with(HM_OCR_ERR_NUMERIC, "non-finite ERNIE logits detected");
+    }
+    guard.committed = true;
+    return HM_OCR_OK;
 }
 
 } // namespace
@@ -311,18 +571,15 @@ hm_ocr_status_t run_llm_batch_forward(const RecognitionModel &model,
         }
         const auto &c = model.config();
         const uint32_t H = c.hidden_size;
-        const uint32_t I = c.intermediate_size;
         const uint32_t NH = c.num_attention_heads;
         const uint32_t NKV = c.num_key_value_heads;
         const uint32_t HD = c.head_dim;
-        if (H == 0 || I == 0 || NH == 0 || NKV == 0 || HD == 0 || c.vocab_size == 0 ||
-            NH % NKV != 0) {
+        if (H == 0 || c.intermediate_size == 0 || NH == 0 || NKV == 0 || HD == 0 ||
+            c.vocab_size == 0 || NH % NKV != 0) {
             err = "invalid model shape for batch forward";
             return HM_OCR_ERR_INVALID;
         }
-        const uint32_t Q_DIM = NH * HD;
         const uint32_t KV_DIM = NKV * HD;
-        const uint32_t GQA_GROUP = NH / NKV;
         const size_t num_layers = model.llm_layers().size();
         if (num_layers == 0 || num_layers != c.num_hidden_layers) {
             err = "invalid model layer count for batch forward";
@@ -393,218 +650,21 @@ hm_ocr_status_t run_llm_batch_forward(const RecognitionModel &model,
             return HM_OCR_ERR_UNSUPPORTED;
         }
         const bool decoding = saw_decode;
-
-        const bool use_packed = packed && packed->enabled;
-        const float rms_eps = static_cast<float>(c.rms_norm_eps);
-        const float attn_scale = static_cast<float>(1.0 / std::sqrt(HD));
-        const int nt = std::max(1, threads);
-
-        BatchScratch scratch;
-        std::vector<uint32_t> start_pos(n_rows);
+        std::vector<float> embeds(n_rows * H);
+        ScrubOnExit wipe_embeds{embeds};
         std::vector<int32_t> pt(n_rows), ph(n_rows), pw(n_rows);
-        size_t max_kv_len = 0u;
+        std::vector<BatchTokenSpan> spans(n_rows);
         for (size_t i = 0; i < n_rows; ++i) {
-            start_pos[i] = rows[i].kv->seq_len();
-            max_kv_len = std::max(max_kv_len, static_cast<size_t>(start_pos[i]) + 1u);
+            std::memcpy(embeds.data() + i * H, rows[i].input_embed,
+                        static_cast<size_t>(H) * sizeof(float));
             pt[i] = rows[i].pos_t;
             ph[i] = rows[i].pos_h;
             pw[i] = rows[i].pos_w;
+            spans[i] = {rows[i].kv, rows[i].kv->seq_len(), i, 1u};
         }
-        scratch.ensure(n_rows, max_kv_len, c, use_packed);
-        for (size_t i = 0; i < n_rows; ++i) {
-            std::memcpy(scratch.hidden.data() + i * H, rows[i].input_embed,
-                        static_cast<size_t>(H) * sizeof(float));
-        }
-
-        bool touched = false;
-        KvRollbackGuard guard;
-        guard.committed = false;
-        guard.touched = &touched;
-        guard.layers = static_cast<uint32_t>(num_layers);
-        guard.kv_dim = KV_DIM;
-        guard.entries.reserve(n_rows);
-        for (size_t i = 0; i < n_rows; ++i) {
-            guard.entries.push_back({rows[i].kv, start_pos[i]});
-        }
-        auto cleanup = [&]() {
-            guard.committed = true; // cleanup below performs the rollback/scrub once
-            if (touched) {
-                for (size_t i = 0; i < n_rows; ++i) {
-                    KvCache &kv = *rows[i].kv;
-                    if (kv.seq_len() > start_pos[i]) {
-                        kv.rollback(start_pos[i]);
-                    } else if (start_pos[i] < kv.max_seq_len()) {
-                        scrub_kv_slot(kv, start_pos[i], static_cast<uint32_t>(num_layers), KV_DIM);
-                    }
-                }
-            }
-            clear_output();
-        };
-        auto fail_with = [&](hm_ocr_status_t st, std::string message) -> hm_ocr_status_t {
-            cleanup();
-            err = std::move(message);
-            return st;
-        };
-
-        for (size_t li = 0; li < num_layers; ++li) {
-            if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
-                return fail_with(HM_OCR_ERR_CANCELLED, "LLM forward cancelled by owner purge");
-            }
-            const auto &L = model.llm_layers()[li];
-            const auto *PL = use_packed ? &packed->layers[li] : nullptr;
-
-            for (size_t r = 0; r < n_rows; ++r) {
-                kernels::rmsnorm_f32(scratch.hidden.data() + r * H, L.input_ln_w.data,
-                                     scratch.norm_f32.data() + r * H, static_cast<int>(H),
-                                     rms_eps, true);
-            }
-            kernels::f32_to_bf16_vec(scratch.norm_f32.data(), scratch.act_bf16.data(),
-                                     n_rows * H);
-            if (use_packed) {
-                kernels::pack_a_m12k2_bf16(scratch.act_bf16.data(), scratch.ap_buf.data(),
-                                           static_cast<int>(n_rows), static_cast<int>(H));
-            }
-            project_rows_bf16(scratch.act_bf16.data(),
-                              use_packed ? scratch.ap_buf.data() : nullptr, L.q_w.data,
-                              PL ? &PL->q_w : nullptr, scratch.q_buf.data(),
-                              static_cast<int>(n_rows), static_cast<int>(Q_DIM),
-                              static_cast<int>(H), nt, decoding, &stats);
-            project_rows_bf16(scratch.act_bf16.data(),
-                              use_packed ? scratch.ap_buf.data() : nullptr, L.k_w.data,
-                              PL ? &PL->k_w : nullptr, scratch.k_buf.data(),
-                              static_cast<int>(n_rows), static_cast<int>(KV_DIM),
-                              static_cast<int>(H), nt, decoding, &stats);
-            project_rows_bf16(scratch.act_bf16.data(),
-                              use_packed ? scratch.ap_buf.data() : nullptr, L.v_w.data,
-                              PL ? &PL->v_w : nullptr, scratch.v_buf.data(),
-                              static_cast<int>(n_rows), static_cast<int>(KV_DIM),
-                              static_cast<int>(H), nt, decoding, &stats);
-
-            apply_mrope_3d_inplace(scratch.q_buf.data(), static_cast<uint32_t>(n_rows), NH, HD,
-                                   c.mrope_section, c.rope_theta, pt.data(), ph.data(), pw.data(),
-                                   true);
-            apply_mrope_3d_inplace(scratch.k_buf.data(), static_cast<uint32_t>(n_rows), NKV, HD,
-                                   c.mrope_section, c.rope_theta, pt.data(), ph.data(), pw.data(),
-                                   true);
-
-            touched = true;
-            for (size_t r = 0; r < n_rows; ++r) {
-                kernels::f32_to_bf16_vec(scratch.k_buf.data() + r * KV_DIM,
-                                         rows[r].kv->k_ptr(static_cast<uint32_t>(li), start_pos[r]),
-                                         KV_DIM);
-                kernels::f32_to_bf16_vec(scratch.v_buf.data() + r * KV_DIM,
-                                         rows[r].kv->v_ptr(static_cast<uint32_t>(li), start_pos[r]),
-                                         KV_DIM);
-            }
-
-            std::fill_n(scratch.attn_out.data(), n_rows * Q_DIM, 0.0f);
-            for (size_t r = 0; r < n_rows; ++r) {
-                KvCache &kv = *rows[r].kv;
-                const uint32_t kv_len = start_pos[r] + 1u;
-                for (uint32_t qh = 0; qh < NH; ++qh) {
-                    const uint32_t kvh = qh / GQA_GROUP;
-                    const float *qvec = scratch.q_buf.data() + r * Q_DIM + qh * HD;
-                    for (uint32_t kp = 0; kp < kv_len; ++kp) {
-                        const uint16_t *krow =
-                            kv.k_ptr(static_cast<uint32_t>(li), kp) + kvh * HD;
-                        scratch.scores[kp] = kernels::dot_f32_bf16_vec(qvec, krow, HD);
-                    }
-                    if (!kernels::attention_probabilities(scratch.scores.data(), kv_len,
-                                                          attn_scale, true)) {
-                        return fail_with(HM_OCR_ERR_NUMERIC,
-                                         "non-finite attention softmax in ERNIE layer " +
-                                             std::to_string(li));
-                    }
-                    float *ovec = scratch.attn_out.data() + r * Q_DIM + qh * HD;
-                    // The BF16 value product consumes the high half of each pair first.
-                    for (uint32_t step = 0; step < kv_len; ++step) {
-                        const uint32_t kp = (step ^ 1u) < kv_len ? (step ^ 1u) : step;
-                        const uint16_t *vrow =
-                            kv.v_ptr(static_cast<uint32_t>(li), kp) + kvh * HD;
-                        kernels::axpy_f32_bf16_vec(ovec, scratch.scores[kp], vrow, HD);
-                    }
-                }
-            }
-
-            kernels::f32_to_bf16_vec(scratch.attn_out.data(), scratch.act_bf16.data(),
-                                     n_rows * Q_DIM);
-            if (use_packed) {
-                kernels::pack_a_m12k2_bf16(scratch.act_bf16.data(), scratch.ap_buf.data(),
-                                           static_cast<int>(n_rows), static_cast<int>(Q_DIM));
-            }
-            project_rows_bf16(scratch.act_bf16.data(),
-                              use_packed ? scratch.ap_buf.data() : nullptr, L.o_w.data,
-                              PL ? &PL->o_w : nullptr, scratch.proj_buf.data(),
-                              static_cast<int>(n_rows), static_cast<int>(H),
-                              static_cast<int>(Q_DIM), nt, decoding, &stats);
-            for (size_t i = 0; i < n_rows * H; ++i) {
-                scratch.hidden[i] = kernels::round_bf16(scratch.hidden[i] + scratch.proj_buf[i]);
-            }
-
-            for (size_t r = 0; r < n_rows; ++r) {
-                kernels::rmsnorm_f32(scratch.hidden.data() + r * H, L.post_attn_ln_w.data,
-                                     scratch.norm_f32.data() + r * H, static_cast<int>(H),
-                                     rms_eps, true);
-            }
-            kernels::f32_to_bf16_vec(scratch.norm_f32.data(), scratch.act_bf16.data(),
-                                     n_rows * H);
-            if (use_packed) {
-                kernels::pack_a_m12k2_bf16(scratch.act_bf16.data(), scratch.ap_buf.data(),
-                                           static_cast<int>(n_rows), static_cast<int>(H));
-            }
-            project_rows_bf16(scratch.act_bf16.data(),
-                              use_packed ? scratch.ap_buf.data() : nullptr, L.gate_w.data,
-                              PL ? &PL->gate_w : nullptr, scratch.gate_buf.data(),
-                              static_cast<int>(n_rows), static_cast<int>(I),
-                              static_cast<int>(H), nt, decoding, &stats);
-            project_rows_bf16(scratch.act_bf16.data(),
-                              use_packed ? scratch.ap_buf.data() : nullptr, L.up_w.data,
-                              PL ? &PL->up_w : nullptr, scratch.up_buf.data(),
-                              static_cast<int>(n_rows), static_cast<int>(I),
-                              static_cast<int>(H), nt, decoding, &stats);
-            for (size_t i = 0; i < n_rows * I; ++i) {
-                scratch.act_bf16[i] = kernels::f32_to_bf16(
-                    kernels::round_bf16(kernels::silu_f32(scratch.gate_buf[i])) *
-                    scratch.up_buf[i]);
-            }
-            if (use_packed) {
-                kernels::pack_a_m12k2_bf16(scratch.act_bf16.data(), scratch.ap_buf.data(),
-                                           static_cast<int>(n_rows), static_cast<int>(I));
-            }
-            project_rows_bf16(scratch.act_bf16.data(),
-                              use_packed ? scratch.ap_buf.data() : nullptr, L.down_w.data,
-                              PL ? &PL->down_w : nullptr, scratch.proj_buf.data(),
-                              static_cast<int>(n_rows), static_cast<int>(H),
-                              static_cast<int>(I), nt, decoding, &stats);
-            for (size_t i = 0; i < n_rows * H; ++i) {
-                scratch.hidden[i] = kernels::round_bf16(scratch.hidden[i] + scratch.proj_buf[i]);
-            }
-        }
-
-        for (size_t r = 0; r < n_rows; ++r) rows[r].kv->set_seq_len(start_pos[r] + 1u);
-
-        for (size_t r = 0; r < n_rows; ++r) {
-            kernels::rmsnorm_f32(scratch.hidden.data() + r * H, model.llm_norm_w().data,
-                                 scratch.final_norm.data() + r * H, static_cast<int>(H),
-                                 rms_eps, true);
-        }
-        kernels::f32_to_bf16_vec(scratch.final_norm.data(), scratch.act_bf16.data(),
-                                 n_rows * H);
-        if (use_packed) {
-            kernels::pack_a_m12k2_bf16(scratch.act_bf16.data(), scratch.ap_buf.data(),
-                                       static_cast<int>(n_rows), static_cast<int>(H));
-        }
-        out_logits.resize(n_rows * c.vocab_size);
-        project_rows_bf16(scratch.act_bf16.data(), use_packed ? scratch.ap_buf.data() : nullptr,
-                          model.lm_head_w().data, use_packed ? &packed->lm_head_w : nullptr,
-                          out_logits.data(), static_cast<int>(n_rows),
-                          static_cast<int>(c.vocab_size), static_cast<int>(H), nt, decoding,
-                          &stats);
-        if (!kernels::is_all_finite(out_logits.data(), out_logits.size())) {
-            return fail_with(HM_OCR_ERR_NUMERIC, "non-finite ERNIE logits detected");
-        }
-        guard.committed = true;
-        return HM_OCR_OK;
+        return run_llm_grouped_forward(model, packed, spans.data(), n_rows, embeds.data(), n_rows,
+                                       pt.data(), ph.data(), pw.data(), decoding, threads,
+                                       cancel_flag, out_logits, stats, err);
     } catch (const std::bad_alloc &) {
         clear_output();
         err = "out of memory in batch LLM forward";
@@ -626,7 +686,9 @@ hm_ocr_status_t batch_decode_greedy_exact(const RecognitionModel &model,
                                           int threads, const std::atomic<bool> *cancel_flag,
                                           std::chrono::steady_clock::time_point deadline,
                                           CropBatchDecodeResult *out_rows,
-                                          CropBatchDecodeStats &stats, std::string &err) {
+                                          CropBatchDecodeStats &stats, std::string &err,
+                                          bool enable_speculative, uint32_t draft_k,
+                                          const std::vector<int32_t> *owner_history) {
     stats = CropBatchDecodeStats{};
     if (!out_rows || n_rows == 0) {
         err = "invalid batch decode output arguments";
@@ -711,6 +773,8 @@ hm_ocr_status_t batch_decode_greedy_exact(const RecognitionModel &model,
             bool hit_eos = false;
             bool hit_max_tokens = false;
             uint32_t steps = 0u;
+            uint32_t spec_proposed = 0u;
+            uint32_t spec_accepted = 0u;
             uint32_t init_seq_len = 0u;
             ~RowState() {
                 if (!tokens.empty()) ::explicit_bzero(tokens.data(), tokens.size() * sizeof(int32_t));
@@ -753,6 +817,14 @@ hm_ocr_status_t batch_decode_greedy_exact(const RecognitionModel &model,
         };
 
         CropBatchDecodeStats local_stats{};
+        const uint32_t eff_draft_k =
+            enable_speculative ? std::min<uint32_t>(draft_k, HM_OCR_MAX_SPEC_DRAFT_K) : 0u;
+        const std::vector<int32_t> empty_history;
+        const std::vector<int32_t> &history = owner_history ? *owner_history : empty_history;
+        LosslessProposer proposer(tok);
+        std::vector<std::vector<int32_t>> drafts;
+        std::vector<int32_t> pt, ph, pw;
+        std::vector<BatchTokenSpan> spans;
         std::vector<float> embeds;
         std::vector<float> logits;
         ScrubOnExit wipe_embeds{embeds};
@@ -770,6 +842,8 @@ hm_ocr_status_t batch_decode_greedy_exact(const RecognitionModel &model,
 
             std::vector<size_t> active_idx;
             active_idx.reserve(n_rows);
+            bool saw_prefill = false;
+            bool saw_decode = false;
             for (size_t i = 0; i < n_rows; ++i) {
                 auto &s = state[i];
                 if (!s.active) continue;
@@ -779,36 +853,73 @@ hm_ocr_status_t batch_decode_greedy_exact(const RecognitionModel &model,
                     s.hit_max_tokens = true;
                     continue;
                 }
+                if (s.spec->kv->seq_len() == 0u) saw_prefill = true;
+                else saw_decode = true;
                 active_idx.push_back(i);
             }
             if (active_idx.empty()) break;
+            if (saw_prefill && saw_decode) {
+                return fail_with(HM_OCR_ERR_UNSUPPORTED,
+                                 "batch decode cannot mix prefill and decode KV positions");
+            }
+            const bool decoding = saw_decode;
 
             const size_t n_active = active_idx.size();
-            embeds.resize(n_active * H);
+            drafts.resize(n_active);
+            spans.resize(n_active);
+            pt.clear();
+            ph.clear();
+            pw.clear();
+            size_t total_tokens = 0u;
             for (size_t j = 0; j < n_active; ++j) {
                 const auto &s = state[active_idx[j]];
-                hm_ocr_status_t est =
-                    gather_decode_embedding(model, s.tokens.back(), embeds.data() + j * H, err);
+                const uint32_t start_pos = s.spec->kv->seq_len();
+                const uint32_t rem_tokens =
+                    s.spec->max_new_tokens - static_cast<uint32_t>(s.tokens.size());
+                const uint32_t rem_kv = s.spec->kv->max_seq_len() - start_pos;
+                const uint32_t max_k_now = std::min<uint32_t>(
+                    {eff_draft_k, rem_tokens > 0u ? rem_tokens - 1u : 0u,
+                     rem_kv > 0u ? rem_kv - 1u : 0u});
+                drafts[j].clear();
+                if (max_k_now > 0u && !s.spec->disable_spec) {
+                    proposer.propose(s.spec->task, s.tokens, history, max_k_now, drafts[j]);
+                    if (drafts[j].size() > max_k_now) drafts[j].resize(max_k_now);
+                }
+                const uint32_t span_len = 1u + static_cast<uint32_t>(drafts[j].size());
+                spans[j] = {s.spec->kv, start_pos, total_tokens, span_len};
+                total_tokens += span_len;
+            }
+
+            embeds.resize(total_tokens * H);
+            pt.reserve(total_tokens);
+            ph.reserve(total_tokens);
+            pw.reserve(total_tokens);
+            for (size_t j = 0; j < n_active; ++j) {
+                const auto &s = state[active_idx[j]];
+                const auto &sp = spans[j];
+                hm_ocr_status_t est = gather_decode_embedding(
+                    model, s.tokens.back(), embeds.data() + sp.row_offset * H, err);
                 if (est != HM_OCR_OK) return fail_with(est, err);
+                const int32_t p0 = static_cast<int32_t>(sp.start_pos) + s.spec->rope_delta;
+                pt.push_back(p0);
+                ph.push_back(p0);
+                pw.push_back(p0);
+                for (uint32_t t = 0; t < static_cast<uint32_t>(drafts[j].size()); ++t) {
+                    est = gather_decode_embedding(
+                        model, drafts[j][t], embeds.data() + (sp.row_offset + 1u + t) * H, err);
+                    if (est != HM_OCR_OK) return fail_with(est, err);
+                    const int32_t pd =
+                        static_cast<int32_t>(sp.start_pos + 1u + t) + s.spec->rope_delta;
+                    pt.push_back(pd);
+                    ph.push_back(pd);
+                    pw.push_back(pd);
+                }
             }
-            std::vector<CropBatchForwardRow> frows(n_active);
-            for (size_t j = 0; j < n_active; ++j) {
-                const auto &s = state[active_idx[j]];
-                auto &fr = frows[j];
-                fr.owner_id = s.spec->owner_id;
-                fr.row_id = s.spec->row_id;
-                fr.kv = s.spec->kv;
-                fr.input_embed = embeds.data() + j * H;
-                const int32_t pos =
-                    static_cast<int32_t>(s.spec->kv->seq_len()) + s.spec->rope_delta;
-                fr.pos_t = pos;
-                fr.pos_h = pos;
-                fr.pos_w = pos;
-            }
+
             CropBatchForwardStats fstats{};
-            hm_ocr_status_t fst =
-                run_llm_batch_forward(model, packed, frows.data(), frows.size(), threads,
-                                      cancel_flag, logits, fstats, err);
+            hm_ocr_status_t fst = run_llm_grouped_forward(
+                model, packed, spans.data(), n_active, embeds.data(), total_tokens, pt.data(),
+                ph.data(), pw.data(), decoding, threads, cancel_flag, logits, fstats, err);
             if (fst != HM_OCR_OK) return fail_with(fst, err);
             if (local_stats.weight_source_bytes_per_forward == 0u) {
                 local_stats.weight_source_bytes_per_forward = fstats.weight_source_bytes;
@@ -821,25 +932,78 @@ hm_ocr_status_t batch_decode_greedy_exact(const RecognitionModel &model,
 
             for (size_t j = 0; j < n_active; ++j) {
                 auto &s = state[active_idx[j]];
-                ++s.steps;
-                const int32_t target = argmax_logits_f32(
-                    logits.data() + j * c.vocab_size, c.vocab_size);
-                if (target < 0) {
-                    return fail_with(HM_OCR_ERR_NUMERIC,
-                                     "non-finite logits during batch decode");
+                const auto &sp = spans[j];
+                const auto &draft = drafts[j];
+                const uint32_t k = static_cast<uint32_t>(draft.size());
+                s.steps += 1u;
+                s.spec_proposed += k;
+
+                uint32_t accepted_this_step = 0u;
+                bool rejected = false;
+                bool stopped = false;
+                for (uint32_t t = 0; t < k; ++t) {
+                    const float *lrow = logits.data() + (sp.row_offset + t) * c.vocab_size;
+                    const int32_t target = argmax_logits_f32(lrow, c.vocab_size);
+                    if (target < 0) {
+                        return fail_with(HM_OCR_ERR_NUMERIC,
+                                         "non-finite logits during batch decode");
+                    }
+                    if (target == draft[t]) {
+                        s.tokens.push_back(target);
+                        ++accepted_this_step;
+                        ++s.spec_accepted;
+                        if (tok.is_eos(target)) {
+                            s.hit_eos = true;
+                            s.spec->kv->rollback(sp.start_pos + 1u + accepted_this_step);
+                            stopped = true;
+                            break;
+                        }
+                        if (s.tokens.size() >= s.spec->max_new_tokens) {
+                            s.hit_max_tokens = true;
+                            s.spec->kv->rollback(sp.start_pos + 1u + accepted_this_step);
+                            stopped = true;
+                            break;
+                        }
+                    } else {
+                        s.tokens.push_back(target);
+                        s.spec->kv->rollback(sp.start_pos + 1u + accepted_this_step);
+                        if (tok.is_eos(target)) {
+                            s.hit_eos = true;
+                            stopped = true;
+                        } else if (s.tokens.size() >= s.spec->max_new_tokens) {
+                            s.hit_max_tokens = true;
+                            stopped = true;
+                        }
+                        rejected = true;
+                        break;
+                    }
                 }
-                s.tokens.push_back(target);
-                if (tok.is_eos(target)) {
-                    s.hit_eos = true;
+                if (stopped) {
                     s.active = false;
                     s.done = true;
-                } else if (s.tokens.size() >= s.spec->max_new_tokens) {
-                    s.hit_max_tokens = true;
-                    s.active = false;
-                    s.done = true;
+                    continue;
+                }
+                if (!rejected) {
+                    const float *brow = logits.data() + (sp.row_offset + k) * c.vocab_size;
+                    const int32_t bonus = argmax_logits_f32(brow, c.vocab_size);
+                    if (bonus < 0) {
+                        return fail_with(HM_OCR_ERR_NUMERIC,
+                                         "non-finite logits during batch decode");
+                    }
+                    s.tokens.push_back(bonus);
+                    if (tok.is_eos(bonus)) {
+                        s.hit_eos = true;
+                        s.active = false;
+                        s.done = true;
+                    } else if (s.tokens.size() >= s.spec->max_new_tokens) {
+                        s.hit_max_tokens = true;
+                        s.active = false;
+                        s.done = true;
+                    }
                 }
             }
         }
+        for (auto &d : drafts) scrub_vec(d);
 
         const double elapsed_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
@@ -850,6 +1014,8 @@ hm_ocr_status_t batch_decode_greedy_exact(const RecognitionModel &model,
             o.hit_eos = state[i].hit_eos;
             o.hit_max_tokens = state[i].hit_max_tokens;
             o.forward_steps = state[i].steps;
+            o.spec_proposed = state[i].spec_proposed;
+            o.spec_accepted = state[i].spec_accepted;
             o.decode_ms = state[i].steps > 0u ? elapsed_ms : 0.0;
         }
         stats = local_stats;
@@ -1211,11 +1377,9 @@ hm_ocr_status_t run_crop_batch_greedy(const CropBatchEngineView &engine, uint64_
                 }
             };
             {
-                std::vector<std::thread> pool;
-                pool.reserve(nthreads > 0 ? nthreads - 1 : 0);
-                for (size_t t = 1; t < nthreads; ++t) pool.emplace_back(prep_worker);
-                prep_worker();
-                for (auto &th : pool) th.join();
+                auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::CropPrep,
+                                                        static_cast<uint32_t>(nthreads));
+                lease.parallel_for(static_cast<int>(nthreads), [&](int, int, int) { prep_worker(); });
             }
             if (check_first()) break;
             if (effective_cancel->load(std::memory_order_acquire)) {
@@ -1238,6 +1402,8 @@ hm_ocr_status_t run_crop_batch_greedy(const CropBatchEngineView &engine, uint64_
                 r.first_token = preps[j]->first_token;
                 r.rope_delta = preps[j]->rope_delta;
                 r.max_new_tokens = preps[j]->max_new;
+                r.task = preps[j]->task;
+                r.disable_spec = (preps[j]->crop_flags & HM_OCR_CROP_FLAG_DISABLE_SPEC) != 0u;
             }
             std::vector<CropBatchDecodeResult> decoded(gsz);
             DecodedScrubGuard decoded_guard{decoded};
@@ -1246,7 +1412,8 @@ hm_ocr_status_t run_crop_batch_greedy(const CropBatchEngineView &engine, uint64_
             const hm_ocr_status_t dst = batch_decode_greedy_exact(
                 *engine.model, engine.packed_llm, *engine.tokenizer, drow.data(), gsz,
                 static_cast<int>(engine.threads_per_worker), effective_cancel, deadline,
-                decoded.data(), dstat, derr);
+                decoded.data(), dstat, derr, engine.enable_speculative,
+                engine.speculative_draft_k, engine.owner_history);
             if (dst != HM_OCR_OK) {
                 fail(dst, derr.empty() ? "crop batch decode failed" : derr);
                 break;
@@ -1306,8 +1473,8 @@ hm_ocr_status_t run_crop_batch_greedy(const CropBatchEngineView &engine, uint64_
                 s.visual_tokens = prep.geom.num_visual_tokens;
                 s.prompt_tokens = prep.prompt_tokens;
                 s.generated_tokens = static_cast<uint32_t>(item.tokens.size());
-                s.spec_proposed = 0u;
-                s.spec_accepted = 0u;
+                s.spec_proposed = decoded[j].spec_proposed;
+                s.spec_accepted = decoded[j].spec_accepted;
                 s.spec_verify_steps = decoded[j].forward_steps;
                 s.hit_eos = decoded[j].hit_eos ? 1u : 0u;
                 s.hit_max_tokens = decoded[j].hit_max_tokens ? 1u : 0u;

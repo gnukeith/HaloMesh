@@ -4,13 +4,13 @@
 // src/cpu/x64/injectors/jit_uni_eltwise_injector.cpp, lines 2189-2211.
 // Modified into AVX-512 and scalar C++ flash_vector_exp helpers for SDPA.
 #include "ops.hpp"
+#include "thread_pool.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <thread>
 
 #if defined(__AVX512F__) && defined(__FMA__)
 #include <immintrin.h>
@@ -32,23 +32,11 @@ void ExecPool::parallel_for(
         return;
     }
     const size_t nworkers = std::min(static_cast<size_t>(threads_), count);
-    std::vector<std::jthread> workers;
-    workers.reserve(nworkers - 1u);
-    const size_t base = count / nworkers;
-    const size_t rem = count % nworkers;
-    size_t cur = 0;
-    for (size_t t = 0; t < nworkers; ++t) {
-        const size_t len = base + (t < rem ? 1u : 0u);
-        const size_t beg = cur;
-        const size_t end = cur + len;
-        cur = end;
-        if (t + 1u == nworkers) {
-            fn(t, beg, end);
-        } else {
-            workers.emplace_back([&, t, beg, end]() { fn(t, beg, end); });
-        }
-    }
-    for (auto &w : workers) w.join();
+    auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute,
+                                            static_cast<uint32_t>(nworkers));
+    lease.parallel_for(static_cast<int>(count), [&](int tid, int beg, int end) {
+        fn(static_cast<size_t>(tid), static_cast<size_t>(beg), static_cast<size_t>(end));
+    });
 }
 
 void apply_activation_inplace(float *data, size_t n, Act act) noexcept {
@@ -632,6 +620,24 @@ void gemm_nn_f32(const float *a,
     gemm_nn_f32_strided(a, k, b, n, c, ldc, m, n, k, row_bias);
 }
 
+constexpr size_t kLinearPanelN = 32u;
+
+void pack_linear_weight_f32(const float *w, float *dst, size_t k, size_t n) {
+    if (!w || !dst || k == 0 || n == 0) return;
+    const size_t n_panels = (n + kLinearPanelN - 1u) / kLinearPanelN;
+    for (size_t p = 0; p < n_panels; ++p) {
+        const size_t j0 = p * kLinearPanelN;
+        const size_t jlen = std::min(kLinearPanelN, n - j0);
+        float *panel = dst + j0 * k;
+        for (size_t c = 0; c < jlen; ++c) {
+            const float *wr = w + (j0 + c) * k;
+            for (size_t kk = 0; kk < k; ++kk) {
+                panel[kk * jlen + c] = wr[kk];
+            }
+        }
+    }
+}
+
 void linear_f32(const ExecPool &pool,
                 const float *x,
                 const float *w,
@@ -640,7 +646,8 @@ void linear_f32(const ExecPool &pool,
                 size_t m,
                 size_t k,
                 size_t n,
-                Act act) {
+                Act act,
+                const float *packed_w) {
     if (m == 0 || n == 0) return;
 
     if (n == 10 && k == 256 && bias) {
@@ -657,25 +664,42 @@ void linear_f32(const ExecPool &pool,
         return;
     }
 
-    // Pack panels of W^T [K, 32] into L1-friendly tiles and run the 6x32 NN-GEMM microkernel.
-    constexpr size_t kPanelN = 32u;
-    const size_t n_panels = (n + kPanelN - 1u) / kPanelN;
+    // Use prepacked W^T [K, jlen] panels when provided; otherwise pack into
+    // persistent per-worker scratch to avoid per-call heap churn.
+    const size_t n_panels = (n + kLinearPanelN - 1u) / kLinearPanelN;
+    const size_t nworkers = std::min(static_cast<size_t>(pool.threads()), n_panels);
+    auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute,
+                                            static_cast<uint32_t>(nworkers));
+    if (!packed_w && k > 0) {
+        const size_t bpack_need = k * kLinearPanelN;
+        for (size_t t = 0; t < nworkers; ++t) {
+            auto &bp = lease.scratch(static_cast<uint32_t>(t)).bpack;
+            if (bp.size() < bpack_need) bp.resize(bpack_need);
+        }
+    }
 
-    pool.parallel_for(n_panels, [&](size_t /*tid*/, size_t p_beg, size_t p_end) {
-        std::vector<float> bpack(k * kPanelN);
-        for (size_t p = p_beg; p < p_end; ++p) {
-            const size_t j0 = p * kPanelN;
-            const size_t jlen = std::min(kPanelN, n - j0);
-
-            // Transpose W[j0..j0+jlen, 0..k) -> bpack[0..k, 0..jlen).
-            for (size_t c = 0; c < jlen; ++c) {
-                const float *wr = w + (j0 + c) * k;
-                for (size_t kk = 0; kk < k; ++kk) {
-                    bpack[kk * jlen + c] = wr[kk];
+    lease.parallel_for(static_cast<int>(n_panels), [&](int tid, int p_beg, int p_end) {
+        float *bpack = (!packed_w && k > 0) ? lease.scratch(static_cast<uint32_t>(tid)).bpack.data()
+                                            : nullptr;
+        for (size_t p = static_cast<size_t>(p_beg); p < static_cast<size_t>(p_end); ++p) {
+            const size_t j0 = p * kLinearPanelN;
+            const size_t jlen = std::min(kLinearPanelN, n - j0);
+            const float *panel = nullptr;
+            if (k > 0) {
+                if (packed_w) {
+                    panel = packed_w + j0 * k;
+                } else {
+                    for (size_t c = 0; c < jlen; ++c) {
+                        const float *wr = w + (j0 + c) * k;
+                        for (size_t kk = 0; kk < k; ++kk) {
+                            bpack[kk * jlen + c] = wr[kk];
+                        }
+                    }
+                    panel = bpack;
                 }
             }
 
-            panel_gemm(x, bpack.data(), jlen, y + j0, n, m, jlen, k, 1,
+            panel_gemm(x, panel, jlen, y + j0, n, m, jlen, k, 1,
                        nullptr, bias ? bias + j0 : nullptr);
             if (act != Act::None) {
                 for (size_t i = 0; i < m; ++i) apply_activation_inplace(y + i * n + j0, jlen, act);
@@ -751,13 +775,22 @@ void conv2d_f32(const ExecPool &pool,
         return;
     }
 
-    // Tiled im2col over spatial strips: keeps per-thread scratch <= ~1.2 MiB (L2-friendly).
+    // Tiled im2col over spatial strips: keeps per-thread scratch <= ~1.2 MiB (L2-friendly)
+    // and reuses per-worker persistent scratch across calls.
     constexpr size_t kSpatialTile = 128u;
     const size_t n_tiles = (hw_out + kSpatialTile - 1u) / kSpatialTile;
+    const size_t nworkers = std::min(static_cast<size_t>(pool.threads()), n_tiles);
+    auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute,
+                                            static_cast<uint32_t>(nworkers));
+    const size_t col_need = k_col * kSpatialTile;
+    for (size_t t = 0; t < nworkers; ++t) {
+        auto &col = lease.scratch(static_cast<uint32_t>(t)).col;
+        if (col.size() < col_need) col.resize(col_need);
+    }
 
-    pool.parallel_for(n_tiles, [&](size_t /*tid*/, size_t t_beg, size_t t_end) {
-        std::vector<float> col(k_col * kSpatialTile);
-        for (size_t tile = t_beg; tile < t_end; ++tile) {
+    lease.parallel_for(static_cast<int>(n_tiles), [&](int tid, int t_beg, int t_end) {
+        auto &col = lease.scratch(static_cast<uint32_t>(tid)).col;
+        for (size_t tile = static_cast<size_t>(t_beg); tile < static_cast<size_t>(t_end); ++tile) {
             const size_t s0 = tile * kSpatialTile;
             const size_t slen = std::min(kSpatialTile, hw_out - s0);
 
@@ -1244,7 +1277,11 @@ void self_attention_f32(const ExecPool &pool,
                         const float *wk, const float *bk,
                         const float *wv, const float *bv,
                         const float *wo, const float *bo,
-                        float *out, bool transposed_input) {
+                        float *out, bool transposed_input,
+                        const float *packed_wq,
+                        const float *packed_wk,
+                        const float *packed_wv,
+                        const float *packed_wo) {
     const size_t hd = d / num_heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
@@ -1259,21 +1296,23 @@ void self_attention_f32(const ExecPool &pool,
     std::vector<float> q(seq * d), k(seq * d), v(seq * d), ctx(seq * d, 0.0f);
     // Torch projects the transposed encoder feature map with matmul +
     // bias. Contiguous decoder inputs use addmm, which adds bias earlier.
-    auto project = [&](const float *input, const float *weight, const float *bias, float *output) {
-        linear_f32(pool, input, weight, transposed_input ? nullptr : bias, output, seq, d, d);
+    auto project = [&](const float *input, const float *weight, const float *bias,
+                       const float *packed_w, float *output) {
+        linear_f32(pool, input, weight, transposed_input ? nullptr : bias, output, seq, d, d,
+                   Act::None, packed_w);
         if (transposed_input && bias) {
             for (size_t i = 0; i < seq; ++i) {
                 for (size_t j = 0; j < d; ++j) output[i * d + j] += bias[j];
             }
         }
     };
-    project(qk_ptr, wq, bq, q.data());
-    project(qk_ptr, wk, bk, k.data());
-    project(x, wv, bv, v.data());
+    project(qk_ptr, wq, bq, packed_wq, q.data());
+    project(qk_ptr, wk, bk, packed_wk, k.data());
+    project(x, wv, bv, packed_wv, v.data());
 
     sdpa_f32(pool, q.data(), k.data(), v.data(), ctx.data(), seq, d, num_heads, scale);
 
-    linear_f32(pool, ctx.data(), wo, bo, out, seq, d, d);
+    linear_f32(pool, ctx.data(), wo, bo, out, seq, d, d, Act::None, packed_wo);
 }
 
 void ms_deform_attn_core_f32(const ExecPool &pool,

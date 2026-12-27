@@ -1,6 +1,7 @@
 #include "halomesh_ocr.h"
 #include "halomesh_ocr_layout.h"
 #include "../layout/src/cancellation.hpp"
+#include "../layout/src/thread_pool.hpp"
 #include "crop_plan.hpp"
 #include "crop_batch.hpp"
 #include "distributed_result.hpp"
@@ -597,6 +598,9 @@ hm_ocr_status_t execute_crops_dp(Job &job, const hm_ocr_crop_input_t *crops, siz
         view.worker_slots = job.slots;
         view.threads_per_worker = job.engine->threads_per_worker;
         view.dram_cap_gbps = job.engine->dram_cap_gbps.load(std::memory_order_relaxed);
+        view.enable_speculative = (job.engine->flags & HM_OCR_FLAG_ENABLE_SPECULATIVE) != 0u;
+        view.speculative_draft_k = job.engine->speculative_draft_k;
+        view.owner_history = &job.history;
         std::vector<hm::ocr::CropBatchResultItem> batch_items;
         std::string berr;
         const auto bst = hm::ocr::run_crop_batch_greedy(
@@ -683,10 +687,8 @@ hm_ocr_status_t execute_crops_dp(Job &job, const hm_ocr_crop_input_t *crops, siz
         }
     };
     {
-        std::vector<std::jthread> pool;
-        pool.reserve(job.slots - 1);
-        for (uint32_t i = 1; i < job.slots; ++i) pool.emplace_back(worker);
-        worker();
+        auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::CropPrep, job.slots);
+        lease.parallel_for(static_cast<int>(job.slots), [&](int, int, int) { worker(); });
     }
     if (first_err != HM_OCR_OK) return first_err;
     std::vector<hm::ocr::CropOutcome> ordered_outcomes;
@@ -777,12 +779,6 @@ HM_OCR_API hm_ocr_status_t hm_ocr_open(const hm_ocr_config_t *cfg,
         write_err(err, err_len, "unsupported OCR flags");
         return HM_OCR_ERR_UNSUPPORTED;
     }
-    if ((cfg->flags & HM_OCR_FLAG_BATCH_DECODE) != 0u &&
-        (cfg->flags & HM_OCR_FLAG_ENABLE_SPECULATIVE) != 0u) {
-        write_err(err, err_len,
-                  "batch decode fast path is greedy-only; disable speculative decoding");
-        return HM_OCR_ERR_UNSUPPORTED;
-    }
     if (cfg->threads_per_worker > INT32_MAX || cfg->dp_workers > UINT32_MAX / 4) {
         write_err(err, err_len, "worker count out of range");
         return HM_OCR_ERR_INVALID;
@@ -865,10 +861,11 @@ HM_OCR_API hm_ocr_status_t hm_ocr_open_native(const hm_ocr_config_t *cfg,
         write_err(err, err_len, "native OCR requires v1 config, null layout and a layout model directory");
         return HM_OCR_ERR_INVALID;
     }
+    const uint32_t resolved_threads = cfg->threads_per_worker ? cfg->threads_per_worker : 1u;
     hm_layout_config_t layout_cfg;
     hm_layout_config_init(&layout_cfg);
     layout_cfg.model_dir = layout_model_dir;
-    layout_cfg.threads = cfg->threads_per_worker;
+    layout_cfg.threads = resolved_threads;
     hm_layout_engine_t *raw = nullptr;
     auto st = hm_layout_open(&layout_cfg, &raw, err, err_len);
     if (st != HM_OCR_OK) return st;
@@ -886,6 +883,7 @@ HM_OCR_API hm_ocr_status_t hm_ocr_open_native(const hm_ocr_config_t *cfg,
         return HM_OCR_ERR_LAYOUT;
     }
     hm_ocr_config_t native_cfg = *cfg;
+    native_cfg.threads_per_worker = resolved_threads;
     native_cfg.layout = &provider;
     hm_ocr_engine_t *engine = nullptr;
     st = hm_ocr_open(&native_cfg, &engine, err, err_len);
@@ -932,6 +930,7 @@ HM_OCR_API void hm_ocr_close(hm_ocr_engine_t *engine) {
     engine->packed_vision.clear();
     engine->packed_llm.clear();
     engine->model.unload();
+    hm::ocr_pool::scrub_all_thread_pools();
     delete engine;
 }
 
@@ -1211,8 +1210,8 @@ HM_OCR_API hm_ocr_status_t hm_ocr_purge_owner(hm_ocr_engine_t *engine,
         scrub_bytes(state.suffix_history.data(), state.suffix_history.size() * sizeof(int32_t));
         state.suffix_history.clear();
 
-        // Keep the owner closed to admission while the provider drains. No borrowed
-        // region or rectified pixel pointer is live when the provider scrubs them.
+        // Keep the owner closed to admission while the provider drains and
+        // persistent worker scratch is scrubbed.
         lock.unlock();
         hm_ocr_status_t status = HM_OCR_OK;
         if (engine->has_layout && engine->layout.purge_owner) {
@@ -1222,6 +1221,7 @@ HM_OCR_API hm_ocr_status_t hm_ocr_purge_owner(hm_ocr_engine_t *engine,
                 status = HM_OCR_ERR_PURGE;
             }
         }
+        hm::ocr_pool::scrub_all_thread_pools();
         lock.lock();
         if (--state.purging == 0) engine->owners.erase(owner_id);
         engine->owner_cv.notify_all();
