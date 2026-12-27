@@ -652,6 +652,8 @@ impl DrrPlanner {
 /// its parked session is evicted/revoked.
 pub struct AdmissionLease {
     running: Arc<Mutex<u32>>,
+    active_by_user: Arc<Mutex<HashMap<u32, u32>>>,
+    user_id: u32,
     budget: Arc<Mutex<MemoryBudget>>,
     kv_bytes: Mutex<Option<u64>>,
     running_held: AtomicBool,
@@ -666,9 +668,20 @@ impl fmt::Debug for AdmissionLease {
 }
 
 impl AdmissionLease {
-    pub(crate) fn new(running: Arc<Mutex<u32>>, budget: Arc<Mutex<MemoryBudget>>) -> Self {
+    pub(crate) fn new(
+        running: Arc<Mutex<u32>>,
+        active_by_user: Arc<Mutex<HashMap<u32, u32>>>,
+        user_id: u32,
+        budget: Arc<Mutex<MemoryBudget>>,
+    ) -> Self {
+        if let Ok(mut per_user) = active_by_user.lock() {
+            let count = per_user.entry(user_id).or_insert(0);
+            *count = count.saturating_add(1);
+        }
         Self {
             running,
+            active_by_user,
+            user_id,
             budget,
             kv_bytes: Mutex::new(None),
             running_held: AtomicBool::new(true),
@@ -690,10 +703,18 @@ impl AdmissionLease {
 
     /// Release both the sequence slot and reserved KV bytes exactly once.
     pub fn release(&self) {
-        if self.running_held.swap(false, Ordering::AcqRel)
-            && let Ok(mut guard) = self.running.lock()
-        {
-            *guard = guard.saturating_sub(1);
+        if self.running_held.swap(false, Ordering::AcqRel) {
+            if let Ok(mut guard) = self.running.lock() {
+                *guard = guard.saturating_sub(1);
+            }
+            if let Ok(mut per_user) = self.active_by_user.lock()
+                && let Some(count) = per_user.get_mut(&self.user_id)
+            {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    per_user.remove(&self.user_id);
+                }
+            }
         }
         let bytes = self.kv_bytes.lock().ok().and_then(|mut guard| guard.take());
         if let Some(bytes) = bytes
@@ -710,43 +731,131 @@ impl Drop for AdmissionLease {
     }
 }
 
-/// Synchronous submission wrapper: erases the sink lifetime while the caller
-/// blocks until the completion callback runs (no backend call outlives it).
-pub(crate) struct BlockingSink {
-    ptr: *const (dyn TokenSink + 'static),
+enum BlockingSinkMsg {
+    Emit {
+        token_id: u32,
+        text: String,
+        index: u32,
+        flags: u32,
+        reply: std::sync::mpsc::SyncSender<bool>,
+    },
+    EmitNoReply {
+        token_id: u32,
+        text: String,
+        index: u32,
+        flags: u32,
+    },
+    Flush,
+    Done,
 }
 
-// SAFETY: `TokenSink: Send + Sync`; the referenced sink stays alive because
-// `Scheduler::submit_batch_with_images` blocks until completion.
-unsafe impl Send for BlockingSink {}
-unsafe impl Sync for BlockingSink {}
-
-impl BlockingSink {
-    pub(crate) fn new(sink: &dyn TokenSink) -> Arc<Self> {
-        // SAFETY: the blocking wrapper keeps the caller's sink alive until the
-        // completion closure has fired; see `BlockingSink` invariant.
-        let raw = unsafe {
-            std::mem::transmute::<*const (dyn TokenSink + '_), *const (dyn TokenSink + 'static)>(
-                sink as *const dyn TokenSink,
-            )
-        };
-        Arc::new(Self { ptr: raw })
-    }
-
-    pub(crate) fn inner(&self) -> &dyn TokenSink {
-        // SAFETY: `BlockingSink::new` documents the blocking lifetime invariant.
-        unsafe { &*self.ptr }
-    }
+/// Safe channel-backed sink bridge for blocking `submit_batch*` wrappers.
+/// Once the caller exits, dropping the receiver causes any retained sink
+/// reference to return `false` cleanly with zero `unsafe`.
+struct BlockingSink {
+    tx: std::sync::mpsc::Sender<BlockingSinkMsg>,
+    caller_thread: std::thread::ThreadId,
+    submitting: AtomicBool,
 }
 
 impl TokenSink for BlockingSink {
     fn emit(&self, token_id: u32, text: &str, index: u32, flags: u32) -> bool {
-        self.inner().emit(token_id, text, index, flags)
+        if self.submitting.load(Ordering::Acquire)
+            && std::thread::current().id() == self.caller_thread
+        {
+            return self
+                .tx
+                .send(BlockingSinkMsg::EmitNoReply {
+                    token_id,
+                    text: text.to_owned(),
+                    index,
+                    flags,
+                })
+                .is_ok();
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(BlockingSinkMsg::Emit {
+                token_id,
+                text: text.to_owned(),
+                index,
+                flags,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        reply_rx.recv().unwrap_or(false)
     }
 
     fn flush(&self) {
-        self.inner().flush();
+        let _ = self.tx.send(BlockingSinkMsg::Flush);
     }
+}
+
+struct DoneOnDrop {
+    tx: std::sync::mpsc::Sender<BlockingSinkMsg>,
+}
+
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) {
+        let _ = self.tx.send(BlockingSinkMsg::Done);
+    }
+}
+
+pub(crate) fn run_blocking_sink<R, E, F>(
+    sink: &dyn TokenSink,
+    fallback_err: E,
+    submit: F,
+) -> Result<R, E>
+where
+    R: Send + 'static,
+    E: Send + 'static,
+    F: FnOnce(Arc<dyn TokenSink>, Box<dyn FnOnce(Result<R, E>) + Send + 'static>) -> Result<(), E>,
+{
+    let (msg_tx, msg_rx) = std::sync::mpsc::channel();
+    let (res_tx, res_rx) = std::sync::mpsc::channel();
+    let bridge = Arc::new(BlockingSink {
+        tx: msg_tx.clone(),
+        caller_thread: std::thread::current().id(),
+        submitting: AtomicBool::new(true),
+    });
+    let done_guard = DoneOnDrop { tx: msg_tx };
+    let on_complete: Box<dyn FnOnce(Result<R, E>) + Send + 'static> = Box::new(move |result| {
+        let _ = res_tx.send(result);
+        drop(done_guard);
+    });
+    let submit_res = submit(bridge.clone(), on_complete);
+    bridge.submitting.store(false, Ordering::Release);
+    submit_res?;
+    while let Ok(msg) = msg_rx.recv() {
+        match msg {
+            BlockingSinkMsg::Emit {
+                token_id,
+                text,
+                index,
+                flags,
+                reply,
+            } => {
+                let keep = sink.emit(token_id, &text, index, flags);
+                let _ = reply.send(keep);
+            }
+            BlockingSinkMsg::EmitNoReply {
+                token_id,
+                text,
+                index,
+                flags,
+            } => {
+                let _ = sink.emit(token_id, &text, index, flags);
+            }
+            BlockingSinkMsg::Flush => sink.flush(),
+            BlockingSinkMsg::Done => break,
+        }
+    }
+    drop(msg_rx);
+    res_rx.recv().unwrap_or(Err(fallback_err))
 }
 
 pub type SchedulerCompletion =
@@ -758,6 +867,7 @@ pub struct Scheduler {
     backend: Arc<dyn Backend>,
     config: SchedulerConfig,
     running: Arc<Mutex<u32>>,
+    active_by_user: Arc<Mutex<HashMap<u32, u32>>>,
     dispatch_gate_lock: Mutex<()>,
     fabric_gate: Arc<FabricGate>,
     planner: Mutex<DrrPlanner>,
@@ -786,6 +896,7 @@ impl Scheduler {
             backend,
             config,
             running: Arc::new(Mutex::new(0)),
+            active_by_user: Arc::new(Mutex::new(HashMap::new())),
             dispatch_gate_lock: Mutex::new(()),
             fabric_gate,
             planner: Mutex::new(DrrPlanner::with_lead_cap(
@@ -833,7 +944,13 @@ impl Scheduler {
     }
 
     /// Purge every speculation store and parked session owned by `user_id`.
+    /// Serialized with `dispatch_gate_lock` so an already-authenticated request
+    /// cannot enqueue into the backend after revocation purge completes.
     pub fn purge_user(&self, user_id: u32) -> usize {
+        let _gate = self
+            .dispatch_gate_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let removed = match self.speculator.lock() {
             Ok(mut speculator) => speculator.purge_user(user_id),
             Err(poisoned) => poisoned.into_inner().purge_user(user_id),
@@ -941,29 +1058,29 @@ impl Scheduler {
         images: Vec<ImageRecord>,
         sink: &dyn TokenSink,
     ) -> Result<BatchResult, SchedulerError> {
-        let sink = BlockingSink::new(sink);
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.submit_async_with_images(
-            auth,
-            seq_owner,
-            model,
-            input_tokens,
-            max_tokens,
-            sampling,
-            armor_enabled,
-            prefix,
-            seed,
-            cancel,
-            images,
-            None,
-            None,
+        run_blocking_sink(
             sink,
-            Box::new(move |result| {
-                let _ = tx.send(result);
-            }),
-        )?;
-        rx.recv()
-            .unwrap_or(Err(SchedulerError::Backend(BackendError::Unavailable)))
+            SchedulerError::Backend(BackendError::Unavailable),
+            |bridge, on_complete| {
+                self.submit_async_with_images(
+                    auth,
+                    seq_owner,
+                    model,
+                    input_tokens,
+                    max_tokens,
+                    sampling,
+                    armor_enabled,
+                    prefix,
+                    seed,
+                    cancel,
+                    images,
+                    None,
+                    None,
+                    bridge,
+                    on_complete,
+                )
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -977,29 +1094,29 @@ impl Scheduler {
         session: SessionRequest,
         sink: &dyn TokenSink,
     ) -> Result<BatchResult, SchedulerError> {
-        let sink = BlockingSink::new(sink);
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.submit_async_with_images(
-            auth,
-            seq_owner,
-            model,
-            input_tokens,
-            max_tokens,
-            SamplingParams::default(),
-            false,
-            None,
-            None,
-            Arc::new(AtomicBool::new(false)),
-            Vec::new(),
-            Some(session),
-            None,
+        run_blocking_sink(
             sink,
-            Box::new(move |result| {
-                let _ = tx.send(result);
-            }),
-        )?;
-        rx.recv()
-            .unwrap_or(Err(SchedulerError::Backend(BackendError::Unavailable)))
+            SchedulerError::Backend(BackendError::Unavailable),
+            |bridge, on_complete| {
+                self.submit_async_with_images(
+                    auth,
+                    seq_owner,
+                    model,
+                    input_tokens,
+                    max_tokens,
+                    SamplingParams::default(),
+                    false,
+                    None,
+                    None,
+                    Arc::new(AtomicBool::new(false)),
+                    Vec::new(),
+                    Some(session),
+                    None,
+                    bridge,
+                    on_complete,
+                )
+            },
+        )
     }
 
     /// Non-blocking admission + dispatch. Leases stay owned by the completion
@@ -1087,25 +1204,51 @@ impl Scheduler {
             return Err(SchedulerError::KeyRevoked);
         }
         let epoch = self.keys.epoch();
-        let running_before = self.running();
-        let planned = self.plan_ragged_batch(&[PendingUserWork {
-            user_id: seq_owner,
-            pending_prefill_tokens: pending_u32,
-            active_decodes: running_before,
-            acceptance_permille: 0,
-            coalesced_tool_prefill: false,
-        }]);
-        let planned_chunk = planned
-            .iter()
-            .find(|entry| entry.user_id == seq_owner)
-            .map(|entry| entry.prefill_tokens)
-            .unwrap_or(0);
+        let planned_chunk = {
+            let per_user = self
+                .active_by_user
+                .lock()
+                .map_err(|_| SchedulerError::Invalid)?;
+            let mut work_items: Vec<PendingUserWork> = Vec::with_capacity(per_user.len() + 1);
+            let mut owner_decodes = 0u32;
+            for (&uid, &count) in per_user.iter() {
+                if count == 0 {
+                    continue;
+                }
+                if uid == seq_owner {
+                    owner_decodes = count;
+                } else {
+                    work_items.push(PendingUserWork {
+                        user_id: uid,
+                        pending_prefill_tokens: 0,
+                        active_decodes: count,
+                        acceptance_permille: 0,
+                        coalesced_tool_prefill: false,
+                    });
+                }
+            }
+            work_items.push(PendingUserWork {
+                user_id: seq_owner,
+                pending_prefill_tokens: pending_u32,
+                active_decodes: owner_decodes,
+                acceptance_permille: 0,
+                coalesced_tool_prefill: false,
+            });
+            let planned = self.plan_ragged_batch(&work_items);
+            planned
+                .iter()
+                .find(|entry| entry.user_id == seq_owner)
+                .map(|entry| entry.prefill_tokens)
+                .unwrap_or(0)
+        };
         if planned_chunk == 0 {
             return Err(SchedulerError::Capacity);
         }
         let running_after = self.admit_sequences(1)?;
         let lease = Arc::new(AdmissionLease::new(
             self.running.clone(),
+            self.active_by_user.clone(),
+            seq_owner,
             self.budget.clone(),
         ));
         let decode_reserved = running_after.saturating_sub(1);
@@ -1141,16 +1284,6 @@ impl Scheduler {
             prefix_boundaries,
             system_tools_page,
         };
-        let ticket = {
-            let _gate = self
-                .dispatch_gate_lock
-                .lock()
-                .map_err(|_| SchedulerError::Invalid)?;
-            if self.keys.epoch() != epoch || !self.keys.dispatch_gate(auth, seq_owner) {
-                return Err(SchedulerError::KeyRevoked);
-            }
-            DispatchTicket { _private: () }
-        };
         let completion_lease = lease.clone();
         let driver: BackendCompletionFn = Box::new(move |outcome: BackendCompletion| {
             if !outcome.parked {
@@ -1158,6 +1291,14 @@ impl Scheduler {
             }
             on_complete(outcome.result.map_err(SchedulerError::Backend));
         });
+        let _gate = self
+            .dispatch_gate_lock
+            .lock()
+            .map_err(|_| SchedulerError::Invalid)?;
+        if self.keys.epoch() != epoch || !self.keys.dispatch_gate(auth, seq_owner) {
+            return Err(SchedulerError::KeyRevoked);
+        }
+        let ticket = DispatchTicket { _private: () };
         self.backend
             .clone()
             .submit_async(ticket, Arc::new(request), sink, Some(lease), driver)
@@ -1182,5 +1323,317 @@ mod tests {
         drop(burst);
         let state = gate.state.lock().unwrap_or_else(|err| err.into_inner());
         assert!(!state.burst_active);
+    }
+
+    #[test]
+    fn blocking_submit_is_sound_even_if_backend_retains_sink() {
+        struct SinkHoardingBackend {
+            saved: Mutex<Option<Arc<dyn TokenSink>>>,
+        }
+        impl Backend for SinkHoardingBackend {
+            fn submit_batch(
+                &self,
+                _ticket: &DispatchTicket,
+                _request: &BatchRequest,
+                _sink: &dyn TokenSink,
+            ) -> Result<BatchResult, BackendError> {
+                unreachable!()
+            }
+            fn submit_async(
+                self: Arc<Self>,
+                _ticket: DispatchTicket,
+                _request: Arc<BatchRequest>,
+                sink: Arc<dyn TokenSink>,
+                _lease: Option<Arc<AdmissionLease>>,
+                completion: BackendCompletionFn,
+            ) -> Result<(), BackendError> {
+                *self.saved.lock().expect("lock") = Some(sink);
+                completion(crate::ffi::BackendCompletion {
+                    result: Ok(BatchResult {
+                        output_text: String::new(),
+                        input_tokens: 1,
+                        output_tokens: 0,
+                        cache_hit_tokens: 0,
+                        finish_reason: crate::ffi::FinishReason::Stop,
+                    }),
+                    parked: false,
+                });
+                Ok(())
+            }
+        }
+        struct StackSink {
+            tag: String,
+        }
+        impl TokenSink for StackSink {
+            fn emit(&self, _id: u32, _text: &str, _idx: u32, _flags: u32) -> bool {
+                !self.tag.is_empty()
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("hm-sched-sink-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let keys =
+            Arc::new(KeyStore::open(dir.join("k.db"), dir.join("p.bin"), None).expect("keys"));
+        let user = keys.add_key(Some(1), false, false).expect("user");
+        let auth = keys.verify(&user.raw_key).expect("auth");
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(128 * 1024 * 1024, 1_000_000, 1_000_000).expect("budget"),
+        ));
+        let backend = Arc::new(SinkHoardingBackend {
+            saved: Mutex::new(None),
+        });
+        let sched = Scheduler::new(keys, budget, backend.clone(), SchedulerConfig::default());
+        {
+            let local_sink = StackSink {
+                tag: "live".to_owned(),
+            };
+            sched
+                .submit_batch(
+                    &auth,
+                    1,
+                    "m",
+                    vec![1],
+                    4,
+                    false,
+                    None,
+                    None,
+                    Arc::new(AtomicBool::new(false)),
+                    &local_sink,
+                )
+                .expect("submit");
+        }
+        // `local_sink` is now dropped; invoking retained sink must return false safely without UB.
+        let retained = backend.saved.lock().expect("lock").clone().expect("saved");
+        assert!(!retained.emit(1, "after-drop", 0, 0));
+        retained.flush();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_users_preserve_drr_state_in_scheduler() {
+        struct HoldBackend {
+            completions: Mutex<Vec<BackendCompletionFn>>,
+        }
+        impl Backend for HoldBackend {
+            fn submit_batch(
+                &self,
+                _ticket: &DispatchTicket,
+                _request: &BatchRequest,
+                _sink: &dyn TokenSink,
+            ) -> Result<BatchResult, BackendError> {
+                unreachable!()
+            }
+            fn submit_async(
+                self: Arc<Self>,
+                _ticket: DispatchTicket,
+                _request: Arc<BatchRequest>,
+                _sink: Arc<dyn TokenSink>,
+                _lease: Option<Arc<AdmissionLease>>,
+                completion: BackendCompletionFn,
+            ) -> Result<(), BackendError> {
+                self.completions.lock().expect("lock").push(completion);
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("hm-sched-drr-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let keys =
+            Arc::new(KeyStore::open(dir.join("k.db"), dir.join("p.bin"), None).expect("keys"));
+        let u1 = keys.add_key(Some(10), false, false).expect("u1");
+        let u2 = keys.add_key(Some(20), false, false).expect("u2");
+        let a1 = keys.verify(&u1.raw_key).expect("a1");
+        let a2 = keys.verify(&u2.raw_key).expect("a2");
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(256 * 1024 * 1024, 1_000_000, 1_000_000).expect("budget"),
+        ));
+        let backend = Arc::new(HoldBackend {
+            completions: Mutex::new(Vec::new()),
+        });
+        let sched = Scheduler::new(keys, budget, backend.clone(), SchedulerConfig::default());
+        struct DummySink;
+        impl TokenSink for DummySink {
+            fn emit(&self, _: u32, _: &str, _: u32, _: u32) -> bool {
+                true
+            }
+        }
+        let noop: Arc<dyn TokenSink> = Arc::new(DummySink);
+        sched
+            .submit_async_with_images(
+                &a1,
+                10,
+                "m",
+                vec![1; 64],
+                8,
+                SamplingParams::default(),
+                false,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Vec::new(),
+                None,
+                None,
+                noop.clone(),
+                Box::new(|_| {}),
+            )
+            .expect("u1");
+        sched
+            .submit_async_with_images(
+                &a2,
+                20,
+                "m",
+                vec![1; 64],
+                8,
+                SamplingParams::default(),
+                false,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Vec::new(),
+                None,
+                None,
+                noop,
+                Box::new(|_| {}),
+            )
+            .expect("u2");
+        // Both active users must still be tracked in DrrPlanner (User 2 must not wipe User 1).
+        let planner = sched.planner.lock().expect("planner");
+        assert!(
+            planner.order.contains(&10) && planner.order.contains(&20),
+            "DRR planner wiped active user 10 when user 20 submitted: {:?}",
+            planner.order
+        );
+        drop(planner);
+        for cb in backend.completions.lock().expect("lock").drain(..) {
+            cb(crate::ffi::BackendCompletion {
+                result: Err(BackendError::Cancelled),
+                parked: false,
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_user_serializes_with_submit_async_dispatch_gate() {
+        struct GateProbeBackend {
+            in_purge: AtomicBool,
+            overlap_detected: AtomicBool,
+            purge_entered: std::sync::Barrier,
+            purge_release: std::sync::Barrier,
+        }
+        impl Backend for GateProbeBackend {
+            fn submit_batch(
+                &self,
+                _ticket: &DispatchTicket,
+                _request: &BatchRequest,
+                _sink: &dyn TokenSink,
+            ) -> Result<BatchResult, BackendError> {
+                unreachable!()
+            }
+            fn submit_async(
+                self: Arc<Self>,
+                _ticket: DispatchTicket,
+                _request: Arc<BatchRequest>,
+                _sink: Arc<dyn TokenSink>,
+                _lease: Option<Arc<AdmissionLease>>,
+                completion: BackendCompletionFn,
+            ) -> Result<(), BackendError> {
+                if self.in_purge.load(Ordering::Acquire) {
+                    self.overlap_detected.store(true, Ordering::Release);
+                }
+                completion(BackendCompletion {
+                    result: Ok(BatchResult {
+                        output_text: String::new(),
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_hit_tokens: 0,
+                        finish_reason: crate::ffi::FinishReason::Stop,
+                    }),
+                    parked: false,
+                });
+                Ok(())
+            }
+            fn purge_sessions(&self, _user_id: u32) -> usize {
+                self.in_purge.store(true, Ordering::Release);
+                self.purge_entered.wait();
+                self.purge_release.wait();
+                self.in_purge.store(false, Ordering::Release);
+                0
+            }
+        }
+        struct DummySink;
+        impl TokenSink for DummySink {
+            fn emit(&self, _: u32, _: &str, _: u32, _: u32) -> bool {
+                true
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("hm-sched-purge-race-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let keys =
+            Arc::new(KeyStore::open(dir.join("k.db"), dir.join("p.bin"), None).expect("keys"));
+        let user = keys.add_key(Some(30), false, false).expect("u30");
+        let auth = keys.verify(&user.raw_key).expect("a30");
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(256 * 1024 * 1024, 1_000_000, 1_000_000).expect("budget"),
+        ));
+        let backend = Arc::new(GateProbeBackend {
+            in_purge: AtomicBool::new(false),
+            overlap_detected: AtomicBool::new(false),
+            purge_entered: std::sync::Barrier::new(2),
+            purge_release: std::sync::Barrier::new(2),
+        });
+        let sched = Arc::new(Scheduler::new(
+            keys.clone(),
+            budget,
+            backend.clone(),
+            SchedulerConfig::default(),
+        ));
+        // Start purge_user while the key is STILL VALID so the concurrent submit
+        // passes the initial dispatch_gate check, reserves capacity/lease, and
+        // actually contends on `dispatch_gate_lock` held by `purge_user`.
+        let s_purge = sched.clone();
+        let purge_thread = std::thread::spawn(move || s_purge.purge_user(30));
+        backend.purge_entered.wait();
+        let s_sub = sched.clone();
+        let sub_thread = std::thread::spawn(move || {
+            s_sub.submit_async_with_images(
+                &auth,
+                30,
+                "m",
+                vec![1, 2],
+                4,
+                SamplingParams::default(),
+                false,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Vec::new(),
+                None,
+                None,
+                Arc::new(DummySink),
+                Box::new(|_| {}),
+            )
+        });
+        // Wait until `submit_async_with_images` has passed initial auth + admitted
+        // its lease (running() == 1) and is blocked on `dispatch_gate_lock`.
+        while sched.running() == 0 {
+            std::thread::yield_now();
+        }
+        // Revoke the key while `purge_sessions` still holds `dispatch_gate_lock`,
+        // then release purge; submit must wake, see KeyRevoked, and release lease.
+        assert!(keys.revoke(user.info.id).expect("revoke"));
+        backend.purge_release.wait();
+        purge_thread.join().expect("purge");
+        let res = sub_thread.join().expect("submit");
+        assert!(
+            matches!(res, Err(SchedulerError::KeyRevoked)),
+            "revoked submit contending with purge_user must fail with KeyRevoked, got {res:?}"
+        );
+        assert_eq!(sched.running(), 0, "rejected submit must release its lease");
+        assert!(
+            !backend.overlap_detected.load(Ordering::Acquire),
+            "submit_async must never overlap with purge_sessions"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1479,5 +1479,272 @@ async fn armor_timeout_cancels_worker_and_releases_burst_guard() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[allow(dead_code)]
-fn _unused_atomic(_: Arc<AtomicBool>) {}
+#[tokio::test]
+async fn non_streaming_client_disconnect_sets_cancel_flag() {
+    struct CancelProbeBackend {
+        started: Arc<tokio::sync::Notify>,
+        cancel_seen: Arc<AtomicBool>,
+    }
+    impl Backend for CancelProbeBackend {
+        fn submit_batch(
+            &self,
+            _ticket: &DispatchTicket,
+            request: &BatchRequest,
+            _sink: &dyn TokenSink,
+        ) -> Result<BatchResult, BackendError> {
+            self.started.notify_one();
+            for _ in 0..200 {
+                if request.cancel.load(Ordering::Acquire) {
+                    self.cancel_seen.store(true, Ordering::Release);
+                    return Err(BackendError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(BatchResult {
+                output_text: "late".to_owned(),
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_hit_tokens: 0,
+                finish_reason: FinishReason::Stop,
+            })
+        }
+    }
+
+    let dir = temp_dir("nonstream-disconnect");
+    let keys =
+        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
+    let user = keys.add_key(Some(95), false, false).expect("user");
+    let key = user.raw_key.clone();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let cancel_seen = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(CancelProbeBackend {
+        started: started.clone(),
+        cancel_seen: cancel_seen.clone(),
+    });
+    let state = make_state(
+        keys,
+        backend,
+        Arc::new(UnavailableArmor),
+        Arc::new(UnavailableAudio),
+        AppConfig::default(),
+    );
+    let (addr, server) = spawn(state).await;
+    let body = br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"wait"}],"stream":false,"max_tokens":16}"#;
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let raw = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(raw.as_bytes()).await.expect("hdr");
+    stream.write_all(body).await.expect("body");
+    stream.flush().await.expect("flush");
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("backend started");
+    drop(stream); // Client disconnects before response.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !cancel_seen.load(Ordering::Acquire) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        cancel_seen.load(Ordering::Acquire),
+        "disconnecting non-streaming client must cancel backend request"
+    );
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audio_transcriptions_rechecks_revoked_key_after_body_upload() {
+    struct CountingAudio {
+        calls: AtomicU64,
+        auth_passed: tokio::sync::Notify,
+    }
+    impl AudioBackend for CountingAudio {
+        fn is_available(&self) -> bool {
+            // `audio_transcriptions` calls `is_available()` strictly after
+            // `authenticate()` succeeds and strictly before `read_body()`.
+            self.auth_passed.notify_one();
+            true
+        }
+        fn transcribe(
+            &self,
+            _user_id: u32,
+            _model: &str,
+            _filename: &str,
+            _bytes: &[u8],
+        ) -> Result<AudioResult, AudioError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(AudioResult {
+                text: "ok".to_owned(),
+            })
+        }
+    }
+
+    let dir = temp_dir("audio-revoke-midupload");
+    let keys =
+        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
+    let user = keys.add_key(Some(96), false, false).expect("user");
+    let key_id = user.info.id;
+    let key = user.raw_key.clone();
+    let audio = Arc::new(CountingAudio {
+        calls: AtomicU64::new(0),
+        auth_passed: tokio::sync::Notify::new(),
+    });
+    let state = make_state(
+        keys.clone(),
+        Arc::new(halomesh_control_plane::ffi::MockBackend::new()),
+        Arc::new(UnavailableArmor),
+        audio.clone(),
+        AppConfig::default(),
+    );
+    let (addr, server) = spawn(state).await;
+    let boundary = "----hmtestboundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFDATA\r\n--{boundary}--\r\n"
+    );
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let headers = format!(
+        "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {key}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    // Send headers + first part of body; wait deterministically for `authenticate()` to pass.
+    stream.write_all(headers.as_bytes()).await.expect("headers");
+    stream
+        .write_all(&body.as_bytes()[..16])
+        .await
+        .expect("part1");
+    stream.flush().await.expect("flush1");
+    tokio::time::timeout(Duration::from_secs(2), audio.auth_passed.notified())
+        .await
+        .expect("server must pass initial authenticate() before revocation");
+    assert!(keys.revoke(key_id).expect("revoke"));
+    stream
+        .write_all(&body.as_bytes()[16..])
+        .await
+        .expect("part2");
+    stream.flush().await.expect("flush2");
+
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.expect("read");
+    let resp_text = String::from_utf8_lossy(&resp);
+    assert!(
+        resp_text.starts_with("HTTP/1.1 401"),
+        "revoked key mid-upload must be rejected with 401, got: {resp_text}"
+    );
+    assert_eq!(
+        audio.calls.load(Ordering::Relaxed),
+        0,
+        "revoked key must never dispatch to NPU audio worker"
+    );
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn armor_prerail_denied_returns_403_without_calling_inspect() {
+    use halomesh_control_plane::ffi::{
+        ArmorCancel, ArmorError, ArmorGuard, ArmorJob, ArmorVerdict,
+    };
+    struct PrerailDenyArmor {
+        inspect_calls: AtomicU64,
+    }
+    impl ArmorGuard for PrerailDenyArmor {
+        fn preflight_tool_calls(
+            &self,
+            _job: &ArmorJob,
+            _cancel: &ArmorCancel,
+        ) -> Result<(), ArmorError> {
+            Err(ArmorError::PrerailDenied(
+                "fast-deny shell rm -rf /".to_owned(),
+            ))
+        }
+        fn inspect_tool_calls(&self, _job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
+            self.inspect_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(ArmorVerdict::Allow)
+        }
+        fn inspect_tool_calls_cancellable(
+            &self,
+            _job: &ArmorJob,
+            _deadline: Instant,
+            _cancel: &ArmorCancel,
+        ) -> Result<ArmorVerdict, ArmorError> {
+            self.inspect_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(ArmorVerdict::Allow)
+        }
+    }
+
+    let dir = temp_dir("armor-prerail-403");
+    let keys =
+        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
+    let user = keys.add_key(Some(97), true, false).expect("user");
+    let key = user.raw_key.clone();
+    let armor = Arc::new(PrerailDenyArmor {
+        inspect_calls: AtomicU64::new(0),
+    });
+    let backend = Arc::new(ScriptedBackend::new(
+        split_chars(&tool_call_fixture(), 64)
+            .into_iter()
+            .map(|chunk| (chunk, 0))
+            .collect(),
+        7,
+    ));
+    let state = make_state(
+        keys,
+        backend,
+        armor.clone(),
+        Arc::new(UnavailableAudio),
+        AppConfig::default(),
+    );
+    let (addr, server) = spawn(state).await;
+    let body = br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"read a.rs"}],"tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"write"}}],"stream":false,"max_tokens":32}"#;
+    let mut stream = TcpStream::connect(addr).await.expect("connect");
+    let raw = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(raw.as_bytes()).await.expect("hdr");
+    stream.write_all(body).await.expect("body");
+    stream.flush().await.expect("flush");
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.expect("read");
+    let resp_text = String::from_utf8_lossy(&resp);
+    assert!(
+        resp_text.starts_with("HTTP/1.1 403") && resp_text.contains("armor_denied"),
+        "HM_ARMOR_ERR_PRERAIL_DENIED must return HTTP 403 armor_denied, got: {resp_text}"
+    );
+    assert!(
+        !resp_text.contains("\"tool_calls\""),
+        "must not emit tool_calls on prerail deny"
+    );
+    // Streaming path parity: must emit SSE armor_denied error with zero tool_calls and zero inspect calls.
+    let stream_body = br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"read a.rs"}],"tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"write"}}],"stream":true,"max_tokens":32}"#;
+    let mut sstream = TcpStream::connect(addr).await.expect("connect stream");
+    let sraw = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        stream_body.len()
+    );
+    sstream.write_all(sraw.as_bytes()).await.expect("shdr");
+    sstream.write_all(stream_body).await.expect("sbody");
+    sstream.flush().await.expect("sflush");
+    let mut sresp = Vec::new();
+    sstream.read_to_end(&mut sresp).await.expect("sread");
+    let sresp_text = String::from_utf8_lossy(&sresp);
+    assert!(
+        sresp_text.starts_with("HTTP/1.1 200")
+            && sresp_text.contains("\"type\":\"armor_denied\"")
+            && sresp_text.contains("\"code\":403"),
+        "streaming HM_ARMOR_ERR_PRERAIL_DENIED must emit 403 armor_denied SSE error, got: {sresp_text}"
+    );
+    assert!(
+        !sresp_text.contains("\"tool_calls\""),
+        "streaming prerail deny must never leak tool_calls"
+    );
+    assert_eq!(
+        armor.inspect_calls.load(Ordering::Relaxed),
+        0,
+        "prerail deny must short-circuit before FabricGate / d1-2B inspect on both paths"
+    );
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

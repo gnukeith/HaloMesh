@@ -656,3 +656,48 @@ fn dsml_template_plan_builds_aligned_markers_and_matches_tail() {
         "tool_choice must seed the selected invoke: {text}"
     );
 }
+
+#[test]
+fn content_blocks_preserved_when_content_is_null_or_omitted() {
+    let tokenizer = common::tokenizer();
+    let req = request(
+        r#"{
+            "model": "deepseek-v4.1",
+            "messages": [
+                {"role": "system", "content": null, "content_blocks": [{"type": "text", "text": "SYS_BLOCK"}]},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "content_blocks": [{"type": "text", "text": "ANS_BLOCK"}]},
+                {"role": "tool", "tool_call_id": "c1", "content": null, "content_blocks": [{"type": "text", "text": "TOOL_BLOCK"}]},
+                {"role": "latest_reminder", "content": null, "content_blocks": [{"type": "text", "text": "REM_BLOCK"}]}
+            ]
+        }"#,
+    );
+    let plan = build_prompt(&tokenizer, &req, false).expect("prompt");
+    for needle in ["SYS_BLOCK", "ANS_BLOCK", "TOOL_BLOCK", "REM_BLOCK"] {
+        assert!(
+            plan.canonical.contains(needle),
+            "missing {needle} when content is null: {}",
+            plan.canonical
+        );
+    }
+    let req_omitted = request(
+        r#"{
+            "model": "deepseek-v4.1",
+            "messages": [
+                {"role": "system", "content_blocks": [{"type": "text", "text": "SYS_OMIT"}]},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content_blocks": [{"type": "text", "text": "ANS_OMIT"}]},
+                {"role": "tool", "tool_call_id": "c2", "content_blocks": [{"type": "text", "text": "TOOL_OMIT"}]},
+                {"role": "latest_reminder", "content_blocks": [{"type": "text", "text": "REM_OMIT"}]}
+            ]
+        }"#,
+    );
+    let plan2 = build_prompt(&tokenizer, &req_omitted, false).expect("prompt omitted");
+    for needle in ["SYS_OMIT", "ANS_OMIT", "TOOL_OMIT", "REM_OMIT"] {
+        assert!(
+            plan2.canonical.contains(needle),
+            "missing {needle} when content is omitted: {}",
+            plan2.canonical
+        );
+    }
+}

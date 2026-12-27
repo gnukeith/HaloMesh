@@ -551,6 +551,11 @@ fn map_scheduler_error(error: SchedulerError) -> ApiError {
         SchedulerError::Backend(BackendError::Cancelled) => {
             ApiError::unavailable("model request cancelled")
         }
+        SchedulerError::Backend(BackendError::ScopeLimitExceeded) => ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit",
+            "per-user active prefix scope limit exceeded",
+        ),
         SchedulerError::Backend(BackendError::Rejected(message)) => {
             eprintln!("halomesh-control-plane: backend rejected request: {message}");
             ApiError::internal("model backend rejected request")
@@ -576,6 +581,19 @@ impl Drop for CancelArmorOnDrop {
     }
 }
 
+struct CancelOnDrop {
+    cancel: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
 async fn run_armor(
     armor: Arc<dyn ArmorGuard>,
     scheduler: Arc<Scheduler>,
@@ -592,8 +610,19 @@ async fn run_armor(
     let task_cancel = cancel.clone();
     let gate_scheduler = scheduler.clone();
     let mut handle = tokio::task::spawn_blocking(move || -> Result<ArmorVerdict, ArmorError> {
-        // Exact native token-budget preflight runs before FabricGate.
-        armor.preflight_tool_calls(&job, &task_cancel)?;
+        // Exact native token-budget + deterministic Fast-DENY preflight runs before FabricGate.
+        match armor.preflight_tool_calls(&job, &task_cancel) {
+            Ok(()) => {}
+            Err(ArmorError::PrerailDenied(reason)) => {
+                let reason = if reason.is_empty() {
+                    "Tool Armor pre-rail denied the tool call".to_owned()
+                } else {
+                    reason
+                };
+                return Ok(ArmorVerdict::SoftDeny(reason));
+            }
+            Err(err) => return Err(err),
+        }
         if task_cancel.is_cancelled() {
             return Err(ArmorError::Cancelled);
         }
@@ -735,6 +764,7 @@ async fn armor_gate(
     match halomesh_core::armor_final_decision(armor_decision, has_calls, verdict, failure) {
         1 => Ok(()),
         2 => Err(match inspection {
+            Err(ArmorError::PrerailDenied(_)) => ArmorGateFailure::Denied,
             Err(ArmorError::Unavailable) => ArmorGateFailure::Unavailable,
             Err(ArmorError::TimedOut) | Err(ArmorError::Cancelled) => ArmorGateFailure::TimedOut,
             Err(ArmorError::OverTokenBudget(reason)) => {
@@ -1184,12 +1214,17 @@ async fn chat_completions(
                 on_complete,
             )
             .map_err(map_scheduler_error)?;
+        let mut cancel_guard = CancelOnDrop {
+            cancel: cancel.clone(),
+            armed: true,
+        };
         let joined = tokio::time::timeout(state.config.backend_timeout, rx)
             .await
             .map_err(|_| {
                 cancel.store(true, Ordering::Release);
                 ApiError::new(StatusCode::GATEWAY_TIMEOUT, "timeout", "backend timed out")
             })?;
+        cancel_guard.armed = false;
         let result = match joined {
             Err(_) => return Err(ApiError::internal("backend task join error")),
             Ok(Err(err)) => return Err(map_scheduler_error(err)),
@@ -1686,6 +1721,11 @@ impl SseState {
                     }
                     BackendError::TimedOut => ("timeout", 504, "model backend timed out"),
                     BackendError::Cancelled => ("server_error", 500, "model request cancelled"),
+                    BackendError::ScopeLimitExceeded => (
+                        "rate_limit",
+                        429,
+                        "per-user active prefix scope limit exceeded",
+                    ),
                     BackendError::Rejected(_) => {
                         ("server_error", 500, "model backend rejected request")
                     }
@@ -1920,16 +1960,30 @@ async fn audio_transcriptions(
         .get("model")
         .and_then(|field| String::from_utf8(field.bytes.clone()).ok())
         .unwrap_or_else(|| "halomesh-audio".to_owned());
+    // Revalidate after body upload + multipart parse and again right before NPU dispatch.
+    if !state.keys.dispatch_gate(&auth, auth.user_id) {
+        return Err(ApiError::unauthorized());
+    }
     let audio = state.audio.clone();
+    let keys = state.keys.clone();
     let user_id = auth.user_id;
-    let result =
-        tokio::task::spawn_blocking(move || audio.transcribe(user_id, &model, &filename, &bytes))
-            .await
-            .map_err(|_| ApiError::internal("audio worker join error"))?;
+    let result = tokio::task::spawn_blocking(move || {
+        if !keys.dispatch_gate(&auth, user_id) {
+            return Err(None);
+        }
+        audio
+            .transcribe(user_id, &model, &filename, &bytes)
+            .map_err(Some)
+    })
+    .await
+    .map_err(|_| ApiError::internal("audio worker join error"))?;
     match result {
         Ok(result) => Ok(Json(json!({"text": result.text})).into_response()),
-        Err(AudioError::Unavailable) => Err(ApiError::unavailable("audio worker is unavailable")),
-        Err(AudioError::Failed(_)) => Err(ApiError::internal("audio worker failed")),
+        Err(None) => Err(ApiError::unauthorized()),
+        Err(Some(AudioError::Unavailable)) => {
+            Err(ApiError::unavailable("audio worker is unavailable"))
+        }
+        Err(Some(AudioError::Failed(_))) => Err(ApiError::internal("audio worker failed")),
     }
 }
 

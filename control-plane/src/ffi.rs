@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
-use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, MAX_SUFFIX_K};
+use crate::scheduler::{AdmissionLease, FabricGate, MAX_SUFFIX_K, run_blocking_sink};
 use crate::session::{
     DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_state_hash,
     session_ttl,
@@ -100,6 +100,7 @@ const HM_ARMOR_ERR_TIMEOUT: c_int = -3;
 const HM_ARMOR_ERR_OVER_TOKEN_BUDGET: c_int = -9;
 const HM_ARMOR_ERR_CANCELLED: c_int = -10;
 const HM_ARMOR_ERR_AMBIGUOUS_HISTORY: c_int = -11;
+const HM_ARMOR_ERR_PRERAIL_DENIED: c_int = -12;
 const HM_ARMOR_DEFAULT_TIMEOUT_MS: u64 = 80;
 const HM_ARMOR_ALLOW: c_int = 0;
 const HM_ARMOR_SOFT_DENY: c_int = 1;
@@ -691,6 +692,9 @@ impl TokenRing {
     /// Coalesce producer wakes: only notify when the consumer is parked, and at
     /// most once until it parks again.
     pub fn wake_step(&self) {
+        // Pair with `begin_wait`'s SeqCst fence so neither side can miss the
+        // other's store across x86/ARM store buffers (Dekker handshake).
+        std::sync::atomic::fence(Ordering::SeqCst);
         if self.waiting.swap(false, Ordering::AcqRel) {
             self.wake.notify_one();
         }
@@ -698,6 +702,7 @@ impl TokenRing {
 
     pub fn begin_wait(&self) {
         self.waiting.store(true, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
 
     pub fn end_wait(&self) {
@@ -836,6 +841,7 @@ impl TokenSink for RingSink {
 pub enum BackendError {
     Unavailable,
     Rejected(String),
+    ScopeLimitExceeded,
     TimedOut,
     Cancelled,
 }
@@ -1245,6 +1251,27 @@ impl JobQueue {
         self.lock().controls.pop_front()
     }
 
+    #[cfg(test)]
+    fn has_controls(&self) -> bool {
+        !self.lock().controls.is_empty()
+    }
+
+    fn take_user(&self, user_id: u32) -> Vec<Job> {
+        let mut state = self.lock();
+        let mut removed = Vec::new();
+        let mut idx = 0usize;
+        while idx < state.pending.len() {
+            if state.pending[idx].request.user_id == user_id {
+                if let Some(job) = state.pending.remove(idx) {
+                    removed.push(job);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        removed
+    }
+
     fn take_all(&self) -> Vec<Job> {
         let mut state = self.lock();
         let jobs: Vec<Job> = state.pending.drain(..).collect();
@@ -1329,7 +1356,7 @@ impl JobQueue {
 
 struct SeqTrack {
     seq_id: u32,
-    sink: Arc<dyn TokenSink>,
+    sink: Option<Arc<dyn TokenSink>>,
     emitted_base: u64,
     next_index: u64,
     count: u64,
@@ -1361,7 +1388,7 @@ impl BatchSinkCtx {
         self.step_id = step_id;
         let mut len = 0usize;
         for seq in seqs {
-            let sink = seq.job.sink.clone();
+            let sink = Some(seq.job.sink.clone());
             if let Some(track) = self.seqs.get_mut(len) {
                 track.seq_id = seq.seq_id;
                 track.sink = sink;
@@ -1390,6 +1417,14 @@ impl BatchSinkCtx {
             len += 1;
         }
         self.len = len;
+    }
+
+    /// Release all per-step sink references after a step completes.
+    fn clear_sinks(&mut self) {
+        for track in &mut self.seqs[..self.len] {
+            track.sink = None;
+        }
+        self.len = 0;
     }
 
     fn resolve(&mut self, event: &HmTokenEvent) -> Option<&mut SeqTrack> {
@@ -1458,7 +1493,8 @@ unsafe extern "C" fn batch_token_callback(ctx: *mut c_void, event: *const HmToke
     };
     if track
         .sink
-        .emit(event.token_id, text, relative_index as u32, event.flags)
+        .as_ref()
+        .is_some_and(|sink| sink.emit(event.token_id, text, relative_index as u32, event.flags))
     {
         track.next_index = expected_index + 1;
         track.count += 1;
@@ -1994,6 +2030,12 @@ fn mixed_chunk_for_budget(budget: LatencyBudget, ema: &EmaState, remaining: usiz
     }
 }
 
+struct OrphanCancel {
+    seq_id: u32,
+    pos: u32,
+    _lease: Option<Arc<AdmissionLease>>,
+}
+
 struct EngineWorker {
     engine: EngineHandle,
     ext: FfiExtensions,
@@ -2025,7 +2067,7 @@ struct EngineWorker {
     sink_ctx: BatchSinkCtx,
     parked: HashMap<SessionKey, ParkedSeq>,
     user_scopes: HashMap<u32, HashSet<u64>>,
-    orphan_cancels: Vec<(u32, u32)>,
+    orphan_cancels: Vec<OrphanCancel>,
 }
 
 impl EngineWorker {
@@ -2267,10 +2309,27 @@ impl EngineWorker {
             .collect();
         for key in expired {
             if let Some(entry) = self.parked.remove(&key) {
-                self.orphan_cancels.push((entry.seq_id, entry.last_pos));
-                drop(entry.lease);
+                self.orphan_cancels.push(OrphanCancel {
+                    seq_id: entry.seq_id,
+                    pos: entry.last_pos,
+                    _lease: entry.lease,
+                });
             }
         }
+    }
+
+    fn flush_orphan_cancels(&mut self) {
+        if self.orphan_cancels.is_empty() {
+            return;
+        }
+        let cancels = std::mem::take(&mut self.orphan_cancels);
+        let pairs: Vec<(u32, u32)> = cancels.iter().map(|c| (c.seq_id, c.pos)).collect();
+        if self.send_cancel_only(&pairs).is_err() {
+            // Fail closed on any cancel error so active-slot accounting cannot
+            // admit new work onto an uncancelled native sequence slot.
+            self.broken.store(true, Ordering::Release);
+        }
+        drop(cancels);
     }
 
     fn purge_parked_user(&mut self, user_id: u32) -> usize {
@@ -2283,8 +2342,11 @@ impl EngineWorker {
         let mut removed = 0usize;
         for key in keys {
             if let Some(entry) = self.parked.remove(&key) {
-                self.orphan_cancels.push((entry.seq_id, entry.last_pos));
-                drop(entry.lease);
+                self.orphan_cancels.push(OrphanCancel {
+                    seq_id: entry.seq_id,
+                    pos: entry.last_pos,
+                    _lease: entry.lease,
+                });
                 removed += 1;
             }
         }
@@ -2309,8 +2371,11 @@ impl EngineWorker {
         let job = seq.job;
         complete_job(job, Ok(result), true);
         if let Some(old) = self.parked.remove(&key) {
-            self.orphan_cancels.push((old.seq_id, old.last_pos));
-            drop(old.lease);
+            self.orphan_cancels.push(OrphanCancel {
+                seq_id: old.seq_id,
+                pos: old.last_pos,
+                _lease: old.lease,
+            });
         }
         self.expire_parked();
         while self.parked.len() >= self.session_max_parked {
@@ -2323,8 +2388,11 @@ impl EngineWorker {
                 break;
             };
             if let Some(old) = self.parked.remove(&old_key) {
-                self.orphan_cancels.push((old.seq_id, old.last_pos));
-                drop(old.lease);
+                self.orphan_cancels.push(OrphanCancel {
+                    seq_id: old.seq_id,
+                    pos: old.last_pos,
+                    _lease: old.lease,
+                });
             }
         }
         self.parked.insert(
@@ -2424,17 +2492,18 @@ impl EngineWorker {
                     }
                 }
                 Err(status) => {
+                    // Fail closed if a cancel step fails; otherwise an uncancelled
+                    // native sequence can remain occupied across admission or purge.
+                    self.broken.store(true, Ordering::Release);
                     let err =
                         BackendError::Rejected(format!("cancel step failed with status {status}"));
                     for item in chunk {
                         item.fail(&err);
                     }
-                    if self.broken.load(Ordering::Acquire) {
-                        for item in remaining.drain(..) {
-                            item.fail(&err);
-                        }
-                        return;
+                    for item in remaining.drain(..) {
+                        item.fail(&err);
                     }
+                    return;
                 }
             }
         }
@@ -2465,6 +2534,11 @@ impl EngineWorker {
     }
 
     fn fail_staged_cancels(&mut self, err: &BackendError) {
+        if !self.staged_cancels.is_empty() {
+            // Staged cancel slots were already removed from `active`; if the
+            // step failed, their native slots may remain occupied, so fail closed.
+            self.broken.store(true, Ordering::Release);
+        }
         for item in self.staged_cancels.drain(..) {
             item.fail(err);
         }
@@ -2476,9 +2550,11 @@ impl EngineWorker {
         let Some(track) = self.sink_ctx.seqs.get_mut(slot_index) else {
             return;
         };
-        track.sink.flush();
         if track.emitted_tokens.is_empty() {
             return;
+        }
+        if let Some(sink) = track.sink.as_ref() {
+            sink.flush();
         }
         let emitted = std::mem::take(&mut track.emitted_tokens);
         seq.note_emitted(&emitted, self.speculator.is_some());
@@ -2582,6 +2658,7 @@ impl EngineWorker {
         pending_cancels: &mut Vec<PendingCancel>,
     ) {
         self.expire_parked();
+        self.flush_orphan_cancels();
         while active.len() < self.max_batch_seqs {
             if self.broken.load(Ordering::Acquire) {
                 break;
@@ -2600,6 +2677,14 @@ impl EngineWorker {
             let cancel = request.cancel.clone();
             if cancel.load(Ordering::Acquire) {
                 Self::complete(job, Err(BackendError::Cancelled));
+                continue;
+            }
+            if request.scope_hash != 0
+                && let Some(scopes) = self.user_scopes.get(&request.user_id)
+                && !scopes.contains(&request.scope_hash)
+                && scopes.len() >= 64
+            {
+                Self::complete(job, Err(BackendError::ScopeLimitExceeded));
                 continue;
             }
             let session = request.session.clone();
@@ -2624,8 +2709,16 @@ impl EngineWorker {
                     matched_prefix = Some(prefix_len);
                     emitted_base = parked.emitted_total;
                 } else {
-                    self.orphan_cancels.push((parked.seq_id, parked.last_pos));
-                    drop(parked.lease);
+                    self.orphan_cancels.push(OrphanCancel {
+                        seq_id: parked.seq_id,
+                        pos: parked.last_pos,
+                        _lease: parked.lease,
+                    });
+                    self.flush_orphan_cancels();
+                    if self.broken.load(Ordering::Acquire) {
+                        Self::complete(job, Err(BackendError::Unavailable));
+                        break;
+                    }
                 }
             }
             let resumed = resumed_seq_id.is_some();
@@ -2639,7 +2732,11 @@ impl EngineWorker {
             };
             if request.scope_hash != 0 {
                 let scopes = self.user_scopes.entry(request.user_id).or_default();
-                if scopes.len() < 64 {
+                if !scopes.contains(&request.scope_hash) {
+                    if scopes.len() >= 64 {
+                        Self::complete(job, Err(BackendError::ScopeLimitExceeded));
+                        continue;
+                    }
                     scopes.insert(request.scope_hash);
                 }
             }
@@ -2848,8 +2945,8 @@ impl EngineWorker {
                 .filter(|seq| seq.touched_engine)
                 .map(|seq| (seq.seq_id, seq.last_pos))
                 .collect();
-            if !cancels.is_empty() {
-                self.send_cancel_only(&cancels);
+            if !cancels.is_empty() && self.send_cancel_only(&cancels).is_err() {
+                self.broken.store(true, Ordering::Release);
             }
         }
         for seq in seqs {
@@ -2857,13 +2954,13 @@ impl EngineWorker {
         }
     }
 
-    fn send_cancel_only(&mut self, cancels: &[(u32, u32)]) {
+    fn send_cancel_only(&mut self, cancels: &[(u32, u32)]) -> Result<(), c_int> {
         for chunk in cancels.chunks(HM_STEP_MAX_SLOTS) {
             if self.broken.load(Ordering::Acquire) {
-                return;
+                return Err(HM_ENGINE_E_RDMA);
             }
             let Ok(step_id) = self.peek_step_id() else {
-                return;
+                return Err(HM_ENGINE_E_RDMA);
             };
             self.batch.reset(step_id, chunk.len(), 0);
             for (index, &(seq_id, pos)) in chunk.iter().enumerate() {
@@ -2874,7 +2971,7 @@ impl EngineWorker {
                 slot.kind = HM_STEP_KIND_CANCEL;
             }
             self.batch.batch.n_slots = chunk.len() as u32;
-            let _ = Self::call_engine_step(
+            if let Err(status) = Self::call_engine_step(
                 &self.engine,
                 self.engine_health,
                 &self.batch.batch,
@@ -2885,8 +2982,12 @@ impl EngineWorker {
                 StepTiming::None,
                 discard_token_callback,
                 std::ptr::null_mut(),
-            );
+            ) {
+                self.broken.store(true, Ordering::Release);
+                return Err(status);
+            }
         }
+        Ok(())
     }
 
     fn apply_track(seq: &mut ActiveSeq, track: &SeqTrack, is_decode: bool) {
@@ -2995,6 +3096,7 @@ impl EngineWorker {
             ctx_ptr,
         );
         if let Err(status) = status {
+            self.sink_ctx.clear_sinks();
             let err = BackendError::Rejected(format!("kernel backend status {status}"));
             self.fail_staged_cancels(&err);
             self.abort_work(active, err);
@@ -3010,6 +3112,7 @@ impl EngineWorker {
             );
             self.commit_slot_emitted(&mut active[seq_index], slot_index);
         }
+        self.sink_ctx.clear_sinks();
         self.decode_indices.clear();
     }
 
@@ -3190,6 +3293,7 @@ impl EngineWorker {
             ctx_ptr,
         );
         if let Err(status) = status {
+            self.sink_ctx.clear_sinks();
             let err = BackendError::Rejected(format!("kernel backend status {status}"));
             self.fail_staged_cancels(&err);
             self.abort_work(active, err);
@@ -3213,6 +3317,7 @@ impl EngineWorker {
             );
             self.commit_slot_emitted(&mut active[seq_index], 1 + slot_index);
         }
+        self.sink_ctx.clear_sinks();
         self.decode_indices.clear();
     }
 
@@ -3359,6 +3464,7 @@ impl EngineWorker {
             ctx_ptr,
         );
         if let Err(status) = status {
+            self.sink_ctx.clear_sinks();
             let err = BackendError::Rejected(format!("kernel backend status {status}"));
             self.fail_staged_cancels(&err);
             self.abort_work(active, err);
@@ -3374,6 +3480,7 @@ impl EngineWorker {
         }
         Self::apply_track(&mut active[chosen], &self.sink_ctx.seqs[0], false);
         self.commit_slot_emitted(&mut active[chosen], 0);
+        self.sink_ctx.clear_sinks();
     }
 
     fn run(mut self) {
@@ -3400,36 +3507,64 @@ impl EngineWorker {
             while let Some(control) = self.queue.pop_control() {
                 match control {
                     QueueControl::PurgeUser { user_id, ack } => {
-                        let removed = self.purge_parked_user(user_id);
-                        if let Some(scopes) = self.user_scopes.remove(&user_id)
-                            && let Some(purge_scope) = self.purge_scope
-                            && !self.broken.load(Ordering::Acquire)
-                        {
-                            for scope_hash in scopes {
-                                if scope_hash == 0 {
-                                    continue;
-                                }
-                                // SAFETY: `self.engine.ctx` is owned by this worker thread.
-                                let status = unsafe { purge_scope(self.engine.ctx, scope_hash) };
-                                if status != 0 && status_is_fatal(status) {
-                                    self.broken.store(true, Ordering::Release);
-                                    break;
+                        for job in self.queue.take_user(user_id) {
+                            Self::complete(job, Err(BackendError::Cancelled));
+                        }
+                        for seq in active.iter_mut() {
+                            if seq.job.request.user_id == user_id {
+                                seq.park_on_finish = false;
+                                if seq.terminal.is_none() {
+                                    seq.terminal = Some(Err(BackendError::Cancelled));
                                 }
                             }
                         }
-                        let cancels = std::mem::take(&mut self.orphan_cancels);
-                        if !cancels.is_empty() {
-                            self.send_cancel_only(&cancels);
+                        self.drain_terminals(&mut active, &mut pending_cancels);
+                        if !pending_cancels.is_empty() {
+                            self.execute_cancels(&mut pending_cancels);
+                        }
+                        let removed = self.purge_parked_user(user_id);
+                        self.flush_orphan_cancels();
+                        if let Some(health) = self.engine_health {
+                            // SAFETY: `self.engine.ctx` is owned by this worker thread.
+                            if unsafe { health(self.engine.ctx.cast_const()) } != 0 {
+                                self.broken.store(true, Ordering::Release);
+                            }
+                        }
+                        let has_native_scopes = (self.prefix_cache_enabled
+                            && (self.ext.attach_prefix.is_some()
+                                || self.attach_prefix_ex.is_some()))
+                            || self.ext.set_seq_images.is_some()
+                            || self.set_seq_images_scoped.is_some();
+                        if let Some(scopes) = self.user_scopes.remove(&user_id)
+                            && scopes.iter().any(|&h| h != 0)
+                            && !self.broken.load(Ordering::Acquire)
+                        {
+                            if let Some(purge_scope) = self.purge_scope {
+                                for scope_hash in scopes {
+                                    if scope_hash == 0 {
+                                        continue;
+                                    }
+                                    // SAFETY: `self.engine.ctx` is owned by this worker thread.
+                                    let status =
+                                        unsafe { purge_scope(self.engine.ctx, scope_hash) };
+                                    if status != 0 {
+                                        // Fail closed on ANY purge error (including non-fatal load/io/protocol)
+                                        // so unpurged cached state for a revoked user can never be reused.
+                                        self.broken.store(true, Ordering::Release);
+                                        break;
+                                    }
+                                }
+                            } else if has_native_scopes {
+                                // Native prefix/image scopes exist without a purge hook: fail closed.
+                                self.broken.store(true, Ordering::Release);
+                            }
                         }
                         let _ = ack.send(removed);
                     }
                 }
             }
-            if !self.orphan_cancels.is_empty() {
-                let cancels = std::mem::take(&mut self.orphan_cancels);
-                self.send_cancel_only(&cancels);
-            }
             self.expire_parked();
+            self.flush_orphan_cancels();
             if self.queue.is_closed() {
                 self.fail_everything(&mut active, &mut pending_cancels, BackendError::Unavailable);
                 for job in self.queue.take_all() {
@@ -3451,6 +3586,7 @@ impl EngineWorker {
                 }
             }
             self.drain_terminals(&mut active, &mut pending_cancels);
+            self.flush_orphan_cancels();
             if active.len() < self.max_batch_seqs && pending_cancels.is_empty() {
                 self.admit_pending(&mut active, &mut pending_cancels);
                 if self.broken.load(Ordering::Acquire) {
@@ -3575,19 +3711,18 @@ impl Backend for FfiBackend {
         request: &BatchRequest,
         sink: &dyn TokenSink,
     ) -> Result<BatchResult, BackendError> {
-        let sink = BlockingSink::new(sink);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let completion: BackendCompletionFn = Box::new(move |outcome| {
-            let _ = tx.send(outcome.result);
-        });
-        self.submit_async_inner(
-            ticket.clone(),
-            Arc::new(request.clone()),
-            sink,
-            None,
-            completion,
-        )?;
-        rx.recv().unwrap_or(Err(BackendError::Unavailable))
+        run_blocking_sink(sink, BackendError::Unavailable, |bridge, on_complete| {
+            let completion: BackendCompletionFn = Box::new(move |outcome| {
+                on_complete(outcome.result);
+            });
+            self.submit_async_inner(
+                ticket.clone(),
+                Arc::new(request.clone()),
+                bridge,
+                None,
+                completion,
+            )
+        })
     }
 
     fn submit_async(
@@ -3802,8 +3937,26 @@ pub struct LiveRuntimeConfig {
 }
 
 pub struct LiveRuntimeBackend {
-    inner: FfiBackend,
-    _lib: DlLibrary,
+    inner: std::mem::ManuallyDrop<FfiBackend>,
+    lib: Option<DlLibrary>,
+}
+
+impl Drop for LiveRuntimeBackend {
+    fn drop(&mut self) {
+        // Poll native engine health first so heartbeat-set fabric faults also
+        // flip `broken` before teardown and keep the runtime .so mapped.
+        let _ = self.inner.is_available();
+        let broken = self.inner.broken.clone();
+        // SAFETY: `inner` is dropped once here while `lib` is still mapped.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.inner) };
+        if broken.load(Ordering::Acquire)
+            && let Some(lib) = self.lib.take()
+        {
+            // Keep the runtime .so mapped after a fatal/wedged teardown so any
+            // detached C++ worker thread never executes unmapped text.
+            std::mem::forget(lib);
+        }
+    }
 }
 
 impl LiveRuntimeBackend {
@@ -3830,6 +3983,14 @@ impl LiveRuntimeBackend {
         let purge_scope: Option<HmPurgeScopeFn> = lib.optional_symbol(c"hm_engine_purge_scope")?;
         let engine_health: Option<HmEngineHealthFn> = lib.optional_symbol(c"hm_engine_health")?;
         let prefix_cache_enabled = ext.attach_prefix.is_some() || attach_prefix_ex.is_some();
+        let has_native_scopes =
+            prefix_cache_enabled || ext.set_seq_images.is_some() || set_seq_images_scoped.is_some();
+        if has_native_scopes && purge_scope.is_none() {
+            return Err(
+                "runtime exports prefix/image cache hooks without required hm_engine_purge_scope"
+                    .to_owned(),
+            );
+        }
         let token_id_mode = ext.set_text_mode.is_some();
         if config.fabric.links.len() > 2 {
             return Err("fabric supports at most 2 RDMA links".to_owned());
@@ -3998,7 +4159,10 @@ impl LiveRuntimeBackend {
         if let Some(engine_health) = engine_health {
             inner = inner.with_engine_health(engine_health);
         }
-        Ok(Self { inner, _lib: lib })
+        Ok(Self {
+            inner: std::mem::ManuallyDrop::new(inner),
+            lib: Some(lib),
+        })
     }
 }
 
@@ -4114,6 +4278,7 @@ pub const ARMOR_FAIL_TIMEOUT: u32 = 3;
 pub const ARMOR_FAIL_OVER_TOKEN_BUDGET: u32 = 4;
 pub const ARMOR_FAIL_AMBIGUOUS_HISTORY: u32 = 5;
 pub const ARMOR_FAIL_CANCELLED: u32 = 6;
+pub const ARMOR_FAIL_PRERAIL_DENIED: u32 = 7;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArmorError {
@@ -4123,6 +4288,7 @@ pub enum ArmorError {
     OverTokenBudget(String),
     AmbiguousHistory(String),
     Cancelled,
+    PrerailDenied(String),
 }
 
 impl ArmorError {
@@ -4135,6 +4301,7 @@ impl ArmorError {
             Self::TimedOut | Self::Cancelled => ARMOR_FAIL_TIMEOUT,
             Self::OverTokenBudget(_) => ARMOR_FAIL_OVER_TOKEN_BUDGET,
             Self::AmbiguousHistory(_) => ARMOR_FAIL_AMBIGUOUS_HISTORY,
+            Self::PrerailDenied(_) => ARMOR_FAIL_PRERAIL_DENIED,
         }
     }
 }
@@ -4146,6 +4313,7 @@ fn armor_error_from_status(status: c_int, operation: &str, err: &[c_char]) -> Ar
         HM_ARMOR_ERR_OVER_TOKEN_BUDGET => ArmorError::OverTokenBudget(detail),
         HM_ARMOR_ERR_CANCELLED => ArmorError::Cancelled,
         HM_ARMOR_ERR_AMBIGUOUS_HISTORY => ArmorError::AmbiguousHistory(detail),
+        HM_ARMOR_ERR_PRERAIL_DENIED => ArmorError::PrerailDenied(detail),
         other => ArmorError::Failed(format!("{operation} failed with status {other}: {detail}")),
     }
 }
@@ -4360,6 +4528,15 @@ impl LiveArmorGuard {
                     err.len(),
                 )
             };
+            if status == HM_ARMOR_ERR_PRERAIL_DENIED {
+                let reason = c_buffer_string(&err);
+                let reason = if reason.is_empty() {
+                    "Tool Armor pre-rail denied the tool call".to_owned()
+                } else {
+                    reason
+                };
+                return Ok(ArmorVerdict::SoftDeny(reason));
+            }
             if status != HM_ARMOR_OK {
                 return Err(armor_error_from_status(
                     status,
@@ -4891,6 +5068,7 @@ mod tests {
             ArmorError::OverTokenBudget("over".to_owned()),
             ArmorError::AmbiguousHistory("blank".to_owned()),
             ArmorError::Cancelled,
+            ArmorError::PrerailDenied("rm".to_owned()),
         ] {
             assert_ne!(error.code(), ARMOR_FAIL_NONE);
         }
@@ -4906,6 +5084,10 @@ mod tests {
             ARMOR_FAIL_AMBIGUOUS_HISTORY
         );
         assert_eq!(ArmorError::Cancelled.code(), ARMOR_FAIL_TIMEOUT);
+        assert_eq!(
+            ArmorError::PrerailDenied("rm".to_owned()).code(),
+            ARMOR_FAIL_PRERAIL_DENIED
+        );
     }
 
     #[test]
@@ -5182,5 +5364,564 @@ mod tests {
         assert!(!status_is_fatal(0));
         assert!(!status_is_fatal(1)); // HM_ENGINE_E_INVALID
         assert!(!status_is_fatal(7)); // HM_ENGINE_E_CAPACITY
+    }
+
+    struct NullSink;
+    impl TokenSink for NullSink {
+        fn emit(&self, _: u32, _: &str, _: u32, _: u32) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn purge_scope_nonfatal_error_fails_closed_and_cancels_user_work() {
+        unsafe extern "C" fn mock_ok(
+            _ctx: *mut c_void,
+            _batch: *const HmStepBatch,
+            _cb: HmTokenCb,
+            _cb_ctx: *mut c_void,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn mock_purge_fail(_ctx: *mut c_void, _scope: u64) -> c_int {
+            5 // HM_ENGINE_E_LOAD
+        }
+        let backend = Arc::new(
+            unsafe { FfiBackend::new(std::ptr::null_mut(), mock_ok) }
+                .with_purge_scope(mock_purge_fail),
+        );
+        let ticket = DispatchTicket { _private: () };
+        let req = BatchRequest {
+            user_id: 42,
+            scope_hash: 0xdead_beef,
+            model: "m".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![1, 2, 3],
+            max_tokens: 1,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        let _ = backend.submit_batch(&ticket, &req, &NullSink);
+        assert!(backend.is_available());
+        let _ = backend.purge_sessions(42);
+        assert!(
+            !backend.is_available(),
+            "HM_ENGINE_E_LOAD from hm_engine_purge_scope must fail closed (mark backend broken)"
+        );
+    }
+
+    #[test]
+    fn purge_user_cancels_active_and_queued_work_before_ack() {
+        struct GateState {
+            step_entered: std::sync::Barrier,
+            step_release: std::sync::Barrier,
+            entered_once: AtomicBool,
+            events: Mutex<Vec<String>>,
+        }
+        unsafe extern "C" fn gated_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            cb_ctx: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &*(ctx as *const GateState) };
+            let batch = unsafe { &*batch };
+            for i in 0..batch.n_slots as usize {
+                let s = batch.slots[i];
+                let kind = match s.kind {
+                    HM_STEP_KIND_PREFILL => "prefill",
+                    HM_STEP_KIND_DECODE => "decode",
+                    HM_STEP_KIND_CANCEL => "cancel",
+                    _ => "other",
+                };
+                state
+                    .events
+                    .lock()
+                    .expect("lock")
+                    .push(format!("{kind}:{}", s.seq_id));
+                if s.kind == HM_STEP_KIND_PREFILL && (s.flags & HM_STEP_FLAG_EMIT) != 0 {
+                    let ev = HmTokenEvent {
+                        step_id: batch.step_id,
+                        seq_id: s.seq_id,
+                        slot_index: i as u32,
+                        token_id: 7,
+                        index: 0,
+                        flags: 0,
+                        text: std::ptr::null(),
+                        text_len: 0,
+                    };
+                    let _ = unsafe { cb(cb_ctx, &ev) };
+                }
+            }
+            if !state.entered_once.swap(true, Ordering::AcqRel) {
+                state.step_entered.wait();
+                state.step_release.wait();
+            }
+            0
+        }
+        unsafe extern "C" fn record_purge(ctx: *mut c_void, scope: u64) -> c_int {
+            let state = unsafe { &*(ctx as *const GateState) };
+            state
+                .events
+                .lock()
+                .expect("lock")
+                .push(format!("purge:{scope:#x}"));
+            0
+        }
+
+        let state = Box::new(GateState {
+            step_entered: std::sync::Barrier::new(2),
+            step_release: std::sync::Barrier::new(2),
+            entered_once: AtomicBool::new(false),
+            events: Mutex::new(Vec::new()),
+        });
+        let ctx_ptr = (&*state as *const GateState) as *mut c_void;
+        let backend = Arc::new(
+            unsafe { FfiBackend::new(ctx_ptr, gated_step) }
+                .with_max_batch_seqs(1)
+                .with_purge_scope(record_purge),
+        );
+        let make_req = |sid: u8| {
+            Arc::new(BatchRequest {
+                user_id: 42,
+                scope_hash: 0xbeef,
+                model: "m".to_owned(),
+                model_id: 1,
+                tokenizer_hash: [0u8; 32],
+                input_tokens: vec![1, 2, 3],
+                max_tokens: 4,
+                sampling: SamplingParams::default(),
+                armor_enabled: false,
+                prefix: None,
+                seed: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                prefill_chunk: 64,
+                images: Vec::new(),
+                session: Some(SessionRequest {
+                    key: SessionKey {
+                        user_id: 42,
+                        model_id: 1,
+                        tokenizer: [0u8; 32],
+                        session_id: [sid; 16],
+                    },
+                    park_on_finish: true,
+                }),
+                template: None,
+                prefix_boundaries: Vec::new(),
+                system_tools_page: None,
+            })
+        };
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        backend
+            .clone()
+            .submit_async(
+                DispatchTicket { _private: () },
+                make_req(1),
+                Arc::new(NullSink),
+                None,
+                Box::new(move |c| {
+                    let _ = tx1.send(c);
+                }),
+            )
+            .expect("submit 1");
+        // Wait until req 1 is mid-step on the engine worker thread.
+        state.step_entered.wait();
+        // Queue req 2 for the same user while worker is busy, then enqueue PurgeUser.
+        backend
+            .clone()
+            .submit_async(
+                DispatchTicket { _private: () },
+                make_req(2),
+                Arc::new(NullSink),
+                None,
+                Box::new(move |c| {
+                    let _ = tx2.send(c);
+                }),
+            )
+            .expect("submit 2");
+        let purge_backend = backend.clone();
+        let purge_thread = std::thread::spawn(move || purge_backend.purge_sessions(42));
+        while !backend.queue.has_controls() {
+            std::thread::yield_now();
+        }
+        state.step_release.wait();
+        let _ = purge_thread.join().expect("purge join");
+
+        let c1 = rx1
+            .recv_timeout(Duration::from_secs(2))
+            .expect("req1 completed");
+        let c2 = rx2
+            .recv_timeout(Duration::from_secs(2))
+            .expect("req2 completed");
+        assert!(
+            matches!(c1.result, Err(BackendError::Cancelled)) && !c1.parked,
+            "active request for revoked user must be cancelled without parking, got: {:?} parked={}",
+            c1.result,
+            c1.parked
+        );
+        assert!(
+            matches!(c2.result, Err(BackendError::Cancelled)) && !c2.parked,
+            "queued request for revoked user must be cancelled without running, got: {:?} parked={}",
+            c2.result,
+            c2.parked
+        );
+        let events = state.events.lock().expect("lock").clone();
+        let cancel_pos = events.iter().position(|e| e == "cancel:1");
+        let purge_pos = events.iter().position(|e| e == "purge:0xbeef");
+        assert!(
+            cancel_pos.is_some() && purge_pos.is_some() && cancel_pos < purge_pos,
+            "active seq must be cancelled on engine before purge_scope runs: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| e == "prefill:2"),
+            "queued request must never run prefill after PurgeUser: {events:?}"
+        );
+        drop(backend);
+        drop(state);
+    }
+
+    #[test]
+    fn orphan_cancel_flushed_before_new_sequence_prefills() {
+        struct LogState {
+            events: Mutex<Vec<String>>,
+        }
+        unsafe extern "C" fn log_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            cb_ctx: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &*(ctx as *const LogState) };
+            let batch = unsafe { &*batch };
+            for i in 0..batch.n_slots as usize {
+                let s = batch.slots[i];
+                let kind = match s.kind {
+                    HM_STEP_KIND_PREFILL => "prefill",
+                    HM_STEP_KIND_DECODE => "decode",
+                    HM_STEP_KIND_CANCEL => "cancel",
+                    _ => "other",
+                };
+                state
+                    .events
+                    .lock()
+                    .expect("lock")
+                    .push(format!("{kind}:{}", s.seq_id));
+                if s.kind == HM_STEP_KIND_PREFILL && (s.flags & HM_STEP_FLAG_EMIT) != 0 {
+                    let ev = HmTokenEvent {
+                        step_id: batch.step_id,
+                        seq_id: s.seq_id,
+                        slot_index: i as u32,
+                        token_id: 9,
+                        index: 0,
+                        flags: HM_TOKEN_FLAG_FINAL,
+                        text: std::ptr::null(),
+                        text_len: 0,
+                    };
+                    let _ = unsafe { cb(cb_ctx, &ev) };
+                }
+            }
+            0
+        }
+        let state = Box::new(LogState {
+            events: Mutex::new(Vec::new()),
+        });
+        let ctx_ptr = (&*state as *const LogState) as *mut c_void;
+        let backend =
+            Arc::new(unsafe { FfiBackend::new(ctx_ptr, log_step) }.with_max_batch_seqs(1));
+        let key = SessionKey {
+            user_id: 5,
+            model_id: 1,
+            tokenizer: [0u8; 32],
+            session_id: [77u8; 16],
+        };
+        let make_req = |tokens: Vec<u32>| BatchRequest {
+            user_id: 5,
+            scope_hash: 0x1234,
+            model: "m".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: tokens,
+            max_tokens: 1,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: Some(SessionRequest {
+                key,
+                park_on_finish: true,
+            }),
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        let ticket = DispatchTicket { _private: () };
+        // First request parks seq 1.
+        backend
+            .submit_batch(&ticket, &make_req(vec![10, 20, 30]), &NullSink)
+            .expect("first");
+        // Second request uses same session key with mismatched prompt -> orphan-cancels seq 1, admits seq 2.
+        backend
+            .submit_batch(&ticket, &make_req(vec![99, 88, 77]), &NullSink)
+            .expect("second");
+        let events = state.events.lock().expect("lock").clone();
+        let cancel1 = events.iter().position(|e| e == "cancel:1");
+        let prefill2 = events.iter().position(|e| e == "prefill:2");
+        assert!(
+            cancel1.is_some() && prefill2.is_some() && cancel1 < prefill2,
+            "mismatched parked seq 1 must be cancelled BEFORE seq 2 prefills so C++ active slots never overflow: {events:?}"
+        );
+        drop(backend);
+        drop(state);
+    }
+
+    #[test]
+    fn armor_status_prerail_denied_is_not_generic_failure() {
+        let mut err = [0 as c_char; 512];
+        for (index, byte) in b"fast_deny_rm_rf".iter().copied().enumerate() {
+            err[index] = byte as c_char;
+        }
+        assert_eq!(
+            armor_error_from_status(-12, "preflight", &err),
+            ArmorError::PrerailDenied("fast_deny_rm_rf".to_owned())
+        );
+    }
+
+    #[test]
+    fn user_scopes_over_64_fails_closed_instead_of_dropping_tracking() {
+        unsafe extern "C" fn mock_ok(
+            _ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            cb_ctx: *mut c_void,
+        ) -> c_int {
+            let batch = unsafe { &*batch };
+            for i in 0..batch.n_slots as usize {
+                let s = batch.slots[i];
+                if s.kind == HM_STEP_KIND_PREFILL && (s.flags & HM_STEP_FLAG_EMIT) != 0 {
+                    let ev = HmTokenEvent {
+                        step_id: batch.step_id,
+                        seq_id: s.seq_id,
+                        slot_index: i as u32,
+                        token_id: 9,
+                        index: 0,
+                        flags: HM_TOKEN_FLAG_FINAL,
+                        text: std::ptr::null(),
+                        text_len: 0,
+                    };
+                    let _ = unsafe { cb(cb_ctx, &ev) };
+                }
+            }
+            0
+        }
+        let backend = Arc::new(unsafe { FfiBackend::new(std::ptr::null_mut(), mock_ok) });
+        let ticket = DispatchTicket { _private: () };
+        let make_req = |scope: u64| BatchRequest {
+            user_id: 7,
+            scope_hash: scope,
+            model: format!("m{scope}"),
+            model_id: scope,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![1, 2],
+            max_tokens: 1,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        for i in 1..=64u64 {
+            assert!(
+                backend
+                    .submit_batch(&ticket, &make_req(i), &NullSink)
+                    .is_ok(),
+                "scope {i} should succeed"
+            );
+        }
+        // Reusing an existing scope must still succeed.
+        assert!(
+            backend
+                .submit_batch(&ticket, &make_req(1), &NullSink)
+                .is_ok()
+        );
+        // 65th distinct scope for same user must reject fail-closed rather than silently dropping tracking.
+        let res = backend.submit_batch(&ticket, &make_req(65), &NullSink);
+        assert_eq!(
+            res,
+            Err(BackendError::ScopeLimitExceeded),
+            "65th distinct scope must fail closed with ScopeLimitExceeded, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn nonfatal_orphan_cancel_error_marks_backend_broken() {
+        unsafe extern "C" fn fail_on_cancel(
+            _ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            cb_ctx: *mut c_void,
+        ) -> c_int {
+            let batch = unsafe { &*batch };
+            for i in 0..batch.n_slots as usize {
+                let s = batch.slots[i];
+                if s.kind == HM_STEP_KIND_CANCEL {
+                    return 5; // HM_ENGINE_E_LOAD (non-fatal)
+                }
+                if s.kind == HM_STEP_KIND_PREFILL && (s.flags & HM_STEP_FLAG_EMIT) != 0 {
+                    let ev = HmTokenEvent {
+                        step_id: batch.step_id,
+                        seq_id: s.seq_id,
+                        slot_index: i as u32,
+                        token_id: 9,
+                        index: 0,
+                        flags: HM_TOKEN_FLAG_FINAL,
+                        text: std::ptr::null(),
+                        text_len: 0,
+                    };
+                    let _ = unsafe { cb(cb_ctx, &ev) };
+                }
+            }
+            0
+        }
+        let backend = Arc::new(
+            unsafe { FfiBackend::new(std::ptr::null_mut(), fail_on_cancel) }.with_max_batch_seqs(1),
+        );
+        let key = SessionKey {
+            user_id: 9,
+            model_id: 1,
+            tokenizer: [0u8; 32],
+            session_id: [9u8; 16],
+        };
+        let make_req = |tokens: Vec<u32>| BatchRequest {
+            user_id: 9,
+            scope_hash: 0x9999,
+            model: "m".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: tokens,
+            max_tokens: 1,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: Some(SessionRequest {
+                key,
+                park_on_finish: true,
+            }),
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        let ticket = DispatchTicket { _private: () };
+        backend
+            .submit_batch(&ticket, &make_req(vec![1, 2, 3]), &NullSink)
+            .expect("first parks seq 1");
+        let second = backend.submit_batch(&ticket, &make_req(vec![9, 8, 7]), &NullSink);
+        assert!(
+            matches!(second, Err(BackendError::Unavailable)),
+            "failed orphan cancel must fail closed before admitting seq 2, got {second:?}"
+        );
+        assert!(!backend.is_available());
+    }
+
+    #[test]
+    fn missing_purge_scope_with_native_prefix_hook_fails_closed() {
+        unsafe extern "C" fn mock_ok(
+            _ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            cb_ctx: *mut c_void,
+        ) -> c_int {
+            let batch = unsafe { &*batch };
+            for i in 0..batch.n_slots as usize {
+                let s = batch.slots[i];
+                if s.kind == HM_STEP_KIND_PREFILL && (s.flags & HM_STEP_FLAG_EMIT) != 0 {
+                    let ev = HmTokenEvent {
+                        step_id: batch.step_id,
+                        seq_id: s.seq_id,
+                        slot_index: i as u32,
+                        token_id: 9,
+                        index: 0,
+                        flags: HM_TOKEN_FLAG_FINAL,
+                        text: std::ptr::null(),
+                        text_len: 0,
+                    };
+                    let _ = unsafe { cb(cb_ctx, &ev) };
+                }
+            }
+            0
+        }
+        unsafe extern "C" fn mock_attach(
+            _ctx: *mut c_void,
+            _seq_id: u32,
+            _scope_hash: u64,
+            _tokens: *const u32,
+            _len: u32,
+            out_matched: *mut u32,
+        ) -> c_int {
+            if !out_matched.is_null() {
+                unsafe { *out_matched = 0 };
+            }
+            0
+        }
+        let ext = FfiExtensions {
+            attach_prefix: Some(mock_attach),
+            ..Default::default()
+        };
+        let backend = Arc::new(
+            unsafe { FfiBackend::new(std::ptr::null_mut(), mock_ok) }.with_extensions(ext),
+        );
+        let ticket = DispatchTicket { _private: () };
+        let req = BatchRequest {
+            user_id: 77,
+            scope_hash: 0x1111,
+            model: "m".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![1, 2],
+            max_tokens: 1,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        backend
+            .submit_batch(&ticket, &req, &NullSink)
+            .expect("submit");
+        assert!(backend.is_available());
+        let _ = backend.purge_sessions(77);
+        assert!(
+            !backend.is_available(),
+            "missing purge_scope when native attach_prefix is active must mark backend broken"
+        );
     }
 }

@@ -370,8 +370,8 @@ pub fn validate_tool_choice(request: &ChatRequest, thinking: bool) -> Result<(),
     let Some(choice) = &request.tool_choice else {
         return Ok(());
     };
-    let forced = !match choice {
-        Value::String(s) => matches!(s.as_str(), "none" | "auto"),
+    let forced = match choice {
+        Value::String(s) => !matches!(s.as_str(), "none" | "auto"),
         Value::Object(_) => true,
         _ => true,
     };
@@ -805,6 +805,7 @@ fn armor_tool_texts(message: &ChatMessage) -> Vec<String> {
     let mut out = Vec::new();
     if message.role == "tool" {
         let rendered = match (&message.content_blocks, &message.content) {
+            (Some(blocks), None) => Value::Array(blocks.clone()),
             (Some(blocks), Some(content)) if !content.is_string() => Value::Array(blocks.clone()),
             (_, Some(content)) => content.clone(),
             _ => Value::String(String::new()),
@@ -1141,6 +1142,7 @@ pub fn build_prompt(
         match message.role.as_str() {
             "tool" => {
                 let content = match (&message.content_blocks, &message.content) {
+                    (Some(blocks), None) => Value::Array(blocks.clone()),
                     (Some(blocks), Some(content)) if !content.is_string() => {
                         Value::Array(blocks.clone())
                     }
@@ -1225,10 +1227,7 @@ pub fn build_prompt(
                 }
                 merged.push(Msg {
                     role: message.role.clone(),
-                    content: message
-                        .content
-                        .clone()
-                        .unwrap_or(Value::String(String::new())),
+                    content: message.content.clone().unwrap_or(Value::Null),
                     content_blocks: message.content_blocks.clone(),
                     reasoning,
                     tool_calls,
@@ -1476,7 +1475,7 @@ pub fn build_prompt(
             }
             "latest_reminder" => {
                 prompt.push_str(LATEST_REMINDER_TOKEN);
-                prompt.push_str(&text_of_value(&message.content)?);
+                prompt.push_str(&message.text_content()?);
             }
             "assistant" => {
                 let prev_has_task = index > 0 && merged[index - 1].task.is_some();
@@ -1893,6 +1892,9 @@ impl OutputParser {
                         (Some(o), c) if c.is_none_or(|c| o < c) => {
                             let after = o + open.len();
                             let Some(rel_end) = self.buf[after..].find('>') else {
+                                if eof {
+                                    return Err("unterminated DSML invoke header".to_owned());
+                                }
                                 return Ok(());
                             };
                             let end = after + rel_end;
@@ -2517,5 +2519,35 @@ mod tests {
                 "incomplete or blank turn must fail closed: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn named_tool_choice_rejected_while_thinking_enabled() {
+        let req: ChatRequest = serde_json::from_value(json!({
+            "model": "deepseek-v4.1",
+            "messages": [{"role": "user", "content": "read file"}],
+            "tools": [{"type": "function", "function": {"name": "read"}}],
+            "tool_choice": {"type": "function", "function": {"name": "read"}}
+        }))
+        .expect("request");
+        assert!(
+            validate_tool_choice(&req, true).is_err(),
+            "named tool_choice must be rejected when thinking is enabled"
+        );
+        assert!(
+            validate_tool_choice(&req, false).is_ok(),
+            "named tool_choice must remain allowed when thinking is disabled"
+        );
+    }
+
+    #[test]
+    fn dsml_parser_rejects_eof_mid_invoke_header() {
+        let mut parser = OutputParser::new(false);
+        let input = format!("{}\n{}write", calls_open(), invoke_open());
+        parser.push(&input).expect("push");
+        assert!(
+            parser.finish().is_err(),
+            "EOF mid-invoke-header must return parse error"
+        );
     }
 }

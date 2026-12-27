@@ -265,6 +265,18 @@ struct RadixNode {
     checkpoint: Option<u64>,
 }
 
+impl Drop for RadixNode {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack: Vec<RadixNode> = self.children.drain().map(|(_, child)| child).collect();
+        while let Some(mut node) = stack.pop() {
+            stack.extend(node.children.drain().map(|(_, child)| child));
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefixDivergenceStats {
     pub first_diff_page: i32,
@@ -383,26 +395,29 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
-fn insert_path<'a>(node: &'a mut RadixNode, tokens: &[u32]) -> &'a mut RadixNode {
-    if tokens.is_empty() {
-        return node;
-    }
-    let first = tokens[0];
-    if node.children.contains_key(&first) {
-        let k = {
-            let child = &node.children[&first];
-            common_prefix_len(&child.edge, tokens)
+fn insert_path<'a>(mut node: &'a mut RadixNode, mut tokens: &[u32]) -> &'a mut RadixNode {
+    while !tokens.is_empty() {
+        let first = tokens[0];
+        let prefix_info = node
+            .children
+            .get(&first)
+            .map(|child| (common_prefix_len(&child.edge, tokens), child.edge.len()));
+        let Some((k, edge_len)) = prefix_info else {
+            return node.children.entry(first).or_insert_with(|| RadixNode {
+                edge: tokens.to_vec(),
+                children: HashMap::new(),
+                checkpoint: None,
+            });
         };
-        let edge_len = node.children[&first].edge.len();
         if k == edge_len {
-            let child = node.children.get_mut(&first).expect("checked child");
-            return insert_path(child, &tokens[k..]);
+            tokens = &tokens[k..];
+            node = node.children.get_mut(&first).expect("checked child");
+            continue;
         }
-        let old = node.children.remove(&first).expect("checked child");
-        let old_prefix = old.edge[..k].to_vec();
-        let old_suffix = old.edge[k..].to_vec();
+        let mut old_child = node.children.remove(&first).expect("checked child");
+        let old_prefix = old_child.edge[..k].to_vec();
+        let old_suffix = old_child.edge[k..].to_vec();
         let old_first = old_suffix[0];
-        let mut old_child = old;
         old_child.edge = old_suffix;
         let mut mid = RadixNode {
             edge: old_prefix,
@@ -432,15 +447,7 @@ fn insert_path<'a>(node: &'a mut RadixNode, tokens: &[u32]) -> &'a mut RadixNode
             .get_mut(&new_first)
             .expect("inserted leaf");
     }
-    node.children.insert(
-        first,
-        RadixNode {
-            edge: tokens.to_vec(),
-            children: HashMap::new(),
-            checkpoint: None,
-        },
-    );
-    node.children.get_mut(&first).expect("inserted leaf")
+    node
 }
 
 fn find_longest_checkpoint(root: &RadixNode, tokens: &[u32]) -> Option<(u64, usize)> {
@@ -466,31 +473,60 @@ fn find_longest_checkpoint(root: &RadixNode, tokens: &[u32]) -> Option<(u64, usi
     best
 }
 
-fn remove_checkpoint_tokens(root: &mut RadixNode, tokens: &[u32]) -> Option<u64> {
-    fn go(node: &mut RadixNode, tokens: &[u32], pos: usize) -> (Option<u64>, bool) {
-        if pos == tokens.len() {
-            let removed = node.checkpoint.take();
-            return (
-                removed,
-                node.checkpoint.is_none() && node.children.is_empty(),
-            );
-        }
-        let first = tokens[pos];
-        let Some(child) = node.children.get_mut(&first) else {
-            return (None, false);
-        };
-        let edge_len = child.edge.len();
-        if tokens.len() - pos < edge_len || tokens[pos..pos + edge_len] != child.edge[..] {
-            return (None, false);
-        }
-        let (removed, prune) = go(child, tokens, pos + edge_len);
-        if prune {
-            node.children.remove(&first);
-        }
-        let parent_prune = node.checkpoint.is_none() && node.children.is_empty();
-        (removed, parent_prune)
+fn compact_or_prune_node(mut node: RadixNode) -> Option<RadixNode> {
+    if node.checkpoint.is_none() && node.children.is_empty() {
+        return None;
     }
-    go(root, tokens, 0).0
+    if node.checkpoint.is_none() && node.children.len() == 1 {
+        let (_, mut sole) = node.children.drain().next().expect("sole child");
+        let mut merged = std::mem::take(&mut node.edge);
+        merged.extend_from_slice(&sole.edge);
+        sole.edge = merged;
+        return Some(sole);
+    }
+    Some(node)
+}
+
+fn remove_checkpoint_tokens(root: &mut RadixNode, tokens: &[u32]) -> Option<u64> {
+    if tokens.is_empty() {
+        return root.checkpoint.take();
+    }
+    let mut keys: Vec<u32> = Vec::new();
+    {
+        let mut cur = &*root;
+        let mut pos = 0usize;
+        while pos < tokens.len() {
+            let first = tokens[pos];
+            let child = cur.children.get(&first)?;
+            let edge_len = child.edge.len();
+            if tokens.len() - pos < edge_len || tokens[pos..pos + edge_len] != child.edge[..] {
+                return None;
+            }
+            keys.push(first);
+            pos += edge_len;
+            cur = child;
+        }
+        cur.checkpoint?;
+    }
+    let mut ancestors: Vec<RadixNode> = Vec::with_capacity(keys.len().saturating_sub(1));
+    let mut cur = root.children.remove(&keys[0]).expect("verified root edge");
+    for &key in &keys[1..] {
+        let next = cur.children.remove(&key).expect("verified child edge");
+        ancestors.push(cur);
+        cur = next;
+    }
+    let removed = cur.checkpoint.take();
+    let mut child_opt = compact_or_prune_node(cur);
+    while let Some(mut parent) = ancestors.pop() {
+        if let Some(child) = child_opt {
+            parent.children.insert(child.edge[0], child);
+        }
+        child_opt = compact_or_prune_node(parent);
+    }
+    if let Some(child) = child_opt {
+        root.children.insert(keys[0], child);
+    }
+    removed
 }
 
 fn page_image_digests(tokens: &[u32], image_digests: &[[u8; 32]]) -> Vec<[u8; 32]> {
@@ -1503,5 +1539,34 @@ mod tests {
         assert_eq!(b.kv_limit(), 8_500_000);
         b.try_reserve(POOL_ENGRAM, 2_000_000).expect("engram");
         assert_eq!(b.kv_limit(), 6_500_000);
+    }
+
+    #[test]
+    fn radix_compacts_single_child_internal_nodes_and_handles_deep_splits() {
+        let mut root = RadixNode::default();
+        let long: Vec<u32> = vec![7; 4096];
+        insert_path(&mut root, &long).checkpoint = Some(1);
+        // Repeatedly split the long edge at every position and immediately remove the side branch.
+        for i in 1..4096 {
+            let mut branch = vec![7; i + 1];
+            branch[i] = 9;
+            insert_path(&mut root, &branch).checkpoint = Some(2 + i as u64);
+            assert_eq!(
+                remove_checkpoint_tokens(&mut root, &branch),
+                Some(2 + i as u64)
+            );
+        }
+        // After removing every side branch, the tree must compact back to 1 child edge of length 4096.
+        assert_eq!(root.children.len(), 1);
+        let child = root.children.get(&7).expect("compacted child");
+        assert_eq!(
+            child.edge.len(),
+            4096,
+            "internal single-child nodes failed to compact"
+        );
+        assert!(child.children.is_empty());
+        assert_eq!(child.checkpoint, Some(1));
+        assert_eq!(remove_checkpoint_tokens(&mut root, &long), Some(1));
+        assert!(root.children.is_empty());
     }
 }
