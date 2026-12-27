@@ -381,10 +381,6 @@ fn parse_session_request(
     }))
 }
 
-fn model_key(model: &str) -> u64 {
-    crate::ffi::model_scope_id(model)
-}
-
 fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -538,7 +534,6 @@ fn map_scheduler_error(error: SchedulerError) -> ApiError {
         SchedulerError::ContextExceeded => {
             ApiError::bad_request("prompt plus reserved output exceeds the context window")
         }
-        SchedulerError::FabricBusy => ApiError::unavailable("GPU decode is using the fabric"),
         SchedulerError::Budget(_) => ApiError::unavailable("memory budget exhausted"),
         SchedulerError::Backend(BackendError::Unavailable) => {
             ApiError::unavailable("model backend is not available")
@@ -1076,7 +1071,7 @@ async fn chat_completions(
         ));
     }
     let prompt_tokens = prompt_len as u64;
-    let model_id = model_key(&request.model);
+    let model_id = crate::ffi::model_scope_id(&request.model);
     let tok_hash = state.tokenizer.hash();
     let divergence = {
         let mut cache = state

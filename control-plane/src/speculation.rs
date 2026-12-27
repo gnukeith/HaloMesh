@@ -1,12 +1,11 @@
-//! Per-user bounded L3-friendly suffix/PLD speculation and the EcoSpec-Halo
-//! warm-expert tree scorer.
+//! Per-user bounded L3-friendly suffix/PLD speculation.
 //!
 //! Every store is strictly scoped by `(user_id, model_id, tokenizer_hash)`,
 //! bounded in token and posting capacity, and only ever indexes committed
 //! tokens. Anchor postings expire as the ring wraps so the map cannot grow
 //! without bound; each insert touches only the fixed 8-token tail.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 pub const DEFAULT_CAPACITY_TOKENS: usize = 65_536;
 pub const DEFAULT_MAX_SPEC: usize = 32;
@@ -202,7 +201,6 @@ pub struct SpeculationPlan {
 pub struct SuffixSpeculator {
     config: SpecConfig,
     stores: HashMap<SpecScope, ScopeStore>,
-    warm_experts: HashMap<SpecScope, HashSet<u16>>,
 }
 
 impl SuffixSpeculator {
@@ -210,7 +208,6 @@ impl SuffixSpeculator {
         Self {
             config,
             stores: HashMap::new(),
-            warm_experts: HashMap::new(),
         }
     }
 
@@ -229,7 +226,6 @@ impl SuffixSpeculator {
                 .map(|(k, _)| *k)
         {
             self.stores.remove(&evict);
-            self.warm_experts.remove(&evict);
         }
         let store = self.stores.entry(scope).or_default();
         for token in tokens {
@@ -254,18 +250,6 @@ impl SuffixSpeculator {
         })
     }
 
-    pub fn set_warm_experts(&mut self, scope: SpecScope, experts: HashSet<u16>) {
-        if experts.is_empty() {
-            self.warm_experts.remove(&scope);
-        } else {
-            self.warm_experts.insert(scope, experts);
-        }
-    }
-
-    pub fn warm_experts(&self, scope: &SpecScope) -> Option<&HashSet<u16>> {
-        self.warm_experts.get(scope)
-    }
-
     /// Query a read-only speculative round. Nothing is written until `commit`.
     pub fn begin_round(
         &mut self,
@@ -287,12 +271,10 @@ impl SuffixSpeculator {
         }
     }
 
-    /// Drop every suffix store and warm-expert table owned by `user_id`.
+    /// Drop every suffix store owned by `user_id`.
     pub fn purge_user(&mut self, user_id: u32) -> usize {
         let before = self.stores.len();
         self.stores.retain(|scope, _| scope.user_id != user_id);
-        self.warm_experts
-            .retain(|scope, _| scope.user_id != user_id);
         before.saturating_sub(self.stores.len())
     }
 
@@ -343,132 +325,5 @@ impl<'a> SpecRound<'a> {
 impl Drop for SpecRound<'_> {
     fn drop(&mut self) {
         let _ = self.finished;
-    }
-}
-
-/// Candidate node in a draft tree; `parent` indexes an earlier node or `None`
-/// for a root child. Nodes are processed in topological order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DraftNode {
-    pub token: u32,
-    pub parent: Option<usize>,
-    pub depth: u32,
-    pub survival_permille: u32,
-    pub experts: Vec<u16>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct EcoSpecConfig {
-    pub max_nodes: usize,
-    pub max_depth: u32,
-    pub min_survival_permille: u32,
-    /// Throughput target lambda in milli-tokens per millisecond.
-    pub lambda_milli: u64,
-    /// Marginal expert cost in milli-milliseconds per distinct expert.
-    pub c_expert_milli: u64,
-    /// Marginal row cost in milli-milliseconds.
-    pub c_row_milli: u64,
-    /// Predictor accuracy percentage (0..100).
-    pub predictor_acc_pct: u32,
-    /// Fallback average new experts per node when predictor accuracy is low.
-    pub fallback_new_experts: u64,
-}
-
-impl Default for EcoSpecConfig {
-    fn default() -> Self {
-        Self {
-            max_nodes: 16,
-            max_depth: 32,
-            min_survival_permille: 250,
-            lambda_milli: 20,
-            c_expert_milli: 1_029,
-            c_row_milli: 350,
-            predictor_acc_pct: 80,
-            fallback_new_experts: 3,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScoredTree {
-    pub selected_indices: Vec<usize>,
-    pub draft_tokens: Vec<u32>,
-    pub estimated_survival: u64,
-    pub warm_union: HashSet<u16>,
-}
-
-fn calibrated_new_experts(new_count: usize, total: usize, config: &EcoSpecConfig) -> u64 {
-    let acc = u64::from(config.predictor_acc_pct.min(100));
-    let observed = new_count as u64;
-    let fallback = config.fallback_new_experts.min(total as u64);
-    (observed * acc + fallback * (100 - acc)) / 100
-}
-
-/// EcoSpec-Halo greedy connected-subtree selection under a Dinkelbach
-/// throughput-improvement test. Draft-time only; target verification stays
-/// exact and lossless.
-///
-/// Invalid nodes fail closed: survival above 1000, depth outside
-/// `1..=max_depth`, or a non-topological/inconsistent parent are skipped.
-/// Expert lists are deduplicated before pricing.
-pub fn eco_spec_select(
-    nodes: &[DraftNode],
-    warm_experts: &HashSet<u16>,
-    config: &EcoSpecConfig,
-) -> ScoredTree {
-    let mut selected = vec![false; nodes.len()];
-    let mut selected_indices = Vec::new();
-    let mut draft_tokens = Vec::new();
-    let mut estimated_survival = 0u64;
-    let mut warm_union = warm_experts.clone();
-    for (index, node) in nodes.iter().enumerate() {
-        if selected_indices.len() >= config.max_nodes {
-            break;
-        }
-        if node.depth == 0 || node.depth > config.max_depth {
-            continue;
-        }
-        if node.survival_permille > 1000 || node.survival_permille < config.min_survival_permille {
-            continue;
-        }
-        let topology_ok = match node.parent {
-            Some(parent) => {
-                parent < index
-                    && selected.get(parent).copied().unwrap_or(false)
-                    && node.depth == nodes[parent].depth.saturating_add(1)
-            }
-            None => node.depth == 1,
-        };
-        if !topology_ok {
-            continue;
-        }
-        let distinct: HashSet<u16> = node.experts.iter().copied().collect();
-        let new_count = distinct
-            .iter()
-            .filter(|expert| !warm_union.contains(expert))
-            .count();
-        let calibrated = calibrated_new_experts(new_count, distinct.len(), config);
-        let cost_milli = config
-            .c_expert_milli
-            .saturating_mul(calibrated)
-            .saturating_add(config.c_row_milli);
-        let gain_scaled = u128::from(node.survival_permille) * 1000;
-        let cost_scaled = u128::from(config.lambda_milli) * u128::from(cost_milli);
-        if gain_scaled <= cost_scaled {
-            continue;
-        }
-        selected[index] = true;
-        selected_indices.push(index);
-        draft_tokens.push(node.token);
-        estimated_survival = estimated_survival.saturating_add(u64::from(node.survival_permille));
-        for expert in distinct {
-            warm_union.insert(expert);
-        }
-    }
-    ScoredTree {
-        selected_indices,
-        draft_tokens,
-        estimated_survival,
-        warm_union,
     }
 }

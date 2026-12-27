@@ -4,7 +4,6 @@ use std::time::Duration;
 use halomesh_control_plane::prefix::{
     BudgetError, CHECKPOINT_BYTES, Claim, CoalesceKey, DIVERGENCE_SCOPE_CAP, MemoryBudget,
     PAGE_PAYLOAD_BYTES, PAGE_TOKENS, POOL_KV, PrefixCache, PrefixCoalescer, PrefixError,
-    WARM_TOOL_PIN_LIMIT,
 };
 
 const TOK: [u8; 32] = [7; 32];
@@ -103,7 +102,7 @@ fn boundary_checkpoints_match_any_token_boundary_and_share_pages() {
 }
 
 #[test]
-fn refcount_lru_and_warm_tool_pin_cap() {
+fn refcount_protects_live_checkpoint_from_lru_eviction() {
     let mut cache = cache_with(64 * 1024 * 1024);
     let cp1 = cache
         .insert_checkpoint(21, 5, TOK, vec![1, 2, 3])
@@ -118,27 +117,9 @@ fn refcount_lru_and_warm_tool_pin_cap() {
     assert_eq!(hit.checkpoint_id, cp1);
     let evicted = cache.evict_lru_for(21).expect("evict").expect("something");
     assert_eq!(evicted, cp2);
-    assert!(cache.release_checkpoint(21, cp1).expect("release"));
-    assert_eq!(cache.pin_warm(21, cp1).expect("warm"), cp1);
     assert_eq!(cache.evict_lru_for(21).expect("evict"), None);
-    assert!(cache.release_warm(21, cp1).expect("unwarm"));
+    assert!(cache.release_checkpoint(21, cp1).expect("release"));
     assert_eq!(cache.evict_lru_for(21).expect("evict"), Some(cp1));
-
-    // Warm tool pin cap: pinning a 33rd sequence drops the oldest pin.
-    let mut big = cache_with(300 * 1024 * 1024);
-    let mut ids = Vec::new();
-    for token in 0..=WARM_TOOL_PIN_LIMIT {
-        ids.push(
-            big.insert_checkpoint(22, 5, TOK, vec![token as u32])
-                .expect("insert"),
-        );
-    }
-    for id in &ids {
-        big.pin_warm(22, *id).expect("pin warm");
-    }
-    assert_eq!(big.checkpoint_refcount(ids[0]), Some(0));
-    assert_eq!(big.checkpoint_refcount(ids[1]), Some(1));
-    assert_eq!(big.evict_lru_for(22).expect("evict"), Some(ids[0]));
 }
 
 #[test]
@@ -345,7 +326,7 @@ fn purge_reclaims_live_checkpoint_on_final_release() {
 #[test]
 fn pending_purge_fence_denies_acquire_until_last_lease_releases() {
     let mut cache = cache_with(64 * 1024 * 1024);
-    let cp = cache
+    let _cp = cache
         .insert_checkpoint(52, 1, TOK, vec![1, 2, 3])
         .expect("insert");
     let hit = cache
@@ -355,10 +336,6 @@ fn pending_purge_fence_denies_acquire_until_last_lease_releases() {
     assert_eq!(cache.purge_user(52).expect("purge"), 0);
     assert!(cache.is_purge_pending(52));
     assert!(!cache.contains_complete(52, 1, TOK, &[1, 2, 3]));
-    assert!(matches!(
-        cache.pin_warm(52, cp),
-        Err(PrefixError::AccessDenied)
-    ));
     assert!(matches!(
         cache.insert_checkpoint(52, 1, TOK, vec![4]),
         Err(PrefixError::AccessDenied)

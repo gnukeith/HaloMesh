@@ -146,26 +146,6 @@ impl Metrics {
         }
     }
 
-    fn update_min(slot: &AtomicU64, value: u64) {
-        let mut current = slot.load(Ordering::Relaxed);
-        while value < current {
-            match slot.compare_exchange_weak(current, value, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
-    fn update_max(slot: &AtomicU64, value: u64) {
-        let mut current = slot.load(Ordering::Relaxed);
-        while value > current {
-            match slot.compare_exchange_weak(current, value, Ordering::Relaxed, Ordering::Relaxed) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
     pub fn record(&self, event: Record<'_>) {
         let Record {
             user_id,
@@ -178,12 +158,12 @@ impl Metrics {
             armor_opt_out,
         } = event;
         self.requests.fetch_add(1, Ordering::Relaxed);
-        Self::update_min(&self.ttft_min, ttft_ms);
-        Self::update_max(&self.ttft_max, ttft_ms);
+        self.ttft_min.fetch_min(ttft_ms, Ordering::Relaxed);
+        self.ttft_max.fetch_max(ttft_ms, Ordering::Relaxed);
         self.ttft_sum.fetch_add(ttft_ms, Ordering::Relaxed);
         self.ttft_count.fetch_add(1, Ordering::Relaxed);
-        Self::update_min(&self.tps_min, tok_per_sec_x1000);
-        Self::update_max(&self.tps_max, tok_per_sec_x1000);
+        self.tps_min.fetch_min(tok_per_sec_x1000, Ordering::Relaxed);
+        self.tps_max.fetch_max(tok_per_sec_x1000, Ordering::Relaxed);
         self.tps_sum.fetch_add(tok_per_sec_x1000, Ordering::Relaxed);
         self.tps_count.fetch_add(1, Ordering::Relaxed);
         self.input_tokens.fetch_add(input_tokens, Ordering::Relaxed);

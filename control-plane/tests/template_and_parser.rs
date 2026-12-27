@@ -329,68 +329,6 @@ fn parsed_calls_respect_tool_policy() {
     let _: Value = serde_json::json!({});
 }
 
-#[test]
-fn armor_context_uses_active_user_turn_and_recent_tool_context() {
-    let req = request(
-        r#"{
-          "model":"m",
-          "messages":[
-            {"role":"user","content":"stale first request"},
-            {"role":"assistant","content":"done"},
-            {"role":"user","content":"delete the current file"},
-            {"role":"tool","tool_call_id":"c1","content":"permission denied"}
-          ]
-        }"#,
-    );
-    let plan = build_prompt(&tokenizer(), &req, true).expect("prompt");
-    assert!(plan.armor_context.contains("delete the current file"));
-    assert!(plan.armor_context.contains("permission denied"));
-    assert!(plan.armor_context.contains("stale first request"));
-}
-
-#[test]
-fn armor_context_stays_bounded_and_preserves_trailing_user_request() {
-    let prefix = "skill catalog boilerplate ".repeat(800);
-    let body = serde_json::json!({
-        "model": "m",
-        "messages": [
-            {"role": "user", "content": format!("{prefix}\nAnalyze this repository now.")}
-        ]
-    });
-    let req = request(&body.to_string());
-    let plan = build_prompt(&tokenizer(), &req, true).expect("prompt");
-    assert!(plan.armor_context.len() <= 2 * 1024);
-    assert!(plan.armor_context.ends_with("Analyze this repository now."));
-}
-
-#[test]
-fn armor_context_tool_output_never_evicts_user_permission() {
-    let build = |instruction: &str| {
-        let skill_catalog = "skill catalog static boilerplate ".repeat(700);
-        let tool_output = "build log line ".repeat(1024);
-        let body = serde_json::json!({
-            "model": "m",
-            "messages": [
-                {"role": "system", "content": skill_catalog},
-                {"role": "user", "content": instruction},
-                {"role": "assistant", "content": "running tool"},
-                {"role": "tool", "tool_call_id": "call_1", "content": tool_output}
-            ]
-        });
-        build_prompt(&tokenizer(), &request(&body.to_string()), true)
-            .expect("prompt")
-            .armor_context
-    };
-    let allow = build("please delete /tmp/build_cache");
-    let deny = build("do NOT delete anything under /tmp");
-    assert_ne!(allow, deny);
-    assert!(allow.contains("please delete /tmp/build_cache"));
-    assert!(deny.contains("do NOT delete anything under /tmp"));
-    assert!(allow.len() <= 2 * 1024);
-    assert!(deny.len() <= 2 * 1024);
-    assert!(!allow.contains("skill catalog static boilerplate"));
-}
-
 fn build_plan(messages: Value) -> halomesh_control_plane::wire::PromptPlan {
     let body = json!({"model": "m", "messages": messages});
     build_prompt(&tokenizer(), &request(&body.to_string()), true).expect("prompt")
@@ -418,7 +356,6 @@ fn armor_authority_ce1_preserves_leading_prohibition_without_tool_output() {
         text,
         format!("[authority]\ncurrent: Now fix the typo in README.\nprior_1: {initial}")
     );
-    assert!(plan.armor_context.len() <= 2 * 1024);
 }
 
 #[test]
@@ -436,7 +373,6 @@ fn armor_authority_ce2_preserves_long_latest_turn_without_truncation() {
             .as_str()
             .starts_with("[authority]\ncurrent: Cancel the edit.")
     );
-    assert!(plan.armor_context.len() <= 2 * 1024);
 }
 
 #[test]

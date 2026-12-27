@@ -165,25 +165,6 @@ impl IncrementalDetokenizer {
         }
     }
 
-    /// Push multiple token ids in one decode step and return newly completed text.
-    pub fn push_tokens(&mut self, token_ids: &[u32]) -> String {
-        if token_ids.is_empty() {
-            return String::new();
-        }
-        self.all_ids.extend_from_slice(token_ids);
-        match self.stream.step(token_ids) {
-            Ok(Some(text)) => {
-                self.emitted_len += text.len();
-                text
-            }
-            Ok(None) => String::new(),
-            Err(err) => {
-                self.error = Some(err.to_string());
-                String::new()
-            }
-        }
-    }
-
     /// Flush any incomplete trailing bytes the same way full decode would
     /// (lossy U+FFFD replacement). Call only when the stream is finished.
     pub fn finish(&mut self) -> String {

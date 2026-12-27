@@ -73,7 +73,6 @@ pub enum SchedulerError {
     KeyRevoked,
     Capacity,
     ContextExceeded,
-    FabricBusy,
     Budget(BudgetError),
     Backend(BackendError),
     Invalid,
@@ -88,7 +87,6 @@ impl fmt::Display for SchedulerError {
                 f,
                 "prompt plus reserved output exceeds the configured context window"
             ),
-            Self::FabricBusy => write!(f, "fabric gate busy with FABRIC_BURST"),
             Self::Budget(err) => write!(f, "memory budget rejected batch: {err:?}"),
             Self::Backend(err) => write!(f, "backend error: {err:?}"),
             Self::Invalid => write!(f, "invalid scheduler request"),
@@ -364,10 +362,6 @@ impl DrrPlanner {
             lead_cap,
             cursor: 0,
         }
-    }
-
-    pub fn quantum(&self) -> u32 {
-        self.quantum
     }
 
     pub fn lead_cap(&self) -> u32 {

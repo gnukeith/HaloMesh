@@ -653,15 +653,9 @@ impl TokenRing {
         })
     }
 
-    pub fn has_text_storage(&self) -> bool {
-        self.texts.is_some()
-    }
-
     fn push_raw(&self, slot: TokenSlot, text: Option<&str>) -> bool {
         let text_bytes = text.unwrap_or("").as_bytes();
-        if text_bytes.len() > TOKEN_TEXT_CAP
-            || (self.texts.is_some() && text_bytes.len() > TOKEN_TEXT_CAP)
-        {
+        if text_bytes.len() > TOKEN_TEXT_CAP {
             self.overflow.store(true, Ordering::Release);
             return false;
         }
@@ -715,27 +709,6 @@ impl TokenRing {
             self.wake_step();
         }
         ok
-    }
-
-    pub fn push_slot_with_text(&self, slot: TokenSlot, text: &str) -> bool {
-        let ok = self.push_raw(slot, Some(text));
-        if ok {
-            self.wake_step();
-        }
-        ok
-    }
-
-    /// Push multiple slots and coalesce into one wake at the end of the batch.
-    pub fn push_batch(&self, slots: &[TokenSlot]) -> bool {
-        let mut all_ok = true;
-        for slot in slots {
-            if !self.push_raw(*slot, None) {
-                all_ok = false;
-                break;
-            }
-        }
-        self.wake_step();
-        all_ok
     }
 
     /// Drain available slots in order into `out`. Returns the number drained.
@@ -4908,10 +4881,6 @@ impl MockBackend {
 
     pub fn call_count(&self) -> usize {
         self.calls.lock().map(|guard| guard.len()).unwrap_or(0)
-    }
-
-    pub fn last_call(&self) -> Option<BatchRequest> {
-        self.calls.lock().ok()?.last().cloned()
     }
 }
 

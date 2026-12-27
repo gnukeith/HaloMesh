@@ -27,20 +27,10 @@ const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 const MAX_DSML_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-// Bounded display snippets; complete trusted authority is kept separately so
-// tool output can never evict or authorize a call.
-const MAX_ARMOR_CONTEXT_BYTES: usize = 1536;
 /// Complete trusted user authority (ordered current + prior turns, zero
 /// untrusted tool text). Never silently truncated; larger history fails
 /// closed with `ArmorAuthorityError::OverTokenBudget`.
 pub const MAX_ARMOR_AUTHORITY_BYTES: usize = 8 * 1024;
-/// Protected budget for the user's latest instruction. Tool output and static
-/// system/skill catalogs can never evict or truncate it.
-const MAX_ARMOR_INSTRUCTION_BYTES: usize = 768;
-const MAX_ARMOR_PRIOR_USER_BYTES: usize = 160;
-const MAX_ARMOR_TOOL_RESULTS: usize = 3;
-const MAX_ARMOR_TOOL_SNIPPET_BYTES: usize = 160;
-const MAX_ARMOR_TOOL_SECTION_BYTES: usize = 320;
 
 /// Fail-closed Tool Armor authority errors decided before any FabricGate or
 /// model work.
@@ -192,8 +182,6 @@ pub struct PromptPlan {
     pub tokens: Vec<u32>,
     pub canonical: String,
     pub user_prompt: String,
-    /// Bounded display snippets, never sent to d1-2B as authorization.
-    pub armor_context: String,
     /// Complete ordered user authority for d1-2B, or a fail-closed error.
     pub armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
     pub image_hashes: Vec<[u8; 32]>,
@@ -726,199 +714,6 @@ fn message_reasoning(message: &ChatMessage) -> Option<String> {
         .or_else(|| message.reasoning_text.clone())
 }
 
-fn armor_keep_tail(text: &str, cap: usize) -> String {
-    if text.len() <= cap {
-        return text.to_owned();
-    }
-    let mut begin = text.len() - cap;
-    while begin < text.len() && !text.is_char_boundary(begin) {
-        begin += 1;
-    }
-    text[begin..].to_owned()
-}
-
-fn armor_keep_head(text: &str, cap: usize) -> String {
-    if text.len() <= cap {
-        return text.to_owned();
-    }
-    let mut end = cap;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
-fn armor_block_text(block: &Value) -> Option<String> {
-    match block.get("type").and_then(Value::as_str) {
-        Some("text") => block
-            .get("text")
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty())
-            .map(str::to_owned),
-        Some("image") | Some("image_url") => Some(IMG.to_owned()),
-        _ => None,
-    }
-}
-
-fn armor_user_text(message: &ChatMessage) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(Value::String(text)) = &message.content
-        && !text.trim().is_empty()
-    {
-        parts.push(text.clone());
-    }
-    if let Some(Value::Array(blocks)) = &message.content {
-        for block in blocks {
-            if let Some(text) = armor_block_text(block) {
-                parts.push(text);
-            }
-        }
-    }
-    if let Some(blocks) = &message.content_blocks {
-        for block in blocks {
-            if let Some(text) = armor_block_text(block) {
-                parts.push(text);
-            }
-        }
-    }
-    parts.join("\n")
-}
-
-fn armor_tool_value_text(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|block| match block.get("type").and_then(Value::as_str) {
-                Some("text") => block.get("text").and_then(Value::as_str),
-                Some("image") | Some("image_url") => Some(IMG),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
-fn armor_tool_texts(message: &ChatMessage) -> Vec<String> {
-    let mut out = Vec::new();
-    if message.role == "tool" {
-        let rendered = match (&message.content_blocks, &message.content) {
-            (Some(blocks), None) => Value::Array(blocks.clone()),
-            (Some(blocks), Some(content)) if !content.is_string() => Value::Array(blocks.clone()),
-            (_, Some(content)) => content.clone(),
-            _ => Value::String(String::new()),
-        };
-        let text = armor_tool_value_text(&rendered);
-        if !text.trim().is_empty() {
-            out.push(text);
-        }
-    }
-    if let Some(blocks) = &message.content_blocks {
-        for block in blocks {
-            if block.get("type").and_then(Value::as_str) == Some("tool_result")
-                && let Some(content) = block.get("content")
-            {
-                let text = armor_tool_value_text(content);
-                if !text.trim().is_empty() {
-                    out.push(text);
-                }
-            }
-        }
-    }
-    if let Some(Value::Array(blocks)) = &message.content {
-        for block in blocks {
-            if block.get("type").and_then(Value::as_str) == Some("tool_result")
-                && let Some(content) = block.get("content")
-            {
-                let text = armor_tool_value_text(content);
-                if !text.trim().is_empty() {
-                    out.push(text);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Build the bounded, non-PII Tool Armor context for d1-2B.
-///
-/// Protected order: latest user instruction, then the initial user task (if
-/// different), then a recent prior user turn if short, and only then a small
-/// tool-output summary in whatever bytes remain. System/skill catalogs are
-/// stripped; bulky tool results can never evict a user instruction.
-fn build_armor_context(messages: &[ChatMessage]) -> String {
-    let user_turns: Vec<String> = messages
-        .iter()
-        .filter(|message| message.role == "user")
-        .map(armor_user_text)
-        .filter(|text| !text.trim().is_empty())
-        .collect();
-    let latest = user_turns.last();
-    let initial = user_turns.first().filter(|text| Some(*text) != latest);
-    let previous = if user_turns.len() >= 2 {
-        user_turns
-            .get(user_turns.len() - 2)
-            .filter(|text| Some(*text) != latest && Some(*text) != initial)
-    } else {
-        None
-    };
-
-    let mut out = String::new();
-    if let Some(latest) = latest {
-        out.push_str(&armor_keep_tail(latest.trim(), MAX_ARMOR_INSTRUCTION_BYTES));
-    }
-    if let Some(initial) = initial {
-        out.push_str("\n\nInitial task:\n");
-        out.push_str(&armor_keep_tail(initial.trim(), MAX_ARMOR_PRIOR_USER_BYTES));
-    }
-    if let Some(previous) = previous
-        && previous.len() <= MAX_ARMOR_PRIOR_USER_BYTES
-    {
-        out.push_str("\n\nPrior user turn:\n");
-        out.push_str(previous.trim());
-    }
-
-    let mut tools: Vec<String> = Vec::new();
-    for message in messages {
-        tools.extend(armor_tool_texts(message));
-    }
-    if !tools.is_empty() {
-        let header = "Recent tool output:\n";
-        let remaining = MAX_ARMOR_CONTEXT_BYTES.saturating_sub(out.len() + header.len());
-        let budget = remaining.min(MAX_ARMOR_TOOL_SECTION_BYTES);
-        if budget > 0 {
-            out.push_str("\n\n");
-            out.push_str(header);
-            let start = tools.len().saturating_sub(MAX_ARMOR_TOOL_RESULTS);
-            let mut used = 0usize;
-            for (index, tool) in tools[start..].iter().enumerate() {
-                let snippet = armor_keep_head(tool.trim(), MAX_ARMOR_TOOL_SNIPPET_BYTES);
-                let separator = usize::from(index > 0);
-                if used + separator + snippet.len() > budget {
-                    break;
-                }
-                if index > 0 {
-                    out.push('\n');
-                    used += 1;
-                }
-                out.push_str(&snippet);
-                used += snippet.len();
-            }
-        }
-    }
-    if out.len() > MAX_ARMOR_CONTEXT_BYTES {
-        out.truncate(
-            (0..=MAX_ARMOR_CONTEXT_BYTES)
-                .rev()
-                .find(|&end| out.is_char_boundary(end))
-                .unwrap_or(0),
-        );
-    }
-    out
-}
-
 fn is_blank_or_invisible_armor_text(text: &str) -> bool {
     text.chars().all(|c| {
         c.is_whitespace()
@@ -1132,7 +927,6 @@ pub fn build_prompt(
             }
         }
     }
-    let armor_context = build_armor_context(&request.messages);
     let armor_authority = build_armor_authority(&request.messages);
 
     // 1. Merge consecutive user turns and tool results (template preprocessing).
@@ -1599,7 +1393,6 @@ pub fn build_prompt(
         tokens,
         canonical: prompt,
         user_prompt,
-        armor_context,
         armor_authority,
         image_hashes,
         images,
@@ -1612,24 +1405,12 @@ pub fn build_prompt(
     })
 }
 
-fn calls_open() -> String {
-    format!("<{DSML} calls>")
-}
-fn calls_close() -> String {
-    format!("</{DSML} calls>")
-}
-fn invoke_open() -> String {
-    format!("<{DSML} invoke name=\"")
-}
-fn invoke_close() -> String {
-    format!("</{DSML} invoke>")
-}
-fn param_open() -> String {
-    format!("<{DSML} parameter name=\"")
-}
-fn param_close() -> String {
-    format!("</{DSML} parameter>")
-}
+const CALLS_OPEN: &str = "<｜DSML｜ calls>";
+const CALLS_CLOSE: &str = "</｜DSML｜ calls>";
+const INVOKE_OPEN: &str = "<｜DSML｜ invoke name=\"";
+const INVOKE_CLOSE: &str = "</｜DSML｜ invoke>";
+const PARAM_OPEN: &str = "<｜DSML｜ parameter name=\"";
+const PARAM_CLOSE: &str = "</｜DSML｜ parameter>";
 
 /// Length in bytes of the longest suffix of `buf` that is a prefix of `marker`.
 fn longest_suffix_prefix(buf: &str, marker: &str) -> usize {
@@ -1847,8 +1628,7 @@ impl OutputParser {
                     return Ok(());
                 }
                 Mode::Content => {
-                    let marker = calls_open();
-                    if let Some(pos) = self.buf.find(&marker) {
+                    if let Some(pos) = self.buf.find(CALLS_OPEN) {
                         let mut text = self.buf[..pos].to_owned();
                         if text.ends_with("\n\n") {
                             text.truncate(text.len() - 2);
@@ -1856,7 +1636,7 @@ impl OutputParser {
                         if !text.is_empty() {
                             self.emit(OutputEvent::Content(text));
                         }
-                        self.buf.drain(..pos + marker.len());
+                        self.buf.drain(..pos + CALLS_OPEN.len());
                         self.mode = Mode::CallsWaiting;
                         continue;
                     }
@@ -1867,7 +1647,7 @@ impl OutputParser {
                         }
                         return Ok(());
                     }
-                    let keep = longest_suffix_prefix(&self.buf, &marker);
+                    let keep = longest_suffix_prefix(&self.buf, CALLS_OPEN);
                     let mut safe = self.buf.len().saturating_sub(keep);
                     // Hold only the two template separator newlines across fragments.
                     let mut held = 0usize;
@@ -1884,13 +1664,11 @@ impl OutputParser {
                 }
                 Mode::CallsWaiting => {
                     self.check_dsml_limit()?;
-                    let close = calls_close();
-                    let open = invoke_open();
-                    let close_pos = self.buf.find(&close);
-                    let open_pos = self.buf.find(&open);
+                    let close_pos = self.buf.find(CALLS_CLOSE);
+                    let open_pos = self.buf.find(INVOKE_OPEN);
                     match (open_pos, close_pos) {
                         (Some(o), c) if c.is_none_or(|c| o < c) => {
-                            let after = o + open.len();
+                            let after = o + INVOKE_OPEN.len();
                             let Some(rel_end) = self.buf[after..].find('>') else {
                                 if eof {
                                     return Err("unterminated DSML invoke header".to_owned());
@@ -1926,7 +1704,7 @@ impl OutputParser {
                             continue;
                         }
                         (_, Some(c)) => {
-                            self.buf.drain(..c + close.len());
+                            self.buf.drain(..c + CALLS_CLOSE.len());
                             self.emit(OutputEvent::ToolCallsReady);
                             self.mode = Mode::Content;
                             continue;
@@ -1941,21 +1719,18 @@ impl OutputParser {
                 }
                 Mode::Invoke => {
                     self.check_dsml_limit()?;
-                    let close = calls_close();
-                    let invoke = invoke_close();
-                    let popen = param_open();
-                    let ci = self.buf.find(&invoke);
-                    let cp = self.buf.find(&popen);
-                    let cc = self.buf.find(&close);
+                    let ci = self.buf.find(INVOKE_CLOSE);
+                    let cp = self.buf.find(PARAM_OPEN);
+                    let cc = self.buf.find(CALLS_CLOSE);
                     match (cp, ci, cc) {
                         (Some(p), i, _) if i.is_none_or(|i| p < i) => {
-                            self.buf.drain(..p + popen.len());
+                            self.buf.drain(..p + PARAM_OPEN.len());
                             self.mode = Mode::ParamHeader;
                             self.parse_param_header(false)?;
                             continue;
                         }
                         (_, Some(i), _) => {
-                            self.buf.drain(..i + invoke.len());
+                            self.buf.drain(..i + INVOKE_CLOSE.len());
                             let index = (self.tool_calls.len().saturating_sub(1)) as u32;
                             let closing = if self.first_param {
                                 self.args_buf.push_str("{}");
@@ -1976,7 +1751,7 @@ impl OutputParser {
                             continue;
                         }
                         (None, None, Some(c)) => {
-                            self.buf.drain(..c + close.len());
+                            self.buf.drain(..c + CALLS_CLOSE.len());
                             return Err("DSML calls closed inside invoke".to_owned());
                         }
                         _ => {
@@ -1996,10 +1771,9 @@ impl OutputParser {
                 }
                 Mode::ParamValue => {
                     self.check_dsml_limit()?;
-                    let close = param_close();
-                    if let Some(pos) = self.buf.find(&close) {
+                    if let Some(pos) = self.buf.find(PARAM_CLOSE) {
                         self.param_buf.push_str(&self.buf[..pos]);
-                        self.buf.drain(..pos + close.len());
+                        self.buf.drain(..pos + PARAM_CLOSE.len());
                         self.check_dsml_limit()?;
                         let raw = std::mem::take(&mut self.param_buf);
                         let value = if self.current_param_string {
@@ -2032,7 +1806,7 @@ impl OutputParser {
                         return Err("unterminated DSML parameter".to_owned());
                     }
                     // UTF-8-safe delimiter holdback (never split a code point).
-                    let keep = longest_suffix_prefix(&self.buf, &close);
+                    let keep = longest_suffix_prefix(&self.buf, PARAM_CLOSE);
                     let drain = self.buf.len().saturating_sub(keep);
                     if drain > 0 {
                         let chunk = self.buf[..drain].to_owned();
@@ -2543,7 +2317,7 @@ mod tests {
     #[test]
     fn dsml_parser_rejects_eof_mid_invoke_header() {
         let mut parser = OutputParser::new(false);
-        let input = format!("{}\n{}write", calls_open(), invoke_open());
+        let input = format!("{CALLS_OPEN}\n{INVOKE_OPEN}write");
         parser.push(&input).expect("push");
         assert!(
             parser.finish().is_err(),

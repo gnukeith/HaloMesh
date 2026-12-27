@@ -1,12 +1,11 @@
 //! Per-user Radix Prefix Tree with exact token-boundary checkpoints, per-user
-//! soft KV quotas, warm tool-lease pinning, LRU eviction, and same-user
-//! single-flight prefix coalescing.
+//! soft KV quotas, LRU eviction, and same-user single-flight prefix coalescing.
 //!
 //! Every access and eviction decision goes through `halomesh_core` scalar
 //! guards (`page_access_allowed`, `cache_entry_admit`, `kv_quota_admit`,
 //! `kv_evict_allowed`, and the verified budget guards).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,7 +25,6 @@ pub const ACTIVE_WINDOW_RING_BYTES: u64 = RING_STATE_BYTES + RING_ALIGNMENT_BYTE
 pub const COMPRESSOR_STATE_BYTES: u64 = 24_576;
 /// Exact recurrent-state checkpoint at any token boundary (~2.60 MiB).
 pub const CHECKPOINT_BYTES: u64 = ACTIVE_WINDOW_RING_BYTES + COMPRESSOR_STATE_BYTES;
-pub const WARM_TOOL_PIN_LIMIT: usize = 32;
 pub const POOL_KV: u32 = 0;
 pub const POOL_ENGRAM: u32 = 1;
 pub const IMAGE_TOKEN_ID: u32 = 129_264;
@@ -568,7 +566,6 @@ pub struct PrefixCache {
     checkpoints: HashMap<u64, Checkpoint>,
     trees: HashMap<TreeKey, RadixNode>,
     user_kv_used: HashMap<u32, u64>,
-    warm_pins: HashMap<u32, VecDeque<u64>>,
     pending_purge: HashSet<u32>,
     divergence: PrefixDivergenceTracker,
     next_page_slot: u32,
@@ -594,7 +591,6 @@ impl PrefixCache {
             checkpoints: HashMap::new(),
             trees: HashMap::new(),
             user_kv_used: HashMap::new(),
-            warm_pins: HashMap::new(),
             pending_purge: HashSet::new(),
             divergence: PrefixDivergenceTracker::default(),
             next_page_slot: 1,
@@ -991,71 +987,6 @@ impl PrefixCache {
         Ok(true)
     }
 
-    /// Pin a user's hot checkpoint across short tool round-trips (max 32 per user).
-    pub fn pin_warm(&mut self, requester: u32, checkpoint_id: u64) -> Result<u64, PrefixError> {
-        if self.is_purge_pending(requester) {
-            return Err(PrefixError::AccessDenied);
-        }
-        let Some(cp) = self.checkpoints.get(&checkpoint_id) else {
-            return Err(PrefixError::PageNotFound);
-        };
-        if cp.owner != requester {
-            return Err(PrefixError::AccessDenied);
-        }
-        let (already_pinned, popped) = {
-            let pins = self.warm_pins.entry(requester).or_default();
-            if let Some(pos) = pins.iter().position(|id| *id == checkpoint_id) {
-                pins.remove(pos);
-                (true, None)
-            } else if pins.len() >= WARM_TOOL_PIN_LIMIT {
-                (false, pins.pop_front())
-            } else {
-                (false, None)
-            }
-        };
-        if let Some(old) = popped
-            && let Some(old_cp) = self.checkpoints.get_mut(&old)
-        {
-            old_cp.refcount = old_cp.refcount.saturating_sub(1);
-        }
-        let now = self.tick();
-        if let Some(cp) = self.checkpoints.get_mut(&checkpoint_id) {
-            if !already_pinned {
-                cp.refcount = cp.refcount.saturating_add(1);
-            }
-            cp.last_used = now;
-        }
-        self.warm_pins
-            .entry(requester)
-            .or_default()
-            .push_back(checkpoint_id);
-        Ok(checkpoint_id)
-    }
-
-    pub fn release_warm(
-        &mut self,
-        requester: u32,
-        checkpoint_id: u64,
-    ) -> Result<bool, PrefixError> {
-        let Some(pins) = self.warm_pins.get_mut(&requester) else {
-            return Ok(false);
-        };
-        let Some(pos) = pins.iter().position(|id| *id == checkpoint_id) else {
-            return Ok(false);
-        };
-        pins.remove(pos);
-        let owner = requester;
-        if let Some(cp) = self.checkpoints.get_mut(&checkpoint_id) {
-            cp.refcount = cp.refcount.saturating_sub(1);
-            let now_zero = cp.refcount == 0;
-            if now_zero && self.pending_purge.contains(&owner) {
-                self.reclaim_purged_owner(owner)?;
-            }
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     fn evict_checkpoint(&mut self, checkpoint_id: u64) -> Result<bool, PrefixError> {
         let Some(cp) = self.checkpoints.get(&checkpoint_id).cloned() else {
             return Ok(false);
@@ -1112,31 +1043,11 @@ impl PrefixCache {
                 .filter(|cp| {
                     let same_user = cp.owner == requester;
                     let victim_over_quota = self.user_used(cp.owner) > self.user_quota;
-                    let victim_pinned = self
-                        .warm_pins
-                        .get(&cp.owner)
-                        .is_some_and(|pins| pins.contains(&cp.id));
-                    halomesh_core::kv_evict_allowed(same_user, victim_over_quota, victim_pinned)
+                    halomesh_core::kv_evict_allowed(same_user, victim_over_quota, false)
                 })
                 .min_by_key(|cp| (cp.last_used, cp.id))
                 .map(|cp| cp.id)
         });
-        let Some(id) = candidate else {
-            return Ok(None);
-        };
-        self.evict_checkpoint(id)?;
-        Ok(Some(id))
-    }
-
-    /// Global LRU eviction reserved for internal maintenance only.
-    #[allow(dead_code)]
-    fn evict_lru(&mut self) -> Result<Option<u64>, PrefixError> {
-        let candidate = self
-            .checkpoints
-            .values()
-            .filter(|cp| cp.refcount == 0)
-            .min_by_key(|cp| (cp.last_used, cp.id))
-            .map(|cp| cp.id);
         let Some(id) = candidate else {
             return Ok(None);
         };
@@ -1183,17 +1094,10 @@ impl PrefixCache {
         Ok(removed)
     }
 
-    /// Remove all unreferenced checkpoints, pages, and warm pins for `owner`.
+    /// Remove all unreferenced checkpoints and pages for `owner`.
     /// Checkpoints with live readers are reclaimed when their last lease drops.
     pub fn purge_user(&mut self, owner: u32) -> Result<usize, PrefixError> {
         self.divergence.purge_owner(owner);
-        if let Some(pins) = self.warm_pins.remove(&owner) {
-            for checkpoint_id in pins {
-                if let Some(cp) = self.checkpoints.get_mut(&checkpoint_id) {
-                    cp.refcount = cp.refcount.saturating_sub(1);
-                }
-            }
-        }
         self.pending_purge.insert(owner);
         self.reclaim_purged_owner(owner)
     }
@@ -1308,16 +1212,12 @@ struct CoalescerState {
     pending_purge: HashSet<u32>,
 }
 
-struct CoalescerInner {
-    state: Mutex<CoalescerState>,
-}
-
 pub struct PrefixCoalescer {
-    inner: Arc<CoalescerInner>,
+    state: Arc<Mutex<CoalescerState>>,
 }
 
 pub struct LeaderGuard {
-    inner: Arc<CoalescerInner>,
+    state: Arc<Mutex<CoalescerState>>,
     key: Option<CoalesceKey>,
     inflight: Arc<Inflight>,
 }
@@ -1325,7 +1225,7 @@ pub struct LeaderGuard {
 impl LeaderGuard {
     pub fn finish(mut self, success: bool) {
         if let Some(key) = self.key.take() {
-            if let Ok(mut state) = self.inner.state.lock() {
+            if let Ok(mut state) = self.state.lock() {
                 let is_current = state
                     .map
                     .get(&key)
@@ -1356,7 +1256,7 @@ impl LeaderGuard {
 impl Drop for LeaderGuard {
     fn drop(&mut self) {
         if let Some(key) = self.key.take() {
-            if let Ok(mut state) = self.inner.state.lock() {
+            if let Ok(mut state) = self.state.lock() {
                 let is_current = state
                     .map
                     .get(&key)
@@ -1423,19 +1323,17 @@ pub enum Claim {
 impl PrefixCoalescer {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(CoalescerInner {
-                state: Mutex::new(CoalescerState {
-                    map: HashMap::new(),
-                    pending_purge: HashSet::new(),
-                }),
-            }),
+            state: Arc::new(Mutex::new(CoalescerState {
+                map: HashMap::new(),
+                pending_purge: HashSet::new(),
+            })),
         }
     }
 
     /// Mirror the prefix cache's pending-purge fence on the coalescer so no
     /// new single-flight leader or waiter can be created while purge is open.
     pub fn set_pending_purge(&self, owner: u32, pending: bool) {
-        if let Ok(mut state) = self.inner.state.lock() {
+        if let Ok(mut state) = self.state.lock() {
             if pending {
                 state.pending_purge.insert(owner);
             } else {
@@ -1445,7 +1343,7 @@ impl PrefixCoalescer {
     }
 
     pub fn claim(&self, key: CoalesceKey) -> Claim {
-        let mut state = self.inner.state.lock().expect("coalescer lock");
+        let mut state = self.state.lock().expect("coalescer lock");
         if halomesh_core::purge_fence_blocks(state.pending_purge.contains(&key.owner), false) {
             return Claim::Denied;
         }
@@ -1462,14 +1360,14 @@ impl PrefixCoalescer {
         });
         state.map.insert(key, inflight.clone());
         Claim::Leader(LeaderGuard {
-            inner: self.inner.clone(),
+            state: self.state.clone(),
             key: Some(key),
             inflight,
         })
     }
 
     pub fn purge_user(&self, owner: u32) {
-        if let Ok(mut state) = self.inner.state.lock() {
+        if let Ok(mut state) = self.state.lock() {
             let keys: Vec<CoalesceKey> = state
                 .map
                 .keys()

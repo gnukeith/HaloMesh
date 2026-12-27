@@ -1,12 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use halomesh_control_plane::scheduler::{DrrPlanner, FabricGate, PendingUserWork, adaptive_k_star};
-use halomesh_control_plane::speculation::{
-    DraftNode, EcoSpecConfig, SpecConfig, SpecScope, SuffixSpeculator, eco_spec_select,
-};
+use halomesh_control_plane::speculation::{SpecConfig, SpecScope, SuffixSpeculator};
 
 fn scope(user_id: u32) -> SpecScope {
     SpecScope {
@@ -101,58 +99,6 @@ fn suffix_store_is_bounded() {
     let plan = spec.query(scope(3), &recent).expect("recent match");
     assert_eq!(plan.draft_tokens, (192..200).collect::<Vec<_>>());
     assert!(spec.store_count() <= 1);
-}
-
-#[test]
-fn eco_spec_prefers_warm_expert_branches_and_keeps_tree_connected() {
-    let config = EcoSpecConfig {
-        max_nodes: 8,
-        max_depth: 8,
-        min_survival_permille: 100,
-        lambda_milli: 14_000,
-        c_expert_milli: 10,
-        c_row_milli: 10,
-        predictor_acc_pct: 100,
-        fallback_new_experts: 3,
-    };
-    let warm: HashSet<u16> = (1..=6).collect();
-    let nodes = vec![
-        DraftNode {
-            token: 100,
-            parent: None,
-            depth: 1,
-            survival_permille: 900,
-            experts: (1..=6).collect(),
-        },
-        DraftNode {
-            token: 200,
-            parent: None,
-            depth: 1,
-            survival_permille: 900,
-            experts: (50..=55).collect(),
-        },
-        DraftNode {
-            token: 101,
-            parent: Some(0),
-            depth: 2,
-            survival_permille: 900,
-            experts: (1..=6).collect(),
-        },
-        DraftNode {
-            token: 201,
-            parent: Some(1),
-            depth: 2,
-            survival_permille: 900,
-            experts: (50..=55).collect(),
-        },
-    ];
-    let scored = eco_spec_select(&nodes, &warm, &config);
-    assert!(scored.selected_indices.contains(&0));
-    assert!(scored.selected_indices.contains(&2));
-    assert!(!scored.selected_indices.contains(&1));
-    assert!(!scored.selected_indices.contains(&3));
-    assert_eq!(scored.draft_tokens, vec![100, 101]);
-    assert!(scored.estimated_survival >= 1800);
 }
 
 #[test]
@@ -521,58 +467,6 @@ fn suffix_ranking_and_posting_index_stay_bounded_across_wraps() {
         .query(scope(2), &recent)
         .expect("recent continuation");
     assert_eq!(plan.draft_tokens, tail);
-}
-
-#[test]
-fn eco_spec_validates_survival_topology_and_dedupes_experts() {
-    let config = EcoSpecConfig {
-        max_nodes: 4,
-        max_depth: 8,
-        min_survival_permille: 100,
-        lambda_milli: 1000,
-        c_expert_milli: 100,
-        c_row_milli: 10,
-        predictor_acc_pct: 100,
-        fallback_new_experts: 1,
-    };
-    let warm = HashSet::new();
-    let nodes = vec![
-        // Duplicate expert IDs must be priced once, not six times.
-        DraftNode {
-            token: 1,
-            parent: None,
-            depth: 1,
-            survival_permille: 900,
-            experts: vec![7, 7, 7, 7, 7, 7],
-        },
-        // Survival > 1000 fails closed.
-        DraftNode {
-            token: 2,
-            parent: None,
-            depth: 1,
-            survival_permille: 1001,
-            experts: vec![1],
-        },
-        // Invalid parent index (future node) fails closed.
-        DraftNode {
-            token: 3,
-            parent: Some(3),
-            depth: 2,
-            survival_permille: 900,
-            experts: vec![1],
-        },
-        // Depth inconsistent with parent fails closed.
-        DraftNode {
-            token: 4,
-            parent: Some(0),
-            depth: 5,
-            survival_permille: 900,
-            experts: vec![1],
-        },
-    ];
-    let scored = eco_spec_select(&nodes, &warm, &config);
-    assert_eq!(scored.selected_indices, vec![0]);
-    assert_eq!(scored.draft_tokens, vec![1]);
 }
 
 #[test]
