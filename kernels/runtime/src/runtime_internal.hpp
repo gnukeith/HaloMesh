@@ -1079,7 +1079,6 @@ struct DecodeState {
     const uint32_t *table = nullptr;
     float *state = nullptr;
     int32_t *picks = nullptr;
-    const uint8_t *engram[2]{};
     DecodeState(unsigned p = 0, unsigned m = 0)
         : p0(p), rows(m), start(p >= kWindow ? p+1-kWindow : 0), span(p+m-start) {}
 #if defined(__HIP__)
@@ -1095,40 +1094,66 @@ struct DecodeGraph {
     void reset();
 };
 
-// Each captured position has its own HSA signals. They are reset only after
-// the prior step has finished, and are shared by the five graph shapes.
-inline constexpr unsigned kCpOps = 1+2*kLayers+2*std::size(kEngramLayers);
-struct CpBuffers {
-    void *tx;
-    const void *result;
-};
-struct CpCall {
-    unsigned cols = 0;
-    bool fp32 = false;
-    int engram = -1;
-    uint64_t *acquired = nullptr, *ready = nullptr, *done = nullptr;
-};
-struct CpProgram {
-    struct MemoryOps;
-    std::unique_ptr<MemoryOps> memops;
-    std::array<CpCall,kCpOps> calls{};
-    std::array<DecodeGraph,std::size(kDecodeRows)> graphs{};
-    void *context = nullptr;
-    CpBuffers *slots = nullptr;
-    EngramPrefetch::Job *prefetch = nullptr;
-    std::atomic<bool> aborted{false};
-    unsigned rows = 0, cursor = 0;
-    bool capturing = false;
+// Context-independent FFN-only HIP graph cache keyed strictly by total-row
+// geometry M in [1, kFfnGraphMaxRows] and layer/buffer state (zero attention,
+// zero 512-key KV padding, zero cooperative kernels, safe across 0..1M context).
+inline constexpr uint32_t kFfnGraphMaxRows = 16u;
+inline constexpr size_t kFfnGraphMaxEntries = 512u;
 
-    CpProgram();
-    ~CpProgram();
-    hm_engine_status_t init();
-    hm_engine_status_t reduce(Engine &e, const void *input, uint16_t *output, unsigned count, bool fp32);
-    hm_engine_status_t wait_engram(Engine &e, int layer, const uint64_t **guard);
-    bool wait_node(void *stream, unsigned index, bool acquire);
-    hm_engine_status_t replay(Engine &e, unsigned shape, EngramPrefetch::Job &job);
-    hm_engine_status_t progress(Engine &e);
+struct FfnGraphKey {
+    uint16_t layer = 0;
+    uint8_t rows = 0;
+    uint8_t slot = 0;
+    uint8_t cur_alt = 0;
+    uint8_t normalized = 0;
+    uint8_t flags = 0;
+    uint8_t pad = 0;
+    uintptr_t tx = 0;
+    bool operator==(const FfnGraphKey &o) const = default;
 };
+
+struct FfnGraphKeyHash {
+    size_t operator()(const FfnGraphKey &k) const noexcept {
+        uint64_t h = uint64_t(k.layer) | (uint64_t(k.rows) << 16) | (uint64_t(k.slot) << 24) |
+                     (uint64_t(k.cur_alt) << 32) | (uint64_t(k.normalized) << 40) |
+                     (uint64_t(k.flags) << 48);
+        h ^= uint64_t(k.tx) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return size_t(h);
+    }
+};
+
+struct FfnGraphCache {
+    struct Entry {
+        FfnGraphKey key{};
+        DecodeGraph graph{};
+        uint64_t last_used = 0;
+        bool populated = false;
+    };
+    std::vector<Entry> entries;
+    std::unordered_map<FfnGraphKey, size_t, FfnGraphKeyHash> index;
+    uint64_t clock = 0;
+    uint64_t hits = 0, misses = 0, evictions = 0;
+    uint32_t warmed_rows_mask = 0;
+    size_t max_entries = kFfnGraphMaxEntries;
+
+    ~FfnGraphCache();
+    void reset();
+    Entry *find(const FfnGraphKey &key);
+    Entry &allocate_slot(const FfnGraphKey &key);
+    void erase(const FfnGraphKey &key);
+    bool is_warmed(uint32_t rows) const {
+        return rows >= 1u && rows <= kFfnGraphMaxRows &&
+               (warmed_rows_mask & (1u << (rows - 1u))) != 0u;
+    }
+    void mark_warmed(uint32_t rows) {
+        if (rows >= 1u && rows <= kFfnGraphMaxRows) warmed_rows_mask |= (1u << (rows - 1u));
+    }
+};
+bool can_use_ffn_graph(const Engine &e, const ModelWeights::LayerW &L, uint32_t base,
+                       uint32_t rows, uint32_t batch_count, uint32_t slice_original,
+                       bool has_pipe);
+FfnGraphKey make_ffn_graph_key(const Engine &e, uint16_t layer, uint32_t rows, uint32_t slot,
+                               bool cur_alt, bool normalized, const void *tx);
 bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort = nullptr);
 
 struct AttentionBatch;
@@ -1150,7 +1175,7 @@ struct Engine {
     void *consumed = nullptr, *produced = nullptr;
     bool consuming = false;
     struct PrefillWorker {
-        enum State { Idle, Acquire, Posted, Async, Graph, Complete, Stop };
+        enum State { Idle, Acquire, Posted, Async, Complete, Stop };
         std::atomic<State> state{Idle};
         std::thread thread;
         hm_rdma_collective_t collective{};
@@ -1353,11 +1378,10 @@ struct Engine {
     RhoTelemetry rho_stats{};
     uint32_t shortlist = 4096, grouped_min = 65;
     uint32_t pingpong_min = 256;
-    bool yoco_skip = true, pair_qkv = true, cp_graph = false, tier1_fusions = false;
+    bool yoco_skip = true, pair_qkv = true, ffn_graph = false, tier1_fusions = false;
     bool hc_m1_8blk = false;
     bool pingpong = true, rdma_zero_copy = true;
-    std::unique_ptr<CpProgram> cp;
-    bool cp_capture() const { return cp && cp->capturing; }
+    FfnGraphCache ffn_graphs;
     bool hip_graphs = true, adaptive = true, gpu_spin_sync = true;
     uint32_t gpu_spin_sync_max_elems = kGpuSpinSyncMaxElems;
     uint32_t rdma_chunks = 0;
@@ -1983,11 +2007,7 @@ void copy_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t cols, uint32_t 
                     uint32_t total_cols, uint16_t *dst);
 void copy_cols_f32(const float *src, uint32_t rows, uint32_t cols, uint32_t col_off,
                    uint32_t total_cols, float *dst);
-void dequant_engram_rows(const uint8_t *payload, uint16_t *out, uint32_t rows,
-                         const DecodeState *decode = nullptr, unsigned layer = 0,
-                         const uint64_t *guard = nullptr);
-bool cp_transfer(const CpBuffers *slot, const uint64_t *guard, const void *src, void *dst,
-                 unsigned bytes);
+void dequant_engram_rows(const uint8_t *payload, uint16_t *out, uint32_t rows);
 void engram_gate(const uint16_t *x, const uint16_t *kv, const uint16_t *qw, const uint16_t *kw,
                  const uint8_t *mask, uint32_t rows, uint16_t *out);
 #if defined(__HIP__)

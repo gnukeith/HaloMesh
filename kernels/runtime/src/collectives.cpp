@@ -204,8 +204,6 @@ void start_prefill_worker(Engine &e) {
             if (state == Worker::Stop) return;
             if (state == Worker::Acquire) {
                 w.status = take_slot(e, w.collective.payload_bytes, w.collective.mode, w.collective);
-            } else if (state == Worker::Graph) {
-                w.status = e.cp->progress(e);
             } else if (state == Worker::Async) {
                 w.status = run_pipe(e,w.job,w.collective);
             } else if (state == Worker::Posted) {
@@ -322,12 +320,6 @@ void stop_prefill_worker(Engine &e) {
 
 hm_engine_status_t OutputReduction::begin(Engine &e, uint32_t count, bool fp32, bool overlap) {
     if (e.pipe) return HM_ENGINE_OK;
-    if (e.cp_capture()) {
-        if (overlap || count > kChunkElems) return HM_ENGINE_E_PROTOCOL;
-        slot.payload_bytes = count*4;
-        slot.input_dtype = fp32 ? HM_RDMA_DTYPE_FP32 : HM_RDMA_DTYPE_BF16;
-        return HM_ENGINE_OK;
-    }
     if (count > kChunkElems) return overlap ? HM_ENGINE_E_CAPACITY : HM_ENGINE_OK;
     if (overlap) {
         deferred_count = count;
@@ -350,11 +342,6 @@ hm_engine_status_t OutputReduction::reserve(Engine &e, uint32_t count, bool fp32
 
 hm_engine_status_t OutputReduction::finish(Engine &e, const void *input, uint16_t *output,
                                             const uint16_t **direct) {
-    if (e.cp_capture()) {
-        if (!direct) return HM_ENGINE_E_PROTOCOL;
-        *direct = output;
-        return e.cp->reduce(e,input,output,slot.payload_bytes/4,slot.input_dtype == HM_RDMA_DTYPE_FP32);
-    }
     // Split producers are already queued on this stream when acquire drains the other batch.
     if (deferred_count) {
         auto st = reserve(e, deferred_count, deferred_fp32, true);

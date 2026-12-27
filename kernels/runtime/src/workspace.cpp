@@ -135,11 +135,6 @@ WorkspaceBytes workspace_layout(Engine &e) {
                    kEngramLandingBytes + kGatherBytes*(1+unsigned(dual)) +
                    (dual ? 4096 : 0) + (e.gpu_spin_sync && e.rdma_zero_copy ? 4096 : 0) +
                    (e.rho_telemetry ? 4096 : 0);
-    if (e.cp_graph) {
-        // Engram waits only have a completion signal. Each reduction has three.
-        size.signals = (3*kCpOps-2*std::size(kEngramLayers))*sizeof(uint64_t);
-        size.staging += kCpOps*sizeof(CpBuffers);
-    }
     if (e.ws) {
         for (auto *lane : {&e,e.lane_b.get()}) {
             if (!lane) continue;

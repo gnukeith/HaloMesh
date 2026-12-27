@@ -120,7 +120,7 @@ Whole-file scans of the 19 changed and new files, including this ledger, yielded
 
 ### Target gate
 
-Use the prebuilt `runtime_tests` with `HALOMESH_TEST_GPU=1` and the fixtures for device comparisons. With the normal rank configuration and `HALOMESH_PREFILL_PINGPONG=1`, `runtime_tests --fabric-parity` compares cold and resumed prompts, eager and graph execution, and single versus grouped DFly2 proposals. Run on all ranks with matching switches. Repeat with `HALOMESH_CP_GRAPH=1` only on supported replicated configurations.
+Use the prebuilt `runtime_tests` with `HALOMESH_TEST_GPU=1` and the fixtures for device comparisons. With the normal rank configuration and `HALOMESH_PREFILL_PINGPONG=1`, `runtime_tests --fabric-parity` compares cold and resumed prompts, eager and graph execution, and single versus grouped DFly2 proposals. Run on all ranks with matching switches. Repeat with `HALOMESH_FFN_GRAPH=1` to qualify context-independent FFN-only graph replay across contexts `0..1M`.
 
 Require identical distributed greedy outputs and checkpoints before timing. Measure at least five interleaved baseline/candidate runs per shape with identical prompts, weights, clocks, power and sampling. Separate cold capture from replay and check high-batch contention, long-context tiling, Engram stalls, acceptance and CPU cost. Report median changes, bootstrap intervals and utilization against measured bandwidth and compute. The performance gate is pending.
 

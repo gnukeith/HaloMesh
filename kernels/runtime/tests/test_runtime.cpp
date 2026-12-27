@@ -3508,11 +3508,6 @@ static void test_workspace_layout() {
             CHECK(bytes.experts == (target+draft+e.w.layers.size())*sizeof(hm_expert)+
                                    (target+(dfly ? 0 : draft))*sizeof(hm_expert_u2));
             CHECK(!bytes.signals);
-            e.cp_graph = true;
-            auto cp = workspace_layout(e);
-            CHECK(cp.signals == 251*8 && cp.staging == bytes.staging+85*16);
-            CHECK(cp.total() == bytes.total()+251*8+85*16);
-            e.cp_graph = false;
             e.cfg.kv_pool_bytes = 4ull<<30;
             auto full = workspace_layout(e);
             CHECK(full.arena == bytes.arena && full.staging == bytes.staging &&
@@ -4461,7 +4456,7 @@ static void test_switches() {
     const std::optional<std::string> saved_t1 = old_t1 ? std::optional<std::string>(old_t1) : std::nullopt;
     CHECK(unsetenv("HALOMESH_TIER1_FUSIONS") == 0);
     for (auto name : {"HALOMESH_HIP_GRAPHS", "HALOMESH_BATCH_SPEC_ADAPTIVE", "HALOMESH_GPU_SPIN_SYNC",
-                      "HALOMESH_CP_GRAPH", "HALOMESH_YOCO_SKIP", "HALOMESH_V16_PAIR_QKV",
+                      "HALOMESH_FFN_GRAPH", "HALOMESH_YOCO_SKIP", "HALOMESH_V16_PAIR_QKV",
                       "HALOMESH_HC_M1_8BLK"}) {
         const char *old = std::getenv(name);
         const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
@@ -4471,13 +4466,13 @@ static void test_switches() {
             CHECK(!runtime_options(e));
         }
         auto enabled = [&] {
-            if (std::string_view(name) == "HALOMESH_CP_GRAPH") return e.cp_graph;
+            if (std::string_view(name) == "HALOMESH_FFN_GRAPH") return e.ffn_graph;
             if (std::string_view(name) == "HALOMESH_HC_M1_8BLK") return e.hc_m1_8blk;
             if (std::string_view(name) == "HALOMESH_YOCO_SKIP") return e.yoco_skip;
             if (std::string_view(name) == "HALOMESH_V16_PAIR_QKV") return e.pair_qkv;
             return std::string_view(name) == "HALOMESH_HIP_GRAPHS" ?
             e.hip_graphs : std::string_view(name) == "HALOMESH_GPU_SPIN_SYNC" ? e.gpu_spin_sync : e.adaptive; };
-        const bool default_on = std::string_view(name) != "HALOMESH_CP_GRAPH" &&
+        const bool default_on = std::string_view(name) != "HALOMESH_FFN_GRAPH" &&
                                 std::string_view(name) != "HALOMESH_HC_M1_8BLK";
         CHECK(setenv(name, "1", 1) == 0 && runtime_options(e) && enabled());
         CHECK(setenv(name, "0", 1) == 0 && runtime_options(e) && !enabled());
@@ -4791,116 +4786,86 @@ static void test_pipe_progress() {
     stop_prefill_worker(e);
 }
 
-static void test_cp_progress() {
-    static_assert(kCpOps == 85);
+static void test_ffn_graph_cache() {
+    // 1. Context-independent FFN-only eligibility: keyed strictly by total-row geometry M in 1..16.
     Engine e;
-    LocalReduction local;
-    e.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&local);
-    EngramPrefetch::Job job;
-    CpProgram cp;
-    std::array<CpBuffers,kCpOps> slots{};
-    uint64_t signals[kCpOps][3]{};
-    cp.slots = slots.data();
-    cp.prefetch = &job;
-    for (unsigned i = 0; i < kCpOps; ++i) {
-        auto &c = cp.calls[i];
-        c.done = signals[i];
-        if (!c.cols) continue;
-        c.acquired = signals[i]+1;
-        c.ready = signals[i]+2;
-    }
-    for (auto rows : kDecodeRows) {
-        cp.rows = rows;
-        for (unsigned fault = 0; fault <= kCpOps; ++fault) {
-            unsigned transfers = 0, engram = 0;
-            for (auto &r : job.ready) r = rows;
-            for (unsigned i = 0; i < kCpOps; ++i) {
-                auto &c = cp.calls[i];
-                *c.done = 0;
-                if (c.cols) {
-                    *c.ready = 1;
-                    *c.acquired = 0;
-                    transfers += i < fault;
-                    CHECK(c.cols == kHidden || (c.cols == 5*kHidden && c.fp32));
-                } else {
-                    CHECK(c.engram == int(engram++));
-                    if (i == fault) job.ready[c.engram] = -1;
-                }
-            }
-            CHECK(engram == 2);
-            bool wire_error = fault < kCpOps && cp.calls[fault].cols;
-            local.fail_at = wire_error ? transfers : UINT32_MAX;
-            local.calls = 0;
-            local.wrong_signal = fault%2;
-            e.fabric_fatal = false;
-            auto status = cp.progress(e);
-            CHECK(status == (wire_error ? HM_ENGINE_E_RDMA : fault < kCpOps ? HM_ENGINE_E_LOAD : HM_ENGINE_OK));
-            CHECK(local.calls == transfers+wire_error && e.fabric_fatal == (fault < kCpOps));
-            for (unsigned i = 0; i < kCpOps; ++i) {
-                auto &c = cp.calls[i];
-                CHECK(*c.done == (i < fault ? 1 : HM_RDMA_SIGNAL_ERROR));
-                CHECK(!c.cols || *c.acquired == *c.done);
-            }
-        }
-    }
-    cp.aborted = true;
-    CHECK(cp.progress(e) == HM_ENGINE_E_HIP && e.fabric_fatal);
-    for (auto &c : cp.calls) CHECK(*c.done == HM_RDMA_SIGNAL_ERROR);
-}
+    ModelWeights::LayerW L;
+    L.hc_ffn_fn.replicated = true;
+    L.gate_w.replicated = true;
+    L.experts_count = kExperts;
+    L.moe_topk = kTopK;
+    CHECK(!can_use_ffn_graph(e, L, 0, 1, 1, 1, false)); // default OFF
+    e.ffn_graph = true;
+    for (uint32_t m = 1; m <= kFfnGraphMaxRows; ++m)
+        CHECK(can_use_ffn_graph(e, L, 0, m, m, m, false));
+    CHECK(!can_use_ffn_graph(e, L, 0, 0, 0, 0, false));
+    CHECK(!can_use_ffn_graph(e, L, 0, kFfnGraphMaxRows + 1u, kFfnGraphMaxRows + 1u, kFfnGraphMaxRows + 1u, false));
+    CHECK(!can_use_ffn_graph(e, L, 1, 4, 4, 4, false));  // non-zero base (YOCO split)
+    CHECK(!can_use_ffn_graph(e, L, 0, 4, 8, 8, false));  // partial slice
+    CHECK(!can_use_ffn_graph(e, L, 0, 4, 4, 4, true));   // DualPipe active
+    e.plan.n_image_rows = 1;
+    CHECK(!can_use_ffn_graph(e, L, 0, 4, 4, 4, false));  // vision rows use gate_bias_vl
+    e.plan.n_image_rows = 0;
+    L.gate_w.replicated = false;
+    CHECK(!can_use_ffn_graph(e, L, 0, 4, 4, 4, false));  // sharded gate requires collective
+    L.gate_w.replicated = true;
 
-static void test_cp_graph() {
+    // 2. Geometry key distinguishes layer, rows, slot, buffer parity, normalized, flags, and tx,
+    //    and has ZERO dependence on token position or sequence count (0..1M context invariant).
+    int dummy_a = 0, dummy_b = 0;
+    auto k0 = make_ffn_graph_key(e, 5, 6, 0, false, true, &dummy_a);
+    auto k1 = make_ffn_graph_key(e, 5, 6, 0, false, true, &dummy_a);
+    auto k_rows = make_ffn_graph_key(e, 5, 7, 0, false, true, &dummy_a);
+    auto k_tx = make_ffn_graph_key(e, 5, 6, 0, false, true, &dummy_b);
+    auto k_alt = make_ffn_graph_key(e, 5, 6, 0, true, true, &dummy_a);
+    e.tier1_fusions = true;
+    auto k_flag = make_ffn_graph_key(e, 5, 6, 0, false, true, &dummy_a);
+    CHECK(k0 == k1 && !(k0 == k_rows) && !(k0 == k_tx) && !(k0 == k_alt) && !(k0 == k_flag));
+
+    // 3. Bounded LRU cache hit/miss/eviction/warmup tracking (pure host test, no GPU needed).
+    FfnGraphCache cache;
+    cache.max_entries = 3;
+    CHECK(!cache.is_warmed(6));
+    cache.mark_warmed(6);
+    CHECK(cache.is_warmed(6) && !cache.is_warmed(1) && !cache.is_warmed(17));
+    auto insert_fake = [&](const FfnGraphKey &k) {
+        auto &en = cache.allocate_slot(k);
+        en.populated = true;
+    };
+    insert_fake(k0);
+    insert_fake(k_rows);
+    insert_fake(k_tx);
+    CHECK(cache.entries.size() == 3u && cache.misses == 3u && cache.evictions == 0u);
+    CHECK(cache.find(k0) != nullptr && cache.hits == 1u); // touch k0 so k_rows is oldest
+    insert_fake(k_alt); // must evict k_rows
+    CHECK(cache.entries.size() == 3u && cache.evictions == 1u);
+    CHECK(cache.find(k_rows) == nullptr);
+    CHECK(cache.find(k0) != nullptr && cache.find(k_tx) != nullptr && cache.find(k_alt) != nullptr);
+    cache.reset();
+    CHECK(cache.entries.empty() && cache.index.empty() && !cache.is_warmed(6));
+
+    // 4. Opt-in GPU capture + replay check on real HIP stream.
     if (!gpu_tests()) return;
-    ReductionOracle gpu;
-    auto &e = gpu.e;
-    auto &local = gpu.local;
-    constexpr unsigned elements = 16*5*kHidden;
-    for (auto &p : local.mapped)
-        CHECK(hipHostMalloc(&p,elements*6,hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess);
-    e.cp = std::make_unique<CpProgram>();
-    auto &cp = *e.cp;
-    CHECK(cp.init() == HM_ENGINE_OK);
-    e.fabric_slots = 2;
-    EngramPrefetch::Job job;
-    job.ready[0] = job.ready[1] = 16;
-    auto *fp32 = gpu.upload(std::vector<float>(elements,1.5f));
-    auto *bf16 = gpu.upload(std::vector<uint16_t>(elements,f32_to_bf16(-2.f)));
-    auto *out = gpu.alloc<uint16_t>(elements);
-    start_prefill_worker(e);
-    for (unsigned s = 0; s < cp.graphs.size(); ++s) {
-        auto &graph = cp.graphs[s];
-        cp.rows = kDecodeRows[s];
-        cp.cursor = 0;
-        CHECK(graph.begin(e.stream) == HM_ENGINE_OK);
-        CHECK(hipMemsetAsync(out,0,elements*2,gpu.stream) == hipSuccess);
-        for (auto &c : cp.calls) {
-            if (!c.cols) {
-                const uint64_t *guard = nullptr;
-                CHECK(cp.wait_engram(e,c.engram,&guard) == HM_ENGINE_OK && guard == c.done);
-                continue;
-            }
-            const void *src = c.fp32 ? static_cast<void *>(fp32) : static_cast<void *>(bf16);
-            CHECK(cp.reduce(e,src,out,cp.rows*c.cols,c.fp32) == HM_ENGINE_OK);
-        }
-        CHECK(cp.cursor == kCpOps && graph.end(e.stream,HM_ENGINE_OK) == HM_ENGINE_OK);
-        for (unsigned fault : {UINT32_MAX,UINT32_MAX,0u,41u,82u}) {
-            e.fabric_fatal = false;
-            local.calls = 0;
-            local.fail_at = fault;
-            clear_device_error(e);
-            auto status = cp.replay(e,s,job);
-            auto check = check_device_error(e);
-            auto values = gpu.download(out,cp.rows*kHidden);
-            bool ok = fault == UINT32_MAX;
-            CHECK(status == (ok ? HM_ENGINE_OK : HM_ENGINE_E_RDMA));
-            CHECK(check == (ok ? HM_ENGINE_OK : HM_ENGINE_E_HIP));
-            CHECK(e.fabric_fatal != ok && local.calls == (ok ? 83 : fault+1));
-            for (auto v : values) CHECK(v == (ok ? f32_to_bf16(1.5f) : 0));
-        }
-    }
-    clear_device_error(e);
-    stop_prefill_worker(e);
-    e.cp.reset();
-    for (auto p : local.mapped) CHECK(hipHostFree(p) == hipSuccess);
+    hipStream_t stream{};
+    CHECK(hipStreamCreate(&stream) == hipSuccess);
+    uint32_t *dev = nullptr;
+    CHECK(hipMalloc(&dev, 64 * sizeof(uint32_t)) == hipSuccess);
+    FfnGraphCache gcache;
+    auto &slot = gcache.allocate_slot(k0);
+    CHECK(slot.graph.begin(stream) == HM_ENGINE_OK);
+    CHECK(hipMemsetAsync(dev, 0x5A, 64 * sizeof(uint32_t), stream) == hipSuccess);
+    CHECK(slot.graph.end(stream, HM_ENGINE_OK) == HM_ENGINE_OK);
+    slot.populated = (slot.graph.exec != nullptr);
+    CHECK(hipMemsetAsync(dev, 0x00, 64 * sizeof(uint32_t), stream) == hipSuccess);
+    auto *found = gcache.find(k0);
+    CHECK(found != nullptr && found->graph.replay(stream) == HM_ENGINE_OK);
+    CHECK(hipStreamSynchronize(stream) == hipSuccess);
+    uint32_t host[64]{};
+    CHECK(hipMemcpy(host, dev, sizeof(host), hipMemcpyDeviceToHost) == hipSuccess);
+    for (uint32_t v : host) CHECK(v == 0x5A5A5A5Au);
+    gcache.reset();
+    CHECK(hipFree(dev) == hipSuccess);
+    CHECK(hipStreamDestroy(stream) == hipSuccess);
 }
 
 // Give the real progress worker only two reusable transport slots. Vary the
@@ -6308,7 +6273,7 @@ static void test_shortlist() {
 }
 
 static void test_tier1_fusions() {
-    /* 0. Private opt-in gating: default OFF, fail closed in public build or with HALOMESH_CP_GRAPH=1. */
+    /* 0. Private opt-in gating: default OFF, fail closed in public build, compatible with HALOMESH_FFN_GRAPH=1. */
     {
         auto save_env = [](const char *name) -> std::optional<std::string> {
             const char *v = std::getenv(name);
@@ -6318,16 +6283,16 @@ static void test_tier1_fusions() {
             CHECK((saved ? setenv(name, saved->c_str(), 1) : unsetenv(name)) == 0);
         };
         const auto saved_t1 = save_env("HALOMESH_TIER1_FUSIONS");
-        const auto saved_cp = save_env("HALOMESH_CP_GRAPH");
-        auto check_opts = [](bool expect_ok, bool expect_tier1, bool expect_cp = false) {
+        const auto saved_fg = save_env("HALOMESH_FFN_GRAPH");
+        auto check_opts = [](bool expect_ok, bool expect_tier1, bool expect_fg = false) {
             auto e = std::make_unique<Engine>();
             const bool ok = runtime_options(*e);
             CHECK(ok == expect_ok);
-            if (expect_ok) CHECK(e->tier1_fusions == expect_tier1 && e->cp_graph == expect_cp);
+            if (expect_ok) CHECK(e->tier1_fusions == expect_tier1 && e->ffn_graph == expect_fg);
         };
 
         CHECK(unsetenv("HALOMESH_TIER1_FUSIONS") == 0);
-        CHECK(unsetenv("HALOMESH_CP_GRAPH") == 0);
+        CHECK(unsetenv("HALOMESH_FFN_GRAPH") == 0);
         check_opts(true, false, false);
         CHECK(setenv("HALOMESH_TIER1_FUSIONS", "0", 1) == 0);
         check_opts(true, false, false);
@@ -6338,14 +6303,16 @@ static void test_tier1_fusions() {
         CHECK(setenv("HALOMESH_TIER1_FUSIONS", "1", 1) == 0);
 #if HM_TIER1_EAGER_FUSIONS
         check_opts(true, true, false);
+        /* Context-independent FFN-only graphs are fully compatible with Tier-1 eager fusions. */
+        CHECK(setenv("HALOMESH_FFN_GRAPH", "1", 1) == 0);
+        check_opts(true, true, true);
 #else
         check_opts(false, false, false);
-#endif
-        /* Must fail closed when combined with HALOMESH_CP_GRAPH=1 (AQL disabled required). */
-        CHECK(setenv("HALOMESH_CP_GRAPH", "1", 1) == 0);
+        CHECK(setenv("HALOMESH_FFN_GRAPH", "1", 1) == 0);
         check_opts(false, false, false);
+#endif
         restore_env("HALOMESH_TIER1_FUSIONS", saved_t1);
-        restore_env("HALOMESH_CP_GRAPH", saved_cp);
+        restore_env("HALOMESH_FFN_GRAPH", saved_fg);
     }
 
     /* 1. F6 HeadRows::all_greedy gate (must disable fusion on mixed greedy+sampled batches). */
@@ -7410,8 +7377,7 @@ int main(int argc, char **argv) {
     test_switches();
     test_dspark_options();
     test_pipe_progress();
-    test_cp_progress();
-    test_cp_graph();
+    test_ffn_graph_cache();
     test_pipe_transfers();
     test_multi_attention();
     test_engram_pipeline();
