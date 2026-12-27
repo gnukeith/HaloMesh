@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { Database, SQLiteError } from "bun:sqlite";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { IngestTrace } from "../shared/types";
 import {
   assignSplit,
   classifyTrace,
@@ -12,6 +14,7 @@ import {
 const tempDirs: string[] = [];
 
 afterEach(() => {
+  setSystemTime();
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -21,6 +24,19 @@ function makeTempStore(): TraceBucketStore {
   const dir = mkdtempSync(join(tmpdir(), "dfly-bucket-test-"));
   tempDirs.push(dir);
   return new TraceBucketStore(dir);
+}
+
+function trace(id: string, fields: Partial<IngestTrace> = {}): IngestTrace {
+  const parsed = parseIngestTrace({
+    request_id: id,
+    model: "test",
+    prompt_tokens: 10,
+    completion_tokens: 5,
+    content: id,
+    ...fields,
+  });
+  if (!parsed.ok) throw new Error(parsed.error);
+  return parsed.trace;
 }
 
 describe("TraceBucketStore", () => {
@@ -110,6 +126,164 @@ describe("TraceBucketStore", () => {
     expect(stats.totals.long_context_trajectories).toBe(1);
     expect(stats.totals.exact_id_trajectories).toBe(1);
     expect(stats.storage.shard_files).toBe(1);
+    store.close();
+  });
+
+  test("counts only new traces across live reads, backdated inserts and restart", () => {
+    const now = Date.UTC(2026, 0, 2, 12);
+    setSystemTime(now);
+    const store = makeTempStore();
+    const empty = store.getStats();
+    expect(empty.totals.trajectories).toBe(0);
+    expect(empty.totals.last_ingest_ms).toBeNull();
+    const first = trace("first", { ttft_ms: 10, decode_tok_s: 40 });
+    store.ingest(first);
+    const snapshot = store.getStats();
+    const older = trace("older", {
+      ts_ms: now - 86_400_000,
+      prompt_tokens: 8192,
+      cached_tokens: 500,
+      completion_tokens: 120,
+      reasoning_tokens: 100,
+      prompt_token_ids: [1, 2],
+      completion_token_ids: [3],
+      tool_calls: [{ name: "lookup", arguments: "{}" }],
+      ttft_ms: 30,
+      decode_tok_s: 23,
+    });
+    store.ingest(older);
+    expect(store.ingest(first).duplicate).toBe(true);
+    const stats = store.getStats(0);
+    expect(stats.recent_traces.map((t) => t.request_id)).toEqual(["older"]);
+    expect(stats.totals).toMatchObject({
+      trajectories: 2,
+      duplicates_skipped: 1,
+      last_ingest_ms: now,
+      supervised_tokens: 125,
+      prompt_tokens: 8202,
+      cached_tokens: 500,
+      thinking_tokens: 100,
+      tool_trace_tokens: 120,
+      tool_calls_total: 1,
+      long_context_trajectories: 1,
+      exact_id_trajectories: 1,
+      median_ttft_ms: 20,
+      median_decode_tok_s: 31.5,
+    });
+    expect(stats.categories.map((c) => c.supervised_tokens)).toEqual([0, 0, 120, 5]);
+    expect(stats.splits.val).toEqual({ trajectories: 1, supervised_tokens: 120 });
+    expect(snapshot.splits.val.trajectories).toBe(0);
+    expect(snapshot.totals.trajectories).toBe(1);
+    const manifest = store.buildExportManifest();
+    store.close();
+    const reopened = new TraceBucketStore(store.bucketDir);
+    expect(reopened.buildExportManifest()).toEqual(manifest);
+    reopened.close();
+  });
+
+  test("sees commits from other writers, including edits without a row count change", () => {
+    const store = makeTempStore();
+    const other = new TraceBucketStore(store.bucketDir);
+    const first = trace("first");
+    store.ingest(first);
+    expect(store.getStats().totals.trajectories).toBe(1);
+    other.ingest(trace("external"));
+    other.ingest(first);
+    store.ingest(trace("local"));
+    const stats = store.getStats();
+    expect(stats.totals.trajectories).toBe(3);
+    expect(stats.totals.duplicates_skipped).toBe(1);
+    expect(other.getStats().totals).toEqual(stats.totals);
+    other.close();
+
+    const writer = new Database(store.dbPath);
+    writer.exec("UPDATE traces SET completion_tokens = 7, category = 'coding', split = 'test'");
+    const edited = store.getStats();
+    expect(edited.totals.supervised_tokens).toBe(21);
+    expect(edited.categories.map((c) => c.trajectories)).toEqual([3, 0, 0, 0]);
+    expect(edited.splits.test).toEqual({ trajectories: 3, supervised_tokens: 21 });
+    writer.exec("DELETE FROM traces");
+    expect(store.getStats().totals.last_ingest_ms).toBeNull();
+    writer.close();
+    store.close();
+  });
+
+  test("tracks committed rows and live shard sizes when triggers interrupt inserts", () => {
+    const store = makeTempStore();
+    const db = new Database(store.dbPath);
+    db.exec("CREATE TRIGGER reject BEFORE INSERT ON traces BEGIN SELECT RAISE(ABORT, 'reject'); END");
+    const before = store.getStats();
+    expect(() => store.ingest(trace("rejected"))).toThrow(SQLiteError);
+    const after = store.getStats();
+    expect(after.totals).toEqual(before.totals);
+    expect(after.storage.jsonl_bytes).toBeGreaterThan(before.storage.jsonl_bytes);
+
+    // FAIL, unlike ABORT, keeps changes made before the trigger raised the error.
+    db.exec(`
+      DROP TRIGGER reject;
+      CREATE TRIGGER fail AFTER INSERT ON traces BEGIN SELECT RAISE(FAIL, 'failed'); END;
+    `);
+    expect(store.getStats().totals.trajectories).toBe(0);
+    expect(() => store.ingest(trace("committed"))).toThrow(SQLiteError);
+    const kept = store.getStats();
+    expect(kept.recent_traces.map((t) => t.request_id)).toEqual(["committed"]);
+    expect(kept.totals.trajectories).toBe(1);
+    db.exec(`
+      DROP TRIGGER fail;
+      CREATE TRIGGER redirect BEFORE INSERT ON traces BEGIN
+        UPDATE traces SET completion_tokens = 17;
+        SELECT RAISE(IGNORE);
+      END;
+    `);
+    expect(store.getStats().totals.supervised_tokens).toBe(5);
+    store.ingest(trace("ignored"));
+    expect(store.getStats().totals.supervised_tokens).toBe(17);
+    db.close();
+    store.close();
+  });
+
+  test("preserves SQLite sums past the safe integer range", () => {
+    const store = makeTempStore();
+    store.ingest(trace("large", { prompt_tokens: Number.MAX_SAFE_INTEGER }));
+    expect(store.getStats().totals.prompt_tokens).toBe(Number.MAX_SAFE_INTEGER);
+    store.ingest(trace("two", { prompt_tokens: 2 }));
+    store.ingest(trace("one", { prompt_tokens: 1 }));
+    expect(store.getStats().totals.prompt_tokens).toBe(Number.MAX_SAFE_INTEGER + 3);
+    store.close();
+  });
+
+  test("advances the hourly series and inclusive 24h window without writes", () => {
+    const hour = 3_600_000;
+    const now = Date.UTC(2026, 0, 2, 12);
+    setSystemTime(now);
+    const store = makeTempStore();
+    store.ingest(trace("cutoff", { ts_ms: now - 24 * hour, completion_tokens: 240 }));
+    store.ingest(trace("earliest hour", { ts_ms: now - 23 * hour, completion_tokens: 48 }));
+    store.ingest(trace("latest", { completion_tokens: 24 }));
+    const before = store.getStats();
+    expect(before.rates.tokens_per_hour_24h).toBe(13);
+    expect(before.hourly_series[0]?.supervised_tokens).toBe(48);
+    setSystemTime(now + hour);
+    const after = store.getStats();
+    expect(after.generated_at_ms).toBe(now + hour);
+    expect(after.rates.tokens_per_hour_24h).toBe(3);
+    expect(after.hourly_series[0]?.supervised_tokens).toBe(0);
+    expect(after.hourly_series.at(-2)?.supervised_tokens).toBe(24);
+    setSystemTime(now + hour + 1);
+    expect(store.getStats().rates.tokens_per_hour_24h).toBe(24);
+    store.close();
+  });
+
+  test("uses the last 200 rows for medians independently of the recent limit", () => {
+    const store = makeTempStore();
+    for (let i = 1; i <= 201; i++) {
+      store.ingest(trace(String(i), { ttft_ms: i, decode_tok_s: i / 2 }));
+    }
+    expect(store.getStats(500).recent_traces).toHaveLength(200);
+    const stats = store.getStats(-1);
+    expect(stats.recent_traces.map((t) => t.request_id)).toEqual(["201"]);
+    expect(stats.totals.median_ttft_ms).toBe(102);
+    expect(stats.totals.median_decode_tok_s).toBe(50.75);
     store.close();
   });
 
