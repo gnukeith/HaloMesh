@@ -172,13 +172,6 @@ static void poison_fatal_signals(Engine &e) {
         __atomic_store_n(&e.signals[0].done, HM_RDMA_SIGNAL_ERROR, __ATOMIC_RELEASE);
         __atomic_store_n(&e.signals[1].done, HM_RDMA_SIGNAL_ERROR, __ATOMIC_RELEASE);
     }
-    if (e.cp) {
-        e.cp->aborted.store(true, std::memory_order_release);
-        for (auto &c : e.cp->calls) {
-            if (c.acquired) __atomic_store_n(c.acquired, HM_RDMA_SIGNAL_ERROR, __ATOMIC_RELEASE);
-            if (c.done) __atomic_store_n(c.done, HM_RDMA_SIGNAL_ERROR, __ATOMIC_RELEASE);
-        }
-    }
 }
 
 void workspace_free(Engine &e) {
@@ -246,7 +239,7 @@ void workspace_free(Engine &e) {
     if (e.signals) { report_cleanup(hipHostFree(e.signals)); e.signals = nullptr; }
     if (e.gather_buf) { report_cleanup(hipHostFree(e.gather_buf)); e.gather_buf = nullptr; }
     e.prefetch.stop();
-    e.cp.reset();
+    e.ffn_graphs.reset();
     for (auto &graph : e.graphs) graph.reset();
     e.graphs.clear();
     std::fill_n(e.warmed,std::size(kDecodeRows),false);
@@ -709,7 +702,7 @@ bool runtime_options(Engine &e) {
         return r.ec == std::errc{} && r.ptr == end && x >= lo && x <= hi;
     };
     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
-    uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0, hc_8blk = 0;
+    uint32_t yoco = 1, pair = 1, ffn_g = 0, tier1 = 0, hc_8blk = 0;
     uint32_t spec_conf = 1, rho_tel = 0;
     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
         !number("HALOMESH_VISION_WMMA_ATTN",e.vision_wmma,0,1) ||
@@ -718,7 +711,7 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_KV_UNPACK_REUSE", e.kv_unpack_reuse, 0, 1) ||
         !number("HALOMESH_YOCO_SKIP", yoco, 0, 1) ||
         !number("HALOMESH_V16_PAIR_QKV", pair, 0, 1) ||
-        !number("HALOMESH_CP_GRAPH", cp, 0, 1) ||
+        !number("HALOMESH_FFN_GRAPH", ffn_g, 0, 1) ||
         !number("HALOMESH_TIER1_FUSIONS", tier1, 0, 1) ||
         !number("HALOMESH_HC_M1_8BLK", hc_8blk, 0, 1) ||
         !number("HALOMESH_RDMA_ZEROCOPY", zero, 0, 1) ||
@@ -769,10 +762,10 @@ bool runtime_options(Engine &e) {
         if (r.ec != std::errc{} || r.ptr != end || !(e.spec_min_prob >= 0.f && e.spec_min_prob <= 1.f))
             return false;
     }
-    if (tier1 && (!HM_TIER1_EAGER_FUSIONS || cp)) return false;
+    if (tier1 && !HM_TIER1_EAGER_FUSIONS) return false;
     e.yoco_skip = yoco;
     e.pair_qkv = pair;
-    e.cp_graph = cp;
+    e.ffn_graph = ffn_g;
     e.tier1_fusions = tier1;
     e.hc_m1_8blk = hc_8blk;
     e.spec_confidence = spec_conf;
@@ -827,13 +820,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     if (hm_rdma_config_default(&rc, cfg.node_id) != HM_TRANSPORT_OK) return HM_ENGINE_E_RDMA;
     if (!rc.slots || rc.slots > HM_RDMA_MAX_SLOTS) return HM_ENGINE_E_RDMA;
     e.fabric_slots = rc.slots;
-    if (e.cp_graph) {
-        if (!e.hip_graphs || !e.rdma_zero_copy || rc.slots < 2 || !replicated_decode(e.w))
-            return HM_ENGINE_E_INVALID;
-        e.cp = std::make_unique<CpProgram>();
-        auto status = e.cp->init();
-        if (status != HM_ENGINE_OK) return status;
-    } else if (e.hip_graphs) {
+    if (e.hip_graphs && !e.ffn_graph) {
         e.graphs.resize(std::size(kDecodeRows)*2*kLayers*rc.slots);
     }
     rc.max_payload_bytes = uint32_t(kRdmaMaxPayload);
@@ -912,7 +899,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
                              unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
                              e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
                              e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
-                             uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), uint32_t(e.hc_m1_8blk), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.spec_max_active, e.spec_multi_k, e.spec_lead_cap, e.spec_expert_budget, uint32_t(e.spec_confidence), uint32_t(e.spec_min_prob * 10000.f + 0.5f), uint32_t(e.rho_telemetry), e.shortlist,
+                             uint32_t(e.ffn_graph), uint32_t(e.tier1_fusions), uint32_t(e.hc_m1_8blk), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.spec_max_active, e.spec_multi_k, e.spec_lead_cap, e.spec_expert_budget, uint32_t(e.spec_confidence), uint32_t(e.spec_min_prob * 10000.f + 0.5f), uint32_t(e.rho_telemetry), e.shortlist,
                              e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
                              kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
                              uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), e.rdma_chunks,
@@ -945,7 +932,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     if (st != HM_ENGINE_OK) return st;
     st = e.prefetch.start(e);
     if (st != HM_ENGINE_OK) return st;
-    if (e.pingpong || e.cp_graph) start_prefill_worker(e);
+    if (e.pingpong) start_prefill_worker(e);
     e.fabric_ready = true;
     e.fabric_fatal = false;
     if (e.cfg.rank == 0) {

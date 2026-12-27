@@ -805,18 +805,8 @@ __global__ void k_copy_cols_f(const float *src, uint32_t rows, uint32_t cols, ui
     for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x)
         dst[size_t(r) * total_cols + col_off + c] = src[size_t(r) * cols + c];
 }
-__global__ void k_dequant_engram(const uint8_t *payload, uint16_t *out, const DecodeState *decode,
-                                 unsigned layer, const uint64_t *guard, uint32_t *err) {
+__global__ void k_dequant_engram(const uint8_t *payload, uint16_t *out) {
     uint32_t r = blockIdx.x;
-    if (decode) {
-        auto seen = __hip_atomic_load(guard,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM);
-        if (!valid_signal(seen,1)) {
-            if (!threadIdx.x) hm::reject(err);
-            for (unsigned i = threadIdx.x; i < 2048; i += blockDim.x) out[r*2048+i] = 0;
-            return;
-        }
-        payload = decode->engram[layer];
-    }
     for (int col = 0; col < 8; ++col) {
         const uint8_t *p = payload + (size_t(r) * 8 + col) * HM_ENGRAM_ROW_SLOT_BYTES;
         uint16_t *dst = out + size_t(r) * 2048 + col * 256;
@@ -1005,20 +995,6 @@ __global__ void k_wait_flag(const uint64_t *flag, uint64_t seq, uint32_t *err) {
     while ((seen = __hip_atomic_load(flag,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM)) < seq)
         __builtin_amdgcn_s_sleep(1);
     if (!valid_signal(seen,seq)) hm::reject(err);
-}
-__global__ void k_cp_transfer(const CpBuffers *slot, const uint64_t *guard, const uint4 *src,
-                              uint4 *dst, unsigned words, uint32_t *err) {
-    auto seen = __hip_atomic_load(guard,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM);
-    unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
-    if (!valid_signal(seen,1)) {
-        if (!i) hm::reject(err);
-        if (dst && i < words) dst[i] = {};
-        return;
-    }
-    if (i < words) {
-        if (src) static_cast<uint4 *>(slot->tx)[i] = src[i];
-        else dst[i] = static_cast<const uint4 *>(slot->result)[i];
-    }
 }
 __global__ void k_store_u32(uint32_t *dst, uint32_t value) { *dst = value; }
 __global__ void k_gather_rows(const uint16_t *src, uint32_t cols, const uint32_t *rows,
@@ -4354,18 +4330,8 @@ void copy_cols_f32(const float *src, uint32_t rows, uint32_t cols, uint32_t col_
                    uint32_t total_cols, float *dst) {
     if (rows) k_copy_cols_f<<<rows, 256, 0, g_stream>>>(src, rows, cols, col_off, total_cols, dst);
 }
-void dequant_engram_rows(const uint8_t *payload, uint16_t *out, uint32_t rows,
-                         const DecodeState *decode, unsigned layer, const uint64_t *guard) {
-    if (rows) k_dequant_engram<<<rows,256,0,g_stream>>>(payload,out,decode,layer,guard,g_err);
-}
-
-bool cp_transfer(const CpBuffers *slot, const uint64_t *guard, const void *src, void *dst,
-                 unsigned bytes) {
-    if (!bytes || bytes%sizeof(uint4) || bool(src) == bool(dst)) return false;
-    unsigned words = bytes/sizeof(uint4);
-    k_cp_transfer<<<(words+255)/256,256,0,g_stream>>>(slot,guard,static_cast<const uint4 *>(src),
-                                                   static_cast<uint4 *>(dst),words,g_err);
-    return hipGetLastError() == hipSuccess;
+void dequant_engram_rows(const uint8_t *payload, uint16_t *out, uint32_t rows) {
+    if (rows) k_dequant_engram<<<rows,256,0,g_stream>>>(payload,out);
 }
 void engram_gate(const uint16_t *x, const uint16_t *kv, const uint16_t *qw, const uint16_t *kw,
                  const uint8_t *mask, uint32_t rows, uint16_t *out) {

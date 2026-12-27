@@ -213,7 +213,8 @@ void compare_graphs(hm_engine &e, std::vector<unsigned> prompt, unsigned scope, 
             for (unsigned trial = 0; trial < 3; ++trial)
                 reference.compare(prefill(e,prompt,4096,scope,++id,256,rows));
             auto shape = decode_shape(rows,pos);
-            require(shape >= 0 && (e.cp_graph ? e.cp->graphs[shape].exec != nullptr : e.warmed[shape]),
+            require(e.ffn_graph ? (e.ffn_graphs.hits > 0 && !e.ffn_graphs.entries.empty())
+                                : (shape >= 0 && e.warmed[shape]),
                     "decode graph did not run");
         }
     }

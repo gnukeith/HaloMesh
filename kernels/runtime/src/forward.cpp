@@ -334,15 +334,8 @@ hm_engine_status_t apply_engram(Engine &e, int layer_idx, const TensorRef &wkv,
     for (uint32_t r0 = 0, cnt; r0 < rows; r0 += cnt) {
         const auto tile = source.tile(r0,chunk);
         cnt = std::min(tile.original-tile.offset,rows-r0);
-        if (e.cp_capture()) {
-            const uint64_t *guard = nullptr;
-            auto status = e.cp->wait_engram(e,layer_idx,&guard);
-            if (status != HM_ENGINE_OK) return status;
-            ops::dequant_engram_rows(nullptr,e.eng_embed,cnt,e.decode,layer_idx,guard);
-        } else {
-            if (!prefetch.wait(layer_idx,base+r0+cnt)) return HM_ENGINE_E_LOAD;
-            ops::dequant_engram_rows(all_payloads+size_t(r0)*8*HM_ENGRAM_ROW_SLOT_BYTES,e.eng_embed,cnt);
-        }
+        if (!prefetch.wait(layer_idx,base+r0+cnt)) return HM_ENGINE_E_LOAD;
+        ops::dequant_engram_rows(all_payloads+size_t(r0)*8*HM_ENGRAM_ROW_SLOT_BYTES,e.eng_embed,cnt);
         hm_context ctx = ctx_of(e);
         hm_weights ww{wkv.ptr, wkv_scale.ptr};
         auto project = [&](const uint16_t *x, unsigned n, float *out) {
@@ -354,8 +347,7 @@ hm_engine_status_t apply_engram(Engine &e, int layer_idx, const TensorRef &wkv,
             padded_projection(e,e.eng_embed,e.tmp_f32,cnt,launch,2048,25600,project);
         if (st != HM_ENGINE_OK) return st;
         if (!overlap) {
-            auto status = e.cp_capture() ? e.cp->reduce(e,e.tmp_f32,e.eng_kv_bf16,cnt*25600,true)
-                                         : allreduce_f32_to_bf16(e,e.tmp_f32,e.eng_kv_bf16,cnt*25600);
+            auto status = allreduce_f32_to_bf16(e,e.tmp_f32,e.eng_kv_bf16,cnt*25600);
             if (status != HM_ENGINE_OK) return status;
             gate(r0,cnt);
             continue;
@@ -1356,7 +1348,7 @@ bool replicated_decode(const ModelWeights &w) {
 }
 
 static int graph_shape(const Engine &e, unsigned rows, std::span<const Run> runs) {
-    if (!e.hip_graphs || runs.size() != 1 || e.plan.slots.size() != 1 ||
+    if (!e.hip_graphs || e.ffn_graph || runs.size() != 1 || e.plan.slots.size() != 1 ||
         e.plan.slots.front().kind || e.plan.n_image_rows || e.plan.spec_verify != (rows > 1) ||
         e.slot_seq[runs.front().seqslot]->captures.size) return -1;
     int shape = decode_shape(rows,runs.front().p0);
@@ -1473,7 +1465,36 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
                                             !e.pipe && batch.start && e.plan.slots.size() == 1);
         };
         hm_engine_status_t st;
-        if (shape < 0) {
+        if (shape < 0 && ffn &&
+            can_use_ffn_graph(e, L, base, n, batch.count, source.original, e.pipe != nullptr)) {
+            OutputReduction reduction;
+            st = reduction.begin(e, n * kHidden, true);
+            if (st != HM_ENGINE_OK) return st;
+            if (!e.ffn_graphs.is_warmed(n)) {
+                st = launch(&reduction);
+            } else {
+                const void *dest = reduction.dest(e.moe_f32);
+                const FfnGraphKey key = make_ffn_graph_key(
+                    e, uint16_t(layer), n, reduction.slot.slot,
+                    batch.cur == e.h_bf16_b, batch.normalized, dest);
+                if (auto *hit = e.ffn_graphs.find(key)) {
+                    st = hit->graph.replay(e.stream);
+                } else {
+                    auto &entry = e.ffn_graphs.allocate_slot(key);
+                    entry.graph.tx = const_cast<void *>(dest);
+                    st = entry.graph.begin(e.stream);
+                    if (st == HM_ENGINE_OK) st = entry.graph.end(e.stream, launch(&reduction));
+                    if (st == HM_ENGINE_OK) {
+                        entry.populated = (entry.graph.exec != nullptr);
+                        st = entry.graph.replay(e.stream);
+                    } else {
+                        e.ffn_graphs.erase(key);
+                    }
+                }
+            }
+            if (st != HM_ENGINE_OK) return st;
+            st = reduction.finish(e, e.moe_f32, e.ffn_out_x, direct);
+        } else if (shape < 0) {
             st = launch(nullptr);
         } else {
             // acquire waits for the previous post reader. No transport call,
@@ -1481,26 +1502,22 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
             OutputReduction reduction;
             st = reduction.begin(e,n*kHidden,ffn);
             if (st != HM_ENGINE_OK) return st;
-            if (e.cp_capture()) {
+            const auto &slot = reduction.slot;
+            constexpr unsigned stride = std::size(kDecodeRows)*kLayers*2;
+            if (slot.slot >= e.graphs.size()/stride || !slot.tx) return HM_ENGINE_E_PROTOCOL;
+            auto &graph = e.graphs[slot.slot*stride + (shape*kLayers+layer)*2 + ffn];
+            if (!e.warmed[shape]) {
                 st = launch(&reduction);
             } else {
-                const auto &slot = reduction.slot;
-                constexpr unsigned stride = std::size(kDecodeRows)*kLayers*2;
-                if (slot.slot >= e.graphs.size()/stride || !slot.tx) return HM_ENGINE_E_PROTOCOL;
-                auto &graph = e.graphs[slot.slot*stride + (shape*kLayers+layer)*2 + ffn];
-                if (!e.warmed[shape]) {
-                    st = launch(&reduction);
-                } else {
-                    if (!graph.exec) {
-                        graph.tx = slot.tx;
-                        st = graph.begin(e.stream);
-                        if (st != HM_ENGINE_OK) return st;
-                        st = graph.end(e.stream,launch(&reduction));
-                        if (st != HM_ENGINE_OK) return st;
-                    }
-                    if (graph.tx != slot.tx) return HM_ENGINE_E_PROTOCOL;
-                    st = graph.replay(e.stream);
+                if (!graph.exec) {
+                    graph.tx = slot.tx;
+                    st = graph.begin(e.stream);
+                    if (st != HM_ENGINE_OK) return st;
+                    st = graph.end(e.stream,launch(&reduction));
+                    if (st != HM_ENGINE_OK) return st;
                 }
+                if (graph.tx != slot.tx) return HM_ENGINE_E_PROTOCOL;
+                st = graph.replay(e.stream);
             }
             if (st != HM_ENGINE_OK) return st;
             const void *src = ffn ? static_cast<const void *>(e.moe_f32) : e.attn_out_x;
@@ -1639,8 +1656,6 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
         d.ring = e.window_ring + size_t(seq.slot)*kSpecSnapWinBytes;
         d.state = e.comp_state + size_t(seq.slot)*3*4*kKVDim;
         d.picks = seq.dfly_prev_topk;
-        d.engram[0] = prefetch.mapped[0];
-        d.engram[1] = prefetch.mapped[1];
         // Pinned staging is next used by the head, after the layer reductions.
         static_assert(sizeof(d) <= 2*kSpecMaxRows*sizeof(uint32_t));
         std::memcpy(e.arg_host_buf,&d,sizeof(d));
@@ -1654,25 +1669,6 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
             return target_stage(e,batches[b],yoco,prefetch,shape,layer,ffn);
         });
     };
-    if (shape >= 0 && e.cp_graph) {
-        if (!e.cp) return HM_ENGINE_E_PROTOCOL;
-        auto &cp = *e.cp;
-        auto &graph = cp.graphs[shape];
-        if (!graph.exec) {
-            auto status = graph.begin(e.stream);
-            if (status != HM_ENGINE_OK) return status;
-            cp.rows = rows;
-            cp.cursor = 0;
-            cp.capturing = true;
-            status = embed_rows(e,rows);
-            if (status == HM_ENGINE_OK) status = execute();
-            cp.capturing = false;
-            if (status == HM_ENGINE_OK && cp.cursor != kCpOps) status = HM_ENGINE_E_PROTOCOL;
-            status = graph.end(e.stream,status);
-            if (status != HM_ENGINE_OK) return status;
-        }
-        return cp.replay(e,shape,prefetch);
-    }
     auto status = embed_rows(e,rows);
     if (status != HM_ENGINE_OK) return status;
     if (parts.ordered) {
@@ -1700,6 +1696,8 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
     status = execute();
     if (status != HM_ENGINE_OK) return status;
     if (shape >= 0) e.warmed[shape] = true;
+    if (e.ffn_graph && rows >= 1u && rows <= kFfnGraphMaxRows && !e.plan.n_image_rows)
+        e.ffn_graphs.mark_warmed(rows);
     return drain_reduction(e);
 }
 
