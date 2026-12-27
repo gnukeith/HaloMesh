@@ -491,8 +491,15 @@ fn acquire_hit(
     }
 }
 
+// A completion can outlive the HTTP server. Holding the whole AppState here
+// could make the engine worker drop the last scheduler and join itself.
+struct CheckpointStore {
+    keys: Arc<KeyStore>,
+    cache: Arc<Mutex<PrefixCache>>,
+}
+
 fn publish_checkpoint(
-    state: &AppState,
+    state: &CheckpointStore,
     auth: &AuthContext,
     owner: u32,
     model_id: u64,
@@ -966,6 +973,19 @@ async fn acquire_or_coalesce(
     }
 }
 
+struct CancelInferenceOnDrop {
+    cancel: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl Drop for CancelInferenceOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     req: Request,
@@ -1134,9 +1154,12 @@ async fn chat_completions(
         .map(|options| options.include_usage)
         .unwrap_or(false);
 
+    let checkpoints = CheckpointStore {
+        keys: state.keys.clone(),
+        cache: state.cache.clone(),
+    };
     if !request.stream {
         let sink = Arc::new(StringSink::default());
-        let state_for_task = state.clone();
         let auth_task = auth.clone();
         let tokens_for_task = plan.tokens.clone();
         let image_digests = plan.image_hashes.clone();
@@ -1147,7 +1170,7 @@ async fn chat_completions(
             let success = result.is_ok();
             if success && use_prefix_cache {
                 publish_checkpoint(
-                    &state_for_task,
+                    &checkpoints,
                     &auth_task,
                     target_user,
                     model_id,
@@ -1184,12 +1207,18 @@ async fn chat_completions(
                 on_complete,
             )
             .map_err(map_scheduler_error)?;
+        // A disconnect drops this future without returning a timeout. The
+        // completion callback still owns the leases until the worker stops.
+        let mut cancel_guard = CancelInferenceOnDrop {
+            cancel,
+            armed: true,
+        };
         let joined = tokio::time::timeout(state.config.backend_timeout, rx)
             .await
             .map_err(|_| {
-                cancel.store(true, Ordering::Release);
                 ApiError::new(StatusCode::GATEWAY_TIMEOUT, "timeout", "backend timed out")
             })?;
+        cancel_guard.armed = false;
         let result = match joined {
             Err(_) => return Err(ApiError::internal("backend task join error")),
             Ok(Err(err)) => return Err(map_scheduler_error(err)),
@@ -1325,7 +1354,6 @@ async fn chat_completions(
         } else {
             TokenRing::new()
         };
-        let state_for_task = state.clone();
         let auth_task = auth.clone();
         let tokens_for_task = plan.tokens.clone();
         let image_digests = plan.image_hashes.clone();
@@ -1336,7 +1364,7 @@ async fn chat_completions(
             let success = result.is_ok();
             if success && use_prefix_cache {
                 publish_checkpoint(
-                    &state_for_task,
+                    &checkpoints,
                     &auth_task,
                     target_user,
                     model_id,
