@@ -124,13 +124,24 @@ target_include_directories(halomesh_audio_xdna2_core
 )
 target_compile_options(halomesh_audio_xdna2_core PRIVATE ${XDNA2_FLAGS})
 if(HALOMESH_AUDIO_ALLOW_HOST_ROWOPS)
-    string(TOUPPER "${CMAKE_BUILD_TYPE}" _hm_audio_bt)
-    if(NOT _hm_audio_bt STREQUAL "DEBUG")
-        message(FATAL_ERROR
-            "HALOMESH_AUDIO_ALLOW_HOST_ROWOPS=ON requires CMAKE_BUILD_TYPE=Debug; "
-            "forbidden in production Release builds (got '${CMAKE_BUILD_TYPE}')")
+    if(CMAKE_CONFIGURATION_TYPES)
+        string(TOUPPER "${CMAKE_CONFIGURATION_TYPES}" _hm_audio_cts)
+        if(NOT _hm_audio_cts STREQUAL "DEBUG")
+            message(FATAL_ERROR
+                "HALOMESH_AUDIO_ALLOW_HOST_ROWOPS=ON is forbidden with multi-config "
+                "generators that include non-Debug configs "
+                "(CMAKE_CONFIGURATION_TYPES='${CMAKE_CONFIGURATION_TYPES}')")
+        endif()
+    else()
+        string(TOUPPER "${CMAKE_BUILD_TYPE}" _hm_audio_bt)
+        if(NOT _hm_audio_bt STREQUAL "DEBUG")
+            message(FATAL_ERROR
+                "HALOMESH_AUDIO_ALLOW_HOST_ROWOPS=ON requires CMAKE_BUILD_TYPE=Debug; "
+                "forbidden in production Release builds (got '${CMAKE_BUILD_TYPE}')")
+        endif()
     endif()
-    target_compile_definitions(halomesh_audio_xdna2_core PRIVATE HALOMESH_AUDIO_ALLOW_HOST_ROWOPS=1)
+    target_compile_definitions(halomesh_audio_xdna2_core PRIVATE
+        "$<$<CONFIG:Debug>:HALOMESH_AUDIO_ALLOW_HOST_ROWOPS=1>")
 endif()
 
 set(XDNA2_XRT_LIBS)

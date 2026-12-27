@@ -204,6 +204,14 @@ hm_audio_status_t ResidentGraph::project_bias(std::string_view name, In x, Out y
     return HM_AUDIO_OK;
 }
 
+bool host_rowops_compiled_in() {
+#ifdef HALOMESH_AUDIO_ALLOW_HOST_ROWOPS
+    return true;
+#else
+    return false;
+#endif
+}
+
 hm_audio_status_t prepare_resident_host_graph(PluginContext &ctx, XrtHostApi &api,
                                              const std::string &model, const std::string &dir,
                                              std::string &err) {

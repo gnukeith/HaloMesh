@@ -23,6 +23,16 @@
 using namespace hm::audio::xdna2;
 
 extern "C" const hm_audio_npu_vtable_v2_t hm_audio_xdna2_backend_v2;
+namespace hm::audio::xdna2 {
+uint64_t shared_context_extra_bytes(const BucketSelection &sel, uint32_t verify_passes,
+                                    uint64_t precharged_bytes);
+hm_audio_status_t transcribe_features_impl(void *raw_ctx, const float *log_mel, int frames,
+                                           const uint8_t *frame_mask, int num_mels,
+                                           const char *language, int transcript_mode,
+                                           char *out_text, size_t out_text_cap,
+                                           uint32_t *out_verify_passes, char *err,
+                                           size_t err_len);
+}
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #expr); \
     std::exit(1); } } while (false)
 
@@ -938,6 +948,37 @@ void test_resident_caps_and_host_rowops_guard(Fixture &f) {
         CHECK(caps == HM_AUDIO_CAP_V2 && max_batch == 0 && max_verify == 0 && sram == 0);
     }
 
+    // 2-column resident graph on a 1-column device must stay fail-closed.
+    {
+        PluginContext ctx;
+        auto g = std::make_unique<FakeResidentGraph>();
+        g->ready = true;
+        g->cols = 2;
+        ctx.graph = std::move(g);
+        auto one_col = mock_device();
+        one_col.ioctl_fn = [](int, unsigned long req, void *arg, void *) {
+            if (req == DRM_IOCTL_AMDXDNA_GET_INFO) {
+                const auto info = static_cast<amdxdna_drm_get_info *>(arg);
+                if (info->param == DRM_AMDXDNA_QUERY_FIRMWARE_VERSION) {
+                    auto fw = reinterpret_cast<amdxdna_drm_query_firmware_version *>(info->buffer);
+                    fw->major = 1;
+                    fw->minor = 1;
+                } else {
+                    auto meta = reinterpret_cast<amdxdna_drm_query_aie_metadata *>(info->buffer);
+                    meta->cols = 1;
+                    meta->rows = 4;
+                }
+            }
+            return 0;
+        };
+        std::string detail;
+        CHECK(ctx.device.open("fake", one_col, detail) == HM_AUDIO_OK);
+        CHECK(ctx.device.info().aie_cols == 1u);
+        CHECK(api.query_caps(&ctx, &caps, &max_batch, &max_verify, &sram, err, sizeof(err)) ==
+              HM_AUDIO_OK);
+        CHECK(caps == HM_AUDIO_CAP_V2 && max_batch == 0 && max_verify == 0 && sram == 0);
+    }
+
     // Verified resident graph + open device (fw >= 1.1) reports live resident capabilities.
     {
         PluginContext ctx;
@@ -965,8 +1006,7 @@ void test_resident_caps_and_host_rowops_guard(Fixture &f) {
                        HM_AUDIO_CAP_OPTIN_BFP16)) == 0);
     }
 
-#ifndef HALOMESH_AUDIO_ALLOW_HOST_ROWOPS
-    // Production Release builds reject HALOMESH_AUDIO_HOST_ROWOPS=1 before device init.
+    // Host rowops guard matches the compiled-in state of halomesh_audio_xdna2_core.
     {
         struct NoInitHost final : XrtHostApi {
             int init_calls = 0;
@@ -1016,8 +1056,13 @@ void test_resident_caps_and_host_rowops_guard(Fixture &f) {
         PluginContext ctx;
         std::string detail;
         CHECK(!setenv("HALOMESH_AUDIO_HOST_ROWOPS", "1", 1));
-        CHECK(graph::prepare_resident_host_graph(ctx, host, f.dir, "/nonexistent", detail) ==
-              HM_AUDIO_ERR_UNSUPPORTED);
+        const hm_audio_status_t st_one =
+            graph::prepare_resident_host_graph(ctx, host, f.dir, "/nonexistent", detail);
+        if (graph::host_rowops_compiled_in()) {
+            CHECK(st_one == HM_AUDIO_ERR_NPU_UNAVAILABLE);
+        } else {
+            CHECK(st_one == HM_AUDIO_ERR_UNSUPPORTED);
+        }
         CHECK(host.init_calls == 0 && !ctx.graph);
         CHECK(!setenv("HALOMESH_AUDIO_HOST_ROWOPS", "yes", 1));
         CHECK(graph::prepare_resident_host_graph(ctx, host, f.dir, "/nonexistent", detail) ==
@@ -1025,7 +1070,67 @@ void test_resident_caps_and_host_rowops_guard(Fixture &f) {
         CHECK(host.init_calls == 0 && !ctx.graph);
         CHECK(!unsetenv("HALOMESH_AUDIO_HOST_ROWOPS"));
     }
-#endif
+
+    // Unconditional non-package check of multi-pass verify reconciliation (1-pass vs 4-pass).
+    {
+        struct BlankCtcChunk final : NpuChunk {
+            std::vector<uint32_t> prefix;
+            hm_audio_status_t encode(const BucketSelection &, std::span<const uint16_t>,
+                                     std::span<uint32_t> ctc, std::string &) override {
+                std::fill(ctc.begin(), ctc.end(), kDefaultCtcBlankId);
+                return HM_AUDIO_OK;
+            }
+            hm_audio_status_t decode(uint32_t pos, std::span<const uint32_t> in,
+                                     std::span<uint32_t> out, std::string &) override {
+                prefix.resize(pos);
+                constexpr uint32_t target[] = {10, 11, 12, 3};
+                for (size_t j = 0; j < in.size(); ++j) {
+                    prefix.push_back(in[j]);
+                    const auto len = prefix.size();
+                    out[j] = (len >= 6 && len < 10) ? target[len - 6] : 99;
+                }
+                return HM_AUDIO_OK;
+            }
+        };
+        PluginContext ctx;
+        std::string detail;
+        CHECK(ctx.tokenizer.load(f.dir, detail));
+        std::vector<float> mel(101 * 128, 0.0f);
+        mel[0] = std::bit_cast<float>(0x3f808000u);
+        mel[1] = std::bit_cast<float>(0x3f818000u);
+        mel[2] = -0.0f;
+        std::vector<uint8_t> mask(101, 1);
+        mask.back() = 0;
+        BucketSelection sel{};
+        CHECK(select_bucket(101, 100, 512, sel, detail));
+        const uint64_t min_bytes = estimate_chunk_bf16_bytes(sel, 1u, true, 1u);
+        const uint64_t max_bytes = estimate_chunk_bf16_bytes(sel, 8u, true, 1u);
+        char text[32]{};
+        uint32_t passes = 0;
+
+        // CTC spec accepts all 3 draft tokens in 1 pass.
+        ctx.open_chunk = [](PluginContext &) -> std::unique_ptr<NpuChunk> {
+            return std::make_unique<Chunk>();
+        };
+        CHECK(transcribe_features_impl(&ctx, mel.data(), 101, mask.data(), 128, "en",
+                                       HM_AUDIO_VERBATIM, text, sizeof(text), &passes, err,
+                                       sizeof(err)) == HM_AUDIO_OK);
+        CHECK(passes == 1u && !std::strcmp(text, "cat dog fish"));
+        const uint64_t extra_1 = shared_context_extra_bytes(sel, passes, min_bytes);
+        CHECK(extra_1 == 0u && min_bytes + extra_1 < max_bytes);
+
+        // Blank CTC draft falls back to 4 sequential AR verify passes.
+        ctx.open_chunk = [](PluginContext &) -> std::unique_ptr<NpuChunk> {
+            return std::make_unique<BlankCtcChunk>();
+        };
+        CHECK(transcribe_features_impl(&ctx, mel.data(), 101, mask.data(), 128, "en",
+                                       HM_AUDIO_VERBATIM, text, sizeof(text), &passes, err,
+                                       sizeof(err)) == HM_AUDIO_OK);
+        CHECK(passes == 4u && !std::strcmp(text, "cat dog fish"));
+        const uint64_t extra_4 = shared_context_extra_bytes(sel, passes, min_bytes);
+        const uint64_t want_4 = estimate_chunk_bf16_bytes(sel, 4u, true, 1u);
+        CHECK(min_bytes + extra_4 == want_4 && extra_4 > 0u && want_4 < max_bytes);
+    }
 }
 
 void test_resident_graph(const std::string &model, const std::string &dir);
