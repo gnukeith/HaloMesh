@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use bytes::Bytes;
+use serde::ser::SerializeSeq;
+use serde::{Serialize, Serializer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -48,7 +50,8 @@ pub struct TracePayload {
     pub ttft_ms: u64,
     pub decode_tok_s: f64,
     pub has_tools_declared: bool,
-    pub prompt_token_ids: Vec<u32>,
+    #[serde(serialize_with = "serialize_token_ids")]
+    pub prompt_token_ids: Arc<[u32]>,
     pub completion_token_ids: Vec<u32>,
     pub prompt_preview: String,
     pub reasoning_content: String,
@@ -56,7 +59,47 @@ pub struct TracePayload {
     pub tool_calls: Vec<TraceToolCall>,
     pub messages: serde_json::Value,
     pub tools: serde_json::Value,
+    #[serde(skip)]
+    pub raw_request_body: Option<Bytes>,
     pub sampling: TraceSampling,
+}
+
+fn serialize_token_ids<S>(ids: &Arc<[u32]>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let mut seq = serializer.serialize_seq(Some(ids.len()))?;
+    for id in ids.iter() {
+        seq.serialize_element(id)?;
+    }
+    seq.end()
+}
+
+impl TracePayload {
+    /// Extract `messages`, `tools`, and the preview off the request hot path.
+    fn hydrate_raw_request(&mut self) {
+        let Some(raw) = self.raw_request_body.take() else {
+            return;
+        };
+        let (messages, tools) = match serde_json::from_slice::<serde_json::Value>(&raw) {
+            Ok(serde_json::Value::Object(mut object)) => (
+                object
+                    .remove("messages")
+                    .unwrap_or_else(|| serde_json::Value::Array(Vec::new())),
+                object
+                    .remove("tools")
+                    .unwrap_or_else(|| serde_json::Value::Array(Vec::new())),
+            ),
+            _ => (
+                serde_json::Value::Array(Vec::new()),
+                serde_json::Value::Array(Vec::new()),
+            ),
+        };
+        self.has_tools_declared = tools.as_array().is_some_and(|items| !items.is_empty());
+        self.prompt_preview = prompt_preview_from_messages(&messages);
+        self.messages = messages;
+        self.tools = tools;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -183,7 +226,8 @@ impl TraceSink {
         let failed_bg = failed.clone();
 
         tokio::spawn(async move {
-            while let Some(payload) = rx.recv().await {
+            while let Some(mut payload) = rx.recv().await {
+                payload.hydrate_raw_request();
                 match post_json(&parsed, clean_token.as_deref(), &payload).await {
                     Ok(()) => {
                         sent_bg.fetch_add(1, Ordering::Relaxed);
@@ -333,7 +377,7 @@ mod tests {
             ttft_ms: 210,
             decode_tok_s: 42.5,
             has_tools_declared: false,
-            prompt_token_ids: vec![1, 2, 3, 4],
+            prompt_token_ids: Arc::from([1u32, 2, 3, 4]),
             completion_token_ids: vec![10, 11, 12],
             prompt_preview: "hello".to_owned(),
             reasoning_content: "think".to_owned(),
@@ -341,6 +385,7 @@ mod tests {
             tool_calls: vec![],
             messages: serde_json::json!([{"role":"user","content":"hello"}]),
             tools: serde_json::json!([]),
+            raw_request_body: None,
             sampling: TraceSampling {
                 temperature: 0.0,
                 top_p: 1.0,
@@ -354,5 +399,78 @@ mod tests {
         assert!(raw.contains("Authorization: Bearer secret-token"));
         assert!(raw.contains("\"prompt_token_ids\":[1,2,3,4]"));
         assert!(raw.contains("\"completion_token_ids\":[10,11,12]"));
+    }
+
+    #[tokio::test]
+    async fn trace_sink_extracts_messages_and_tools_from_raw_body_off_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut chunk).await.expect("read");
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hdr = std::str::from_utf8(&buf[..pos]).expect("utf8");
+                    let cl: usize = hdr
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + cl {
+                        break;
+                    }
+                }
+            }
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .expect("write");
+            String::from_utf8(buf).expect("utf8")
+        });
+
+        let url = format!("http://{addr}/api/ingest");
+        let sink = TraceSink::spawn(&url, None).expect("spawn");
+        let raw_request = r#"{"model":"m","messages":[{"role":"system","content":"static harness"},{"role":"user","content":"Fix the bug"}],"tools":[{"type":"function","function":{"name":"read"}}]}"#;
+        sink.try_emit(TracePayload {
+            request_id: "req-raw".to_owned(),
+            ts_ms: 1_700_000_000_001,
+            model: "deepseek-v4.1-flash-1214".to_owned(),
+            user_id: 3,
+            stream: false,
+            finish_reason: "stop".to_owned(),
+            prompt_tokens: 2,
+            cached_tokens: 0,
+            completion_tokens: 1,
+            reasoning_tokens: 0,
+            ttft_ms: 10,
+            decode_tok_s: 1.0,
+            has_tools_declared: false,
+            prompt_token_ids: Arc::from([1u32, 2]),
+            completion_token_ids: vec![3],
+            prompt_preview: String::new(),
+            reasoning_content: String::new(),
+            content: "ok".to_owned(),
+            tool_calls: vec![],
+            messages: serde_json::Value::Null,
+            tools: serde_json::Value::Null,
+            raw_request_body: Some(Bytes::from_static(raw_request.as_bytes())),
+            sampling: TraceSampling {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                seed: None,
+            },
+        });
+
+        let raw = server.await.expect("server");
+        assert!(raw.contains("\"messages\":[{\"role\":\"system\""));
+        assert!(raw.contains("\"tools\":[{\"type\":\"function\""));
+        assert!(raw.contains("\"has_tools_declared\":true"));
+        assert!(raw.contains("\"prompt_preview\":\"Fix the bug\""));
     }
 }

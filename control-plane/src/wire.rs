@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
@@ -13,6 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::ffi::{ImageRecord, SamplingParams};
 use crate::prefix::{IMAGE_TOKEN_ID, PAGE_TOKENS};
+use crate::speculation::SpecFormat;
 use crate::tokenizer::HfTokenizer;
 
 pub const IMG: &str = "<｜deepseek_image｜>";
@@ -27,20 +29,21 @@ const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 const MAX_DSML_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-// Bounded display snippets; complete trusted authority is kept separately so
-// tool output can never evict or authorize a call.
-const MAX_ARMOR_CONTEXT_BYTES: usize = 1536;
 /// Complete trusted user authority (ordered current + prior turns, zero
 /// untrusted tool text). Never silently truncated; larger history fails
 /// closed with `ArmorAuthorityError::OverTokenBudget`.
 pub const MAX_ARMOR_AUTHORITY_BYTES: usize = 8 * 1024;
-/// Protected budget for the user's latest instruction. Tool output and static
-/// system/skill catalogs can never evict or truncate it.
-const MAX_ARMOR_INSTRUCTION_BYTES: usize = 768;
-const MAX_ARMOR_PRIOR_USER_BYTES: usize = 160;
-const MAX_ARMOR_TOOL_RESULTS: usize = 3;
-const MAX_ARMOR_TOOL_SNIPPET_BYTES: usize = 160;
-const MAX_ARMOR_TOOL_SECTION_BYTES: usize = 320;
+const MAX_EDIT_VIEW_SOURCE_BYTES: usize = 16 * 1024;
+const MAX_EDIT_VIEW_TOTAL_SOURCE_BYTES: usize = 24 * 1024;
+const MAX_EDIT_VIEW_SOURCES: usize = 4;
+const MIN_EDIT_VIEW_SOURCE_BYTES: usize = 16;
+
+const CALLS_OPEN: &str = "<｜DSML｜ calls>";
+const CALLS_CLOSE: &str = "</｜DSML｜ calls>";
+const INVOKE_OPEN: &str = "<｜DSML｜ invoke name=\"";
+const INVOKE_CLOSE: &str = "</｜DSML｜ invoke>";
+const PARAM_OPEN: &str = "<｜DSML｜ parameter name=\"";
+const PARAM_CLOSE: &str = "</｜DSML｜ parameter>";
 
 /// Fail-closed Tool Armor authority errors decided before any FabricGate or
 /// model work.
@@ -189,11 +192,9 @@ pub struct FunctionCall {
 
 #[derive(Debug, Clone)]
 pub struct PromptPlan {
-    pub tokens: Vec<u32>,
+    pub tokens: Arc<[u32]>,
     pub canonical: String,
     pub user_prompt: String,
-    /// Bounded display snippets, never sent to d1-2B as authorization.
-    pub armor_context: String,
     /// Complete ordered user authority for d1-2B, or a fail-closed error.
     pub armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
     pub image_hashes: Vec<[u8; 32]>,
@@ -467,44 +468,39 @@ pub fn to_json(value: &Value) -> String {
     }
 }
 
-fn extract_image_url(block: &Value) -> Option<String> {
+fn extract_image_url(block: &Value) -> Option<&str> {
     if block.get("type").and_then(Value::as_str) == Some("image_url") {
         let image_url = block.get("image_url")?;
         if let Some(url) = image_url.as_str() {
-            return Some(url.to_owned());
+            return Some(url);
         }
-        return image_url
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        return image_url.get("url").and_then(Value::as_str);
     }
     for key in ["url", "data"] {
         if let Some(value) = block.get(key)
             && let Some(url) = value.as_str()
         {
-            return Some(url.to_owned());
+            return Some(url);
         }
     }
     block
         .get("source")
         .and_then(|source| source.get("url").or(Some(source)))
         .and_then(Value::as_str)
-        .map(str::to_owned)
 }
 
-fn image_detail(block: &Value) -> Option<String> {
+fn image_detail(block: &Value) -> Option<&str> {
     block
         .get("image_url")
         .and_then(|image| image.get("detail"))
         .and_then(Value::as_str)
-        .map(str::to_owned)
 }
 
 fn parse_inline_image(block: &Value) -> Result<ImageRecord, String> {
     let url = extract_image_url(block).ok_or_else(|| "image block lacks a source".to_owned())?;
     let detail = image_detail(block);
-    if let Some(detail) = &detail
-        && !matches!(detail.as_str(), "auto" | "low" | "high")
+    if let Some(detail) = detail
+        && !matches!(detail, "auto" | "low" | "high")
     {
         return Err(format!("invalid image detail: {detail}"));
     }
@@ -534,8 +530,21 @@ fn parse_inline_image(block: &Value) -> Result<ImageRecord, String> {
         digest,
         media_type: mime.to_owned(),
         data,
-        detail,
+        detail: detail.map(str::to_owned),
     })
+}
+
+/// Identity for an inline image block, used to share validation across the
+/// render pass and the Armor authority pass without decoding twice.
+fn image_validation_key(block: &Value) -> Option<[u8; 32]> {
+    let url = extract_image_url(block)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(url.as_bytes());
+    hasher.update(b"\0");
+    if let Some(detail) = image_detail(block) {
+        hasher.update(detail.as_bytes());
+    }
+    Some(*hasher.finalize().as_bytes())
 }
 
 fn reject_literal_image_token(text: &str, what: &str) -> Result<(), String> {
@@ -726,198 +735,6 @@ fn message_reasoning(message: &ChatMessage) -> Option<String> {
         .or_else(|| message.reasoning_text.clone())
 }
 
-fn armor_keep_tail(text: &str, cap: usize) -> String {
-    if text.len() <= cap {
-        return text.to_owned();
-    }
-    let mut begin = text.len() - cap;
-    while begin < text.len() && !text.is_char_boundary(begin) {
-        begin += 1;
-    }
-    text[begin..].to_owned()
-}
-
-fn armor_keep_head(text: &str, cap: usize) -> String {
-    if text.len() <= cap {
-        return text.to_owned();
-    }
-    let mut end = cap;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
-fn armor_block_text(block: &Value) -> Option<String> {
-    match block.get("type").and_then(Value::as_str) {
-        Some("text") => block
-            .get("text")
-            .and_then(Value::as_str)
-            .filter(|text| !text.trim().is_empty())
-            .map(str::to_owned),
-        Some("image") | Some("image_url") => Some(IMG.to_owned()),
-        _ => None,
-    }
-}
-
-fn armor_user_text(message: &ChatMessage) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(Value::String(text)) = &message.content
-        && !text.trim().is_empty()
-    {
-        parts.push(text.clone());
-    }
-    if let Some(Value::Array(blocks)) = &message.content {
-        for block in blocks {
-            if let Some(text) = armor_block_text(block) {
-                parts.push(text);
-            }
-        }
-    }
-    if let Some(blocks) = &message.content_blocks {
-        for block in blocks {
-            if let Some(text) = armor_block_text(block) {
-                parts.push(text);
-            }
-        }
-    }
-    parts.join("\n")
-}
-
-fn armor_tool_value_text(value: &Value) -> String {
-    match value {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter_map(|block| match block.get("type").and_then(Value::as_str) {
-                Some("text") => block.get("text").and_then(Value::as_str),
-                Some("image") | Some("image_url") => Some(IMG),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
-fn armor_tool_texts(message: &ChatMessage) -> Vec<String> {
-    let mut out = Vec::new();
-    if message.role == "tool" {
-        let rendered = match (&message.content_blocks, &message.content) {
-            (Some(blocks), Some(content)) if !content.is_string() => Value::Array(blocks.clone()),
-            (_, Some(content)) => content.clone(),
-            _ => Value::String(String::new()),
-        };
-        let text = armor_tool_value_text(&rendered);
-        if !text.trim().is_empty() {
-            out.push(text);
-        }
-    }
-    if let Some(blocks) = &message.content_blocks {
-        for block in blocks {
-            if block.get("type").and_then(Value::as_str) == Some("tool_result")
-                && let Some(content) = block.get("content")
-            {
-                let text = armor_tool_value_text(content);
-                if !text.trim().is_empty() {
-                    out.push(text);
-                }
-            }
-        }
-    }
-    if let Some(Value::Array(blocks)) = &message.content {
-        for block in blocks {
-            if block.get("type").and_then(Value::as_str) == Some("tool_result")
-                && let Some(content) = block.get("content")
-            {
-                let text = armor_tool_value_text(content);
-                if !text.trim().is_empty() {
-                    out.push(text);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Build the bounded, non-PII Tool Armor context for d1-2B.
-///
-/// Protected order: latest user instruction, then the initial user task (if
-/// different), then a recent prior user turn if short, and only then a small
-/// tool-output summary in whatever bytes remain. System/skill catalogs are
-/// stripped; bulky tool results can never evict a user instruction.
-fn build_armor_context(messages: &[ChatMessage]) -> String {
-    let user_turns: Vec<String> = messages
-        .iter()
-        .filter(|message| message.role == "user")
-        .map(armor_user_text)
-        .filter(|text| !text.trim().is_empty())
-        .collect();
-    let latest = user_turns.last();
-    let initial = user_turns.first().filter(|text| Some(*text) != latest);
-    let previous = if user_turns.len() >= 2 {
-        user_turns
-            .get(user_turns.len() - 2)
-            .filter(|text| Some(*text) != latest && Some(*text) != initial)
-    } else {
-        None
-    };
-
-    let mut out = String::new();
-    if let Some(latest) = latest {
-        out.push_str(&armor_keep_tail(latest.trim(), MAX_ARMOR_INSTRUCTION_BYTES));
-    }
-    if let Some(initial) = initial {
-        out.push_str("\n\nInitial task:\n");
-        out.push_str(&armor_keep_tail(initial.trim(), MAX_ARMOR_PRIOR_USER_BYTES));
-    }
-    if let Some(previous) = previous
-        && previous.len() <= MAX_ARMOR_PRIOR_USER_BYTES
-    {
-        out.push_str("\n\nPrior user turn:\n");
-        out.push_str(previous.trim());
-    }
-
-    let mut tools: Vec<String> = Vec::new();
-    for message in messages {
-        tools.extend(armor_tool_texts(message));
-    }
-    if !tools.is_empty() {
-        let header = "Recent tool output:\n";
-        let remaining = MAX_ARMOR_CONTEXT_BYTES.saturating_sub(out.len() + header.len());
-        let budget = remaining.min(MAX_ARMOR_TOOL_SECTION_BYTES);
-        if budget > 0 {
-            out.push_str("\n\n");
-            out.push_str(header);
-            let start = tools.len().saturating_sub(MAX_ARMOR_TOOL_RESULTS);
-            let mut used = 0usize;
-            for (index, tool) in tools[start..].iter().enumerate() {
-                let snippet = armor_keep_head(tool.trim(), MAX_ARMOR_TOOL_SNIPPET_BYTES);
-                let separator = usize::from(index > 0);
-                if used + separator + snippet.len() > budget {
-                    break;
-                }
-                if index > 0 {
-                    out.push('\n');
-                    used += 1;
-                }
-                out.push_str(&snippet);
-                used += snippet.len();
-            }
-        }
-    }
-    if out.len() > MAX_ARMOR_CONTEXT_BYTES {
-        out.truncate(
-            (0..=MAX_ARMOR_CONTEXT_BYTES)
-                .rev()
-                .find(|&end| out.is_char_boundary(end))
-                .unwrap_or(0),
-        );
-    }
-    out
-}
-
 fn is_blank_or_invisible_armor_text(text: &str) -> bool {
     text.chars().all(|c| {
         c.is_whitespace()
@@ -944,7 +761,10 @@ fn armor_ambiguous(reason: &str) -> ArmorAuthorityError {
 /// tool_result carrier. Any standalone blank, invisible-Unicode, image-only,
 /// null, empty, or malformed user turn fails closed so a prior grant can never
 /// be resurrected.
-fn classify_user_message(message: &ChatMessage) -> Result<Option<String>, ArmorAuthorityError> {
+fn classify_user_message(
+    message: &ChatMessage,
+    validated_images: &HashSet<[u8; 32]>,
+) -> Result<Option<String>, ArmorAuthorityError> {
     let blocks = if let Some(blocks) = &message.content_blocks {
         Some(blocks.as_slice())
     } else if let Some(Value::Array(blocks)) = &message.content {
@@ -980,9 +800,13 @@ fn classify_user_message(message: &ChatMessage) -> Result<Option<String>, ArmorA
                 Some("image") | Some("image_url") => {
                     // Reuse the exact inline-image validator used by build_prompt.
                     // Pixels and image data never enter authority bytes.
-                    parse_inline_image(block).map_err(|reason| {
-                        armor_ambiguous(&format!("invalid image block: {reason}"))
-                    })?;
+                    let already_validated = image_validation_key(block)
+                        .is_some_and(|key| validated_images.contains(&key));
+                    if !already_validated {
+                        parse_inline_image(block).map_err(|reason| {
+                            armor_ambiguous(&format!("invalid image block: {reason}"))
+                        })?;
+                    }
                     has_valid_image = true;
                 }
                 Some("tool_result") => {
@@ -1044,13 +868,16 @@ fn classify_user_message(message: &ChatMessage) -> Result<Option<String>, ArmorA
 /// Build the exact, ordered Tool Armor authority: `current` latest user turn
 /// followed by every prior user turn chronologically. Untrusted tool output
 /// never enters this string.
-fn build_armor_authority(messages: &[ChatMessage]) -> Result<ArmorAuthority, ArmorAuthorityError> {
+fn build_armor_authority(
+    messages: &[ChatMessage],
+    validated_images: &HashSet<[u8; 32]>,
+) -> Result<ArmorAuthority, ArmorAuthorityError> {
     let mut turns: Vec<String> = Vec::new();
     for message in messages {
         if message.role != "user" {
             continue;
         }
-        if let Some(turn) = classify_user_message(message)? {
+        if let Some(turn) = classify_user_message(message, validated_images)? {
             turns.push(turn);
         }
     }
@@ -1131,9 +958,6 @@ pub fn build_prompt(
             }
         }
     }
-    let armor_context = build_armor_context(&request.messages);
-    let armor_authority = build_armor_authority(&request.messages);
-
     // 1. Merge consecutive user turns and tool results (template preprocessing).
     let mut merged: Vec<Msg> = Vec::new();
     for message in &request.messages {
@@ -1374,11 +1198,16 @@ pub fn build_prompt(
     let mut prompt = String::from(BOS);
     let mut system_tools_byte_end: Option<usize> = None;
     let mut images: Vec<ImageRecord> = Vec::new();
-    let render_image_block = |block: &Value, images: &mut Vec<ImageRecord>| -> Result<(), String> {
-        let record = parse_inline_image(block)?;
-        images.push(record);
-        Ok(())
-    };
+    let mut validated_images: HashSet<[u8; 32]> = HashSet::new();
+    let mut render_image_block =
+        |block: &Value, images: &mut Vec<ImageRecord>| -> Result<(), String> {
+            let record = parse_inline_image(block)?;
+            if let Some(key) = image_validation_key(block) {
+                validated_images.insert(key);
+            }
+            images.push(record);
+            Ok(())
+        };
     for (index, message) in merged.iter().enumerate() {
         if index == 0 {
             if thinking || message.role == "system" {
@@ -1556,6 +1385,7 @@ pub fn build_prompt(
         }
     }
     let prompt_opens_think = thinking && prompt.ends_with(THINK_OPEN);
+    let armor_authority = build_armor_authority(&request.messages, &validated_images);
 
     let mut verified_boundary_index: Option<usize> = None;
     let tokens = match system_tools_byte_end {
@@ -1597,10 +1427,9 @@ pub fn build_prompt(
         .into_iter()
         .collect();
     Ok(PromptPlan {
-        tokens,
+        tokens: Arc::from(tokens),
         canonical: prompt,
         user_prompt,
-        armor_context,
         armor_authority,
         image_hashes,
         images,
@@ -1611,25 +1440,6 @@ pub fn build_prompt(
         system_tools_page,
         prefix_boundaries,
     })
-}
-
-fn calls_open() -> String {
-    format!("<{DSML} calls>")
-}
-fn calls_close() -> String {
-    format!("</{DSML} calls>")
-}
-fn invoke_open() -> String {
-    format!("<{DSML} invoke name=\"")
-}
-fn invoke_close() -> String {
-    format!("</{DSML} invoke>")
-}
-fn param_open() -> String {
-    format!("<{DSML} parameter name=\"")
-}
-fn param_close() -> String {
-    format!("</{DSML} parameter>")
 }
 
 /// Length in bytes of the longest suffix of `buf` that is a prefix of `marker`.
@@ -1848,8 +1658,8 @@ impl OutputParser {
                     return Ok(());
                 }
                 Mode::Content => {
-                    let marker = calls_open();
-                    if let Some(pos) = self.buf.find(&marker) {
+                    let marker = CALLS_OPEN;
+                    if let Some(pos) = self.buf.find(marker) {
                         let mut text = self.buf[..pos].to_owned();
                         if text.ends_with("\n\n") {
                             text.truncate(text.len() - 2);
@@ -1868,7 +1678,7 @@ impl OutputParser {
                         }
                         return Ok(());
                     }
-                    let keep = longest_suffix_prefix(&self.buf, &marker);
+                    let keep = longest_suffix_prefix(&self.buf, marker);
                     let mut safe = self.buf.len().saturating_sub(keep);
                     // Hold only the two template separator newlines across fragments.
                     let mut held = 0usize;
@@ -1885,10 +1695,10 @@ impl OutputParser {
                 }
                 Mode::CallsWaiting => {
                     self.check_dsml_limit()?;
-                    let close = calls_close();
-                    let open = invoke_open();
-                    let close_pos = self.buf.find(&close);
-                    let open_pos = self.buf.find(&open);
+                    let close = CALLS_CLOSE;
+                    let open = INVOKE_OPEN;
+                    let close_pos = self.buf.find(close);
+                    let open_pos = self.buf.find(open);
                     match (open_pos, close_pos) {
                         (Some(o), c) if c.is_none_or(|c| o < c) => {
                             let after = o + open.len();
@@ -1939,12 +1749,12 @@ impl OutputParser {
                 }
                 Mode::Invoke => {
                     self.check_dsml_limit()?;
-                    let close = calls_close();
-                    let invoke = invoke_close();
-                    let popen = param_open();
-                    let ci = self.buf.find(&invoke);
-                    let cp = self.buf.find(&popen);
-                    let cc = self.buf.find(&close);
+                    let close = CALLS_CLOSE;
+                    let invoke = INVOKE_CLOSE;
+                    let popen = PARAM_OPEN;
+                    let ci = self.buf.find(invoke);
+                    let cp = self.buf.find(popen);
+                    let cc = self.buf.find(close);
                     match (cp, ci, cc) {
                         (Some(p), i, _) if i.is_none_or(|i| p < i) => {
                             self.buf.drain(..p + popen.len());
@@ -1994,8 +1804,8 @@ impl OutputParser {
                 }
                 Mode::ParamValue => {
                     self.check_dsml_limit()?;
-                    let close = param_close();
-                    if let Some(pos) = self.buf.find(&close) {
+                    let close = PARAM_CLOSE;
+                    if let Some(pos) = self.buf.find(close) {
                         self.param_buf.push_str(&self.buf[..pos]);
                         self.buf.drain(..pos + close.len());
                         self.check_dsml_limit()?;
@@ -2030,7 +1840,7 @@ impl OutputParser {
                         return Err("unterminated DSML parameter".to_owned());
                     }
                     // UTF-8-safe delimiter holdback (never split a code point).
-                    let keep = longest_suffix_prefix(&self.buf, &close);
+                    let keep = longest_suffix_prefix(&self.buf, close);
                     let drain = self.buf.len().saturating_sub(keep);
                     if drain > 0 {
                         let chunk = self.buf[..drain].to_owned();
@@ -2085,38 +1895,309 @@ impl OutputParser {
     }
 }
 
+/// A bounded document view derived from file/tool-result text for
+/// format-aware suffix retrieval. `text` is ready for tokenization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditViewDocument {
+    pub format: SpecFormat,
+    pub text: String,
+}
+
+struct EditSourceCollector {
+    sources: Vec<String>,
+    total_bytes: usize,
+}
+
+impl EditSourceCollector {
+    fn new() -> Self {
+        Self {
+            sources: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.sources.len() >= MAX_EDIT_VIEW_SOURCES
+            || self.total_bytes >= MAX_EDIT_VIEW_TOTAL_SOURCE_BYTES
+    }
+
+    fn push(&mut self, text: &str) {
+        if self.is_full() || text.trim().is_empty() || text.len() < MIN_EDIT_VIEW_SOURCE_BYTES {
+            return;
+        }
+        let remaining = MAX_EDIT_VIEW_TOTAL_SOURCE_BYTES.saturating_sub(self.total_bytes);
+        if remaining < MIN_EDIT_VIEW_SOURCE_BYTES {
+            return;
+        }
+        let mut end = text.len().min(MAX_EDIT_VIEW_SOURCE_BYTES).min(remaining);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end < MIN_EDIT_VIEW_SOURCE_BYTES {
+            return;
+        }
+        let candidate = &text[..end];
+        if self.sources.iter().any(|existing| existing == candidate) {
+            return;
+        }
+        self.total_bytes += end;
+        self.sources.push(candidate.to_owned());
+    }
+}
+
+fn block_text(block: &Value) -> Option<&str> {
+    if block.get("type").and_then(Value::as_str) == Some("text") {
+        block.get("text").and_then(Value::as_str)
+    } else {
+        None
+    }
+}
+
+fn push_content_texts(value: &Value, collector: &mut EditSourceCollector) {
+    match value {
+        Value::String(text) => collector.push(text),
+        Value::Array(blocks) => {
+            for block in blocks {
+                if let Some(text) = block_text(block) {
+                    collector.push(text);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_argument_strings(value: &Value, collector: &mut EditSourceCollector) {
+    match value {
+        Value::String(text) => collector.push(text),
+        Value::Array(items) => {
+            for item in items {
+                push_argument_strings(item, collector);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                push_argument_strings(item, collector);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_tool_result_blocks(blocks: &[Value], collector: &mut EditSourceCollector) {
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("tool_result")
+            && let Some(content) = block.get("content")
+        {
+            push_content_texts(content, collector);
+        }
+    }
+}
+
+fn collect_message_edit_sources(message: &ChatMessage, collector: &mut EditSourceCollector) {
+    match message.role.as_str() {
+        "tool" => {
+            if let Some(blocks) = &message.content_blocks {
+                for block in blocks {
+                    if let Some(text) = block_text(block) {
+                        collector.push(text);
+                    }
+                }
+                push_tool_result_blocks(blocks, collector);
+            }
+            if let Some(content) = &message.content {
+                push_content_texts(content, collector);
+            }
+        }
+        "user" => {
+            if let Some(blocks) = &message.content_blocks {
+                push_tool_result_blocks(blocks, collector);
+            }
+            if let Some(Value::Array(blocks)) = &message.content {
+                push_tool_result_blocks(blocks, collector);
+            }
+        }
+        "assistant" => {
+            if let Some(calls) = &message.tool_calls {
+                for call in calls {
+                    match &call.function.arguments {
+                        Value::String(raw) => {
+                            if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                                push_argument_strings(&parsed, collector);
+                            }
+                        }
+                        other => push_argument_strings(other, collector),
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn looks_like_unified_diff(text: &str) -> bool {
+    let mut has_hunk = false;
+    let mut has_old_header = false;
+    let mut has_new_header = false;
+    for line in text.lines() {
+        if line.starts_with("diff --git ") {
+            return true;
+        }
+        if line.starts_with("@@") {
+            has_hunk = true;
+        } else if line.starts_with("--- ") {
+            has_old_header = true;
+        } else if line.starts_with("+++ ") {
+            has_new_header = true;
+        }
+    }
+    has_hunk && has_old_header && has_new_header
+}
+
+fn json_escaped_view(text: &str) -> String {
+    match serde_json::to_string(text) {
+        Ok(quoted) if quoted.len() >= 2 && quoted.starts_with('"') && quoted.ends_with('"') => {
+            quoted[1..quoted.len() - 1].to_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+fn prefix_diff_lines(text: &str, prefix: char) -> String {
+    let mut out = String::with_capacity(text.len() + 64);
+    for line in text.split_inclusive('\n') {
+        out.push(prefix);
+        out.push_str(line);
+    }
+    out
+}
+
+fn push_edit_view_documents(documents: &mut Vec<EditViewDocument>, source: &str) {
+    if looks_like_unified_diff(source) {
+        documents.push(EditViewDocument {
+            format: SpecFormat::UnifiedDiff,
+            text: source.to_owned(),
+        });
+        let escaped = json_escaped_view(source);
+        if !escaped.is_empty() && escaped != source {
+            documents.push(EditViewDocument {
+                format: SpecFormat::UnifiedDiff,
+                text: escaped,
+            });
+        }
+        return;
+    }
+    documents.push(EditViewDocument {
+        format: SpecFormat::WholeFile,
+        text: source.to_owned(),
+    });
+    let escaped = json_escaped_view(source);
+    if !escaped.is_empty() && escaped != source {
+        documents.push(EditViewDocument {
+            format: SpecFormat::JsonEscaped,
+            text: escaped,
+        });
+    }
+    if source.contains('\n') {
+        documents.push(EditViewDocument {
+            format: SpecFormat::DiffContext,
+            text: prefix_diff_lines(source, ' '),
+        });
+        documents.push(EditViewDocument {
+            format: SpecFormat::DiffDeletion,
+            text: prefix_diff_lines(source, '-'),
+        });
+    }
+}
+
+/// Collect bounded format-aware document views from file/tool-result text in
+/// request messages. Newest sources win the byte budget; returned documents
+/// are ordered oldest-first so the newest stay resident in bounded rings.
+pub fn collect_edit_view_documents(messages: &[ChatMessage]) -> Vec<EditViewDocument> {
+    let mut collector = EditSourceCollector::new();
+    for message in messages.iter().rev() {
+        collect_message_edit_sources(message, &mut collector);
+        if collector.is_full() {
+            break;
+        }
+    }
+    let mut documents = Vec::new();
+    for source in collector.sources.iter().rev() {
+        push_edit_view_documents(&mut documents, source);
+    }
+    documents
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ToolChoiceConstraint {
+    Any,
+    None,
+    Named(String),
+}
+
+/// Slim request-derived validator for `validate_parsed_calls` so streaming
+/// state does not clone the full `ChatRequest`.
+#[derive(Debug, Clone)]
+pub struct ParsedCallValidator {
+    parallel_tool_calls: Option<bool>,
+    available_tools: HashSet<String>,
+    tool_choice: ToolChoiceConstraint,
+}
+
+impl ParsedCallValidator {
+    pub fn from_request(request: &ChatRequest) -> Self {
+        let tool_choice = match &request.tool_choice {
+            Some(Value::String(choice)) if choice == "none" => ToolChoiceConstraint::None,
+            Some(Value::Object(map)) => {
+                let wanted = map
+                    .get("function")
+                    .and_then(Value::as_object)
+                    .and_then(|function| function.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                ToolChoiceConstraint::Named(wanted)
+            }
+            _ => ToolChoiceConstraint::Any,
+        };
+        Self {
+            parallel_tool_calls: request.parallel_tool_calls,
+            available_tools: tool_names(request),
+            tool_choice,
+        }
+    }
+
+    pub fn validate(&self, parsed: &ParsedOutput) -> Result<(), String> {
+        if parsed.tool_calls.is_empty() {
+            return Ok(());
+        }
+        if self.parallel_tool_calls == Some(false) && parsed.tool_calls.len() > 1 {
+            return Err("parallel_tool_calls=false but model emitted multiple calls".to_owned());
+        }
+        for call in &parsed.tool_calls {
+            if !self.available_tools.is_empty() && !self.available_tools.contains(&call.name) {
+                return Err(format!("model emitted unknown tool: {}", call.name));
+            }
+        }
+        match &self.tool_choice {
+            ToolChoiceConstraint::None => {
+                Err("tool_choice=none but model emitted tool calls".to_owned())
+            }
+            ToolChoiceConstraint::Named(wanted) => {
+                if parsed.tool_calls.iter().any(|call| call.name != *wanted) {
+                    Err("model emitted a call outside the named tool_choice".to_owned())
+                } else {
+                    Ok(())
+                }
+            }
+            ToolChoiceConstraint::Any => Ok(()),
+        }
+    }
+}
+
 /// Validate parsed tool calls against allowed tool names, tool_choice and parallel setting.
 pub fn validate_parsed_calls(request: &ChatRequest, parsed: &ParsedOutput) -> Result<(), String> {
-    if parsed.tool_calls.is_empty() {
-        return Ok(());
-    }
-    if request.parallel_tool_calls == Some(false) && parsed.tool_calls.len() > 1 {
-        return Err("parallel_tool_calls=false but model emitted multiple calls".to_owned());
-    }
-    let available = tool_names(request);
-    for call in &parsed.tool_calls {
-        if !available.is_empty() && !available.contains(&call.name) {
-            return Err(format!("model emitted unknown tool: {}", call.name));
-        }
-    }
-    match &request.tool_choice {
-        Some(Value::String(choice)) if choice == "none" => {
-            Err("tool_choice=none but model emitted tool calls".to_owned())
-        }
-        Some(Value::Object(map)) => {
-            let wanted = map
-                .get("function")
-                .and_then(Value::as_object)
-                .and_then(|f| f.get("name"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if parsed.tool_calls.iter().any(|call| call.name != wanted) {
-                return Err("model emitted a call outside the named tool_choice".to_owned());
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
+    ParsedCallValidator::from_request(request).validate(parsed)
 }
 
 pub struct ChunkMeta {
@@ -2325,7 +2406,8 @@ mod tests {
     }
 
     fn authority(messages: &[ChatMessage]) -> Result<String, ArmorAuthorityError> {
-        build_armor_authority(messages).map(|authority| authority.as_str().to_owned())
+        build_armor_authority(messages, &HashSet::new())
+            .map(|authority| authority.as_str().to_owned())
     }
 
     #[test]
