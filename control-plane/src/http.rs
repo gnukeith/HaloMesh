@@ -31,16 +31,17 @@ use crate::prefix::{
 };
 use crate::scheduler::{Scheduler, SchedulerCompletion, SchedulerError};
 use crate::session::{SESSION_HEADER, SessionKey, SessionRequest, parse_session_id};
-use crate::speculation::SpecScope;
+use crate::speculation::{DEFAULT_VIEW_CAPACITY_TOKENS, SpecFormat, SpecScope, SuffixSpeculator};
 use crate::template::DsmlTemplatePlan;
 use crate::tokenizer::{HfTokenizer, IncrementalDetokenizer};
 use crate::trace_sink::{TracePayload, TraceSampling, TraceSink, TraceToolCall, now_unix_ms};
 use crate::wire::{
-    ArmorAuthority, ArmorAuthorityError, ChatMessage, ChatRequest, ChunkMeta, OutputEvent,
-    OutputParser, ParsedCallValidator, ParsedOutput, ParsedToolCall, build_prompt,
-    collect_edit_view_documents, content_chunk, finish_chunk, reasoning_chunk,
-    resolve_format_options, resolve_max_tokens, resolve_sampling, role_chunk, sse_error_frame,
-    sse_frame, tool_args_chunk, tool_start_chunk, usage_chunk, validate_tool_choice,
+    ArmorAuthority, ArmorAuthorityError, ChatMessage, ChatRequest, ChunkMeta,
+    MAX_EDIT_VIEW_SOURCE_BYTES, MAX_EDIT_VIEW_TOTAL_GENERATED_BYTES, OutputEvent, OutputParser,
+    ParsedCallValidator, ParsedOutput, ParsedToolCall, build_prompt, collect_edit_view_documents,
+    content_chunk, finish_chunk, reasoning_chunk, resolve_format_options, resolve_max_tokens,
+    resolve_sampling, role_chunk, sse_error_frame, sse_frame, tool_args_chunk, tool_start_chunk,
+    usage_chunk, validate_tool_choice,
 };
 
 #[derive(Debug, Clone)]
@@ -963,33 +964,93 @@ async fn acquire_or_coalesce(
     }
 }
 
-/// Tokenize bounded edit document views and index them under the user's
-/// speculation scope. Only called when the backend consumes seed drafts; the
-/// scope mirrors the scheduler/worker scope so owner, model, and tokenizer
-/// isolation plus key-revocation purge cover document views too.
-fn commit_edit_views(state: &AppState, scope: SpecScope, messages: &[ChatMessage]) {
+/// Per-request ceiling on edit-view tokens tokenized and committed under the
+/// speculator lock.
+pub const MAX_EDIT_VIEW_TOKENS_PER_REQUEST: usize = DEFAULT_VIEW_CAPACITY_TOKENS * 2;
+
+fn tokenize_edit_views(
+    tokenizer: &HfTokenizer,
+    messages: &[ChatMessage],
+) -> Vec<(SpecFormat, Vec<u32>)> {
     let documents = collect_edit_view_documents(messages);
-    if documents.is_empty() {
+    let mut tokenized = Vec::with_capacity(documents.len());
+    let mut total_bytes = 0usize;
+    let mut total_tokens = 0usize;
+    // Documents arrive oldest-first; spend the byte/token budgets newest-first,
+    // then reverse so newest views are committed last and stay in the ring.
+    for document in documents.into_iter().rev() {
+        if document.text.len() > MAX_EDIT_VIEW_SOURCE_BYTES {
+            continue;
+        }
+        if total_bytes.saturating_add(document.text.len()) > MAX_EDIT_VIEW_TOTAL_GENERATED_BYTES {
+            break;
+        }
+        let Ok(tokens) = tokenizer.encode(&document.text) else {
+            continue;
+        };
+        if tokens.is_empty() {
+            continue;
+        }
+        let kept = &tokens[tokens.len().saturating_sub(DEFAULT_VIEW_CAPACITY_TOKENS)..];
+        let remaining = MAX_EDIT_VIEW_TOKENS_PER_REQUEST.saturating_sub(total_tokens);
+        if remaining == 0 {
+            break;
+        }
+        let take = kept.len().min(remaining);
+        let kept = &kept[kept.len() - take..];
+        if kept.is_empty() {
+            continue;
+        }
+        total_bytes += document.text.len();
+        total_tokens += kept.len();
+        tokenized.push((document.format, kept.to_vec()));
+    }
+    tokenized.reverse();
+    tokenized
+}
+
+fn commit_edit_views_with_gate(
+    speculator: &Mutex<SuffixSpeculator>,
+    scope: SpecScope,
+    collect_and_tokenize: impl FnOnce() -> Vec<(SpecFormat, Vec<u32>)>,
+    gate_open: impl Fn() -> bool,
+) {
+    if !gate_open() {
         return;
     }
-    let mut tokenized = Vec::with_capacity(documents.len());
-    for document in documents {
-        if let Ok(tokens) = state.tokenizer.encode(&document.text)
-            && !tokens.is_empty()
-        {
-            tokenized.push((document.format, tokens));
-        }
-    }
+    let tokenized = collect_and_tokenize();
     if tokenized.is_empty() {
         return;
     }
-    let speculator = state.scheduler.speculator();
     for (format, tokens) in tokenized {
         let Ok(mut guard) = speculator.lock() else {
             return;
         };
+        // Re-check under the speculator lock so a concurrent revoke/purge
+        // cannot leave a revoked request's views stranded in the store.
+        if !gate_open() {
+            return;
+        }
         guard.commit_document(scope, format, &tokens);
     }
+}
+
+/// Tokenize bounded edit document views and index them under the user's
+/// speculation scope. Only called when the backend consumes seed drafts; the
+/// scope mirrors the scheduler/worker scope so owner, model, and tokenizer
+/// isolation plus key-revocation purge cover document views too.
+fn commit_edit_views(
+    state: &AppState,
+    auth: &AuthContext,
+    scope: SpecScope,
+    messages: &[ChatMessage],
+) {
+    commit_edit_views_with_gate(
+        state.scheduler.speculator(),
+        scope,
+        || tokenize_edit_views(&state.tokenizer, messages),
+        || state.keys.dispatch_gate(auth, scope.user_id),
+    );
 }
 
 async fn chat_completions(
@@ -1147,6 +1208,7 @@ async fn chat_completions(
     if state.scheduler.supports_seed_drafts() {
         commit_edit_views(
             &state,
+            &auth,
             SpecScope {
                 user_id: target_user,
                 model_id,
@@ -2260,4 +2322,101 @@ async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
         header::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::speculation::SpecConfig;
+    use std::fs;
+    use std::path::PathBuf;
+
+    static GATE_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn gate_test_dir(label: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "halomesh-http-{label}-{}-{}",
+            std::process::id(),
+            GATE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("temp dir");
+        path
+    }
+
+    fn gate_scope(user_id: u32) -> SpecScope {
+        SpecScope {
+            user_id,
+            model_id: 3,
+            tokenizer_hash: [9; 32],
+        }
+    }
+
+    fn gate_views() -> Vec<(SpecFormat, Vec<u32>)> {
+        vec![(SpecFormat::WholeFile, (1..=32).collect())]
+    }
+
+    #[test]
+    fn edit_view_commit_checks_gate_before_collection_and_under_speculator_lock() {
+        let dir = gate_test_dir("edit-view-gate");
+        let keys = KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys");
+        let speculator = Mutex::new(SuffixSpeculator::new(SpecConfig::default()));
+
+        let revoked_key = keys.add_key(Some(42), false, false).expect("add revoked");
+        let revoked_auth = keys.verify(&revoked_key.raw_key).expect("verify");
+        assert!(keys.revoke(revoked_key.info.id).expect("revoke"));
+        let collected = std::cell::Cell::new(false);
+        commit_edit_views_with_gate(
+            &speculator,
+            gate_scope(42),
+            || {
+                collected.set(true);
+                gate_views()
+            },
+            || keys.dispatch_gate(&revoked_auth, 42),
+        );
+        assert!(
+            !collected.get(),
+            "gate must short-circuit before collection"
+        );
+        assert_eq!(speculator.lock().expect("lock").store_count(), 0);
+
+        let racing_key = keys.add_key(Some(43), false, false).expect("add racing");
+        let racing_auth = keys.verify(&racing_key.raw_key).expect("verify racing");
+        let gate_checks = std::cell::Cell::new(0usize);
+        commit_edit_views_with_gate(
+            &speculator,
+            gate_scope(43),
+            || {
+                assert_eq!(
+                    gate_checks.get(),
+                    1,
+                    "outer gate must run before collection"
+                );
+                gate_views()
+            },
+            || {
+                let checks = gate_checks.get() + 1;
+                gate_checks.set(checks);
+                if checks == 2 {
+                    // Simulate admin revocation landing after the outer gate
+                    // but before the locked speculator commit.
+                    assert!(keys.revoke(racing_key.info.id).expect("revoke under lock"));
+                }
+                keys.dispatch_gate(&racing_auth, 43)
+            },
+        );
+        assert_eq!(gate_checks.get(), 2, "under-lock gate must be re-checked");
+        {
+            let guard = speculator.lock().expect("lock");
+            assert_eq!(guard.store_count(), 0, "revoked key must not commit views");
+            assert!(
+                guard
+                    .query(gate_scope(43), &(1..=24).collect::<Vec<_>>())
+                    .is_none()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

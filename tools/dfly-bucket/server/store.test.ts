@@ -239,6 +239,52 @@ describe("TraceBucketStore", () => {
     expect(counts.test / total).toBeLessThan(0.16);
   });
 
+  test("falls back to content_blocks when message content is absent or empty", () => {
+    const systemPrompt = "You are a coding harness. ".repeat(120);
+    const task = "Update tools/dfly-bucket/server/store.ts split grouping";
+    const parseTrace = (payload: Record<string, unknown>) => {
+      const parsed = parseIngestTrace(payload);
+      if (!parsed.ok) throw new Error(parsed.error);
+      return parsed.trace;
+    };
+    const base = {
+      model: "deepseek-v4.1-flash-1214",
+      user_id: 21,
+      prompt_tokens: 400,
+      completion_tokens: 40,
+      prompt_token_ids: Array.from({ length: 300 }, (_, i) => i + 1),
+    };
+    const plain = parseTrace({
+      ...base,
+      request_id: "content-plain",
+      completion_token_ids: [1],
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: task },
+      ],
+    });
+    const blocksOnly = parseTrace({
+      ...base,
+      request_id: "content-blocks-only",
+      completion_token_ids: [2],
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content_blocks: [{ type: "text", text: task }] },
+      ],
+    });
+    const emptyWithBlocks = parseTrace({
+      ...base,
+      request_id: "content-empty-blocks",
+      completion_token_ids: [3],
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: "", content_blocks: [{ type: "text", text: task }] },
+      ],
+    });
+    expect(assignSplit(blocksOnly)).toBe(assignSplit(plain));
+    expect(assignSplit(emptyWithBlocks)).toBe(assignSplit(plain));
+  });
+
   test("rejects malformed payloads cleanly", () => {
     expect(parseIngestTrace(null).ok).toBe(false);
     expect(parseIngestTrace({ model: "m" }).ok).toBe(false);
