@@ -24,8 +24,10 @@ sys.path.insert(0, str(OPS_DIR))
 import shard_model as sm  # noqa: E402
 
 _DFLY2_ENV = os.environ.get("HALOMESH_TEST_DFLY2_DIR", "")
+_DSPINE2_ENV = os.environ.get("HALOMESH_TEST_DSPINE2_DIR", "")
 _TARGET_ENV = os.environ.get("HALOMESH_TEST_TARGET_DIR", "")
 REAL_DFLY2_DIR = Path(_DFLY2_ENV) if _DFLY2_ENV else None
+REAL_DSPINE2_DIR = Path(_DSPINE2_ENV) if _DSPINE2_ENV else None
 REAL_TARGET_DIR = Path(_TARGET_ENV) if _TARGET_ENV else None
 
 
@@ -456,6 +458,104 @@ def tiny_dfly2_tensors(spec: sm.ModelSpec) -> dict[str, tuple[str, tuple[int, ..
     return t
 
 
+def tiny_dspine2_tensors(spec: sm.ModelSpec) -> dict[str, tuple[str, tuple[int, ...]]]:
+    t: dict[str, tuple[str, tuple[int, ...]]] = {}
+    H = spec.hidden
+    grp = spec.group_rows
+    q_out = spec.q_out
+    o_out = spec.o_out
+    inter = spec.moe_inter
+
+    for i in range(spec.dspine2_aux_layers):
+        t[f"aux_hidden_fusion.aux_norms.{i}.weight"] = ("BF16", (H,))
+    t["aux_hidden_fusion.l40_norm.weight"] = ("BF16", (H,))
+    t["aux_hidden_fusion.down.weight"] = ("BF16", (spec.dspine2_aux_rank, spec.dspine2_aux_layers * H))
+    t["aux_hidden_fusion.gate.weight"] = ("BF16", (spec.dspine2_aux_rank, H))
+    t["aux_hidden_fusion.gate.bias"] = ("BF16", (spec.dspine2_aux_rank,))
+    t["aux_hidden_fusion.up.weight"] = ("BF16", (H, spec.dspine2_aux_rank))
+
+    for l in range(spec.mtp_layers):
+        p = f"mtp.{l}."
+        t[p + "attn.wq_b.weight"] = ("F8_E4M3", (q_out, spec.q_lora))
+        t[p + "attn.wq_b.scale"] = ("F8_E8M0", (q_out // 32, spec.q_lora // 32))
+        t[p + "attn.wo_a.weight"] = ("F8_E4M3", (o_out, grp))
+        t[p + "attn.wo_a.scale"] = ("F8_E8M0", (o_out // 32, grp // 32))
+        t[p + "attn.wo_b.weight"] = ("F8_E4M3", (H, o_out))
+        t[p + "attn.wo_b.scale"] = ("F8_E8M0", (H // 32, o_out // 32))
+        t[p + "attn.wq_a.weight"] = ("F8_E4M3", (spec.q_lora, H))
+        t[p + "attn.wq_a.scale"] = ("F8_E8M0", (spec.q_lora // 32, H // 32))
+        t[p + "attn.wkv.weight"] = ("F8_E4M3", (spec.wkv_dim, H))
+        t[p + "attn.wkv.scale"] = ("F8_E8M0", (spec.wkv_dim // 32, H // 32))
+        t[p + "attn.attn_sink"] = ("F32", (spec.num_heads,))
+        t[p + "attn.q_norm.weight"] = ("BF16", (spec.q_lora,))
+        t[p + "attn.kv_norm.weight"] = ("BF16", (spec.wkv_dim,))
+        t[p + "attn.swa_in_norm.weight"] = ("BF16", (H,))
+        t[p + "attn.swa_wkv.weight"] = ("BF16", (spec.wkv_dim, H))
+        t[p + "attn.swa_kv_norm.weight"] = ("BF16", (spec.wkv_dim,))
+        t[p + "attn.swa_gate"] = ("BF16", (spec.wkv_dim,))
+        t[p + "attn_norm.weight"] = ("BF16", (H,))
+        t[p + "ffn_norm.weight"] = ("BF16", (H,))
+        t[p + "ffn.gate.weight"] = ("BF16", (spec.mtp_experts, H))
+        t[p + "ffn.gate.bias"] = ("F32", (spec.mtp_experts,))
+        for w in ("w1", "w3"):
+            t[p + f"ffn.shared_experts.{w}.weight"] = ("F8_E4M3", (inter, H))
+            t[p + f"ffn.shared_experts.{w}.scale"] = ("F8_E8M0", (inter // 32, H // 32))
+        t[p + "ffn.shared_experts.w2.weight"] = ("F8_E4M3", (H, inter))
+        t[p + "ffn.shared_experts.w2.scale"] = ("F8_E8M0", (H // 32, inter // 32))
+        for e in range(spec.mtp_experts):
+            ep = p + f"ffn.experts.{e}."
+            t[ep + "w1.weight"] = ("I8", (inter, H // 2))
+            t[ep + "w1.scale"] = ("F8_E8M0", (inter, H // 32))
+            t[ep + "w3.weight"] = ("I8", (inter, H // 2))
+            t[ep + "w3.scale"] = ("F8_E8M0", (inter, H // 32))
+            t[ep + "w2.weight"] = ("I8", (H, inter // 2))
+            t[ep + "w2.scale"] = ("F8_E8M0", (H, inter // 32))
+        t[p + "hc_attn_base"] = ("F32", (24,))
+        t[p + "hc_attn_fn"] = ("F32", (24, spec.hc_mult * H))
+        t[p + "hc_attn_scale"] = ("F32", (3,))
+        t[p + "hc_ffn_base"] = ("F32", (24,))
+        t[p + "hc_ffn_fn"] = ("F32", (24, spec.hc_mult * H))
+        t[p + "hc_ffn_scale"] = ("F32", (3,))
+        if l == 0:
+            t[p + "mtp_fusion.eh_proj.weight"] = ("BF16", (H, 2 * H))
+            t[p + "mtp_fusion.enorm.weight"] = ("BF16", (H,))
+            t[p + "mtp_fusion.hnorm.weight"] = ("BF16", (H,))
+            t[p + "mtp_fusion.gate"] = ("BF16", (H,))
+            t[p + "slot_conv.slot_embed"] = ("BF16", (H, spec.dspine2_block_size - 1))
+            t[p + "ctx_slot_init.enorm.weight"] = ("BF16", (H,))
+            t[p + "ctx_slot_init.hnorm.weight"] = ("BF16", (H,))
+            t[p + "ctx_slot_init.down.weight"] = ("BF16", ((spec.dspine2_block_size - 1) * spec.dspine2_ctx_rank, 2 * H))
+            for j in range(spec.dspine2_block_size - 1):
+                t[p + f"ctx_slot_init.up.{j}.weight"] = ("BF16", (H, spec.dspine2_ctx_rank))
+        if l == spec.mtp_layers - 1:
+            t[p + "norm.weight"] = ("BF16", (H,))
+
+    sb = "selected_prefix_bridge."
+    t[sb + "core_ids"] = ("I64", (spec.dspine2_core_k,))
+    t[sb + "fp32_controls.raw_inv_temp"] = ("F32", (spec.dspine2_hops,))
+    t[sb + "fp32_controls.read_res_scales"] = ("F32", (spec.dspine2_hops,))
+    t[sb + "fp32_controls.write_scales"] = ("F32", (spec.dspine2_hops,))
+    t[sb + "fp32_controls.tail_scales"] = ("F32", (3,))
+    t[sb + "fp32_controls.rec_gate_biases"] = ("F32", (max(1, spec.dspine2_hops - 1), spec.dspine2_spine_dim))
+    for h in range(spec.dspine2_hops):
+        t[sb + f"emb_norms.{h}.weight"] = ("BF16", (H,))
+        t[sb + f"read_norms.{h}.weight"] = ("BF16", (H,))
+        t[sb + f"state_norms.{h}.weight"] = ("BF16", (H,))
+        t[sb + f"read_down.{h}.weight"] = ("BF16", (spec.dspine2_translator_rank, H))
+        t[sb + f"read_gate.{h}.weight"] = ("BF16", (spec.dspine2_translator_rank, H))
+        t[sb + f"read_up.{h}.weight"] = ("BF16", (H, spec.dspine2_translator_rank))
+        t[sb + f"write_projs.{h}.weight"] = ("BF16", (H, spec.dspine2_spine_dim))
+    t[sb + "spine_pfx_q.weight"] = ("BF16", (spec.dspine2_spine_dim, H))
+    t[sb + "spine_pfx_k.weight"] = ("BF16", (spec.dspine2_spine_dim, H))
+    t[sb + "spine_pfx_v.weight"] = ("BF16", (spec.dspine2_spine_dim, H))
+    t[sb + "tail_h_norm.weight"] = ("BF16", (H,))
+    t[sb + "tail_embed_norm.weight"] = ("BF16", (H,))
+    t[sb + "tail_gate_proj.weight"] = ("BF16", (spec.dspine2_tail_inter, 2 * H))
+    t[sb + "tail_up_proj.weight"] = ("BF16", (spec.dspine2_tail_inter, 2 * H))
+    t[sb + "tail_down_proj.weight"] = ("BF16", (H, spec.dspine2_tail_inter))
+    return t
+
+
 class ShardModelTests(unittest.TestCase):
     def test_pack_and_repack_hmu2_cli(self) -> None:
         spec = replace(sm.tiny_target_spec(), hidden=256, vocab=192)
@@ -700,7 +800,7 @@ class ShardModelTests(unittest.TestCase):
                                     verbose=False, pack_zip3=True, jobs=2)
             for spec, ckpt in models:
                 sm.verify_shards(spec, ckpt, outputs, verbose=False)
-                suffix = ".dfly" if spec.mode == "dfly2" else ""
+                suffix = ".dfly" if spec.mode == "dfly2" else (".dspine2" if spec.mode == "dspine2" else "")
                 for r in range(3):
                     prefix = f"rank{r}{suffix}"
                     index = sm.parse_hmidx((outputs / f"{prefix}.hmidx").read_bytes())
@@ -1215,7 +1315,7 @@ class ShardModelTests(unittest.TestCase):
             self.assertEqual(summary["tensor_count"], len(tensors))
             sm.shard_checkpoint(spec, ckpt, plan, out_dir, verbose=False)
 
-            suffix = ".dfly" if spec.mode == "dfly2" else ""
+            suffix = ".dfly" if spec.mode == "dfly2" else (".dspine2" if spec.mode == "dspine2" else "")
             top = json.loads((out_dir / f"halomesh_manifest{suffix}.json").read_text())
             self.assertEqual(top["manifest_version"], sm.MANIFEST_VERSION)
             self.assertEqual(top["world_size"], 3)
@@ -1403,9 +1503,75 @@ class ShardModelTests(unittest.TestCase):
         self.assertEqual(summary["mode"], "dfly2")
         self.assertEqual(summary["tensor_count"], 2392)
         self.assertEqual(summary["unique_payload_bytes"], "8847248264")
+
+    def test_tiny_dspine2_roundtrip_and_verify(self) -> None:
+        spec = sm.tiny_dspine2_spec()
+        tensors = tiny_dspine2_tensors(spec)
+        manifests = self._shard_and_verify(spec, tensors)
+        # Verify row/col TP symmetry on aux_hidden_fusion and tail_gate/down.
+        aux_down = next(
+            e for e in manifests[0]["tensors"] if e["name"] == "aux_hidden_fusion.down.weight"
+        )
+        aux_up = next(
+            e for e in manifests[0]["tensors"] if e["name"] == "aux_hidden_fusion.up.weight"
+        )
+        self.assertEqual(aux_down["axis"], "row")
+        self.assertEqual(aux_up["axis"], "col")
+        self.assertEqual(aux_down["local_shape"][0], aux_up["local_shape"][1])
+        tail_gate = next(
+            e for e in manifests[0]["tensors"] if e["name"] == "selected_prefix_bridge.tail_gate_proj.weight"
+        )
+        tail_down = next(
+            e for e in manifests[0]["tensors"] if e["name"] == "selected_prefix_bridge.tail_down_proj.weight"
+        )
+        self.assertEqual(tail_gate["axis"], "row")
+        self.assertEqual(tail_down["axis"], "col")
+        self.assertEqual(tail_gate["local_shape"][0], tail_down["local_shape"][1])
+        # Also verify packed HMU2 + ZIP3 bit-exact roundtrip.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            model = write_safetensors_set(root / "model", tensors, data_fn=structured_data)
+            ckpt = sm.Checkpoint(model)
+            out = root / "packed"
+            sm.shard_checkpoint(
+                spec, ckpt, sm.build_plan(spec, ckpt), out, verbose=False,
+                pack_hmu2=True, pack_zip3=True,
+            )
+            res = sm.verify_shards(spec, ckpt, out, verbose=False)
+            self.assertTrue(res["verified"])
+            self.assertEqual(res["tensors"], len(tensors))
+            self.assertTrue((out / "rank0.dspine2.hmidx").is_file())
+            # Incomplete DSpine2 checkpoints must fail during planning.
+            for omit in (
+                "mtp.1.attn.q_norm.weight",
+                "mtp.1.ffn.experts.0.w3.scale",
+                "mtp.2.hc_ffn_fn",
+            ):
+                bad = {k: v for k, v in tensors.items() if k != omit}
+                bad_dir = write_safetensors_set(root / f"bad-{omit}", bad)
+                with self.assertRaises(sm.ShardError):
+                    sm.build_plan(spec, sm.Checkpoint(bad_dir))
+
+    def test_live_dspine2_header_dry_run(self) -> None:
+        if REAL_DSPINE2_DIR is None or not REAL_DSPINE2_DIR.is_dir():
+            self.skipTest("HALOMESH_TEST_DSPINE2_DIR not set")
+        cmd = [
+            sys.executable,
+            str(OPS_DIR / "shard_model.py"),
+            "--model-dir",
+            str(REAL_DSPINE2_DIR),
+            "--dspine2",
+            "--dry-run",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        summary = json.loads(proc.stdout)
+        self.assertEqual(summary["mode"], "dspine2")
+        self.assertEqual(summary["tensor_count"], 2456)
+        self.assertEqual(summary["unique_payload_bytes"], "8335528876")
         self.assertEqual(
             [r["resident_payload_bytes"] for r in summary["ranks"]],
-            ["3002347528", "3030234184", "3029906504"],
+            ["2813001324", "2806251116", "2803727916"],
         )
         self.assertEqual(summary["engram_layout"]["layers"], [])
 

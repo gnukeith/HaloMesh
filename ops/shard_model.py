@@ -69,6 +69,7 @@ DTYPE_BYTES = {
     "I8": 1,
     "F8_E4M3": 1,
     "F8_E8M0": 1,
+    "I64": 8,
 }
 
 READ_CHUNK_BYTES = 4 * 1024 * 1024
@@ -226,6 +227,15 @@ class ModelSpec:
     engram_compressed_vocab: int
     engram_raw_vocab: int
     engram_pad_token_id: int
+    dspine2_block_size: int = 8
+    dspine2_aux_layers: int = 4
+    dspine2_aux_rank: int = 1024
+    dspine2_ctx_rank: int = 512
+    dspine2_core_k: int = 8192
+    dspine2_translator_rank: int = 512
+    dspine2_spine_dim: int = 512
+    dspine2_tail_inter: int = 5120
+    dspine2_hops: int = 2
 
     @property
     def group_rows(self) -> int:
@@ -342,6 +352,56 @@ def real_dfly2_spec() -> ModelSpec:
     )
 
 
+def real_dspine2_spec() -> ModelSpec:
+    return ModelSpec(
+        mode="dspine2",
+        model_id="dspine2-b8",
+        hidden=5120,
+        vocab=129_280,
+        o_groups=8,
+        heads_per_group=8,
+        head_dim=512,
+        q_lora=1280,
+        wkv_dim=512,
+        o_lora=1024,
+        moe_inter=2304,
+        hc_mult=4,
+        indexer_heads=32,
+        indexer_dim=128,
+        text_layers=0,
+        mtp_layers=3,
+        text_experts=0,
+        mtp_experts=128,
+        dfly_layers=0,
+        dfly_experts=0,
+        vision_blocks=0,
+        vision_dim=0,
+        vision_mlp_dim=0,
+        vision_patch_dim=0,
+        corr_rel_cols=16,
+        markov_dim=256,
+        engram_layer_ids=(),
+        engram_head_dim=256,
+        engram_n_heads=8,
+        engram_max_ngram=4,
+        engram_num_embeddings=(),
+        engram_primes=(),
+        engram_multipliers=(),
+        engram_compressed_vocab=99_092,
+        engram_raw_vocab=129_280,
+        engram_pad_token_id=2,
+        dspine2_block_size=8,
+        dspine2_aux_layers=4,
+        dspine2_aux_rank=1024,
+        dspine2_ctx_rank=512,
+        dspine2_core_k=8192,
+        dspine2_translator_rank=512,
+        dspine2_spine_dim=512,
+        dspine2_tail_inter=5120,
+        dspine2_hops=2,
+    )
+
+
 def tiny_target_spec() -> ModelSpec:
     """Small synthetic spec for full byte-copy round-trip tests."""
     layer_ids = (1, 2)
@@ -425,6 +485,56 @@ def tiny_dfly2_spec() -> ModelSpec:
         engram_compressed_vocab=99_092,
         engram_raw_vocab=129_280,
         engram_pad_token_id=2,
+    )
+
+
+def tiny_dspine2_spec() -> ModelSpec:
+    return ModelSpec(
+        mode="dspine2",
+        model_id="synthetic-dspine2",
+        hidden=160,
+        vocab=128,
+        o_groups=8,
+        heads_per_group=2,
+        head_dim=16,
+        q_lora=64,
+        wkv_dim=32,
+        o_lora=64,
+        moe_inter=96,
+        hc_mult=4,
+        indexer_heads=4,
+        indexer_dim=32,
+        text_layers=0,
+        mtp_layers=3,
+        text_experts=0,
+        mtp_experts=4,
+        dfly_layers=0,
+        dfly_experts=0,
+        vision_blocks=0,
+        vision_dim=0,
+        vision_mlp_dim=0,
+        vision_patch_dim=0,
+        corr_rel_cols=4,
+        markov_dim=256,
+        engram_layer_ids=(),
+        engram_head_dim=256,
+        engram_n_heads=8,
+        engram_max_ngram=4,
+        engram_num_embeddings=(),
+        engram_primes=(),
+        engram_multipliers=(),
+        engram_compressed_vocab=99_092,
+        engram_raw_vocab=129_280,
+        engram_pad_token_id=2,
+        dspine2_block_size=8,
+        dspine2_aux_layers=4,
+        dspine2_aux_rank=96,
+        dspine2_ctx_rank=96,
+        dspine2_core_k=64,
+        dspine2_translator_rank=96,
+        dspine2_spine_dim=96,
+        dspine2_tail_inter=160,
+        dspine2_hops=2,
     )
 
 
@@ -665,6 +775,8 @@ def _scale_partner(name: str, meta_map: dict[str, TensorMeta]) -> str | None:
 def _section_for(name: str, mode: str) -> str:
     if mode == "dfly2":
         return "dfly"
+    if mode == "dspine2":
+        return "dspine2"
     if name.startswith("mtp."):
         return "mtp"
     if name.startswith("vision.") or name.startswith("aligner.") or name in (
@@ -1433,6 +1545,178 @@ def build_plan(spec: ModelSpec, ckpt: Checkpoint) -> ShardPlan:
                 plans[name] = replica(meta)
                 continue
             raise ShardError(f"{name}: unclassified DFly2 tensor")
+
+        if spec.mode == "dspine2":
+            if name.startswith("aux_hidden_fusion."):
+                rest = name[len("aux_hidden_fusion."):]
+                if rest == "l40_norm.weight":
+                    req(meta, "BF16", (spec.hidden,))
+                    plans[name] = replica(meta)
+                    continue
+                am = re.match(r"^aux_norms\.(\d+)\.weight$", rest)
+                if am and int(am.group(1)) < spec.dspine2_aux_layers:
+                    req(meta, "BF16", (spec.hidden,))
+                    plans[name] = replica(meta)
+                    continue
+                if rest == "down.weight":
+                    req(meta, "BF16", (spec.dspine2_aux_rank, spec.dspine2_aux_layers * spec.hidden))
+                    plans[name] = split32_axis(meta, "row", spec.dspine2_aux_rank)
+                    continue
+                if rest == "gate.weight":
+                    req(meta, "BF16", (spec.dspine2_aux_rank, spec.hidden))
+                    plans[name] = split32_axis(meta, "row", spec.dspine2_aux_rank)
+                    continue
+                if rest == "gate.bias":
+                    req(meta, "BF16", (spec.dspine2_aux_rank,))
+                    plans[name] = split32_axis(meta, "row", spec.dspine2_aux_rank)
+                    continue
+                if rest == "up.weight":
+                    req(meta, "BF16", (spec.hidden, spec.dspine2_aux_rank))
+                    plans[name] = split32_axis(meta, "col", spec.dspine2_aux_rank)
+                    continue
+                raise ShardError(f"{name}: unclassified DSpine2 aux_hidden_fusion tensor")
+
+            if name.startswith("selected_prefix_bridge."):
+                rest = name[len("selected_prefix_bridge."):]
+                if rest == "core_ids":
+                    req(meta, "I64", (spec.dspine2_core_k,))
+                    plans[name] = replica(meta)
+                    continue
+                if rest in (
+                    "fp32_controls.raw_inv_temp",
+                    "fp32_controls.read_res_scales",
+                    "fp32_controls.write_scales",
+                ):
+                    req(meta, "F32", (spec.dspine2_hops,))
+                    plans[name] = replica(meta)
+                    continue
+                if rest == "fp32_controls.tail_scales":
+                    req(meta, "F32", (3,))
+                    plans[name] = replica(meta)
+                    continue
+                if rest == "fp32_controls.rec_gate_biases":
+                    req(meta, "F32", (max(1, spec.dspine2_hops - 1), spec.dspine2_spine_dim))
+                    plans[name] = replica(meta)
+                    continue
+                bm = re.match(r"^(emb_norms|read_norms|state_norms)\.(\d+)\.weight$", rest)
+                if bm and int(bm.group(2)) < spec.dspine2_hops:
+                    req(meta, "BF16", (spec.hidden,))
+                    plans[name] = replica(meta)
+                    continue
+                bm = re.match(r"^(read_down|read_gate)\.(\d+)\.weight$", rest)
+                if bm and int(bm.group(2)) < spec.dspine2_hops:
+                    req(meta, "BF16", (spec.dspine2_translator_rank, spec.hidden))
+                    plans[name] = split32_axis(meta, "row", spec.dspine2_translator_rank)
+                    continue
+                bm = re.match(r"^read_up\.(\d+)\.weight$", rest)
+                if bm and int(bm.group(1)) < spec.dspine2_hops:
+                    req(meta, "BF16", (spec.hidden, spec.dspine2_translator_rank))
+                    plans[name] = split32_axis(meta, "col", spec.dspine2_translator_rank)
+                    continue
+                bm = re.match(r"^write_projs\.(\d+)\.weight$", rest)
+                if bm and int(bm.group(1)) < spec.dspine2_hops:
+                    req(meta, "BF16", (spec.hidden, spec.dspine2_spine_dim))
+                    plans[name] = split32_axis(meta, "col", spec.dspine2_spine_dim)
+                    continue
+                if rest in ("spine_pfx_q.weight", "spine_pfx_k.weight", "spine_pfx_v.weight"):
+                    req(meta, "BF16", (spec.dspine2_spine_dim, spec.hidden))
+                    plans[name] = split32_axis(meta, "col", spec.hidden)
+                    continue
+                if rest in ("tail_h_norm.weight", "tail_embed_norm.weight"):
+                    req(meta, "BF16", (spec.hidden,))
+                    plans[name] = replica(meta)
+                    continue
+                if rest in ("tail_gate_proj.weight", "tail_up_proj.weight"):
+                    req(meta, "BF16", (spec.dspine2_tail_inter, 2 * spec.hidden))
+                    plans[name] = split32_axis(meta, "row", spec.dspine2_tail_inter)
+                    continue
+                if rest == "tail_down_proj.weight":
+                    req(meta, "BF16", (spec.hidden, spec.dspine2_tail_inter))
+                    plans[name] = split32_axis(meta, "col", spec.dspine2_tail_inter)
+                    continue
+                raise ShardError(f"{name}: unclassified DSpine2 bridge tensor")
+
+            m = mtp_re.match(name)
+            if m:
+                layer = int(m.group(1))
+                rest = m.group(2)
+                if layer >= spec.mtp_layers:
+                    raise ShardError(f"{name}: DSpine2 stage index out of range")
+                if rest.startswith("attn."):
+                    arest = rest[len("attn."):]
+                    if arest == "swa_in_norm.weight":
+                        req(meta, "BF16", (spec.hidden,))
+                        plans[name] = replica(meta)
+                        continue
+                    if arest in ("swa_kv_norm.weight", "swa_gate"):
+                        req(meta, "BF16", (spec.wkv_dim,))
+                        plans[name] = replica(meta)
+                        continue
+                    if arest == "swa_wkv.weight":
+                        req(meta, "BF16", (spec.wkv_dim, spec.hidden))
+                        plans[name] = split32_axis(meta, "col", spec.hidden)
+                        continue
+                    plans[name] = add_attention(
+                        meta,
+                        arest,
+                        layer,
+                        wo_a_fp8=True,
+                        other_fp8=True,
+                    )
+                    continue
+                if rest in ("attn_norm.weight", "ffn_norm.weight"):
+                    req(meta, "BF16", (spec.hidden,))
+                    plans[name] = replica(meta)
+                    continue
+                if rest == "norm.weight":
+                    if layer != spec.mtp_layers - 1:
+                        raise ShardError(f"{name}: norm belongs to final DSpine2 stage")
+                    req(meta, "BF16", (spec.hidden,))
+                    plans[name] = replica(meta)
+                    continue
+                if rest.startswith("mtp_fusion."):
+                    if layer != 0:
+                        raise ShardError(f"{name}: mtp_fusion belongs to mtp.0")
+                    frest = rest[len("mtp_fusion."):]
+                    if frest == "eh_proj.weight":
+                        req(meta, "BF16", (spec.hidden, 2 * spec.hidden))
+                        plans[name] = split32_axis(meta, "col", 2 * spec.hidden)
+                        continue
+                    if frest in ("enorm.weight", "hnorm.weight", "gate"):
+                        req(meta, "BF16", (spec.hidden,))
+                        plans[name] = replica(meta)
+                        continue
+                    raise ShardError(f"{name}: unclassified DSpine2 mtp_fusion tensor")
+                if rest == "slot_conv.slot_embed":
+                    if layer != 0:
+                        raise ShardError(f"{name}: slot_conv belongs to mtp.0")
+                    req(meta, "BF16", (spec.hidden, spec.dspine2_block_size - 1))
+                    plans[name] = replica(meta)
+                    continue
+                if rest.startswith("ctx_slot_init."):
+                    if layer != 0:
+                        raise ShardError(f"{name}: ctx_slot_init belongs to mtp.0")
+                    crest = rest[len("ctx_slot_init."):]
+                    if crest in ("enorm.weight", "hnorm.weight"):
+                        req(meta, "BF16", (spec.hidden,))
+                        plans[name] = replica(meta)
+                        continue
+                    if crest == "down.weight":
+                        req(meta, "BF16", ((spec.dspine2_block_size - 1) * spec.dspine2_ctx_rank, 2 * spec.hidden))
+                        plans[name] = split32_axis(meta, "col", 2 * spec.hidden)
+                        continue
+                    um = re.match(r"^up\.(\d+)\.weight$", crest)
+                    if um and int(um.group(1)) < spec.dspine2_block_size - 1:
+                        req(meta, "BF16", (spec.hidden, spec.dspine2_ctx_rank))
+                        plans[name] = split32_axis(meta, "col", spec.dspine2_ctx_rank)
+                        continue
+                    raise ShardError(f"{name}: unclassified DSpine2 ctx_slot_init tensor")
+                ffn = add_ffn_common(meta, rest, layer, spec.mtp_experts, fp8_shared=True)
+                if ffn is not None:
+                    plans[name] = ffn
+                    continue
+                raise ShardError(f"{name}: unclassified DSpine2 stage tensor")
+            raise ShardError(f"{name}: unclassified DSpine2 tensor")
         raise ShardError(f"internal: unknown mode {spec.mode}")
 
     # Validate required families are present.
@@ -1487,7 +1771,7 @@ def build_plan(spec: ModelSpec, ckpt: Checkpoint) -> ShardPlan:
                 f"layers.{l}.engram.q_weight",
                 f"layers.{l}.engram.k_weight",
             ]
-    else:
+    elif spec.mode == "dfly2":
         required += ["model.final_norm.weight", "model.mtp_fusion.eh_proj.weight"]
         required += [
             "model.hidden_correction.attention.wq_b.weight",
@@ -1522,6 +1806,96 @@ def build_plan(spec: ModelSpec, ckpt: Checkpoint) -> ShardPlan:
             ]
             for e in range(spec.dfly_experts):
                 required.append(f"model.layers.{l}.ffn.experts.{e}.w1.weight")
+    elif spec.mode == "dspine2":
+        required += [
+            "aux_hidden_fusion.l40_norm.weight",
+            "aux_hidden_fusion.down.weight",
+            "aux_hidden_fusion.gate.weight",
+            "aux_hidden_fusion.gate.bias",
+            "aux_hidden_fusion.up.weight",
+            "mtp.0.mtp_fusion.eh_proj.weight",
+            "mtp.0.mtp_fusion.enorm.weight",
+            "mtp.0.mtp_fusion.hnorm.weight",
+            "mtp.0.mtp_fusion.gate",
+            "mtp.0.slot_conv.slot_embed",
+            "mtp.0.ctx_slot_init.enorm.weight",
+            "mtp.0.ctx_slot_init.hnorm.weight",
+            "mtp.0.ctx_slot_init.down.weight",
+            f"mtp.{spec.mtp_layers - 1}.norm.weight",
+            "selected_prefix_bridge.core_ids",
+            "selected_prefix_bridge.fp32_controls.raw_inv_temp",
+            "selected_prefix_bridge.fp32_controls.read_res_scales",
+            "selected_prefix_bridge.fp32_controls.write_scales",
+            "selected_prefix_bridge.fp32_controls.tail_scales",
+            "selected_prefix_bridge.fp32_controls.rec_gate_biases",
+            "selected_prefix_bridge.spine_pfx_q.weight",
+            "selected_prefix_bridge.spine_pfx_k.weight",
+            "selected_prefix_bridge.spine_pfx_v.weight",
+            "selected_prefix_bridge.tail_h_norm.weight",
+            "selected_prefix_bridge.tail_embed_norm.weight",
+            "selected_prefix_bridge.tail_gate_proj.weight",
+            "selected_prefix_bridge.tail_up_proj.weight",
+            "selected_prefix_bridge.tail_down_proj.weight",
+        ]
+        for i in range(spec.dspine2_aux_layers):
+            required.append(f"aux_hidden_fusion.aux_norms.{i}.weight")
+        for j in range(spec.dspine2_block_size - 1):
+            required.append(f"mtp.0.ctx_slot_init.up.{j}.weight")
+        for h in range(spec.dspine2_hops):
+            required += [
+                f"selected_prefix_bridge.emb_norms.{h}.weight",
+                f"selected_prefix_bridge.read_norms.{h}.weight",
+                f"selected_prefix_bridge.state_norms.{h}.weight",
+                f"selected_prefix_bridge.read_down.{h}.weight",
+                f"selected_prefix_bridge.read_gate.{h}.weight",
+                f"selected_prefix_bridge.read_up.{h}.weight",
+                f"selected_prefix_bridge.write_projs.{h}.weight",
+            ]
+        for l in range(spec.mtp_layers):
+            required += [
+                f"mtp.{l}.attn.wq_a.weight",
+                f"mtp.{l}.attn.wq_a.scale",
+                f"mtp.{l}.attn.q_norm.weight",
+                f"mtp.{l}.attn.wq_b.weight",
+                f"mtp.{l}.attn.wq_b.scale",
+                f"mtp.{l}.attn.wkv.weight",
+                f"mtp.{l}.attn.wkv.scale",
+                f"mtp.{l}.attn.kv_norm.weight",
+                f"mtp.{l}.attn.wo_a.weight",
+                f"mtp.{l}.attn.wo_a.scale",
+                f"mtp.{l}.attn.wo_b.weight",
+                f"mtp.{l}.attn.wo_b.scale",
+                f"mtp.{l}.attn.attn_sink",
+                f"mtp.{l}.attn.swa_in_norm.weight",
+                f"mtp.{l}.attn.swa_wkv.weight",
+                f"mtp.{l}.attn.swa_kv_norm.weight",
+                f"mtp.{l}.attn.swa_gate",
+                f"mtp.{l}.attn_norm.weight",
+                f"mtp.{l}.ffn_norm.weight",
+                f"mtp.{l}.ffn.gate.weight",
+                f"mtp.{l}.ffn.gate.bias",
+                f"mtp.{l}.ffn.shared_experts.w1.weight",
+                f"mtp.{l}.ffn.shared_experts.w1.scale",
+                f"mtp.{l}.ffn.shared_experts.w2.weight",
+                f"mtp.{l}.ffn.shared_experts.w2.scale",
+                f"mtp.{l}.ffn.shared_experts.w3.weight",
+                f"mtp.{l}.ffn.shared_experts.w3.scale",
+                f"mtp.{l}.hc_attn_base",
+                f"mtp.{l}.hc_attn_fn",
+                f"mtp.{l}.hc_attn_scale",
+                f"mtp.{l}.hc_ffn_base",
+                f"mtp.{l}.hc_ffn_fn",
+                f"mtp.{l}.hc_ffn_scale",
+            ]
+            for e in range(spec.mtp_experts):
+                required += [
+                    f"mtp.{l}.ffn.experts.{e}.w1.weight",
+                    f"mtp.{l}.ffn.experts.{e}.w1.scale",
+                    f"mtp.{l}.ffn.experts.{e}.w2.weight",
+                    f"mtp.{l}.ffn.experts.{e}.w2.scale",
+                    f"mtp.{l}.ffn.experts.{e}.w3.weight",
+                    f"mtp.{l}.ffn.experts.{e}.w3.scale",
+                ]
     missing_required = [n for n in required if n not in headers]
     if missing_required:
         raise ShardError(
@@ -2164,10 +2538,10 @@ HMIDX_TENSOR_STRUCT = struct.Struct("<5Q12I32s32s")
 HMIDX_FLAG_REPLICATED = 0x1
 HMIDX_FLAG_SCALE = 0x2
 HMIDX_DTYPE_CODES = {
-    "BF16": 0, "F16": 1, "F32": 2, "F64": 3, "I8": 4, "F8_E4M3": 5, "F8_E8M0": 6
+    "BF16": 0, "F16": 1, "F32": 2, "F64": 3, "I8": 4, "F8_E4M3": 5, "F8_E8M0": 6, "I64": 7
 }
 HMIDX_AXIS_CODES = {"full": 0, "row": 1, "col": 2, "flat": 3}
-HMIDX_SECTION_CODES = {"text": 0, "mtp": 1, "vision": 2, "dfly": 3}
+HMIDX_SECTION_CODES = {"text": 0, "mtp": 1, "vision": 2, "dfly": 3, "dspine2": 4}
 HMIDX_STORAGE_CODES = {
     "raw": 0, "ue8m0_2bit": 1, "zipserv3b_bf16": 2, "mode_a_attn": 3
 }
@@ -3686,7 +4060,7 @@ def shard_checkpoint(
     layout_json = engram_layout_json(spec)
     model_name = spec.model_id
 
-    suffix = ".dfly" if spec.mode == "dfly2" else ""
+    suffix = ".dfly" if spec.mode == "dfly2" else (".dspine2" if spec.mode == "dspine2" else "")
     rank_entries = []
     for rank in range(WORLD_SIZE):
         tensors_json = []
@@ -3923,7 +4297,7 @@ def _reconstruct_hash_local(
 
 def verify_shards(spec: ModelSpec, ckpt: Checkpoint, output_dir: Path, verbose: bool = True) -> dict:
     output_dir = Path(output_dir)
-    suffix = ".dfly" if spec.mode == "dfly2" else ""
+    suffix = ".dfly" if spec.mode == "dfly2" else (".dspine2" if spec.mode == "dspine2" else "")
     top_path = output_dir / f"halomesh_manifest{suffix}.json"
     if suffix and not top_path.exists():
         suffix = ""
@@ -4536,6 +4910,8 @@ def _repack_layout(manifest: dict) -> None:
     if manifest["mode"] == "dfly2":
         # DFly2 has no Engram columns, so the legacy ownership rule is immaterial.
         manifest.update(layout=LAYOUT_ID, engram_layout=engram_layout_json(real_dfly2_spec()))
+    elif manifest["mode"] == "dspine2":
+        manifest.update(layout=LAYOUT_ID, engram_layout=engram_layout_json(real_dspine2_spec()))
     elif manifest["layout"] != LAYOUT_ID and manifest.get("engram_layers"):
         print("warning: legacy Engram ownership preserved. The current HMIDX loader "
               "assumes V2 column ownership. Re-shard from the checkpoint before deployment.",
@@ -4564,7 +4940,7 @@ def _repack(
     try:
         with tempfile.TemporaryDirectory(dir=output) as td:
             stage = Path(td)
-            for suffix in ("", ".dfly"):
+            for suffix in ("", ".dfly", ".dspine2"):
                 paths = [source / f"rank{r}{suffix}.manifest.json" for r in ranks]
                 if not any(p.exists() for p in paths):
                     continue
@@ -4578,8 +4954,9 @@ def _repack(
                     manifest = json.loads(raw)
                     if (manifest["rank"] != rank or manifest["world_size"] != WORLD_SIZE
                             or not manifest["sections"] or manifest["manifest_version"] not in (1, 2)
-                            or manifest["mode"] not in ("target", "dfly2")
-                            or (suffix and manifest["mode"] != "dfly2")):
+                            or manifest["mode"] not in ("target", "dfly2", "dspine2")
+                            or (suffix == ".dfly" and manifest["mode"] != "dfly2")
+                            or (suffix == ".dspine2" and manifest["mode"] != "dspine2")):
                         raise ShardError(f"invalid manifest header: {path.name}")
                     if top is not None:
                         records = [e for e in top["rank_manifests"] if e["rank"] == rank]
@@ -4595,7 +4972,7 @@ def _repack(
                         )
                     for layer in manifest.get("engram_layers", []):
                         _copy_engram(source, stage, rank, layer)
-                    out_suffix = ".dfly" if manifest["mode"] == "dfly2" else suffix
+                    out_suffix = ".dfly" if manifest["mode"] == "dfly2" else (".dspine2" if manifest["mode"] == "dspine2" else suffix)
                     rank_entries.append(_write_rank_index(stage, manifest, out_suffix))
                 results.extend(rank_entries)
                 if top is not None:
@@ -4641,6 +5018,7 @@ def _cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, help="new directory for repacked shards")
     parser.add_argument("--ranks", help="comma-separated ranks to repack (default 0,1,2)")
     parser.add_argument("--dfly2", action="store_true", help="DFly2-B6 drafter sharding mode")
+    parser.add_argument("--dspine2", action="store_true", help="DSpine2-B8 drafter sharding mode")
     parser.add_argument("--dry-run", action="store_true", help="header-only plan, writes nothing")
     parser.add_argument("--verify", action="store_true", help="verify existing shards against source")
     packing = parser.add_mutually_exclusive_group()
@@ -4657,6 +5035,8 @@ def _cli(argv: list[str] | None = None) -> int:
 
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    if args.dfly2 and args.dspine2:
+        parser.error("--dfly2 and --dspine2 cannot be combined")
     if args.pack_bitexact and (args.pack_zip3 or args.pack_hmu2):
         parser.error("--pack-bitexact cannot be combined with --pack-zip3 or --pack-hmu2")
     try:
@@ -4664,7 +5044,7 @@ def _cli(argv: list[str] | None = None) -> int:
             if not args.in_dir or not args.out_dir:
                 parser.error("--repack-zip3/--repack-hmu2 requires --in-dir and --out-dir")
             if any((args.verify, args.dry_run, args.model_dir, args.output_dir,
-                    args.dfly2, args.pack_bitexact)):
+                    args.dfly2, args.dspine2, args.pack_bitexact)):
                 parser.error("--repack-zip3/--repack-hmu2 cannot be combined with checkpoint options")
             ranks = sorted(int(r) for r in (args.ranks or "0,1,2").split(","))
             zip3 = args.repack_zip3 or args.pack_zip3
@@ -4678,7 +5058,11 @@ def _cli(argv: list[str] | None = None) -> int:
             parser.error(
                 "use --model-dir for sharding, or --repack-zip3/--repack-hmu2 for existing shards"
             )
-        spec = real_dfly2_spec() if args.dfly2 else real_target_spec()
+        spec = (
+            real_dspine2_spec()
+            if args.dspine2
+            else (real_dfly2_spec() if args.dfly2 else real_target_spec())
+        )
         ckpt = Checkpoint(Path(args.model_dir))
         if args.dry_run:
             plan = build_plan(spec, ckpt)
