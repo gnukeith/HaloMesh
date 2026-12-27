@@ -116,6 +116,7 @@ struct hm_rdma_engine {
     uint64_t acquired_tx_slot = 0;
     uint32_t acquired_slot = 0;
     uint32_t acquired_mode = 0;
+    uint32_t acquired_chunk_max = 0;
     uint32_t acquired_tile_count = 0;
     uint32_t acquired_tail_cols = 0;
     uint32_t acquired_rows = 0;

@@ -29,6 +29,8 @@ bool g_reverse_polls = false;
 bool g_hold_root_broadcast = false;
 int g_hold_root = -1;
 std::atomic<uint32_t> g_hold_seq{0xffffffffu};
+bool g_verify_inline = false;
+bool g_verify_signal_run = false;
 
 struct Endpoint {
     std::mutex mutex;
@@ -48,6 +50,7 @@ struct Endpoint {
     int first_gather_chunk = -1;
     std::deque<ibv_wc> delayed;
     bool delay_ready = false;
+    uint32_t unsignaled_run[HM_RDMA_MAX_LANES]{};
 
     void push(ibv_wc wc) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -97,6 +100,27 @@ struct Endpoint {
             auto &dst = ready ? peer.credit_dst : gather ? peer.out[slot] : peer.rx[slot];
             const auto &src = *wr->sg_list;
             REQUIRE(wr->wr.rdma.rkey == dst.rkey);
+            if (g_verify_inline) {
+                const auto &link = ep.engine->links[ep.link_index];
+                uint32_t limit = std::min<uint32_t>(link.actual_inline,
+                                                    HM_RDMA_INLINE_MAX_BYTES);
+                if (ep.engine->cfg.inline_bytes != 0) {
+                    limit = std::min(limit, ep.engine->cfg.inline_bytes);
+                }
+                REQUIRE(bool(wr->send_flags & IBV_SEND_INLINE) ==
+                        (src.length <= limit));
+            }
+            if (g_verify_signal_run) {
+                const uint32_t lane = qp->qp_num - 1;
+                REQUIRE(lane < HM_RDMA_MAX_LANES);
+                uint32_t &run = ep.unsignaled_run[lane];
+                if (wr->send_flags & IBV_SEND_SIGNALED) {
+                    run = 0;
+                } else {
+                    ++run;
+                    REQUIRE(run <= HM_RDMA_SIGNAL_STRIDE);
+                }
+            }
             uint64_t off = wr->wr.rdma.remote_addr - reinterpret_cast<uint64_t>(dst.addr);
             if (ready) {
                 REQUIRE(qp->qp_num == 1 && off == 0 && src.length == sizeof(peer.credit_in));
@@ -126,7 +150,19 @@ struct Endpoint {
             wc.imm_data = wr->imm_data;
             wc.byte_len = src.length;
             if (g_reverse_polls && !gather) {
-                if (chunk == 3) {
+                uint32_t last_chunk = 3;
+                if (ep.engine->acquired_chunk_max > 0) {
+                    uint64_t b[4] = {0, 0, 0, 0};
+                    REQUIRE(hm_rdma_shard_bounds(ep.engine->acquired_wire_bytes, b) ==
+                            HM_TRANSPORT_OK);
+                    const unsigned receiver_rank = peer.engine->cfg.node_id;
+                    const uint64_t blocks =
+                        (b[receiver_rank + 1] - b[receiver_rank] + 63) / 64;
+                    const uint64_t count =
+                        std::min<uint64_t>(ep.engine->acquired_chunk_max, blocks);
+                    last_chunk = count == 0 ? 0u : static_cast<uint32_t>(count - 1);
+                }
+                if (chunk == last_chunk) {
                     std::lock_guard<std::mutex> lock(peer.mutex);
                     for (const auto &held : ep.deferred) {
                         peer.completions.push_back(held);
@@ -231,6 +267,8 @@ struct Rank {
                 qp.qp_num = lane + 1;
                 link.lanes[lane].qp = &qp;
                 link.lanes[lane].rq_outstanding = link.lanes[lane].rq_depth = 128;
+                hm_rdma_signal_state_init(
+                    &link.lanes[lane].signal, HM_RDMA_SIGNAL_STRIDE);
             }
             for (unsigned s = 0; s < slots; ++s) {
                 const unsigned key = id * 100 + i * 10 + s;
@@ -289,9 +327,16 @@ struct Rank {
         REQUIRE(c.slot == slot && lane.completed_wr_total == late.wr_id);
     }
 
-    void run_collective(unsigned bytes, hm_rdma_mode_t mode) {
+    void run_collective(unsigned bytes, hm_rdma_mode_t mode,
+                        unsigned max_chunks = 0, bool chunked_api = false) {
         hm_rdma_collective_t c{};
-        REQUIRE(hm_rdma_engine_acquire_ex(&engine, bytes, mode, 0, 0, 0, &c) == HM_TRANSPORT_OK);
+        if (max_chunks == 0 && !chunked_api) {
+            REQUIRE(hm_rdma_engine_acquire_ex(&engine, bytes, mode, 0, 0, 0, &c) ==
+                    HM_TRANSPORT_OK);
+        } else {
+            REQUIRE(hm_rdma_engine_acquire_chunked(
+                        &engine, bytes, mode, max_chunks, &c) == HM_TRANSPORT_OK);
+        }
         REQUIRE(c.slot == c.seq % slots && !c.result);
         REQUIRE(c.result_storage == out.data() + c.slot * stride);
         REQUIRE(hm_rdma_collective_result_storage(&engine, &c) == c.result_storage);
@@ -349,6 +394,228 @@ struct Rank {
         }
     }
 };
+
+void test_inline_data_and_chunked_validation() {
+    {
+        auto ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+            ranks[r].init(r, 1u, ranks.get());
+        }
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) ranks[r].connect();
+        auto &engine = ranks[0].engine;
+        hm_rdma_collective_t c{};
+        REQUIRE(hm_rdma_engine_acquire_chunked(
+                    nullptr, 20480, HM_RDMA_MODE_TWO_ROUND_FP32, 4, &c) ==
+                HM_TRANSPORT_E_INVALID);
+        REQUIRE(hm_rdma_engine_acquire_chunked(
+                    &engine, 20480, HM_RDMA_MODE_TWO_ROUND_FP32, 4, nullptr) ==
+                HM_TRANSPORT_E_INVALID);
+        REQUIRE(hm_rdma_engine_acquire_chunked(
+                    &engine, 20480, HM_RDMA_MODE_ONE_ROUND_FP32, 4, &c) ==
+                HM_TRANSPORT_E_INVALID);
+        REQUIRE(hm_rdma_engine_acquire_chunked(
+                    &engine, 20480, HM_RDMA_MODE_TWO_ROUND_FP32, 65, &c) ==
+                HM_TRANSPORT_E_INVALID);
+        REQUIRE(hm_rdma_engine_acquire_chunked(
+                    &engine, 200, HM_RDMA_MODE_PREFILL_BF16_RS_AG, 4, &c) ==
+                HM_TRANSPORT_E_INVALID);
+    }
+    // Inline packing respects both the granted provider cap and the 96 B cap.
+    g_verify_inline = true;
+    for (size_t nbytes : {size_t(1), size_t(8), size_t(31), size_t(32),
+                          size_t(33), size_t(64), size_t(95), size_t(96),
+                          size_t(97), size_t(128)}) {
+        auto ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+            ranks[r].init(r, HM_RDMA_MAX_LANES, ranks.get());
+        }
+        const uint32_t caps[HM_RDMA_WORLD_SIZE] = {32u, 96u, 101u};
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+            ranks[r].connect();
+            for (auto &link : ranks[r].engine.links) {
+                link.actual_inline = caps[r];
+            }
+        }
+        std::thread workers[HM_RDMA_WORLD_SIZE];
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+            workers[r] = std::thread([&, r]() {
+                std::vector<uint8_t> buf(nbytes);
+                if (r == 0) {
+                    for (size_t i = 0; i < nbytes; ++i) {
+                        buf[i] = static_cast<uint8_t>((i * 29u + 11u) & 0xffu);
+                    }
+                } else {
+                    std::memset(buf.data(), 0x5a, nbytes);
+                }
+                REQUIRE(hm_rdma_broadcast_bytes(
+                            &ranks[r].engine, 0, 0, buf.data(), nbytes) ==
+                        HM_TRANSPORT_OK);
+                if (r != 0) {
+                    for (size_t i = 0; i < nbytes; ++i) {
+                        REQUIRE(buf[i] ==
+                                static_cast<uint8_t>((i * 29u + 11u) & 0xffu));
+                    }
+                }
+            });
+        }
+        for (auto &worker : workers) worker.join();
+    }
+    g_verify_inline = false;
+
+    // More than HM_RDMA_SIGNAL_STRIDE unsignaled chunks on one QP must still
+    // produce a signaled WR within the bounded unsignaled window.
+    g_verify_signal_run = true;
+    {
+        auto ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+            ranks[r].init(r, 1u, ranks.get());
+        }
+        std::thread workers[HM_RDMA_WORLD_SIZE];
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+            ranks[r].connect();
+            workers[r] = std::thread([&, r]() {
+                ranks[r].run_collective(20480, HM_RDMA_MODE_TWO_ROUND_FP32, 64);
+                ranks[r].run_collective(20480, HM_RDMA_MODE_PREFILL_RS_BF16_AG, 64);
+            });
+        }
+        for (auto &worker : workers) worker.join();
+    }
+    g_verify_signal_run = false;
+}
+
+void test_chunked_collectives() {
+    struct ChunkedCase {
+        unsigned bytes;
+        hm_rdma_mode_t mode;
+    };
+    const ChunkedCase cases[] = {
+        {192u, HM_RDMA_MODE_TWO_ROUND_FP32},
+        {436u, HM_RDMA_MODE_TWO_ROUND_FP32},
+        {20480u, HM_RDMA_MODE_TWO_ROUND_FP32},
+        {122880u, HM_RDMA_MODE_TWO_ROUND_FP32},
+        {2u * 1024u * 1024u + 12u, HM_RDMA_MODE_TWO_ROUND_FP32},
+        {192u, HM_RDMA_MODE_PREFILL_RS_BF16_AG},
+        {436u, HM_RDMA_MODE_PREFILL_RS_BF16_AG},
+        {20480u, HM_RDMA_MODE_PREFILL_RS_BF16_AG},
+        {122880u, HM_RDMA_MODE_PREFILL_RS_BF16_AG},
+        {260u, HM_RDMA_MODE_PREFILL_BF16_RS_AG},
+        {384u, HM_RDMA_MODE_PREFILL_BF16_RS_AG},
+        {436u, HM_RDMA_MODE_PREFILL_BF16_RS_AG},
+        {20480u, HM_RDMA_MODE_PREFILL_BF16_RS_AG},
+        {122880u, HM_RDMA_MODE_PREFILL_BF16_RS_AG},
+    };
+    for (unsigned lanes : {1u, 2u, 4u}) {
+        auto ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+            ranks[r].init(r, lanes, ranks.get());
+        }
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) ranks[r].connect();
+        for (const auto &tc : cases) {
+            const unsigned chunks[] = {1u, 2u, 3u, 4u, 8u, 16u};
+            const bool large = tc.bytes > 1024u * 1024u;
+            for (unsigned max_chunks : chunks) {
+                if (large && max_chunks != 1u && max_chunks != 4u &&
+                    max_chunks != 8u) {
+                    continue;
+                }
+                std::thread workers[HM_RDMA_WORLD_SIZE];
+                for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+                    workers[r] = std::thread([&, r]() {
+                        ranks[r].run_collective(tc.bytes, tc.mode, max_chunks);
+                    });
+                }
+                for (auto &worker : workers) worker.join();
+            }
+        }
+    }
+    for (unsigned lanes : {1u, 2u, 4u}) {
+        g_reverse_polls = true;
+        auto ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+            ranks[r].init(r, lanes, ranks.get());
+        }
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) ranks[r].connect();
+        const ChunkedCase reverse_cases[] = {
+            {384u, HM_RDMA_MODE_TWO_ROUND_FP32},
+            {436u, HM_RDMA_MODE_PREFILL_RS_BF16_AG},
+            {436u, HM_RDMA_MODE_PREFILL_BF16_RS_AG},
+            {20480u, HM_RDMA_MODE_TWO_ROUND_FP32},
+            {20480u, HM_RDMA_MODE_PREFILL_RS_BF16_AG},
+            {20480u, HM_RDMA_MODE_PREFILL_BF16_RS_AG},
+            {122880u, HM_RDMA_MODE_PREFILL_RS_BF16_AG},
+        };
+        for (const auto &tc : reverse_cases) {
+            for (unsigned max_chunks : {4u, 8u, 16u}) {
+                std::thread workers[HM_RDMA_WORLD_SIZE];
+                for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+                    workers[r] = std::thread([&, r]() {
+                        ranks[r].run_collective(tc.bytes, tc.mode, max_chunks);
+                    });
+                }
+                for (auto &worker : workers) worker.join();
+            }
+        }
+        g_reverse_polls = false;
+    }
+}
+
+void test_engine_mode_equivalence() {
+    struct EqCase {
+        unsigned bytes;
+        hm_rdma_mode_t one;
+        hm_rdma_mode_t two;
+        unsigned output_bytes;
+    };
+    const EqCase cases[] = {
+        {436u, HM_RDMA_MODE_ONE_ROUND_FP32, HM_RDMA_MODE_TWO_ROUND_FP32, 436u},
+        {20480u, HM_RDMA_MODE_ONE_ROUND_FP32, HM_RDMA_MODE_TWO_ROUND_FP32, 20480u},
+        {436u, HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16,
+         HM_RDMA_MODE_PREFILL_RS_BF16_AG, 218u},
+        {20480u, HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16,
+         HM_RDMA_MODE_PREFILL_RS_BF16_AG, 10240u},
+        {384u, HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16,
+         HM_RDMA_MODE_PREFILL_BF16_RS_AG, 192u},
+        {20480u, HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16,
+         HM_RDMA_MODE_PREFILL_BF16_RS_AG, 10240u},
+    };
+    for (const auto &tc : cases) {
+        auto one = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
+        auto two = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+            one[r].init(r, 4u, one.get());
+            two[r].init(r, 4u, two.get());
+        }
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+            one[r].connect();
+            two[r].connect();
+        }
+        for (unsigned max_chunks : {0u, 1u, 4u, 16u}) {
+            std::thread one_workers[HM_RDMA_WORLD_SIZE];
+            for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+                one_workers[r] = std::thread([&, r]() {
+                    one[r].run_collective(tc.bytes, tc.one);
+                });
+            }
+            for (auto &worker : one_workers) worker.join();
+            std::thread two_workers[HM_RDMA_WORLD_SIZE];
+            for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+                two_workers[r] = std::thread([&, r]() {
+                    two[r].run_collective(tc.bytes, tc.two, max_chunks, true);
+                });
+            }
+            for (auto &worker : two_workers) worker.join();
+            for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+                REQUIRE(one[r].out.size() == two[r].out.size());
+                const uint32_t slot =
+                    static_cast<uint32_t>(one[r].engine.next_seq - 1) % slots;
+                const size_t off = static_cast<size_t>(slot) * stride;
+                REQUIRE(std::memcmp(one[r].out.data() + off,
+                                    two[r].out.data() + off,
+                                    tc.output_bytes) == 0);
+            }
+        }
+    }
+}
 
 void test_broadcast_validation() {
     auto ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
@@ -886,6 +1153,7 @@ void test_bootstrap() {
 
 int main() {
     test_bootstrap();
+    test_inline_data_and_chunked_validation();
     test_ready_retirement();
     test_missing_receiver();
     for (unsigned lanes : {1u, 2u, 4u}) {
@@ -924,5 +1192,7 @@ int main() {
     test_broadcast_allreduce_race();
     test_allgather_bytes();
     test_allreduce_signal();
+    test_chunked_collectives();
+    test_engine_mode_equivalence();
     std::puts("Three-rank collectives passed on 1, 2 and 4 lanes (including out-of-order chunks)");
 }

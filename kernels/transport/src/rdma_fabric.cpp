@@ -51,6 +51,8 @@ constexpr uint32_t kOpFieldMask = 0x3u;
 constexpr uint32_t kCqDepth = 4096;
 constexpr uint32_t kMaxSendWr = 512;
 constexpr uint32_t kMaxUnsignaledWr = HM_RDMA_SIGNAL_STRIDE;
+constexpr uint64_t kDeadlineCheckMask = 1023u;
+constexpr uint32_t kMinPortHealthIntervalMs = 100u;
 
 bool is_one_round(uint32_t mode) {
     return mode == HM_RDMA_MODE_ONE_ROUND_FP32 || mode == HM_RDMA_MODE_ONE_ROUND_BF16 ||
@@ -528,6 +530,12 @@ hm_transport_status_t refill_rq(
     return HM_TRANSPORT_OK;
 }
 
+uint32_t link_inline_limit(const hm_rdma_engine_t *engine, const LinkRuntime &link) {
+    return std::min<uint32_t>(
+        std::min(link.actual_inline, HM_RDMA_INLINE_MAX_BYTES),
+        engine->cfg.inline_bytes);
+}
+
 hm_transport_status_t post_write_plan_to_lane(
     hm_rdma_engine_t *engine,
     LinkRuntime &link,
@@ -554,7 +562,8 @@ hm_transport_status_t post_write_plan_to_lane(
     for (uint32_t i = 0; i < plan.count; ++i) {
         uint32_t len = plan.length[i];
         uint64_t off = plan.offset[i];
-        bool use_inline = allow_inline && len > 0 && len <= link.actual_inline;
+        bool use_inline = allow_inline && len > 0 &&
+                          len <= link_inline_limit(engine, link);
         uint32_t tag = hm_rdma_tag_encode(
             op, slot, static_cast<uint8_t>(i), static_cast<uint16_t>(seq & 0xffffu));
         struct ibv_send_wr &wr = lane.send_wr[i];
@@ -609,20 +618,21 @@ hm_transport_status_t post_single_wr_to_lane(
     if (lane.posted_wr_total - lane.completed_wr_total + 1 > kMaxSendWr) {
         return set_fatal(engine, HM_TRANSPORT_E_CAPACITY);
     }
-    bool use_inline = allow_inline && length <= link.actual_inline;
+    bool use_inline = allow_inline && length <= link_inline_limit(engine, link);
     uint32_t tag = hm_rdma_tag_encode(op, slot, chunk, static_cast<uint16_t>(seq & 0xffffu));
     std::memset(&lane.send_wr[0], 0, sizeof(lane.send_wr[0]));
     std::memset(&lane.send_sge[0], 0, sizeof(lane.send_sge[0]));
     lane.send_sge[0].addr = reinterpret_cast<uint64_t>(local_addr);
     lane.send_sge[0].length = length;
     lane.send_sge[0].lkey = lkey;
+    const bool do_signal =
+        hm_rdma_signal_next(&lane.signal, signal ? 1 : 0) != 0;
     lane.send_wr[0].wr_id = ++lane.posted_wr_total;
     lane.send_wr[0].sg_list = &lane.send_sge[0];
     lane.send_wr[0].num_sge = 1;
     lane.send_wr[0].opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
     lane.send_wr[0].send_flags = (use_inline ? IBV_SEND_INLINE : 0) |
-                                 (signal ? IBV_SEND_SIGNALED : 0);
-    hm_rdma_signal_next(&lane.signal, signal ? 1 : 0);
+                                 (do_signal ? IBV_SEND_SIGNALED : 0);
     lane.send_wr[0].imm_data = htonl(tag);
     lane.send_wr[0].wr.rdma.remote_addr = remote_addr;
     lane.send_wr[0].wr.rdma.rkey = rkey;
@@ -774,7 +784,7 @@ hm_transport_status_t wait_links(
         if (pred()) {
             return HM_TRANSPORT_OK;
         }
-        if ((spins & 63u) == 0 && now_ns() >= deadline) {
+        if ((spins & kDeadlineCheckMask) == 0 && now_ns() >= deadline) {
             return set_fatal(engine, HM_TRANSPORT_E_RDMA_TIMEOUT);
         }
         ++spins;
@@ -850,6 +860,9 @@ uint8_t *rx_slot_ptr(hm_rdma_engine_t *engine, uint32_t link_index, uint32_t slo
 void monitor_main(hm_rdma_engine_t *engine) {
     const uint32_t period_ms =
         engine->cfg.watchdog_period_ms == 0 ? 5 : engine->cfg.watchdog_period_ms;
+    const uint64_t health_interval_ns =
+        static_cast<uint64_t>(std::max(period_ms, kMinPortHealthIntervalMs)) * 1000000ULL;
+    uint64_t next_health_ns = sat_add(now_ns(), health_interval_ns);
     while (!engine->monitor_stop.load(std::memory_order_acquire)) {
         struct pollfd fds[HM_RDMA_LINKS];
         for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
@@ -924,14 +937,19 @@ void monitor_main(hm_rdma_engine_t *engine) {
         if (engine_health(engine) != HM_TRANSPORT_OK) {
             break;
         }
-        for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
-            struct ibv_port_attr attr;
-            std::memset(&attr, 0, sizeof(attr));
-            if (ibv_query_port(engine->links[i].ctx, engine->links[i].cfg.port_num, &attr) != 0 ||
-                attr.state != IBV_PORT_ACTIVE) {
-                set_fatal(engine, HM_TRANSPORT_E_RDMA_PORT_DOWN);
-                break;
+        const uint64_t now = now_ns();
+        if (now >= next_health_ns) {
+            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                struct ibv_port_attr attr;
+                std::memset(&attr, 0, sizeof(attr));
+                if (ibv_query_port(engine->links[i].ctx,
+                                   engine->links[i].cfg.port_num, &attr) != 0 ||
+                    attr.state != IBV_PORT_ACTIVE) {
+                    set_fatal(engine, HM_TRANSPORT_E_RDMA_PORT_DOWN);
+                    break;
+                }
             }
+            next_health_ns = sat_add(now, health_interval_ns);
         }
     }
 }
@@ -1548,6 +1566,132 @@ hm_transport_status_t hm_rdma_shard_bounds(uint64_t payload_bytes, uint64_t boun
     return HM_TRANSPORT_OK;
 }
 
+hm_transport_status_t hm_rdma_mode_egress_bytes(
+    uint64_t payload_bytes, uint32_t mode, uint32_t local_rank,
+    uint64_t *egress_bytes_out) {
+    if (egress_bytes_out == nullptr || payload_bytes == 0 ||
+        (payload_bytes % 4) != 0 || local_rank >= HM_RDMA_WORLD_SIZE ||
+        (!is_one_round(mode) && !is_two_round(mode))) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    uint64_t wire_bytes = bf16_input(mode) ? payload_bytes / 2 : payload_bytes;
+    if (wire_bytes == 0) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    if (is_one_round(mode)) {
+        if (wire_bytes > UINT64_MAX / 2) {
+            return HM_TRANSPORT_E_INVALID;
+        }
+        *egress_bytes_out = 2 * wire_bytes;
+        return HM_TRANSPORT_OK;
+    }
+    uint64_t bounds[4] = {0, 0, 0, 0};
+    hm_transport_status_t st = hm_rdma_shard_bounds(wire_bytes, bounds);
+    if (st != HM_TRANSPORT_OK) {
+        return st;
+    }
+    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        if (bounds[r + 1] - bounds[r] == 0) {
+            return HM_TRANSPORT_E_INVALID;
+        }
+    }
+    uint32_t divisor = mode == HM_RDMA_MODE_PREFILL_RS_BF16_AG ? 2u : 1u;
+    uint64_t own_start = bounds[local_rank];
+    uint64_t own_len = bounds[local_rank + 1] - own_start;
+    if (wire_bytes % divisor != 0 || own_start % divisor != 0 ||
+        own_len % divisor != 0) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    uint64_t peer_tx = wire_bytes - own_len;
+    uint64_t own_out = own_len / divisor;
+    if (own_out > UINT64_MAX / 2) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    uint64_t phase2_tx = 2 * own_out;
+    if (peer_tx > UINT64_MAX - phase2_tx) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    *egress_bytes_out = peer_tx + phase2_tx;
+    return HM_TRANSPORT_OK;
+}
+
+hm_transport_status_t hm_rdma_two_round_saving_bytes(
+    uint64_t payload_bytes, uint32_t input_dtype, uint32_t output_dtype,
+    uint64_t *saving_bytes_out) {
+    if (saving_bytes_out == nullptr || payload_bytes == 0 ||
+        (payload_bytes % 4) != 0 ||
+        (input_dtype != HM_RDMA_DTYPE_FP32 && input_dtype != HM_RDMA_DTYPE_BF16) ||
+        (output_dtype != HM_RDMA_DTYPE_FP32 && output_dtype != HM_RDMA_DTYPE_BF16)) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    *saving_bytes_out = 0;
+    uint32_t two_round = HM_RDMA_MODE_ONE_ROUND_FP32;
+    if (input_dtype == HM_RDMA_DTYPE_FP32) {
+        two_round = output_dtype == HM_RDMA_DTYPE_BF16
+                        ? HM_RDMA_MODE_PREFILL_RS_BF16_AG
+                        : HM_RDMA_MODE_TWO_ROUND_FP32;
+    } else if (output_dtype == HM_RDMA_DTYPE_BF16) {
+        two_round = HM_RDMA_MODE_PREFILL_BF16_RS_AG;
+    } else {
+        return HM_TRANSPORT_OK; /* BF16 -> FP32 has no two-round mode. */
+    }
+    uint64_t wire_bytes = bf16_input(two_round) ? payload_bytes / 2 : payload_bytes;
+    if (wire_bytes == 0 || wire_bytes > UINT64_MAX / 4) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    uint64_t bounds[4] = {0, 0, 0, 0};
+    hm_transport_status_t st = hm_rdma_shard_bounds(wire_bytes, bounds);
+    if (st != HM_TRANSPORT_OK) {
+        return st;
+    }
+    for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        if (bounds[r + 1] - bounds[r] == 0) {
+            return HM_TRANSPORT_OK; /* Too small for three nonempty shards. */
+        }
+    }
+    uint32_t divisor = two_round == HM_RDMA_MODE_PREFILL_RS_BF16_AG ? 2u : 1u;
+    if (wire_bytes % divisor != 0) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    uint64_t total_saving = 4 * wire_bytes - 2 * (wire_bytes / divisor);
+    *saving_bytes_out = total_saving / HM_RDMA_WORLD_SIZE;
+    return HM_TRANSPORT_OK;
+}
+
+hm_transport_status_t hm_rdma_select_mode_for_dtype(
+    uint64_t payload_bytes, uint32_t input_dtype, uint32_t output_dtype,
+    uint64_t cost_bytes, uint32_t *mode_out) {
+    if (mode_out == nullptr || payload_bytes == 0 || (payload_bytes % 4) != 0 ||
+        (input_dtype != HM_RDMA_DTYPE_FP32 && input_dtype != HM_RDMA_DTYPE_BF16) ||
+        (output_dtype != HM_RDMA_DTYPE_FP32 && output_dtype != HM_RDMA_DTYPE_BF16)) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    uint32_t one_round = HM_RDMA_MODE_ONE_ROUND_FP32;
+    uint32_t two_round = 0;
+    if (input_dtype == HM_RDMA_DTYPE_FP32) {
+        if (output_dtype == HM_RDMA_DTYPE_BF16) {
+            one_round = HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16;
+            two_round = HM_RDMA_MODE_PREFILL_RS_BF16_AG;
+        } else {
+            one_round = HM_RDMA_MODE_ONE_ROUND_FP32;
+            two_round = HM_RDMA_MODE_TWO_ROUND_FP32;
+        }
+    } else if (output_dtype == HM_RDMA_DTYPE_BF16) {
+        one_round = HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16;
+        two_round = HM_RDMA_MODE_PREFILL_BF16_RS_AG;
+    } else {
+        one_round = HM_RDMA_MODE_ONE_ROUND_BF16;
+    }
+    uint64_t saving = 0;
+    hm_transport_status_t st = hm_rdma_two_round_saving_bytes(
+        payload_bytes, input_dtype, output_dtype, &saving);
+    if (st != HM_TRANSPORT_OK) {
+        return st;
+    }
+    *mode_out = (two_round != 0 && saving > cost_bytes) ? two_round : one_round;
+    return HM_TRANSPORT_OK;
+}
+
 int hm_rdma_credit_ok(uint64_t seq, int64_t peer_consumed_seq, uint32_t slots) {
     if (slots == 0) {
         return 0;
@@ -1747,6 +1891,45 @@ int hm_rdma_stripe_eligible(
     return 1;
 }
 
+hm_transport_status_t hm_rdma_plan_chunks(
+    uint64_t length, uint32_t max_chunks, uint32_t lanes,
+    hm_rdma_chunk_plan_t *out_plan) {
+    if (out_plan == nullptr || length == 0 || length > UINT64_MAX - 63 ||
+        max_chunks == 0 || max_chunks > HM_RDMA_MAX_TILES ||
+        lanes == 0 || lanes > HM_RDMA_MAX_LANES) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    std::memset(out_plan, 0, sizeof(*out_plan));
+    const uint64_t blocks = (length + 63) / 64;
+    const uint32_t count =
+        static_cast<uint32_t>(std::min<uint64_t>(max_chunks, blocks));
+    if (count == 0) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    const uint64_t base = blocks / count;
+    const uint64_t rem = blocks % count;
+    out_plan->count = count;
+    out_plan->offset[0] = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t blocks_i = base * i + (rem * i) / count;
+        uint64_t offset = i == 0 ? 0 : blocks_i * 64;
+        if (offset > length) {
+            offset = length;
+        }
+        out_plan->offset[i] = offset;
+        out_plan->lane[i] = i % lanes;
+    }
+    out_plan->offset[count] = length;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t len = out_plan->offset[i + 1] - out_plan->offset[i];
+        if (len == 0 || len > UINT32_MAX) {
+            return HM_TRANSPORT_E_CAPACITY;
+        }
+        out_plan->length[i] = static_cast<uint32_t>(len);
+    }
+    return HM_TRANSPORT_OK;
+}
+
 void hm_rdma_signal_state_init(
     hm_rdma_sq_signal_state_t *state, uint32_t max_unsignaled) {
     if (state == nullptr) {
@@ -1882,15 +2065,28 @@ hm_transport_status_t validate_chunk(
     uint64_t *mask,
     uint32_t *bytes,
     uint8_t *done) {
+    if (chunk >= HM_RDMA_MAX_TILES) {
+        return HM_TRANSPORT_E_RDMA_PROTOCOL;
+    }
     if (lanes <= 1u) {
         if (lane != 0) {
             return HM_TRANSPORT_E_RDMA_PROTOCOL;
         }
-    } else if (lane >= lanes || static_cast<uint32_t>(chunk) != lane) {
-        return HM_TRANSPORT_E_RDMA_PROTOCOL;
-    }
-    if (chunk >= HM_RDMA_MAX_TILES) {
-        return HM_TRANSPORT_E_RDMA_PROTOCOL;
+    } else {
+        if (lane >= lanes) {
+            return HM_TRANSPORT_E_RDMA_PROTOCOL;
+        }
+        // Legacy stripe plans carry one chunk per lane (chunk == lane).
+        // Chunk-ready plans may place multiple round-robin chunks on a lane.
+        const uint32_t chunks =
+            static_cast<uint32_t>(__builtin_popcountll(expected_mask));
+        if (chunks <= lanes) {
+            if (static_cast<uint32_t>(chunk) != lane) {
+                return HM_TRANSPORT_E_RDMA_PROTOCOL;
+            }
+        } else if (static_cast<uint32_t>(chunk) % lanes != lane) {
+            return HM_TRANSPORT_E_RDMA_PROTOCOL;
+        }
     }
     uint64_t bit = 1ULL << chunk;
     if ((expected_mask & bit) == 0) {
@@ -1930,8 +2126,12 @@ void clear_early(hm_rdma_rx_state_t *rx) {
 
 }  // namespace
 
-hm_transport_status_t hm_rdma_rx_begin(
-    hm_rdma_rx_state_t *rx, const hm_rdma_rx_begin_params_t *params) {
+static hm_transport_status_t rx_begin_impl(
+    hm_rdma_rx_state_t *rx, const hm_rdma_rx_begin_params_t *params,
+    uint32_t max_chunks) {
+    if (max_chunks > HM_RDMA_MAX_TILES) {
+        return HM_TRANSPORT_E_INVALID;
+    }
     if (rx == nullptr || params == nullptr || rx->slots == 0 ||
         rx->slots > HM_RDMA_MAX_SLOTS ||
         (!is_one_round(params->mode) && !is_two_round(params->mode) &&
@@ -1944,6 +2144,9 @@ hm_transport_status_t hm_rdma_rx_begin(
         params->peer_id >= HM_RDMA_WORLD_SIZE ||
         params->local_rank == params->peer_id ||
         (params->qps != 1u && params->qps != 2u && params->qps != 4u)) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    if (max_chunks != 0 && !is_two_round(params->mode)) {
         return HM_TRANSPORT_E_INVALID;
     }
     std::memset(rx->data_chunk_len, 0, sizeof(rx->data_chunk_len));
@@ -1970,9 +2173,7 @@ hm_transport_status_t hm_rdma_rx_begin(
         uint64_t sum = 0;
         for (uint32_t i = 0; i < lanes; ++i) {
             // Match post_striped_region when a small shard leaves idle QPs.
-            if ((sp.active_mask & (1u << i)) == 0 &&
-                (params->mode >= HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16 ||
-                 params->mode == HM_RDMA_MODE_ENGRAM_GATHER)) {
+            if ((sp.active_mask & (1u << i)) == 0) {
                 continue;
             }
             uint64_t len = sp.offset[i + 1] - sp.offset[i];
@@ -2056,8 +2257,62 @@ hm_transport_status_t hm_rdma_rx_begin(
             min_l1 = std::min(min_l1, bounds[r + 1] - bounds[r]);
         }
         uint64_t l1 = bounds[params->local_rank + 1] - bounds[params->local_rank];
-        if (hm_rdma_stripe_eligible(
-                min_l1, params->qps, params->rows, params->stripe_min_bytes)) {
+        // Only FP32 RS with BF16 AG changes element width between phases.
+        uint32_t divisor = params->mode == HM_RDMA_MODE_PREFILL_RS_BF16_AG ? 2 : 1;
+        if (params->wire_bytes % divisor != 0) return HM_TRANSPORT_E_INVALID;
+        uint64_t min_l2 = min_l1 / divisor;
+        uint64_t l2 = (bounds[params->peer_id + 1] - bounds[params->peer_id]) / divisor;
+        if (max_chunks != 0) {
+            uint32_t input_elem = bf16_input(params->mode) ? 2u : 4u;
+            uint32_t output_elem = bf16_output(params->mode) ? 2u : 4u;
+            if ((params->wire_bytes % input_elem) != 0 ||
+                (l2 % output_elem) != 0) {
+                return HM_TRANSPORT_E_INVALID;
+            }
+            hm_rdma_chunk_plan_t plan;
+            hm_transport_status_t st =
+                hm_rdma_plan_chunks(l1, max_chunks, params->qps, &plan);
+            if (st != HM_TRANSPORT_OK) {
+                return st;
+            }
+            uint64_t mask = 0;
+            uint64_t sum = 0;
+            for (uint32_t c = 0; c < plan.count; ++c) {
+                if ((plan.length[c] % input_elem) != 0 ||
+                    (divisor != 1 && (plan.length[c] % divisor) != 0)) {
+                    return HM_TRANSPORT_E_INVALID;
+                }
+                mask |= 1ULL << c;
+                sum += plan.length[c];
+                rx->data_chunk_len[c] = plan.length[c];
+            }
+            if (sum != l1 || sum > UINT32_MAX) {
+                return HM_TRANSPORT_E_INVALID;
+            }
+            rx->data_lanes = params->qps;
+            rx->data_expected_mask = mask;
+            rx->data_expected_bytes = static_cast<uint32_t>(sum);
+
+            st = hm_rdma_plan_chunks(l2, max_chunks, params->qps, &plan);
+            if (st != HM_TRANSPORT_OK) {
+                return st;
+            }
+            mask = 0;
+            sum = 0;
+            for (uint32_t c = 0; c < plan.count; ++c) {
+                mask |= 1ULL << c;
+                sum += plan.length[c];
+                rx->phase2_chunk_len[c] = plan.length[c];
+            }
+            if (sum != l2 || sum > UINT32_MAX) {
+                return HM_TRANSPORT_E_INVALID;
+            }
+            rx->phase2_lanes = params->qps;
+            rx->phase2_expected_mask = mask;
+            rx->phase2_expected_bytes = static_cast<uint32_t>(sum);
+        } else if (hm_rdma_stripe_eligible(
+                       min_l1, params->qps, params->rows,
+                       params->stripe_min_bytes)) {
             rx->data_lanes = params->qps;
             hm_transport_status_t st = build_striped(
                 l1, params->qps, &rx->data_expected_mask,
@@ -2074,28 +2329,26 @@ hm_transport_status_t hm_rdma_rx_begin(
             rx->data_chunk_len[params->local_rank] = static_cast<uint32_t>(l1);
             rx->data_expected_bytes = static_cast<uint32_t>(l1);
         }
-        // Only FP32 RS with BF16 AG changes element width between phases.
-        uint32_t divisor = params->mode == HM_RDMA_MODE_PREFILL_RS_BF16_AG ? 2 : 1;
-        if (params->wire_bytes % divisor != 0) return HM_TRANSPORT_E_INVALID;
-        uint64_t min_l2 = min_l1 / divisor;
-        uint64_t l2 = (bounds[params->peer_id + 1] - bounds[params->peer_id]) / divisor;
-        if (hm_rdma_stripe_eligible(
-                min_l2, params->qps, params->rows, params->stripe_min_bytes)) {
-            rx->phase2_lanes = params->qps;
-            hm_transport_status_t st = build_striped(
-                l2, params->qps, &rx->phase2_expected_mask,
-                &rx->phase2_expected_bytes, rx->phase2_chunk_len);
-            if (st != HM_TRANSPORT_OK) {
-                return st;
+        if (max_chunks == 0) {
+            if (hm_rdma_stripe_eligible(
+                    min_l2, params->qps, params->rows,
+                    params->stripe_min_bytes)) {
+                rx->phase2_lanes = params->qps;
+                hm_transport_status_t st = build_striped(
+                    l2, params->qps, &rx->phase2_expected_mask,
+                    &rx->phase2_expected_bytes, rx->phase2_chunk_len);
+                if (st != HM_TRANSPORT_OK) {
+                    return st;
+                }
+            } else {
+                if (params->peer_id >= HM_RDMA_MAX_TILES || l2 > UINT32_MAX) {
+                    return HM_TRANSPORT_E_INVALID;
+                }
+                rx->phase2_lanes = 1;
+                rx->phase2_expected_mask = 1ULL << params->peer_id;
+                rx->phase2_chunk_len[params->peer_id] = static_cast<uint32_t>(l2);
+                rx->phase2_expected_bytes = static_cast<uint32_t>(l2);
             }
-        } else {
-            if (params->peer_id >= HM_RDMA_MAX_TILES || l2 > UINT32_MAX) {
-                return HM_TRANSPORT_E_INVALID;
-            }
-            rx->phase2_lanes = 1;
-            rx->phase2_expected_mask = 1ULL << params->peer_id;
-            rx->phase2_chunk_len[params->peer_id] = static_cast<uint32_t>(l2);
-            rx->phase2_expected_bytes = static_cast<uint32_t>(l2);
         }
         rx->tile_count = 1;
     } else if (params->mode == HM_RDMA_MODE_ENGRAM_GATHER) {
@@ -2172,6 +2425,17 @@ hm_transport_status_t hm_rdma_rx_begin(
     rx->tile_count = params->tile_count;
     rx->in_flight = 1;
     return HM_TRANSPORT_OK;
+}
+
+hm_transport_status_t hm_rdma_rx_begin(
+    hm_rdma_rx_state_t *rx, const hm_rdma_rx_begin_params_t *params) {
+    return rx_begin_impl(rx, params, 0);
+}
+
+hm_transport_status_t hm_rdma_rx_begin_chunked(
+    hm_rdma_rx_state_t *rx, const hm_rdma_rx_begin_params_t *params,
+    uint32_t max_chunks) {
+    return rx_begin_impl(rx, params, max_chunks);
 }
 
 hm_transport_status_t hm_rdma_rx_accept(
@@ -3398,9 +3662,10 @@ hm_transport_status_t hm_rdma_engine_acquire(
     return hm_rdma_engine_acquire_ex(engine, payload_bytes, mode, 0, 0, 0, out_collective);
 }
 
-hm_transport_status_t hm_rdma_engine_acquire_ex(
+static hm_transport_status_t acquire_impl(
     hm_rdma_engine_t *engine, uint32_t payload_bytes, uint32_t mode, uint32_t rows,
-    uint32_t cols, uint32_t tail_cols, hm_rdma_collective_t *out_collective) {
+    uint32_t cols, uint32_t tail_cols, uint32_t max_chunks,
+    hm_rdma_collective_t *out_collective) {
     if (engine == nullptr || out_collective == nullptr) {
         return HM_TRANSPORT_E_INVALID;
     }
@@ -3415,7 +3680,9 @@ hm_transport_status_t hm_rdma_engine_acquire_ex(
         }
         if (engine->in_flight || payload_bytes == 0 ||
             payload_bytes > engine->cfg.max_payload_bytes || (payload_bytes % 4) != 0 ||
-            (!is_one_round(mode) && !is_two_round(mode))) {
+            (!is_one_round(mode) && !is_two_round(mode)) ||
+            max_chunks > HM_RDMA_MAX_TILES ||
+            (max_chunks != 0 && !is_two_round(mode))) {
             return HM_TRANSPORT_E_INVALID;
         }
         bool one_round = is_one_round(mode);
@@ -3493,7 +3760,7 @@ hm_transport_status_t hm_rdma_engine_acquire_ex(
             if (pst != HM_TRANSPORT_OK) {
                 return pst;
             }
-            if ((spins & 63u) == 0 && now_ns() >= deadline) {
+            if ((spins & kDeadlineCheckMask) == 0 && now_ns() >= deadline) {
                 return set_fatal(engine, HM_TRANSPORT_E_CREDIT_TIMEOUT);
             }
             ++spins;
@@ -3512,7 +3779,10 @@ hm_transport_status_t hm_rdma_engine_acquire_ex(
             rp.rows = rows;
             rp.stripe_min_bytes = engine->cfg.stripe_min_bytes;
             rp.tile_plan = plan.count > 1 ? &plan : nullptr;
-            hm_transport_status_t bst = hm_rdma_rx_begin(&link.rx, &rp);
+            hm_transport_status_t bst =
+                max_chunks == 0
+                    ? hm_rdma_rx_begin(&link.rx, &rp)
+                    : hm_rdma_rx_begin_chunked(&link.rx, &rp, max_chunks);
             if (bst != HM_TRANSPORT_OK) {
                 return set_fatal(engine, bst);
             }
@@ -3538,6 +3808,7 @@ hm_transport_status_t hm_rdma_engine_acquire_ex(
         engine->acquired_slot = slot;
         engine->acquired_tx_slot = tx_slot;
         engine->acquired_mode = mode;
+        engine->acquired_chunk_max = max_chunks;
         engine->acquired_tile_count = tile_count;
         engine->acquired_tail_cols = tail_cols;
         engine->acquired_rows = rows;
@@ -3571,6 +3842,24 @@ hm_transport_status_t hm_rdma_engine_acquire_ex(
     } catch (...) {
         return HM_TRANSPORT_E_FATAL;
     }
+}
+
+hm_transport_status_t hm_rdma_engine_acquire_ex(
+    hm_rdma_engine_t *engine, uint32_t payload_bytes, uint32_t mode, uint32_t rows,
+    uint32_t cols, uint32_t tail_cols, hm_rdma_collective_t *out_collective) {
+    return acquire_impl(engine, payload_bytes, mode, rows, cols, tail_cols, 0,
+                        out_collective);
+}
+
+hm_transport_status_t hm_rdma_engine_acquire_chunked(
+    hm_rdma_engine_t *engine, uint32_t payload_bytes, uint32_t mode,
+    uint32_t max_chunks, hm_rdma_collective_t *out_collective) {
+    if (engine == nullptr || out_collective == nullptr ||
+        max_chunks > HM_RDMA_MAX_TILES || !is_two_round(mode)) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    return acquire_impl(engine, payload_bytes, mode, 0, 0, 0, max_chunks,
+                        out_collective);
 }
 
 hm_transport_status_t hm_rdma_engine_allreduce(
@@ -3622,26 +3911,8 @@ hm_transport_status_t hm_rdma_engine_allreduce(
             for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
                 p[engine->links[i].cfg.peer_id] = rx_slot_ptr(engine, i, slot) + offset;
             }
-            if (bf16_input(mode)) {
-                auto a = reinterpret_cast<const uint16_t *>(p[0]);
-                auto b = reinterpret_cast<const uint16_t *>(p[1]);
-                auto c = reinterpret_cast<const uint16_t *>(p[2]);
-                if (bf16_output(mode)) {
-                    hm_rdma_reduce3_bf16_to_bf16(
-                        a, b, c, reinterpret_cast<uint16_t *>(dst), bytes / 2);
-                } else {
-                    hm_rdma_reduce3_bf16(a, b, c, reinterpret_cast<float *>(dst), bytes / 2);
-                }
-            } else {
-                auto a = reinterpret_cast<const float *>(p[0]);
-                auto b = reinterpret_cast<const float *>(p[1]);
-                auto c = reinterpret_cast<const float *>(p[2]);
-                if (bf16_output(mode)) {
-                    hm_rdma_reduce3_to_bf16(a, b, c, reinterpret_cast<uint16_t *>(dst), bytes / 4);
-                } else {
-                    hm_rdma_reduce3_fp32(a, b, c, reinterpret_cast<float *>(dst), bytes / 4);
-                }
-            }
+            reduce3_span(p[0], p[1], p[2], dst, static_cast<size_t>(bytes),
+                         bf16_input(mode), bf16_output(mode));
         };
 
         if (is_one_round(mode)) {
@@ -3667,7 +3938,7 @@ hm_transport_status_t hm_rdma_engine_allreduce(
                     st = post_striped_region(
                         engine, link, tx_bytes, link.mr_tx->lkey, remote,
                         link.peer.rkey_rx_slot[slot], stripe, HM_RDMA_TAG_OP_DATA,
-                        static_cast<uint8_t>(slot), seq, false);
+                        static_cast<uint8_t>(slot), seq, true);
                     if (st != HM_TRANSPORT_OK) {
                         return st;
                     }
@@ -3681,7 +3952,7 @@ hm_transport_status_t hm_rdma_engine_allreduce(
                     st = post_write_plan_to_lane(
                         engine, link, 0, tx_bytes, link.mr_tx->lkey, remote,
                         link.peer.rkey_rx_slot[slot], plan, HM_RDMA_TAG_OP_DATA,
-                        static_cast<uint8_t>(slot), seq, false);
+                        static_cast<uint8_t>(slot), seq, true);
                     if (st != HM_TRANSPORT_OK) {
                         return st;
                     }
@@ -3748,6 +4019,210 @@ hm_transport_status_t hm_rdma_engine_allreduce(
         if (send_len64 == 0 || send_len64 > UINT32_MAX) {
             return set_fatal(engine, HM_TRANSPORT_E_INVALID);
         }
+        if (engine->acquired_chunk_max != 0) {
+            uint32_t max_chunks = engine->acquired_chunk_max;
+            uint32_t input_elem = bf16_input(mode) ? 2u : 4u;
+            hm_rdma_chunk_plan_t own_p1;
+            hm_rdma_chunk_plan_t own_p2;
+            hm_transport_status_t cst =
+                hm_rdma_plan_chunks(own_len, max_chunks, qps, &own_p1);
+            if (cst != HM_TRANSPORT_OK) {
+                return set_fatal(engine, cst);
+            }
+            cst = hm_rdma_plan_chunks(send_len64, max_chunks, qps, &own_p2);
+            if (cst != HM_TRANSPORT_OK) {
+                return set_fatal(engine, cst);
+            }
+            hm_rdma_chunk_plan_t peer_p1[HM_RDMA_LINKS];
+            std::memset(peer_p1, 0, sizeof(peer_p1));
+            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                uint32_t owner = engine->links[i].cfg.peer_id;
+                uint64_t send_len_peer = bounds[owner + 1] - bounds[owner];
+                cst = hm_rdma_plan_chunks(send_len_peer, max_chunks, qps,
+                                          &peer_p1[i]);
+                if (cst != HM_TRANSPORT_OK) {
+                    return set_fatal(engine, cst);
+                }
+                for (uint32_t c = 0; c < peer_p1[i].count; ++c) {
+                    if ((peer_p1[i].offset[c] % input_elem) != 0 ||
+                        (peer_p1[i].length[c] % input_elem) != 0 ||
+                        (divisor != 1 && (peer_p1[i].length[c] % divisor) != 0)) {
+                        return set_fatal(engine, HM_TRANSPORT_E_INVALID);
+                    }
+                }
+            }
+            for (uint32_t c = 0; c < own_p1.count; ++c) {
+                if ((own_p1.offset[c] % input_elem) != 0 ||
+                    (own_p1.length[c] % input_elem) != 0 ||
+                    (divisor != 1 && (own_p1.length[c] % divisor) != 0)) {
+                    return set_fatal(engine, HM_TRANSPORT_E_INVALID);
+                }
+            }
+            bool p2_lane_active[HM_RDMA_MAX_LANES] = {false, false, false, false};
+            uint32_t p2_lane_total[HM_RDMA_MAX_LANES] = {0, 0, 0, 0};
+            for (uint32_t j = 0; j < own_p2.count; ++j) {
+                const uint32_t lane = own_p2.lane[j];
+                if (lane >= qps || lane >= HM_RDMA_MAX_LANES) {
+                    return set_fatal(engine, HM_TRANSPORT_E_RDMA_PROTOCOL);
+                }
+                p2_lane_active[lane] = true;
+                ++p2_lane_total[lane];
+            }
+            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                LinkRuntime &link = engine->links[i];
+                uint32_t owner = link.cfg.peer_id;
+                uint64_t send_off = bounds[owner];
+                const hm_rdma_chunk_plan_t &cp = peer_p1[i];
+                for (uint32_t c = 0; c < cp.count; ++c) {
+                    uint32_t lane = cp.lane[c];
+                    bool last_on_lane = true;
+                    for (uint32_t later = c + 1; later < cp.count; ++later) {
+                        if (cp.lane[later] == lane) {
+                            last_on_lane = false;
+                            break;
+                        }
+                    }
+                    bool signal = last_on_lane && !p2_lane_active[lane];
+                    uint64_t off = send_off + cp.offset[c];
+                    uint64_t remote =
+                        link.peer.rx_base +
+                        static_cast<uint64_t>(slot) * link.peer.slot_stride + off;
+                    cst = post_single_wr_to_lane(
+                        engine, link, lane, tx_bytes + off, link.mr_tx->lkey,
+                        cp.length[c], remote, link.peer.rkey_rx_slot[slot],
+                        HM_RDMA_TAG_OP_DATA, static_cast<uint8_t>(slot),
+                        static_cast<uint8_t>(c), seq, true, signal);
+                    if (cst != HM_TRANSPORT_OK) {
+                        return cst;
+                    }
+                    link.lanes[lane].tx_last_wr[tx_slot] =
+                        link.lanes[lane].posted_wr_total;
+                }
+            }
+            uint64_t own_mask = own_p1.count == HM_RDMA_MAX_TILES
+                                    ? ~0ULL
+                                    : ((1ULL << own_p1.count) - 1ULL);
+            auto own_ready_mask = [&]() -> uint64_t {
+                uint64_t mask = own_mask;
+                for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                    const hm_rdma_rx_slot_t &rs = engine->links[i].rx.slot[slot];
+                    if (rs.seq != seq) {
+                        return 0;
+                    }
+                    mask &= rs.data_mask;
+                }
+                return mask;
+            };
+            uint64_t reduced = 0;
+            uint64_t posted_p2 = 0;
+            uint32_t p2_lane_posts[HM_RDMA_MAX_LANES] = {0, 0, 0, 0};
+            auto post_ready_phase2 = [&]() -> hm_transport_status_t {
+                for (uint32_t j = 0; j < own_p2.count; ++j) {
+                    uint64_t bit = 1ULL << j;
+                    if ((posted_p2 & bit) != 0) {
+                        continue;
+                    }
+                    uint64_t src_begin = own_p2.offset[j] * divisor;
+                    uint64_t src_end = own_p2.offset[j + 1] * divisor;
+                    bool ready = true;
+                    for (uint32_t c = 0; c < own_p1.count; ++c) {
+                        if ((reduced & (1ULL << c)) != 0) {
+                            continue;
+                        }
+                        if (own_p1.offset[c] < src_end &&
+                            own_p1.offset[c + 1] > src_begin) {
+                            ready = false;
+                            break;
+                        }
+                    }
+                    if (!ready) {
+                        continue;
+                    }
+                    uint32_t lane = own_p2.lane[j];
+                    uint64_t out_off = local_send_off + own_p2.offset[j];
+                    ++p2_lane_posts[lane];
+                    bool last_on_lane =
+                        p2_lane_posts[lane] == p2_lane_total[lane];
+                    for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                        LinkRuntime &link = engine->links[i];
+                        uint64_t remote =
+                            link.peer.output.out_base +
+                            static_cast<uint64_t>(slot) * link.peer.slot_stride +
+                            out_off;
+                        hm_transport_status_t st = post_single_wr_to_lane(
+                            engine, link, lane, out + out_off,
+                            link.mr_out_slot[slot]->lkey, own_p2.length[j],
+                            remote, link.peer.output.rkey_out_slot[slot],
+                            HM_RDMA_TAG_OP_PHASE2, static_cast<uint8_t>(slot),
+                            static_cast<uint8_t>(j), seq, true, last_on_lane);
+                        if (st != HM_TRANSPORT_OK) {
+                            return st;
+                        }
+                        link.lanes[lane].out_last_wr[slot] =
+                            link.lanes[lane].posted_wr_total;
+                    }
+                    posted_p2 |= bit;
+                }
+                return HM_TRANSPORT_OK;
+            };
+            while (reduced != own_mask) {
+                uint64_t ready = own_ready_mask() & ~reduced;
+                if (ready == 0) {
+                    hm_transport_status_t wst = wait_links(
+                        engine, deadline, [&]() -> bool {
+                            return (own_ready_mask() & ~reduced) != 0;
+                        });
+                    if (wst != HM_TRANSPORT_OK) {
+                        return wst;
+                    }
+                    continue;
+                }
+                uint32_t c = static_cast<uint32_t>(__builtin_ctzll(ready));
+                uint64_t off = own_start + own_p1.offset[c];
+                reduce_span(off, own_p1.length[c], out + off / divisor);
+                reduced |= 1ULL << c;
+                cst = post_ready_phase2();
+                if (cst != HM_TRANSPORT_OK) {
+                    return cst;
+                }
+            }
+            cst = post_ready_phase2();
+            if (cst != HM_TRANSPORT_OK) {
+                return cst;
+            }
+            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                const hm_rdma_rx_slot_t &rs = engine->links[i].rx.slot[slot];
+                if (rs.seq != seq || !rs.data_done || rs.data_bytes != own_len) {
+                    return set_fatal(engine, HM_TRANSPORT_E_RDMA_TAG_MISMATCH);
+                }
+            }
+            hm_transport_status_t wst = wait_links(engine, deadline, [&]() -> bool {
+                for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                    const hm_rdma_rx_slot_t &rs = engine->links[i].rx.slot[slot];
+                    if (rs.seq != seq || !rs.phase2_done) {
+                        return false;
+                    }
+                }
+                return true;
+            });
+            if (wst != HM_TRANSPORT_OK) {
+                return wst;
+            }
+            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                LinkRuntime &link = engine->links[i];
+                uint32_t owner = link.cfg.peer_id;
+                uint64_t recv_len = (bounds[owner + 1] - bounds[owner]) / divisor;
+                const hm_rdma_rx_slot_t &rs = link.rx.slot[slot];
+                if (rs.seq != seq || !rs.phase2_done ||
+                    rs.phase2_bytes != recv_len) {
+                    return set_fatal(engine, HM_TRANSPORT_E_RDMA_TAG_MISMATCH);
+                }
+            }
+            collective->result = out;
+            engine->in_flight = false;
+            engine->next_seq = seq + 1;
+            return HM_TRANSPORT_OK;
+        }
         bool p2_striped = hm_rdma_stripe_eligible(
             min_phase1 / divisor, qps, engine->acquired_rows,
             engine->cfg.stripe_min_bytes) != 0;
@@ -3795,7 +4270,7 @@ hm_transport_status_t hm_rdma_engine_allreduce(
                     static_cast<uint32_t>(send_len_peer), remote,
                     link.peer.rkey_rx_slot[slot], HM_RDMA_TAG_OP_DATA,
                     static_cast<uint8_t>(slot), static_cast<uint8_t>(owner), seq,
-                    false, false);
+                    true, false);
                 if (st != HM_TRANSPORT_OK) {
                     return st;
                 }
@@ -3833,7 +4308,7 @@ hm_transport_status_t hm_rdma_engine_allreduce(
                     static_cast<uint32_t>(len), remote,
                     link.peer.rkey_rx_slot[slot], HM_RDMA_TAG_OP_DATA,
                     static_cast<uint8_t>(slot), static_cast<uint8_t>(chunk_id),
-                    seq, false, !phase2_on_lane);
+                    seq, true, !phase2_on_lane);
                 if (st != HM_TRANSPORT_OK) {
                     return st;
                 }
@@ -3862,7 +4337,7 @@ hm_transport_status_t hm_rdma_engine_allreduce(
                     link.mr_out_slot[slot]->lkey, static_cast<uint32_t>(out_len),
                     remote, link.peer.output.rkey_out_slot[slot],
                     HM_RDMA_TAG_OP_PHASE2, static_cast<uint8_t>(slot),
-                    static_cast<uint8_t>(chunk_id), seq, false);
+                    static_cast<uint8_t>(chunk_id), seq, true);
                 if (st != HM_TRANSPORT_OK) {
                     return st;
                 }
@@ -3884,7 +4359,7 @@ hm_transport_status_t hm_rdma_engine_allreduce(
                     static_cast<uint32_t>(send_len64), remote,
                     link.peer.output.rkey_out_slot[slot],
                     HM_RDMA_TAG_OP_PHASE2, static_cast<uint8_t>(slot),
-                    static_cast<uint8_t>(local_rank), seq, false);
+                    static_cast<uint8_t>(local_rank), seq, true);
                 if (st != HM_TRANSPORT_OK) {
                     return st;
                 }
@@ -4216,7 +4691,7 @@ hm_transport_status_t hm_rdma_engine_engram_gather(
             if (pst != HM_TRANSPORT_OK) {
                 return pst;
             }
-            if ((spins & 63u) == 0 && now_ns() >= deadline) {
+            if ((spins & kDeadlineCheckMask) == 0 && now_ns() >= deadline) {
                 return set_fatal(engine, HM_TRANSPORT_E_CREDIT_TIMEOUT);
             }
             ++spins;
@@ -4282,7 +4757,7 @@ hm_transport_status_t hm_rdma_engine_engram_gather(
                 hm_transport_status_t st = post_striped_region(
                     engine, link, tx, link.mr_tx->lkey, remote,
                     link.peer.rkey_rx_slot[slot], sp, HM_RDMA_TAG_OP_DATA,
-                    static_cast<uint8_t>(slot), seq, false);
+                    static_cast<uint8_t>(slot), seq, true);
                 if (st != HM_TRANSPORT_OK) {
                     return st;
                 }
@@ -4298,7 +4773,7 @@ hm_transport_status_t hm_rdma_engine_engram_gather(
                     static_cast<uint32_t>(chunk), remote,
                     link.peer.rkey_rx_slot[slot], HM_RDMA_TAG_OP_DATA,
                     static_cast<uint8_t>(slot), static_cast<uint8_t>(local_rank),
-                    seq, false);
+                    seq, true);
                 if (st != HM_TRANSPORT_OK) {
                     return st;
                 }
@@ -4552,7 +5027,7 @@ static hm_transport_status_t exchange_byte_slices(
             if (pst != HM_TRANSPORT_OK) {
                 return pst;
             }
-            if ((spins & 63u) == 0 && now_ns() >= deadline) {
+            if ((spins & kDeadlineCheckMask) == 0 && now_ns() >= deadline) {
                 return set_fatal(engine, HM_TRANSPORT_E_CREDIT_TIMEOUT);
             }
             ++spins;
@@ -4627,7 +5102,7 @@ static hm_transport_status_t exchange_byte_slices(
                         engine, link, tx, link.mr_tx->lkey, remote,
                         link.peer.rkey_rx_slot[wire_slot], stripe,
                         HM_RDMA_TAG_OP_DATA, static_cast<uint8_t>(wire_slot),
-                        seq, false);
+                        seq, true);
                     if (st != HM_TRANSPORT_OK) {
                         return st;
                     }
@@ -4643,7 +5118,7 @@ static hm_transport_status_t exchange_byte_slices(
                         static_cast<uint32_t>(own_len), remote,
                         link.peer.rkey_rx_slot[wire_slot],
                         HM_RDMA_TAG_OP_DATA, static_cast<uint8_t>(wire_slot),
-                        static_cast<uint8_t>(local_rank), seq, false);
+                        static_cast<uint8_t>(local_rank), seq, true);
                     if (st != HM_TRANSPORT_OK) {
                         return st;
                     }
