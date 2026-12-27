@@ -185,6 +185,19 @@ target_link_options(vision_pod13_integration PRIVATE
 add_test(NAME runtime_tests COMMAND test_runtime)
 add_test(NAME vision_exact COMMAND vision_exact)
 
+add_executable(test_m1_fusions tests/test_m1_fusions.cpp
+    "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o")
+add_dependencies(test_m1_fusions runtime_ops)
+target_include_directories(test_m1_fusions PRIVATE "${ROOT}/include" "${ROOT}/src"
+    "${KERNEL_INC}" "${TRANSPORT_INC}")
+target_compile_options(test_m1_fusions PRIVATE -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off)
+target_compile_definitions(test_m1_fusions PRIVATE __HIP_PLATFORM_AMD__)
+target_compile_features(test_m1_fusions PRIVATE cxx_std_20)
+target_link_libraries(test_m1_fusions PRIVATE "${HALOMESH_KERNEL_ARCHIVE}"
+    ${AMD_HIP64} Threads::Threads)
+add_test(NAME test_m1_fusions COMMAND test_m1_fusions)
+
 if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_CURRENT_BINARY_DIR AND
    NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/.gitignore")
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/.gitignore" "*\n")
