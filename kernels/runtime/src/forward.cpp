@@ -758,9 +758,9 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
     if (need_idx_q) {
         st = linear_bf16_to_bf16(e, e.qr_full, L.idx_wq_b, &L.idx_wq_b_scale, rows, e.index_q_bf16, slice.original);
         if (st != HM_ENGINE_OK) return st;
-        ops::rope_apply_heads(e.index_q_bf16, (e.row_pos_dev + base), rows, kIndexHeads, kIndexDim,
-                              kRopeDim, layer);
-        ops::pack_q_index(e.index_q_bf16, reinterpret_cast<uint8_t *>(e.index_q_packed), rows);
+        st = ops::rope_pack_q_index(e.index_q_bf16, e.row_pos_dev + base,
+                                    reinterpret_cast<uint8_t *>(e.index_q_packed), rows, layer);
+        if (st != HM_ENGINE_OK) return st;
         /* weights_proj returns BF16 then is multiplied by 1/64 (exact exponent shift). */
         uint16_t *tmp = e.tmp_bf16;
         st = linear_bf16_to_bf16(e, x_norm, L.idx_wproj, nullptr, rows, tmp, slice.original);
@@ -1182,7 +1182,15 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
     uint32_t experts = L.experts_count;
     uint32_t topk = L.moe_topk;
     float *logits = e.gate_logits;
-    if (L.gate_w.replicated) {
+    const bool fuse_m1_gate =
+        ops::can_fuse_gate_route_m1(e, L, rows, slice.original) &&
+        (uintptr_t(x_norm) & 15u) == 0u;
+    if (fuse_m1_gate) {
+        auto st = ops::gate_route_quant_m1(x_norm, L.gate_w, L.gate_bias_all, logits,
+                                           e.gate_ids, e.gate_routes, e.moe_groups,
+                                           e.hc_counters, false);
+        if (st != HM_ENGINE_OK) return st;
+    } else if (L.gate_w.replicated) {
         if (L.gate_w.dtype == DType::F8) {
             /* MTP gate is BF16 in all published shards; keep a fail-closed path. */
             return HM_ENGINE_E_LOAD;
@@ -1247,9 +1255,9 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
             // Tier-1 opt-in extends F5 to U2 dedup and M=1 persistent MoE.
             const bool fused_dedup = (e.tier1_fusions || !L.experts_u2_dev) &&
                                      !e.plan.n_image_rows && rows >= 2 && slice.original <= 16;
-            const bool fused_m1 = e.tier1_fusions && !e.plan.n_image_rows &&
+            const bool fused_m1 = !fuse_m1_gate && e.tier1_fusions && !e.plan.n_image_rows &&
                                   rows == 1 && slice.original == 1;
-            if (!fused_dedup && !fused_m1)
+            if (!fuse_m1_gate && !fused_dedup && !fused_m1)
                 ops::moe_route(logits,L.gate_bias_all,L.gate_bias_vl_all,e.row_kind_dev+base,rows,
                                experts,topk,e.gate_ids,e.gate_routes);
             for (uint32_t r0 = 0, cnt; r0 < rows; r0 += cnt) {
@@ -1405,11 +1413,19 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
                 ops::hc_mean(cur,n,e.main_hidden+size_t(base)*kMtpLayers*kHidden,
                              unsigned(layer-37)*kHidden,kMtpLayers*kHidden);
             auto &fn = ffn ? L.hc_ffn_fn : L.hc_attn_fn;
+            const bool fuse_hc_8blk = ops::can_fuse_hc_m1_8blk(e, fn, n, source.original);
             const bool fuse_hc_sink = e.tier1_fusions && fn.replicated && fn.rows == 24u &&
                                       n <= 16u && source.original <= 16u &&
                                       !(n == 1u && source.original > 1u);
             hm_engine_status_t st;
-            if (fuse_hc_sink) {
+            if (fuse_hc_8blk) {
+                st = ops::hc_proj_sinkhorn_m1_8blk(
+                    cur, f32_ptr(fn),
+                    f32_ptr(ffn ? L.hc_ffn_scale : L.hc_attn_scale),
+                    f32_ptr(ffn ? L.hc_ffn_base : L.hc_attn_base),
+                    e.hc_mix, mix, e.hc_partial, e.hc_counters);
+                if (st != HM_ENGINE_OK) return st;
+            } else if (fuse_hc_sink) {
                 st = ops::hc_proj_sinkhorn(cur, f32_ptr(fn), n,
                                            f32_ptr(ffn ? L.hc_ffn_scale : L.hc_attn_scale),
                                            f32_ptr(ffn ? L.hc_ffn_base : L.hc_attn_base),

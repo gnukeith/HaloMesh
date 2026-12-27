@@ -370,9 +370,17 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
     bool normalized = false;
     for (int stage = 0; stage < kMtpStages; ++stage) {
         auto &L = e.w.layers[kLayers + stage];
+        const bool fuse_hc_attn_8blk = ops::can_fuse_hc_m1_8blk(e, L.hc_attn_fn, B, B);
         const bool fuse_hc_attn =
             e.tier1_fusions && L.hc_attn_fn.replicated && L.hc_attn_fn.rows == 24u && B <= 16u;
-        if (fuse_hc_attn) {
+        if (fuse_hc_attn_8blk) {
+            st = ops::hc_proj_sinkhorn_m1_8blk(
+                cur, reinterpret_cast<const float *>(L.hc_attn_fn.ptr),
+                reinterpret_cast<const float *>(L.hc_attn_scale.ptr),
+                reinterpret_cast<const float *>(L.hc_attn_base.ptr),
+                e.hc_mix, e.hc_attn24, e.hc_partial, e.hc_counters);
+            if (st != HM_ENGINE_OK) return st;
+        } else if (fuse_hc_attn) {
             st = ops::hc_proj_sinkhorn(
                 cur, reinterpret_cast<const float *>(L.hc_attn_fn.ptr), B,
                 reinterpret_cast<const float *>(L.hc_attn_scale.ptr),
@@ -462,6 +470,7 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
         if (st != HM_ENGINE_OK) return st;
         st = allreduce_bf16_inplace(e, e.attn_out_x, B * kHidden);
         if (st != HM_ENGINE_OK) return st;
+        const bool fuse_hc_ffn_8blk = ops::can_fuse_hc_m1_8blk(e, L.hc_ffn_fn, B, B);
         const bool fuse_hc_ffn =
             e.tier1_fusions && L.hc_ffn_fn.replicated && L.hc_ffn_fn.rows == 24u && B <= 16u;
         if (e.tier1_fusions) {
@@ -473,7 +482,14 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
                     B, kHidden, 1e-20f) != HM_OK)
                 return HM_ENGINE_E_HIP;
             std::swap(cur, nxt);
-            if (fuse_hc_ffn) {
+            if (fuse_hc_ffn_8blk) {
+                st = ops::hc_proj_sinkhorn_m1_8blk(
+                    cur, reinterpret_cast<const float *>(L.hc_ffn_fn.ptr),
+                    reinterpret_cast<const float *>(L.hc_ffn_scale.ptr),
+                    reinterpret_cast<const float *>(L.hc_ffn_base.ptr),
+                    e.hc_mix, e.hc_ffn24, e.hc_partial, e.hc_counters);
+                if (st != HM_ENGINE_OK) return st;
+            } else if (fuse_hc_ffn) {
                 st = ops::hc_proj_sinkhorn(
                     cur, reinterpret_cast<const float *>(L.hc_ffn_fn.ptr), B,
                     reinterpret_cast<const float *>(L.hc_ffn_scale.ptr),
@@ -490,11 +506,20 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
         } else {
             ops::hc_post(e.attn_out_x, cur, e.hc_attn24, B, nxt);
             std::swap(cur, nxt);
-            st = project_hc(e,cur,L.hc_ffn_fn,B);
-            if (st != HM_ENGINE_OK) return st;
-            if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix, reinterpret_cast<const float *>(L.hc_ffn_scale.ptr),
-                                     reinterpret_cast<const float *>(L.hc_ffn_base.ptr), e.hc_ffn24, B) != HM_OK)
-                return HM_ENGINE_E_HIP;
+            if (fuse_hc_ffn_8blk) {
+                st = ops::hc_proj_sinkhorn_m1_8blk(
+                    cur, reinterpret_cast<const float *>(L.hc_ffn_fn.ptr),
+                    reinterpret_cast<const float *>(L.hc_ffn_scale.ptr),
+                    reinterpret_cast<const float *>(L.hc_ffn_base.ptr),
+                    e.hc_mix, e.hc_ffn24, e.hc_partial, e.hc_counters);
+                if (st != HM_ENGINE_OK) return st;
+            } else {
+                st = project_hc(e,cur,L.hc_ffn_fn,B);
+                if (st != HM_ENGINE_OK) return st;
+                if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix, reinterpret_cast<const float *>(L.hc_ffn_scale.ptr),
+                                         reinterpret_cast<const float *>(L.hc_ffn_base.ptr), e.hc_ffn24, B) != HM_OK)
+                    return HM_ENGINE_E_HIP;
+            }
             st = ops::hc_pre_rmsnorm(cur, e.hc_attn24, 24,
                                      reinterpret_cast<const uint16_t *>(L.ffn_norm.ptr), B, e.x_norm);
             if (st != HM_ENGINE_OK) return st;
