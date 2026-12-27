@@ -1428,7 +1428,7 @@ struct Engine {
     uint32_t pingpong_min = 256;
     uint32_t index_shard_min_rows = 3;
     bool yoco_skip = true, pair_qkv = true, ffn_graph = false, tier1_fusions = false;
-    bool hc_m1_8blk = false;
+    bool hc_m1_8blk = false, gate_m1_fuse = false;
     bool pingpong = true, rdma_zero_copy = true;
     FfnGraphCache ffn_graphs;
     bool hip_graphs = true, adaptive = true, gpu_spin_sync = true;
@@ -2170,9 +2170,13 @@ inline bool can_fuse_hc_m1_8blk(const Engine &e, const TensorRef &fn, uint32_t r
                                 uint32_t original) {
     return e.hc_m1_8blk && rows == 1u && original == 1u && fn.replicated && fn.rows == 24u;
 }
+// Opt-in M=1 gate+route+quant fusion (HALOMESH_GATE_M1_FUSE=1). Never supersedes
+// tier1_fusions' hm_moe_persistent_fast_route, and remains opt-in until a
+// prequantized persistent MoE entry point avoids re-quantizing moe_groups.
 inline bool can_fuse_gate_route_m1(const Engine &e, const ModelWeights::LayerW &L, uint32_t rows,
                                    uint32_t original) {
-    return rows == 1u && original == 1u && !e.plan.n_image_rows && L.gate_w.replicated &&
+    return e.gate_m1_fuse && !e.tier1_fusions && rows == 1u && original == 1u &&
+           !e.plan.n_image_rows && L.gate_w.replicated &&
            L.gate_w.dtype == DType::BF16 && L.gate_w.rows == kExperts &&
            L.gate_w.cols == kHidden && L.experts_count == kExperts && L.moe_topk == kTopK &&
            L.gate_bias_all != nullptr && L.experts_dev != nullptr && e.moe_groups != nullptr &&

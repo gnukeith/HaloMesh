@@ -1280,8 +1280,13 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t la
     uint32_t experts = L.experts_count;
     uint32_t topk = L.moe_topk;
     float *logits = e.gate_logits;
+    // Tier-1 hm_moe_persistent_fast_route always takes precedence over opt-in
+    // gate_route_quant_m1 so Tier-1 never loses fused persistent routing.
+    const bool fused_m1 = e.tier1_fusions && !e.plan.n_image_rows &&
+                          rows == 1u && slice.original == 1u &&
+                          experts == kExperts && topk == kTopK && L.experts_dev != nullptr;
     const bool fuse_m1_gate =
-        ops::can_fuse_gate_route_m1(e, L, rows, slice.original) &&
+        !fused_m1 && ops::can_fuse_gate_route_m1(e, L, rows, slice.original) &&
         (uintptr_t(x_norm) & 15u) == 0u;
     if (fuse_m1_gate) {
         auto st = ops::gate_route_quant_m1(x_norm, L.gate_w, L.gate_bias_all, logits,
@@ -1355,8 +1360,6 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t la
             // Tier-1 opt-in extends F5 to U2 dedup and M=1 persistent MoE.
             const bool fused_dedup = (e.tier1_fusions || !L.experts_u2_dev) &&
                                      !e.plan.n_image_rows && rows >= 2 && slice.original <= 16;
-            const bool fused_m1 = !fuse_m1_gate && e.tier1_fusions && !e.plan.n_image_rows &&
-                                  rows == 1 && slice.original == 1;
             if (!fuse_m1_gate && !fused_dedup && !fused_m1)
                 ops::moe_route(logits,L.gate_bias_all,L.gate_bias_vl_all,e.row_kind_dev+base,rows,
                                experts,topk,e.gate_ids,e.gate_routes);

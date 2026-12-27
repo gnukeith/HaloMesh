@@ -4528,7 +4528,7 @@ static void test_switches() {
     CHECK(unsetenv("HALOMESH_TIER1_FUSIONS") == 0);
     for (auto name : {"HALOMESH_HIP_GRAPHS", "HALOMESH_BATCH_SPEC_ADAPTIVE", "HALOMESH_GPU_SPIN_SYNC",
                       "HALOMESH_FFN_GRAPH", "HALOMESH_YOCO_SKIP", "HALOMESH_V16_PAIR_QKV",
-                      "HALOMESH_HC_M1_8BLK"}) {
+                      "HALOMESH_HC_M1_8BLK", "HALOMESH_GATE_M1_FUSE"}) {
         const char *old = std::getenv(name);
         const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
         Engine e;
@@ -4539,12 +4539,14 @@ static void test_switches() {
         auto enabled = [&] {
             if (std::string_view(name) == "HALOMESH_FFN_GRAPH") return e.ffn_graph;
             if (std::string_view(name) == "HALOMESH_HC_M1_8BLK") return e.hc_m1_8blk;
+            if (std::string_view(name) == "HALOMESH_GATE_M1_FUSE") return e.gate_m1_fuse;
             if (std::string_view(name) == "HALOMESH_YOCO_SKIP") return e.yoco_skip;
             if (std::string_view(name) == "HALOMESH_V16_PAIR_QKV") return e.pair_qkv;
             return std::string_view(name) == "HALOMESH_HIP_GRAPHS" ?
             e.hip_graphs : std::string_view(name) == "HALOMESH_GPU_SPIN_SYNC" ? e.gpu_spin_sync : e.adaptive; };
         const bool default_on = std::string_view(name) != "HALOMESH_FFN_GRAPH" &&
-                                std::string_view(name) != "HALOMESH_HC_M1_8BLK";
+                                std::string_view(name) != "HALOMESH_HC_M1_8BLK" &&
+                                std::string_view(name) != "HALOMESH_GATE_M1_FUSE";
         CHECK(setenv(name, "1", 1) == 0 && runtime_options(e) && enabled());
         CHECK(setenv(name, "0", 1) == 0 && runtime_options(e) && !enabled());
         CHECK(unsetenv(name) == 0 && runtime_options(e) && enabled() == default_on);
@@ -4580,7 +4582,12 @@ static void test_switches() {
         L.experts_dev = &dummy_ex;
         e.moe_groups = dummy_w;
         e.hc_counters = dummy_cnt;
+        CHECK(!ops::can_fuse_gate_route_m1(e, L, 1u, 1u)); // opt-in default OFF
+        e.gate_m1_fuse = true;
         CHECK(ops::can_fuse_gate_route_m1(e, L, 1u, 1u));
+        e.tier1_fusions = true;
+        CHECK(!ops::can_fuse_gate_route_m1(e, L, 1u, 1u)); // Tier-1 persistent_fast_route takes precedence
+        e.tier1_fusions = false;
         CHECK(!ops::can_fuse_gate_route_m1(e, L, 2u, 2u));
         CHECK(!ops::can_fuse_gate_route_m1(e, L, 1u, 17u));
         e.plan.n_image_rows = 1u;

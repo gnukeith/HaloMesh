@@ -342,6 +342,7 @@ static hm_engine_status_t init_lanes(Engine &e) {
     b.kv_unpack_reuse = e.kv_unpack_reuse;
     b.tier1_fusions = e.tier1_fusions;
     b.hc_m1_8blk = e.hc_m1_8blk;
+    b.gate_m1_fuse = e.gate_m1_fuse;
     b.grouped_min = e.grouped_min;
     b.index_shard_min_rows = e.index_shard_min_rows;
     b.rdma_chunks = e.rdma_chunks;
@@ -712,7 +713,7 @@ bool runtime_options(Engine &e) {
         return r.ec == std::errc{} && r.ptr == end && x >= lo && x <= hi;
     };
     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
-    uint32_t yoco = 1, pair = 1, ffn_g = 0, tier1 = 0, hc_8blk = 0;
+    uint32_t yoco = 1, pair = 1, ffn_g = 0, tier1 = 0, hc_8blk = 0, gate_m1 = 0;
     uint32_t spec_conf = 1, rho_tel = 0;
     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
         !number("HALOMESH_VISION_WMMA_ATTN",e.vision_wmma,0,1) ||
@@ -724,6 +725,7 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_FFN_GRAPH", ffn_g, 0, 1) ||
         !number("HALOMESH_TIER1_FUSIONS", tier1, 0, 1) ||
         !number("HALOMESH_HC_M1_8BLK", hc_8blk, 0, 1) ||
+        !number("HALOMESH_GATE_M1_FUSE", gate_m1, 0, 1) ||
         !number("HALOMESH_RDMA_ZEROCOPY", zero, 0, 1) ||
         !number("HALOMESH_RDMA_CHUNKS", e.rdma_chunks, 0, HM_RDMA_MAX_TILES) ||
         !number("HALOMESH_GPU_SPIN_SYNC", spin, 0, 1) ||
@@ -779,6 +781,7 @@ bool runtime_options(Engine &e) {
     e.ffn_graph = ffn_g;
     e.tier1_fusions = tier1;
     e.hc_m1_8blk = hc_8blk;
+    e.gate_m1_fuse = gate_m1;
     e.spec_confidence = spec_conf;
     e.rho_telemetry = rho_tel;
     e.hip_graphs = graphs;
@@ -910,7 +913,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
                              unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
                              e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
                              e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
-                             uint32_t(e.ffn_graph), uint32_t(e.tier1_fusions), uint32_t(e.hc_m1_8blk), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.spec_max_active, e.spec_multi_k, e.spec_lead_cap, e.spec_expert_budget, uint32_t(e.spec_confidence), uint32_t(e.spec_min_prob * 10000.f + 0.5f), uint32_t(e.rho_telemetry), e.shortlist,
+                             uint32_t(e.ffn_graph), uint32_t(e.tier1_fusions), uint32_t(e.hc_m1_8blk), uint32_t(e.gate_m1_fuse), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.spec_max_active, e.spec_multi_k, e.spec_lead_cap, e.spec_expert_budget, uint32_t(e.spec_confidence), uint32_t(e.spec_min_prob * 10000.f + 0.5f), uint32_t(e.rho_telemetry), e.shortlist,
                              e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min, e.index_shard_min_rows,
                              kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
                              uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), e.rdma_chunks,

@@ -1051,6 +1051,22 @@ void test_gate_route_quant_m1_parity() {
             if (f32_bits(mod_bad.routes[i]) != f32_bits(mod_ref.routes[i])) sp_diff_seen = true;
         CHECK(sp_diff_seen);
 
+        // Batch-size invariance: M>=2 k_moe_route (using softplus_fma) produces bit-identical
+        // IDs and weights for every replicated row vs M=1 gate_route_quant_m1 on BF16 0.0289307.
+        for (unsigned m_batch : {2u, 4u}) {
+            std::vector<std::vector<float>> batch_logits(m_batch, mod_got.logits);
+            for (unsigned r = 0; r < m_batch; ++r) {
+                std::array<uint32_t, 6> m_ids{};
+                std::array<float, 6> m_routes{};
+                bool m_rej = false;
+                sim_route_row_host(batch_logits[r], mod_bias, experts, false,
+                                   m_ids, m_routes, m_rej, true);
+                CHECK(!m_rej && m_ids == mod_got.ids);
+                for (unsigned i = 0; i < 6u; ++i)
+                    CHECK(f32_bits(m_routes[i]) == f32_bits(mod_got.routes[i]));
+            }
+        }
+
         // Non-finite bias triggers rejection in both while keeping chosen IDs in [0, experts).
         bias[4] = std::numeric_limits<float>::quiet_NaN();
         auto ref_bad = sim_gate_unfused(x, w, nullptr, bias, experts, k, false);
@@ -1262,9 +1278,9 @@ void test_gpu_live_parity() {
         uint16_t *dx = nullptr, *dw = nullptr;
         uint8_t *dsm = nullptr, *desc = nullptr, *dgroups = nullptr;
         uint32_t *dpl = nullptr, *dpfx = nullptr, *ids_ref = nullptr, *ids_got = nullptr;
-        uint32_t *dcnt = nullptr;
-        float *dbias = nullptr, *l_ref = nullptr, *l_got = nullptr;
-        float *r_ref = nullptr, *r_got = nullptr;
+        uint32_t *ids_m4 = nullptr, *dcnt = nullptr;
+        float *dbias = nullptr, *l_ref = nullptr, *l_got = nullptr, *l_m4 = nullptr;
+        float *r_ref = nullptr, *r_got = nullptr, *r_m4 = nullptr;
         CHECK(hipMalloc(&dx, hx.size() * 2u) == hipSuccess);
         CHECK(hipMalloc(&dw, hw.size() * 2u) == hipSuccess);
         CHECK(hipMalloc(&dsm, zip.sm.size()) == hipSuccess);
@@ -1274,10 +1290,13 @@ void test_gpu_live_parity() {
         CHECK(hipMalloc(&dbias, hbias.size() * 4u) == hipSuccess);
         CHECK(hipMalloc(&l_ref, experts * 4u) == hipSuccess);
         CHECK(hipMalloc(&l_got, experts * 4u) == hipSuccess);
+        CHECK(hipMalloc(&l_m4, 4u * experts * 4u) == hipSuccess);
         CHECK(hipMalloc(&ids_ref, 24u) == hipSuccess);
         CHECK(hipMalloc(&ids_got, 24u) == hipSuccess);
+        CHECK(hipMalloc(&ids_m4, 4u * 24u) == hipSuccess);
         CHECK(hipMalloc(&r_ref, 24u) == hipSuccess);
         CHECK(hipMalloc(&r_got, 24u) == hipSuccess);
+        CHECK(hipMalloc(&r_m4, 4u * 24u) == hipSuccess);
         CHECK(hipMalloc(&dgroups, (k / 32u) * HM_GROUP_BYTES) == hipSuccess);
         CHECK(hipMalloc(&dcnt, 4u) == hipSuccess);
         CHECK(hipMemcpy(dx, hx.data(), hx.size() * 2u, hipMemcpyHostToDevice) == hipSuccess);
@@ -1327,6 +1346,21 @@ void test_gpu_live_parity() {
             for (uint32_t id : ig) CHECK(id < 6u);
             CHECK(std::memcmp(rr.data(), rg.data(), 24u) == 0);
             CHECK(c0 == 0u && err == 0u);
+            // Live M=1 vs M=4 router parity (k_moe_route vs gate_route_quant_m1) on BF16 0.0289307.
+            std::vector<float> hl_m4(4u * experts);
+            for (unsigned r = 0; r < 4u; ++r)
+                std::copy_n(hlr.data(), experts, hl_m4.data() + size_t(r) * experts);
+            CHECK(hipMemcpy(l_m4, hl_m4.data(), hl_m4.size() * 4u, hipMemcpyHostToDevice) == hipSuccess);
+            ops::moe_route(l_m4, dbias, nullptr, nullptr, 4u, experts, 6u, ids_m4, r_m4, false);
+            CHECK(hipDeviceSynchronize() == hipSuccess);
+            std::vector<uint32_t> im4(4u * 6u);
+            std::vector<float> rm4(4u * 6u);
+            CHECK(hipMemcpy(im4.data(), ids_m4, im4.size() * 4u, hipMemcpyDeviceToHost) == hipSuccess);
+            CHECK(hipMemcpy(rm4.data(), r_m4, rm4.size() * 4u, hipMemcpyDeviceToHost) == hipSuccess);
+            for (unsigned r = 0; r < 4u; ++r) {
+                CHECK(std::memcmp(im4.data() + size_t(r) * 6u, ig.data(), 24u) == 0);
+                CHECK(std::memcmp(rm4.data() + size_t(r) * 6u, rg.data(), 24u) == 0);
+            }
             std::vector<uint8_t> expected_grp((k / 32u) * HM_GROUP_BYTES);
             bool rej = false;
             for (unsigned g = 0; g < k / 32u; ++g)
@@ -1337,8 +1371,9 @@ void test_gpu_live_parity() {
         }
         (void)hipFree(dx); (void)hipFree(dw); (void)hipFree(dsm); (void)hipFree(dpl);
         (void)hipFree(dpfx); (void)hipFree(desc); (void)hipFree(dbias); (void)hipFree(l_ref);
-        (void)hipFree(l_got); (void)hipFree(ids_ref); (void)hipFree(ids_got); (void)hipFree(r_ref);
-        (void)hipFree(r_got); (void)hipFree(dgroups); (void)hipFree(dcnt);
+        (void)hipFree(l_got); (void)hipFree(l_m4); (void)hipFree(ids_ref); (void)hipFree(ids_got);
+        (void)hipFree(ids_m4); (void)hipFree(r_ref); (void)hipFree(r_got); (void)hipFree(r_m4);
+        (void)hipFree(dgroups); (void)hipFree(dcnt);
     }
 
     // 3. Live GPU parity: rope_pack_q_index vs rope_apply_heads + pack_q_index.
