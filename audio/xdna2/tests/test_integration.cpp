@@ -1,4 +1,5 @@
 #include "session.hpp"
+#include "../src/graph_resident.hpp"
 #include "graph_runtime.hpp"
 #include "../src/graph_bias_runtime.hpp"
 #include "rowops_runtime.hpp"
@@ -883,6 +884,150 @@ void test_panels(Fixture &f, DpmPrograms programs, unsigned cols, const RowPacka
     }
 }
 
+void test_resident_caps_and_host_rowops_guard(Fixture &f) {
+    struct FakeResidentGraph final : NpuGraph {
+        bool ready = false;
+        uint32_t cols = 0;
+        std::unique_ptr<NpuChunk> open(std::string &) override { return {}; }
+        bool is_ready() const override { return ready; }
+        uint32_t active_cols() const override { return cols; }
+    };
+    const auto &api = hm_audio_xdna2_backend_v2;
+    char err[256]{};
+    uint64_t caps = 0, sram = 0;
+    uint32_t max_batch = 99, max_verify = 99;
+    const uint64_t expected_ready_caps =
+        HM_AUDIO_CAP_V2 | HM_AUDIO_CAP_NATIVE_BF16 | HM_AUDIO_CAP_POWER_PACING |
+        HM_AUDIO_CAP_CTC_SPEC_K8 | HM_AUDIO_CAP_SESSIONS;
+
+    // Ready resident graph without open /dev/accel/accel0 stays fail-closed.
+    {
+        PluginContext ctx;
+        auto g = std::make_unique<FakeResidentGraph>();
+        g->ready = true;
+        g->cols = 2;
+        ctx.graph = std::move(g);
+        CHECK(api.query_caps(&ctx, &caps, &max_batch, &max_verify, &sram, err, sizeof(err)) ==
+              HM_AUDIO_OK);
+        CHECK(caps == HM_AUDIO_CAP_V2 && max_batch == 0 && max_verify == 0 && sram == 0);
+    }
+
+    // Firmware < 1.1.0.0 fails closed at device open and keeps query_caps unready.
+    {
+        PluginContext ctx;
+        auto g = std::make_unique<FakeResidentGraph>();
+        g->ready = true;
+        g->cols = 2;
+        ctx.graph = std::move(g);
+        auto old_fw = mock_device();
+        old_fw.ioctl_fn = [](int, unsigned long req, void *arg, void *) {
+            if (req == DRM_IOCTL_AMDXDNA_GET_INFO) {
+                const auto info = static_cast<amdxdna_drm_get_info *>(arg);
+                if (info->param == DRM_AMDXDNA_QUERY_FIRMWARE_VERSION) {
+                    auto fw = reinterpret_cast<amdxdna_drm_query_firmware_version *>(info->buffer);
+                    fw->major = 1;
+                    fw->minor = 0;
+                }
+            }
+            return 0;
+        };
+        std::string detail;
+        CHECK(ctx.device.open("fake", old_fw, detail) == HM_AUDIO_ERR_NPU_UNAVAILABLE);
+        CHECK(api.query_caps(&ctx, &caps, &max_batch, &max_verify, &sram, err, sizeof(err)) ==
+              HM_AUDIO_OK);
+        CHECK(caps == HM_AUDIO_CAP_V2 && max_batch == 0 && max_verify == 0 && sram == 0);
+    }
+
+    // Verified resident graph + open device (fw >= 1.1) reports live resident capabilities.
+    {
+        PluginContext ctx;
+        auto g = std::make_unique<FakeResidentGraph>();
+        auto *raw_g = g.get();
+        ctx.graph = std::move(g);
+        std::string detail;
+        CHECK(ctx.device.open("fake", mock_device(), detail) == HM_AUDIO_OK);
+        raw_g->ready = false;
+        raw_g->cols = 2;
+        CHECK(api.query_caps(&ctx, &caps, &max_batch, &max_verify, &sram, err, sizeof(err)) ==
+              HM_AUDIO_OK);
+        CHECK(caps == HM_AUDIO_CAP_V2 && max_batch == 0 && max_verify == 0 && sram == 0);
+        raw_g->ready = true;
+        raw_g->cols = 0;
+        CHECK(api.query_caps(&ctx, &caps, &max_batch, &max_verify, &sram, err, sizeof(err)) ==
+              HM_AUDIO_OK);
+        CHECK(caps == HM_AUDIO_CAP_V2 && max_batch == 0 && max_verify == 0 && sram == 0);
+        raw_g->cols = 2;
+        CHECK(api.query_caps(&ctx, &caps, &max_batch, &max_verify, &sram, err, sizeof(err)) ==
+              HM_AUDIO_OK);
+        CHECK(caps == expected_ready_caps && max_batch == 1u && max_verify == 8u &&
+              sram == 2ull * (kMemTileTotalBytes / 8u));
+        CHECK((caps & (HM_AUDIO_CAP_ZERO_COPY_BO | HM_AUDIO_CAP_BATCH_DECODE |
+                       HM_AUDIO_CAP_OPTIN_BFP16)) == 0);
+    }
+
+#ifndef HALOMESH_AUDIO_ALLOW_HOST_ROWOPS
+    // Production Release builds reject HALOMESH_AUDIO_HOST_ROWOPS=1 before device init.
+    {
+        struct NoInitHost final : XrtHostApi {
+            int init_calls = 0;
+            hm_audio_status_t initialize_device(uint32_t, std::string &) override {
+                ++init_calls;
+                return HM_AUDIO_ERR_BACKEND;
+            }
+            void shutdown_device() override {}
+            hm_audio_status_t load_unit(const std::string &, const std::string &,
+                                        const std::string &, uint64_t &, HostUnitInfo &,
+                                        std::string &) override {
+                return HM_AUDIO_ERR_BACKEND;
+            }
+            void unload_unit(uint64_t) override {}
+            hm_audio_status_t create_bo(uint64_t, uint32_t, uint64_t, bool, uint64_t &,
+                                        std::string &) override {
+                return HM_AUDIO_ERR_BACKEND;
+            }
+            hm_audio_status_t write_bo(uint64_t, uint64_t, const void *, size_t,
+                                       std::string &) override {
+                return HM_AUDIO_ERR_BACKEND;
+            }
+            hm_audio_status_t sync_bo(uint64_t, DmaDirection, uint64_t, uint64_t,
+                                      std::string &) override {
+                return HM_AUDIO_ERR_BACKEND;
+            }
+            hm_audio_status_t read_bo(uint64_t, uint64_t, void *, size_t,
+                                      std::string &) override {
+                return HM_AUDIO_ERR_BACKEND;
+            }
+            void destroy_bo(uint64_t) override {}
+            hm_audio_status_t launch(uint64_t, const KernelAbi &, const KernelInvocation &,
+                                     uint64_t &, std::string &) override {
+                return HM_AUDIO_ERR_BACKEND;
+            }
+            HostWaitResult wait_run(uint64_t, uint32_t, std::string &) override {
+                return HostWaitResult::Error;
+            }
+            hm_audio_status_t abort_run(uint64_t, std::string &) override {
+                return HM_AUDIO_ERR_BACKEND;
+            }
+            HostWaitResult drain_run(uint64_t, uint32_t, std::string &) override {
+                return HostWaitResult::Error;
+            }
+            void release_run(uint64_t) override {}
+        } host;
+        PluginContext ctx;
+        std::string detail;
+        CHECK(!setenv("HALOMESH_AUDIO_HOST_ROWOPS", "1", 1));
+        CHECK(graph::prepare_resident_host_graph(ctx, host, f.dir, "/nonexistent", detail) ==
+              HM_AUDIO_ERR_UNSUPPORTED);
+        CHECK(host.init_calls == 0 && !ctx.graph);
+        CHECK(!setenv("HALOMESH_AUDIO_HOST_ROWOPS", "yes", 1));
+        CHECK(graph::prepare_resident_host_graph(ctx, host, f.dir, "/nonexistent", detail) ==
+              HM_AUDIO_ERR_INVALID);
+        CHECK(host.init_calls == 0 && !ctx.graph);
+        CHECK(!unsetenv("HALOMESH_AUDIO_HOST_ROWOPS"));
+    }
+#endif
+}
+
 void test_resident_graph(const std::string &model, const std::string &dir);
 
 int main(int argc, char **argv) {
@@ -921,6 +1066,7 @@ int main(int argc, char **argv) {
     }
     test_upload(f);
     test_session(f);
+    test_resident_caps_and_host_rowops_guard(f);
     if (const char *pkg = std::getenv("HALOMESH_RESIDENT_FINAL_DIR"); pkg && *pkg)
         test_resident_graph(f.dir, pkg);
 

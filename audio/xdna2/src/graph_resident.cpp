@@ -2,9 +2,11 @@
 #include "graph_runtime.hpp"
 #include <cstring>
 
+#ifdef HALOMESH_AUDIO_ALLOW_HOST_ROWOPS
 #define hm_rowops hm_audio_host_rowops_kernel
 #include "../kernels/rowops/rowops.cc"
 #undef hm_rowops
+#endif
 
 namespace hm::audio::xdna2::graph {
 namespace {
@@ -49,12 +51,24 @@ void ResidentGraph::initialize(XrtHostApi &api, const std::string &model_dir,
         require(!bo.used_bytes || bo.bo_bytes <= cfg.max_single_bo_bytes,
                 "canonical weight BO exceeds configured limit");
     if (const char *raw = std::getenv("HALOMESH_AUDIO_HOST_ROWOPS")) {
-        if (std::string_view(raw) == "1") {
+        const std::string_view v(raw);
+        if (v == "1") {
+#ifdef HALOMESH_AUDIO_ALLOW_HOST_ROWOPS
             host_rowops = true;
-        } else if (std::string_view(raw) != "0") {
+#else
+            throw Failure{HM_AUDIO_ERR_UNSUPPORTED,
+                          "HALOMESH_AUDIO_HOST_ROWOPS=1 is disabled in production builds; "
+                          "no CPU rowops fallback"};
+#endif
+        } else if (v != "0") {
             throw Failure{HM_AUDIO_ERR_INVALID,
                           "HALOMESH_AUDIO_HOST_ROWOPS must be 0 or 1"};
         }
+    }
+    std::string pace_err;
+    if (!binder.set_execution_clock(cfg.clock, pace_err) ||
+        !binder.set_pacing_policy(ctx.pacer.policy(), pace_err)) {
+        throw Failure{HM_AUDIO_ERR_INVALID, pace_err};
     }
     binder.set_host_api(&api);
     check(binder.open_resident_package(package_dir, why));
@@ -71,6 +85,18 @@ void ResidentGraph::initialize(XrtHostApi &api, const std::string &model_dir,
     ring = std::make_unique<GraphRing>(GraphRing::View{
         static_cast<uint16_t *>(memory.get()), kActivationKvRingBytes / 2});
     ctx.gemm.pinned_bytes = reserved;
+}
+
+bool ResidentGraph::is_ready() const {
+    return !failed && binder.is_open() && !binder.faulted() &&
+           binder.columns_proven_by_xrt() &&
+           binder.resident_info().partition.verified &&
+           binder.resident_info().cols == resident::physical_columns &&
+           ring != nullptr;
+}
+
+uint32_t ResidentGraph::active_cols() const {
+    return is_ready() ? binder.resident_info().cols : 0u;
 }
 
 std::unique_ptr<NpuChunk> ResidentGraph::open(std::string &err) {
@@ -104,10 +130,12 @@ hm_audio_status_t ResidentGraph::submit(const rowops::Input &a, const rowops::Au
         err = "invalid resident packet or faulted graph";
         return HM_AUDIO_ERR_BACKEND;
     }
+#ifdef HALOMESH_AUDIO_ALLOW_HOST_ROWOPS
     if (host_rowops) {
         hm::audio::xdna2::rowops::hm_audio_host_rowops_kernel(&a, &b, &c);
         return HM_AUDIO_OK;
     }
+#endif
     failed = true;
     auto st = binder.write_bo(packet_a, 0, &a, sizeof(a), err);
     if (st == HM_AUDIO_OK) st = binder.write_bo(packet_aux, 0, &b, sizeof(b), err);

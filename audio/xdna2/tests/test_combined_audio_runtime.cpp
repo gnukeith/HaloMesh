@@ -528,6 +528,8 @@ void test_dispatch_real_switches_concurrency_and_failures(const std::string &pkg
     CHECK(binder.dispatch(enc_id, a, b, c, err) == HM_AUDIO_OK);
     CHECK(fake.launch_calls == 1);
     CHECK(binder.matrix_tiles_consumed() == 12u); // (16/16)*(768/64)
+    uint64_t expected_paced = ea + eb + ec;
+    CHECK(binder.pacing_bytes_accounted() == expected_paced);
     const auto &inv = fake.invocations.back();
     CHECK(inv.scalars.size() == 2 && inv.scalars[0].index == 0 &&
           inv.scalars[0].value == 3 && inv.scalars[1].index == 2);
@@ -562,6 +564,8 @@ void test_dispatch_real_switches_concurrency_and_failures(const std::string &pkg
     CHECK(binder.bind_gemm_weights(bias_id, b_b, err) == HM_AUDIO_OK);
     CHECK(binder.dispatch(bias_id, b_a, b_b, b_c, err) == HM_AUDIO_OK);
     CHECK(binder.matrix_tiles_consumed() == 16u);
+    expected_paced += ba + bb + bc;
+    CHECK(binder.pacing_bytes_accounted() == expected_paced);
     const auto &binv = fake.invocations.back();
     CHECK(binv.scalars[1].value ==
           file_size_of(pkg + "/resident/bias_m16_k9_n256.switches") / 4u);
@@ -583,6 +587,8 @@ void test_dispatch_real_switches_concurrency_and_failures(const std::string &pkg
     CHECK(binder.bind_gemm_weights(dec_id, d_b, err) == HM_AUDIO_OK);
     CHECK(binder.dispatch(dec_id, d_a, d_b, d_c, err) == HM_AUDIO_OK);
     CHECK(binder.matrix_tiles_consumed() == 24u);
+    expected_paced += da + db + dc;
+    CHECK(binder.pacing_bytes_accounted() == expected_paced);
     CHECK(fake.invocations.back().scalars[1].value ==
           file_size_of(pkg + "/resident/dec_m16_k1024_n512.switches") / 4u);
 
@@ -596,6 +602,8 @@ void test_dispatch_real_switches_concurrency_and_failures(const std::string &pkg
           HM_AUDIO_OK);
     CHECK(binder.dispatch(row_id, r0, r1, r2, err) == HM_AUDIO_OK);
     CHECK(binder.rowops_packets_consumed() == 1u);
+    expected_paced += sizeof(rowops::Input) + sizeof(rowops::Aux) + sizeof(rowops::Output);
+    CHECK(binder.pacing_bytes_accounted() == expected_paced);
     const auto &rinv = fake.invocations.back();
     CHECK(rinv.scalars[1].value ==
           file_size_of(pkg + "/resident/rowops.switches") / 4u);
@@ -741,10 +749,27 @@ void test_xclbin_partition_evidence_and_mutations(const std::string &pkg) {
     CHECK(switches == 102u && !has_elf);
 }
 
+void test_binder_pacing_config_guards() {
+    CombinedAudioBinder binder;
+    std::string err;
+    CHECK(binder.pacing_bytes_accounted() == 0u);
+    ExecutionClock half_clock{};
+    half_clock.now_ns = [](void *) -> uint64_t { return 0; };
+    CHECK(!binder.set_execution_clock(half_clock, err));
+    PacingPolicy bad_policy{};
+    bad_policy.gpu_active = true;
+    bad_policy.dram_cap_gbs_when_gpu_active = 0.0;
+    CHECK(!binder.set_pacing_policy(bad_policy, err));
+    PacingPolicy ok_policy{};
+    CHECK(binder.set_pacing_policy(ok_policy, err));
+    CHECK(binder.set_execution_clock(default_execution_clock(), err));
+}
+
 } // namespace
 
 int main() {
     test_abi_and_packing();
+    test_binder_pacing_config_guards();
     const char *pkg = package_dir();
     if (!pkg) {
         std::printf("xdna2_combined_audio_runtime: package env not set; ran ABI/packing tests\n");

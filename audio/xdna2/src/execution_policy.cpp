@@ -1685,8 +1685,15 @@ bool plan_operation_budget(const OperationBudgetRequest &request, const Operatio
         bytes = sat_add(request.explicit_bytes, request.host_dma_bytes);
         break;
     }
-    case OperationKind::RowOps:
+    case OperationKind::RowOps: {
+        bytes = sat_add(request.explicit_bytes, request.host_dma_bytes);
+        break;
+    }
     case OperationKind::BiasGemm: {
+        if (request.explicit_bytes == 0) {
+            err = "BiasGemm budget requires explicit_bytes > 0 for resident weight reads";
+            return false;
+        }
         bytes = sat_add(request.explicit_bytes, request.host_dma_bytes);
         break;
     }

@@ -935,7 +935,7 @@ hm_audio_status_t BiasGemmRuntime::execute(uint32_t shape_id, uint64_t bo_b, uin
     };
     OperationBudgetRequest budget;
     budget.kind = OperationKind::BiasGemm;
-    budget.explicit_bytes = 0;
+    budget.explicit_bytes = b_bytes;
     budget.host_dma_bytes = dma;
     const auto st = impl_->exec->execute_bias_gemm_kernel(invocation, budget, err);
     if (st != HM_AUDIO_OK) return st;

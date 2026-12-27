@@ -62,6 +62,7 @@ struct ResidentHost final : XrtHostApi {
     rowops::Command command{};
     uint64_t output = 0;
     int next_token = 3;
+    int non_eos_left = 0;
 
     explicit ResidentHost(const std::string &dir) {
         ++g_resident_host_alive;
@@ -242,8 +243,11 @@ struct ResidentHost final : XrtHostApi {
         if (b.packet) {
             rowops::Output r{};
             r.reply = {rowops::Status::Ok, command.op, rowops::output_count(command), 0, {}};
-            if (command.op == rowops::Op::Argmax)
-                r.reply.argmax_id = command.width == 14965 ? kDefaultCtcBlankId : next_token;
+            if (command.op == rowops::Op::Argmax) {
+                if (command.width == 14965) r.reply.argmax_id = kDefaultCtcBlankId;
+                else if (non_eos_left > 0) { --non_eos_left; r.reply.argmax_id = 10; }
+                else r.reply.argmax_id = next_token;
+            }
             if (corrupt_reply) ++r.reply.count;
             std::fill_n(r.data, rowops::output_count(command), 0x3f80);
             std::memcpy(dst, &r, n);
@@ -852,14 +856,22 @@ void test_shared_context_abi(const std::string &model, const std::string &dir) {
     BucketSelection sel{};
     std::string sel_err;
     CHECK(select_bucket(2, 1, 512, sel, sel_err));
-    const uint64_t job_bytes = estimate_chunk_bf16_bytes(sel, 8u, true, 1);
-    CHECK(status.bytes_accounted == 2ULL * job_bytes);
+    const uint64_t job_bytes_1 = estimate_chunk_bf16_bytes(sel, 1u, true, 1);
+    CHECK(status.bytes_accounted == 2ULL * job_bytes_1);
+    // Multi-pass utterance reconciles actual verify passes instead of charging kMaxVerifyK=8.
+    g_plugin_host->non_eos_left = 2;
+    CHECK(hm_audio_shared_context_transcribe(sc, &c1, mel.data(), 2, mask, 128, "en",
+                                             HM_AUDIO_VERBATIM, text1, sizeof(text1),
+                                             err, sizeof(err)) == HM_AUDIO_OK);
+    CHECK(hm_audio_shared_context_status(sc, &status, err, sizeof(err)) == HM_AUDIO_OK);
+    const uint64_t job_bytes_2 = estimate_chunk_bf16_bytes(sel, 2u, true, 1);
+    CHECK(status.bytes_accounted == 2ULL * job_bytes_1 + job_bytes_2);
     // Invalid shape fails before entering the queue or charging aggregate bandwidth.
     CHECK(hm_audio_shared_context_transcribe(sc, &c1, mel.data(), 1, mask, 128, "en",
                                               HM_AUDIO_VERBATIM, text1, sizeof(text1),
                                               err, sizeof(err)) == HM_AUDIO_ERR_INVALID);
     CHECK(hm_audio_shared_context_status(sc, &status, err, sizeof(err)) == HM_AUDIO_OK);
-    CHECK(status.bytes_accounted == 2ULL * job_bytes);
+    CHECK(status.bytes_accounted == 2ULL * job_bytes_1 + job_bytes_2);
     // Caller must drain before detach/close; wrong caller token is refused.
     hm_audio_shared_caller_t bad = c1;
     bad.caller_token++;

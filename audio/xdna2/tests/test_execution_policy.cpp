@@ -827,6 +827,44 @@ void test_operation_budgets() {
     DramPacer timeout_pacer(policy);
     CHECK(!plan_operation_budget(req, tiny_timeout, policy, timeout_pacer, 0ull, budget, err));
     CHECK(timeout_pacer.total_bytes_accounted() == 0u);
+
+    // BiasGemm must reject omitted weight-read bytes and pace actual A+B+C traffic.
+    DramPacer gemm_pacer(policy);
+    OperationBudgetRequest greq;
+    greq.kind = OperationKind::BiasGemm;
+    greq.explicit_bytes = 0u;
+    greq.host_dma_bytes = 32768ull + 524288ull;
+    CHECK(!plan_operation_budget(greq, limits, policy, gemm_pacer, 0ull, budget, err));
+    CHECK(gemm_pacer.total_bytes_accounted() == 0u);
+
+    constexpr uint64_t kDecLmWeightBytes = 34078720ull; // dec_m16_k1024_n16384
+    constexpr uint64_t kDecLmHostDmaBytes = 32768ull + 524288ull;
+    constexpr uint64_t kDecLmTotalBytes = kDecLmWeightBytes + kDecLmHostDmaBytes;
+    greq.explicit_bytes = kDecLmWeightBytes;
+    greq.host_dma_bytes = kDecLmHostDmaBytes;
+    for (int i = 0; i < 4; ++i) {
+        CHECK(plan_operation_budget(greq, limits, policy, gemm_pacer, 0ull, budget, err));
+        CHECK(budget.dram_bytes == kDecLmTotalBytes);
+        CHECK(budget.pacing_delay_ns == 0ull);
+    }
+    CHECK(plan_operation_budget(greq, limits, policy, gemm_pacer, 0ull, budget, err));
+    CHECK(budget.dram_bytes == kDecLmTotalBytes);
+    CHECK(gemm_pacer.total_bytes_accounted() == 5ull * kDecLmTotalBytes);
+    // 5 * 34,635,776 - 2.436 * 62e6 = 22,146,880 B deficit => 9,091,495 ns at 2.436 GB/s.
+    CHECK(budget.pacing_delay_ns == 9091495ull);
+    CHECK(plan_operation_budget(greq, limits, policy, gemm_pacer, budget.pacing_delay_ns, second,
+                                err));
+    CHECK(second.pacing_delay_ns == 14218299ull); // ceil(34,635,776 / 2.436)
+    CHECK(gemm_pacer.total_bytes_accounted() == 6ull * kDecLmTotalBytes);
+
+    // Verify 1-pass vs kMaxVerifyK=8 chunk byte delta (eliminating phantom over-pacing).
+    // 1s bucket (13 * 16 KiB cross-KV) + 512 dec tokens (512 * 8 KiB self-KV) = 4,407,296 B,
+    // which spills 737,280 B past the 3.5 MiB (3,670,016 B) MemTile budget per verify pass.
+    BucketSelection sel1{};
+    CHECK(select_bucket(2, 1, 512, sel1, err));
+    const uint64_t one_pass = estimate_chunk_bf16_bytes(sel1, 1u, true, 1u);
+    const uint64_t eight_pass = estimate_chunk_bf16_bytes(sel1, 8u, true, 1u);
+    CHECK(eight_pass - one_pass == 7ull * (kDecStepActiveBytes + 737280ull));
 }
 
 // ---------------------------------------------------------------------------
