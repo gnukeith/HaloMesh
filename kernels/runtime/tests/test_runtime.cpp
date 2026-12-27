@@ -1,4 +1,5 @@
 #include "runtime_internal.hpp"
+#include "engram_reader.hpp"
 #include "snapshot.hpp"
 #include <sys/stat.h>
 #include "../../tests/oracle.hpp"
@@ -1806,19 +1807,31 @@ static void test_model_table() {
         CHECK(resolve_engram_files(e.w,{file_bytes(1),file_bytes(14)}));
         CHECK(!resolve_engram_files(e.w,{file_bytes(1)+4096,file_bytes(14)}));
         const auto budget = uint64_t(rank ? 13 : 10)<<30;
-        auto cache = engram_policy(e.w,rank,budget);
-        CHECK(cache.pin.ngram_idx == 1 && cache.pin.layer_idx == 0);
+        auto cache = engram_policy(e.w,rank,budget,budget);
+        hm_transport::EngramCachePlan expected{};
+        CHECK(hm_transport::plan_engram_cache(e.w.engram_cols[0], e.w.engram_col_starts[0],
+                                              rank, budget, budget, expected));
+        CHECK(cache.pin.layer_idx == 0 && cache.pin.rank == rank &&
+              cache.pin.ngram_idx == expected.pin.ngram_idx &&
+              cache.pin.local_row_start == expected.pin.local_row_start &&
+              cache.pin.row_count == expected.pin.row_count &&
+              cache.tier1_rows == expected.tier1_rows);
         uint64_t rows = 0;
         for (auto col : kExpectedCols[rank])
-            if (col/8 == 1) rows += hm_engram_bucket_prime(0,col);
+            if (col/8 == cache.pin.ngram_idx) rows += hm_engram_bucket_prime(0,col);
         CHECK(cache.pin.row_count == rows);
-        std::printf("cache rank%u tier0=%zu tier1_rows_per_layer=%u tier1=%zu reserve=%zu\n",
-                    rank,size_t(rows)*HM_ENGRAM_ROW_SLOT_BYTES,cache.tier1_rows,
-                    2*kTier1BytesPerRow*cache.tier1_rows,kEngramReserve);
-        CHECK(cache.tier1_rows == (budget-(256u<<20)-rows*HM_ENGRAM_ROW_SLOT_BYTES)/2/384);
-        auto small = engram_policy(e.w,rank,4ull<<30);
-        CHECK(!small.pin.row_count && small.tier1_rows == ((4ull<<30)-(256u<<20))/2/384);
-        CHECK(!engram_policy(e.w,rank,1u<<20).tier1_rows);
+        const uint64_t rem = budget - kEngramReserve - rows * HM_ENGRAM_ROW_SLOT_BYTES;
+        std::printf("cache rank%u ngram=%u tier0=%zu tier1_rows_per_layer=%u tier1=%zu reserve=%zu\n",
+                    rank, cache.pin.ngram_idx, size_t(rows)*HM_ENGRAM_ROW_SLOT_BYTES,
+                    cache.tier1_rows, 2*kTier1BytesPerRow*cache.tier1_rows, kEngramReserve);
+        // Map-rounded open-addressed S3-FIFO accounting never exceeds nominal 384 B/row budget.
+        CHECK(cache.tier1_rows > 0 && cache.tier1_rows <= rem / 2 / kTier1BytesPerRow);
+        auto small = engram_policy(e.w,rank,4ull<<30,4ull<<30);
+        hm_transport::EngramCachePlan expected_small{};
+        CHECK(hm_transport::plan_engram_cache(e.w.engram_cols[0], e.w.engram_col_starts[0],
+                                              rank, 4ull<<30, 4ull<<30, expected_small));
+        CHECK(!small.pin.row_count && small.tier1_rows == expected_small.tier1_rows);
+        CHECK(!engram_policy(e.w,rank,1u<<20,1u<<20).tier1_rows);
         const uint8_t *dummy = reinterpret_cast<const uint8_t *>(uintptr_t(0x1000));
         bool saw_engram[2] = {false, false};
         for (const auto &t : idx.tensors) {
@@ -4208,6 +4221,114 @@ static void test_engram_worker() {
     worker.stop();
     CHECK(worker.start(e,gather,host) == HM_ENGINE_OK);
     worker.stop();
+}
+
+static void test_engram_planner_and_stats() {
+    constexpr uint64_t kGiB = 1ULL << 30;
+    // Actual pinned RDMA data pools: 4 pools * 8 slots * 80 MiB = 2.5 GiB + 303,104 B control.
+    CHECK(rdma_pinned_pool_bytes(HM_RDMA_RING_DEPTH) == 2684354560ULL + 303104ULL);
+    const uint64_t node_cap = 122ULL * kGiB;
+    // Non-cache weights + KV (104.18 GiB) + 2.50 GiB RDMA pools + 3.20 GiB rank-0 reserve => ~12.12 GiB.
+    const uint64_t non_cache = uint64_t(104.18 * double(kGiB));
+    const uint64_t armor_res = uint64_t(3.20 * double(kGiB));
+    const uint64_t avail_r0 = engram_available_bytes(node_cap, non_cache, HM_RDMA_RING_DEPTH, armor_res);
+    const uint64_t avail_worker = engram_available_bytes(node_cap, non_cache, HM_RDMA_RING_DEPTH, 0);
+    CHECK(avail_r0 > uint64_t(12.10 * double(kGiB)) && avail_r0 < uint64_t(12.15 * double(kGiB)));
+    CHECK(avail_worker > uint64_t(15.30 * double(kGiB)) && avail_worker < uint64_t(15.35 * double(kGiB)));
+    CHECK(engram_available_bytes(1ULL << 30, 100ULL << 30, HM_RDMA_RING_DEPTH, 0) == 0ULL);
+
+    // Check rank-0 12.12 GiB fallback to 2-column pin vs worker 3-column optimal pin on both rotations.
+    for (unsigned rotation : {0u, 2u}) {
+        for (unsigned rank = 0; rank < 3; ++rank) {
+            ModelWeights w;
+            uint64_t cursor = 0;
+            unsigned n = 0;
+            for (unsigned col = 0; col < 24; ++col) {
+                if ((col % 8 + col / 8 + rotation) % 3 != rank) continue;
+                w.engram_cols[0][n] = col;
+                w.engram_col_starts[0][n++] = cursor;
+                cursor += hm_engram_bucket_prime(0, col);
+            }
+            CHECK(n == 8);
+            const uint64_t avail = rank == 0 ? avail_r0 : avail_worker;
+            const uint64_t requested = 16ULL * kGiB; // intentionally above avail to verify clamping
+            auto pol = engram_policy(w, rank, requested, avail);
+            unsigned pinned_cols = 0;
+            for (unsigned j = 0; j < 8; ++j)
+                if (w.engram_cols[0][j] / 8 == pol.pin.ngram_idx) ++pinned_cols;
+            if (rank == 0) {
+                // At 12.12 GiB, a 3-column family (~12.16 GiB + 256 MiB reserve) cannot fit,
+                // so plan_engram_cache falls back cleanly to the 2-column family without oversubscribing RAM.
+                CHECK(pinned_cols == 2u);
+            } else {
+                // Workers (~15.32 GiB) pin their optimal 3-column family.
+                CHECK(pinned_cols == 3u);
+                CHECK(pol.pin.ngram_idx == ((rank + 3 - rotation) % 3 == 1 ? 1u : 2u));
+            }
+            const uint64_t total_est = kEngramReserve +
+                pol.pin.row_count * HM_ENGRAM_ROW_SLOT_BYTES +
+                2ULL * kTier1BytesPerRow * pol.tier1_rows;
+            CHECK(total_est <= avail);
+        }
+    }
+
+    // Exercise EngramIoStats plumbing + consumer wait stall telemetry on a real file-backed reader.
+    char tmpl[] = "/tmp/hm_engram_diag_XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    if (fd >= 0) {
+        std::vector<uint8_t> block(HM_ENGRAM_BLOCK_BYTES, 0);
+        for (unsigned r = 0; r < HM_ENGRAM_ROWS_PER_BLOCK; ++r) {
+            uint8_t *slot = block.data() + r * HM_ENGRAM_ROW_SLOT_BYTES;
+            std::memset(slot, int(0x20 + r), HM_ENGRAM_WEIGHT_BYTES + HM_ENGRAM_SCALE_BYTES);
+        }
+        CHECK(pwrite(fd, block.data(), block.size(), 0) == ssize_t(block.size()));
+        close(fd);
+        Engine e;
+        CHECK(hm_engram_reader_open(tmpl, 8, &e.eng_reader[0]) == HM_TRANSPORT_OK);
+        CHECK(hm_engram_reader_open(tmpl, 8, &e.eng_reader[1]) == HM_TRANSPORT_OK);
+        unlink(tmpl);
+        hm_engram_cache_config_t cc{};
+        cc.capacity_rows = 128;
+        CHECK(hm_engram_cache_create(&cc, &e.eng_tier1[0]) == HM_TRANSPORT_OK);
+        CHECK(hm_engram_cache_create(&cc, &e.eng_tier1[1]) == HM_TRANSPORT_OK);
+        std::vector<uint8_t> out(8 * HM_ENGRAM_ROW_SLOT_BYTES);
+        uint64_t rows[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        uint32_t ready = 0;
+        CHECK(hm_engram_gather_8col_progressive_flat(
+                  e.eng_reader[0], nullptr, e.eng_tier1[0], rows, 1, 1, out.data(), 0, &ready,
+                  nullptr, nullptr, nullptr) == HM_TRANSPORT_OK);
+        CHECK(hm_engram_gather_8col_progressive_flat(
+                  e.eng_reader[0], nullptr, e.eng_tier1[0], rows, 1, 1, out.data(), 0, &ready,
+                  nullptr, nullptr, nullptr) == HM_TRANSPORT_OK);
+
+        // Verify consumer wait tracking records both fast-path checks and real stall waits.
+        EngramPrefetch::Job &job = e.prefetch.next();
+        job.ready[0].store(4, std::memory_order_release);
+        CHECK(job.wait(0, 4));
+        std::thread producer([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            job.ready[1].store(8, std::memory_order_release);
+            job.ready[1].notify_all();
+        });
+        CHECK(job.wait(1, 8));
+        producer.join();
+
+        auto diag = engram_diagnostics(e);
+        CHECK(diag.io[0].miss_rows == 8 && diag.io[0].hit_rows == 8 &&
+              diag.io[0].submitted_blocks == 1 && diag.io[0].wait_calls >= 1);
+        CHECK(diag.consumer_checks[0] == 1 && diag.consumer_stalls[0] == 0 &&
+              diag.consumer_wait_ns[0] == 0);
+        CHECK(diag.consumer_checks[1] == 1 && diag.consumer_stalls[1] == 1 &&
+              diag.consumer_wait_ns[1] > 0);
+
+        for (int li = 0; li < 2; ++li) {
+            hm_engram_cache_destroy(e.eng_tier1[li]);
+            hm_engram_reader_close(e.eng_reader[li]);
+            e.eng_tier1[li] = nullptr;
+            e.eng_reader[li] = nullptr;
+        }
+    }
 }
 
 static void test_switches() {
@@ -6993,6 +7114,7 @@ int main(int argc, char **argv) {
     test_dspark_head_rows();
     test_disabled_suffix_history();
     test_engram_worker();
+    test_engram_planner_and_stats();
     test_switches();
     test_dspark_options();
     test_pipe_progress();

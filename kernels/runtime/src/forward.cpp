@@ -202,11 +202,33 @@ hm_engine_status_t apply_wo_a(Engine &e, const ModelWeights::LayerW &L, uint32_t
 }
 
 bool EngramPrefetch::Job::wait(unsigned layer, unsigned end) {
+    consumer_checks[layer].fetch_add(1u, std::memory_order_relaxed);
+    int n = ready[layer].load(std::memory_order_acquire);
+    if (n < 0) return false;
+    if (unsigned(n) >= end) return true;
+    const double t0 = mono_ns();
+    consumer_stalls[layer].fetch_add(1u, std::memory_order_relaxed);
     for (;;) {
-        int n = ready[layer].load(std::memory_order_acquire);
-        if (n < 0) return false;
-        if (unsigned(n) >= end) return true;
-        ready[layer].wait(n,std::memory_order_acquire);
+        ready[layer].wait(n, std::memory_order_acquire);
+        n = ready[layer].load(std::memory_order_acquire);
+        if (n < 0 || unsigned(n) >= end) {
+            const double elapsed = mono_ns() - t0;
+            if (elapsed > 0.0)
+                consumer_wait_ns[layer].fetch_add(uint64_t(elapsed), std::memory_order_relaxed);
+            return n >= 0;
+        }
+    }
+}
+
+void EngramPrefetch::read_consumer_stats(uint64_t (&checks)[2], uint64_t (&stalls)[2],
+                                         uint64_t (&wait_ns)[2]) const {
+    for (unsigned li = 0; li < 2; ++li) {
+        checks[li] = jobs[0].consumer_checks[li].load(std::memory_order_relaxed) +
+                     jobs[1].consumer_checks[li].load(std::memory_order_relaxed);
+        stalls[li] = jobs[0].consumer_stalls[li].load(std::memory_order_relaxed) +
+                     jobs[1].consumer_stalls[li].load(std::memory_order_relaxed);
+        wait_ns[li] = jobs[0].consumer_wait_ns[li].load(std::memory_order_relaxed) +
+                      jobs[1].consumer_wait_ns[li].load(std::memory_order_relaxed);
     }
 }
 

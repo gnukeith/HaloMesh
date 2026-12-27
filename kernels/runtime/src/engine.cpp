@@ -1,4 +1,5 @@
 #include "runtime_internal.hpp"
+#include "engram_reader.hpp"
 #include "snapshot.hpp"
 
 #include <hip/hip_runtime.h>
@@ -607,30 +608,29 @@ static hm_engine_status_t load_token_map(Engine &e, const char *path) {
     return HM_ENGINE_OK;
 }
 
-EngramPolicy engram_policy(const ModelWeights &w, unsigned rank, uint64_t budget) {
+EngramPolicy engram_policy(const ModelWeights &w, unsigned rank, uint64_t budget,
+                           uint64_t available_bytes) {
     EngramPolicy policy;
-    if (budget <= kEngramReserve) return policy;
-    budget -= kEngramReserve;
-    // Pin a complete, contiguous Layer-1 family, in preference order. Partial
-    // prefixes disproportionately serve a single column and displace Tier-1.
-    for (unsigned family : {1u,2u,0u}) {
-        uint64_t first = 0, rows = 0;
-        bool contiguous = true;
-        for (unsigned i = 0; i < 8; ++i) {
-            unsigned col = w.engram_cols[0][i];
-            if (col/HM_ENGRAM_N_HEADS != family) continue;
-            if (!rows) first = w.engram_col_starts[0][i];
-            if (first+rows != w.engram_col_starts[0][i]) contiguous = false;
-            rows += hm_engram_bucket_prime(0,col);
-        }
-        if (!rows || !contiguous || rows > budget/HM_ENGRAM_ROW_SLOT_BYTES) continue;
-        policy.pin = {0,rank,family,first,rows};
-        budget -= rows*HM_ENGRAM_ROW_SLOT_BYTES;
-        break;
-    }
-    policy.tier1_rows = uint32_t(std::min<uint64_t>(budget/2/kTier1BytesPerRow,10000000));
-    if (policy.tier1_rows < 2) policy.tier1_rows = 0;
+    const uint64_t effective_budget = std::min(budget, available_bytes);
+    hm_transport::EngramCachePlan plan{};
+    if (!hm_transport::plan_engram_cache(w.engram_cols[0], w.engram_col_starts[0], rank,
+                                         effective_budget, available_bytes, plan))
+        return policy;
+    policy.pin = plan.pin;
+    policy.tier1_rows = plan.tier1_rows;
     return policy;
+}
+
+EngramDiagnostics engram_diagnostics(const Engine &e) {
+    EngramDiagnostics diag = e.engram_diag;
+    for (int li = 0; li < 2; ++li) {
+        if (!e.eng_reader[li]) continue;
+        const auto &st = e.eng_reader[li]->stats;
+        diag.io[li] = {st.hit_rows, st.miss_rows, st.submitted_blocks, st.wait_calls, st.wait_ns};
+    }
+    e.prefetch.read_consumer_stats(diag.consumer_checks, diag.consumer_stalls,
+                                   diag.consumer_wait_ns);
+    return diag;
 }
 
 static hm_engine_status_t setup_engram(Engine &e, const hm_runtime_fabric_config_t &cfg) {
@@ -652,7 +652,26 @@ static hm_engine_status_t setup_engram(Engine &e, const hm_runtime_fabric_config
         return HM_ENGINE_E_LOAD;
     }
     e.engram_hot_bytes = std::max(cfg.engram_hot_bytes,e.cfg.hot_cache_bytes);
-    const auto policy = engram_policy(e.w,e.cfg.rank,e.engram_hot_bytes);
+    const uint32_t slots = e.fabric_slots ? e.fabric_slots : HM_RDMA_RING_DEPTH;
+    uint64_t avail = e.engram_hot_bytes;
+    if (e.node_ram_cap_bytes > 0) {
+        const uint64_t vision_bytes =
+            uint64_t(e.vision_scratch_bytes) +
+            (e.vision_cache.data ? uint64_t(e.vision_cache.capacity) * kVisionSlotBytes : 0ULL) +
+            (e.vision_upload ? uint64_t(kVisionUploadBytes) : 0ULL);
+        const uint64_t non_cache =
+            e.w.meta.resident_bytes + e.w.vision_full_bytes +
+            uint64_t(workspace_layout(e).total()) + vision_bytes;
+        avail = engram_available_bytes(e.node_ram_cap_bytes, non_cache, slots,
+                                       e.external_ram_reserve_bytes);
+    }
+    const auto policy = engram_policy(e.w, e.cfg.rank, e.engram_hot_bytes, avail);
+    e.engram_diag = {};
+    e.engram_diag.rdma_pool_bytes = rdma_pinned_pool_bytes(slots);
+    e.engram_diag.available_bytes = avail;
+    e.engram_diag.tier0_rows = policy.pin.row_count;
+    e.engram_diag.tier0_ngram_idx = policy.pin.ngram_idx;
+    e.engram_diag.tier1_rows_per_layer = policy.tier1_rows;
     for (int li = 0; li < 2; ++li) {
         hm_transport_status_t tst = hm_engram_reader_open(paths[li], 64, &e.eng_reader[li]);
         if (tst != HM_TRANSPORT_OK) {
@@ -718,6 +737,16 @@ bool runtime_options(Engine &e) {
     if (const char *value = std::getenv("HALOMESH_PREFIX_PRELOAD_MAX_BYTES")) {
         auto *end = value+std::strlen(value);
         auto r = std::from_chars(value,end,e.preload_bytes);
+        if (r.ec != std::errc{} || r.ptr != end) return false;
+    }
+    if (const char *value = std::getenv("HALOMESH_NODE_RAM_CAP_BYTES")) {
+        auto *end = value+std::strlen(value);
+        auto r = std::from_chars(value,end,e.node_ram_cap_bytes);
+        if (r.ec != std::errc{} || r.ptr != end) return false;
+    }
+    if (const char *value = std::getenv("HALOMESH_EXTERNAL_RAM_RESERVE_BYTES")) {
+        auto *end = value+std::strlen(value);
+        auto r = std::from_chars(value,end,e.external_ram_reserve_bytes);
         if (r.ec != std::errc{} || r.ptr != end) return false;
     }
     if (const char *value = std::getenv("HALOMESH_PREFIX_YOCO_BUDGET")) {
