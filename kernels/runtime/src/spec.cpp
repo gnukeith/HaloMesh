@@ -553,14 +553,16 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
         if (st != HM_ENGINE_OK) return st;
     }
     const bool use_conf =
-        e.spec_confidence && e.w.confidence_proj.ptr &&
+        e.spec_confidence && e.conf_host_buf != nullptr && e.w.confidence_proj.ptr &&
         e.w.confidence_proj.cols == uint32_t(kHidden + 256) &&
         (e.w.confidence_proj.dtype == DType::BF16 || e.w.confidence_proj.dtype == DType::F32) &&
-        B <= 512u;
-    float *d_conf_base = use_conf ? reinterpret_cast<float *>(e.tmp_u32 + 49152) : nullptr;
-    float *d_conf_step = use_conf ? d_conf_base + 512 : nullptr;
-    float *h_conf_step =
-        use_conf ? reinterpret_cast<float *>(e.arg_host_buf + kMaxRows + 8192) : nullptr;
+        B <= kConfHostElems;
+    static_assert(kConfDevOffsetWords + 2u * kConfHostElems <= (256u << 10) / sizeof(uint32_t));
+    static_assert(kConfHostElems * sizeof(float) <= kConfHostBytes);
+    static_assert(kConfHostElems >= kSpecSlots && kConfHostElems >= kDsparkSlots);
+    float *d_conf_base = use_conf ? reinterpret_cast<float *>(e.tmp_u32 + kConfDevOffsetWords) : nullptr;
+    float *d_conf_step = use_conf ? d_conf_base + kConfHostElems : nullptr;
+    float *h_conf_step = use_conf ? e.conf_host_buf : nullptr;
     uint32_t full_row_map[kDsparkSlots * kMtpBlock]{};
     if (use_conf) {
         // Capture collapsed pre-norm hidden dot product while cur & pre_src are intact
@@ -621,6 +623,7 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
         st = allreduce_bf16_inplace(e,e.tmp_bf16,count*dim);
         if (st != HM_ENGINE_OK) return st;
         if (use_conf) {
+            if (count > kConfHostElems) return HM_ENGINE_E_CAPACITY;
             ops::dspark_confidence_step(d_conf_base, e.tmp_bf16, e.w.confidence_proj,
                                         e.group_start_dev + 2*batch.size, count, d_conf_step);
             if (hipMemcpyAsync(h_conf_step, d_conf_step, count * sizeof(float),
@@ -706,6 +709,9 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
                     seq.conf_logits[depth] = raw_logit;
                     seq.conf_probs[depth] = SeqState::confidence_prob(raw_logit, seq.conf_temp[depth]);
                     seq.conf_count = uint8_t(depth + 1u);
+                    seq.pending_from_conf = true;
+                } else {
+                    seq.pending_from_conf = false;
                 }
             }
         }
@@ -1064,6 +1070,7 @@ bool apply_external_seed(Engine &e, SeqState &s, unsigned limit) {
     s.pending_q_probs.clear();
     spec_q_release(e, s);
     s.pending_q_deterministic = s.suffix_hit = true;
+    s.pending_from_conf = false;
     return true;
 }
 
@@ -1094,13 +1101,13 @@ void allocate_drafts(std::span<DraftQuota> slots, unsigned budget, WaterfillConf
                 eff_limit[i] = 0;
         }
     }
-    if (cfg.min_marginal_prob > 0.f) {
-        for (size_t i = 0; i < n; ++i) {
-            if (!slots[i].has_conf && !cfg.trim_uncalibrated) continue;
-            while (eff_limit[i] > 0 &&
-                   slots[i].survival(eff_limit[i]) < double(cfg.min_marginal_prob))
-                --eff_limit[i];
-        }
+    for (size_t i = 0; i < n; ++i) {
+        if (!slots[i].has_conf) continue;
+        while (eff_limit[i] > 0 &&
+               (slots[i].survival(eff_limit[i]) <= 0.0 ||
+                (cfg.min_marginal_prob > 0.f &&
+                 slots[i].survival(eff_limit[i]) < double(cfg.min_marginal_prob))))
+            --eff_limit[i];
     }
     unsigned eff_budget = budget;
     if (cfg.max_experts > 0 && cfg.max_experts < uint32_t(kExperts)) {
@@ -1211,7 +1218,7 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
         s->pending_draft_count = 0;
         s->pending_q_probs.clear();
         spec_q_release(e, *s);
-        s->pending_q_deterministic = s->suffix_hit = false;
+        s->pending_q_deterministic = s->suffix_hit = s->pending_from_conf = false;
         if (s->finished || !(s->sp.flags & 1u) || s->processed >= HM_CONTEXT_MAX-1) continue;
         unsigned remaining = HM_CONTEXT_MAX-s->processed-1;
         if (s->sp.max_tokens) {
@@ -1249,7 +1256,6 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
         e.spec_expert_budget,
         e.adaptive ? e.spec_lead_cap : 0u,
         e.adaptive ? e.spec_min_prob : 0.f,
-        false,
     };
     allocate_drafts({quotas,requests.size()}, kSpecBatchRows - base_rows, wf);
     if (!defer_step) {

@@ -270,6 +270,7 @@ void workspace_free(Engine &e) {
     if (e.rho_counts) { report_cleanup(hipHostFree(e.rho_counts)); e.rho_counts = nullptr; }
     if (e.attention_batches) { report_cleanup(hipHostFree(e.attention_batches)); e.attention_batches = nullptr; }
     if (e.arg_host_buf) { report_cleanup(hipHostFree(e.arg_host_buf)); e.arg_host_buf = nullptr; }
+    if (e.conf_host_buf) { report_cleanup(hipHostFree(e.conf_host_buf)); e.conf_host_buf = nullptr; }
     if (e.kv_pages) { report_cleanup(hipFree(e.kv_pages)); e.kv_pages = nullptr; }
     if (e.vision_upload) {
         report_cleanup(hipHostFree(e.vision_upload));
@@ -471,6 +472,8 @@ hm_engine_status_t workspace_init(Engine &e) {
         hipHostMalloc(reinterpret_cast<void **>(&e.attention_batches), 2*kLayers*sizeof(AttentionBatch),
                       hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess ||
         hipHostMalloc(reinterpret_cast<void **>(&e.arg_host_buf), kMaxRows * 2 * sizeof(uint32_t),
+                      hipHostMallocCoherent) != hipSuccess ||
+        hipHostMalloc(reinterpret_cast<void **>(&e.conf_host_buf), kConfHostBytes,
                       hipHostMallocCoherent) != hipSuccess)
         return HM_ENGINE_E_HIP;
     e.plan.rows.reserve(kMaxRows);
@@ -1216,7 +1219,6 @@ static hm_engine_status_t batch_draft_counts(Engine &e, const hm_step_batch_t &b
         e.spec_expert_budget,
         e.adaptive ? e.spec_lead_cap : 0u,
         e.adaptive ? e.spec_min_prob : 0.f,
-        false,
     };
     allocate_drafts({quotas,batch.n_slots}, kSpecBatchRows - prefill - decodes, wf);
     for (unsigned i = 0; i < batch.n_slots; ++i) counts[i] += quotas[i].granted;
