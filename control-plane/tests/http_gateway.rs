@@ -75,6 +75,51 @@ async fn spawn(state: AppState) -> (std::net::SocketAddr, tokio::task::JoinHandl
 }
 
 #[tokio::test]
+async fn admin_key_list_returns_only_ordered_public_metadata() {
+    let dir = temp_dir("admin-key-list");
+    let keys =
+        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
+    let user = keys.add_key(Some(7), false, false).expect("user key");
+    let admin = keys.add_key(Some(42), true, true).expect("admin key");
+    let (addr, server) = spawn(default_state(keys.clone(), Arc::new(MockBackend::new()))).await;
+    let list = async |key: &str| {
+        let bearer = format!("Bearer {key}");
+        let headers = [("Authorization", bearer.as_str())];
+        request(addr, "GET", "/admin/keys", &headers, "").await
+    };
+
+    assert_eq!(list(&user.raw_key).await.0, 403);
+    assert!(keys.revoke(user.info.id).expect("revoke user key"));
+    assert_eq!(list(&user.raw_key).await.0, 401);
+
+    let (status, head, body) = list(&admin.raw_key).await;
+    assert_eq!(status, 200);
+    assert!(
+        head.lines()
+            .any(|line| line.eq_ignore_ascii_case("content-type: application/json"))
+    );
+    let expected = serde_json::json!({
+        "keys": [
+            {
+                "id": 1, "user_id": 7, "armor_default": false,
+                "active": false, "revoked": true, "admin": false,
+                "created_unix_secs": user.info.created_unix_secs,
+            },
+            {
+                "id": 2, "user_id": 42, "armor_default": true,
+                "active": true, "revoked": false, "admin": true,
+                "created_unix_secs": admin.info.created_unix_secs,
+            },
+        ]
+    })
+    .to_string();
+    assert!(body == expected, "unexpected key list body");
+
+    server.abort();
+    std::fs::remove_dir_all(dir).expect("remove test keys");
+}
+
+#[tokio::test]
 async fn http_chat_armor_revocation_cache_and_admin_surfaces() {
     let dir = temp_dir("gateway");
     let admin_key = "hm1_admin_key_for_tests_0123456789abcdef";
