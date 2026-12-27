@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,7 @@ use crate::prefix::{
 };
 use crate::session::SessionRequest;
 use crate::speculation::{SpecConfig, SuffixSpeculator};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::template::DsmlTemplatePlan;
 
@@ -51,6 +52,8 @@ pub const MAX_FAIRNESS_MAX_DRAFTS: u32 = MAX_SPEC_K;
 pub const MIN_DRR_PREFILL_QUANTUM: u32 = 256;
 pub const DEFAULT_DRR_PREFILL_QUANTUM: u32 = 1024;
 pub const MAX_DRR_PREFILL_QUANTUM: u32 = 4096;
+/// Bounded background edit-view tokenization/commit workers per scheduler.
+pub const DEFAULT_EDIT_VIEW_CONCURRENCY: usize = 4;
 
 /// Worker-side fairness knobs shared by decode draft seeding and DRR prefill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1017,6 +1020,11 @@ pub struct Scheduler {
     fabric_gate: Arc<FabricGate>,
     planner: Mutex<DrrPlanner>,
     speculator: Arc<Mutex<SuffixSpeculator>>,
+    /// Monotonic generation bumped under the speculator mutex on every purge.
+    /// Async edit-view commits snapshot it before tokenizing and re-check it
+    /// under the same mutex before committing.
+    purge_epoch: AtomicU64,
+    edit_view_slots: Arc<Semaphore>,
 }
 
 impl Scheduler {
@@ -1051,6 +1059,8 @@ impl Scheduler {
                 fairness_lead_cap,
             )),
             speculator,
+            purge_epoch: AtomicU64::new(0),
+            edit_view_slots: Arc::new(Semaphore::new(DEFAULT_EDIT_VIEW_CONCURRENCY)),
         }
     }
 
@@ -1091,12 +1101,35 @@ impl Scheduler {
     }
 
     /// Purge every speculation store and parked session owned by `user_id`.
+    ///
+    /// The purge generation is bumped while holding the speculator mutex, so an
+    /// in-flight async edit-view commit either runs entirely before this purge
+    /// (and is removed with it) or observes the new generation and skips.
     pub fn purge_user(&self, user_id: u32) -> usize {
         let removed = match self.speculator.lock() {
-            Ok(mut speculator) => speculator.purge_user(user_id),
-            Err(poisoned) => poisoned.into_inner().purge_user(user_id),
+            Ok(mut speculator) => {
+                self.purge_epoch.fetch_add(1, Ordering::AcqRel);
+                speculator.purge_user(user_id)
+            }
+            Err(poisoned) => {
+                let mut speculator = poisoned.into_inner();
+                self.purge_epoch.fetch_add(1, Ordering::AcqRel);
+                speculator.purge_user(user_id)
+            }
         };
         removed.saturating_add(self.backend.purge_sessions(user_id))
+    }
+
+    /// Current purge generation for the edit-view commit fence.
+    pub fn user_purge_epoch(&self, _user_id: u32) -> u64 {
+        self.purge_epoch.load(Ordering::Acquire)
+    }
+
+    /// Bounded concurrency slot for background edit-view indexing. Returns
+    /// `None` when every slot is busy so a request flood cannot spawn
+    /// unbounded blocking tokenization tasks.
+    pub fn try_edit_view_permit(&self) -> Option<OwnedSemaphorePermit> {
+        self.edit_view_slots.clone().try_acquire_owned().ok()
     }
 
     pub fn plan_ragged_batch(&self, work: &[PendingUserWork]) -> Vec<PlanEntry> {
