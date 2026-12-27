@@ -1904,7 +1904,7 @@ async fn audio_transcriptions(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let body = read_body(req, state.config.max_body_bytes).await?;
+    let body = normalize_audio_body(read_body(req, state.config.max_body_bytes).await?);
     let (filename, bytes, model) = {
         let mut form = parse_multipart(&content_type, &body).map_err(ApiError::bad_request)?;
         let mut file = form
@@ -1936,6 +1936,11 @@ async fn audio_transcriptions(
         Err(AudioError::Unavailable) => Err(ApiError::unavailable("audio worker is unavailable")),
         Err(AudioError::Failed(_)) => Err(ApiError::internal("audio worker failed")),
     }
+}
+
+fn normalize_audio_body(body: Bytes) -> Bytes {
+    // Release any oversized or shared transport read buffer so backing capacity matches body.len().
+    Bytes::from(Vec::from(body).into_boxed_slice())
 }
 
 const DETACH_BODY_THRESHOLD: usize = 64 * 1024;
@@ -2501,5 +2506,34 @@ mod tests {
         let slice = detach_upload_bytes(&body, form.fields["file"].bytes);
         assert_eq!(slice.as_ref(), payload.as_slice());
         assert!(is_within(&body, &slice));
+    }
+
+    #[test]
+    fn normalize_audio_body_drops_oversized_backing_buffer() {
+        let len = 1024;
+        let backing = Bytes::from(vec![b'x'; 512 * 1024]);
+        let shared = backing.slice(128 * 1024..128 * 1024 + len);
+        let orig_start = backing.as_ptr() as usize;
+        let orig_end = orig_start + backing.len();
+
+        let norm_shared = normalize_audio_body(shared);
+        let norm_ptr = norm_shared.as_ptr() as usize;
+        assert_eq!(norm_shared.len(), len);
+        assert!(norm_ptr < orig_start || norm_ptr >= orig_end);
+        assert_eq!(Vec::from(norm_shared).capacity(), len);
+
+        // Drop the extra handle so only the slice owns the 512 KiB buffer.
+        let unique = backing.slice(256 * 1024..256 * 1024 + len);
+        drop(backing);
+        let norm_unique = normalize_audio_body(unique);
+        assert_eq!(norm_unique.len(), len);
+        assert_eq!(Vec::from(norm_unique).capacity(), len);
+
+        // Empty and already exact-capacity buffers stay zero-copy.
+        assert!(normalize_audio_body(Bytes::new()).is_empty());
+        let exact = Bytes::from(vec![b'y'; 4096]);
+        let exact_ptr = exact.as_ptr();
+        let norm_exact = normalize_audio_body(exact);
+        assert_eq!(norm_exact.as_ptr(), exact_ptr);
     }
 }

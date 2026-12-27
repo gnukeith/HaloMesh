@@ -67,16 +67,20 @@ struct GateAudioBackend {
     release: Mutex<bool>,
     release_cv: Condvar,
     finished: AtomicBool,
+    calls: AtomicUsize,
+    skip_first: usize,
     expected_len: usize,
 }
 
 impl GateAudioBackend {
-    fn new(expected_len: usize) -> Self {
+    fn new(skip_first: usize, expected_len: usize) -> Self {
         Self {
             started: Notify::new(),
             release: Mutex::new(false),
             release_cv: Condvar::new(),
             finished: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+            skip_first,
             expected_len,
         }
     }
@@ -95,6 +99,12 @@ impl AudioBackend for GateAudioBackend {
         _filename: &str,
         bytes: &[u8],
     ) -> Result<AudioResult, AudioError> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call < self.skip_first {
+            return Ok(AudioResult {
+                text: "warm".to_owned(),
+            });
+        }
         assert_eq!(bytes.len(), self.expected_len);
         self.started.notify_one();
         let mut guard = self.release.lock().expect("release lock");
@@ -131,7 +141,7 @@ fn minimal_tokenizer(dir: &std::path::Path) -> Arc<HfTokenizer> {
     Arc::new(HfTokenizer::from_file(&path).expect("load tokenizer"))
 }
 
-fn upload_request(key: &str, file_len: usize, other_len: usize) -> Vec<u8> {
+fn upload_request(key: &str, file_len: usize, other_len: usize, extra_hdr_len: usize) -> Vec<u8> {
     let boundary = "retention-boundary";
     let file_part_head = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
@@ -140,8 +150,13 @@ fn upload_request(key: &str, file_len: usize, other_len: usize) -> Vec<u8> {
         format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\n");
     let tail = format!("\r\n--{boundary}--\r\n");
     let body_len = file_part_head.len() + file_len + other_part_head.len() + other_len + tail.len();
+    let pad_hdr = if extra_hdr_len > 0 {
+        format!("X-Pad: {}\r\n", "x".repeat(extra_hdr_len))
+    } else {
+        String::new()
+    };
     let head = format!(
-        "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {key}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {body_len}\r\n\r\n"
+        "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {key}\r\n{pad_hdr}Content-Type: multipart/form-data; boundary={boundary}\r\nContent-Length: {body_len}\r\n\r\n"
     );
     let mut out = Vec::with_capacity(head.len() + body_len);
     out.extend_from_slice(head.as_bytes());
@@ -153,9 +168,31 @@ fn upload_request(key: &str, file_len: usize, other_len: usize) -> Vec<u8> {
     out
 }
 
-async fn measure_drop_retention(file_len: usize, other_len: usize) -> (usize, usize) {
+async fn read_warm_response(stream: &mut tokio::net::TcpStream) {
+    let mut resp = vec![0u8; 4096];
+    let mut got = 0usize;
+    loop {
+        let n = stream.read(&mut resp[got..]).await.expect("warm read");
+        assert!(n > 0, "warm response EOF");
+        got += n;
+        let slice = &resp[..got];
+        if slice.windows(4).any(|w| w == b"\r\n\r\n") && slice.windows(4).any(|w| w == b"warm") {
+            assert!(slice.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            return;
+        }
+    }
+}
+
+async fn measure_drop_retention(
+    label: &str,
+    file_len: usize,
+    other_len: usize,
+    warm_len: usize,
+    extra_hdr_len: usize,
+    pipeline_pad_len: usize,
+) -> (usize, usize) {
     let dir = std::env::temp_dir().join(format!(
-        "halomesh-upload-retention-{}-{file_len}-{other_len}",
+        "halomesh-upload-retention-{}-{label}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
@@ -175,7 +212,8 @@ async fn measure_drop_retention(file_len: usize, other_len: usize) -> (usize, us
         backend,
         SchedulerConfig::default(),
     ));
-    let audio = Arc::new(GateAudioBackend::new(file_len));
+    let skip_first = usize::from(warm_len > 0);
+    let audio = Arc::new(GateAudioBackend::new(skip_first, file_len));
     let state = AppState {
         keys,
         cache,
@@ -195,17 +233,31 @@ async fn measure_drop_retention(file_len: usize, other_len: usize) -> (usize, us
         let _ = axum::serve(listener, build_router(state)).await;
     });
 
-    // Warm one empty baseline measurement after server startup.
     tokio::time::sleep(Duration::from_millis(20)).await;
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    stream.set_nodelay(true).expect("nodelay");
+
+    if warm_len > 0 {
+        let warm = upload_request(&key, warm_len, 0, 0);
+        stream.write_all(&warm).await.expect("warm write");
+        read_warm_response(&mut stream).await;
+        drop(warm);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
     let before = live_bytes();
     let started = audio.started.notified();
     tokio::pin!(started);
     started.as_mut().enable();
 
-    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
-    stream.set_nodelay(true).expect("nodelay");
     {
-        let packet = upload_request(&key, file_len, other_len);
+        let mut packet = upload_request(&key, file_len, other_len, extra_hdr_len);
+        if pipeline_pad_len > 0 {
+            packet.extend_from_slice(
+                b"POST /v1/audio/transcriptions HTTP/1.1\r\nHost: localhost\r\nX-Pad: ",
+            );
+            packet.resize(packet.len() + pipeline_pad_len, b'P');
+        }
         stream.write_all(&packet).await.expect("write");
     }
 
@@ -225,7 +277,7 @@ async fn measure_drop_retention(file_len: usize, other_len: usize) -> (usize, us
     stream.set_zero_linger().expect("zero linger");
     drop(stream);
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let drop_delta = live_bytes().saturating_sub(before);
+    let after_drop = live_bytes();
 
     audio.release();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -234,37 +286,60 @@ async fn measure_drop_retention(file_len: usize, other_len: usize) -> (usize, us
     }
     assert!(audio.finished.load(Ordering::SeqCst), "worker did not exit");
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let done_delta = live_bytes().saturating_sub(before);
+    let after_done = live_bytes();
 
     server.abort();
     let _ = server.await;
     let _ = std::fs::remove_dir_all(&dir);
-    (drop_delta, done_delta)
+    (
+        after_drop.saturating_sub(after_done),
+        after_done.saturating_sub(before),
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn disconnected_upload_does_not_retain_large_non_file_field() {
-    // Allow allocator slack for tokio/hyper task bookkeeping while still catching
-    // any retention of the 4 MiB unrelated multipart field.
-    const SLACK_BYTES: usize = 512 * 1024;
+async fn disconnected_upload_does_not_retain_oversized_backing_buffer() {
+    // 64 KiB detach threshold + 16 KiB bookkeeping slack catches both oversized
+    // non-file fields and retained hyper read buffers (~418-508 KiB).
+    const EXTRA_LIMIT: usize = 64 * 1024 + 16 * 1024;
+    const DONE_LIMIT: usize = 64 * 1024;
     const OTHER_LEN: usize = 4 * 1024 * 1024;
 
-    for (file_len, other_len) in [
-        (64 * 1024, OTHER_LEN),
-        (65 * 1024, OTHER_LEN),
-        (128 * 1024, OTHER_LEN),
-        (8 * 1024 * 1024 + 1024, 2 * 1024 * 1024),
-        (65 * 1024, 0),
+    for (label, file_len, other_len, warm_len, extra_hdr_len, pipeline_pad_len) in [
+        ("fresh_64k_4m", 64 * 1024, OTHER_LEN, 0, 0, 0),
+        ("fresh_65k_4m", 65 * 1024, OTHER_LEN, 0, 0, 0),
+        ("fresh_128k_4m", 128 * 1024, OTHER_LEN, 0, 0, 0),
+        (
+            "fresh_8m1k_2m",
+            8 * 1024 * 1024 + 1024,
+            2 * 1024 * 1024,
+            0,
+            0,
+            0,
+        ),
+        ("fresh_65k_0", 65 * 1024, 0, 0, 0, 0),
+        ("keepalive_warm_1k", 1024, 0, 4 * 1024 * 1024, 0, 0),
+        ("keepalive_warm_65k", 65 * 1024, 0, 4 * 1024 * 1024, 0, 0),
+        ("big_http_hdr_350k", 1, 0, 0, 350 * 1024, 0),
+        ("pipelined_1k_500k", 1024, 0, 0, 0, 500 * 1024),
     ] {
-        let (drop_delta, done_delta) = measure_drop_retention(file_len, other_len).await;
+        let (blocked_delta, done_delta) = measure_drop_retention(
+            label,
+            file_len,
+            other_len,
+            warm_len,
+            extra_hdr_len,
+            pipeline_pad_len,
+        )
+        .await;
         assert!(
-            drop_delta <= file_len + SLACK_BYTES,
-            "file_len={file_len} other_len={other_len} retained {drop_delta} bytes after disconnect (limit {})",
-            file_len + SLACK_BYTES
+            blocked_delta <= file_len + EXTRA_LIMIT,
+            "{label}: retained {blocked_delta} bytes while worker blocked (limit {})",
+            file_len + EXTRA_LIMIT
         );
         assert!(
-            done_delta <= SLACK_BYTES,
-            "file_len={file_len} other_len={other_len} retained {done_delta} bytes after worker completion"
+            done_delta <= DONE_LIMIT,
+            "{label}: retained {done_delta} bytes after worker completion (limit {DONE_LIMIT})"
         );
     }
 }
