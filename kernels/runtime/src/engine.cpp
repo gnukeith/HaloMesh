@@ -340,7 +340,14 @@ static hm_engine_status_t init_lanes(Engine &e) {
     b.pair_qkv = e.pair_qkv;
     b.kv_unpack_reuse = e.kv_unpack_reuse;
     b.tier1_fusions = e.tier1_fusions;
+    b.hc_m1_8blk = e.hc_m1_8blk;
     b.grouped_min = e.grouped_min;
+    b.index_shard_min_rows = e.index_shard_min_rows;
+    b.rdma_chunks = e.rdma_chunks;
+    b.gpu_spin_sync = e.gpu_spin_sync;
+    b.gpu_spin_sync_max_elems = e.gpu_spin_sync_max_elems;
+    b.rho_telemetry = e.rho_telemetry;
+    b.rho_counts = e.rho_counts;
     b.gather_buf = e.gather_buf+kGatherBytes;
     b.slot_seq.resize(kMaxSeqSlots);
     hipStream_t stream;
@@ -722,6 +729,7 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_BATCH_SPEC_ADAPTIVE", adaptive, 0, 1) ||
         !number("HALOMESH_PREFILL_PINGPONG", ping, 0, 1) ||
         !number("HALOMESH_PREFILL_PINGPONG_MIN", e.pingpong_min, 1, kMaxRows) ||
+        !number("HALOMESH_INDEX_SHARD_MIN_ROWS", e.index_shard_min_rows, 0, kMaxRows) ||
         !number("HALOMESH_MOE_GROUPED_MIN_M", e.grouped_min, 17, kMoeGroupedMaxRows) ||
         !number("HALOMESH_DSPARK_K", e.dspark_k, 1, kMtpBlock) ||
         !number("HALOMESH_SPEC_MAX_ACTIVE", e.spec_max_active, 1, kSpecSlots) ||
@@ -900,7 +908,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
                              e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
                              e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
                              uint32_t(e.ffn_graph), uint32_t(e.tier1_fusions), uint32_t(e.hc_m1_8blk), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.spec_max_active, e.spec_multi_k, e.spec_lead_cap, e.spec_expert_budget, uint32_t(e.spec_confidence), uint32_t(e.spec_min_prob * 10000.f + 0.5f), uint32_t(e.rho_telemetry), e.shortlist,
-                             e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
+                             e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min, e.index_shard_min_rows,
                              kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
                              uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), e.rdma_chunks,
                              uint32_t(e.gpu_spin_sync), e.gpu_spin_sync_max_elems})

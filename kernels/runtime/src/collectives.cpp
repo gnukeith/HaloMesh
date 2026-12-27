@@ -456,6 +456,58 @@ hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t lo
     return gather_columns(e,local,1,local_rows,row_off,total_rows,full,ShardSplit::Rows);
 }
 
+hm_engine_status_t allgather_index_rows(Engine &lane, uint32_t *dev_buf,
+                                        const IndexShardPlan &plan, uint32_t row_elems) {
+    auto &root = lane.owner ? *lane.owner : lane;
+    const uint32_t total = plan.total();
+    if (!total) return HM_ENGINE_OK;
+    if (!plan.sharded || !dev_buf || !lane.gather_buf || !row_elems || root.cfg.rank >= 3u)
+        return HM_ENGINE_E_PROTOCOL;
+    if (!lane.pipe && (!root.fabric.connected || !root.fabric.rdma)) return HM_ENGINE_E_RDMA;
+    const size_t row_bytes = size_t(row_elems) * sizeof(uint32_t);
+    const uint32_t chunk_rows = uint32_t(kGatherBytes / row_bytes);
+    if (!chunk_rows) return HM_ENGINE_E_CAPACITY;
+    const uint32_t me = root.cfg.rank;
+    auto stream = static_cast<hipStream_t>(lane.stream);
+    for (uint32_t c0 = 0; c0 < total; c0 += chunk_rows) {
+        const uint32_t c1 = std::min(total, c0 + chunk_rows);
+        RawGather g{};
+        g.buffer = lane.gather_buf;
+        uint32_t local_row0 = 0;
+        size_t cursor = 0;
+        for (uint32_t r = 0; r < 3u; ++r) {
+            const uint32_t r0 = std::max(c0, plan.start[r]);
+            const uint32_t r1 = std::min(c1, plan.start[r] + plan.count[r]);
+            const uint32_t cnt = r1 > r0 ? (r1 - r0) : 0u;
+            g.offsets[r] = cursor;
+            g.bytes[r] = size_t(cnt) * row_bytes;
+            if (r == me) local_row0 = r0;
+            cursor += g.bytes[r];
+        }
+        const uint32_t *local_src = dev_buf + size_t(local_row0) * row_elems;
+        hm_engine_status_t st = HM_ENGINE_OK;
+        if (lane.pipe) {
+            st = post_transfer(lane, local_src, nullptr, g.bytes[me], 0, 0, 0, g);
+        } else {
+            // Always synchronize the lane stream before gather_bytes overwrites
+            // g.buffer, even when this rank contributes 0 bytes to the chunk, so
+            // any prior chunk's async D2D read from g.buffer has retired first.
+            if (g.bytes[me] > 0 &&
+                hipMemcpyAsync(g.buffer + g.offsets[me], local_src, g.bytes[me],
+                               hipMemcpyDeviceToDevice, stream) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+            if (!sync_producer(lane, uint32_t(g.bytes[me] / sizeof(uint32_t))))
+                return HM_ENGINE_E_HIP;
+            st = gather_bytes(root, g);
+        }
+        if (st != HM_ENGINE_OK) return st;
+        if (hipMemcpyAsync(dev_buf + size_t(c0) * row_elems, g.buffer, cursor,
+                           hipMemcpyDeviceToDevice, stream) != hipSuccess)
+            return HM_ENGINE_E_HIP;
+    }
+    return HM_ENGINE_OK;
+}
+
 hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0) {
     if (!e.fabric.connected || !e.fabric.rdma || !n_words || n_words > kMaxPlanWords ||
         !words || (e.cfg.rank == 0) != is_rank0) return HM_ENGINE_E_PROTOCOL;

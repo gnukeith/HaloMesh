@@ -8,8 +8,8 @@ PrefixCuts select_cuts(uint32_t count, uint32_t matched, std::span<const uint32_
                        double budget) {
     PrefixCuts cuts{};
     auto work = [&] {
-        uint32_t rows = (kCandidateLayer+1)*count;
-        for (unsigned layer = kCandidateLayer+1; layer < kLayers; ++layer) {
+        uint32_t rows = kCandidateLayer * count;
+        for (unsigned layer = kCandidateLayer; layer < kLayers; ++layer) {
             unsigned prev = 0;
             for (auto cut : cuts) {
                 if (!cut) break;
@@ -52,48 +52,54 @@ YocoPlan::YocoPlan(const StepPlan &plan, unsigned start, unsigned prefix, bool e
             std::swap(endpoints[j],endpoints[j-1]);
 }
 
-void YocoPlan::Spans::add(unsigned first, unsigned stop, bool kv_only) {
+void YocoPlan::Spans::add(unsigned first, unsigned stop, SpanKind kind) {
     if (stop <= first) return;
     if (used) {
         auto &last = parts[used-1];
-        if (last.first+last.count >= first && last.kv_only == kv_only) {
+        if (last.first+last.count >= first && last.kind == kind) {
             last.count = std::max(last.count,stop-last.first);
             return;
         }
     }
-    parts[used++] = {first,stop-first,kv_only};
+    parts[used++] = {first,stop-first,kind};
 }
 
 YocoPlan::Spans YocoPlan::spans(unsigned layer, unsigned base, unsigned count) const {
     Spans out;
-    if (!active() || layer <= kCandidateLayer) {
-        out.add(base,base+count,false);
+    if (!active() || layer < kCandidateLayer) {
+        out.add(base,base+count,SpanKind::Full);
         return out;
     }
+    const bool is_l20 = (layer == kCandidateLayer);
     unsigned cursor = p0+base, last = cursor+count;
     for (unsigned i = 0; i < size && cursor < last; ++i) {
         const unsigned end = std::min(last,endpoints[i]);
         if (end <= cursor) continue;
         const unsigned full = begin(layer,endpoints[i]);
-        const unsigned window = full ? full-(kWindow-1) : 0;
+        const unsigned window = full > kWindow - 1u ? full - (kWindow - 1u) : 0u;
+        // At layer 20, every prefix row still populates YOCO global KV + index pages (CompOnly).
+        if (is_l20 && cursor < window)
+            out.add(cursor - p0, std::min(window, end) - p0, SpanKind::CompOnly);
         // Earlier full rows take precedence over overlapping KV-only work.
         if (cursor < full)
-            out.add(std::max(cursor,window)-p0,std::min(full,end)-p0,true);
-        out.add(std::max(cursor,full)-p0,end-p0,false);
+            out.add(std::max(cursor,window)-p0,std::min(full,end)-p0,SpanKind::KvOnly);
+        out.add(std::max(cursor,full)-p0,end-p0,SpanKind::Full);
         cursor = end;
     }
+    if (is_l20 && cursor < last)
+        out.add(cursor - p0, last - p0, SpanKind::CompOnly);
     return out;
 }
 
 YocoPlan::Spans YocoPlan::seeds(unsigned rows) const {
     constexpr unsigned block = 64;
     Spans out;
-    if (!active()) out.add(0,rows,false);
+    if (!active()) out.add(0,rows,SpanKind::Full);
     for (unsigned i = 0; i < size; ++i) {
         unsigned end = endpoints[i];
         if (end <= p0 || end >= p0+rows+kWindow) continue;
         unsigned first = end > p0+kWindow ? end-p0-kWindow : 0;
-        out.add(first/block*block,std::min(rows,(end-p0+block-1)/block*block),false);
+        out.add(first/block*block,std::min(rows,(end-p0+block-1)/block*block),SpanKind::Full);
     }
     return out;
 }
@@ -101,12 +107,14 @@ YocoPlan::Spans YocoPlan::seeds(unsigned rows) const {
 YocoPlan::Spans YocoPlan::seed_padding(Span block) const {
     Spans gaps;
     unsigned cursor = block.first;
+    // Under the tighter cone, layer 39's 128-row window is KvOnly[end-128..end-1) + Full[end-1..end).
+    // Both carry live layer 37-39 hc_mean taps, so only CompOnly or uncovered rows are dead padding.
     for (auto live : spans(kLayers-1,block.first,block.count)) {
-        if (live.kv_only) continue;
-        gaps.add(cursor,live.first,false);
+        if (live.comp_only()) continue;
+        gaps.add(cursor,live.first,SpanKind::Full);
         cursor = live.first+live.count;
     }
-    gaps.add(cursor,block.first+block.count,false);
+    gaps.add(cursor,block.first+block.count,SpanKind::Full);
     return gaps;
 }
 
