@@ -90,11 +90,14 @@ constexpr size_t kGatherBytes = size_t(kAttnBatchRows)*kQLora*2;
 constexpr uint32_t kMaxBatchLogitsRows = uint32_t(kGatherBytes/(size_t(kVocab)*sizeof(float)));
 constexpr size_t kRdmaMaxPayload = size_t(kAttnBatchRows) * kHidden * sizeof(float);
 static_assert(kRdmaMaxPayload <= HM_RDMA_MAX_PAYLOAD_BYTES && !(kRdmaMaxPayload % 4096));
-inline uint32_t bf16_mode(uint32_t n, bool fp32) {
-    if (size_t(n) * (fp32 ? 4u : 2u) >= 65536u)
-        return fp32 ? HM_RDMA_MODE_PREFILL_RS_BF16_AG : HM_RDMA_MODE_PREFILL_BF16_RS_AG;
-    return fp32 ? HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16 : HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16;
+constexpr uint32_t kGpuSpinSyncMaxElems = 64u * kHidden;
+inline bool is_two_round_mode(uint32_t mode) {
+    return mode == HM_RDMA_MODE_TWO_ROUND_FP32 ||
+           mode == HM_RDMA_MODE_PREFILL_RS_BF16_AG ||
+           mode == HM_RDMA_MODE_PREFILL_BF16_RS_AG;
 }
+uint32_t collective_mode(uint32_t n, bool in_fp32, bool out_fp32);
+uint32_t bf16_mode(uint32_t n, bool fp32);
 // RDMA registers the host address. The direct producer can use it only if the
 // GPU maps the very same range, with transport page alignment.
 template<class Allocate, class Map, class Release>
@@ -1240,6 +1243,8 @@ struct Engine {
     std::unique_ptr<CpProgram> cp;
     bool cp_capture() const { return cp && cp->capturing; }
     bool hip_graphs = true, adaptive = true, gpu_spin_sync = true;
+    uint32_t gpu_spin_sync_max_elems = kGpuSpinSyncMaxElems;
+    uint32_t rdma_chunks = 0;
     uint64_t *gpu_sync_flag = nullptr;
     uint64_t gpu_sync_seq = 0, gpu_sync_timeouts = 0;
     DecodeState *decode = nullptr;
@@ -1371,6 +1376,7 @@ void eng_hist_rollback(int64_t hist[3], const int64_t snap[3], const uint32_t *t
 void report_cleanup(int status);
 bool runtime_options(Engine &e);
 hm_engine_status_t init_gpu_sync(Engine &e);
+bool should_spin_sync(const Engine &e, uint32_t count);
 bool sync_producer(Engine &e, unsigned count);
 void start_prefill_worker(Engine &e);
 void stop_prefill_worker(Engine &e);

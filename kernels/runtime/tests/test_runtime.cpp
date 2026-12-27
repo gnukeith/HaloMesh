@@ -3242,6 +3242,7 @@ decltype(hm_rdma_engine_exchange_inline) __real_hm_rdma_engine_exchange_inline;
 hm_transport_status_t __real_hm_rdma_exchange_idle_worker(
     hm_rdma_engine_t *, hm_rdma_inline_exchange_t *, uint64_t, uint32_t);
 decltype(hm_rdma_engine_acquire_ex) __real_hm_rdma_engine_acquire_ex;
+decltype(hm_rdma_engine_acquire_chunked) __real_hm_rdma_engine_acquire_chunked;
 decltype(hm_rdma_allgather_bytes) __real_hm_rdma_allgather_bytes;
 decltype(hm_rdma_allreduce_signal) __real_hm_rdma_allreduce_signal;
 decltype(hm_rdma_engine_allreduce) __real_hm_rdma_engine_allreduce;
@@ -4437,30 +4438,53 @@ struct LocalReduction {
     std::vector<float> tx;
     std::vector<uint16_t> result;
     unsigned calls = 0, fail_at = UINT32_MAX;
+    unsigned ex_calls = 0, chunked_calls = 0, last_max_chunks = 0, last_mode = 0;
     bool wrong_signal = false, omit_signal = false;
     void *mapped[2]{};
 };
+static hm_transport_status_t fill_mock_collective(LocalReduction &local, unsigned bytes,
+                                                  unsigned mode, hm_rdma_collective_t *c) {
+    const uint32_t elems = bytes / 4;
+    const bool fp32_bf16 = mode == bf16_mode(elems, true);
+    const bool bf16_bf16 = mode == bf16_mode(elems, false);
+    const bool fp32_fp32 = mode == collective_mode(elems, true, true);
+    CHECK(fp32_bf16 || bf16_bf16 || fp32_fp32);
+    if (!local.mapped[0]) {
+        local.tx.resize(elems);
+        local.result.resize(fp32_fp32 ? elems * 2 : elems);
+    }
+    const bool in_fp32 = fp32_bf16 || fp32_fp32;
+    const bool out_fp32 = fp32_fp32;
+    c->payload_bytes = bytes;
+    c->mode = mode;
+    c->input_bytes = in_fp32 ? bytes : bytes / 2;
+    c->output_bytes = out_fp32 ? bytes : bytes / 2;
+    c->input_dtype = in_fp32 ? HM_RDMA_DTYPE_FP32 : HM_RDMA_DTYPE_BF16;
+    c->output_dtype = out_fp32 ? HM_RDMA_DTYPE_FP32 : HM_RDMA_DTYPE_BF16;
+    c->slot = local.calls % 2;
+    c->tx = local.mapped[c->slot] ? local.mapped[c->slot] : local.tx.data();
+    c->result_storage = local.mapped[c->slot]
+        ? static_cast<void *>(static_cast<uint8_t *>(c->tx) + bytes)
+        : local.result.data();
+    c->result = c->result_storage;
+    local.last_mode = mode;
+    return HM_TRANSPORT_OK;
+}
 extern "C" hm_transport_status_t __wrap_hm_rdma_engine_acquire_ex(hm_rdma_engine_t *rdma,
         unsigned bytes, unsigned mode, unsigned rows, unsigned cols, unsigned tail, hm_rdma_collective_t *c) {
     if (real_fabric) return __real_hm_rdma_engine_acquire_ex(rdma,bytes,mode,rows,cols,tail,c);
     auto &local = *reinterpret_cast<LocalReduction *>(rdma);
-    bool fp32 = mode == bf16_mode(bytes/4,true);
-    CHECK(fp32 || mode == bf16_mode(bytes/4,false));
-    if (!local.mapped[0]) {
-        local.tx.resize(bytes/4);
-        local.result.resize(bytes/4);
-    }
-    c->payload_bytes = bytes;
-    c->mode = mode;
-    c->input_bytes = fp32 ? bytes : bytes/2;
-    c->output_bytes = bytes/2;
-    c->input_dtype = fp32 ? HM_RDMA_DTYPE_FP32 : HM_RDMA_DTYPE_BF16;
-    c->output_dtype = HM_RDMA_DTYPE_BF16;
-    c->slot = local.calls%2;
-    c->tx = local.mapped[c->slot] ? local.mapped[c->slot] : local.tx.data();
-    c->result_storage = local.mapped[c->slot] ? static_cast<void *>(static_cast<uint8_t *>(c->tx)+bytes) : local.result.data();
-    c->result = c->result_storage;
-    return HM_TRANSPORT_OK;
+    ++local.ex_calls;
+    return fill_mock_collective(local, bytes, mode, c);
+}
+extern "C" hm_transport_status_t __wrap_hm_rdma_engine_acquire_chunked(hm_rdma_engine_t *rdma,
+        unsigned bytes, unsigned mode, unsigned max_chunks, hm_rdma_collective_t *c) {
+    if (real_fabric) return __real_hm_rdma_engine_acquire_chunked(rdma,bytes,mode,max_chunks,c);
+    auto &local = *reinterpret_cast<LocalReduction *>(rdma);
+    CHECK(max_chunks <= HM_RDMA_MAX_TILES && is_two_round_mode(mode));
+    ++local.chunked_calls;
+    local.last_max_chunks = max_chunks;
+    return fill_mock_collective(local, bytes, mode, c);
 }
 extern "C" hm_transport_status_t __wrap_hm_rdma_allgather_bytes(
         hm_rdma_engine_t *rdma, uint32_t slot, const size_t *offset, const size_t *len,
@@ -5134,7 +5158,77 @@ static void test_engram_pipeline() {
 
 static void test_spin_sync() {
     Engine e;
-    CHECK(e.gpu_spin_sync && !e.gpu_sync_flag);
+    CHECK(e.gpu_spin_sync && !e.gpu_sync_flag && e.gpu_spin_sync_max_elems == 64u * kHidden);
+    CHECK(e.rdma_chunks == 0u);
+
+    // Host-side check of Pod 12 M=13..64 spin-sync threshold, decoupled from RDMA dtype crossover.
+    uint64_t dummy_flag = 0;
+    e.gpu_sync_flag = &dummy_flag;
+    CHECK(should_spin_sync(e, 1u * kHidden));
+    CHECK(should_spin_sync(e, 12u * kHidden));
+    CHECK(should_spin_sync(e, 13u * kHidden));
+    CHECK(should_spin_sync(e, 32u * kHidden));
+    CHECK(should_spin_sync(e, 64u * kHidden));
+    CHECK(!should_spin_sync(e, 64u * kHidden + 1u));
+    CHECK(!should_spin_sync(e, 256u * kHidden));
+    // Verify dtype crossover is independent of spin-sync element cap.
+    CHECK(bf16_mode(13u * kHidden, true) == HM_RDMA_MODE_PREFILL_RS_BF16_AG);
+    CHECK(bf16_mode(13u * kHidden, false) == HM_RDMA_MODE_PREFILL_BF16_RS_AG);
+    CHECK(bf16_mode(6u * kHidden, false) == HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16);
+    CHECK(bf16_mode(7u * kHidden, false) == HM_RDMA_MODE_PREFILL_BF16_RS_AG);
+    CHECK(collective_mode(16128u, true, true) == HM_RDMA_MODE_ONE_ROUND_FP32);
+    CHECK(collective_mode(16129u, true, true) == HM_RDMA_MODE_TWO_ROUND_FP32);
+    e.gpu_spin_sync = false;
+    CHECK(!should_spin_sync(e, 1u * kHidden));
+    e.gpu_spin_sync = true;
+    e.gpu_sync_flag = nullptr;
+
+    // Verify chunked RDMA acquire wiring for two-round modes and fallback to acquire_ex for one-round.
+    {
+        Engine ce;
+        LocalReduction local;
+        ce.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&local);
+        ce.fabric.connected = true;
+        ce.rdma_zero_copy = false;
+        ce.rdma_chunks = 0;
+        OutputReduction red;
+        CHECK(red.begin(ce, 64u * kHidden, true, false) == HM_ENGINE_OK);
+        CHECK(local.ex_calls == 1u && local.chunked_calls == 0u &&
+              local.last_mode == HM_RDMA_MODE_PREFILL_RS_BF16_AG);
+        ce.rdma_chunks = 4;
+        OutputReduction red_one;
+        CHECK(red_one.begin(ce, 2u * kHidden, true, false) == HM_ENGINE_OK);
+        CHECK(local.ex_calls == 2u && local.chunked_calls == 0u &&
+              local.last_mode == HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16);
+        OutputReduction red_two;
+        CHECK(red_two.begin(ce, 64u * kHidden, true, false) == HM_ENGINE_OK);
+        CHECK(local.ex_calls == 2u && local.chunked_calls == 1u &&
+              local.last_max_chunks == 4u &&
+              local.last_mode == HM_RDMA_MODE_PREFILL_RS_BF16_AG);
+        OutputReduction red_bf16;
+        CHECK(red_bf16.begin(ce, 7u * kHidden, false, false) == HM_ENGINE_OK);
+        CHECK(local.ex_calls == 2u && local.chunked_calls == 2u &&
+              local.last_max_chunks == 4u &&
+              local.last_mode == HM_RDMA_MODE_PREFILL_BF16_RS_AG);
+    }
+
+    // Verify runtime_options parses HALOMESH_RDMA_CHUNKS and HALOMESH_GPU_SPIN_SYNC_MAX_ELEMS.
+    {
+        const char *old_c = std::getenv("HALOMESH_RDMA_CHUNKS");
+        const char *old_s = std::getenv("HALOMESH_GPU_SPIN_SYNC_MAX_ELEMS");
+        const std::optional<std::string> sc = old_c ? std::optional<std::string>(old_c) : std::nullopt;
+        const std::optional<std::string> ss = old_s ? std::optional<std::string>(old_s) : std::nullopt;
+        Engine oe;
+        CHECK(setenv("HALOMESH_RDMA_CHUNKS", "8", 1) == 0 &&
+              setenv("HALOMESH_GPU_SPIN_SYNC_MAX_ELEMS", "65536", 1) == 0 &&
+              runtime_options(oe) && oe.rdma_chunks == 8u && oe.gpu_spin_sync_max_elems == 65536u);
+        CHECK(setenv("HALOMESH_RDMA_CHUNKS", "99", 1) == 0 && !runtime_options(oe));
+        CHECK(unsetenv("HALOMESH_RDMA_CHUNKS") == 0 &&
+              unsetenv("HALOMESH_GPU_SPIN_SYNC_MAX_ELEMS") == 0);
+        if (sc) CHECK(setenv("HALOMESH_RDMA_CHUNKS", sc->c_str(), 1) == 0);
+        if (ss) CHECK(setenv("HALOMESH_GPU_SPIN_SYNC_MAX_ELEMS", ss->c_str(), 1) == 0);
+    }
+
     if (!gpu_tests()) return;
     hipStream_t stream;
     CHECK(hipStreamCreate(&stream) == hipSuccess);
@@ -5143,16 +5237,18 @@ static void test_spin_sync() {
     oracle::DeviceOracle gpu;
     e.tmp_u32 = gpu.alloc<unsigned>(16);
     CHECK(hipHostMalloc(&e.arg_host_buf,64,hipHostMallocCoherent) == hipSuccess);
-    CHECK(sync_producer(e,65537) && !e.gpu_sync_seq);
+    CHECK(sync_producer(e,kGpuSpinSyncMaxElems + 1u) && !e.gpu_sync_seq);
+    CHECK(sync_producer(e,13u * kHidden) && e.gpu_sync_seq == 1u);
+    CHECK(sync_producer(e,64u * kHidden) && e.gpu_sync_seq == 2u);
     for (unsigned i = 1; i <= 32; ++i) {
         CHECK(hipMemsetAsync(e.tmp_u32,i,64,stream) == hipSuccess);
         CHECK(readback_args(e,8) == HM_ENGINE_OK);
-        CHECK(e.gpu_sync_seq == i && __atomic_load_n(e.gpu_sync_flag,__ATOMIC_ACQUIRE) == i);
+        CHECK(e.gpu_sync_seq == i + 2u && __atomic_load_n(e.gpu_sync_flag,__ATOMIC_ACQUIRE) == i + 2u);
         for (unsigned j = 0; j < 16; ++j) CHECK(e.arg_host_buf[j] == i*0x01010101u);
     }
     CHECK(!e.gpu_sync_timeouts);
     e.gpu_spin_sync = false;
-    CHECK(sync_producer(e,1) && e.gpu_sync_seq == 32);
+    CHECK(sync_producer(e,1) && e.gpu_sync_seq == 34u);
     CHECK(hipHostFree(e.arg_host_buf) == hipSuccess);
     CHECK(hipHostFree(e.gpu_sync_flag) == hipSuccess);
     CHECK(hipStreamDestroy(stream) == hipSuccess);
@@ -7029,10 +7125,12 @@ int main(int argc, char **argv) {
     CHECK(bf16_mode(4096*kHidden, false) == HM_RDMA_MODE_PREFILL_BF16_RS_AG);
     test_coherent_pool();
     test_shortlist();
-    CHECK(bf16_mode(16383, true) == HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16);
-    CHECK(bf16_mode(16384, true) == HM_RDMA_MODE_PREFILL_RS_BF16_AG);
-    CHECK(bf16_mode(32767, false) == HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16);
-    CHECK(bf16_mode(32768, false) == HM_RDMA_MODE_PREFILL_BF16_RS_AG);
+    CHECK(bf16_mode(10752, true) == HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16);
+    CHECK(bf16_mode(10753, true) == HM_RDMA_MODE_PREFILL_RS_BF16_AG);
+    CHECK(bf16_mode(32256, false) == HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16);
+    CHECK(bf16_mode(32257, false) == HM_RDMA_MODE_PREFILL_BF16_RS_AG);
+    CHECK(collective_mode(16128, true, true) == HM_RDMA_MODE_ONE_ROUND_FP32);
+    CHECK(collective_mode(16129, true, true) == HM_RDMA_MODE_TWO_ROUND_FP32);
     CHECK(HM_STEP_PREFILL_RING_TOKENS == 8192u);
     test_v16_protocol();
     test_tokenizer();

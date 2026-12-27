@@ -720,7 +720,9 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_TIER1_FUSIONS", tier1, 0, 1) ||
         !number("HALOMESH_HC_M1_8BLK", hc_8blk, 0, 1) ||
         !number("HALOMESH_RDMA_ZEROCOPY", zero, 0, 1) ||
+        !number("HALOMESH_RDMA_CHUNKS", e.rdma_chunks, 0, HM_RDMA_MAX_TILES) ||
         !number("HALOMESH_GPU_SPIN_SYNC", spin, 0, 1) ||
+        !number("HALOMESH_GPU_SPIN_SYNC_MAX_ELEMS", e.gpu_spin_sync_max_elems, 0, kMaxRows * kHidden) ||
         !number("HALOMESH_HIP_GRAPHS", graphs, 0, 1) ||
         !number("HALOMESH_BATCH_SPEC_ADAPTIVE", adaptive, 0, 1) ||
         !number("HALOMESH_PREFILL_PINGPONG", ping, 0, 1) ||
@@ -894,7 +896,8 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
                              uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), uint32_t(e.hc_m1_8blk), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.spec_max_active, e.spec_multi_k, e.shortlist,
                              e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
                              kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
-                             uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync)})
+                             uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), e.rdma_chunks,
+                             uint32_t(e.gpu_spin_sync), e.gpu_spin_sync_max_elems})
             signature = (signature ^ opt) * 16777619u;
         uint32_t hdr[5] = {kCmdReady, cfg.qps_per_peer, signature};
         for (unsigned li = 0; li < 2; ++li)
