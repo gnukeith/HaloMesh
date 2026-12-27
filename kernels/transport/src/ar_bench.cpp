@@ -77,6 +77,7 @@ void usage(FILE *out) {
         "[--rows N --cols N [--tail-cols N]] [--chunks N] "
         "[--mode one_round_fp32|two_round_fp32|one_round_bf16|prefill_rs_bf16_ag|"
         "bf16_to_bf16|f32_to_bf16|prefill_bf16_rs_ag|allreduce|fp32|bf16|prefill] [--timeout-ms N] [--no-verify]\n"
+        "--chunks N requires an explicit two-round --mode (two_round_fp32, prefill_rs_bf16_ag, or prefill_bf16_rs_ag).\n"
         "HM_RDMA_TWO_ROUND_THRESHOLD overrides the automatic one-round threshold when --threshold-bytes is absent.\n");
 }
 
