@@ -13,18 +13,18 @@
       "propext"
     ],
     "bindings": {
-      "captureSha256": "67862c9f9fd9574920137901fc188d31ac8933696bca38b9c4011bed3f8ec5ed",
+      "captureSha256": "3cce0eedb961e202d3e7c0ede0085cddaf75bcb40dd412d3ceebeb892b9b2661",
       "modelManifestSha256": "543beb42b392d67ced06287980df24793006cfa4fc851e118706df2fc02379ab",
-      "requestSha256": "24a2e3f370da7b012aee7cd9b2a33e3cdc16d999590caac3c1a12d1b5a814f25",
-      "specificationManifestSha256": "24577e1b4e9b06bdc990e835cb81b39ef95582c7979c3f82edd64debcf6020c7"
+      "requestSha256": "df89b3a22cac75863d6f8814e99830cf771758088dee26cdbd914da3f9b93075",
+      "specificationManifestSha256": "12e9440a47f66e25c98f2070775850d9d5c21809a1eb8f7d7dc26ce9bb2bcea8"
     },
     "canonicalRoot": "Trusted.MirSemantics.CrateTheorem",
     "checkedAlternateProofs": 0,
     "conRonSha256": "60f4ca9fb9436c323789fa49aae33af6dcd1b9b54b43a66b461779ce79fd8eec",
     "exactType": true,
     "expected": "Expected.claim",
-    "expectedConeDeclarations": 2267,
-    "expectedConeSha256": "79d6adf54cc1fad4fa67d54585c5d3cb04f64d430b99e544347a48a7014d2edd",
+    "expectedConeDeclarations": 2207,
+    "expectedConeSha256": "2ebf1b276a2edb06ee1fcac15b9fe1a1780e9a537a9b8e2dcec85fc8eb3f4397",
     "graph": {
       "Anneal.Framework.StepWp": [
         {
@@ -1484,12 +1484,6 @@
           "isExported": true,
           "isMeta": false,
           "module": "Captured.Shard_001"
-        },
-        {
-          "importAll": false,
-          "isExported": true,
-          "isMeta": false,
-          "module": "Captured.Shard_002"
         }
       ],
       "Captured.Shard_000": [
@@ -1501,14 +1495,6 @@
         }
       ],
       "Captured.Shard_001": [
-        {
-          "importAll": false,
-          "isExported": true,
-          "isMeta": false,
-          "module": "Trusted.MirAst"
-        }
-      ],
-      "Captured.Shard_002": [
         {
           "importAll": false,
           "isExported": true,
@@ -13358,18 +13344,18 @@
         "artifacts": [
           {
             "part": "Captured.olean",
-            "sha256": "d8d07b15e998386a2fa95c371297eb188263a7a96dce457665e6fb06aa037275"
+            "sha256": "51ddd1b72f9aa009a962cb270840afb77b1232bb57d02f1f18f873bd1f21ac7f"
           },
           {
             "part": "Captured.olean.server",
-            "sha256": "9e2a873983b66f6eafa354f488f565359624493e184bc058c51c667372aaeb57"
+            "sha256": "ecd47d0606da1cd232ace0c8ad1341c93d867ccd18ae6d53a2dd336a34666142"
           },
           {
             "part": "Captured.olean.private",
-            "sha256": "bac7d2731cd71f20dd320014a2661d63403299e52f88f055cda9d782285563a5"
+            "sha256": "ab7b4f1583ecc091defe0b23f6271b47b4c4733f8bba8f8cad13e831cd2a97e4"
           }
         ],
-        "sourceSha256": "e508a80b7877909310ffcfce88ef3f06e4b84d5c39e8ceac69c72b5a41209f9c"
+        "sourceSha256": "4c1d569228a30eb27db6bb84a33fb4ef8bc3565f02edd5119d622909e3cd0453"
       },
       "Captured.Shard_000": {
         "artifacts": [
@@ -13392,35 +13378,18 @@
         "artifacts": [
           {
             "part": "Shard_001.olean",
-            "sha256": "81d9c4a08e8ca759c55fabf7ad569a3fa0ad73d96491fa68a5ce7abcc3ef613a"
+            "sha256": "914e431fed4bd13229132494659e1399dc281b6bbe15b8eda1677dfe0139691a"
           },
           {
             "part": "Shard_001.olean.server",
-            "sha256": "b0acaf931363fda7722dd02a0d98762fc642713ffffb12dfe184b6247e2a372f"
+            "sha256": "462bcd82dbcb632a7b11ca1bbea452e69a53022d09055249f9ba16077be44d88"
           },
           {
             "part": "Shard_001.olean.private",
-            "sha256": "2c7f6f297a50abd39d2df1feeda119a9e105fe65ec28c7f6449f80bd7b1f0b45"
+            "sha256": "d9fc0358aa057c4fc1a907e2f2d8073c370185d78aeed12ff26901c9dbb0488a"
           }
         ],
-        "sourceSha256": "c11b5f8ea97d8e22c73cf9114e4fcceef4854276b940ad2c412986fa668712a0"
-      },
-      "Captured.Shard_002": {
-        "artifacts": [
-          {
-            "part": "Shard_002.olean",
-            "sha256": "81d633d6c1abc3436aed2e280e87225def57ccc2a86ed54d1e48a60414f260ff"
-          },
-          {
-            "part": "Shard_002.olean.server",
-            "sha256": "4fc038e50bd2c32acfc9184b33d9ee845bd14f4dfc12993f56ce90eda32229a2"
-          },
-          {
-            "part": "Shard_002.olean.private",
-            "sha256": "1a831993bc2560d5eb4ef8d6dabf4203fa4c1e270acd54b20f3cd71db12c045a"
-          }
-        ],
-        "sourceSha256": "51d0c3a8f5dac3757b69d289b5a067aea0745fb504102f132017802d4d689dad"
+        "sourceSha256": "21f8bc9e5e7834806d51eb32bae39afc9ca97167e56260d6436b2a9a51c0ffa2"
       },
       "Init.Core": {
         "artifacts": [
@@ -13776,18 +13745,18 @@
         "artifacts": [
           {
             "part": "Spec.olean",
-            "sha256": "66c3cd90fb29e2b882e3d8ee35993ba1c9035af69dc17d93c480191319994c91"
+            "sha256": "6be95b12bc5c735c5b4423da792ac69678af677a4d33303d9615334fe4ea6dc9"
           },
           {
             "part": "Spec.olean.server",
-            "sha256": "6c15ec68e8b4fba651a7b26b62d8b2dd48ba810af515ddd3dbe70edb39b96300"
+            "sha256": "2e47b28bc0c546a325b8607809440aa01fbd0f8efc2c6bcc6c51104443de374e"
           },
           {
             "part": "Spec.olean.private",
-            "sha256": "2c743014cb2af0dcab7eed6987a9ba636916d32cf76afa0269a7d550efc5305d"
+            "sha256": "df8f9c0f951039c6df151d50319d7ff0b42bb30127c0f52e788b03992011b392"
           }
         ],
-        "sourceSha256": "85c981f54d7d63f04997e0016579cfaf2a279c1fe40a2808b4ed8a7ea401c3a3"
+        "sourceSha256": "e2f87c20555a93ad272fb072af917ffbef5b60070aa70b23cefbbd2bdae97286"
       },
       "Trusted.MirAst.Body": {
         "artifacts": [
@@ -14099,9 +14068,9 @@
     "nanodaBinSha256": "cbf13950fc4a48f635a0beceeb5ed32dd82568b870cfd081b6391c1f2cf02ba5",
     "paranoidQuorum": false,
     "pinnedPrimitivesCount": 39,
-    "proofNdjsonSha256": "395b997feb6cea647f043ea9a178d7bc53d0cafd604a03b2c33f2dc3862b8ddc",
+    "proofNdjsonSha256": "76bfb10a0629ea9b0d58424ccb2947a5cdbaeecf03a7b74976a126db1848f4cf",
     "replay": true,
-    "replayedDeclarations": 5622,
+    "replayedDeclarations": 5225,
     "sorryDeclarations": [],
     "sources": [
       {
@@ -14971,98 +14940,82 @@
       {
         "artifacts": [
           {
-            "sha256": "81d9c4a08e8ca759c55fabf7ad569a3fa0ad73d96491fa68a5ce7abcc3ef613a"
+            "sha256": "914e431fed4bd13229132494659e1399dc281b6bbe15b8eda1677dfe0139691a"
           },
           {
-            "sha256": "b0acaf931363fda7722dd02a0d98762fc642713ffffb12dfe184b6247e2a372f"
+            "sha256": "462bcd82dbcb632a7b11ca1bbea452e69a53022d09055249f9ba16077be44d88"
           },
           {
-            "sha256": "2c7f6f297a50abd39d2df1feeda119a9e105fe65ec28c7f6449f80bd7b1f0b45"
+            "sha256": "d9fc0358aa057c4fc1a907e2f2d8073c370185d78aeed12ff26901c9dbb0488a"
           }
         ],
         "module": "Captured.Shard_001",
         "role": "capture",
-        "sourceSha256": "c11b5f8ea97d8e22c73cf9114e4fcceef4854276b940ad2c412986fa668712a0"
+        "sourceSha256": "21f8bc9e5e7834806d51eb32bae39afc9ca97167e56260d6436b2a9a51c0ffa2"
       },
       {
         "artifacts": [
           {
-            "sha256": "81d633d6c1abc3436aed2e280e87225def57ccc2a86ed54d1e48a60414f260ff"
+            "sha256": "51ddd1b72f9aa009a962cb270840afb77b1232bb57d02f1f18f873bd1f21ac7f"
           },
           {
-            "sha256": "4fc038e50bd2c32acfc9184b33d9ee845bd14f4dfc12993f56ce90eda32229a2"
+            "sha256": "ecd47d0606da1cd232ace0c8ad1341c93d867ccd18ae6d53a2dd336a34666142"
           },
           {
-            "sha256": "1a831993bc2560d5eb4ef8d6dabf4203fa4c1e270acd54b20f3cd71db12c045a"
-          }
-        ],
-        "module": "Captured.Shard_002",
-        "role": "capture",
-        "sourceSha256": "51d0c3a8f5dac3757b69d289b5a067aea0745fb504102f132017802d4d689dad"
-      },
-      {
-        "artifacts": [
-          {
-            "sha256": "d8d07b15e998386a2fa95c371297eb188263a7a96dce457665e6fb06aa037275"
-          },
-          {
-            "sha256": "9e2a873983b66f6eafa354f488f565359624493e184bc058c51c667372aaeb57"
-          },
-          {
-            "sha256": "bac7d2731cd71f20dd320014a2661d63403299e52f88f055cda9d782285563a5"
+            "sha256": "ab7b4f1583ecc091defe0b23f6271b47b4c4733f8bba8f8cad13e831cd2a97e4"
           }
         ],
         "module": "Captured",
         "role": "capture",
-        "sourceSha256": "e508a80b7877909310ffcfce88ef3f06e4b84d5c39e8ceac69c72b5a41209f9c"
+        "sourceSha256": "4c1d569228a30eb27db6bb84a33fb4ef8bc3565f02edd5119d622909e3cd0453"
       },
       {
         "artifacts": [
           {
-            "sha256": "b32ccf3d88d50373ae77ad64703095f2fec684782521cbd4d692500c48196cbd"
+            "sha256": "bc6be9692a29307211ea3665c7321c5d939520c382b99860c5bc20c3d2ddebb0"
           },
           {
-            "sha256": "7d9559a1b0fa79087d6282b3b004ffa81bda6995ba8a7d48402ea24c0759cb96"
+            "sha256": "eb791602b5f196845aa262207ef66396fb68f8a3c1dad06ac624304fdd54dab5"
           },
           {
-            "sha256": "c94075610a34429f194f284d7e9663a811ad1058910dda7fdbd4d20a004fa114"
+            "sha256": "4ae7f4bf06ebe7f41d72900f45f463c4009760aabe1b66198f1231fc29293146"
           }
         ],
         "module": "Proof.IdTree",
         "role": "proof",
-        "sourceSha256": "68fe69f6c57f74d16525c82cea018a996eb80608cf969d3bdad32258dbbd1ad0"
+        "sourceSha256": "39b55898a71c8de24d4d9a50f470bbe5fcbfc367d2732fa6a3c25c5c32f62195"
       },
       {
         "artifacts": [
           {
-            "sha256": "13e2e708d13421ff36c22430db915d5d142cc8ba2044e76778e28ef297a90830"
+            "sha256": "5317695029c3ea5b5fb2dc74b3a33cd6cbc3bd841c54a146f1d9709f68dc2406"
           },
           {
-            "sha256": "023599a160930d5e334e2349d626e9db5aea495eacbac0bb743d491e854384fc"
+            "sha256": "1ca0b9045bc63300bf3e65c63297505178578b7808b71d581c430f865b6c854c"
           },
           {
-            "sha256": "5208c47fe57c65dda02689ebf48ba1ff493d8ddf58ed1f5acbd30113598922f7"
+            "sha256": "1bd3ad91c0aa5c874d0f12af00de11f814e7bc425dbf761b540013cbc4794ac0"
           }
         ],
         "module": "Proof",
         "role": "proof",
-        "sourceSha256": "f91b0a578d3511b299cd30e9fedb2eadfd39724c26c3ac1bbb52125c5e61bb95"
+        "sourceSha256": "4fcd212f60efbefd0913cf292837e3dc07a37ce88d4d002f0b8228f4878f7600"
       },
       {
         "artifacts": [
           {
-            "sha256": "66c3cd90fb29e2b882e3d8ee35993ba1c9035af69dc17d93c480191319994c91"
+            "sha256": "6be95b12bc5c735c5b4423da792ac69678af677a4d33303d9615334fe4ea6dc9"
           },
           {
-            "sha256": "6c15ec68e8b4fba651a7b26b62d8b2dd48ba810af515ddd3dbe70edb39b96300"
+            "sha256": "2e47b28bc0c546a325b8607809440aa01fbd0f8efc2c6bcc6c51104443de374e"
           },
           {
-            "sha256": "2c743014cb2af0dcab7eed6987a9ba636916d32cf76afa0269a7d550efc5305d"
+            "sha256": "df8f9c0f951039c6df151d50319d7ff0b42bb30127c0f52e788b03992011b392"
           }
         ],
         "module": "Spec",
         "role": "specification",
-        "sourceSha256": "85c981f54d7d63f04997e0016579cfaf2a279c1fe40a2808b4ed8a7ea401c3a3"
+        "sourceSha256": "e2f87c20555a93ad272fb072af917ffbef5b60070aa70b23cefbbd2bdae97286"
       },
       {
         "artifacts": [
@@ -16901,14 +16854,6 @@
         "name": "Option.ctorIdx"
       },
       {
-        "module": "Init.Data.Option.Basic",
-        "name": "Option.isSome"
-      },
-      {
-        "module": "Init.Data.Option.Basic",
-        "name": "Option.isSome.match_1"
-      },
-      {
         "module": "Init.Prelude",
         "name": "Option.none"
       },
@@ -17022,70 +16967,6 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.args1U64"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.args2Bool"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.args2U32"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.args2U64B"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.args3Bool"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.args3U32"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.args3U64U64U64U32"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.args4U32"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.args5U64"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.args7Tag"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.args7U64U64U64U64U64U64U32"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.args8Credit"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.argsU32U32BB"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.argsU32U32U64U64BB"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.argsU32U64U32U64U64BB"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.armorDecisionContract"
-      },
-      {
-        "module": "Spec",
         "name": "Spec.armorDecisionPost"
       },
       {
@@ -17106,19 +16987,11 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.budgetReleaseContract"
-      },
-      {
-        "module": "Spec",
         "name": "Spec.budgetReleasePost"
       },
       {
         "module": "Spec",
         "name": "Spec.budgetReleasePost.match_1"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.budgetTryReserveContract"
       },
       {
         "module": "Spec",
@@ -17142,15 +17015,7 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.choosePrefillChunkContract"
-      },
-      {
-        "module": "Spec",
         "name": "Spec.choosePrefillChunkPost"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.dispatchGateContract"
       },
       {
         "module": "Spec",
@@ -17234,31 +17099,11 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.entryPrefixMatch"
-      },
-      {
-        "module": "Spec",
         "name": "Spec.entryPurgeFenceBlocks"
       },
       {
         "module": "Spec",
         "name": "Spec.entryPurgeReclaimComplete"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.entryRdmaCredit"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.entryRdmaSeqAdvance"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.entryRdmaSlot"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.entryRdmaTag"
       },
       {
         "module": "Spec",
@@ -17282,10 +17127,6 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.keyAdmitContract"
-      },
-      {
-        "module": "Spec",
         "name": "Spec.keyAdmitPost"
       },
       {
@@ -17294,19 +17135,11 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.kvEvictAllowedContract"
-      },
-      {
-        "module": "Spec",
         "name": "Spec.kvEvictAllowedPost"
       },
       {
         "module": "Spec",
         "name": "Spec.kvEvictAllowedPost.match_1"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.kvQuotaAdmitContract"
       },
       {
         "module": "Spec",
@@ -17342,10 +17175,6 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.pageAccessContract"
-      },
-      {
-        "module": "Spec",
         "name": "Spec.pageAccessPost"
       },
       {
@@ -17355,10 +17184,6 @@
       {
         "module": "Spec",
         "name": "Spec.pageAccessPost.match_2"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.pageIdMakeContract"
       },
       {
         "module": "Spec",
@@ -17386,10 +17211,6 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.pageIdOwnerContract"
-      },
-      {
-        "module": "Spec",
         "name": "Spec.pageIdOwnerPost"
       },
       {
@@ -17414,22 +17235,6 @@
       },
       {
         "module": "Spec",
-        "name": "Spec.prefixMatchContract"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.prefixMatchPost"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.prefixMatchPost.match_1"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.prefixMatchPost.match_2"
-      },
-      {
-        "module": "Spec",
         "name": "Spec.purgeFenceBlocksPost"
       },
       {
@@ -17439,62 +17244,6 @@
       {
         "module": "Spec",
         "name": "Spec.purgeReclaimCompletePost.match_1"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.rdmaCreditContract"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.rdmaCreditPost"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.rdmaCreditPost.match_1"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.rdmaCreditPost.match_2"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.rdmaSeqAdvanceContract"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.rdmaSeqAdvancePost"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.rdmaSeqAdvancePost.match_1"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.rdmaSlotContract"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.rdmaSlotPost"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.rdmaSlotPost.match_1"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.rdmaTagContract"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.rdmaTagPost"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.rdmaTagPost.match_1"
-      },
-      {
-        "module": "Spec",
-        "name": "Spec.seqTryAdmitContract"
       },
       {
         "module": "Spec",
@@ -23277,6 +23026,10 @@
       },
       {
         "module": "Captured.Shard_001",
+        "name": "Captured.Shard_001.body_11"
+      },
+      {
+        "module": "Captured.Shard_001",
         "name": "Captured.Shard_001.body_2"
       },
       {
@@ -23310,34 +23063,6 @@
       {
         "module": "Captured.Shard_001",
         "name": "Captured.Shard_001.shard_bodies"
-      },
-      {
-        "module": "Captured.Shard_002",
-        "name": "Captured.Shard_002.body_0"
-      },
-      {
-        "module": "Captured.Shard_002",
-        "name": "Captured.Shard_002.body_1"
-      },
-      {
-        "module": "Captured.Shard_002",
-        "name": "Captured.Shard_002.body_2"
-      },
-      {
-        "module": "Captured.Shard_002",
-        "name": "Captured.Shard_002.body_3"
-      },
-      {
-        "module": "Captured.Shard_002",
-        "name": "Captured.Shard_002.body_4"
-      },
-      {
-        "module": "Captured.Shard_002",
-        "name": "Captured.Shard_002.body_5"
-      },
-      {
-        "module": "Captured.Shard_002",
-        "name": "Captured.Shard_002.shard_bodies"
       },
       {
         "module": "Captured",
@@ -26324,20 +26049,20 @@
         "name": "trivial"
       }
     ],
-    "sysrootPinnedDeclarations": 2801,
-    "sysrootPinsSha256": "4034131e9ebdeccea4796a7c30b68af1c7712225e5106844dae38706b2ef9135",
+    "sysrootPinnedDeclarations": 2613,
+    "sysrootPinsSha256": "08b017201df5fb623752e48d37717fa70f13faad72f94c779113d584d5d31b75",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 4520,
-      "exportExpected": 480,
-      "exportProof": 1382,
-      "initPrimitives": 218,
+      "conRon": 4041,
+      "exportExpected": 517,
+      "exportProof": 1302,
+      "initPrimitives": 215,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 591,
-      "sysrootPins": 475,
+      "rustCompare": 558,
+      "sysrootPins": 556,
       "targetConsts": 1,
-      "total": 6531
+      "total": 5955
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -26346,8 +26071,8 @@
     "mir_semantics"
   ],
   "capture_binary_sha256": "8f780b08c09f89179b8e4e550662477397a1a3d82206502f7c04cc84310b9c2b",
-  "capture_sha256": "67862c9f9fd9574920137901fc188d31ac8933696bca38b9c4011bed3f8ec5ed",
-  "capture_shards_sha256": "9a1ae0659f93190388a68de6d098e1949abfb16c80e6f28e504f86d3025216ac",
+  "capture_sha256": "3cce0eedb961e202d3e7c0ede0085cddaf75bcb40dd412d3ceebeb892b9b2661",
+  "capture_shards_sha256": "f71ef0c8d1683632dab422b57100e60f10b65558ff45339aaceed0b7c5c59b57",
   "census": [
     {
       "def_id": 0,
@@ -26409,7 +26134,7 @@
       "def_id": 7,
       "has_body": true,
       "kind": "Fn",
-      "path": "tenancy::prefix_match_allowed",
+      "path": "tenancy::armor_decision",
       "required": true,
       "selected": true
     },
@@ -26417,7 +26142,7 @@
       "def_id": 8,
       "has_body": true,
       "kind": "Fn",
-      "path": "tenancy::armor_decision",
+      "path": "tenancy::purge_fence_blocks",
       "required": true,
       "selected": true
     },
@@ -26425,7 +26150,7 @@
       "def_id": 9,
       "has_body": true,
       "kind": "Fn",
-      "path": "tenancy::purge_fence_blocks",
+      "path": "tenancy::purge_reclaim_complete",
       "required": true,
       "selected": true
     },
@@ -26433,7 +26158,7 @@
       "def_id": 10,
       "has_body": true,
       "kind": "Fn",
-      "path": "tenancy::purge_reclaim_complete",
+      "path": "tenancy::cache_entry_admit",
       "required": true,
       "selected": true
     },
@@ -26441,20 +26166,12 @@
       "def_id": 11,
       "has_body": true,
       "kind": "Fn",
-      "path": "tenancy::cache_entry_admit",
-      "required": true,
-      "selected": true
-    },
-    {
-      "def_id": 12,
-      "has_body": true,
-      "kind": "Fn",
       "path": "tenancy::armor_final_decision",
       "required": true,
       "selected": true
     },
     {
-      "def_id": 13,
+      "def_id": 12,
       "has_body": false,
       "kind": "Mod",
       "path": "auth",
@@ -26462,7 +26179,7 @@
       "selected": false
     },
     {
-      "def_id": 14,
+      "def_id": 13,
       "has_body": true,
       "kind": "Fn",
       "path": "auth::key_admit",
@@ -26470,7 +26187,7 @@
       "selected": true
     },
     {
-      "def_id": 15,
+      "def_id": 14,
       "has_body": true,
       "kind": "Fn",
       "path": "auth::dispatch_gate",
@@ -26478,7 +26195,7 @@
       "selected": true
     },
     {
-      "def_id": 16,
+      "def_id": 15,
       "has_body": false,
       "kind": "Mod",
       "path": "budget",
@@ -26486,7 +26203,7 @@
       "selected": false
     },
     {
-      "def_id": 17,
+      "def_id": 16,
       "has_body": true,
       "kind": "Const { is_type_const: false }",
       "path": "budget::REJECT_U64",
@@ -26494,7 +26211,7 @@
       "selected": true
     },
     {
-      "def_id": 18,
+      "def_id": 17,
       "has_body": true,
       "kind": "Const { is_type_const: false }",
       "path": "budget::REJECT_U32",
@@ -26502,7 +26219,7 @@
       "selected": true
     },
     {
-      "def_id": 19,
+      "def_id": 18,
       "has_body": true,
       "kind": "Fn",
       "path": "budget::budget_try_reserve",
@@ -26510,7 +26227,7 @@
       "selected": true
     },
     {
-      "def_id": 20,
+      "def_id": 19,
       "has_body": true,
       "kind": "Fn",
       "path": "budget::budget_release",
@@ -26518,7 +26235,7 @@
       "selected": true
     },
     {
-      "def_id": 21,
+      "def_id": 20,
       "has_body": true,
       "kind": "Fn",
       "path": "budget::kv_quota_admit",
@@ -26526,7 +26243,7 @@
       "selected": true
     },
     {
-      "def_id": 22,
+      "def_id": 21,
       "has_body": true,
       "kind": "Fn",
       "path": "budget::kv_evict_allowed",
@@ -26534,7 +26251,7 @@
       "selected": true
     },
     {
-      "def_id": 23,
+      "def_id": 22,
       "has_body": true,
       "kind": "Fn",
       "path": "budget::seq_try_admit",
@@ -26542,7 +26259,7 @@
       "selected": true
     },
     {
-      "def_id": 24,
+      "def_id": 23,
       "has_body": true,
       "kind": "Fn",
       "path": "budget::choose_prefill_chunk",
@@ -26550,7 +26267,7 @@
       "selected": true
     },
     {
-      "def_id": 25,
+      "def_id": 24,
       "has_body": true,
       "kind": "Fn",
       "path": "budget::prefill_reserve_floor",
@@ -26558,7 +26275,7 @@
       "selected": true
     },
     {
-      "def_id": 26,
+      "def_id": 25,
       "has_body": true,
       "kind": "Fn",
       "path": "budget::prefill_chunk_budget",
@@ -26566,7 +26283,7 @@
       "selected": true
     },
     {
-      "def_id": 27,
+      "def_id": 26,
       "has_body": true,
       "kind": "Fn",
       "path": "budget::fairness_lead_allow",
@@ -26574,55 +26291,7 @@
       "selected": true
     },
     {
-      "def_id": 28,
-      "has_body": false,
-      "kind": "Mod",
-      "path": "rdma",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 29,
-      "has_body": true,
-      "kind": "Const { is_type_const: false }",
-      "path": "rdma::RDMA_REJECT_U64",
-      "required": true,
-      "selected": true
-    },
-    {
-      "def_id": 30,
-      "has_body": true,
-      "kind": "Fn",
-      "path": "rdma::rdma_slot_allowed",
-      "required": true,
-      "selected": true
-    },
-    {
-      "def_id": 31,
-      "has_body": true,
-      "kind": "Fn",
-      "path": "rdma::rdma_seq_advance",
-      "required": true,
-      "selected": true
-    },
-    {
-      "def_id": 32,
-      "has_body": true,
-      "kind": "Fn",
-      "path": "rdma::rdma_tag_allowed",
-      "required": true,
-      "selected": true
-    },
-    {
-      "def_id": 33,
-      "has_body": true,
-      "kind": "Fn",
-      "path": "rdma::rdma_credit_allowed",
-      "required": true,
-      "selected": true
-    },
-    {
-      "def_id": 34,
+      "def_id": 27,
       "has_body": false,
       "kind": "Mod",
       "path": "schedule",
@@ -26630,7 +26299,7 @@
       "selected": false
     },
     {
-      "def_id": 35,
+      "def_id": 28,
       "has_body": true,
       "kind": "Fn",
       "path": "schedule::spec_valid_rows",
@@ -26638,7 +26307,7 @@
       "selected": true
     },
     {
-      "def_id": 36,
+      "def_id": 29,
       "has_body": true,
       "kind": "Fn",
       "path": "schedule::journal_restore_count",
@@ -26646,7 +26315,7 @@
       "selected": true
     },
     {
-      "def_id": 37,
+      "def_id": 30,
       "has_body": true,
       "kind": "Fn",
       "path": "schedule::spec_page_rollback_first",
@@ -26654,7 +26323,7 @@
       "selected": true
     },
     {
-      "def_id": 38,
+      "def_id": 31,
       "has_body": false,
       "kind": "Use",
       "path": "{use#1}",
@@ -26662,7 +26331,7 @@
       "selected": false
     },
     {
-      "def_id": 39,
+      "def_id": 32,
       "has_body": false,
       "kind": "Use",
       "path": "{use#2}",
@@ -26670,7 +26339,7 @@
       "selected": false
     },
     {
-      "def_id": 40,
+      "def_id": 33,
       "has_body": false,
       "kind": "Use",
       "path": "{use#3}",
@@ -26678,7 +26347,7 @@
       "selected": false
     },
     {
-      "def_id": 41,
+      "def_id": 34,
       "has_body": false,
       "kind": "Use",
       "path": "{use#4}",
@@ -26686,7 +26355,7 @@
       "selected": false
     },
     {
-      "def_id": 42,
+      "def_id": 35,
       "has_body": false,
       "kind": "Use",
       "path": "{use#5}",
@@ -26694,7 +26363,7 @@
       "selected": false
     },
     {
-      "def_id": 43,
+      "def_id": 36,
       "has_body": false,
       "kind": "Use",
       "path": "{use#6}",
@@ -26702,7 +26371,7 @@
       "selected": false
     },
     {
-      "def_id": 44,
+      "def_id": 37,
       "has_body": false,
       "kind": "Use",
       "path": "{use#7}",
@@ -26710,7 +26379,7 @@
       "selected": false
     },
     {
-      "def_id": 45,
+      "def_id": 38,
       "has_body": false,
       "kind": "Use",
       "path": "{use#8}",
@@ -26718,7 +26387,7 @@
       "selected": false
     },
     {
-      "def_id": 46,
+      "def_id": 39,
       "has_body": false,
       "kind": "Use",
       "path": "{use#9}",
@@ -26726,7 +26395,7 @@
       "selected": false
     },
     {
-      "def_id": 47,
+      "def_id": 40,
       "has_body": false,
       "kind": "Use",
       "path": "{use#10}",
@@ -26734,7 +26403,7 @@
       "selected": false
     },
     {
-      "def_id": 48,
+      "def_id": 41,
       "has_body": false,
       "kind": "Use",
       "path": "{use#11}",
@@ -26742,7 +26411,7 @@
       "selected": false
     },
     {
-      "def_id": 49,
+      "def_id": 42,
       "has_body": false,
       "kind": "Use",
       "path": "{use#12}",
@@ -26750,7 +26419,7 @@
       "selected": false
     },
     {
-      "def_id": 50,
+      "def_id": 43,
       "has_body": false,
       "kind": "Use",
       "path": "{use#13}",
@@ -26758,7 +26427,7 @@
       "selected": false
     },
     {
-      "def_id": 51,
+      "def_id": 44,
       "has_body": false,
       "kind": "Use",
       "path": "{use#14}",
@@ -26766,7 +26435,7 @@
       "selected": false
     },
     {
-      "def_id": 52,
+      "def_id": 45,
       "has_body": false,
       "kind": "Use",
       "path": "{use#15}",
@@ -26774,7 +26443,7 @@
       "selected": false
     },
     {
-      "def_id": 53,
+      "def_id": 46,
       "has_body": false,
       "kind": "Use",
       "path": "{use#16}",
@@ -26782,7 +26451,7 @@
       "selected": false
     },
     {
-      "def_id": 54,
+      "def_id": 47,
       "has_body": false,
       "kind": "Use",
       "path": "{use#17}",
@@ -26790,7 +26459,7 @@
       "selected": false
     },
     {
-      "def_id": 55,
+      "def_id": 48,
       "has_body": false,
       "kind": "Use",
       "path": "{use#18}",
@@ -26798,7 +26467,7 @@
       "selected": false
     },
     {
-      "def_id": 56,
+      "def_id": 49,
       "has_body": false,
       "kind": "Use",
       "path": "{use#19}",
@@ -26806,7 +26475,7 @@
       "selected": false
     },
     {
-      "def_id": 57,
+      "def_id": 50,
       "has_body": false,
       "kind": "Use",
       "path": "{use#20}",
@@ -26814,7 +26483,7 @@
       "selected": false
     },
     {
-      "def_id": 58,
+      "def_id": 51,
       "has_body": false,
       "kind": "Use",
       "path": "{use#21}",
@@ -26822,7 +26491,7 @@
       "selected": false
     },
     {
-      "def_id": 59,
+      "def_id": 52,
       "has_body": false,
       "kind": "Use",
       "path": "{use#22}",
@@ -26830,7 +26499,7 @@
       "selected": false
     },
     {
-      "def_id": 60,
+      "def_id": 53,
       "has_body": false,
       "kind": "Use",
       "path": "{use#23}",
@@ -26838,7 +26507,7 @@
       "selected": false
     },
     {
-      "def_id": 61,
+      "def_id": 54,
       "has_body": false,
       "kind": "Use",
       "path": "{use#24}",
@@ -26846,7 +26515,7 @@
       "selected": false
     },
     {
-      "def_id": 62,
+      "def_id": 55,
       "has_body": false,
       "kind": "Use",
       "path": "{use#25}",
@@ -26854,7 +26523,7 @@
       "selected": false
     },
     {
-      "def_id": 63,
+      "def_id": 56,
       "has_body": false,
       "kind": "Use",
       "path": "{use#26}",
@@ -26862,7 +26531,7 @@
       "selected": false
     },
     {
-      "def_id": 64,
+      "def_id": 57,
       "has_body": false,
       "kind": "Use",
       "path": "{use#27}",
@@ -26870,66 +26539,10 @@
       "selected": false
     },
     {
-      "def_id": 65,
+      "def_id": 58,
       "has_body": false,
       "kind": "Use",
       "path": "{use#28}",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 66,
-      "has_body": false,
-      "kind": "Use",
-      "path": "{use#29}",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 67,
-      "has_body": false,
-      "kind": "Use",
-      "path": "{use#30}",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 68,
-      "has_body": false,
-      "kind": "Use",
-      "path": "{use#31}",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 69,
-      "has_body": false,
-      "kind": "Use",
-      "path": "{use#32}",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 70,
-      "has_body": false,
-      "kind": "Use",
-      "path": "{use#33}",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 71,
-      "has_body": false,
-      "kind": "Use",
-      "path": "{use#34}",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 72,
-      "has_body": false,
-      "kind": "Use",
-      "path": "{use#35}",
       "required": false,
       "selected": false
     }
@@ -26945,7 +26558,6 @@
       "src/auth.rs",
       "src/budget.rs",
       "src/lib.rs",
-      "src/rdma.rs",
       "src/schedule.rs",
       "src/tenancy.rs"
     ],
@@ -26984,151 +26596,126 @@
       "source": "cartridge"
     }
   ],
-  "request_sha256": "24a2e3f370da7b012aee7cd9b2a33e3cdc16d999590caac3c1a12d1b5a814f25",
+  "request_sha256": "df89b3a22cac75863d6f8814e99830cf771758088dee26cdbd914da3f9b93075",
   "schema_version": 3,
   "scope": {
     "kind": "crate"
   },
   "selected": [
     {
-      "body_index": 22,
+      "body_index": 18,
       "def_id": 4,
       "path": "tenancy::page_id_make"
     },
     {
-      "body_index": 23,
+      "body_index": 19,
       "def_id": 5,
       "path": "tenancy::page_id_owner"
     },
     {
-      "body_index": 21,
+      "body_index": 17,
       "def_id": 6,
       "path": "tenancy::page_access_allowed"
     },
     {
-      "body_index": 24,
+      "body_index": 14,
       "def_id": 7,
-      "path": "tenancy::prefix_match_allowed"
-    },
-    {
-      "body_index": 18,
-      "def_id": 8,
       "path": "tenancy::armor_decision"
     },
     {
-      "body_index": 25,
-      "def_id": 9,
+      "body_index": 20,
+      "def_id": 8,
       "path": "tenancy::purge_fence_blocks"
     },
     {
-      "body_index": 26,
-      "def_id": 10,
+      "body_index": 21,
+      "def_id": 9,
       "path": "tenancy::purge_reclaim_complete"
     },
     {
-      "body_index": 20,
-      "def_id": 11,
+      "body_index": 16,
+      "def_id": 10,
       "path": "tenancy::cache_entry_admit"
     },
     {
-      "body_index": 19,
-      "def_id": 12,
+      "body_index": 15,
+      "def_id": 11,
       "path": "tenancy::armor_final_decision"
     },
     {
       "body_index": 1,
-      "def_id": 14,
+      "def_id": 13,
       "path": "auth::key_admit"
     },
     {
       "body_index": 0,
-      "def_id": 15,
+      "def_id": 14,
       "path": "auth::dispatch_gate"
     },
     {
       "body_index": 3,
-      "def_id": 19,
+      "def_id": 18,
       "path": "budget::budget_try_reserve"
     },
     {
       "body_index": 2,
-      "def_id": 20,
+      "def_id": 19,
       "path": "budget::budget_release"
     },
     {
       "body_index": 7,
-      "def_id": 21,
+      "def_id": 20,
       "path": "budget::kv_quota_admit"
     },
     {
       "body_index": 6,
-      "def_id": 22,
+      "def_id": 21,
       "path": "budget::kv_evict_allowed"
     },
     {
       "body_index": 10,
-      "def_id": 23,
+      "def_id": 22,
       "path": "budget::seq_try_admit"
     },
     {
       "body_index": 4,
-      "def_id": 24,
+      "def_id": 23,
       "path": "budget::choose_prefill_chunk"
     },
     {
       "body_index": 9,
-      "def_id": 25,
+      "def_id": 24,
       "path": "budget::prefill_reserve_floor"
     },
     {
       "body_index": 8,
-      "def_id": 26,
+      "def_id": 25,
       "path": "budget::prefill_chunk_budget"
     },
     {
       "body_index": 5,
-      "def_id": 27,
+      "def_id": 26,
       "path": "budget::fairness_lead_allow"
     },
     {
       "body_index": 13,
-      "def_id": 30,
-      "path": "rdma::rdma_slot_allowed"
-    },
-    {
-      "body_index": 12,
-      "def_id": 31,
-      "path": "rdma::rdma_seq_advance"
-    },
-    {
-      "body_index": 14,
-      "def_id": 32,
-      "path": "rdma::rdma_tag_allowed"
-    },
-    {
-      "body_index": 11,
-      "def_id": 33,
-      "path": "rdma::rdma_credit_allowed"
-    },
-    {
-      "body_index": 17,
-      "def_id": 35,
+      "def_id": 28,
       "path": "schedule::spec_valid_rows"
     },
     {
-      "body_index": 15,
-      "def_id": 36,
+      "body_index": 11,
+      "def_id": 29,
       "path": "schedule::journal_restore_count"
     },
     {
-      "body_index": 16,
-      "def_id": 37,
+      "body_index": 12,
+      "def_id": 30,
       "path": "schedule::spec_page_rollback_first"
     }
   ],
   "shards": {
     "cyclic_sccs": 0,
-    "id_tree_sha256": "68fe69f6c57f74d16525c82cea018a996eb80608cf969d3bdad32258dbbd1ad0",
+    "id_tree_sha256": "39b55898a71c8de24d4d9a50f470bbe5fcbfc367d2732fa6a3c25c5c32f62195",
     "is_lean_module": true,
     "schema_version": 1,
     "scope": "crate",
@@ -27173,29 +26760,30 @@
         "shard_idx": 0
       },
       {
-        "ast_nodes": 2413,
+        "ast_nodes": 2136,
         "callee_shards": [],
         "capture_module": "Captured.Shard_001",
-        "capture_sha256": "c11b5f8ea97d8e22c73cf9114e4fcceef4854276b940ad2c412986fa668712a0",
+        "capture_sha256": "21f8bc9e5e7834806d51eb32bae39afc9ca97167e56260d6436b2a9a51c0ffa2",
         "global_def_id_range": [
           10,
-          20
+          21
         ],
         "has_cycle": false,
         "identities": [
           "rust-path-v1::budget::seq_try_admit",
-          "rust-path-v1::rdma::rdma_credit_allowed",
-          "rust-path-v1::rdma::rdma_seq_advance",
-          "rust-path-v1::rdma::rdma_slot_allowed",
-          "rust-path-v1::rdma::rdma_tag_allowed",
           "rust-path-v1::schedule::journal_restore_count",
           "rust-path-v1::schedule::spec_page_rollback_first",
           "rust-path-v1::schedule::spec_valid_rows",
           "rust-path-v1::tenancy::armor_decision",
           "rust-path-v1::tenancy::armor_final_decision",
-          "rust-path-v1::tenancy::cache_entry_admit"
+          "rust-path-v1::tenancy::cache_entry_admit",
+          "rust-path-v1::tenancy::page_access_allowed",
+          "rust-path-v1::tenancy::page_id_make",
+          "rust-path-v1::tenancy::page_id_owner",
+          "rust-path-v1::tenancy::purge_fence_blocks",
+          "rust-path-v1::tenancy::purge_reclaim_complete"
         ],
-        "num_bodies": 11,
+        "num_bodies": 12,
         "oversized_scc": false,
         "proof_module": "Proof.Shard_001",
         "scc_ids": [
@@ -27209,45 +26797,15 @@
           17,
           18,
           19,
-          20
+          20,
+          21
         ],
         "shard_idx": 1
-      },
-      {
-        "ast_nodes": 861,
-        "callee_shards": [],
-        "capture_module": "Captured.Shard_002",
-        "capture_sha256": "51d0c3a8f5dac3757b69d289b5a067aea0745fb504102f132017802d4d689dad",
-        "global_def_id_range": [
-          21,
-          26
-        ],
-        "has_cycle": false,
-        "identities": [
-          "rust-path-v1::tenancy::page_access_allowed",
-          "rust-path-v1::tenancy::page_id_make",
-          "rust-path-v1::tenancy::page_id_owner",
-          "rust-path-v1::tenancy::prefix_match_allowed",
-          "rust-path-v1::tenancy::purge_fence_blocks",
-          "rust-path-v1::tenancy::purge_reclaim_complete"
-        ],
-        "num_bodies": 6,
-        "oversized_scc": false,
-        "proof_module": "Proof.Shard_002",
-        "scc_ids": [
-          21,
-          22,
-          23,
-          24,
-          25,
-          26
-        ],
-        "shard_idx": 2
       }
     ],
-    "total_bodies": 27,
-    "total_sccs": 27,
-    "total_shards": 3
+    "total_bodies": 22,
+    "total_sccs": 22,
+    "total_shards": 2
   },
   "sources": [
     {
@@ -27260,11 +26818,7 @@
     },
     {
       "relative_path": "src/lib.rs",
-      "sha256": "971824d24c9cc12f3c0ec229e745db53dd2a915cfdbb0fc6704b8f2ccd63f44c"
-    },
-    {
-      "relative_path": "src/rdma.rs",
-      "sha256": "72fc19f81b2566f86ff7f1b3944c3dc1aa2468f1a599dfde4785b8e1641e99c3"
+      "sha256": "94363ccc789b469c06a40ca8a323daa84ac171b55caa01b36f5a6c224094f574"
     },
     {
       "relative_path": "src/schedule.rs",
@@ -27272,18 +26826,18 @@
     },
     {
       "relative_path": "src/tenancy.rs",
-      "sha256": "ec67e77ec94704aa8193148f1b3e09770a87e09ae18f374528f05febd8a014cb"
+      "sha256": "04559edda0fdde35902a168fd23119430db0e465236a00e5b6e417248a75424d"
     }
   ],
   "spec_warnings": [],
-  "specification_manifest_sha256": "24577e1b4e9b06bdc990e835cb81b39ef95582c7979c3f82edd64debcf6020c7",
+  "specification_manifest_sha256": "12e9440a47f66e25c98f2070775850d9d5c21809a1eb8f7d7dc26ce9bb2bcea8",
   "specification_manifest_version": 2,
   "status": "crate_verified",
   "taint_reasons": [],
   "timing_ms": {
     "capture": 203,
-    "proof_and_audit": 54041,
-    "total": 54271
+    "proof_and_audit": 45233,
+    "total": 45463
   },
   "toolchain_identity": {
     "sha256_locked": [

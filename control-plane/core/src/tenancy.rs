@@ -43,22 +43,6 @@ pub fn page_access_allowed(
         & (((page_id >> 32) as u32) == requester)
 }
 
-/// Decide whether a cached prefix entry may be matched for `requester`.
-///
-/// Same ownership/model/liveness contract as [`page_access_allowed`], without a
-/// page ID (used while walking the per-user prefix tree).
-#[inline]
-pub fn prefix_match_allowed(
-    requester: u32,
-    stored_owner: u32,
-    stored_model: u64,
-    request_model: u64,
-    token_hash_equal: bool,
-    page_live: bool,
-) -> bool {
-    page_live & token_hash_equal & (stored_owner == requester) & (stored_model == request_model)
-}
-
 /// Decide whether Tool Armor runs for a request.
 ///
 /// Returns `0` to deny a cross-user request (the key and request must agree),

@@ -24,8 +24,6 @@ pub mod tenancy;
 pub mod auth;
 /// Memory budget and batch admission guards.
 pub mod budget;
-/// RDMA control-ring receive guards.
-pub mod rdma;
 pub mod schedule;
 pub use schedule::{journal_restore_count, spec_page_rollback_first, spec_valid_rows};
 
@@ -35,10 +33,7 @@ pub use budget::{
     fairness_lead_allow, kv_evict_allowed, kv_quota_admit, prefill_chunk_budget,
     prefill_reserve_floor, seq_try_admit,
 };
-pub use rdma::{
-    RDMA_REJECT_U64, rdma_credit_allowed, rdma_seq_advance, rdma_slot_allowed, rdma_tag_allowed,
-};
 pub use tenancy::{
     armor_decision, armor_final_decision, cache_entry_admit, page_access_allowed, page_id_make,
-    page_id_owner, prefix_match_allowed, purge_fence_blocks, purge_reclaim_complete,
+    page_id_owner, purge_fence_blocks, purge_reclaim_complete,
 };

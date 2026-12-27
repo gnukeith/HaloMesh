@@ -77,17 +77,6 @@ noncomputable def pageAccessPost (q : Query) (out : Out) : Prop :=
     | _, _, _, _, _, _, _, _ => False
   | _ => False
 
-noncomputable def prefixMatchPost (q : Query) (out : Out) : Prop :=
-  match q.args with
-  | [requester, storedOwner, storedModel, requestModel, tokenHashEqual, live] =>
-    match valU32 requester, valU32 storedOwner, valU64 storedModel,
-          valU64 requestModel, valBool tokenHashEqual, valBool live,
-          outBool out with
-    | some req, some so, some sm, some rm, some he, some lv, some r =>
-      r = true ↔ lv = true ∧ he = true ∧ so = req ∧ sm = rm
-    | _, _, _, _, _, _, _ => False
-  | _ => False
-
 noncomputable def armorDecisionPost (q : Query) (out : Out) : Prop :=
   match q.args with
   | [keyUser, requestUser, armorDefault, optOut] =>
@@ -176,53 +165,6 @@ noncomputable def choosePrefillChunkPost (q : Query) (out : Out) : Prop :=
     | _, _, _, _, _ => False
   | _ => False
 
-noncomputable def rdmaSlotPost (q : Query) (out : Out) : Prop :=
-  match q.args with
-  | [slot, slotCount] =>
-    match valU32 slot, valU32 slotCount, outBool out with
-    | some s, some n, some r =>
-      (r = true ↔ n ≠ 0 ∧ s < n) ∧ (r = true → s < n)
-    | _, _, _ => False
-  | _ => False
-
-noncomputable def rdmaSeqAdvancePost (q : Query) (out : Out) : Prop :=
-  match q.args with
-  | [expected, wireSeq, inFlight] =>
-    match valU64 expected, valU64 wireSeq, valBool inFlight, outU64 out with
-    | some e, some w, some fl, some r =>
-      let ok := fl = true ∧ w = e ∧ e < REJECT_U64 - 1
-      (ok → r = e + 1 ∧ r ≠ REJECT_U64 ∧ r > e) ∧
-        (¬ ok → r = REJECT_U64) ∧
-        (fl = false → r = REJECT_U64)
-    | _, _, _, _ => False
-  | _ => False
-
-noncomputable def rdmaTagPost (q : Query) (out : Out) : Prop :=
-  match q.args with
-  | [epoch, wireEpoch, expected, wireSeq, slot, slotCount, inFlight] =>
-    match valU32 epoch, valU32 wireEpoch, valU64 expected, valU64 wireSeq,
-          valU32 slot, valU32 slotCount, valBool inFlight, outBool out with
-    | some e, some we, some ex, some ws, some s, some n, some fl, some r =>
-      let ok := e ≠ 0 ∧ e = we ∧ n ≠ 0 ∧ Nat.land n (n - 1) = 0 ∧
-        s < n ∧ s = Nat.land ws (n - 1) ∧ ex < REJECT_U64 - 1 ∧ fl = true ∧ ws = ex
-      (r = true ↔ ok) ∧
-        (r = true → s < n ∧ e = we ∧ ws = ex ∧ s = Nat.land ws (n - 1))
-    | _, _, _, _, _, _, _, _ => False
-  | _ => False
-
-noncomputable def rdmaCreditPost (q : Query) (out : Out) : Prop :=
-  match q.args with
-  | [lastConsumed, nextSeq, inFlight, seq, chunk, byteLen, slot, slotCount] =>
-    match valU64 lastConsumed, valU64 nextSeq, valBool inFlight, valU64 seq,
-          valU32 chunk, valU32 byteLen, valU32 slot, valU32 slotCount, outBool out with
-    | some lc, some nx, some fl, some sq, some ch, some bl, some s, some n, some r =>
-      let ok := ch = 0 ∧ bl = 8 ∧ n ≠ 0 ∧ s < n ∧ lc < REJECT_U64 - 1 ∧
-        fl = true ∧ sq = lc + 1 ∧ sq ≤ nx
-      (r = true ↔ ok) ∧
-        (r = true → sq = lc + 1 ∧ sq ≤ nx ∧ s < n ∧ fl = true)
-    | _, _, _, _, _, _, _, _, _ => False
-  | _ => False
-
 noncomputable def kvQuotaAdmitPost (q : Query) (out : Out) : Prop :=
   match q.args with
   | [userUsed, userQuota, globalUsed, globalLimit, delta] =>
@@ -246,105 +188,6 @@ noncomputable def kvEvictAllowedPost (q : Query) (out : Out) : Prop :=
     | _, _, _, _ => False
   | _ => False
 
-/-! ## Behaviour preconditions (argument well-formedness is explicit) -/
-
-noncomputable def args2U32 (q : Query) : Prop :=
-  match q.args with
-  | [a, b] => (valU32 a).isSome ∧ (valU32 b).isSome
-  | _ => False
-
-noncomputable def args1U64 (q : Query) : Prop :=
-  match q.args with
-  | [a] => (valU64 a).isSome
-  | _ => False
-
-noncomputable def argsU32U64U32U64U64BB (q : Query) : Prop :=
-  match q.args with
-  | [a, b, c, d, e, f, g] =>
-    (valU32 a).isSome ∧ (valU64 b).isSome ∧ (valU32 c).isSome ∧
-      (valU64 d).isSome ∧ (valU64 e).isSome ∧ (valBool f).isSome ∧
-      (valBool g).isSome
-  | _ => False
-
-noncomputable def argsU32U32U64U64BB (q : Query) : Prop :=
-  match q.args with
-  | [a, b, c, d, e, f] =>
-    (valU32 a).isSome ∧ (valU32 b).isSome ∧ (valU64 c).isSome ∧
-      (valU64 d).isSome ∧ (valBool e).isSome ∧ (valBool f).isSome
-  | _ => False
-
-noncomputable def argsU32U32BB (q : Query) : Prop :=
-  match q.args with
-  | [a, b, c, d] =>
-    (valU32 a).isSome ∧ (valU32 b).isSome ∧ (valBool c).isSome ∧
-      (valBool d).isSome
-  | _ => False
-
-noncomputable def args2Bool (q : Query) : Prop :=
-  match q.args with
-  | [a, b] => (valBool a).isSome ∧ (valBool b).isSome
-  | _ => False
-
-noncomputable def args7U64U64U64U64U64U64U32 (q : Query) : Prop :=
-  match q.args with
-  | [a, b, c, d, e, f, g] =>
-    (valU64 a).isSome ∧ (valU64 b).isSome ∧ (valU64 c).isSome ∧
-      (valU64 d).isSome ∧ (valU64 e).isSome ∧ (valU64 f).isSome ∧
-      (valU32 g).isSome
-  | _ => False
-
-noncomputable def args3U64U64U64U32 (q : Query) : Prop :=
-  match q.args with
-  | [a, b, c, d] =>
-    (valU64 a).isSome ∧ (valU64 b).isSome ∧ (valU64 c).isSome ∧
-      (valU32 d).isSome
-  | _ => False
-
-noncomputable def args3U32 (q : Query) : Prop :=
-  match q.args with
-  | [a, b, c] => (valU32 a).isSome ∧ (valU32 b).isSome ∧ (valU32 c).isSome
-  | _ => False
-
-noncomputable def args4U32 (q : Query) : Prop :=
-  match q.args with
-  | [a, b, c, d] =>
-    (valU32 a).isSome ∧ (valU32 b).isSome ∧ (valU32 c).isSome ∧
-      (valU32 d).isSome
-  | _ => False
-
-noncomputable def args2U64B (q : Query) : Prop :=
-  match q.args with
-  | [a, b, c] => (valU64 a).isSome ∧ (valU64 b).isSome ∧ (valBool c).isSome
-  | _ => False
-
-noncomputable def args7Tag (q : Query) : Prop :=
-  match q.args with
-  | [a, b, c, d, e, f, g] =>
-    (valU32 a).isSome ∧ (valU32 b).isSome ∧ (valU64 c).isSome ∧
-      (valU64 d).isSome ∧ (valU32 e).isSome ∧ (valU32 f).isSome ∧
-      (valBool g).isSome
-  | _ => False
-
-noncomputable def args8Credit (q : Query) : Prop :=
-  match q.args with
-  | [a, b, c, d, e, f, g, h] =>
-    (valU64 a).isSome ∧ (valU64 b).isSome ∧ (valBool c).isSome ∧
-      (valU64 d).isSome ∧ (valU32 e).isSome ∧ (valU32 f).isSome ∧
-      (valU32 g).isSome ∧ (valU32 h).isSome
-  | _ => False
-
-noncomputable def args5U64 (q : Query) : Prop :=
-  match q.args with
-  | [a, b, c, d, e] =>
-    (valU64 a).isSome ∧ (valU64 b).isSome ∧ (valU64 c).isSome ∧
-      (valU64 d).isSome ∧ (valU64 e).isSome
-  | _ => False
-
-noncomputable def args3Bool (q : Query) : Prop :=
-  match q.args with
-  | [a, b, c] => (valBool a).isSome ∧ (valBool b).isSome ∧ (valBool c).isSome
-  | _ => False
-
 /-! ## Contracts -/
 
 def tyU32 : MirTy := .int .i32 false
@@ -359,161 +202,78 @@ def mkContract (pre : Query → Prop) (post : Query → Out → Prop) : FnContra
   effects := EffectMask.totalNormal
 }
 
-def pageIdMakeContract : FnContract :=
-  mkContract args2U32 pageIdMakePost
-
-def pageIdOwnerContract : FnContract :=
-  mkContract args1U64 pageIdOwnerPost
-
-def pageAccessContract : FnContract :=
-  mkContract argsU32U64U32U64U64BB pageAccessPost
-
-def prefixMatchContract : FnContract :=
-  mkContract argsU32U32U64U64BB prefixMatchPost
-
-def armorDecisionContract : FnContract :=
-  mkContract argsU32U32BB armorDecisionPost
-
-def keyAdmitContract : FnContract :=
-  mkContract args2Bool keyAdmitPost
-
-def dispatchGateContract : FnContract :=
-  mkContract argsU32U32BB dispatchGatePost
-
-def budgetTryReserveContract : FnContract :=
-  mkContract args7U64U64U64U64U64U64U32 budgetTryReservePost
-
-def budgetReleaseContract : FnContract :=
-  mkContract args3U64U64U64U32 budgetReleasePost
-
-def seqTryAdmitContract : FnContract :=
-  mkContract args3U32 seqTryAdmitPost
-
-def choosePrefillChunkContract : FnContract :=
-  mkContract args4U32 choosePrefillChunkPost
-
-def rdmaSlotContract : FnContract :=
-  mkContract args2U32 rdmaSlotPost
-
-def rdmaSeqAdvanceContract : FnContract :=
-  mkContract args2U64B rdmaSeqAdvancePost
-
-def rdmaTagContract : FnContract :=
-  mkContract args7Tag rdmaTagPost
-
-def rdmaCreditContract : FnContract :=
-  mkContract args8Credit rdmaCreditPost
-
-def kvQuotaAdmitContract : FnContract :=
-  mkContract args5U64 kvQuotaAdmitPost
-
-def kvEvictAllowedContract : FnContract :=
-  mkContract args3Bool kvEvictAllowedPost
-
 noncomputable def entryPageIdMake : ContractEntry :=
   { identity := "rust-path-v1::tenancy::page_id_make"
-    contract := pageIdMakeContract
+    contract := mkContract (fun _ => True) pageIdMakePost
     signature := some { isUnsafe := false, params := [tyU32, tyU32], ret := tyU64 }
     requireInhabited := true }
 noncomputable def entryPageIdOwner : ContractEntry :=
   { identity := "rust-path-v1::tenancy::page_id_owner"
-    contract := pageIdOwnerContract
+    contract := mkContract (fun _ => True) pageIdOwnerPost
     signature := some { isUnsafe := false, params := [tyU64], ret := tyU32 }
     requireInhabited := true }
 noncomputable def entryPageAccess : ContractEntry :=
   { identity := "rust-path-v1::tenancy::page_access_allowed"
-    contract := pageAccessContract
+    contract := mkContract (fun _ => True) pageAccessPost
     signature := some { isUnsafe := false
                         params := [tyU32, tyU64, tyU32, tyU64, tyU64, tyBool, tyBool]
                         ret := tyBool }
     requireInhabited := true }
-noncomputable def entryPrefixMatch : ContractEntry :=
-  { identity := "rust-path-v1::tenancy::prefix_match_allowed"
-    contract := prefixMatchContract
-    signature := some { isUnsafe := false
-                        params := [tyU32, tyU32, tyU64, tyU64, tyBool, tyBool]
-                        ret := tyBool }
-    requireInhabited := true }
 noncomputable def entryArmorDecision : ContractEntry :=
   { identity := "rust-path-v1::tenancy::armor_decision"
-    contract := armorDecisionContract
+    contract := mkContract (fun _ => True) armorDecisionPost
     signature := some { isUnsafe := false
                         params := [tyU32, tyU32, tyBool, tyBool]
                         ret := tyU32 }
     requireInhabited := true }
 noncomputable def entryKeyAdmit : ContractEntry :=
   { identity := "rust-path-v1::auth::key_admit"
-    contract := keyAdmitContract
+    contract := mkContract (fun _ => True) keyAdmitPost
     signature := some { isUnsafe := false, params := [tyBool, tyBool], ret := tyBool }
     requireInhabited := true }
 noncomputable def entryDispatchGate : ContractEntry :=
   { identity := "rust-path-v1::auth::dispatch_gate"
-    contract := dispatchGateContract
+    contract := mkContract (fun _ => True) dispatchGatePost
     signature := some { isUnsafe := false
                         params := [tyU32, tyU32, tyBool, tyBool]
                         ret := tyBool }
     requireInhabited := true }
 noncomputable def entryBudgetTryReserve : ContractEntry :=
   { identity := "rust-path-v1::budget::budget_try_reserve"
-    contract := budgetTryReserveContract
+    contract := mkContract (fun _ => True) budgetTryReservePost
     signature := some { isUnsafe := false
                         params := [tyU64, tyU64, tyU64, tyU64, tyU64, tyU64, tyU32]
                         ret := tyU64 }
     requireInhabited := true }
 noncomputable def entryBudgetRelease : ContractEntry :=
   { identity := "rust-path-v1::budget::budget_release"
-    contract := budgetReleaseContract
+    contract := mkContract (fun _ => True) budgetReleasePost
     signature := some { isUnsafe := false
                         params := [tyU64, tyU64, tyU64, tyU32]
                         ret := tyU64 }
     requireInhabited := true }
 noncomputable def entrySeqTryAdmit : ContractEntry :=
   { identity := "rust-path-v1::budget::seq_try_admit"
-    contract := seqTryAdmitContract
+    contract := mkContract (fun _ => True) seqTryAdmitPost
     signature := some { isUnsafe := false, params := [tyU32, tyU32, tyU32], ret := tyU32 }
     requireInhabited := true }
 noncomputable def entryChoosePrefillChunk : ContractEntry :=
   { identity := "rust-path-v1::budget::choose_prefill_chunk"
-    contract := choosePrefillChunkContract
+    contract := mkContract (fun _ => True) choosePrefillChunkPost
     signature := some { isUnsafe := false
                         params := [tyU32, tyU32, tyU32, tyU32]
                         ret := tyU32 }
     requireInhabited := true }
-noncomputable def entryRdmaSlot : ContractEntry :=
-  { identity := "rust-path-v1::rdma::rdma_slot_allowed"
-    contract := rdmaSlotContract
-    signature := some { isUnsafe := false, params := [tyU32, tyU32], ret := tyBool }
-    requireInhabited := true }
-noncomputable def entryRdmaSeqAdvance : ContractEntry :=
-  { identity := "rust-path-v1::rdma::rdma_seq_advance"
-    contract := rdmaSeqAdvanceContract
-    signature := some { isUnsafe := false
-                        params := [tyU64, tyU64, tyBool], ret := tyU64 }
-    requireInhabited := true }
-noncomputable def entryRdmaTag : ContractEntry :=
-  { identity := "rust-path-v1::rdma::rdma_tag_allowed"
-    contract := rdmaTagContract
-    signature := some { isUnsafe := false
-                        params := [tyU32, tyU32, tyU64, tyU64, tyU32, tyU32, tyBool]
-                        ret := tyBool }
-    requireInhabited := true }
-noncomputable def entryRdmaCredit : ContractEntry :=
-  { identity := "rust-path-v1::rdma::rdma_credit_allowed"
-    contract := rdmaCreditContract
-    signature := some { isUnsafe := false
-                        params := [tyU64, tyU64, tyBool, tyU64, tyU32, tyU32, tyU32, tyU32]
-                        ret := tyBool }
-    requireInhabited := true }
 noncomputable def entryKvQuotaAdmit : ContractEntry :=
   { identity := "rust-path-v1::budget::kv_quota_admit"
-    contract := kvQuotaAdmitContract
+    contract := mkContract (fun _ => True) kvQuotaAdmitPost
     signature := some { isUnsafe := false
                         params := [tyU64, tyU64, tyU64, tyU64, tyU64]
                         ret := tyBool }
     requireInhabited := true }
 noncomputable def entryKvEvictAllowed : ContractEntry :=
   { identity := "rust-path-v1::budget::kv_evict_allowed"
-    contract := kvEvictAllowedContract
+    contract := mkContract (fun _ => True) kvEvictAllowedPost
     signature := some { isUnsafe := false
                         params := [tyBool, tyBool, tyBool], ret := tyBool }
     requireInhabited := true }
@@ -713,7 +473,6 @@ noncomputable def entries : List ContractEntry := [
   entryPageIdMake,
   entryPageIdOwner,
   entryPageAccess,
-  entryPrefixMatch,
   entryArmorDecision,
   entryKeyAdmit,
   entryDispatchGate,
@@ -721,10 +480,6 @@ noncomputable def entries : List ContractEntry := [
   entryBudgetRelease,
   entrySeqTryAdmit,
   entryChoosePrefillChunk,
-  entryRdmaSlot,
-  entryRdmaSeqAdvance,
-  entryRdmaTag,
-  entryRdmaCredit,
   entryKvQuotaAdmit,
   entryKvEvictAllowed,
   entryPurgeFenceBlocks,
