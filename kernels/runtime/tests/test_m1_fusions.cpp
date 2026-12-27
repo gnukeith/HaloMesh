@@ -53,7 +53,6 @@ int g_failures = 0;
     } while (0)
 
 inline uint32_t f32_bits(float x) { return std::bit_cast<uint32_t>(x); }
-inline float f32_from_bits(uint32_t u) { return std::bit_cast<float>(u); }
 
 inline uint32_t lcg(uint32_t &s) {
     s = s * 1664525u + 1013904223u;
@@ -154,17 +153,19 @@ struct HcResult {
 
 void run_sinkhorn_16lane(const std::array<float, 24> &mix, const std::array<float, 3> &scale,
                          const std::array<float, 24> &base, std::array<float, 24> &out,
-                         bool &rejected) {
+                         bool &rejected, bool use_fma = true) {
     constexpr float eps = 1.e-6f;
     for (unsigned lane = 0; lane < 8u; ++lane) {
-        float z = mix[lane] * scale[lane / 4u] + base[lane];
+        float z = use_fma ? std::fmaf(mix[lane], scale[lane / 4u], base[lane])
+                          : (mix[lane] * scale[lane / 4u] + base[lane]);
         if (!std::isfinite(z)) rejected = true;
         float p = 1.f / (1.f + std::exp(-z));
         out[lane] = lane < 4u ? p + eps : 2.f * p;
     }
     std::array<float, 16> a{};
     for (unsigned lane = 0; lane < 16u; ++lane) {
-        a[lane] = mix[8u + lane] * scale[2] + base[8u + lane];
+        a[lane] = use_fma ? std::fmaf(mix[8u + lane], scale[2], base[8u + lane])
+                          : (mix[8u + lane] * scale[2] + base[8u + lane]);
         if (!std::isfinite(a[lane])) rejected = true;
     }
     // maximum<4> within each 4-lane row
@@ -248,7 +249,7 @@ HcResult sim_hc_unfused(const std::vector<uint16_t> &x, const std::vector<float>
 HcResult sim_hc_8blk(const std::vector<uint16_t> &x, const std::vector<float> &fn,
                      const std::array<float, 3> &scale, const std::array<float, 24> &base,
                      const std::array<unsigned, 8> &arrival_order, uint32_t &counter,
-                     bool naive_32lane_bug = false) {
+                     bool naive_32lane_bug = false, bool sinkhorn_fma = true) {
     constexpr unsigned chunks = kHcDim / 8;
     constexpr unsigned split_chunks = chunks / 8;
     std::array<float, 8 * 32> partial{};
@@ -325,7 +326,7 @@ HcResult sim_hc_8blk(const std::vector<uint16_t> &x, const std::vector<float> &f
             }
             float inv = host_rsqrt(totals[24] / float(kHcDim) + 1e-20f);
             for (unsigned m = 0; m < 24u; ++m) res.mix[m] = totals[m] * inv;
-            run_sinkhorn_16lane(res.mix, scale, base, res.sinkhorn, res.rejected);
+            run_sinkhorn_16lane(res.mix, scale, base, res.sinkhorn, res.rejected, sinkhorn_fma);
         }
     }
     return res;
@@ -365,6 +366,58 @@ struct GateRouteQuantResult {
     bool rejected = false;
 };
 
+// Independent first-principles E4M3FN + UE8M0 + binary16 byte oracle for moe_groups.
+// Avoids hm::activation_scale / hm::inverse_activation_scale / hm::round_e4m3 so
+// quantization and layout bugs cannot cancel out against sim_quant_group_host.
+void independent_quant_group_oracle(const uint16_t *x32, uint8_t *dst68, bool &rejected) {
+    std::array<float, 32> v{};
+    float peak = 1.e-4f;
+    for (unsigned i = 0; i < 32u; ++i) {
+        uint32_t bits = uint32_t(x32[i]) << 16;
+        v[i] = std::bit_cast<float>(bits);
+        if (!std::isfinite(v[i])) rejected = true;
+        float av = std::fabs(v[i]);
+        if (av > peak) peak = av;
+    }
+    int pe = 0;
+    (void)std::frexp(peak, &pe);
+    int e = pe - 9;
+    while (448.f * std::ldexp(1.f, e) < peak) ++e;
+    const float s = std::ldexp(1.f, e);
+    auto quant_e4m3fn = [](float y) -> float {
+        const bool neg = std::signbit(y);
+        const float mag = std::fabs(y);
+        if (mag == 0.f) return neg ? -0.f : 0.f;
+        float q = 0.f;
+        if (mag < 0x1p-6f) {
+            q = std::nearbyint(mag * 512.f) / 512.f;
+        } else {
+            const int exp = std::ilogb(mag);
+            q = std::ldexp(std::nearbyint(std::ldexp(mag, 3 - exp)), exp - 3);
+        }
+        return neg ? -q : q;
+    };
+    for (unsigned i = 0; i < 32u; i += 2u) {
+        uint16_t ha = f32_to_fp16_bits(quant_e4m3fn(v[i] / s));
+        uint16_t hb = f32_to_fp16_bits(quant_e4m3fn(v[i + 1u] / s));
+        std::memcpy(dst68 + i * 2u, &ha, 2u);
+        std::memcpy(dst68 + i * 2u + 2u, &hb, 2u);
+    }
+    std::memcpy(dst68 + 64u, &s, 4u);
+}
+
+inline float host_softplus_fma(float z) {
+    if (z > 20.f) return z;
+    float e = std::exp(z), t = 1.f + e;
+    return std::fmaf(std::log2(t), 0x1.62e43p-1f, (e - (t - 1.f)) / t);
+}
+
+inline float host_softplus_unfused(float z) {
+    if (z > 20.f) return z;
+    float e = std::exp(z), t = 1.f + e;
+    return std::log2(t) * 0x1.62e43p-1f + (e - (t - 1.f)) / t;
+}
+
 void sim_quant_group_host(const uint16_t *x32, uint8_t *dst68, bool &rejected) {
     std::array<float, 32> v{}, av{};
     for (unsigned lane = 0; lane < 32u; ++lane) {
@@ -386,7 +439,8 @@ void sim_quant_group_host(const uint16_t *x32, uint8_t *dst68, bool &rejected) {
 
 void sim_route_row_host(const std::vector<float> &logits, const std::vector<float> &bias,
                         unsigned experts, bool rounded, std::array<uint32_t, 6> &ids,
-                        std::array<float, 6> &routes, bool &rejected) {
+                        std::array<float, 6> &routes, bool &rejected,
+                        bool use_softplus_fma = true) {
     std::array<float, 512> raw{};
     std::array<std::array<float, 16>, 32> score{};
     for (unsigned lane = 0; lane < 32u; ++lane) {
@@ -399,7 +453,8 @@ void sim_route_row_host(const std::vector<float> &logits, const std::vector<floa
                     rejected = true;
                     z = b = 0.f;
                 }
-                float v = std::sqrt(hm::softplus(z));
+                float sp = use_softplus_fma ? host_softplus_fma(z) : host_softplus_unfused(z);
+                float v = std::sqrt(sp);
                 raw[e] = v;
                 score[lane][i] = v + b;
             }
@@ -474,9 +529,10 @@ GateRouteQuantResult sim_gate_unfused(const std::vector<uint16_t> &x,
         res.logits[col] = sum;
     }
     for (unsigned g = 0; g < k / 32u; ++g)
-        sim_quant_group_host(x.data() + size_t(g) * 32u,
-                             res.moe_groups.data() + size_t(g) * HM_GROUP_BYTES, res.rejected);
-    sim_route_row_host(res.logits, bias, experts, rounded, res.ids, res.routes, res.rejected);
+        independent_quant_group_oracle(x.data() + size_t(g) * 32u,
+                                       res.moe_groups.data() + size_t(g) * HM_GROUP_BYTES,
+                                       res.rejected);
+    sim_route_row_host(res.logits, bias, experts, rounded, res.ids, res.routes, res.rejected, true);
     return res;
 }
 
@@ -487,7 +543,8 @@ GateRouteQuantResult sim_gate_fused(const std::vector<uint16_t> &x,
                                     const std::vector<float> &bias,
                                     unsigned experts, unsigned k, bool rounded,
                                     const std::vector<unsigned> &block_order,
-                                    uint32_t &counter, bool omit_shift_bug = false) {
+                                    uint32_t &counter, bool omit_shift_bug = false,
+                                    bool use_softplus_fma = true) {
     GateRouteQuantResult res;
     res.logits.assign(experts, 0.f);
     res.moe_groups.assign((k / 32u) * HM_GROUP_BYTES, 0u);
@@ -543,7 +600,7 @@ GateRouteQuantResult sim_gate_fused(const std::vector<uint16_t> &x,
         if (prev == grid - 1u) {
             counter = 0u;
             sim_route_row_host(res.logits, bias, experts, rounded, res.ids, res.routes,
-                               res.rejected);
+                               res.rejected, use_softplus_fma);
         }
     }
     return res;
@@ -754,8 +811,10 @@ void test_host_launcher_validation() {
                                        false) == HM_ENGINE_E_INVALID);
     }
 
-    // 3. rope_pack_q_index empty-batch no-op, null & alignment checks.
+    // 3. rope_pack_q_index empty-batch no-op, layer bounds, null & alignment checks.
     CHECK(ops::rope_pack_q_index(nullptr, nullptr, nullptr, 0u, 2) == HM_ENGINE_OK);
+    CHECK(ops::rope_pack_q_index(x_buf, u_buf, b_buf, 0u, -1) == HM_ENGINE_E_INVALID);
+    CHECK(ops::rope_pack_q_index(x_buf, u_buf, b_buf, 1u, -1) == HM_ENGINE_E_INVALID);
     CHECK(ops::rope_pack_q_index(nullptr, u_buf, b_buf, 1u, 2) == HM_ENGINE_E_INVALID);
     CHECK(ops::rope_pack_q_index(x_buf, nullptr, b_buf, 1u, 2) == HM_ENGINE_E_INVALID);
     CHECK(ops::rope_pack_q_index(x_buf, u_buf, nullptr, 1u, 2) == HM_ENGINE_E_INVALID);
@@ -848,6 +907,36 @@ void test_hc_proj_sinkhorn_m1_8blk_parity() {
         auto got_bad = sim_hc_8blk(x, fn, scale, base, orders[0], counter);
         CHECK(ref_bad.rejected && got_bad.rejected && counter == 0u);
     }
+
+    // 4. Sinkhorn FMA contraction negative control: explicit fmaf matches ops.hip::sinkhorn
+    //    at 0 ULP, while non-contracted (mv * scale + base) diverges on cancellation inputs.
+    {
+        std::vector<uint16_t> x(kHcDim, 0u);
+        x[0] = hm::bf16(1.f);
+        std::vector<float> fn(size_t(24) * kHcDim, 0.f);
+        // Set mix[0] = (1 + 2^-23) / sqrt(1/20480), i.e., pick fn so mv is non-trivial.
+        for (unsigned m = 0; m < 24u; ++m) fn[size_t(m) * kHcDim] = 1.f + float(m + 1u) * 0x1p-12f;
+        const float mv0 = fn[0] * host_rsqrt(1.f / float(kHcDim) + 1e-20f);
+        const float sc0 = 1.f + 0x1p-11f;
+        const float b0 = -(mv0 * sc0); // exact cancellation in mul+add, non-zero residual in fmaf
+        std::array<float, 3> scale{sc0, sc0, sc0};
+        std::array<float, 24> base{};
+        for (unsigned m = 0; m < 24u; ++m) {
+            const float mvm = fn[size_t(m) * kHcDim] * host_rsqrt(1.f / float(kHcDim) + 1e-20f);
+            base[m] = -(mvm * sc0);
+        }
+        CHECK(f32_bits(std::fmaf(mv0, sc0, b0)) != f32_bits(mv0 * sc0 + b0));
+        auto ref = sim_hc_unfused(x, fn, scale, base);
+        auto got = sim_hc_8blk(x, fn, scale, base, orders[0], counter, false, true);
+        auto bad = sim_hc_8blk(x, fn, scale, base, orders[0], counter, false, false);
+        CHECK(counter == 0u && !ref.rejected && !got.rejected);
+        for (unsigned m = 0; m < 24u; ++m)
+            CHECK(f32_bits(got.sinkhorn[m]) == f32_bits(ref.sinkhorn[m]));
+        bool fma_diff_seen = false;
+        for (unsigned m = 0; m < 24u; ++m)
+            if (f32_bits(bad.sinkhorn[m]) != f32_bits(ref.sinkhorn[m])) fma_diff_seen = true;
+        CHECK(fma_diff_seen);
+    }
 }
 
 void test_gate_route_quant_m1_parity() {
@@ -907,28 +996,73 @@ void test_gate_route_quant_m1_parity() {
             CHECK(f32_bits(got.routes[i]) == f32_bits(ref.routes[i]));
     }
 
-    // Tie-breaking, softplus z > 20 / z << 0, tiny peak clamp (< 1e-4), and NaN rejection.
+    // Subnormal peak clamp (< 1e-4f -> scale 2^-22) checked against independent byte oracle.
+    {
+        const unsigned experts = 6u, k = 64u;
+        std::vector<uint16_t> x(k, 0x0001u);
+        std::vector<uint16_t> w(size_t(experts) * k, 0u);
+        std::vector<float> bias(experts, 0.f);
+        std::vector<unsigned> ord{1u, 0u};
+        auto ref = sim_gate_unfused(x, w, nullptr, bias, experts, k, false);
+        auto got = sim_gate_fused(x, w, nullptr, bias, experts, k, false, ord, counter);
+        CHECK(counter == 0u && !ref.rejected && !got.rejected);
+        CHECK(got.moe_groups == ref.moe_groups);
+        float sc0 = 0.f;
+        std::memcpy(&sc0, got.moe_groups.data() + 64u, 4u);
+        CHECK(sc0 == std::ldexp(1.f, -22));
+    }
+
+    // Tie-breaking, softplus z > 20 / z << 0, moderate [-5, 5] + BF16 0.0289307 FMA check, and NaN.
     {
         const unsigned experts = 16u, k = 64u;
-        std::vector<uint16_t> x(k, 0x0001u); // all subnormal -> peak clamps to 1e-4f
+        std::vector<uint16_t> x(k, 0u);
+        x[0] = hm::bf16(1.f);
         std::vector<uint16_t> w(size_t(experts) * k, 0u);
-        // Make rows 2, 5, 7, 9, 11, 13, 15 tie identically at z = 25.0 (> 20 branch)
-        // and rows 0, 1, 3, 4 tie at z = -40.0.
-        for (unsigned e = 0; e < experts; ++e) {
-            w[size_t(e) * k] = hm::bf16(0.f);
-        }
+        // Rows {2,5,7,9,11,13,15}: z = 25.0 (> 20 softplus branch), tied for smallest-ID selection.
+        for (unsigned e : {2u, 5u, 7u, 9u, 11u, 13u, 15u}) w[size_t(e) * k] = hm::bf16(25.f);
+        // Rows {0,1,3,4}: z = -40.0 (expf underflow branch).
+        for (unsigned e : {0u, 1u, 3u, 4u}) w[size_t(e) * k] = hm::bf16(-40.f);
+        // Rows {6,8,10,12,14}: moderate logits in [-5, 5] including BF16 0.0289307 (0x3ced).
+        const uint16_t bf_0289 = hm::bf16(0.0289307f);
+        const float z_0289 = hm::expand(bf_0289);
+        w[size_t(6) * k] = hm::bf16(-4.5f);
+        w[size_t(8) * k] = hm::bf16(-0.5f);
+        w[size_t(10) * k] = bf_0289;
+        w[size_t(12) * k] = hm::bf16(1.75f);
+        w[size_t(14) * k] = hm::bf16(4.75f);
+
         std::vector<float> bias(experts, 0.f);
         for (unsigned e : {2u, 5u, 7u, 9u, 11u, 13u, 15u}) bias[e] = 1.5f;
-        const unsigned grid = (experts + 3u) / 4u;
         std::vector<unsigned> rev{3u, 2u, 1u, 0u};
         auto ref = sim_gate_unfused(x, w, nullptr, bias, experts, k, false);
         auto got = sim_gate_fused(x, w, nullptr, bias, experts, k, false, rev, counter);
         CHECK(counter == 0u && !ref.rejected && !got.rejected);
+        CHECK(got.logits[2] == 25.f && got.logits[0] == -40.f);
+        CHECK(f32_bits(got.logits[10]) == f32_bits(z_0289));
         CHECK(got.ids == (std::array<uint32_t, 6>{2u, 5u, 7u, 9u, 11u, 13u}));
         CHECK(got.ids == ref.ids && got.moe_groups == ref.moe_groups);
         for (unsigned i = 0; i < 6u; ++i)
             CHECK(f32_bits(got.routes[i]) == f32_bits(ref.routes[i]));
-        CHECK(grid == 4u);
+
+        // Moderate-logit FMA negative control: verify BF16 0.0289307 diverges by 1 ULP in both
+        // softplus and sqrtf without FMA, shifting normalized routes on {0x3ced, -0.5, -4.5, -40x3}.
+        CHECK(f32_bits(host_softplus_fma(z_0289)) != f32_bits(host_softplus_unfused(z_0289)));
+        CHECK(f32_bits(std::sqrt(host_softplus_fma(z_0289))) !=
+              f32_bits(std::sqrt(host_softplus_unfused(z_0289))));
+        std::vector<float> mod_bias(experts, -10.f);
+        for (unsigned e : {10u, 8u, 6u, 0u, 1u, 3u}) mod_bias[e] = 0.f;
+        auto mod_ref = sim_gate_unfused(x, w, nullptr, mod_bias, experts, k, false);
+        auto mod_got = sim_gate_fused(x, w, nullptr, mod_bias, experts, k, false, rev, counter,
+                                      false, true);
+        auto mod_bad = sim_gate_fused(x, w, nullptr, mod_bias, experts, k, false, rev, counter,
+                                      false, false);
+        CHECK(counter == 0u && mod_got.ids == mod_ref.ids);
+        for (unsigned i = 0; i < 6u; ++i)
+            CHECK(f32_bits(mod_got.routes[i]) == f32_bits(mod_ref.routes[i]));
+        bool sp_diff_seen = false;
+        for (unsigned i = 0; i < 6u; ++i)
+            if (f32_bits(mod_bad.routes[i]) != f32_bits(mod_ref.routes[i])) sp_diff_seen = true;
+        CHECK(sp_diff_seen);
 
         // Non-finite bias triggers rejection in both while keeping chosen IDs in [0, experts).
         bias[4] = std::numeric_limits<float>::quiet_NaN();
@@ -1118,9 +1252,21 @@ void test_gpu_live_parity() {
         uint32_t s = 0x22334455u;
         std::vector<uint16_t> hx(k), hw(size_t(experts) * k);
         std::vector<float> hbias(experts);
-        for (auto &v : hx) v = rand_bf16(s, 0.125f);
-        for (auto &v : hw) v = rand_bf16(s, 0.0625f);
+        for (auto &v : hx) v = rand_bf16(s, 0.0625f);
+        for (auto &v : hw) v = rand_bf16(s, 0.015625f);
         for (auto &v : hbias) v = rand_f32(s, 0.0625f);
+        // Pin rows 0..5 to {0x3ced, -0.5, -4.5, -40, -40, -40} (amplifies any 1-ULP softplus
+        // FMA drift directly into normalized routes) and rows 6..7 to moderate values in [-5, 5].
+        hx[0] = hm::bf16(1.f);
+        const std::array<uint16_t, 8> pin_w = {
+            hm::bf16(0.0289307f), hm::bf16(-0.5f), hm::bf16(-4.5f), hm::bf16(-40.f),
+            hm::bf16(-40.f),      hm::bf16(-40.f), hm::bf16(1.75f), hm::bf16(4.75f),
+        };
+        for (unsigned e = 0; e < pin_w.size(); ++e) {
+            std::fill_n(hw.data() + size_t(e) * k, k, uint16_t(0u));
+            hw[size_t(e) * k] = pin_w[e];
+            hbias[e] = (e < 6u) ? 10.f : 0.f;
+        }
         HostZip3 zip(hw);
 
         uint16_t *dx = nullptr, *dw = nullptr;
@@ -1193,8 +1339,9 @@ void test_gpu_live_parity() {
             std::vector<uint8_t> expected_grp((k / 32u) * HM_GROUP_BYTES);
             bool rej = false;
             for (unsigned g = 0; g < k / 32u; ++g)
-                sim_quant_group_host(hx.data() + size_t(g) * 32u,
-                                     expected_grp.data() + size_t(g) * HM_GROUP_BYTES, rej);
+                independent_quant_group_oracle(hx.data() + size_t(g) * 32u,
+                                               expected_grp.data() + size_t(g) * HM_GROUP_BYTES,
+                                               rej);
             CHECK(!rej && hgrp == expected_grp);
         }
         (void)hipFree(dx); (void)hipFree(dw); (void)hipFree(dsm); (void)hipFree(dpl);
@@ -1253,6 +1400,12 @@ int main() {
         std::fprintf(stderr, "test_m1_fusions: %d FAILURE(S)\n", g_failures);
         return 1;
     }
-    std::printf("test_m1_fusions: all 0-ULP parity and launcher contract checks passed\n");
+    if (gpu_tests_enabled()) {
+        std::printf("test_m1_fusions: CPU reference-model, host-launcher, and live GPU 0-ULP "
+                    "parity checks passed\n");
+    } else {
+        std::printf("test_m1_fusions: CPU reference-model and host-launcher checks passed "
+                    "(GPU live parity SKIPPED: HALOMESH_TEST_GPU!=1)\n");
+    }
     return 0;
 }
