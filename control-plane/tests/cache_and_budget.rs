@@ -382,6 +382,91 @@ fn pending_purge_fence_denies_acquire_until_last_lease_releases() {
     assert!(cache.insert_checkpoint(52, 1, TOK, vec![4]).is_ok());
 }
 
+#[test]
+fn purge_waits_for_all_models_and_leaves_other_owners_pinned() {
+    let mut cache = cache_with(64 * 1024 * 1024);
+    let owner = u32::MAX;
+    let tokens = vec![9; PAGE_TOKENS + 1];
+    let full = cache
+        .insert_checkpoint(owner, 1, TOK, tokens[..PAGE_TOKENS].to_vec())
+        .expect("shared page");
+    let partial = cache
+        .insert_checkpoint(owner, 1, TOK, tokens.clone())
+        .expect("page and tail");
+    let short = cache
+        .insert_checkpoint(owner, 2, TOK, vec![9])
+        .expect("tail only");
+    let peer = cache
+        .insert_checkpoint(0, 1, TOK, tokens.clone())
+        .expect("other owner");
+    cache.pin_warm(owner, full).expect("warm only");
+    cache.pin_warm(owner, partial).expect("warm with readers");
+    cache.pin_warm(0, peer).expect("peer pin");
+    for model in [1, 1, 2] {
+        let hit = cache
+            .acquire_prefix(owner, model, TOK, &tokens)
+            .expect("lookup")
+            .expect("hit");
+        assert_eq!(hit.checkpoint_id, if model == 1 { partial } else { short });
+    }
+
+    assert_eq!(cache.purge_user(owner), Ok(1));
+    assert_eq!(cache.purge_user(owner), Ok(0));
+    assert_eq!(cache.checkpoint_refcount(full), None);
+    assert_eq!(cache.checkpoint_refcount(partial), Some(2));
+    assert_eq!(
+        cache.user_used_bytes(owner),
+        2 * CHECKPOINT_BYTES + PAGE_PAYLOAD_BYTES
+    );
+    assert_eq!(cache.acquire_prefix(owner, 1, TOK, &tokens), Ok(None));
+    assert_eq!(
+        cache.release_checkpoint(0, partial),
+        Err(PrefixError::AccessDenied)
+    );
+    assert_eq!(cache.release_checkpoint(owner, partial), Ok(true));
+    assert_eq!(cache.checkpoint_refcount(partial), Some(1));
+    assert_eq!(cache.release_checkpoint(owner, partial), Ok(true));
+    assert_eq!(cache.user_used_bytes(owner), CHECKPOINT_BYTES);
+    assert!(cache.is_purge_pending(owner));
+    assert_eq!(cache.acquire_prefix(owner, 2, TOK, &tokens), Ok(None));
+
+    assert_eq!(cache.release_checkpoint(owner, short), Ok(true));
+    assert!(!cache.is_purge_pending(owner));
+    assert_eq!(cache.user_used_bytes(owner), 0);
+    assert_eq!(cache.page_count(), 1);
+    assert_eq!(kv_used(&cache), CHECKPOINT_BYTES + PAGE_PAYLOAD_BYTES);
+    assert_eq!(cache.user_used_bytes(0), kv_used(&cache));
+    assert!(cache.contains_complete(0, 1, TOK, &tokens));
+    assert_eq!(cache.release_warm(0, peer), Ok(true));
+}
+
+#[test]
+fn purge_retry_checks_live_pages_after_a_failed_budget_release() {
+    for (debit, page_survives) in [(PAGE_PAYLOAD_BYTES, false), (PAGE_PAYLOAD_BYTES + 1, true)] {
+        let mut cache = cache_with(64 * 1024 * 1024);
+        cache
+            .insert_checkpoint(7, 1, TOK, vec![9; PAGE_TOKENS])
+            .expect("one page");
+        // Force underflow when releasing the page or, one byte earlier, the checkpoint.
+        cache
+            .budget()
+            .lock()
+            .expect("budget")
+            .release(POOL_KV, debit)
+            .expect("debit");
+        assert_eq!(
+            cache.purge_user(7),
+            Err(PrefixError::Budget(BudgetError::Underflow))
+        );
+        assert!(cache.is_purge_pending(7));
+        assert_eq!(cache.checkpoint_count(), 0);
+        assert_eq!(cache.page_count(), usize::from(page_survives));
+        assert!(cache.user_used_bytes(7) > 0);
+        assert_eq!(cache.purge_user(7), Ok(0));
+        assert_eq!(cache.is_purge_pending(7), page_survives);
+    }
+}
+
 #[tokio::test]
 async fn pending_purge_fence_denies_coalescer_claim() {
     let coalescer = PrefixCoalescer::new();
