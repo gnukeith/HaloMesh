@@ -1,4 +1,5 @@
 #include "crop_distributor.hpp"
+#include "crop_batch.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -14,8 +15,6 @@ namespace hm::ocr::distributed {
 
 namespace {
 
-constexpr uint64_t kMaxRawDim = 16384ull;
-constexpr uint64_t kMaxRawPixels = 16ull * 1024ull * 1024ull;
 constexpr uint32_t kWaveHeaderBytes = 40u;
 constexpr uint32_t kWaveRecordBytes = 52u;
 constexpr uint32_t kResultRecordBytes = 24u;
@@ -122,58 +121,6 @@ bool deadline_remaining_ms(Clock::time_point deadline, uint32_t &out) {
     out = static_cast<uint32_t>(std::min<uint64_t>(ms, std::numeric_limits<uint32_t>::max()));
     if (out == 0u) out = 1u;
     return true;
-}
-
-bool valid_aspect(uint32_t w, uint32_t h) {
-    return std::max(w, h) < 200ull * std::min(w, h);
-}
-
-bool valid_task(hm_ocr_task_t t) {
-    return t >= HM_OCR_TASK_OCR && t <= HM_OCR_TASK_SEAL;
-}
-
-bool valid_pixfmt(hm_ocr_pixel_format_t f) {
-    return f == HM_OCR_PIXFMT_RGB8 || f == HM_OCR_PIXFMT_ENCODED;
-}
-
-hm_ocr_status_t validate_crop_input_local(const hm_ocr_crop_input_t &in, std::string &err) {
-    if (in.struct_size != sizeof(hm_ocr_crop_input_t)) {
-        err = "crop input struct_size mismatch";
-        return HM_OCR_ERR_INVALID;
-    }
-    if (!valid_task(in.task) || !valid_pixfmt(in.format)) {
-        err = "invalid crop task or pixel format";
-        return HM_OCR_ERR_INVALID;
-    }
-    if (in.flags & ~(HM_OCR_CROP_FLAG_CONVERT_OTSL_HTML | HM_OCR_CROP_FLAG_DISABLE_SPEC)) {
-        err = "unsupported crop flags";
-        return HM_OCR_ERR_UNSUPPORTED;
-    }
-    if (!in.data || in.data_len == 0) {
-        err = "crop input data is null or empty";
-        return HM_OCR_ERR_INVALID;
-    }
-    if (in.format == HM_OCR_PIXFMT_RGB8) {
-        if (!valid_aspect(in.width, in.height) || in.width > kMaxRawDim ||
-            in.height > kMaxRawDim ||
-            static_cast<uint64_t>(in.width) * in.height > kMaxRawPixels) {
-            err = "RGB8 crop dimensions out of bounds";
-            return HM_OCR_ERR_INVALID;
-        }
-        const uint64_t min_stride = static_cast<uint64_t>(in.width) * 3ull;
-        const uint64_t stride =
-            in.stride_bytes ? static_cast<uint64_t>(in.stride_bytes) : min_stride;
-        if (stride < min_stride) {
-            err = "RGB8 stride smaller than width * 3";
-            return HM_OCR_ERR_INVALID;
-        }
-        const uint64_t needed = (static_cast<uint64_t>(in.height) - 1ull) * stride + min_stride;
-        if (in.data_len < needed) {
-            err = "RGB8 data_len smaller than required image bytes";
-            return HM_OCR_ERR_INVALID;
-        }
-    }
-    return HM_OCR_OK;
 }
 
 struct WaveCropRef {
@@ -297,7 +244,7 @@ hm_ocr_status_t decode_wave_payload(const std::vector<uint8_t> &payload, uint64_
         d.crop.max_new_tokens = max_new;
         d.crop.max_pixels_override = max_px;
         d.crop.flags = flags;
-        hm_ocr_status_t vst = validate_crop_input_local(d.crop, err);
+        hm_ocr_status_t vst = validate_crop_input(d.crop, err);
         if (vst != HM_OCR_OK) return vst;
         out.push_back(std::move(d));
     }
@@ -1390,7 +1337,7 @@ hm_ocr_status_t CropDistributor::recognize(uint64_t owner_id, const hm_ocr_crop_
         return HM_OCR_ERR_BUSY;
     }
     for (size_t i = 0; i < n_crops; ++i) {
-        hm_ocr_status_t vst = validate_crop_input_local(crops[i], err);
+        hm_ocr_status_t vst = validate_crop_input(crops[i], err);
         if (vst != HM_OCR_OK) return vst;
     }
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);

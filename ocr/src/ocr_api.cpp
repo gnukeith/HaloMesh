@@ -29,8 +29,6 @@
 namespace {
 
 constexpr size_t kMaxOwnerSuffixHistory = 2048u;
-constexpr uint64_t kMaxRawDim = 16384ull;
-constexpr uint64_t kMaxRawPixels = 16ull * 1024ull * 1024ull;
 
 void write_err(char *err, size_t err_len, std::string_view msg) {
     if (!err || err_len == 0) return;
@@ -57,75 +55,10 @@ struct CropResultItem {
     hm_ocr_layout_region_t region{};
 };
 
-bool valid_aspect(uint32_t w, uint32_t h) {
-    return std::max(w, h) < 200ull * std::min(w, h);
-}
-
-bool valid_task(hm_ocr_task_t t) {
-    return t >= HM_OCR_TASK_OCR && t <= HM_OCR_TASK_SEAL;
-}
-
-bool valid_pixfmt(hm_ocr_pixel_format_t f) {
-    return f == HM_OCR_PIXFMT_RGB8 || f == HM_OCR_PIXFMT_ENCODED;
-}
-
-hm_ocr_status_t validate_crop_input(const hm_ocr_crop_input_t &in, std::string &err) {
-    if (in.struct_size != sizeof(hm_ocr_crop_input_t)) {
-        err = "crop input struct_size mismatch";
-        return HM_OCR_ERR_INVALID;
-    }
-    if (!valid_task(in.task) || !valid_pixfmt(in.format)) {
-        err = "invalid crop task or pixel format";
-        return HM_OCR_ERR_INVALID;
-    }
-    if (in.flags & ~(HM_OCR_CROP_FLAG_CONVERT_OTSL_HTML | HM_OCR_CROP_FLAG_DISABLE_SPEC)) {
-        err = "unsupported crop flags";
-        return HM_OCR_ERR_UNSUPPORTED;
-    }
-    if (!in.data || in.data_len == 0) {
-        err = "crop input data is null or empty";
-        return HM_OCR_ERR_INVALID;
-    }
-    if (in.format == HM_OCR_PIXFMT_RGB8) {
-        if (!valid_aspect(in.width, in.height) || in.width > kMaxRawDim || in.height > kMaxRawDim ||
-            static_cast<uint64_t>(in.width) * in.height > kMaxRawPixels) {
-            err = "RGB8 crop dimensions out of bounds";
-            return HM_OCR_ERR_INVALID;
-        }
-        const uint64_t min_stride = static_cast<uint64_t>(in.width) * 3ull;
-        const uint64_t stride = in.stride_bytes ? static_cast<uint64_t>(in.stride_bytes) : min_stride;
-        if (stride < min_stride) {
-            err = "RGB8 stride smaller than width * 3";
-            return HM_OCR_ERR_INVALID;
-        }
-        const uint64_t needed = (static_cast<uint64_t>(in.height) - 1ull) * stride + min_stride;
-        if (in.data_len < needed) {
-            err = "RGB8 data_len smaller than required image bytes";
-            return HM_OCR_ERR_INVALID;
-        }
-    }
-    return HM_OCR_OK;
-}
-
-void pace_dram_bytes(double bytes_read, float cap_gbps,
-                     const std::atomic<bool> *cancel_flag,
-                     std::chrono::steady_clock::time_point deadline) {
-    if (cap_gbps <= 0.0f || bytes_read <= 0.0) return;
-    const double target_ms = (bytes_read / (static_cast<double>(cap_gbps) * 1e9)) * 1e3;
-    if (target_ms <= 0.05) return;
-    const auto now = std::chrono::steady_clock::now();
-    const auto until = target_ms >= std::chrono::duration<double, std::milli>(deadline - now).count()
-                           ? deadline : now + std::chrono::microseconds(static_cast<int64_t>(target_ms * 1000.0));
-    while (std::chrono::steady_clock::now() < until) {
-        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) break;
-        const auto rem = until - std::chrono::steady_clock::now();
-        const auto step = std::min<std::chrono::steady_clock::duration>(
-            rem, std::chrono::milliseconds(2));
-        if (step > std::chrono::steady_clock::duration::zero()) {
-            std::this_thread::sleep_for(step);
-        }
-    }
-}
+using hm::ocr::pace_dram_bytes;
+using hm::ocr::valid_aspect;
+using hm::ocr::valid_task;
+using hm::ocr::validate_crop_input;
 
 } // namespace
 

@@ -211,43 +211,6 @@ void test_norms_and_activations() {
         HM_CHECK(f_vec == f_ref);
     }
 
-    // Bidirectional SIMD attention parity vs exact scalar oracle on HD=72 (hd_pad=80) & HD=20 (hd_pad=32).
-    for (const auto [seq_len, hd] : {std::pair<uint32_t, uint32_t>{19u, 72u},
-                                     std::pair<uint32_t, uint32_t>{7u, 20u}}) {
-        const uint32_t hd_pad = (hd + 15u) & ~15u;
-        std::vector<float> q(seq_len * hd_pad, 0.0f), k(seq_len * hd_pad, 0.0f),
-            v(seq_len * hd_pad, 0.0f);
-        for (uint32_t i = 0; i < seq_len; ++i) {
-            for (uint32_t d = 0; d < hd; ++d) {
-                q[i * hd_pad + d] = dist(rng) * 0.25f;
-                k[i * hd_pad + d] = dist(rng) * 0.25f;
-                v[i * hd_pad + d] = dist(rng) * 0.25f;
-            }
-        }
-        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
-        std::vector<float> out_simd(seq_len * hd_pad, 0.0f), scores(seq_len, 0.0f);
-        HM_CHECK(attn_bidirectional_head_f32(q.data(), k.data(), v.data(), out_simd.data(),
-                                             scores.data(), seq_len, hd_pad, scale));
-        for (uint32_t qi = 0; qi < seq_len; ++qi) {
-            std::vector<float> s_ref(seq_len);
-            for (uint32_t ki = 0; ki < seq_len; ++ki) {
-                double dot = 0.0;
-                for (uint32_t d = 0; d < hd; ++d) {
-                    dot += static_cast<double>(q[qi * hd_pad + d]) * k[ki * hd_pad + d];
-                }
-                s_ref[ki] = static_cast<float>(dot * scale);
-            }
-            HM_CHECK(softmax_inplace_f32(s_ref.data(), seq_len));
-            for (uint32_t d = 0; d < hd; ++d) {
-                double ref = 0.0;
-                for (uint32_t ki = 0; ki < seq_len; ++ki) {
-                    ref += static_cast<double>(s_ref[ki]) * v[ki * hd_pad + d];
-                }
-                HM_CHECK_NEAR(out_simd[qi * hd_pad + d], ref, 1e-5);
-            }
-        }
-    }
-
     // Causal GQA dot/axpy FP32xBF16 parity across dim=128 (ERNIE) and odd dim=37.
     for (uint32_t dim : {128u, 37u, 8u}) {
         std::vector<float> q(dim), o_simd(dim, 0.5f), o_ref(dim, 0.5f);

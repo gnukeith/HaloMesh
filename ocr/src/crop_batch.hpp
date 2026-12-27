@@ -132,4 +132,10 @@ hm_ocr_status_t run_crop_batch_greedy(const CropBatchEngineView &engine, uint64_
                                       std::vector<CropBatchResultItem> &out_items,
                                       std::string &err, CropBatchRequestStats *stats = nullptr);
 
+bool valid_aspect(uint32_t w, uint32_t h);
+bool valid_task(hm_ocr_task_t t);
+hm_ocr_status_t validate_crop_input(const hm_ocr_crop_input_t &in, std::string &err);
+void pace_dram_bytes(double bytes_read, float cap_gbps, const std::atomic<bool> *cancel_flag,
+                     std::chrono::steady_clock::time_point deadline);
+
 } // namespace hm::ocr

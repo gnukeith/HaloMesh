@@ -110,13 +110,6 @@ bool softmax_inplace_f32(float *x, size_t n);
 // computes softmax in FP32, then casts probabilities back to the query dtype.
 bool attention_probabilities(float *scores, size_t n, float scale, bool bf16);
 
-// Contiguous padded-head bidirectional FP32 self-attention:
-// q, k, v, out are [seq_len, hd_pad] (hd_pad % 16 == 0, tail cols zero-padded).
-// Returns false on non-finite attention softmax.
-bool attn_bidirectional_head_f32(const float *q, const float *k, const float *v, float *out,
-                                 float *scores, uint32_t seq_len, uint32_t hd_pad, float scale,
-                                 bool bf16 = false);
-
 // Deterministic single-query FP32 x BF16 dot product and weighted accumulation for causal GQA.
 // Accumulation order is independent of batch size M (preserves 0-ULP speculative parity).
 float dot_f32_bf16_vec(const float *q, const uint16_t *k_bf16, uint32_t dim);

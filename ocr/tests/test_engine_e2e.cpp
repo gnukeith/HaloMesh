@@ -18,65 +18,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-struct Glyph5x7 {
-    char ch;
-    uint8_t rows[7];
-};
-
-const Glyph5x7 kFont[] = {
-    {'A', {0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11}},
-    {'B', {0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e}},
-    {'H', {0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11}},
-    {'E', {0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f}},
-    {'L', {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f}},
-    {'O', {0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e}},
-    {'C', {0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e}},
-    {'R', {0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11}},
-    {' ', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
-    {'0', {0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e}},
-    {'1', {0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e}},
-    {'2', {0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f}},
-    {'6', {0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e}},
-};
-
-std::vector<uint8_t> render_text_rgb8(const char *text, uint32_t w, uint32_t h, uint32_t scale) {
-    std::vector<uint8_t> img(static_cast<size_t>(w) * h * 3u, 255u);
-    const size_t len = std::strlen(text);
-    const uint32_t char_w = 6u * scale;
-    const uint32_t char_h = 7u * scale;
-    const uint32_t total_w = static_cast<uint32_t>(len) * char_w;
-    const uint32_t x0 = (w > total_w) ? (w - total_w) / 2u : 0u;
-    const uint32_t y0 = (h > char_h) ? (h - char_h) / 2u : 0u;
-
-    for (size_t ci = 0; ci < len; ++ci) {
-        const Glyph5x7 *g = nullptr;
-        for (const auto &entry : kFont) {
-            if (entry.ch == text[ci]) {
-                g = &entry;
-                break;
-            }
-        }
-        if (!g) continue;
-        for (uint32_t r = 0; r < 7; ++r) {
-            for (uint32_t c = 0; c < 5; ++c) {
-                if ((g->rows[r] & (1u << (4u - c))) == 0) continue;
-                for (uint32_t sy = 0; sy < scale; ++sy) {
-                    const uint32_t py = y0 + r * scale + sy;
-                    if (py >= h) continue;
-                    for (uint32_t sx = 0; sx < scale; ++sx) {
-                        const uint32_t px = x0 + static_cast<uint32_t>(ci) * char_w + c * scale + sx;
-                        if (px >= w) continue;
-                        uint8_t *p = img.data() + (static_cast<size_t>(py) * w + px) * 3u;
-                        p[0] = 16u;
-                        p[1] = 16u;
-                        p[2] = 16u;
-                    }
-                }
-            }
-        }
-    }
-    return img;
-}
+using hm::ocr::test::render_text_rgb8;
 
 struct MockLayoutCtx {
     std::atomic<int> detect_calls{0};

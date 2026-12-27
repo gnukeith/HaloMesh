@@ -779,48 +779,14 @@ void test_local_binding_and_exec_order_equivalence() {
 }
 
 // ---- Synthetic tiny checkpoint + mock layout provider for integration tests ----
-struct ResultSnapshot {
-    std::string text;
-    std::vector<int32_t> tokens;
-    hm_ocr_crop_stats_t stats{};
-};
-
-ResultSnapshot snapshot_result(const hm_ocr_result_t *res, size_t index) {
-    ResultSnapshot s;
-    const char *txt = nullptr;
-    size_t len = 0;
-    HM_CHECK(hm_ocr_result_text(res, index, &txt, &len) == HM_OCR_OK);
-    s.text.assign(txt, len);
-    const int32_t *ids = nullptr;
-    size_t count = 0;
-    HM_CHECK(hm_ocr_result_tokens(res, index, &ids, &count) == HM_OCR_OK);
-    if (count) s.tokens.assign(ids, ids + count);
-    HM_CHECK(hm_ocr_result_stats(res, index, &s.stats) == HM_OCR_OK);
-    s.stats.vision_ms = 0.0;
-    s.stats.prefill_ms = 0.0;
-    s.stats.decode_ms = 0.0;
-    return s;
+using ResultSnapshot = hm::ocr::test::ResultSnap;
+using hm::ocr::test::snap_result;
+inline ResultSnapshot snapshot_result(const hm_ocr_result_t *res, size_t index) {
+    return snap_result(res, index);
 }
-
-void check_snapshot_equal(const ResultSnapshot &a, const ResultSnapshot &b, bool compare_spec) {
-    HM_CHECK(a.text == b.text);
-    HM_CHECK(a.tokens == b.tokens);
-    HM_CHECK(a.stats.status == b.stats.status);
-    HM_CHECK(a.stats.generated_tokens == b.stats.generated_tokens);
-    HM_CHECK(a.stats.prompt_tokens == b.stats.prompt_tokens);
-    HM_CHECK(a.stats.visual_tokens == b.stats.visual_tokens);
-    HM_CHECK(a.stats.resized_width == b.stats.resized_width);
-    HM_CHECK(a.stats.resized_height == b.stats.resized_height);
-    HM_CHECK(a.stats.grid_h == b.stats.grid_h);
-    HM_CHECK(a.stats.grid_w == b.stats.grid_w);
-    HM_CHECK(a.stats.hit_eos == b.stats.hit_eos);
-    HM_CHECK(a.stats.hit_max_tokens == b.stats.hit_max_tokens);
-    HM_CHECK(a.stats.hit_repetition_guard == b.stats.hit_repetition_guard);
-    if (compare_spec) {
-        HM_CHECK(a.stats.spec_proposed == b.stats.spec_proposed);
-        HM_CHECK(a.stats.spec_accepted == b.stats.spec_accepted);
-        HM_CHECK(a.stats.spec_verify_steps == b.stats.spec_verify_steps);
-    }
+inline void check_snapshot_equal(const ResultSnapshot &a, const ResultSnapshot &b,
+                                 bool compare_spec) {
+    hm::ocr::test::check_snap_equal(a, b, compare_spec);
 }
 
 void write_synth_file(const std::filesystem::path &p, const std::string &s) {

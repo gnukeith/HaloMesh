@@ -844,47 +844,9 @@ void test_batch_decode_rejections_cancel_timeout() {
     std::printf("[PASS] test_batch_decode_rejections_cancel_timeout\n");
 }
 
-struct ResultSnap {
-    std::string text;
-    std::vector<int32_t> tokens;
-    hm_ocr_crop_stats_t stats{};
-};
-
-ResultSnap snap_result(const hm_ocr_result_t *res, size_t idx) {
-    ResultSnap s;
-    const char *txt = nullptr;
-    size_t len = 0;
-    HM_CHECK(hm_ocr_result_text(res, idx, &txt, &len) == HM_OCR_OK);
-    s.text.assign(txt, len);
-    const int32_t *ids = nullptr;
-    size_t count = 0;
-    HM_CHECK(hm_ocr_result_tokens(res, idx, &ids, &count) == HM_OCR_OK);
-    if (count) s.tokens.assign(ids, ids + count);
-    HM_CHECK(hm_ocr_result_stats(res, idx, &s.stats) == HM_OCR_OK);
-    s.stats.vision_ms = 0.0;
-    s.stats.prefill_ms = 0.0;
-    s.stats.decode_ms = 0.0;
-    return s;
-}
-
-void check_snap_equal(const ResultSnap &a, const ResultSnap &b) {
-    HM_CHECK(a.text == b.text);
-    HM_CHECK(a.tokens == b.tokens);
-    HM_CHECK(a.stats.status == b.stats.status);
-    HM_CHECK(a.stats.resized_width == b.stats.resized_width);
-    HM_CHECK(a.stats.resized_height == b.stats.resized_height);
-    HM_CHECK(a.stats.grid_h == b.stats.grid_h);
-    HM_CHECK(a.stats.grid_w == b.stats.grid_w);
-    HM_CHECK(a.stats.visual_tokens == b.stats.visual_tokens);
-    HM_CHECK(a.stats.prompt_tokens == b.stats.prompt_tokens);
-    HM_CHECK(a.stats.generated_tokens == b.stats.generated_tokens);
-    HM_CHECK(a.stats.spec_proposed == b.stats.spec_proposed);
-    HM_CHECK(a.stats.spec_accepted == b.stats.spec_accepted);
-    HM_CHECK(a.stats.spec_verify_steps == b.stats.spec_verify_steps);
-    HM_CHECK(a.stats.hit_eos == b.stats.hit_eos);
-    HM_CHECK(a.stats.hit_max_tokens == b.stats.hit_max_tokens);
-    HM_CHECK(a.stats.hit_repetition_guard == b.stats.hit_repetition_guard);
-}
+using hm::ocr::test::check_snap_equal;
+using hm::ocr::test::ResultSnap;
+using hm::ocr::test::snap_result;
 
 hm_ocr_engine_t *open_test_engine(const fs::path &dir, uint32_t flags, uint32_t dp_workers,
                                   uint32_t max_new_tokens,
