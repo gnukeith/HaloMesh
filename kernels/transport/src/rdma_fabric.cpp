@@ -536,6 +536,10 @@ uint32_t link_inline_limit(const hm_rdma_engine_t *engine, const LinkRuntime &li
         engine->cfg.inline_bytes);
 }
 
+bool lane_has_sq_headroom(const LaneRuntime &lane, uint32_t needed) {
+    return lane.posted_wr_total - lane.completed_wr_total + needed <= kMaxSendWr;
+}
+
 hm_transport_status_t post_write_plan_to_lane(
     hm_rdma_engine_t *engine,
     LinkRuntime &link,
@@ -3688,8 +3692,8 @@ static hm_transport_status_t acquire_impl(
         bool one_round = is_one_round(mode);
         uint64_t wire_bytes = bf16_input(mode) ? payload_bytes / 2 : payload_bytes;
         uint64_t out_bytes = bf16_output(mode) ? payload_bytes / 2 : payload_bytes;
-        // Three nonempty shards need at least two full 64-byte blocks plus a tail.
-        if (mode == HM_RDMA_MODE_PREFILL_BF16_RS_AG && wire_bytes <= 128) {
+        // Two-round sharding needs three nonempty 64-byte blocks.
+        if (is_two_round(mode) && wire_bytes <= 128) {
             return HM_TRANSPORT_E_INVALID;
         }
         hm_rdma_tile_plan_t plan;
@@ -3733,6 +3737,14 @@ static hm_transport_status_t acquire_impl(
         } else if (rows != 0 || cols != 0 || tail_cols != 0) {
             return HM_TRANSPORT_E_INVALID;
         }
+        const uint32_t qps = engine->cfg.qps_per_peer;
+        if (qps == 0 || qps > HM_RDMA_MAX_LANES) {
+            return HM_TRANSPORT_E_INVALID;
+        }
+        const uint32_t max_wrs_per_lane =
+            max_chunks > 0
+                ? 2u * ((max_chunks + qps - 1u) / qps)
+                : (one_round ? tile_count : 2u);
         uint64_t seq = engine->next_seq;
         uint32_t slot = static_cast<uint32_t>(seq % engine->cfg.slots);
         uint64_t deadline = sat_add(now_ns(), engine->cfg.collective_timeout_ns);
@@ -3749,6 +3761,9 @@ static hm_transport_status_t acquire_impl(
                     uint64_t prev_wr =
                         std::max(lane.tx_last_wr[slot], lane.out_last_wr[slot]);
                     if (prev_wr != 0 && lane.completed_wr_total < prev_wr) {
+                        ready = false;
+                    }
+                    if (!lane_has_sq_headroom(lane, max_wrs_per_lane)) {
                         ready = false;
                     }
                 }
@@ -4113,6 +4128,19 @@ hm_transport_status_t hm_rdma_engine_allreduce(
                 }
                 return mask;
             };
+            uint64_t p2_deps[HM_RDMA_MAX_TILES]{};
+            for (uint32_t j = 0; j < own_p2.count; ++j) {
+                uint64_t src_begin = own_p2.offset[j] * divisor;
+                uint64_t src_end = own_p2.offset[j + 1] * divisor;
+                uint64_t deps = 0;
+                for (uint32_t c = 0; c < own_p1.count; ++c) {
+                    if (own_p1.offset[c] < src_end &&
+                        own_p1.offset[c + 1] > src_begin) {
+                        deps |= 1ULL << c;
+                    }
+                }
+                p2_deps[j] = deps;
+            }
             uint64_t reduced = 0;
             uint64_t posted_p2 = 0;
             uint32_t p2_lane_posts[HM_RDMA_MAX_LANES] = {0, 0, 0, 0};
@@ -4122,20 +4150,7 @@ hm_transport_status_t hm_rdma_engine_allreduce(
                     if ((posted_p2 & bit) != 0) {
                         continue;
                     }
-                    uint64_t src_begin = own_p2.offset[j] * divisor;
-                    uint64_t src_end = own_p2.offset[j + 1] * divisor;
-                    bool ready = true;
-                    for (uint32_t c = 0; c < own_p1.count; ++c) {
-                        if ((reduced & (1ULL << c)) != 0) {
-                            continue;
-                        }
-                        if (own_p1.offset[c] < src_end &&
-                            own_p1.offset[c + 1] > src_begin) {
-                            ready = false;
-                            break;
-                        }
-                    }
-                    if (!ready) {
+                    if ((reduced & p2_deps[j]) != p2_deps[j]) {
                         continue;
                     }
                     uint32_t lane = own_p2.lane[j];
@@ -4547,7 +4562,7 @@ static hm_transport_status_t exchange_inline(
             return HM_TRANSPORT_E_INVALID;
         }
         for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
-            if (engine->links[i].actual_inline < exchange->length) {
+            if (link_inline_limit(engine, engine->links[i]) < exchange->length) {
                 return HM_TRANSPORT_E_UNSUPPORTED;
             }
         }
@@ -4560,6 +4575,27 @@ static hm_transport_status_t exchange_inline(
                 exchange->length < sizeof(step_command))
                 return HM_TRANSPORT_E_INVALID;
             if (start == UINT64_MAX) return set_fatal(engine, HM_TRANSPORT_E_RDMA_TIMEOUT);
+        }
+        uint64_t spins = 0;
+        for (;;) {
+            bool ready = true;
+            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                if (!lane_has_sq_headroom(engine->links[i].lanes[0], 1)) {
+                    ready = false;
+                }
+            }
+            if (ready) {
+                break;
+            }
+            hm_transport_status_t pst = poll_all_links(engine);
+            if (pst != HM_TRANSPORT_OK) {
+                return pst;
+            }
+            if ((spins & kDeadlineCheckMask) == 0 && now_ns() >= deadline) {
+                return set_fatal(engine, HM_TRANSPORT_E_CREDIT_TIMEOUT);
+            }
+            ++spins;
+            cpu_relax();
         }
         uint64_t mailbox_off = (seq & 1u) * HM_RDMA_INLINE_MAX_BYTES;
         for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
@@ -4680,6 +4716,9 @@ hm_transport_status_t hm_rdma_engine_engram_gather(
                     const LaneRuntime &lane = engine->links[i].lanes[l];
                     if (lane.tx_last_wr[tx_slot] != 0 &&
                         lane.completed_wr_total < lane.tx_last_wr[tx_slot]) {
+                        ready = false;
+                    }
+                    if (!lane_has_sq_headroom(lane, 1)) {
                         ready = false;
                     }
                 }
@@ -5016,6 +5055,9 @@ static hm_transport_status_t exchange_byte_slices(
                     uint64_t prev_wr = std::max(
                         lane.tx_last_wr[wire_slot], lane.out_last_wr[wire_slot]);
                     if (prev_wr != 0 && lane.completed_wr_total < prev_wr) {
+                        ready = false;
+                    }
+                    if (!lane_has_sq_headroom(lane, 1)) {
                         ready = false;
                     }
                 }

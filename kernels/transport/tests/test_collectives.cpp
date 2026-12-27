@@ -24,27 +24,35 @@ namespace {
 constexpr unsigned slots = 2;
 constexpr unsigned max_payload = 8 * 1024 * 1024 + 12;
 constexpr unsigned stride = 8 * 1024 * 1024 + 4096;
-constexpr unsigned pool_bytes = stride * slots;
 bool g_reverse_polls = false;
 bool g_hold_root_broadcast = false;
 int g_hold_root = -1;
 std::atomic<uint32_t> g_hold_seq{0xffffffffu};
 bool g_verify_inline = false;
 bool g_verify_signal_run = false;
+std::atomic<bool> g_hold_send_cq{false};
+std::atomic<bool> g_release_send_cq{false};
 
 struct Endpoint {
     std::mutex mutex;
     std::deque<ibv_wc> completions;
     ibv_cq cq{};
     ibv_qp qp[HM_RDMA_MAX_LANES]{};
-    ibv_mr tx{}, dummy{}, out[slots]{}, rx[slots]{};
+    ibv_mr tx{}, dummy{}, out[HM_RDMA_MAX_SLOTS]{}, rx[HM_RDMA_MAX_SLOTS]{};
     ibv_mr credit_src{}, credit_dst{};
+    ibv_mr inline_rx{}, inline_tx{};
+    uint8_t inline_rx_buf[2 * HM_RDMA_INLINE_MAX_BYTES]{};
+    uint8_t inline_tx_buf[HM_RDMA_INLINE_MAX_BYTES]{};
+    unsigned slot_count = slots;
+    unsigned slot_stride = stride;
+    unsigned max_payload_bytes = max_payload;
     uint64_t credit_out = 0, credit_in = 0;
-    uint64_t last_gather[HM_RDMA_MAX_LANES][slots]{};
+    uint64_t last_gather[HM_RDMA_MAX_LANES][HM_RDMA_MAX_SLOTS]{};
     Endpoint *remote = nullptr;
     hm_rdma_engine_t *engine = nullptr;
-    std::vector<uint8_t> input = std::vector<uint8_t>(pool_bytes);
+    std::vector<uint8_t> input;
     std::vector<ibv_wc> deferred;
+    std::deque<ibv_wc> deferred_send;
     uint32_t early_seq16 = 0xffffffffu;
     int link_index = 0;
     int first_gather_chunk = -1;
@@ -60,8 +68,16 @@ struct Endpoint {
     static int poll(ibv_cq *cq, int n, ibv_wc *wc) {
         auto &ep = *static_cast<Endpoint *>(cq->cq_context);
         std::lock_guard<std::mutex> lock(ep.mutex);
+        if (g_release_send_cq.load(std::memory_order_acquire)) {
+            while (!ep.deferred_send.empty()) {
+                ep.completions.push_back(ep.deferred_send.front());
+                ep.deferred_send.pop_front();
+            }
+        }
         int count = 0;
-        if (n && !ep.delayed.empty() && ep.delayed.front().wr_id + slots <= ep.engine->next_seq + 1) {
+        if (n && !ep.delayed.empty() &&
+            ep.delayed.front().wr_id + ep.engine->cfg.slots <=
+                ep.engine->next_seq + 1) {
             wc[0] = ep.delayed.front();
             ep.delayed.pop_front();
             return 1;
@@ -89,26 +105,23 @@ struct Endpoint {
             uint8_t op, slot, chunk;
             uint16_t seq;
             hm_rdma_tag_decode(ntohl(wr->imm_data), &op, &slot, &chunk, &seq);
-            REQUIRE(slot < slots && seq == uint16_t(ep.engine->next_seq));
+            const bool inline_op = op == HM_RDMA_TAG_OP_INLINE;
+            REQUIRE(slot < ep.engine->cfg.slots &&
+                    (inline_op ? seq == uint16_t(ep.engine->next_inline_seq)
+                               : seq == uint16_t(ep.engine->next_seq)));
             const bool gather = op == HM_RDMA_TAG_OP_PHASE2;
-            REQUIRE(gather || op == HM_RDMA_TAG_OP_DATA);
+            REQUIRE(gather || inline_op || op == HM_RDMA_TAG_OP_DATA);
             if (gather && ep.link_index == 0 && ep.first_gather_chunk < 0) {
                 ep.first_gather_chunk = chunk;
             }
-            const bool ready = !gather && chunk == hm_transport::kReadyChunk &&
-                               wr->wr.rdma.rkey == peer.credit_dst.rkey;
-            auto &dst = ready ? peer.credit_dst : gather ? peer.out[slot] : peer.rx[slot];
             const auto &src = *wr->sg_list;
-            REQUIRE(wr->wr.rdma.rkey == dst.rkey);
+            const auto &link = ep.engine->links[ep.link_index];
+            const uint32_t inline_limit = std::min<uint32_t>(
+                std::min<uint32_t>(link.actual_inline, HM_RDMA_INLINE_MAX_BYTES),
+                ep.engine->cfg.inline_bytes);
             if (g_verify_inline) {
-                const auto &link = ep.engine->links[ep.link_index];
-                uint32_t limit = std::min<uint32_t>(link.actual_inline,
-                                                    HM_RDMA_INLINE_MAX_BYTES);
-                if (ep.engine->cfg.inline_bytes != 0) {
-                    limit = std::min(limit, ep.engine->cfg.inline_bytes);
-                }
                 REQUIRE(bool(wr->send_flags & IBV_SEND_INLINE) ==
-                        (src.length <= limit));
+                        (src.length <= inline_limit));
             }
             if (g_verify_signal_run) {
                 const uint32_t lane = qp->qp_num - 1;
@@ -121,25 +134,55 @@ struct Endpoint {
                     REQUIRE(run <= HM_RDMA_SIGNAL_STRIDE);
                 }
             }
-            uint64_t off = wr->wr.rdma.remote_addr - reinterpret_cast<uint64_t>(dst.addr);
-            if (ready) {
-                REQUIRE(qp->qp_num == 1 && off == 0 && src.length == sizeof(peer.credit_in));
-                const auto &link = ep.engine->links[ep.link_index];
-                REQUIRE(bool(wr->send_flags & IBV_SEND_INLINE) == (link.actual_inline >= src.length));
-                REQUIRE(src.lkey == ep.credit_src.lkey);
-                REQUIRE(src.addr == reinterpret_cast<uint64_t>(&ep.credit_out));
+            bool ready = false;
+            if (inline_op) {
+                REQUIRE(chunk == 0);
+                REQUIRE(wr->wr.rdma.rkey == peer.inline_rx.rkey);
+                REQUIRE((wr->send_flags & IBV_SEND_INLINE) != 0);
+                REQUIRE(src.lkey == ep.inline_tx.lkey);
+                REQUIRE(src.addr == reinterpret_cast<uint64_t>(ep.inline_tx_buf));
+                const uint64_t off =
+                    wr->wr.rdma.remote_addr -
+                    reinterpret_cast<uint64_t>(peer.inline_rx_buf);
+                REQUIRE(off < 2u * HM_RDMA_INLINE_MAX_BYTES &&
+                        src.length <= 2u * HM_RDMA_INLINE_MAX_BYTES - off);
             } else {
-                REQUIRE(src.lkey == (gather ? ep.out[slot].lkey : ep.tx.lkey));
-                REQUIRE(off < max_payload && src.length <= max_payload - off);
-            }
-            if (gather) {
-                ep.last_gather[qp->qp_num - 1][slot] = wr->wr_id;
-                REQUIRE(src.addr == reinterpret_cast<uint64_t>(ep.out[slot].addr) + off);
-                uint64_t bounds[4];
-                REQUIRE(hm_rdma_shard_bounds(ep.engine->acquired_wire_bytes, bounds) == HM_TRANSPORT_OK);
-                const unsigned owner = ep.engine->cfg.node_id;
-                const unsigned d = ep.engine->acquired_mode == HM_RDMA_MODE_PREFILL_RS_BF16_AG ? 2 : 1;
-                REQUIRE(off >= bounds[owner] / d && off + src.length <= bounds[owner + 1] / d);
+                ready = !gather && chunk == hm_transport::kReadyChunk &&
+                        wr->wr.rdma.rkey == peer.credit_dst.rkey;
+                auto &dst = ready ? peer.credit_dst
+                                  : gather ? peer.out[slot] : peer.rx[slot];
+                REQUIRE(wr->wr.rdma.rkey == dst.rkey);
+                const uint64_t off =
+                    wr->wr.rdma.remote_addr - reinterpret_cast<uint64_t>(dst.addr);
+                if (ready) {
+                    REQUIRE(qp->qp_num == 1 && off == 0 &&
+                            src.length == sizeof(peer.credit_in));
+                    REQUIRE(bool(wr->send_flags & IBV_SEND_INLINE) ==
+                            (src.length <= inline_limit));
+                    REQUIRE(src.lkey == ep.credit_src.lkey);
+                    REQUIRE(src.addr == reinterpret_cast<uint64_t>(&ep.credit_out));
+                } else {
+                    REQUIRE(src.lkey == (gather ? ep.out[slot].lkey : ep.tx.lkey));
+                    REQUIRE(off < ep.max_payload_bytes &&
+                            src.length <= ep.max_payload_bytes - off);
+                }
+                if (gather) {
+                    ep.last_gather[qp->qp_num - 1][slot] = wr->wr_id;
+                    REQUIRE(src.addr ==
+                            reinterpret_cast<uint64_t>(ep.out[slot].addr) + off);
+                    uint64_t bounds[4];
+                    REQUIRE(hm_rdma_shard_bounds(
+                                ep.engine->acquired_wire_bytes, bounds) ==
+                            HM_TRANSPORT_OK);
+                    const unsigned owner = ep.engine->cfg.node_id;
+                    const unsigned d =
+                        ep.engine->acquired_mode ==
+                                HM_RDMA_MODE_PREFILL_RS_BF16_AG
+                            ? 2
+                            : 1;
+                    REQUIRE(off >= bounds[owner] / d &&
+                            off + src.length <= bounds[owner + 1] / d);
+                }
             }
             std::memcpy(reinterpret_cast<void *>(wr->wr.rdma.remote_addr),
                         reinterpret_cast<const void *>(src.addr), src.length);
@@ -149,7 +192,7 @@ struct Endpoint {
             wc.wc_flags = IBV_WC_WITH_IMM;
             wc.imm_data = wr->imm_data;
             wc.byte_len = src.length;
-            if (g_reverse_polls && !gather) {
+            if (g_reverse_polls && !gather && !inline_op) {
                 uint32_t last_chunk = 3;
                 if (ep.engine->acquired_chunk_max > 0) {
                     uint64_t b[4] = {0, 0, 0, 0};
@@ -198,7 +241,11 @@ struct Endpoint {
                     g_hold_root_broadcast &&
                     static_cast<int>(ep.engine->cfg.node_id) == g_hold_root &&
                     seq == static_cast<uint16_t>(held);
-                if (ready && ep.delay_ready) {
+                if (g_hold_send_cq.load(std::memory_order_relaxed) &&
+                    !g_release_send_cq.load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lock(ep.mutex);
+                    ep.deferred_send.push_back(wc);
+                } else if (ready && ep.delay_ready) {
                     ep.delayed.push_back(wc);
                 } else if (hold_tx) {
                     std::lock_guard<std::mutex> lock(ep.mutex);
@@ -221,16 +268,27 @@ struct Rank {
     hm_rdma_engine_t engine;
     ibv_context ctx{};
     Endpoint endpoints[HM_RDMA_LINKS];
-    std::vector<uint8_t> tx = std::vector<uint8_t>(pool_bytes);
-    std::vector<uint8_t> out = std::vector<uint8_t>(pool_bytes, 0xa5);
+    std::vector<uint8_t> tx;
+    std::vector<uint8_t> out;
+    unsigned slot_count = slots;
+    unsigned slot_stride = stride;
+    unsigned max_payload_bytes = max_payload;
 
-    void init(unsigned id, unsigned lanes, Rank *ranks) {
+    void init(unsigned id, unsigned lanes, Rank *ranks, unsigned slot_cap = slots,
+              unsigned stride_bytes = stride, unsigned payload_cap = max_payload) {
+        slot_count = slot_cap;
+        slot_stride = stride_bytes;
+        max_payload_bytes = payload_cap;
         REQUIRE(hm_rdma_config_default(&engine.cfg, id) == HM_TRANSPORT_OK);
-        engine.cfg.slots = slots;
-        engine.cfg.max_payload_bytes = max_payload;
+        engine.cfg.slots = slot_count;
+        engine.cfg.max_payload_bytes = max_payload_bytes;
         engine.cfg.collective_timeout_ns = 1000000000;
         engine.cfg.qps_per_peer = lanes;
-        engine.slot_stride = stride;
+        engine.slot_stride = slot_stride;
+        const size_t pool_size =
+            static_cast<size_t>(slot_stride) * slot_count;
+        tx.assign(pool_size, 0);
+        out.assign(pool_size, 0xa5);
         engine.tx_pool = tx.data();
         engine.out_pool = out.data();
         engine.connected = true;
@@ -244,6 +302,10 @@ struct Rank {
             ep.engine = &engine;
             ep.remote = &ranks[peer_id].endpoints[1 - i];
             ep.link_index = i;
+            ep.slot_count = slot_count;
+            ep.slot_stride = slot_stride;
+            ep.max_payload_bytes = max_payload_bytes;
+            ep.input.assign(pool_size, 0);
             ep.cq.context = &ctx;
             ep.cq.cq_context = &ep;
             ep.tx.lkey = 10 + id;
@@ -252,6 +314,15 @@ struct Rank {
             link.cq = &ep.cq;
             link.rx_pool = ep.input.data();
             link.mr_tx = &ep.tx;
+            ep.inline_rx.lkey = 6000 + id * 10 + i;
+            ep.inline_rx.rkey = 7000 + id * 10 + i;
+            ep.inline_tx.lkey = 8000 + id * 10 + i;
+            ep.inline_tx.rkey = 9000 + id * 10 + i;
+            link.inline_rx = ep.inline_rx_buf;
+            link.inline_rx_tx = ep.inline_tx_buf;
+            link.mr_inline_rx = &ep.inline_rx;
+            link.mr_inline_tx = &ep.inline_tx;
+            hm_rdma_inline_init(&link.inline_state, HM_RDMA_INLINE_MAX_BYTES);
             ep.credit_src.lkey = 4000 + id * 10 + i;
             ep.credit_dst.rkey = 5000 + id * 10 + i;
             ep.credit_dst.addr = &ep.credit_in;
@@ -259,7 +330,7 @@ struct Rank {
             link.mr_credit_src = &ep.credit_src;
             link.mr_dummy = &ep.dummy;
             link.qps = lanes;
-            hm_rdma_rx_init(&link.rx, slots);
+            hm_rdma_rx_init(&link.rx, slot_count);
             for (unsigned lane = 0; lane < lanes; ++lane) {
                 auto &qp = ep.qp[lane];
                 qp.context = &ctx;
@@ -270,11 +341,11 @@ struct Rank {
                 hm_rdma_signal_state_init(
                     &link.lanes[lane].signal, HM_RDMA_SIGNAL_STRIDE);
             }
-            for (unsigned s = 0; s < slots; ++s) {
+            for (unsigned s = 0; s < slot_count; ++s) {
                 const unsigned key = id * 100 + i * 10 + s;
-                ep.rx[s].addr = ep.input.data() + s * stride;
+                ep.rx[s].addr = ep.input.data() + s * slot_stride;
                 ep.rx[s].rkey = 1000 + key;
-                ep.out[s].addr = out.data() + s * stride;
+                ep.out[s].addr = out.data() + s * slot_stride;
                 ep.out[s].lkey = 2000 + key;
                 ep.out[s].rkey = 3000 + key;
                 link.mr_out_slot[s] = &ep.out[s];
@@ -286,12 +357,14 @@ struct Rank {
         for (unsigned i = 0; i < HM_RDMA_LINKS; ++i) {
             auto &peer = engine.links[i].peer;
             auto &other = *endpoints[i].remote;
-            peer.slot_stride = stride;
+            peer.slot_stride = other.slot_stride;
             peer.credit_base = reinterpret_cast<uint64_t>(&other.credit_in);
             peer.rkey_credit = other.credit_dst.rkey;
             peer.rx_base = reinterpret_cast<uint64_t>(other.input.data());
             peer.output.out_base = reinterpret_cast<uint64_t>(other.out[0].addr);
-            for (unsigned s = 0; s < slots; ++s) {
+            peer.inline_base = reinterpret_cast<uint64_t>(other.inline_rx_buf);
+            peer.rkey_inline = other.inline_rx.rkey;
+            for (unsigned s = 0; s < other.slot_count; ++s) {
                 peer.rkey_rx_slot[s] = other.rx[s].rkey;
                 peer.output.rkey_out_slot[s] = other.out[s].rkey;
             }
@@ -315,7 +388,7 @@ struct Rank {
         auto &ep = endpoints[HM_RDMA_LINKS - 1];
         auto &link = engine.links[HM_RDMA_LINKS - 1];
         auto &lane = link.lanes[link.qps - 1];
-        const unsigned slot = engine.next_seq % slots;
+        const unsigned slot = engine.next_seq % engine.cfg.slots;
         ibv_wc late{};
         late.opcode = IBV_WC_RDMA_WRITE;
         late.qp_num = lane.qp->qp_num;
@@ -337,8 +410,8 @@ struct Rank {
             REQUIRE(hm_rdma_engine_acquire_chunked(
                         &engine, bytes, mode, max_chunks, &c) == HM_TRANSPORT_OK);
         }
-        REQUIRE(c.slot == c.seq % slots && !c.result);
-        REQUIRE(c.result_storage == out.data() + c.slot * stride);
+        REQUIRE(c.slot == c.seq % engine.cfg.slots && !c.result);
+        REQUIRE(c.result_storage == out.data() + c.slot * slot_stride);
         REQUIRE(hm_rdma_collective_result_storage(&engine, &c) == c.result_storage);
         const bool bf_input = mode == HM_RDMA_MODE_ONE_ROUND_BF16 ||
             mode == HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16 || mode == HM_RDMA_MODE_PREFILL_BF16_RS_AG;
@@ -357,7 +430,7 @@ struct Rank {
             else static_cast<uint16_t *>(c.tx)[i] = hm_rdma_f32_to_bf16_rne(f);
         }
         REQUIRE(hm_rdma_engine_allreduce(&engine, &c) == HM_TRANSPORT_OK);
-        REQUIRE(c.result == out.data() + c.slot * stride);
+        REQUIRE(c.result == out.data() + c.slot * slot_stride);
         REQUIRE(c.result == c.result_storage);
         REQUIRE(hm_rdma_collective_result_storage(&engine, &c) == c.result);
         {
@@ -370,7 +443,7 @@ struct Rank {
             auto &link = engine.links[i];
             for (unsigned l = 0; l < link.qps; ++l) {
                 REQUIRE(link.lanes[l].out_last_wr[c.slot] == endpoints[i].last_gather[l][c.slot]);
-                if (bytes == max_payload && c.protocol == 1)
+                if (bytes == max_payload_bytes && c.protocol == 1)
                     REQUIRE(endpoints[i].last_gather[l][c.slot] != 0);
             }
         }
@@ -419,46 +492,81 @@ void test_inline_data_and_chunked_validation() {
         REQUIRE(hm_rdma_engine_acquire_chunked(
                     &engine, 200, HM_RDMA_MODE_PREFILL_BF16_RS_AG, 4, &c) ==
                 HM_TRANSPORT_E_INVALID);
+        REQUIRE(hm_rdma_engine_acquire_ex(
+                    &engine, 128, HM_RDMA_MODE_TWO_ROUND_FP32, 0, 0, 0, &c) ==
+                HM_TRANSPORT_E_INVALID);
+        REQUIRE(hm_rdma_engine_health(&engine) == HM_TRANSPORT_OK);
+        REQUIRE(hm_rdma_engine_acquire_chunked(
+                    &engine, 128, HM_RDMA_MODE_TWO_ROUND_FP32, 4, &c) ==
+                HM_TRANSPORT_E_INVALID);
+        REQUIRE(hm_rdma_engine_health(&engine) == HM_TRANSPORT_OK);
+        REQUIRE(hm_rdma_engine_acquire_ex(
+                    &engine, 128, HM_RDMA_MODE_PREFILL_RS_BF16_AG, 0, 0, 0, &c) ==
+                HM_TRANSPORT_E_INVALID);
+        REQUIRE(hm_rdma_engine_health(&engine) == HM_TRANSPORT_OK);
+        REQUIRE(hm_rdma_engine_acquire_chunked(
+                    &engine, 128, HM_RDMA_MODE_PREFILL_RS_BF16_AG, 4, &c) ==
+                HM_TRANSPORT_E_INVALID);
+        REQUIRE(hm_rdma_engine_health(&engine) == HM_TRANSPORT_OK);
+        REQUIRE(hm_rdma_engine_acquire_ex(
+                    &engine, 128, HM_RDMA_MODE_PREFILL_BF16_RS_AG, 0, 0, 0, &c) ==
+                HM_TRANSPORT_E_INVALID);
+        REQUIRE(hm_rdma_engine_health(&engine) == HM_TRANSPORT_OK);
+        REQUIRE(hm_rdma_engine_acquire_chunked(
+                    &engine, 128, HM_RDMA_MODE_PREFILL_BF16_RS_AG, 4, &c) ==
+                HM_TRANSPORT_E_INVALID);
+        REQUIRE(hm_rdma_engine_health(&engine) == HM_TRANSPORT_OK);
+        REQUIRE(hm_rdma_engine_acquire_chunked(
+                    &engine, 256, HM_RDMA_MODE_PREFILL_BF16_RS_AG, 4, &c) ==
+                HM_TRANSPORT_E_INVALID);
+        REQUIRE(hm_rdma_engine_health(&engine) == HM_TRANSPORT_OK);
     }
-    // Inline packing respects both the granted provider cap and the 96 B cap.
+    // Inline packing respects the granted provider cap, cfg.inline_bytes and
+    // the 96 B cap, including configs that disable or shrink inline data.
     g_verify_inline = true;
-    for (size_t nbytes : {size_t(1), size_t(8), size_t(31), size_t(32),
-                          size_t(33), size_t(64), size_t(95), size_t(96),
-                          size_t(97), size_t(128)}) {
-        auto ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
-        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
-            ranks[r].init(r, HM_RDMA_MAX_LANES, ranks.get());
-        }
-        const uint32_t caps[HM_RDMA_WORLD_SIZE] = {32u, 96u, 101u};
-        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
-            ranks[r].connect();
-            for (auto &link : ranks[r].engine.links) {
-                link.actual_inline = caps[r];
+    for (uint32_t cfg_inline : {0u, 32u, HM_RDMA_INLINE_MAX_BYTES}) {
+        for (size_t nbytes : {size_t(1), size_t(8), size_t(31), size_t(32),
+                              size_t(33), size_t(64), size_t(95), size_t(96),
+                              size_t(97), size_t(128)}) {
+            auto ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
+            for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+                ranks[r].init(r, HM_RDMA_MAX_LANES, ranks.get());
+                ranks[r].engine.cfg.inline_bytes = cfg_inline;
             }
-        }
-        std::thread workers[HM_RDMA_WORLD_SIZE];
-        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
-            workers[r] = std::thread([&, r]() {
-                std::vector<uint8_t> buf(nbytes);
-                if (r == 0) {
-                    for (size_t i = 0; i < nbytes; ++i) {
-                        buf[i] = static_cast<uint8_t>((i * 29u + 11u) & 0xffu);
-                    }
-                } else {
-                    std::memset(buf.data(), 0x5a, nbytes);
+            const uint32_t default_caps[HM_RDMA_WORLD_SIZE] = {32u, 96u, 101u};
+            const uint32_t clamped_caps[HM_RDMA_WORLD_SIZE] = {96u, 96u, 96u};
+            const uint32_t *caps =
+                cfg_inline == HM_RDMA_INLINE_MAX_BYTES ? default_caps : clamped_caps;
+            for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+                ranks[r].connect();
+                for (auto &link : ranks[r].engine.links) {
+                    link.actual_inline = caps[r];
                 }
-                REQUIRE(hm_rdma_broadcast_bytes(
-                            &ranks[r].engine, 0, 0, buf.data(), nbytes) ==
-                        HM_TRANSPORT_OK);
-                if (r != 0) {
-                    for (size_t i = 0; i < nbytes; ++i) {
-                        REQUIRE(buf[i] ==
-                                static_cast<uint8_t>((i * 29u + 11u) & 0xffu));
+            }
+            std::thread workers[HM_RDMA_WORLD_SIZE];
+            for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+                workers[r] = std::thread([&, r]() {
+                    std::vector<uint8_t> buf(nbytes);
+                    if (r == 0) {
+                        for (size_t i = 0; i < nbytes; ++i) {
+                            buf[i] = static_cast<uint8_t>((i * 29u + 11u) & 0xffu);
+                        }
+                    } else {
+                        std::memset(buf.data(), 0x5a, nbytes);
                     }
-                }
-            });
+                    REQUIRE(hm_rdma_broadcast_bytes(
+                                &ranks[r].engine, 0, 0, buf.data(), nbytes) ==
+                            HM_TRANSPORT_OK);
+                    if (r != 0) {
+                        for (size_t i = 0; i < nbytes; ++i) {
+                            REQUIRE(buf[i] ==
+                                    static_cast<uint8_t>((i * 29u + 11u) & 0xffu));
+                        }
+                    }
+                });
+            }
+            for (auto &worker : workers) worker.join();
         }
-        for (auto &worker : workers) worker.join();
     }
     g_verify_inline = false;
 
@@ -481,6 +589,68 @@ void test_inline_data_and_chunked_validation() {
         for (auto &worker : workers) worker.join();
     }
     g_verify_signal_run = false;
+}
+
+void test_exchange_inline_limits() {
+    auto ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        ranks[r].init(r, 1u, ranks.get());
+    }
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        ranks[r].connect();
+        for (auto &link : ranks[r].engine.links) {
+            link.actual_inline = HM_RDMA_INLINE_MAX_BYTES;
+        }
+    }
+    hm_rdma_inline_exchange_t exchange{};
+    std::memset(exchange.local, 0x11, sizeof(exchange.local));
+    exchange.length = 32;
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        ranks[r].engine.cfg.inline_bytes = 0;
+    }
+    REQUIRE(hm_rdma_engine_exchange_inline(&ranks[0].engine, &exchange, 1000) ==
+            HM_TRANSPORT_E_UNSUPPORTED);
+    REQUIRE(hm_rdma_engine_health(&ranks[0].engine) == HM_TRANSPORT_OK);
+
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        ranks[r].engine.cfg.inline_bytes = 32;
+    }
+    hm_rdma_inline_exchange_t too_big = exchange;
+    too_big.length = 33;
+    REQUIRE(hm_rdma_engine_exchange_inline(&ranks[0].engine, &too_big, 1000) ==
+            HM_TRANSPORT_E_UNSUPPORTED);
+    REQUIRE(hm_rdma_engine_health(&ranks[0].engine) == HM_TRANSPORT_OK);
+
+    hm_rdma_inline_exchange_t exchanges[HM_RDMA_WORLD_SIZE]{};
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        exchanges[r].length = 32;
+    }
+    g_verify_inline = true;
+    std::thread workers[HM_RDMA_WORLD_SIZE];
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        workers[r] = std::thread([&, r]() {
+            for (unsigned iter = 0; iter < 3; ++iter) {
+                for (unsigned i = 0; i < 32; ++i) {
+                    exchanges[r].local[i] = static_cast<uint8_t>(
+                        r * 43u + i * 7u + iter * 19u + 5u);
+                }
+                REQUIRE(hm_rdma_engine_exchange_inline(
+                            &ranks[r].engine, &exchanges[r], 1000000000) ==
+                        HM_TRANSPORT_OK);
+                for (unsigned li = 0; li < HM_RDMA_LINKS; ++li) {
+                    const unsigned peer =
+                        ranks[r].engine.links[li].cfg.peer_id;
+                    for (unsigned i = 0; i < 32; ++i) {
+                        const uint8_t expect = static_cast<uint8_t>(
+                            peer * 43u + i * 7u + iter * 19u + 5u);
+                        REQUIRE(exchanges[r].peer[li][i] == expect);
+                    }
+                }
+            }
+        });
+    }
+    for (auto &worker : workers) worker.join();
+    g_verify_inline = false;
 }
 
 void test_chunked_collectives() {
@@ -699,6 +869,52 @@ private:
     unsigned waiting_ = 0;
     unsigned generation_ = 0;
 };
+
+void test_chunked_sq_headroom() {
+    // slots=8, qps=1, max_chunks=64 posts 128 WRs per lane per collective.
+    // Four collectives with held Send CQEs fill the 512-entry SQ; the fifth
+    // acquire must wait for headroom instead of poisoning the engine.
+    constexpr unsigned test_slots = 8;
+    constexpr unsigned test_stride = 20800;
+    constexpr unsigned test_max_payload = 20480;
+    constexpr uint64_t max_sq = 512;
+    auto ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        ranks[r].init(r, 1u, ranks.get(), test_slots, test_stride,
+                      test_max_payload);
+    }
+    g_hold_send_cq.store(true, std::memory_order_release);
+    g_release_send_cq.store(false, std::memory_order_release);
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) ranks[r].connect();
+    RoundBarrier barrier;
+    std::thread workers[HM_RDMA_WORLD_SIZE];
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        workers[r] = std::thread([&, r]() {
+            for (unsigned iter = 0; iter < 10; ++iter) {
+                if (iter == 4) {
+                    barrier.wait();
+                    if (r == 0) {
+                        g_release_send_cq.store(true, std::memory_order_release);
+                    }
+                }
+                ranks[r].run_collective(
+                    test_max_payload, HM_RDMA_MODE_TWO_ROUND_FP32, 64);
+            }
+        });
+    }
+    for (auto &worker : workers) worker.join();
+    g_hold_send_cq.store(false, std::memory_order_release);
+    g_release_send_cq.store(false, std::memory_order_release);
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        REQUIRE(hm_rdma_engine_health(&ranks[r].engine) == HM_TRANSPORT_OK);
+        for (unsigned i = 0; i < HM_RDMA_LINKS; ++i) {
+            const auto &lane = ranks[r].engine.links[i].lanes[0];
+            REQUIRE(lane.posted_wr_total >= max_sq);
+            REQUIRE(lane.posted_wr_total - lane.completed_wr_total <= max_sq);
+            REQUIRE(ranks[r].endpoints[i].deferred_send.empty());
+        }
+    }
+}
 
 void test_broadcast_allreduce_race() {
     constexpr size_t nbytes = 1024;
@@ -1154,6 +1370,7 @@ void test_bootstrap() {
 int main() {
     test_bootstrap();
     test_inline_data_and_chunked_validation();
+    test_exchange_inline_limits();
     test_ready_retirement();
     test_missing_receiver();
     for (unsigned lanes : {1u, 2u, 4u}) {
@@ -1190,6 +1407,7 @@ int main() {
     }
     test_broadcast_bytes();
     test_broadcast_allreduce_race();
+    test_chunked_sq_headroom();
     test_allgather_bytes();
     test_allreduce_signal();
     test_chunked_collectives();
