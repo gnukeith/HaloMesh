@@ -2513,7 +2513,7 @@ __global__ void grouped_fp8_rows(const X *x, hm_weights w, hm_bf16 *y, unsigned 
     constexpr bool shuffle = M == 8 && Lanes == 32 && Columns == 1 &&
                              std::is_same_v<X, hm_bf16>;
     static_assert(Columns == 1 || M == 6 || M == 8);
-    if constexpr (M <= 8) m = M;
+    if constexpr (M <= 9) m = M;
     __shared__ Group cache[M * 32];
     size_t g = blockIdx.y, groups = gridDim.y;
     unsigned t = threadIdx.x, lane = t % Lanes;
@@ -2680,6 +2680,7 @@ hm_status_t grouped_fp8(hm_context c, const X *x, hm_weights w, hm_bf16 *y, unsi
             if (two_columns && m == 8) return run.template operator()<8, 2>();
         }
         if (m <= 8) return dispatch_rows(m, run);
+        if (m == 9) return run.template operator()<9>();
         return run.template operator()<16>();
     }
     if (m <= 48 || (m <= 64 && gemm_cols(m, n) == 16)) {
