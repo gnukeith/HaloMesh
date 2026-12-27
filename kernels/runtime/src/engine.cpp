@@ -239,7 +239,7 @@ void workspace_free(Engine &e) {
     if (e.signals) { report_cleanup(hipHostFree(e.signals)); e.signals = nullptr; }
     if (e.gather_buf) { report_cleanup(hipHostFree(e.gather_buf)); e.gather_buf = nullptr; }
     e.prefetch.stop();
-    e.ffn_graphs.reset();
+    e.ffn_graphs.reset(e.stream);
     for (auto &graph : e.graphs) graph.reset();
     e.graphs.clear();
     std::fill_n(e.warmed,std::size(kDecodeRows),false);
@@ -628,10 +628,16 @@ EngramPolicy engram_policy(const ModelWeights &w, unsigned rank, uint64_t budget
 
 EngramDiagnostics engram_diagnostics(const Engine &e) {
     EngramDiagnostics diag = e.engram_diag;
-    for (int li = 0; li < 2; ++li) {
-        if (!e.eng_reader[li]) continue;
-        const auto &st = e.eng_reader[li]->stats;
-        diag.io[li] = {st.hit_rows, st.miss_rows, st.submitted_blocks, st.wait_calls, st.wait_ns};
+    if (e.prefetch.running()) {
+        // Read mutex-guarded worker snapshot to avoid racing with concurrent gather updates.
+        e.prefetch.read_io_stats(diag.io);
+    } else {
+        for (int li = 0; li < 2; ++li) {
+            if (!e.eng_reader[li]) continue;
+            const auto &st = e.eng_reader[li]->stats;
+            diag.io[li] = {st.hit_rows, st.miss_rows, st.submitted_blocks, st.wait_calls,
+                           st.wait_ns};
+        }
     }
     e.prefetch.read_consumer_stats(diag.consumer_checks, diag.consumer_stalls,
                                    diag.consumer_wait_ns);
@@ -660,6 +666,10 @@ static hm_engine_status_t setup_engram(Engine &e, const hm_runtime_fabric_config
     const uint32_t slots = e.fabric_slots ? e.fabric_slots : HM_RDMA_RING_DEPTH;
     uint64_t avail = e.engram_hot_bytes;
     if (e.node_ram_cap_bytes > 0) {
+        // On rank 0, callers hosting co-located CPU control-plane / Tool Armor /
+        // auxiliary models should set HALOMESH_EXTERNAL_RAM_RESERVE_BYTES alongside
+        // HALOMESH_NODE_RAM_CAP_BYTES so Tier-0/Tier-1 sizing leaves their headroom
+        // intact. Leaving it 0 avoids artificially capping standalone tests and workers.
         const uint64_t vision_bytes =
             uint64_t(e.vision_scratch_bytes) +
             (e.vision_cache.data ? uint64_t(e.vision_cache.capacity) * kVisionSlotBytes : 0ULL) +
@@ -828,7 +838,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     if (e.rho_telemetry && !e.rho_counts) {
         e.rho_counts = static_cast<uint32_t *>(coherent_alloc(4096, nullptr));
         if (!e.rho_counts) return HM_ENGINE_E_HIP;
-        std::memset(e.rho_counts, 0, (3u + kLayers) * sizeof(uint32_t));
+        std::memset(e.rho_counts, 0, 96u * sizeof(uint32_t));
     }
     hm_rdma_config_t rc{};
     if (hm_rdma_config_default(&rc, cfg.node_id) != HM_TRANSPORT_OK) return HM_ENGINE_E_RDMA;

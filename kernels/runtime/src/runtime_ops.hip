@@ -1659,24 +1659,49 @@ void k_dspark_confidence_step(const float *base_dot, const uint16_t *markov_embe
 
 __global__ __launch_bounds__(32)
 void k_count_unique_experts(const uint32_t *ids, uint32_t total_slots, uint32_t experts,
-                            uint32_t layer_idx, uint32_t *out) {
-    __shared__ uint32_t bits[16];
+                            uint32_t layer_idx, uint32_t *out, uint32_t chunk_flags,
+                            uint32_t lane_idx) {
     const uint32_t lane = threadIdx.x;
-    if (lane < 16u) bits[lane] = 0u;
+    if (chunk_flags == 3u) {
+        __shared__ uint32_t bits[16];
+        if (lane < 16u) bits[lane] = 0u;
+        __syncthreads();
+        for (uint32_t i = lane; i < total_slots; i += 32u) {
+            const uint32_t id = ids[i];
+            if (id < experts && id < 512u)
+                atomicOr(&bits[id >> 5], 1u << (id & 31u));
+        }
+        __syncthreads();
+        uint32_t c = lane < 16u ? __popc(bits[lane]) : 0u;
+        for (int o = 16; o; o >>= 1) c += __shfl_down(c, o, 32);
+        if (lane == 0u) {
+            atomicAdd(&out[0], c);
+            atomicAdd(&out[1], total_slots);
+            atomicAdd(&out[2], 1u);
+            if (layer_idx < uint32_t(kLayers)) atomicAdd(&out[3u + layer_idx], c);
+        }
+        return;
+    }
+    // Multi-chunk grouped prefill: accumulate exact expert bitmask union across
+    // chunks of the same layer in per-lane scratch out[64 + lane_idx * 16 .. +15].
+    uint32_t *gbits = out + 64u + (lane_idx & 1u) * 16u;
+    if ((chunk_flags & 1u) && lane < 16u) gbits[lane] = 0u;
     __syncthreads();
     for (uint32_t i = lane; i < total_slots; i += 32u) {
         const uint32_t id = ids[i];
         if (id < experts && id < 512u)
-            atomicOr(&bits[id >> 5], 1u << (id & 31u));
+            atomicOr(&gbits[id >> 5], 1u << (id & 31u));
     }
     __syncthreads();
-    uint32_t c = lane < 16u ? __popc(bits[lane]) : 0u;
-    for (int o = 16; o; o >>= 1) c += __shfl_down(c, o, 32);
-    if (lane == 0u) {
-        atomicAdd(&out[0], c);
-        atomicAdd(&out[1], total_slots);
-        atomicAdd(&out[2], 1u);
-        if (layer_idx < uint32_t(kLayers)) atomicAdd(&out[3u + layer_idx], c);
+    if (lane == 0u) atomicAdd(&out[1], total_slots);
+    if (chunk_flags & 2u) {
+        uint32_t c = lane < 16u ? __popc(gbits[lane]) : 0u;
+        for (int o = 16; o; o >>= 1) c += __shfl_down(c, o, 32);
+        if (lane == 0u) {
+            atomicAdd(&out[0], c);
+            atomicAdd(&out[2], 1u);
+            if (layer_idx < uint32_t(kLayers)) atomicAdd(&out[3u + layer_idx], c);
+        }
     }
 }
 using MoePair = _Float16 __attribute__((ext_vector_type(2)));
@@ -4664,9 +4689,11 @@ void dspark_confidence_step(const float *base_dot, const uint16_t *markov_embed,
                                                                     full_idx, out);
 }
 void count_unique_experts(const uint32_t *ids, uint32_t total_slots, uint32_t experts,
-                          uint32_t layer_idx, uint32_t *out) {
+                          uint32_t layer_idx, uint32_t *out, uint32_t chunk_flags,
+                          uint32_t lane_idx) {
     if (total_slots && out)
-        k_count_unique_experts<<<1, 32, 0, g_stream>>>(ids, total_slots, experts, layer_idx, out);
+        k_count_unique_experts<<<1, 32, 0, g_stream>>>(ids, total_slots, experts, layer_idx, out,
+                                                       chunk_flags, lane_idx);
 }
 void slice_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t src_cols, uint32_t col_off,
                      uint32_t cols, uint16_t *dst) {

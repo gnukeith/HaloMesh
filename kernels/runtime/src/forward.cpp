@@ -1,4 +1,5 @@
 #include "runtime_internal.hpp"
+#include "engram_reader.hpp"
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -232,7 +233,14 @@ void EngramPrefetch::read_consumer_stats(uint64_t (&checks)[2], uint64_t (&stall
     }
 }
 
-hm_engine_status_t EngramPrefetch::start(Engine &e, Gather gather, std::span<uint8_t> test_landing) {
+void EngramPrefetch::read_io_stats(EngramIoCounters (&out)[2]) const {
+    std::lock_guard<std::mutex> lk(stats_mu);
+    out[0] = io_snapshot[0];
+    out[1] = io_snapshot[1];
+}
+
+hm_engine_status_t EngramPrefetch::start(Engine &e, Gather gather, std::span<uint8_t> test_landing,
+                                         bool snapshot_io) {
     if (worker.joinable() || !gather) return HM_ENGINE_E_PROTOCOL;
     uint8_t *host = test_landing.data(), *dev = nullptr;
     if (test_landing.empty()) {
@@ -255,7 +263,13 @@ hm_engine_status_t EngramPrefetch::start(Engine &e, Gather gather, std::span<uin
         }
     }
     cancel = 0;
-    worker = std::thread([this,&e,gather] {
+    {
+        std::lock_guard<std::mutex> lk(stats_mu);
+        io_snapshot[0] = {};
+        io_snapshot[1] = {};
+    }
+    const bool track_io = test_landing.empty() || snapshot_io;
+    worker = std::thread([this,&e,gather,track_io] {
         for (;;) {
             request.wait(0);
             const auto rows = request.load();
@@ -278,6 +292,12 @@ hm_engine_status_t EngramPrefetch::start(Engine &e, Gather gather, std::span<uin
                                   job.ids[li].data(),rows,kEngramChunkRows,job.payloads[li].data(),
                                   0,&ready_rows,publish,&progress,&cancel) == HM_TRANSPORT_OK &&
                      __atomic_load_n(&ready_rows,__ATOMIC_ACQUIRE) == rows;
+                if (track_io && e.eng_reader[li]) {
+                    const auto &st = e.eng_reader[li]->stats;
+                    std::lock_guard<std::mutex> lk(stats_mu);
+                    io_snapshot[li] = {st.hit_rows, st.miss_rows, st.submitted_blocks,
+                                       st.wait_calls, st.wait_ns};
+                }
                 job.ready[li].store(ok ? int(rows) : -1,std::memory_order_release);
                 job.ready[li].notify_all();
             }
@@ -1352,8 +1372,11 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t la
                 auto rc = L.experts_u2_dev ? hm_moe_grouped_prefill_u2(ctx,{gp,L.experts_u2_dev}) :
                                             hm_moe_grouped_prefill(ctx,gp);
                 if (rc != HM_OK) return HM_ENGINE_E_HIP;
-                if (e.rho_telemetry && e.rho_counts)
-                    ops::count_unique_experts(e.gate_ids, cnt * topk, experts, layer, e.rho_counts);
+                if (e.rho_telemetry && e.rho_counts) {
+                    const uint32_t cflags = (r0 == 0u ? 1u : 0u) | (r0 + cnt >= rows ? 2u : 0u);
+                    ops::count_unique_experts(e.gate_ids, cnt * topk, experts, layer, e.rho_counts,
+                                              cflags, e.owner ? 1u : 0u);
+                }
             }
         } else {
             // The fused schedule takes raw routed weights and the text bias.
@@ -1579,7 +1602,7 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
                 if (auto *hit = e.ffn_graphs.find(key)) {
                     st = hit->graph.replay(e.stream);
                 } else {
-                    auto &entry = e.ffn_graphs.allocate_slot(key);
+                    auto &entry = e.ffn_graphs.allocate_slot(key, e.stream);
                     entry.graph.tx = const_cast<void *>(dest);
                     st = entry.graph.begin(e.stream);
                     if (st == HM_ENGINE_OK) st = entry.graph.end(e.stream, launch(&reduction));
@@ -1587,7 +1610,7 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
                         entry.populated = (entry.graph.exec != nullptr);
                         st = entry.graph.replay(e.stream);
                     } else {
-                        e.ffn_graphs.erase(key);
+                        e.ffn_graphs.erase(key, e.stream);
                     }
                 }
             }
@@ -1795,7 +1818,7 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
     status = execute();
     if (status != HM_ENGINE_OK) return status;
     if (shape >= 0) e.warmed[shape] = true;
-    if (e.ffn_graph && rows >= 1u && rows <= kFfnGraphMaxRows && !e.plan.n_image_rows)
+    if (e.hip_graphs && e.ffn_graph && rows >= 1u && rows <= kFfnGraphMaxRows && !e.plan.n_image_rows)
         e.ffn_graphs.mark_warmed(rows);
     return drain_reduction(e);
 }
@@ -2511,7 +2534,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     /* Start async Engram NVMe prefetch for layers 1 and 14 behind embedding + layer 0. */
     e.prefetch.post(rows);
     if (e.rho_telemetry && e.rho_counts) {
-        if (hipMemsetAsync(e.rho_counts, 0, (3u + kLayers) * sizeof(uint32_t), stream) != hipSuccess)
+        if (hipMemsetAsync(e.rho_counts, 0, 96u * sizeof(uint32_t), stream) != hipSuccess)
             return HM_ENGINE_E_HIP;
     }
     hm_engine_status_t st;
@@ -2635,7 +2658,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         st = verify_sharded_unfiltered_batch(e, plan, runs, head, projection, sharded_results);
         if (st != HM_ENGINE_OK) return st;
         uint32_t run_valid[HM_STEP_MAX_SLOTS]{};
-        bool run_has_emit[HM_STEP_MAX_SLOTS]{};
+        bool run_committed[HM_STEP_MAX_SLOTS]{};
         return run_emit_then_bookkeep(
             [&]() -> hm_engine_status_t {
                 for (size_t ri = 0; ri < runs.size(); ++ri) {
@@ -2648,7 +2671,6 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                         s->processed += count;
                         continue;
                     }
-                    run_has_emit[ri] = true;
                     const auto *drafts = plan.spec_drafts + run.row0;
                     const SampleParams &sp = s->sp;
                     auto &emitted_tokens = e.emitted_buf;
@@ -2778,6 +2800,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                         else s->fair_tokens = 0;
                     }
                     s->processed += valid_rows;
+                    run_committed[ri] = true;
                     for (uint32_t tok_id : emitted_tokens) {
                         sink.emit(*s, run.slot_index, tok_id);
                         if (s->finished) break;
@@ -2797,10 +2820,16 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                 }
                 return HM_ENGINE_OK;
             },
-            [&]() -> hm_engine_status_t {
+            [&](hm_engine_status_t emit_st) -> hm_engine_status_t {
                 auto stream0 = static_cast<hipStream_t>(e.stream);
+                hm_engine_status_t rb_st = HM_ENGINE_OK;
+                bool any_committed = false;
+                auto record_err = [&](hm_engine_status_t err) {
+                    if (rb_st == HM_ENGINE_OK && err != HM_ENGINE_OK) rb_st = err;
+                };
                 for (size_t ri = 0; ri < runs.size(); ++ri) {
-                    if (!run_has_emit[ri]) continue;
+                    if (!run_committed[ri]) continue;
+                    any_committed = true;
                     const auto &run = runs[ri];
                     auto &snap = snapshots[run.slot_index];
                     auto *s = e.slot_seq[run.seqslot];
@@ -2817,7 +2846,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                                            e.spec_snap + kJournalBytes + run.slot_index*kSpecSnapCompBytes,
                                            kSpecSnapCompBytes,
                                            hipMemcpyDeviceToDevice, stream0) != hipSuccess)
-                            return HM_ENGINE_E_HIP;
+                            record_err(HM_ENGINE_E_HIP);
                         for (uint32_t cidx = 0; cidx < 3; ++cidx) {
                             float *state = e.comp_state + ((size_t(s->slot) * 3 + cidx) * 4 * kKVDim);
                             ops::compression_step(spec_comp_save_kv(e.spec_snap, cidx) + size_t(run.row0)*kKVDim,
@@ -2837,14 +2866,14 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                             std::memcpy(s->eng_hist, snap.hist, sizeof(snap.hist));
                     }
                     if (!prefill && e.w.dfly) {
-                        st = save_predecessor(e, *s, run.row0, valid_rows);
-                        if (st != HM_ENGINE_OK) return st;
+                        record_err(save_predecessor(e, *s, run.row0, valid_rows));
                     } else if (!multi && spec_any) {
-                        st = mtp_seed(e, valid_rows, row_seqslot, run.row0);
-                        if (st != HM_ENGINE_OK) return st;
+                        record_err(mtp_seed(e, valid_rows, row_seqslot, run.row0));
                     }
                 }
-                if (decodes >= 2) {
+                if (any_committed && multi && !e.w.dfly && spec_any)
+                    record_err(mtp_seed(e, rows, row_seqslot, 0, true));
+                if (emit_st == HM_ENGINE_OK && decodes >= 2) {
                     uint32_t min_fair = UINT32_MAX;
                     for (const auto &run : runs) {
                         if (plan.slots[run.slot_index].kind != 0) continue;
@@ -2857,12 +2886,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                         }
                     }
                 }
+                return rb_st;
+            },
+            [&]() -> hm_engine_status_t {
                 st = post_emit_prefill();
                 if (st != HM_ENGINE_OK) return st;
-                if (multi && !e.w.dfly && spec_any) {
-                    st = mtp_seed(e,rows,row_seqslot,0,true);
-                    if (st != HM_ENGINE_OK) return st;
-                }
                 // Drafting reuses x_norm and logits. Consume every target row first.
                 return finish();
             });
@@ -2872,6 +2900,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             return sm.kind == 1 || sm.kind == 3 ||
                    (!sm.kind && sm.token_count == 1 && (e.adaptive || (sm.sp.flags & 1u)));
         });
+    bool slot_committed[HM_STEP_MAX_SLOTS]{};
     return run_emit_then_bookkeep(
         [&]() -> hm_engine_status_t {
             for (uint32_t r = 0; r < rows; ++r) {
@@ -2893,6 +2922,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                     if (st != HM_ENGINE_OK) return st;
                 }
                 sink.emit(*s,plan.rows[r].slot_index,token);
+                slot_committed[plan.rows[r].slot_index] = true;
                 const auto &meta = plan.slots[plan.rows[r].slot_index];
                 if (!meta.kind) {
                     s->observe(1, 1);
@@ -2912,6 +2942,13 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             }
             return HM_ENGINE_OK;
         },
+        [&](hm_engine_status_t emit_st) -> hm_engine_status_t {
+            for (const auto &run : runs) {
+                if (emit_st == HM_ENGINE_OK || slot_committed[run.slot_index])
+                    e.slot_seq[run.seqslot]->processed += run.count;
+            }
+            return HM_ENGINE_OK;
+        },
         [&]() -> hm_engine_status_t {
             st = post_emit_prefill();
             if (st != HM_ENGINE_OK) return st;
@@ -2928,7 +2965,6 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                     }
                 }
             }
-            for (const auto &run : runs) e.slot_seq[run.seqslot]->processed += run.count;
             return finish();
         });
 }
