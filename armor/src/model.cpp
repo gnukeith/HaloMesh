@@ -736,13 +736,15 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
     float *live_h = h_.data() + size_t(first) * H;
 
     // Embedding lookup into FP32 residual stream (AVX-512 vectorized).
-    for (int t = first; t < end; ++t) {
-        const uint16_t *row = embed_ + size_t(ids[size_t(t)]) * size_t(H);
-        float *dst = h_.data() + size_t(t) * size_t(H);
-        int i = 0;
-        for (; i + 16 <= H; i += 16) _mm512_storeu_ps(dst + i, load_bf16_f32x16(row + i));
-        for (; i < H; ++i) dst[i] = kernels::bf16_to_f32(row[i]);
-    }
+    pool_->parallel_for_checked(live, [&](int /*tid*/, int begin, int stop) {
+        for (int t = first + begin; t < first + stop; ++t) {
+            const uint16_t *row = embed_ + size_t(ids[size_t(t)]) * size_t(H);
+            float *dst = h_.data() + size_t(t) * size_t(H);
+            int i = 0;
+            for (; i + 16 <= H; i += 16) _mm512_storeu_ps(dst + i, load_bf16_f32x16(row + i));
+            for (; i < H; ++i) dst[i] = kernels::bf16_to_f32(row[i]);
+        }
+    });
 
     auto gemm = [&](const uint32_t *ap, const Linear &lin, float *c, int m) {
         kernels::matmul_bf16_packed_ap(ap, packed_weights_.data() + lin.packed_off, c, m, lin.n,
@@ -1142,6 +1144,10 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
             gemm(ap_h_.data(), l.kv, kv_buf_.data(), T);
             pool_->parallel_for_checked(T, [&](int /*tid*/, int begin, int end) {
                 for (int t = begin; t < end; ++t) {
+                    const int sub = pos_to_s22[size_t(t)];
+                    if (sub >= 0)
+                        std::memcpy(h_sub_.data() + size_t(sub) * H, h_.data() + size_t(t) * H,
+                                    size_t(H) * sizeof(float));
                     const float *k_row = kv_buf_.data() + size_t(t) * size_t(2 * KV);
                     const float *v_row = k_row + KV;
                     for (int kh = 0; kh < NKV; ++kh) {
@@ -1154,28 +1160,25 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                 }
             });
 
-            for (int i = 0; i < M_22; ++i) {
-                std::memcpy(h_sub_.data() + size_t(i) * size_t(H),
-                            h_.data() + size_t(s_22[size_t(i)]) * size_t(H),
-                            size_t(H) * sizeof(float));
-            }
             rmsnorm_to_ap_strip(h_sub_.data(), l.op_norm, ap_h_.data(), M_22, H);
             gemm(ap_h_.data(), l.qg, qg_buf_.data(), M_22);
 
             const int qg_stride = H + NH;
-            for (int i = 0; i < M_22; ++i) {
-                alignas(64) float tmp[256];
-                const int pos = s_22[size_t(i)];
-                float *q_row = qg_buf_.data() + size_t(i) * size_t(qg_stride);
-                float *g_row = q_row + H;
-                for (int h = 0; h < NH; ++h) {
-                    float *qh = q_row + size_t(h) * HD;
-                    rmsnorm(qh, l.q_norm, tmp, HD);
-                    std::memcpy(qh, tmp, size_t(HD) * sizeof(float));
-                    rope(qh, pos, true);
+            pool_->parallel_for_checked(M_22, [&](int /*tid*/, int begin, int end) {
+                for (int i = begin; i < end; ++i) {
+                    alignas(64) float tmp[256];
+                    const int pos = s_22[size_t(i)];
+                    float *q_row = qg_buf_.data() + size_t(i) * size_t(qg_stride);
+                    float *g_row = q_row + H;
+                    for (int h = 0; h < NH; ++h) {
+                        float *qh = q_row + size_t(h) * HD;
+                        rmsnorm(qh, l.q_norm, tmp, HD);
+                        std::memcpy(qh, tmp, size_t(HD) * sizeof(float));
+                        rope(qh, pos, true);
+                    }
+                    for (int h = 0; h < NH; ++h) g_row[h] = sigmoid(g_row[h]);
                 }
-                for (int h = 0; h < NH; ++h) g_row[h] = sigmoid(g_row[h]);
-            }
+            });
 
             if (!run_gqa4_to_ap(LayerType::Full, M_22, s_22.data(), qg_buf_.data(), qg_stride, H)) {
                 err = "attention mask/softmax produced invalid state";
@@ -1192,47 +1195,47 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
             if (!check_deadline(deadline, err)) return HM_ARMOR_ERR_TIMEOUT;
 
             gemm(ap_h_.data(), l.conv_in, p1_.data(), M_22);
-            for (int i = 0; i < M_22; ++i) {
-                const float *b = p1_.data() + size_t(i) * size_t(3 * H);
-                const float *x = b + 2 * H;
-                float *hv = p2_.data() + size_t(i) * size_t(H);
-                for (int ch = 0; ch < H; ch += 16)
-                    _mm512_storeu_ps(hv + ch,
-                                     _mm512_mul_ps(_mm512_loadu_ps(b + ch), _mm512_loadu_ps(x + ch)));
-            }
-
+            // Split channels, even for one answer. Each task owns whole packed
+            // K pairs and accumulates every lag in the original order.
+            constexpr int block = 128;
+            const int blocks = (H + block - 1) / block;
             const int strips = (M_out + kernels::kPackM - 1) / kernels::kPackM;
             const size_t strip_stride = kernels::packed_a_strip_stride_u32(H);
-            for (int s = 0; s < strips; ++s) {
-                const int m0 = s * kernels::kPackM;
-                const int rows = std::min(kernels::kPackM, M_out - m0);
-                uint32_t *ap_strip = ap_h_.data() + size_t(s) * strip_stride;
-                alignas(64) float row_buf[2048];
-                for (int r = 0; r < rows; ++r) {
-                    const int si = m0 + r;
-                    const int pos = s_out[size_t(si)];
-                    const int self_idx = pos_to_s22[size_t(pos)];
-                    std::memcpy(h_out_.data() + size_t(si) * size_t(H),
-                                h_sub_.data() + size_t(self_idx) * size_t(H),
-                                size_t(H) * sizeof(float));
-                    const float *c_ptr = p1_.data() + size_t(self_idx) * size_t(3 * H) + H;
-                    for (int ch0 = 0; ch0 < H; ch0 += 16) {
-                        __m512 acc = _mm512_setzero_ps();
-                        for (int j = 0; j < lag_count; ++j) {
-                            int src = pos - (lag_count - 1) + j;
-                            if (src < 0) continue;
-                            int idx = pos_to_s22[size_t(src)];
-                            acc = _mm512_fmadd_ps(
-                                _mm512_loadu_ps(l.conv_w_f32.data() + size_t(j) * size_t(H) + ch0),
-                                _mm512_loadu_ps(p2_.data() + size_t(idx) * size_t(H) + ch0), acc);
+            pool_->parallel_for_checked(strips * blocks, [&](int /*tid*/, int begin, int end) {
+                alignas(64) float row_buf[block];
+                for (int task = begin; task < end; ++task) {
+                    const int s = task / blocks;
+                    const int ch = (task % blocks) * block;
+                    const int width = std::min(block, H - ch);
+                    const int m0 = s * kernels::kPackM;
+                    const int rows = std::min(kernels::kPackM, M_out - m0);
+                    uint32_t *ap_strip = ap_h_.data() + size_t(s) * strip_stride;
+                    for (int r = 0; r < rows; ++r) {
+                        const int si = m0 + r;
+                        const int pos = s_out[size_t(si)];
+                        const int self = pos_to_s22[size_t(pos)];
+                        std::memcpy(h_out_.data() + size_t(si) * H + ch,
+                                    h_sub_.data() + size_t(self) * H + ch, width * sizeof(float));
+                        const float *c = p1_.data() + size_t(self) * (3 * H) + H + ch;
+                        for (int k = 0; k < width; k += 16) {
+                            __m512 acc = _mm512_setzero_ps();
+                            for (int j = 0; j < lag_count; ++j) {
+                                const int src = pos - history + j;
+                                if (src < 0) continue;
+                                const int idx = pos_to_s22[size_t(src)];
+                                const float *b = p1_.data() + size_t(idx) * (3 * H) + ch + k;
+                                __m512 bx = _mm512_mul_ps(_mm512_loadu_ps(b),
+                                                         _mm512_loadu_ps(b + 2 * H));
+                                const float *w = l.conv_w_f32.data() + size_t(j) * H + ch + k;
+                                acc = _mm512_fmadd_ps(_mm512_loadu_ps(w), bx, acc);
+                            }
+                            _mm512_store_ps(row_buf + k, _mm512_mul_ps(acc, _mm512_loadu_ps(c + k)));
                         }
-                        _mm512_store_ps(row_buf + ch0,
-                                        _mm512_mul_ps(acc, _mm512_loadu_ps(c_ptr + ch0)));
+                        pack_f32_slice_to_ap(row_buf, ap_strip, ch / 2, r, width);
                     }
-                    pack_f32_row_to_ap(row_buf, ap_strip, r, H);
+                    zero_ap_slice_tail_rows(ap_strip, ch / 2, rows, width);
                 }
-                zero_ap_tail_rows(ap_strip, rows, H);
-            }
+            });
             gemm(ap_h_.data(), l.conv_out, hn_.data(), M_out);
             run_post_op_and_ffn(l, h_out_.data(), hn_.data(), M_out);
         }
