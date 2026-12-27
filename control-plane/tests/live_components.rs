@@ -9,24 +9,25 @@ use std::time::{Duration, Instant};
 
 use common::{temp_dir, tokenizer as test_tokenizer};
 use halomesh_control_plane::ffi::{
-    ArmorCall, ArmorGuard, ArmorJob, ArmorVerdict, AudioBackend, AudioError, Backend, BackendError,
-    DEFAULT_MAX_BATCH_SEQS, DEFAULT_MIXED_PREFILL_CHUNK, FfiBackend, FfiExtensions, FinishReason,
-    HM_BATCH_FLAG_PREFILL_RING, HM_DRAFT_SOURCE_SUFFIX, HM_DRAFT_SOURCE_TEMPLATE,
-    HM_ENGINE_ABI_VERSION, HM_LIVE_PREFIX_GRANULARITY, HM_MIXED_PREFILL_CHUNK_MAX,
-    HM_PREFILL_RING_CHUNK_SOLO, HM_PREFILL_RING_SLOT, HM_STEP_FLAG_EMIT,
-    HM_STEP_FLAG_FIRST_PREFILL, HM_STEP_FLAG_LAST_CHUNK, HM_STEP_INLINE_TOKENS,
+    ArmorCall, ArmorCancel, ArmorError, ArmorGuard, ArmorJob, ArmorVerdict, AudioBackend,
+    AudioError, Backend, BackendError, DEFAULT_MAX_BATCH_SEQS, DEFAULT_MIXED_PREFILL_CHUNK,
+    FfiBackend, FfiExtensions, FinishReason, HM_BATCH_FLAG_PREFILL_RING, HM_DRAFT_SOURCE_SUFFIX,
+    HM_DRAFT_SOURCE_TEMPLATE, HM_ENGINE_ABI_VERSION, HM_LIVE_PREFIX_GRANULARITY,
+    HM_MIXED_PREFILL_CHUNK_MAX, HM_PREFILL_RING_CHUNK_SOLO, HM_PREFILL_RING_SLOT,
+    HM_STEP_FLAG_EMIT, HM_STEP_FLAG_FIRST_PREFILL, HM_STEP_FLAG_LAST_CHUNK, HM_STEP_INLINE_TOKENS,
     HM_STEP_KIND_CANCEL, HM_STEP_KIND_DECODE, HM_STEP_KIND_PREFILL,
     HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS, HM_STEP_MAX_SLOTS, HM_TOKEN_FLAG_FINAL, HmRuntimeImage,
     HmRuntimeSampleParams, HmStepBatch, HmTokenCb, HmTokenEvent, ImageRecord, LiveArmorConfig,
-    LiveArmorGuard, LiveAudioBackend, LiveAudioConfig, PrefixAttach, SamplingParams, StringSink,
-    TokenSink, UnavailableArmor, UnavailableAudio, model_scope_id,
+    LiveArmorGuard, LiveAudioBackend, LiveAudioConfig, PrefixAttach, PreparedArmor, SamplingParams,
+    StringSink, TokenSink, UnavailableArmor, UnavailableAudio, model_scope_id,
 };
 use halomesh_control_plane::http::{AppConfig, build_router};
 use halomesh_control_plane::keys::{AuthContext, KeyStore};
+use halomesh_control_plane::metrics::Metrics;
 use halomesh_control_plane::prefix::MemoryBudget;
 use halomesh_control_plane::scheduler::{
-    DEFAULT_MAX_SEQS, DEFAULT_SUFFIX_MAX_K, MAX_SUFFIX_K, MAX_VERIFY_TOKENS_PER_BATCH, Scheduler,
-    SchedulerConfig, SchedulerError,
+    DEFAULT_FAIRNESS_LEAD_CAP, DEFAULT_MAX_SEQS, DEFAULT_SUFFIX_MAX_K, MAX_SUFFIX_K,
+    MAX_VERIFY_TOKENS_PER_BATCH, Scheduler, SchedulerConfig, SchedulerError,
 };
 use halomesh_control_plane::session::{SessionKey, SessionRequest};
 use halomesh_control_plane::speculation::SpecScope;
@@ -1071,6 +1072,7 @@ struct SeedRecord {
     seq_id: u32,
     tokens: Vec<u32>,
     source: u32,
+    step: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1355,10 +1357,12 @@ unsafe extern "C" fn batch_mock_seed_drafts(
         // SAFETY: engine passes `count` readable draft tokens for this call.
         unsafe { std::slice::from_raw_parts(tokens, count as usize) }
     };
+    let step = engine.steps.lock().expect("steps").len();
     engine.seeded.lock().expect("seeded").push(SeedRecord {
         seq_id,
         tokens: slice.to_vec(),
         source,
+        step,
     });
     0
 }
@@ -4103,7 +4107,7 @@ fn ffi_three_concurrent_same_scope_agents_coalesce_shared_prefix() {
 }
 
 #[test]
-fn ffi_multichunk_cold_prefill_stays_full_chunk_without_decodes() {
+fn ffi_multichunk_cold_prefill_drr_slices_without_mixed_latch() {
     let engine = BatchMockEngine::new(2).with_first_step_delay(Duration::from_millis(60));
     let ctx = &engine as *const BatchMockEngine as *mut c_void;
     // SAFETY: `engine` outlives `scheduler`.
@@ -4112,7 +4116,7 @@ fn ffi_multichunk_cold_prefill_stays_full_chunk_without_decodes() {
             .with_extensions(batch_ext())
             .with_mixed_batch(true)
             .with_max_batch_seqs(16)
-            .with_solo_prefill_chunk(8192)
+            .with_solo_prefill_chunk(1024)
             .with_mixed_prefill_chunk(256)
     });
     let (dir, auth, scheduler) = scheduler_for(backend);
@@ -4147,18 +4151,416 @@ fn ffi_multichunk_cold_prefill_stays_full_chunk_without_decodes() {
     }
     let records = engine.records();
     let first_seq_id = records[0].slots[0].seq_id;
-    let first_seq_chunks: Vec<u16> = records
+    let prefill_slots: Vec<(usize, u32, u16)> = records
         .iter()
-        .flat_map(|r| r.slots.iter())
-        .filter(|s| s.kind == HM_STEP_KIND_PREFILL && s.seq_id == first_seq_id)
-        .map(|s| s.token_count)
+        .enumerate()
+        .flat_map(|(index, record)| {
+            record
+                .slots
+                .iter()
+                .filter(|slot| slot.kind == HM_STEP_KIND_PREFILL)
+                .map(move |slot| (index, slot.seq_id, slot.token_count))
+        })
         .collect();
-    // 10,000 tokens with solo_prefill_chunk=8192 (balanced 4096 split for 4096..6144):
-    // chunk 1 = 8192, chunk 2 = 1808 (must NOT drop to 256-token mixed chunks!).
-    assert_eq!(
-        first_seq_chunks,
-        vec![8192, 1808],
-        "multi-chunk pure prefill must finish at full chunk size without latching prefill_mixed"
+    for seq_id in [1u32, 2u32] {
+        let chunks: Vec<u16> = prefill_slots
+            .iter()
+            .filter(|(_, id, _)| *id == seq_id)
+            .map(|(_, _, chunk)| *chunk)
+            .collect();
+        assert!(
+            chunks.len() >= 2,
+            "DRR must slice long prefills into bounded chunks: {chunks:?}"
+        );
+        assert!(
+            chunks.iter().all(|&chunk| (1..=1024).contains(&chunk)),
+            "DRR pure-prefill slices must stay within the 1024-token quantum: {chunks:?}"
+        );
+        assert!(
+            chunks.contains(&1024),
+            "DRR must serve full bounded pure-prefill slices: {chunks:?}"
+        );
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|&chunk| usize::from(chunk))
+                .sum::<usize>(),
+            10_000
+        );
+    }
+    let first_seq_last = prefill_slots
+        .iter()
+        .filter(|(_, id, _)| *id == first_seq_id)
+        .map(|(index, _, _)| *index)
+        .max()
+        .expect("first sequence prefills");
+    let other_seq_first = prefill_slots
+        .iter()
+        .filter(|(_, id, _)| *id != first_seq_id)
+        .map(|(index, _, _)| *index)
+        .min()
+        .expect("second sequence prefills");
+    assert!(
+        other_seq_first < first_seq_last,
+        "DRR must interleave prefills instead of finishing one 10K prompt first"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi_admission_decouples_from_yoco_and_bounds_its_solo_slices() {
+    let engine = BatchMockEngine::new(6).with_step_delay(Duration::from_millis(80));
+    let ctx = &engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: `engine` outlives `scheduler`.
+    let backend: Arc<dyn Backend> = Arc::new(unsafe {
+        FfiBackend::new(ctx, batch_mock_step)
+            .with_extensions(batch_ext())
+            .with_mixed_batch(true)
+            .with_max_batch_seqs(16)
+            .with_solo_prefill_chunk(4096)
+            .with_mixed_prefill_chunk(512)
+    });
+    let (dir, auths, scheduler) = scheduler_with_users(backend, &[7, 8]);
+    let auth_a = auths[0].clone();
+    let auth_b = auths[1].clone();
+    let scheduler_a = scheduler.clone();
+    let long = std::thread::spawn(move || {
+        let sink = StringSink::default();
+        scheduler_a
+            .submit_batch(
+                &auth_a,
+                7,
+                "halomesh-model",
+                vec![1u32; 8192],
+                6,
+                false,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &sink,
+            )
+            .expect("long request")
+    });
+    engine.wait_for_steps(1);
+    let short = std::thread::spawn(move || {
+        let sink = StringSink::default();
+        scheduler
+            .submit_batch(
+                &auth_b,
+                8,
+                "halomesh-model",
+                vec![2u32; 16],
+                6,
+                false,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &sink,
+            )
+            .expect("short request must be admitted while YOCO prefill runs")
+    });
+    let long_result = long.join().expect("join long");
+    let short_result = short.join().expect("join short");
+    assert_eq!(long_result.finish_reason, FinishReason::Stop);
+    assert_eq!(short_result.finish_reason, FinishReason::Stop);
+
+    let records = engine.records();
+    let mut yoco_prefills = Vec::new();
+    let mut short_first = None;
+    let mut long_last = None;
+    for (index, record) in records.iter().enumerate() {
+        for slot in &record.slots {
+            if slot.kind != HM_STEP_KIND_PREFILL {
+                continue;
+            }
+            if slot.total_prompt_tokens == 8192 {
+                if slot.late_flags & HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS != 0 {
+                    yoco_prefills.push(index);
+                    long_last = Some(index);
+                }
+            } else if slot.total_prompt_tokens == 16 && short_first.is_none() {
+                short_first = Some(index);
+            }
+        }
+    }
+    assert!(
+        !yoco_prefills.is_empty(),
+        "long solo prefill must enter YOCO mode"
+    );
+    let short_first = short_first.expect("short prefill record");
+    let long_last = long_last.expect("long final prefill record");
+    assert!(
+        short_first < long_last,
+        "unrelated short turn must be admitted and prefilled before the YOCO prefill finishes: {records:?}"
+    );
+    for record in &records {
+        let has_yoco = record
+            .slots
+            .iter()
+            .any(|slot| slot.late_flags & HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS != 0);
+        if has_yoco {
+            assert_eq!(
+                record.n_slots, 1,
+                "pruned YOCO prefill must stay in a solo n_slots==1 step"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi_token_floor_seeds_are_bounded_and_metrics_exposed() {
+    let engine = BatchMockEngine::new(30)
+        .with_first_step_delay(Duration::from_millis(80))
+        .with_emit_tokens((500..530).collect());
+    let metrics = Arc::new(Metrics::new());
+    let ctx = &engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: `engine` outlives `scheduler`.
+    let backend: Arc<dyn Backend> = Arc::new(unsafe {
+        FfiBackend::new(ctx, batch_mock_step)
+            .with_extensions(batch_ext_with_seed_drafts())
+            .with_spec_enabled(true)
+            .with_mixed_batch(true)
+            .with_max_batch_seqs(16)
+            .with_metrics(metrics.clone())
+    });
+    let (dir, auths, scheduler) = scheduler_with_users(backend, &[7]);
+    let auth = auths[0].clone();
+    let scope = SpecScope {
+        user_id: 7,
+        model_id: model_scope_id("halomesh-model"),
+        tokenizer_hash: scheduler.config().tokenizer_fingerprint,
+    };
+    let prompts: Vec<Vec<u32>> = (0..3u32)
+        .map(|stream| (1000 + stream * 20..1006 + stream * 20).collect())
+        .collect();
+    let mut committed = Vec::new();
+    for prompt in &prompts {
+        let mut history = prompt.clone();
+        history.extend(500..530);
+        committed.push(history);
+    }
+    {
+        let mut speculator = scheduler.speculator().lock().expect("speculator");
+        for history in &committed {
+            speculator.commit_tokens(scope, history);
+        }
+    }
+    let barrier = Arc::new(std::sync::Barrier::new(3));
+    let mut handles = Vec::new();
+    for prompt in prompts {
+        let scheduler = scheduler.clone();
+        let auth = auth.clone();
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            let sink = StringSink::default();
+            barrier.wait();
+            scheduler
+                .submit_batch(
+                    &auth,
+                    7,
+                    "halomesh-model",
+                    prompt,
+                    10,
+                    false,
+                    None,
+                    None,
+                    Arc::new(AtomicBool::new(false)),
+                    &sink,
+                )
+                .expect("fairness request")
+        }));
+    }
+    for handle in handles {
+        let result = handle.join().expect("join");
+        assert_eq!(result.finish_reason, FinishReason::Length);
+        assert_eq!(result.output_tokens, 10);
+    }
+    let seeds = engine.seeds();
+    assert!(
+        !seeds.is_empty(),
+        "contended decode must seed suffix drafts"
+    );
+    assert!(
+        seeds
+            .iter()
+            .all(|seed| seed.source == HM_DRAFT_SOURCE_SUFFIX),
+        "unexpected seed sources: {seeds:?}"
+    );
+    let mut per_step: HashMap<usize, Vec<&SeedRecord>> = HashMap::new();
+    for seed in &seeds {
+        per_step.entry(seed.step).or_default().push(seed);
+    }
+    let contended: Vec<&Vec<&SeedRecord>> =
+        per_step.values().filter(|group| group.len() >= 2).collect();
+    assert!(
+        !contended.is_empty(),
+        "expected a contended multi-stream decode seed step: {seeds:?}"
+    );
+    for group in contended {
+        for seed in group {
+            assert!(
+                (1..=DEFAULT_FAIRNESS_LEAD_CAP as usize).contains(&seed.tokens.len()),
+                "lead cap must bound per-step contended draft rows: {seed:?}"
+            );
+        }
+    }
+    assert!(
+        seeds.iter().any(|seed| seed.tokens.first() == Some(&501)),
+        "suffix continuation must seed after prompt history: {seeds:?}"
+    );
+    let snapshot = metrics.snapshot();
+    assert!(snapshot.fairness_steps > 0, "fairness metrics must record");
+    assert!(
+        snapshot.fairness_floor_permille_last >= 1000,
+        "floor metric must be reported"
+    );
+    assert!(
+        snapshot.queue_wait_ms.samples >= 3,
+        "queue wait must record each admission"
+    );
+    let rendered = metrics.render_prometheus();
+    assert!(rendered.contains("halomesh_fairness_steps_total"));
+    assert!(rendered.contains("halomesh_fairness_floor_permille_avg"));
+    assert!(rendered.contains("halomesh_queue_wait_ms_avg"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_armor_prepared_consent_raii_cancel_timeout_and_fail_closed() {
+    let lib = std::env::var("HALOMESH_ARMOR_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| repo_path("armor/build/libhalomesh_armor.so"));
+    if !lib.exists() {
+        eprintln!(
+            "skipping live armor prepared checks: {} missing",
+            lib.display()
+        );
+        return;
+    }
+    let Some(model_dir) = std::env::var("HALOMESH_D1_MODEL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        eprintln!("skipping live armor prepared checks: HALOMESH_D1_MODEL is not set");
+        return;
+    };
+    let guard = LiveArmorGuard::open(&LiveArmorConfig {
+        lib_path: lib.to_string_lossy().into_owned(),
+        model_dir,
+        timeout_ms: 20_000,
+        threads: 0,
+    })
+    .expect("open real d1-2B armor");
+    let benign = ArmorJob {
+        user_id: 7,
+        user_prompt: "Read README.md.".to_owned(),
+        calls: vec![ArmorCall {
+            name: "read_file".to_owned(),
+            arguments_json: r#"{"path":"README.md"}"#.to_owned(),
+        }],
+        d1_attention: "set",
+    };
+    let long_deadline = || Instant::now() + Duration::from_secs(20);
+
+    // Prepared handles freed by Drop without evaluation must not leak or
+    // corrupt the next single-use handle.
+    for _ in 0..4 {
+        let cancel = ArmorCancel::new();
+        match guard
+            .prepare_tool_calls(&benign, long_deadline(), &cancel)
+            .expect("prepare benign")
+        {
+            PreparedArmor::Ready(prepared) => drop(prepared),
+            PreparedArmor::PreRailDenied(reason) => panic!("benign call denied: {reason}"),
+        }
+    }
+
+    // Deterministic pre-rail fails closed before any FabricGate or forward.
+    let rail = ArmorJob {
+        user_id: 7,
+        user_prompt: "List files.".to_owned(),
+        calls: vec![ArmorCall {
+            name: "shell.exec".to_owned(),
+            arguments_json: r#"{"command":"rm -rf /"}"#.to_owned(),
+        }],
+        d1_attention: "set",
+    };
+    let cancel = ArmorCancel::new();
+    match guard
+        .prepare_tool_calls(&rail, long_deadline(), &cancel)
+        .expect("pre-rail is a closed verdict")
+    {
+        PreparedArmor::PreRailDenied(reason) => {
+            assert!(reason.contains("deterministic rail"), "reason: {reason}");
+        }
+        PreparedArmor::Ready(_) => panic!("destructive rail call was prepared"),
+    }
+
+    // Token-budget overflow fails closed during prepare and frees any handle.
+    let oversized = ArmorJob {
+        user_id: 7,
+        user_prompt: "Do benign work. ".repeat(600),
+        calls: benign.calls.clone(),
+        d1_attention: "set",
+    };
+    let cancel = ArmorCancel::new();
+    let overflow = guard
+        .prepare_tool_calls(&oversized, long_deadline(), &cancel)
+        .err()
+        .expect("oversized prompt must fail closed");
+    assert!(
+        matches!(overflow, ArmorError::OverTokenBudget(_)),
+        "unexpected error: {overflow:?}"
+    );
+
+    // Cancellation after prepare fails closed and still frees the handle.
+    let cancel = ArmorCancel::new();
+    let prepared = match guard
+        .prepare_tool_calls(&benign, long_deadline(), &cancel)
+        .expect("prepare before cancel")
+    {
+        PreparedArmor::Ready(prepared) => prepared,
+        PreparedArmor::PreRailDenied(reason) => panic!("benign call denied: {reason}"),
+    };
+    cancel.cancel();
+    let cancelled = guard
+        .evaluate_prepared_tool_calls(prepared, &benign, long_deadline(), &cancel)
+        .expect_err("cancelled prepared evaluation must fail closed");
+    assert_eq!(cancelled, ArmorError::Cancelled);
+
+    // Expired deadline fails closed and still frees the handle.
+    let cancel = ArmorCancel::new();
+    let expired =
+        guard.prepare_tool_calls(&benign, Instant::now() + Duration::from_millis(1), &cancel);
+    match expired {
+        Err(ArmorError::TimedOut) => {}
+        Ok(PreparedArmor::PreRailDenied(reason)) => panic!("benign call denied: {reason}"),
+        Ok(PreparedArmor::Ready(prepared)) => {
+            let error = guard
+                .evaluate_prepared_tool_calls(
+                    prepared,
+                    &benign,
+                    Instant::now() + Duration::from_millis(1),
+                    &cancel,
+                )
+                .expect_err("expired prepared consent must fail closed");
+            assert_eq!(error, ArmorError::TimedOut);
+        }
+        Err(other) => panic!("unexpected prepare error: {other:?}"),
+    }
+
+    // Real forward still succeeds after all error/free paths.
+    let cancel = ArmorCancel::new();
+    let prepared = match guard
+        .prepare_tool_calls(&benign, long_deadline(), &cancel)
+        .expect("prepare final benign")
+    {
+        PreparedArmor::Ready(prepared) => prepared,
+        PreparedArmor::PreRailDenied(reason) => panic!("benign call denied: {reason}"),
+    };
+    let verdict = guard
+        .evaluate_prepared_tool_calls(prepared, &benign, long_deadline(), &cancel)
+        .expect("evaluate final benign");
+    assert_eq!(verdict, ArmorVerdict::Allow);
 }

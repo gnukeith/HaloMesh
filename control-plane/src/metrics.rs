@@ -74,6 +74,13 @@ pub struct MetricsSnapshot {
     pub prefix_first_diff_page_last: i64,
     pub prefix_diverged_before_system_tools: u64,
     pub prefix_hit_ratio_milli_avg: u64,
+    pub fairness_steps: u64,
+    pub fairness_floor_permille_last: u64,
+    pub fairness_floor_permille_avg: u64,
+    pub fairness_lead_capped_streams: u64,
+    pub fairness_min_committed_tokens_last: u64,
+    pub fairness_max_committed_tokens_last: u64,
+    pub queue_wait_ms: RangeMetric,
     pub per_user: BTreeMap<u32, UserUsage>,
     pub per_model: BTreeMap<String, ModelUsage>,
 }
@@ -110,6 +117,16 @@ pub struct Metrics {
     prefix_diverged_before_system_tools: AtomicU64,
     prefix_hit_ratio_milli_sum: AtomicU64,
     prefix_hit_ratio_milli_count: AtomicU64,
+    fairness_steps: AtomicU64,
+    fairness_floor_sum: AtomicU64,
+    fairness_floor_last: AtomicU64,
+    fairness_lead_capped: AtomicU64,
+    fairness_min_committed_last: AtomicU64,
+    fairness_max_committed_last: AtomicU64,
+    queue_wait_min: AtomicU64,
+    queue_wait_max: AtomicU64,
+    queue_wait_sum: AtomicU64,
+    queue_wait_count: AtomicU64,
     per_user: Mutex<BTreeMap<u32, UserUsage>>,
     per_model: Mutex<BTreeMap<String, ModelUsage>>,
 }
@@ -141,6 +158,16 @@ impl Metrics {
             prefix_diverged_before_system_tools: AtomicU64::new(0),
             prefix_hit_ratio_milli_sum: AtomicU64::new(0),
             prefix_hit_ratio_milli_count: AtomicU64::new(0),
+            fairness_steps: AtomicU64::new(0),
+            fairness_floor_sum: AtomicU64::new(0),
+            fairness_floor_last: AtomicU64::new(0),
+            fairness_lead_capped: AtomicU64::new(0),
+            fairness_min_committed_last: AtomicU64::new(0),
+            fairness_max_committed_last: AtomicU64::new(0),
+            queue_wait_min: AtomicU64::new(u64::MAX),
+            queue_wait_max: AtomicU64::new(0),
+            queue_wait_sum: AtomicU64::new(0),
+            queue_wait_count: AtomicU64::new(0),
             per_user: Mutex::new(BTreeMap::new()),
             per_model: Mutex::new(BTreeMap::new()),
         }
@@ -236,6 +263,38 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record one contended decode-step fairness decision: the common
+    /// committed-token floor selected by `token_floor_drafts`, the committed
+    /// range across active streams, and how many streams the lead cap throttled.
+    pub fn record_fairness(
+        &self,
+        target_permille: u32,
+        min_committed: u64,
+        max_committed: u64,
+        lead_capped_streams: u32,
+    ) {
+        self.fairness_steps.fetch_add(1, Ordering::Relaxed);
+        self.fairness_floor_sum
+            .fetch_add(u64::from(target_permille), Ordering::Relaxed);
+        self.fairness_floor_last
+            .store(u64::from(target_permille), Ordering::Relaxed);
+        self.fairness_lead_capped
+            .fetch_add(u64::from(lead_capped_streams), Ordering::Relaxed);
+        self.fairness_min_committed_last
+            .store(min_committed, Ordering::Relaxed);
+        self.fairness_max_committed_last
+            .store(max_committed, Ordering::Relaxed);
+    }
+
+    /// Record how long a queued request waited between submission and
+    /// admission into the engine worker.
+    pub fn record_queue_wait_ms(&self, wait_ms: u64) {
+        Self::update_min(&self.queue_wait_min, wait_ms);
+        Self::update_max(&self.queue_wait_max, wait_ms);
+        self.queue_wait_sum.fetch_add(wait_ms, Ordering::Relaxed);
+        self.queue_wait_count.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn range(min: &AtomicU64, max: &AtomicU64, sum: &AtomicU64, count: &AtomicU64) -> RangeMetric {
         let samples = count.load(Ordering::Relaxed);
         if samples == 0 {
@@ -261,6 +320,7 @@ impl Metrics {
             .map(|guard| guard.clone())
             .unwrap_or_default();
         let prefix_hit_count = self.prefix_hit_ratio_milli_count.load(Ordering::Relaxed);
+        let fairness_steps = self.fairness_steps.load(Ordering::Relaxed);
         MetricsSnapshot {
             requests: self.requests.load(Ordering::Relaxed),
             ttft_ms: Self::range(
@@ -289,6 +349,26 @@ impl Metrics {
                 .load(Ordering::Relaxed)
                 .checked_div(prefix_hit_count)
                 .unwrap_or(0),
+            fairness_steps,
+            fairness_floor_permille_last: self.fairness_floor_last.load(Ordering::Relaxed),
+            fairness_floor_permille_avg: self
+                .fairness_floor_sum
+                .load(Ordering::Relaxed)
+                .checked_div(fairness_steps)
+                .unwrap_or(0),
+            fairness_lead_capped_streams: self.fairness_lead_capped.load(Ordering::Relaxed),
+            fairness_min_committed_tokens_last: self
+                .fairness_min_committed_last
+                .load(Ordering::Relaxed),
+            fairness_max_committed_tokens_last: self
+                .fairness_max_committed_last
+                .load(Ordering::Relaxed),
+            queue_wait_ms: Self::range(
+                &self.queue_wait_min,
+                &self.queue_wait_max,
+                &self.queue_wait_sum,
+                &self.queue_wait_count,
+            ),
             per_user,
             per_model,
         }
@@ -340,6 +420,35 @@ impl Metrics {
             "halomesh_prefix_hit_ratio_milli_avg {}",
             snap.prefix_hit_ratio_milli_avg
         );
+        let _ = writeln!(out, "halomesh_fairness_steps_total {}", snap.fairness_steps);
+        let _ = writeln!(
+            out,
+            "halomesh_fairness_floor_permille_last {}",
+            snap.fairness_floor_permille_last
+        );
+        let _ = writeln!(
+            out,
+            "halomesh_fairness_floor_permille_avg {}",
+            snap.fairness_floor_permille_avg
+        );
+        let _ = writeln!(
+            out,
+            "halomesh_fairness_lead_capped_streams_total {}",
+            snap.fairness_lead_capped_streams
+        );
+        let _ = writeln!(
+            out,
+            "halomesh_fairness_min_committed_tokens_last {}",
+            snap.fairness_min_committed_tokens_last
+        );
+        let _ = writeln!(
+            out,
+            "halomesh_fairness_max_committed_tokens_last {}",
+            snap.fairness_max_committed_tokens_last
+        );
+        let _ = writeln!(out, "halomesh_queue_wait_ms_min {}", snap.queue_wait_ms.min);
+        let _ = writeln!(out, "halomesh_queue_wait_ms_avg {}", snap.queue_wait_ms.avg);
+        let _ = writeln!(out, "halomesh_queue_wait_ms_max {}", snap.queue_wait_ms.max);
         for (user, usage) in &snap.per_user {
             let _ = writeln!(
                 out,

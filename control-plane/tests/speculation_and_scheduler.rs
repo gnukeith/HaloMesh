@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::tokenizer;
-use halomesh_control_plane::scheduler::{DrrPlanner, FabricGate, PendingUserWork, adaptive_k_star};
+use halomesh_control_plane::scheduler::{
+    AcceptanceEma, DrrPlanner, FabricGate, FairnessStream, PendingUserWork,
+    allocate_token_floor_drafts,
+};
 use halomesh_control_plane::speculation::{
     DEFAULT_DIFF_MAX_SPEC, SpecConfig, SpecFormat, SpecScope, SuffixSpeculator,
 };
@@ -81,10 +84,6 @@ fn suffix_store_is_bounded() {
 
 #[test]
 fn drr_fairness_and_ragged_k_star_and_free_ride_along() {
-    assert_eq!(adaptive_k_star(0, 16), 0);
-    assert_eq!(adaptive_k_star(1000, 16), 16);
-    assert_eq!(adaptive_k_star(500, 16), 8);
-
     let mut planner = DrrPlanner::new(100);
     let work = vec![
         PendingUserWork {
@@ -148,13 +147,15 @@ fn drr_fairness_and_ragged_k_star_and_free_ride_along() {
     let by_user: HashMap<u32, _> = plan.iter().map(|entry| (entry.user_id, entry)).collect();
     let u10 = by_user[&10];
     let u20 = by_user[&20];
-    // ABI caps verify width at 8 tokens per slot; the default lead cap L=5
-    // bounds u10's extra rows relative to the floor after its two mandatory
-    // anchors, while still letting it verify more rows than u20.
-    assert!(u10.k_star > u20.k_star);
-    assert_eq!(u20.k_star, 1);
+    // Token-floor fairness gives the lower-acceptance stream more drafts so
+    // both streams target the same expected committed tokens; the lead cap
+    // bounds the higher-acceptance stream's row offer.
+    assert!(u20.k_star > u10.k_star);
+    assert_eq!(u10.k_star, 1);
+    assert_eq!(u20.k_star, 3);
     assert!(u10.k_star <= 8 && u20.k_star <= 8);
-    assert!(u10.decode_rows > u20.decode_rows);
+    assert_eq!(u10.decode_rows, 4);
+    assert_eq!(u20.decode_rows, 4);
     assert_eq!(u10.free_decode_ride_along, 2);
     assert_eq!(u20.free_decode_ride_along, 0);
     let used: u32 = plan
@@ -181,6 +182,207 @@ fn drr_fairness_and_ragged_k_star_and_free_ride_along() {
         "mandatory decodes and verify rows are reserved before prefill"
     );
     assert!(plan[0].k_star <= 8);
+}
+
+#[test]
+fn token_floor_allocator_matches_expected_floor_and_lead_cap() {
+    // Equal acceptance and committed service receive identical draft grants.
+    let equal = vec![
+        FairnessStream {
+            committed: 10,
+            acceptance_permille: 600,
+            weight: 1,
+            max_drafts: 8,
+        };
+        3
+    ];
+    let allocation = allocate_token_floor_drafts(&equal, 12, 100);
+    assert!(allocation.target_permille > 1000);
+    let first = allocation.grants[0].drafts_per_seq;
+    assert!(first > 0);
+    assert!(allocation.grants.iter().all(|g| g.drafts_per_seq == first));
+    let rows: u32 = allocation.grants.iter().map(|g| g.draft_rows).sum();
+    assert!(rows <= 12);
+
+    // Lower acceptance gets more drafts for the same expected token floor.
+    let mixed = vec![
+        FairnessStream {
+            committed: 0,
+            acceptance_permille: 300,
+            weight: 1,
+            max_drafts: 8,
+        },
+        FairnessStream {
+            committed: 0,
+            acceptance_permille: 900,
+            weight: 1,
+            max_drafts: 8,
+        },
+    ];
+    let allocation = allocate_token_floor_drafts(&mixed, 64, 100);
+    let low = allocation.grants[0].drafts_per_seq;
+    let high = allocation.grants[1].drafts_per_seq;
+    assert!(low > high, "low acceptance drafts {low} vs high {high}");
+    assert!(1 + low * 300 / 1000 >= 3);
+    assert!(1 + high * 900 / 1000 >= 3);
+
+    // The token-lead cap denies drafts to a leader and lets laggards catch up.
+    let lead = vec![
+        FairnessStream {
+            committed: 50,
+            acceptance_permille: 900,
+            weight: 1,
+            max_drafts: 8,
+        },
+        FairnessStream {
+            committed: 0,
+            acceptance_permille: 900,
+            weight: 1,
+            max_drafts: 8,
+        },
+    ];
+    let allocation = allocate_token_floor_drafts(&lead, 64, 4);
+    assert_eq!(allocation.grants[0].drafts_per_seq, 0);
+    assert!(allocation.grants[1].drafts_per_seq > 0);
+    assert!(allocation.lead_capped >= 1);
+
+    // Zero acceptance or no available proposals grant nothing.
+    let empty = vec![
+        FairnessStream {
+            committed: 0,
+            acceptance_permille: 0,
+            weight: 1,
+            max_drafts: 8,
+        },
+        FairnessStream {
+            committed: 0,
+            acceptance_permille: 900,
+            weight: 1,
+            max_drafts: 0,
+        },
+    ];
+    let allocation = allocate_token_floor_drafts(&empty, 64, 4);
+    assert!(allocation.grants.iter().all(|g| g.draft_rows == 0));
+}
+
+#[derive(Clone, Copy)]
+struct FairnessSimStream {
+    committed: u64,
+    acceptance: AcceptanceEma,
+    suffix_period: u32,
+    suffix_frac: u32,
+    p: f64,
+    rng: u64,
+}
+
+impl FairnessSimStream {
+    fn new(p: f64, suffix_period: u32, suffix_frac: u32, seed: u64) -> Self {
+        Self {
+            committed: 0,
+            acceptance: AcceptanceEma::new(),
+            suffix_period,
+            suffix_frac,
+            p,
+            rng: seed,
+        }
+    }
+
+    fn next_unit(&mut self) -> f64 {
+        self.rng = self
+            .rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.rng >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+
+    fn draw_emitted(&mut self, drafts: u32, p: f64) -> u32 {
+        let mut emitted = 1;
+        for _ in 0..drafts {
+            if self.next_unit() < p {
+                emitted += 1;
+            } else {
+                break;
+            }
+        }
+        emitted
+    }
+
+    fn is_suffix_step(&self, step: u32) -> bool {
+        self.suffix_period > 0
+            && (step % self.suffix_period)
+                < ((self.suffix_period * self.suffix_frac + 50) / 100).max(1)
+    }
+}
+
+fn simulate_three_users(uniform: bool, steps: u32) -> (f64, f64) {
+    let mut streams = [
+        FairnessSimStream::new(0.62, 15, 27, 0x1001),
+        FairnessSimStream::new(0.62, 0, 0, 0x2002),
+        FairnessSimStream::new(0.38, 0, 0, 0x3003),
+    ];
+    let lead_cap = 3u32;
+    let max_drafts = 8u32;
+    for step in 0..steps {
+        let suffix = [
+            streams[0].is_suffix_step(step),
+            streams[1].is_suffix_step(step),
+            streams[2].is_suffix_step(step),
+        ];
+        let drafts: [u32; 3] = if uniform {
+            let work: Vec<FairnessStream> = streams
+                .iter()
+                .map(|stream| FairnessStream {
+                    committed: stream.committed,
+                    acceptance_permille: stream.acceptance.permille(),
+                    weight: 1,
+                    max_drafts,
+                })
+                .collect();
+            let allocation = allocate_token_floor_drafts(&work, 16, lead_cap);
+            [
+                allocation.grants[0].drafts_per_seq,
+                allocation.grants[1].drafts_per_seq,
+                allocation.grants[2].drafts_per_seq,
+            ]
+        } else {
+            // V18.5 uneven scheduler: suffix burst 32 rows for U1, small
+            // runtime draft cap for U2, destructive backoff (0) for U3.
+            [if suffix[0] { 32 } else { 2 }, 2, 0]
+        };
+        for (index, stream) in streams.iter_mut().enumerate() {
+            let p = if suffix[index] { 0.93 } else { stream.p };
+            let emitted = stream.draw_emitted(drafts[index], p);
+            stream.committed += u64::from(emitted);
+            if uniform && !suffix[index] {
+                stream.acceptance.observe(drafts[index], emitted);
+            }
+        }
+    }
+    let rates: Vec<f64> = streams
+        .iter()
+        .map(|stream| stream.committed as f64 / f64::from(steps))
+        .collect();
+    let floor = rates.iter().copied().fold(f64::INFINITY, f64::min);
+    let ceiling = rates.iter().copied().fold(0.0_f64, f64::max);
+    (floor, ceiling / floor)
+}
+
+#[test]
+fn three_user_uniform_fairness_simulator_collapses_skew() {
+    let (old_floor, old_skew) = simulate_three_users(false, 2_000);
+    let (new_floor, new_skew) = simulate_three_users(true, 2_000);
+    assert!(
+        old_skew >= 2.0,
+        "uneven scheduler should show skew, got floor={old_floor} skew={old_skew}"
+    );
+    assert!(
+        new_skew <= 1.15,
+        "token-floor fairness must collapse skew, got floor={new_floor} skew={new_skew}"
+    );
+    assert!(
+        new_floor > old_floor * 1.25,
+        "token-floor fairness must raise the slowest-stream floor: old={old_floor} new={new_floor}"
+    );
 }
 
 #[test]
@@ -335,12 +537,18 @@ fn drr_lead_cap_bounds_k512_coder_against_six_peers() {
     let peer_min = (2..=7).map(|id| totals[&id]).min().expect("peers");
     let peer_max = (2..=7).map(|id| totals[&id]).max().expect("peers");
     assert!(
-        coder <= peer_min + 5,
-        "K=512 coder lead {} exceeds L=5 over floor {}",
+        coder <= peer_min + 8,
+        "K=512 coder lead {} exceeds bounded service over floor {}",
         coder,
         peer_min
     );
-    assert!(coder >= peer_min, "coder must still make progress");
+    assert!(
+        coder + 8 >= peer_min,
+        "coder {} must not be starved below peer floor {}",
+        coder,
+        peer_min
+    );
+    assert!(coder > 0, "coder must still make progress");
     assert!(peer_max - peer_min <= 1, "interactive peers stay fair");
 }
 

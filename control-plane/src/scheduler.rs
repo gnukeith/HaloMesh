@@ -25,11 +25,11 @@ use crate::prefix::{
 };
 use crate::session::SessionRequest;
 use crate::speculation::{SpecConfig, SuffixSpeculator};
+
 use crate::template::DsmlTemplatePlan;
 
 /// Per-active-sequence resident state (sliding-window ring + compressor state).
 pub const ACTIVE_SEQ_STATE_BYTES: u64 = ACTIVE_WINDOW_RING_BYTES + COMPRESSOR_STATE_BYTES;
-pub const DRR_QUANTUM_TOKENS: u32 = 256;
 /// ABI `hm_step_slot_t::token_count` for verify slots is at most 8.
 pub const MAX_VERIFY_TOKENS_PER_SLOT: u32 = 8;
 pub const MAX_VERIFY_TOKENS_PER_BATCH: u32 = 512;
@@ -38,10 +38,48 @@ pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 1_048_576;
 pub const DEFAULT_MAX_SEQS: u32 = 256;
 pub const DEFAULT_SUFFIX_MAX_K: u32 = 128;
 pub const MAX_SUFFIX_K: u32 = 512;
-/// Bounded token lead across concurrent ready decoders. One K=128/512 suffix
-/// coder cannot run away and starve interactive peers.
-pub const DEFAULT_FAIRNESS_LEAD_CAP: u32 = 5;
+/// Bounded token lead across concurrent ready decoders. One high-acceptance
+/// suffix coder cannot run away and starve interactive peers.
+pub const DEFAULT_FAIRNESS_LEAD_CAP: u32 = 3;
 pub const MAX_FAIRNESS_LEAD_CAP: u32 = 512;
+/// Per-stream draft ceiling under token-floor fairness. Solo decode keeps its
+/// full suffix/template budget; contended decode spends at most this many rows
+/// per stream so one stream cannot inflate every peer's step latency.
+pub const DEFAULT_FAIRNESS_MAX_DRAFTS: u32 = MAX_SPEC_K;
+pub const MAX_FAIRNESS_MAX_DRAFTS: u32 = MAX_SPEC_K;
+/// Bounded DRR slice served to one prefill user while peers wait.
+pub const MIN_DRR_PREFILL_QUANTUM: u32 = 256;
+pub const DEFAULT_DRR_PREFILL_QUANTUM: u32 = 1024;
+pub const MAX_DRR_PREFILL_QUANTUM: u32 = 4096;
+
+/// Worker-side fairness knobs shared by decode draft seeding and DRR prefill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FairnessConfig {
+    pub lead_cap: u32,
+    pub max_drafts: u32,
+    pub drr_prefill_quantum: u32,
+}
+
+impl Default for FairnessConfig {
+    fn default() -> Self {
+        Self {
+            lead_cap: DEFAULT_FAIRNESS_LEAD_CAP,
+            max_drafts: DEFAULT_FAIRNESS_MAX_DRAFTS,
+            drr_prefill_quantum: DEFAULT_DRR_PREFILL_QUANTUM,
+        }
+    }
+}
+
+impl FairnessConfig {
+    pub fn clamped(mut self) -> Self {
+        self.lead_cap = self.lead_cap.clamp(1, MAX_FAIRNESS_LEAD_CAP);
+        self.max_drafts = self.max_drafts.clamp(1, MAX_FAIRNESS_MAX_DRAFTS);
+        self.drr_prefill_quantum = self
+            .drr_prefill_quantum
+            .clamp(MIN_DRR_PREFILL_QUANTUM, MAX_DRR_PREFILL_QUANTUM);
+        self
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerConfig {
@@ -52,6 +90,8 @@ pub struct SchedulerConfig {
     pub tokenizer_fingerprint: [u8; 32],
     pub suffix_max_k: u32,
     pub fairness_lead_cap: u32,
+    pub fairness_max_drafts: u32,
+    pub drr_prefill_quantum: u32,
 }
 
 impl Default for SchedulerConfig {
@@ -64,6 +104,8 @@ impl Default for SchedulerConfig {
             tokenizer_fingerprint: [0; 32],
             suffix_max_k: DEFAULT_SUFFIX_MAX_K,
             fairness_lead_cap: DEFAULT_FAIRNESS_LEAD_CAP,
+            fairness_max_drafts: DEFAULT_FAIRNESS_MAX_DRAFTS,
+            drr_prefill_quantum: DEFAULT_DRR_PREFILL_QUANTUM,
         }
     }
 }
@@ -309,14 +351,259 @@ impl Drop for BurstGuard<'_> {
     }
 }
 
-/// Ragged adaptive K*: per-user/session speculation length from recent
-/// acceptance. Zero acceptance disables speculation; higher acceptance grows K.
-pub fn adaptive_k_star(acceptance_permille: u32, max_k: u32) -> u32 {
-    if acceptance_permille == 0 || max_k == 0 {
-        return 0;
+/// Per-stream EWMA acceptance tracker in permille.
+///
+/// Starts from a decayed Beta prior of 0.5 so a stream that is temporarily
+/// scheduled with zero drafts never freezes at zero acceptance. Observations
+/// treat every emitted token past the anchor as one accepted draft.
+#[derive(Debug, Clone, Copy)]
+pub struct AcceptanceEma {
+    success: f64,
+    attempts: f64,
+}
+
+impl Default for AcceptanceEma {
+    fn default() -> Self {
+        Self::new()
     }
-    let scaled = (u64::from(acceptance_permille.min(1000)) * u64::from(max_k)) / 1000;
-    (scaled as u32).clamp(1, max_k)
+}
+
+impl AcceptanceEma {
+    pub fn new() -> Self {
+        Self {
+            success: 1.0,
+            attempts: 2.0,
+        }
+    }
+
+    /// Current acceptance probability in permille, clamped to `150..=950`.
+    pub fn permille(&self) -> u32 {
+        let ratio = (self.success + 1.0) / (self.attempts + 2.0);
+        (ratio.clamp(0.15, 0.95) * 1000.0).round() as u32
+    }
+
+    /// Fold one decode step's offered drafts and emitted tokens into the EWMA.
+    pub fn observe(&mut self, offered: u32, emitted: u32) {
+        let accepted = u64::from(emitted.saturating_sub(1).min(offered)) as f64;
+        self.success = self.success * 0.98 + accepted;
+        self.attempts = self.attempts * 0.98 + f64::from(offered);
+    }
+}
+
+/// One planning entry for the token-floor draft allocator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FairnessStream {
+    /// Cumulative committed tokens for this stream/user (for `fairness_lead_allow`).
+    pub committed: u64,
+    /// EWMA draft acceptance in permille (`1000` = every draft accepted).
+    pub acceptance_permille: u32,
+    /// Number of active decode sequences sharing this entry (rows = weight * drafts).
+    pub weight: u32,
+    /// Per-sequence draft cap available this step.
+    pub max_drafts: u32,
+}
+
+/// Per-entry token-floor grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FairnessGrant {
+    /// Draft count per sequence (the requested `k_star`).
+    pub drafts_per_seq: u32,
+    /// Verification rows actually granted (`<= weight * max_drafts`).
+    pub draft_rows: u32,
+}
+
+/// Result of one token-floor draft allocation step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FairnessAllocation {
+    pub target_permille: u32,
+    pub grants: Vec<FairnessGrant>,
+    /// Streams whose draft offer was reduced by the token-lead cap.
+    pub lead_capped: u32,
+    pub min_committed: u64,
+    pub max_committed: u64,
+}
+
+/// Allocate verification rows so every active stream targets the same expected
+/// committed-token floor, bounded by the token lead over the slowest stream.
+///
+/// Uses the Anneal-verified `token_floor_drafts` primitive for per-stream draft
+/// counts and `fairness_lead_allow` to keep an ahead stream from running away.
+/// The returned grants never exceed `row_budget`.
+pub fn allocate_token_floor_drafts(
+    streams: &[FairnessStream],
+    row_budget: u32,
+    lead_cap: u32,
+) -> FairnessAllocation {
+    if streams.is_empty() {
+        return FairnessAllocation {
+            target_permille: 1000,
+            grants: Vec::new(),
+            lead_capped: 0,
+            min_committed: 0,
+            max_committed: 0,
+        };
+    }
+    let min_committed = streams
+        .iter()
+        .map(|stream| stream.committed)
+        .min()
+        .unwrap_or(0);
+    let max_committed = streams
+        .iter()
+        .map(|stream| stream.committed)
+        .max()
+        .unwrap_or(0);
+    let mut allowed_rows = Vec::with_capacity(streams.len());
+    let mut lead_capped = 0u32;
+    for stream in streams {
+        let offer = if stream.weight == 0 || stream.max_drafts == 0 {
+            0
+        } else {
+            u64::from(stream.weight)
+                .saturating_mul(u64::from(stream.max_drafts))
+                .min(u64::from(u32::MAX)) as u32
+        };
+        let allowed = if offer == 0 {
+            0
+        } else if lead_cap == 0 {
+            offer
+        } else {
+            halomesh_core::fairness_lead_allow(
+                stream.committed,
+                min_committed,
+                u64::from(lead_cap),
+                offer,
+            )
+        };
+        if allowed < offer {
+            lead_capped = lead_capped.saturating_add(1);
+        }
+        allowed_rows.push(allowed);
+    }
+    let participants: Vec<(u64, u32, u64)> = streams
+        .iter()
+        .zip(&allowed_rows)
+        .filter_map(|(stream, &allowed)| {
+            let weight = u64::from(stream.weight);
+            let acceptance = stream.acceptance_permille.min(1000);
+            if stream.max_drafts == 0 || allowed == 0 || weight == 0 || acceptance == 0 {
+                return None;
+            }
+            Some((u64::from(acceptance), stream.max_drafts, u64::from(allowed)))
+        })
+        .collect();
+    if participants.is_empty() || row_budget == 0 {
+        return FairnessAllocation {
+            target_permille: 1000,
+            grants: vec![
+                FairnessGrant {
+                    drafts_per_seq: 0,
+                    draft_rows: 0,
+                };
+                streams.len()
+            ],
+            lead_capped,
+            min_committed,
+            max_committed,
+        };
+    }
+    let mut upper = u64::MAX;
+    for (stream, &allowed) in streams.iter().zip(&allowed_rows) {
+        if stream.max_drafts == 0 || allowed == 0 || stream.weight == 0 {
+            continue;
+        }
+        let acceptance = u64::from(stream.acceptance_permille.min(1000));
+        if acceptance == 0 {
+            continue;
+        }
+        let weight = u64::from(stream.weight);
+        let per_seq_cap = u64::from(allowed).div_ceil(weight);
+        let reach = 1000u64.saturating_add(acceptance.saturating_mul(per_seq_cap));
+        upper = upper.min(reach);
+    }
+    let upper = upper.clamp(1000, u64::from(u32::MAX)) as u32;
+    let need_rows = |target: u32| -> u64 {
+        streams
+            .iter()
+            .zip(&allowed_rows)
+            .map(|(stream, &allowed)| {
+                if stream.max_drafts == 0 || allowed == 0 || stream.weight == 0 {
+                    return 0u64;
+                }
+                let acceptance = stream.acceptance_permille.min(1000);
+                let drafts =
+                    halomesh_core::token_floor_drafts(target, acceptance, stream.max_drafts);
+                u64::from(drafts)
+                    .saturating_mul(u64::from(stream.weight))
+                    .min(u64::from(allowed))
+            })
+            .sum()
+    };
+    let budget = u64::from(row_budget);
+    let mut lo = 1000u32;
+    let mut hi = upper.max(1000);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if need_rows(mid) <= budget {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let target_permille = lo;
+    let mut grants: Vec<FairnessGrant> = streams
+        .iter()
+        .zip(&allowed_rows)
+        .map(|(stream, &allowed)| {
+            if stream.max_drafts == 0 || allowed == 0 || stream.weight == 0 {
+                return FairnessGrant {
+                    drafts_per_seq: 0,
+                    draft_rows: 0,
+                };
+            }
+            let acceptance = stream.acceptance_permille.min(1000);
+            let drafts =
+                halomesh_core::token_floor_drafts(target_permille, acceptance, stream.max_drafts);
+            let rows = u64::from(drafts)
+                .saturating_mul(u64::from(stream.weight))
+                .min(u64::from(allowed)) as u32;
+            let per_seq = if rows == 0 {
+                0
+            } else {
+                rows.div_ceil(stream.weight).min(drafts)
+            };
+            FairnessGrant {
+                drafts_per_seq: per_seq,
+                draft_rows: rows,
+            }
+        })
+        .collect();
+    if target_permille == 1000 && row_budget > 0 {
+        // Tiny-budget progress guarantee: hand out one draft row per eligible
+        // stream in order while the common floor stays at the anchor token.
+        let mut remaining = row_budget;
+        for (grant, &allowed) in grants.iter_mut().zip(&allowed_rows) {
+            if remaining == 0 {
+                break;
+            }
+            if allowed == 0 {
+                continue;
+            }
+            let rows = remaining.min(allowed);
+            if rows > 0 {
+                grant.drafts_per_seq = 1;
+                grant.draft_rows = rows;
+                remaining -= rows;
+            }
+        }
+    }
+    FairnessAllocation {
+        target_permille,
+        grants,
+        lead_capped,
+        min_committed,
+        max_committed,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,9 +783,11 @@ impl DrrPlanner {
             }
         }
 
-        // 2. Distribute remaining rows to speculative verify per sequence,
-        //    capped by ABI width (`<= 8` verify tokens per slot), budget, and
-        //    the bounded token-lead fairness cap across ready decoders.
+        // 2. Distribute remaining rows to speculative verify with the
+        //    Anneal-verified token-floor allocator: every active decoder targets
+        //    the same expected committed-token floor using
+        //    `token_floor_drafts`, bounded by `fairness_lead_allow` and ABI
+        //    verify width (`<= 8` per sequence).
         let verify_cap = spec_max_k.min(MAX_VERIFY_TOKENS_PER_SLOT);
         let projected_after_mandatory: HashMap<u32, u64> = decode_active
             .iter()
@@ -508,70 +797,36 @@ impl DrrPlanner {
                 (*user, base.saturating_add(mandatory))
             })
             .collect();
-        let floor_projected = projected_after_mandatory
-            .values()
-            .copied()
-            .min()
-            .unwrap_or(0);
-        let mut verify_desired: HashMap<u32, u32> = HashMap::new();
-        for &user in &order {
+        let mut streams = Vec::new();
+        let mut stream_users = Vec::new();
+        for &user in &rotating {
+            if !decode_active.contains(&user) {
+                continue;
+            }
             let agg = &aggregated[&user];
+            if agg.decodes == 0 {
+                continue;
+            }
             let acceptance = if agg.sessions == 0 {
                 0
             } else {
-                (agg.acceptance_sum / u64::from(agg.sessions)) as u32
+                ((agg.acceptance_sum / u64::from(agg.sessions)) as u32).min(1000)
             };
-            let k = adaptive_k_star(acceptance, verify_cap);
-            let base = entries[&user].decode_rows;
-            let desired = base.saturating_mul(k);
-            let capped = if decode_active.contains(&user) && self.lead_cap > 0 {
-                let projected = projected_after_mandatory.get(&user).copied().unwrap_or(0);
-                halomesh_core::fairness_lead_allow(
-                    projected,
-                    floor_projected,
-                    u64::from(self.lead_cap),
-                    desired,
-                )
-            } else {
-                desired
-            };
-            verify_desired.insert(user, capped);
-            entries.get_mut(&user).expect("entry").k_star = k;
+            streams.push(FairnessStream {
+                committed: projected_after_mandatory.get(&user).copied().unwrap_or(0),
+                acceptance_permille: acceptance,
+                weight: agg.decodes,
+                max_drafts: verify_cap,
+            });
+            stream_users.push(user);
         }
-        let mut verify_allocated: HashMap<u32, u32> = HashMap::new();
-        let mut verify_left: HashMap<u32, u32> = verify_desired.clone();
-        let mut verify_batch_left = MAX_VERIFY_TOKENS_PER_BATCH;
-        while rows_left > 0 && verify_batch_left > 0 {
-            let mut progressed = false;
-            for &user in &rotating {
-                if rows_left == 0 || verify_batch_left == 0 {
-                    break;
-                }
-                let remaining = verify_left.entry(user).or_insert(0);
-                if *remaining == 0 {
-                    continue;
-                }
-                *remaining -= 1;
-                rows_left -= 1;
-                verify_batch_left -= 1;
-                *verify_allocated.entry(user).or_insert(0) += 1;
-                entries.get_mut(&user).expect("entry").decode_rows += 1;
-                progressed = true;
-            }
-            if !progressed {
-                break;
-            }
-        }
-        // Report the actual per-sequence K granted when budget was tight.
-        for &user in &order {
-            let granted = verify_allocated.get(&user).copied().unwrap_or(0);
-            let base = entries[&user].decode_rows - granted;
+        let verify_budget = rows_left.min(MAX_VERIFY_TOKENS_PER_BATCH);
+        let allocation = allocate_token_floor_drafts(&streams, verify_budget, self.lead_cap);
+        for (stream_index, grant) in allocation.grants.iter().enumerate() {
+            let user = stream_users[stream_index];
             let entry = entries.get_mut(&user).expect("entry");
-            entry.k_star = if base == 0 || granted == 0 {
-                0
-            } else {
-                entry.k_star.min(granted.div_ceil(base))
-            };
+            entry.k_star = grant.drafts_per_seq;
+            entry.decode_rows = entry.decode_rows.saturating_add(grant.draft_rows);
         }
         for &user in &order {
             if decode_active.contains(&user) {
@@ -780,6 +1035,9 @@ impl Scheduler {
         })));
         backend.attach_speculator(speculator.clone());
         let fairness_lead_cap = config.fairness_lead_cap.clamp(1, MAX_FAIRNESS_LEAD_CAP);
+        let drr_prefill_quantum = config
+            .drr_prefill_quantum
+            .clamp(MIN_DRR_PREFILL_QUANTUM, MAX_DRR_PREFILL_QUANTUM);
         Self {
             keys,
             budget,
@@ -789,7 +1047,7 @@ impl Scheduler {
             dispatch_gate_lock: Mutex::new(()),
             fabric_gate,
             planner: Mutex::new(DrrPlanner::with_lead_cap(
-                DRR_QUANTUM_TOKENS,
+                drr_prefill_quantum,
                 fairness_lead_cap,
             )),
             speculator,
@@ -849,7 +1107,9 @@ impl Scheduler {
             work,
             self.config.max_batch_tokens,
             self.config.prefill_chunk_cap,
-            MAX_SPEC_K,
+            self.config
+                .fairness_max_drafts
+                .clamp(1, MAX_FAIRNESS_MAX_DRAFTS),
         )
     }
 
@@ -1087,11 +1347,10 @@ impl Scheduler {
             return Err(SchedulerError::KeyRevoked);
         }
         let epoch = self.keys.epoch();
-        let running_before = self.running();
         let planned = self.plan_ragged_batch(&[PendingUserWork {
             user_id: seq_owner,
             pending_prefill_tokens: pending_u32,
-            active_decodes: running_before,
+            active_decodes: 0,
             acceptance_permille: 0,
             coalesced_tool_prefill: false,
         }]);

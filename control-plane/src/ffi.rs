@@ -18,7 +18,11 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
-use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, MAX_SUFFIX_K};
+use crate::metrics::Metrics;
+use crate::scheduler::{
+    AcceptanceEma, AdmissionLease, BlockingSink, FabricGate, FairnessConfig, FairnessStream,
+    MAX_FAIRNESS_MAX_DRAFTS, MAX_SUFFIX_K, allocate_token_floor_drafts,
+};
 use crate::session::{
     DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_state_hash,
     session_ttl,
@@ -65,12 +69,17 @@ pub const DEFAULT_MIXED_PREFILL_CHUNK_MIN: usize = HM_MIXED_PREFILL_CHUNK_MIN;
 /// Default mixed prefill+decode chunk cap.
 pub const DEFAULT_MIXED_PREFILL_CHUNK: usize = 256;
 pub const HM_MIXED_PREFILL_CHUNK_MAX: usize = 512;
-pub const DEFAULT_STEP_BUDGET_MS: f64 = 120.0;
+/// Per-step latency budget. 200 ms keeps a bounded 3-user decode ITL and gives
+/// a queued 256-token tail a full expert-budget slice inside 3 s.
+pub const DEFAULT_STEP_BUDGET_MS: f64 = 200.0;
 pub const MIN_STEP_BUDGET_MS: f64 = 64.0;
 pub const MAX_STEP_BUDGET_MS: f64 = 500.0;
 pub const DEFAULT_DECODE_STEP_MS: f64 = 70.4;
 pub const DEFAULT_PREFILL_MS_PER_TOK: f64 = 1.39;
 const MIN_PREFILL_US_PER_TOK: u64 = 10;
+/// Upper row count for the calibrated step-time model (prefill ring limit).
+const HM_STEP_MODEL_MAX_ROWS: u32 = 2048;
+const HM_ARMOR_ERR_PRERAIL_DENIED: c_int = -12;
 /// Larger text-only prefill chunk used when no other sequence is actively
 /// decoding, amortizing MoE expert reads on long prompts.
 pub const HM_PREFILL_RING_CHUNK_SOLO: usize = 4096;
@@ -519,32 +528,33 @@ pub type HmArmorOpenFn = unsafe extern "C" fn(
 ) -> c_int;
 pub type HmArmorCloseFn = unsafe extern "C" fn(armor: *mut c_void);
 pub type HmArmorSetFabricStateFn = unsafe extern "C" fn(armor: *mut c_void, state: c_int);
-/// Extended guard ABI with cooperative cancellation and optional calibrated
-/// thresholds (`thresholds == NULL` selects library defaults).
-pub type HmArmorGuardToolCallsExFn = unsafe extern "C" fn(
+/// Prepare single-use tokenized consent outside FabricGate. Fails closed with
+/// `HM_ARMOR_ERR_PRERAIL_DENIED` (-12) on any deterministic pre-rail, or
+/// `HM_ARMOR_ERR_OVER_TOKEN_BUDGET` (-9) on token overflow.
+pub type HmArmorPrepareConsentFn = unsafe extern "C" fn(
     armor: *mut c_void,
     trusted_user_request: *const c_char,
     calls: *const HmArmorToolCall,
     n_calls: usize,
-    out: *mut HmArmorCallVerdict,
     timeout_ms: u32,
-    cancel_flag: *const u32,
-    thresholds: *const c_void,
-    err: *mut c_char,
-    err_len: usize,
-) -> c_int;
-/// Exact `D1Tokenizer` token-budget preflight. Must not acquire FabricGate,
-/// FairMutex, or run any model forward pass.
-pub type HmArmorPreflightFn = unsafe extern "C" fn(
-    armor: *mut c_void,
-    trusted_user_request: *const c_char,
-    calls: *const HmArmorToolCall,
-    n_calls: usize,
+    out: *mut *mut c_void,
     out_packed_tokens: *mut u32,
     cancel_flag: *const u32,
     err: *mut c_char,
     err_len: usize,
 ) -> c_int;
+/// Evaluate a single-use prepared consent handle after FabricGate acquisition.
+pub type HmArmorEvalPreparedFn = unsafe extern "C" fn(
+    armor: *mut c_void,
+    prepared: *mut c_void,
+    n_calls: usize,
+    out: *mut HmArmorCallVerdict,
+    cancel_flag: *const u32,
+    thresholds: *const c_void,
+    err: *mut c_char,
+    err_len: usize,
+) -> c_int;
+pub type HmArmorFreePreparedFn = unsafe extern "C" fn(prepared: *mut c_void);
 pub type HmAudioWorkerOpenFn = unsafe extern "C" fn(
     cfg: *const HmAudioConfig,
     out: *mut *mut c_void,
@@ -1147,6 +1157,7 @@ struct Job {
     prefix_tokens: usize,
     total: usize,
     completion: Option<BackendCompletionFn>,
+    enqueued_at: Instant,
 }
 
 fn complete_job(mut job: Job, result: Result<BatchResult, BackendError>, parked: bool) {
@@ -1513,6 +1524,10 @@ pub struct FfiBackend {
     speculator: Mutex<Option<Arc<Mutex<SuffixSpeculator>>>>,
     session_max_parked: usize,
     session_ttl: Duration,
+    fairness: FairnessConfig,
+    metrics: Option<Arc<Metrics>>,
+    /// Keep the dlopen handle alive for the engine created from it.
+    library: Option<DlLibrary>,
 }
 
 // SAFETY: `FfiBackend::new` requires the caller to uphold that `ctx` and
@@ -1576,6 +1591,9 @@ impl FfiBackend {
             speculator: Mutex::new(None),
             session_max_parked: DEFAULT_MAX_PARKED_SESSIONS,
             session_ttl: session_ttl(crate::session::DEFAULT_SESSION_TTL_SECS),
+            fairness: FairnessConfig::default(),
+            metrics: None,
+            library: None,
         }
     }
 
@@ -1685,6 +1703,16 @@ impl FfiBackend {
         self
     }
 
+    pub fn with_fairness(mut self, fairness: FairnessConfig) -> Self {
+        self.fairness = fairness.clamped();
+        self
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
     fn start_worker(&self) -> Result<(), BackendError> {
         let mut guard = self
             .worker
@@ -1699,6 +1727,8 @@ impl FfiBackend {
             None
         };
         let config = WorkerConfig {
+            fairness: self.fairness,
+            metrics: self.metrics.clone(),
             engine: EngineHandle {
                 ctx: self.ctx,
                 step_batch: self.step_batch,
@@ -1787,6 +1817,7 @@ impl FfiBackend {
             prefix_tokens,
             total,
             completion: Some(completion),
+            enqueued_at: Instant::now(),
         };
         self.queue.push(job).map_err(|job| {
             complete_job(job, Err(BackendError::Unavailable), false);
@@ -1807,6 +1838,8 @@ struct EngineHandle {
 unsafe impl Send for EngineHandle {}
 
 struct WorkerConfig {
+    fairness: FairnessConfig,
+    metrics: Option<Arc<Metrics>>,
     engine: EngineHandle,
     ext: FfiExtensions,
     attach_prefix_ex: Option<AttachPrefixExFn>,
@@ -1843,6 +1876,10 @@ struct ActiveSeq {
     max_tokens: u32,
     prefill_offset: usize,
     prefill_done: bool,
+    /// Per-stream EWMA draft acceptance for token-floor fairness.
+    acceptance: AcceptanceEma,
+    /// Draft rows seeded for the next decode step (cleared after observing).
+    pending_seed_rows: u32,
     /// True once this sequence has prefilled inside a mixed batch; it must
     /// keep using the latency-budgeted path afterward.
     prefill_mixed: bool,
@@ -1864,6 +1901,10 @@ struct ActiveSeq {
 }
 
 impl ActiveSeq {
+    fn committed_tokens(&self) -> u64 {
+        self.emitted_base.saturating_add(self.count)
+    }
+
     fn finish_result(&self, finish_reason: FinishReason) -> BatchResult {
         BatchResult {
             output_text: String::new(),
@@ -1994,7 +2035,225 @@ fn mixed_chunk_for_budget(budget: LatencyBudget, ema: &EmaState, remaining: usiz
     }
 }
 
+/// Calibrated step-time model anchored to measured V15.1-V18.5 shapes:
+/// `U(M) = 384 * (1 - (63/64)^M)` mean distinct experts/layer and
+/// `S(M) = 37.2 + 1.301 * U(M) + 0.202 * M` ms for `M` total rows.
+fn estimated_step_ms(rows: u32) -> f64 {
+    if rows == 0 {
+        return 0.0;
+    }
+    let experts = 384.0 * (1.0 - (63.0_f64 / 64.0).powi(rows as i32));
+    37.2 + 1.301 * experts + 0.202 * f64::from(rows)
+}
+
+struct DraftCandidate {
+    source: u32,
+    tokens: Vec<u32>,
+}
+
+fn draft_candidate(
+    speculator: &Option<Arc<Mutex<SuffixSpeculator>>>,
+    seq: &ActiveSeq,
+    active_decodes: usize,
+) -> Option<DraftCandidate> {
+    let speculator = speculator.as_ref()?;
+    let Ok(guard) = speculator.lock() else {
+        return None;
+    };
+    let mut max_k = guard.config().max_spec.clamp(1, MAX_SUFFIX_K as usize);
+    let mut drafts;
+    let source;
+    if let Some(template) = &seq.template
+        && let Some(draft) = template.match_tail(&seq.tail)
+        && !draft.is_empty()
+    {
+        if active_decodes >= 2 {
+            max_k = max_k.min(32);
+        }
+        drafts = draft.to_vec();
+        source = HM_DRAFT_SOURCE_TEMPLATE;
+    } else {
+        let plan = guard.query(seq.scope, &seq.tail)?;
+        if plan.draft_tokens.is_empty() {
+            return None;
+        }
+        if active_decodes >= 2 {
+            if plan.match_len < 6 {
+                return None;
+            }
+            max_k = max_k.min(if plan.match_len < 10 { 8 } else { 32 });
+        }
+        drafts = plan.draft_tokens;
+        source = HM_DRAFT_SOURCE_SUFFIX;
+    }
+    drop(guard);
+    drafts.truncate(max_k);
+    if drafts.is_empty() {
+        return None;
+    }
+    Some(DraftCandidate {
+        source,
+        tokens: drafts,
+    })
+}
+
+fn seed_draft_tokens(
+    seed: HmSeedDraftsFn,
+    ctx: *mut c_void,
+    broken: &AtomicBool,
+    seq_id: u32,
+    candidate: &DraftCandidate,
+    count: usize,
+) -> u32 {
+    let count = count.min(candidate.tokens.len());
+    let Ok(count_u32) = u32::try_from(count) else {
+        return 0;
+    };
+    if count_u32 == 0 {
+        return 0;
+    }
+    // SAFETY: `candidate.tokens` lives for the synchronous call and the engine
+    // handle is owned by the single worker thread.
+    let status = unsafe {
+        seed(
+            ctx,
+            seq_id,
+            candidate.tokens.as_ptr(),
+            count_u32,
+            candidate.source,
+        )
+    };
+    if status != 0 {
+        if status_is_fatal(status) {
+            broken.store(true, Ordering::Release);
+        }
+        return 0;
+    }
+    count_u32
+}
+
+struct DecodeSeedContext<'a> {
+    seed: Option<HmSeedDraftsFn>,
+    speculator: &'a Option<Arc<Mutex<SuffixSpeculator>>>,
+    ctx: *mut c_void,
+    broken: &'a AtomicBool,
+    metrics: Option<&'a Arc<Metrics>>,
+    fairness: FairnessConfig,
+}
+
+/// Seed draft proposals under token-floor fairness. Solo decode keeps the full
+/// suffix/template budget; contended decode allocates verification rows with
+/// `token_floor_drafts` bounded by `fairness_lead_allow` and `draft_row_budget`.
+fn seed_decode_drafts(
+    context: DecodeSeedContext<'_>,
+    active: &mut [ActiveSeq],
+    decode_indices: &[usize],
+    draft_row_budget: u32,
+    force_fair: bool,
+) -> u32 {
+    let DecodeSeedContext {
+        seed,
+        speculator,
+        ctx,
+        broken,
+        metrics,
+        fairness,
+    } = context;
+    let Some(seed) = seed else {
+        for &index in decode_indices {
+            active[index].pending_seed_rows = 0;
+        }
+        return 0;
+    };
+    let n_decodes = decode_indices.len();
+    if n_decodes == 0 {
+        return 0;
+    }
+    if n_decodes == 1 && !force_fair {
+        let index = decode_indices[0];
+        let seeded = draft_candidate(speculator, &active[index], 1)
+            .map(|candidate| {
+                seed_draft_tokens(
+                    seed,
+                    ctx,
+                    broken,
+                    active[index].seq_id,
+                    &candidate,
+                    candidate.tokens.len(),
+                )
+            })
+            .unwrap_or(0);
+        active[index].pending_seed_rows = seeded;
+        return seeded;
+    }
+    let candidates: Vec<Option<DraftCandidate>> = decode_indices
+        .iter()
+        .map(|&index| draft_candidate(speculator, &active[index], n_decodes))
+        .collect();
+    let max_drafts = fairness.max_drafts.clamp(1, MAX_FAIRNESS_MAX_DRAFTS);
+    let streams: Vec<FairnessStream> = decode_indices
+        .iter()
+        .enumerate()
+        .map(|(slot, &index)| {
+            let available = candidates[slot].as_ref().map_or(0, |candidate| {
+                u32::try_from(candidate.tokens.len()).unwrap_or(u32::MAX)
+            });
+            FairnessStream {
+                committed: active[index].committed_tokens(),
+                acceptance_permille: active[index].acceptance.permille(),
+                weight: 1,
+                max_drafts: available.min(max_drafts),
+            }
+        })
+        .collect();
+    let allocation = allocate_token_floor_drafts(&streams, draft_row_budget, fairness.lead_cap);
+    if let Some(metrics) = metrics {
+        metrics.record_fairness(
+            allocation.target_permille,
+            allocation.min_committed,
+            allocation.max_committed,
+            allocation.lead_capped,
+        );
+    }
+    let mut total_seeded = 0u32;
+    for (slot, &index) in decode_indices.iter().enumerate() {
+        let granted = allocation.grants[slot].drafts_per_seq as usize;
+        let seeded = match &candidates[slot] {
+            Some(candidate) if granted > 0 => {
+                seed_draft_tokens(seed, ctx, broken, active[index].seq_id, candidate, granted)
+            }
+            _ => 0,
+        };
+        active[index].pending_seed_rows = seeded;
+        total_seeded = total_seeded.saturating_add(seeded);
+    }
+    total_seeded
+}
+
+/// Largest row count in `0..=max_rows` whose modelled step fits `cap_ms`.
+fn fit_rows_for_budget(cap_ms: f64, max_rows: u32) -> u32 {
+    if !cap_ms.is_finite() || cap_ms <= 0.0 || max_rows == 0 {
+        return 0;
+    }
+    if estimated_step_ms(1) > cap_ms {
+        return 0;
+    }
+    let mut lo = 1u32;
+    let mut hi = max_rows;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if estimated_step_ms(mid) <= cap_ms {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 struct EngineWorker {
+    fairness: FairnessConfig,
+    metrics: Option<Arc<Metrics>>,
     engine: EngineHandle,
     ext: FfiExtensions,
     attach_prefix_ex: Option<AttachPrefixExFn>,
@@ -2026,11 +2285,15 @@ struct EngineWorker {
     parked: HashMap<SessionKey, ParkedSeq>,
     user_scopes: HashMap<u32, HashSet<u64>>,
     orphan_cancels: Vec<(u32, u32)>,
+    prefill_cursor: u32,
+    prefill_deficits: HashMap<u32, i64>,
 }
 
 impl EngineWorker {
     fn new(config: WorkerConfig) -> Self {
         Self {
+            fairness: config.fairness.clamped(),
+            metrics: config.metrics,
             engine: config.engine,
             ext: config.ext,
             attach_prefix_ex: config.attach_prefix_ex,
@@ -2062,6 +2325,8 @@ impl EngineWorker {
             parked: HashMap::new(),
             user_scopes: HashMap::new(),
             orphan_cancels: Vec::new(),
+            prefill_cursor: 1,
+            prefill_deficits: HashMap::new(),
         }
     }
 
@@ -2493,56 +2758,62 @@ impl EngineWorker {
         }
     }
 
-    fn seed_drafts_for(&mut self, seq: &ActiveSeq, active_decodes: usize) {
-        let Some(seed) = self.ext.seed_drafts else {
-            return;
-        };
-        let Some(speculator) = &self.speculator else {
-            return;
-        };
-        let Ok(guard) = speculator.lock() else {
-            return;
-        };
-        let mut max_k = guard.config().max_spec.clamp(1, MAX_SUFFIX_K as usize);
-        let mut drafts: Vec<u32>;
-        let source;
-        if let Some(template) = &seq.template
-            && let Some(draft) = template.match_tail(&seq.tail)
-            && !draft.is_empty()
-        {
-            if active_decodes >= 2 {
-                max_k = max_k.min(32);
-            }
-            drafts = draft.to_vec();
-            source = HM_DRAFT_SOURCE_TEMPLATE;
-        } else if let Some(plan) = guard.query(seq.scope, &seq.tail) {
-            if plan.draft_tokens.is_empty() {
-                return;
-            }
-            if active_decodes >= 2 {
-                if plan.match_len < 6 {
-                    return;
-                }
-                max_k = max_k.min(if plan.match_len < 10 { 8 } else { 32 });
-            }
-            drafts = plan.draft_tokens;
-            source = HM_DRAFT_SOURCE_SUFFIX;
-        } else {
-            return;
+    fn choose_prefill_drr(&mut self, active: &[ActiveSeq]) -> Option<usize> {
+        let cursor = self.prefill_cursor;
+        let mut eligible: Vec<usize> = active
+            .iter()
+            .enumerate()
+            .filter(|(_, seq)| !seq.prefill_done && seq.terminal.is_none())
+            .map(|(index, _)| index)
+            .collect();
+        if eligible.is_empty() {
+            return None;
         }
-        drop(guard);
-        drafts.truncate(max_k);
-        let Ok(count) = u32::try_from(drafts.len()) else {
-            return;
-        };
-        if count == 0 {
-            return;
+        let mut users: Vec<u32> = Vec::new();
+        for &index in &eligible {
+            let user_id = active[index].job.request.user_id;
+            if !users.contains(&user_id) {
+                users.push(user_id);
+            }
         }
-        // SAFETY: `drafts` lives for the synchronous call and the engine handle
-        // is owned by this worker thread.
-        let status = unsafe { seed(self.engine.ctx, seq.seq_id, drafts.as_ptr(), count, source) };
-        if status != 0 && status_is_fatal(status) {
-            self.broken.store(true, Ordering::Release);
+        self.prefill_deficits
+            .retain(|user_id, _| users.contains(user_id));
+        eligible.sort_by_key(|&index| {
+            let seq_id = active[index].seq_id;
+            (seq_id < cursor, seq_id, index)
+        });
+        let quantum = i64::from(self.fairness.drr_prefill_quantum.max(1));
+        let any_credit = eligible.iter().any(|&index| {
+            self.prefill_deficits
+                .get(&active[index].job.request.user_id)
+                .copied()
+                .unwrap_or(0)
+                > 0
+        });
+        if !any_credit {
+            for &user_id in &users {
+                let deficit = self.prefill_deficits.entry(user_id).or_insert(0);
+                *deficit = deficit.saturating_add(quantum);
+            }
+        }
+        let chosen = eligible
+            .iter()
+            .copied()
+            .find(|&index| {
+                self.prefill_deficits
+                    .get(&active[index].job.request.user_id)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0
+            })
+            .unwrap_or(eligible[0]);
+        self.prefill_cursor = active[chosen].seq_id.wrapping_add(1).max(1);
+        Some(chosen)
+    }
+
+    fn consume_prefill_deficit(&mut self, user_id: u32, chunk: usize) {
+        if let Some(deficit) = self.prefill_deficits.get_mut(&user_id) {
+            *deficit = (*deficit - chunk as i64).max(0);
         }
     }
 
@@ -2570,12 +2841,6 @@ impl EngineWorker {
         })
     }
 
-    fn has_active_yoco_prefill(active: &[ActiveSeq]) -> bool {
-        active
-            .iter()
-            .any(|seq| seq.prefill_yoco && !seq.prefill_done && seq.terminal.is_none())
-    }
-
     fn admit_pending(
         &mut self,
         active: &mut Vec<ActiveSeq>,
@@ -2589,13 +2854,20 @@ impl EngineWorker {
             if !pending_cancels.is_empty() {
                 break;
             }
-            let yoco_busy = Self::has_active_yoco_prefill(active);
+            // Admission is decoupled from an active YOCO prefill: only
+            // same-scope jobs that must wait for the leader's shared prefix
+            // are deferred, so unrelated coding turns enter the DRR queue.
             let Some(mut job) = self
                 .queue
-                .pop_matching(|job| !yoco_busy && !self.should_defer_for_live_prefix(active, job))
+                .pop_matching(|job| !self.should_defer_for_live_prefix(active, job))
             else {
                 break;
             };
+            if let Some(metrics) = &self.metrics {
+                let wait_ms =
+                    u64::try_from(job.enqueued_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                metrics.record_queue_wait_ms(wait_ms);
+            }
             let request = job.request.clone();
             let cancel = request.cancel.clone();
             if cancel.load(Ordering::Acquire) {
@@ -2822,6 +3094,8 @@ impl EngineWorker {
                 max_tokens,
                 prefill_offset: 0,
                 prefill_done: false,
+                acceptance: AcceptanceEma::new(),
+                pending_seed_rows: 0,
                 prefill_mixed: false,
                 prefill_yoco: false,
                 resumed,
@@ -2946,10 +3220,33 @@ impl EngineWorker {
         self.decode_indices
             .sort_by_key(|&index| (active[index].cohort, index));
         let n_decodes = self.decode_indices.len();
-        for slot_index in 0..n_decodes {
-            let seq_index = self.decode_indices[slot_index];
-            self.seed_drafts_for(&active[seq_index], n_decodes);
-        }
+        let before_counts: Vec<u64> = self
+            .decode_indices
+            .iter()
+            .map(|&index| active[index].committed_tokens())
+            .collect();
+        let max_rows =
+            fit_rows_for_budget(self.latency_budget.step_budget_ms, HM_STEP_MODEL_MAX_ROWS);
+        let draft_budget = max_rows.saturating_sub(n_decodes as u32);
+        let seed_fn = if self.speculator.is_some() {
+            self.ext.seed_drafts
+        } else {
+            None
+        };
+        seed_decode_drafts(
+            DecodeSeedContext {
+                seed: seed_fn,
+                speculator: &self.speculator,
+                ctx: self.engine.ctx,
+                broken: &self.broken,
+                metrics: self.metrics.as_ref(),
+                fairness: self.fairness,
+            },
+            active,
+            &self.decode_indices,
+            draft_budget,
+            n_decodes > 1,
+        );
         let step_id = match self.peek_step_id() {
             Ok(step_id) => step_id,
             Err(err) => {
@@ -3009,34 +3306,15 @@ impl EngineWorker {
                 true,
             );
             self.commit_slot_emitted(&mut active[seq_index], slot_index);
+            let seq = &mut active[seq_index];
+            let emitted = seq
+                .committed_tokens()
+                .saturating_sub(before_counts[slot_index])
+                .min(u64::from(u32::MAX)) as u32;
+            let offered = std::mem::take(&mut seq.pending_seed_rows);
+            seq.acceptance.observe(offered, emitted);
         }
         self.decode_indices.clear();
-    }
-
-    /// Pick the next prefill sequence. Any in-progress YOCO sequence must
-    /// finish solo first; otherwise finish started prefills during pure
-    /// prefill (avoiding round-robin TTFT inflation) and rotate during mixed.
-    fn choose_prefill(active: &[ActiveSeq], cursor: u32, has_decode: bool) -> Option<usize> {
-        active
-            .iter()
-            .enumerate()
-            .filter(|(_, seq)| !seq.prefill_done && seq.terminal.is_none())
-            .min_by_key(|&(index, seq)| {
-                let remaining = seq.total.saturating_sub(seq.prefill_offset);
-                let pure_priority = if has_decode {
-                    (false, 0usize)
-                } else {
-                    (seq.prefill_offset == 0, remaining)
-                };
-                (
-                    !seq.prefill_yoco,
-                    pure_priority,
-                    seq.seq_id < cursor,
-                    seq.seq_id,
-                    index,
-                )
-            })
-            .map(|(index, _)| index)
     }
 
     /// One lockstep step carrying both a prefill chunk and active decodes:
@@ -3048,14 +3326,16 @@ impl EngineWorker {
         &mut self,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
-        cursor: &mut u32,
     ) {
-        let Some(chosen) = Self::choose_prefill(active, *cursor, true) else {
-            return;
-        };
         let Some(stage) = self.ext.stage_prefill_tokens else {
             return;
         };
+        let Some(chosen) = self.choose_prefill_drr(active) else {
+            return;
+        };
+        if active[chosen].prefill_yoco {
+            return;
+        }
         self.decode_indices.clear();
         for (index, seq) in active.iter().enumerate() {
             if index != chosen && seq.prefill_done && seq.terminal.is_none() {
@@ -3070,26 +3350,53 @@ impl EngineWorker {
         }
         self.decode_indices
             .sort_by_key(|&index| (active[index].cohort, index));
-        let n_decodes = self.decode_indices.len();
-        for slot_index in 0..n_decodes {
-            let seq_index = self.decode_indices[slot_index];
-            self.seed_drafts_for(&active[seq_index], n_decodes);
-        }
+        let n_decode = self.decode_indices.len();
+        let before_counts: Vec<u64> = self
+            .decode_indices
+            .iter()
+            .map(|&index| active[index].committed_tokens())
+            .collect();
         let seq_id = active[chosen].seq_id;
-        *cursor = seq_id.wrapping_add(1).max(1);
         active[chosen].prefill_mixed = true;
         let prefix_tokens = active[chosen].prefix_tokens;
         let total = active[chosen].total;
         let offset = active[chosen].prefill_offset;
         let request_cap = active[chosen].job.request.prefill_chunk as usize;
-        let n_decode = self.decode_indices.len();
+        let remaining = total.saturating_sub(offset);
         // Keep ring room for every decode slot token in the same staging call.
         let ring_cap = HM_STEP_PREFILL_RING_TOKENS.saturating_sub(n_decode).max(1);
-        let remaining = total.saturating_sub(offset);
-        let chunk_cap = self
-            .budget_chunk(remaining.min(ring_cap))
-            .min(request_cap.max(1));
-        let chunk = remaining.min(chunk_cap).max(1);
+        // Expert-budget mixed slice: fit anchors + prefill rows inside the
+        // configured ITL budget; queued tails take the whole non-anchor budget
+        // so 256-token turns finish inside 3 s without raising p99 ITL.
+        let max_rows =
+            fit_rows_for_budget(self.latency_budget.step_budget_ms, HM_STEP_MODEL_MAX_ROWS);
+        let prefill_row_cap = max_rows.saturating_sub(n_decode as u32).max(1) as usize;
+        let chunk_cap = remaining
+            .min(ring_cap)
+            .min(request_cap.max(1))
+            .min(self.latency_budget.max_chunk)
+            .min(prefill_row_cap);
+        let chunk = chunk_cap.max(1);
+        let draft_row_budget = max_rows.saturating_sub((n_decode + chunk) as u32);
+        let seed_fn = if self.speculator.is_some() {
+            self.ext.seed_drafts
+        } else {
+            None
+        };
+        seed_decode_drafts(
+            DecodeSeedContext {
+                seed: seed_fn,
+                speculator: &self.speculator,
+                ctx: self.engine.ctx,
+                broken: &self.broken,
+                metrics: self.metrics.as_ref(),
+                fairness: self.fairness,
+            },
+            active,
+            &self.decode_indices,
+            draft_row_budget,
+            true,
+        );
         let step_id = match self.peek_step_id() {
             Ok(step_id) => step_id,
             Err(err) => {
@@ -3204,6 +3511,8 @@ impl EngineWorker {
         }
         Self::apply_track(&mut active[chosen], &self.sink_ctx.seqs[0], false);
         self.commit_slot_emitted(&mut active[chosen], 0);
+        let prefill_user = active[chosen].job.request.user_id;
+        self.consume_prefill_deficit(prefill_user, chunk);
         for slot_index in 0..n_decode {
             let seq_index = self.decode_indices[slot_index];
             Self::apply_track(
@@ -3212,6 +3521,13 @@ impl EngineWorker {
                 true,
             );
             self.commit_slot_emitted(&mut active[seq_index], 1 + slot_index);
+            let seq = &mut active[seq_index];
+            let emitted = seq
+                .committed_tokens()
+                .saturating_sub(before_counts[slot_index])
+                .min(u64::from(u32::MAX)) as u32;
+            let offered = std::mem::take(&mut seq.pending_seed_rows);
+            seq.acceptance.observe(offered, emitted);
         }
         self.decode_indices.clear();
     }
@@ -3220,16 +3536,15 @@ impl EngineWorker {
         &mut self,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
-        cursor: &mut u32,
     ) {
         let has_decode = active
             .iter()
             .any(|seq| seq.prefill_done && seq.terminal.is_none());
-        let Some(chosen) = Self::choose_prefill(active, *cursor, has_decode) else {
+        let Some(chosen) = self.choose_prefill_drr(active) else {
             return;
         };
         let seq_id = active[chosen].seq_id;
-        *cursor = seq_id.wrapping_add(1).max(1);
+        let user_id = active[chosen].job.request.user_id;
         let prefix_tokens = active[chosen].prefix_tokens;
         let total = active[chosen].total;
         let offset = active[chosen].prefill_offset;
@@ -3248,6 +3563,11 @@ impl EngineWorker {
         let has_other_ready = self
             .queue
             .has_matching(|job| !self.should_defer_for_live_prefix(active, job));
+        let pending_prefills = active
+            .iter()
+            .filter(|seq| !seq.prefill_done && seq.terminal.is_none())
+            .count();
+        let multi_prefill = pending_prefills > 1 || has_other_ready || has_decode;
         let can_yoco = active[chosen].prefill_yoco
             || (full_chunk
                 && active[chosen].job.request.images.is_empty()
@@ -3256,15 +3576,21 @@ impl EngineWorker {
                 && (!active[chosen].resumed || remaining > HM_LIVE_PREFIX_GRANULARITY as usize)
                 && ((active.len() == 1 && !has_other_ready)
                     || remaining <= self.solo_prefill_chunk));
+        let drr_quantum = self.fairness.drr_prefill_quantum as usize;
         let chunk_cap = if use_ring {
             if full_chunk || active[chosen].prefill_yoco {
-                if self.solo_prefill_chunk > HM_PREFILL_RING_CHUNK_SOLO
+                let solo_cap = if self.solo_prefill_chunk > HM_PREFILL_RING_CHUNK_SOLO
                     && remaining > HM_PREFILL_RING_CHUNK_SOLO
                     && remaining < HM_PREFILL_RING_CHUNK_SOLO + HM_PREFILL_RING_CHUNK_SOLO / 2
                 {
                     HM_PREFILL_RING_CHUNK_SOLO
                 } else {
                     self.solo_prefill_chunk
+                };
+                if multi_prefill {
+                    solo_cap.min(drr_quantum)
+                } else {
+                    solo_cap
                 }
             } else {
                 self.budget_chunk(remaining).min(request_cap.max(1))
@@ -3372,6 +3698,7 @@ impl EngineWorker {
         } else if can_yoco {
             active[chosen].prefill_yoco = true;
         }
+        self.consume_prefill_deficit(user_id, chunk);
         Self::apply_track(&mut active[chosen], &self.sink_ctx.seqs[0], false);
         self.commit_slot_emitted(&mut active[chosen], 0);
     }
@@ -3394,7 +3721,6 @@ impl EngineWorker {
         }
         let mut active: Vec<ActiveSeq> = Vec::new();
         let mut pending_cancels: Vec<PendingCancel> = Vec::new();
-        let mut prefill_cursor: u32 = 1;
         let mut prefer_prefill = false;
         loop {
             while let Some(control) = self.queue.pop_control() {
@@ -3476,11 +3802,25 @@ impl EngineWorker {
             let has_prefill = active
                 .iter()
                 .any(|seq| !seq.prefill_done && seq.terminal.is_none());
+            let has_yoco_prefill = active
+                .iter()
+                .any(|seq| seq.prefill_yoco && !seq.prefill_done && seq.terminal.is_none());
             if has_decode && has_prefill {
-                if self.mixed_batch_enabled && self.ext.stage_prefill_tokens.is_some() {
-                    self.run_mixed_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
+                if has_yoco_prefill {
+                    // A pruned YOCO prefill requires n_slots == 1 until it
+                    // finishes. Alternate bounded solo prefills with decodes so
+                    // active streams keep progressing and ITL stays bounded.
+                    if prefer_prefill {
+                        self.run_prefill_batch(&mut active, &mut pending_cancels);
+                        prefer_prefill = false;
+                    } else {
+                        self.run_decode_batch(&mut active, &mut pending_cancels);
+                        prefer_prefill = true;
+                    }
+                } else if self.mixed_batch_enabled && self.ext.stage_prefill_tokens.is_some() {
+                    self.run_mixed_batch(&mut active, &mut pending_cancels);
                 } else if prefer_prefill {
-                    self.run_prefill_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
+                    self.run_prefill_batch(&mut active, &mut pending_cancels);
                     prefer_prefill = false;
                 } else {
                     self.run_decode_batch(&mut active, &mut pending_cancels);
@@ -3489,7 +3829,7 @@ impl EngineWorker {
             } else if has_decode {
                 self.run_decode_batch(&mut active, &mut pending_cancels);
             } else {
-                self.run_prefill_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
+                self.run_prefill_batch(&mut active, &mut pending_cancels);
             }
         }
     }
@@ -3799,15 +4139,11 @@ pub struct LiveRuntimeConfig {
     pub session_max_parked: usize,
     pub session_ttl: Duration,
     pub fabric: LiveFabricConfig,
+    pub fairness: FairnessConfig,
 }
 
-pub struct LiveRuntimeBackend {
-    inner: FfiBackend,
-    _lib: DlLibrary,
-}
-
-impl LiveRuntimeBackend {
-    pub fn open(config: &LiveRuntimeConfig) -> Result<Self, String> {
+impl FfiBackend {
+    pub fn open_live(config: &LiveRuntimeConfig) -> Result<Self, String> {
         let lib = DlLibrary::open(&config.lib_path)?;
         let create: HmEngineCreateFn = lib.required_symbol(c"hm_engine_create")?;
         let destroy: HmEngineDestroyFn = lib.required_symbol(c"hm_engine_destroy")?;
@@ -3985,6 +4321,7 @@ impl LiveRuntimeBackend {
                 .with_solo_prefill_chunk(config.solo_prefill_chunk)
                 .with_session_config(config.session_max_parked, config.session_ttl)
                 .with_text_mode(token_id_mode)
+                .with_fairness(config.fairness)
         };
         if let Some(attach_prefix_ex) = attach_prefix_ex {
             inner = inner.with_attach_prefix_ex(attach_prefix_ex);
@@ -3998,62 +4335,8 @@ impl LiveRuntimeBackend {
         if let Some(engine_health) = engine_health {
             inner = inner.with_engine_health(engine_health);
         }
-        Ok(Self { inner, _lib: lib })
-    }
-}
-
-impl Backend for LiveRuntimeBackend {
-    fn is_available(&self) -> bool {
-        self.inner.is_available()
-    }
-
-    fn supports_prefix_cache(&self) -> bool {
-        self.inner.supports_prefix_cache()
-    }
-
-    fn uses_live_prefix_cache(&self) -> bool {
-        self.inner.uses_live_prefix_cache()
-    }
-
-    fn emits_token_text(&self) -> bool {
-        self.inner.emits_token_text()
-    }
-
-    fn supports_seed_drafts(&self) -> bool {
-        self.inner.supports_seed_drafts()
-    }
-
-    fn attach_speculator(&self, speculator: Arc<Mutex<SuffixSpeculator>>) {
-        self.inner.attach_speculator(speculator);
-    }
-
-    fn fabric_gate(&self) -> Option<Arc<FabricGate>> {
-        self.inner.fabric_gate()
-    }
-
-    fn purge_sessions(&self, user_id: u32) -> usize {
-        self.inner.purge_sessions(user_id)
-    }
-
-    fn submit_batch(
-        &self,
-        ticket: &DispatchTicket,
-        request: &BatchRequest,
-        sink: &dyn TokenSink,
-    ) -> Result<BatchResult, BackendError> {
-        self.inner.submit_batch(ticket, request, sink)
-    }
-
-    fn submit_async(
-        self: Arc<Self>,
-        ticket: DispatchTicket,
-        request: Arc<BatchRequest>,
-        sink: Arc<dyn TokenSink>,
-        lease: Option<Arc<AdmissionLease>>,
-        completion: BackendCompletionFn,
-    ) -> Result<(), BackendError> {
-        self.inner
-            .submit_async_inner(ticket, request, sink, lease, completion)
+        inner.library = Some(lib);
+        Ok(inner)
     }
 }
 
@@ -4074,6 +4357,9 @@ pub struct ArmorJob {
 }
 
 /// Cooperative cancellation flag shared with the native Armor worker.
+/// `repr(transparent)` keeps the exact 4-byte aligned `u32` pointer stable
+/// while an `Arc<ArmorCancel>` is shared across prepare and evaluate calls.
+#[repr(transparent)]
 #[derive(Debug, Default)]
 pub struct ArmorCancel {
     flag: AtomicU32,
@@ -4146,23 +4432,68 @@ fn armor_error_from_status(status: c_int, operation: &str, err: &[c_char]) -> Ar
         HM_ARMOR_ERR_OVER_TOKEN_BUDGET => ArmorError::OverTokenBudget(detail),
         HM_ARMOR_ERR_CANCELLED => ArmorError::Cancelled,
         HM_ARMOR_ERR_AMBIGUOUS_HISTORY => ArmorError::AmbiguousHistory(detail),
+        HM_ARMOR_ERR_PRERAIL_DENIED => {
+            ArmorError::Failed(format!("{operation} deterministic rail denied: {detail}"))
+        }
         other => ArmorError::Failed(format!("{operation} failed with status {other}: {detail}")),
     }
 }
 
+struct PreparedConsentHandle {
+    ptr: *mut c_void,
+    n_calls: usize,
+    free: HmArmorFreePreparedFn,
+}
+
+impl Drop for PreparedConsentHandle {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from `hm_armor_prepare_consent` on the same loaded
+        // Armor library (NULL on prepare errors; `hm_armor_free_prepared`
+        // accepts NULL). Drop calls free unconditionally on every return,
+        // error, timeout, cancel, or panic path.
+        unsafe { (self.free)(self.ptr) };
+        self.ptr = std::ptr::null_mut();
+    }
+}
+
+/// Owning prepared consent handles produced before FabricGate acquisition.
+/// Non-FFI guards use the empty default.
+#[derive(Default)]
+pub struct PreparedToolCalls {
+    handles: Vec<PreparedConsentHandle>,
+}
+
+/// Result of the pre-gate Armor preparation phase.
+pub enum PreparedArmor {
+    /// Deterministic pre-rail denial (-12): fail closed as SOFT_DENY without
+    /// touching FabricGate or running any model forward pass.
+    PreRailDenied(String),
+    /// Prepared single-use consent ready for evaluation after the gate.
+    Ready(PreparedToolCalls),
+}
+
 pub trait ArmorGuard: Send + Sync {
-    /// Exact native token-budget preflight; must run before FabricGate.
-    fn preflight_tool_calls(&self, job: &ArmorJob, cancel: &ArmorCancel) -> Result<(), ArmorError>;
-
-    fn inspect_tool_calls(&self, job: &ArmorJob) -> Result<ArmorVerdict, ArmorError>;
-
-    /// Deadline- and cancellation-aware variant used by the async gate.
-    fn inspect_tool_calls_cancellable(
+    /// Prepare tokenized consent and deterministic pre-rails before FabricGate.
+    /// Fails closed on token-budget, ambiguous-history, cancel, or timeout errors.
+    fn prepare_tool_calls(
         &self,
         job: &ArmorJob,
         deadline: Instant,
         cancel: &ArmorCancel,
+    ) -> Result<PreparedArmor, ArmorError>;
+
+    /// Evaluate a prepared handle while holding FabricGate. The prepared handle
+    /// is consumed and freed before this method returns.
+    fn evaluate_prepared_tool_calls(
+        &self,
+        prepared: PreparedToolCalls,
+        job: &ArmorJob,
+        deadline: Instant,
+        cancel: &ArmorCancel,
     ) -> Result<ArmorVerdict, ArmorError>;
+
+    /// Standalone convenience without FabricGate (direct callers and tests).
+    fn inspect_tool_calls(&self, job: &ArmorJob) -> Result<ArmorVerdict, ArmorError>;
 
     fn is_available(&self) -> bool {
         true
@@ -4177,24 +4508,26 @@ pub trait ArmorGuard: Send + Sync {
 pub struct UnavailableArmor;
 
 impl ArmorGuard for UnavailableArmor {
-    fn preflight_tool_calls(
-        &self,
-        _job: &ArmorJob,
-        _cancel: &ArmorCancel,
-    ) -> Result<(), ArmorError> {
-        Err(ArmorError::Unavailable)
-    }
-
-    fn inspect_tool_calls(&self, _job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
-        Err(ArmorError::Unavailable)
-    }
-
-    fn inspect_tool_calls_cancellable(
+    fn prepare_tool_calls(
         &self,
         _job: &ArmorJob,
         _deadline: Instant,
         _cancel: &ArmorCancel,
+    ) -> Result<PreparedArmor, ArmorError> {
+        Err(ArmorError::Unavailable)
+    }
+
+    fn evaluate_prepared_tool_calls(
+        &self,
+        _prepared: PreparedToolCalls,
+        _job: &ArmorJob,
+        _deadline: Instant,
+        _cancel: &ArmorCancel,
     ) -> Result<ArmorVerdict, ArmorError> {
+        Err(ArmorError::Unavailable)
+    }
+
+    fn inspect_tool_calls(&self, _job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
         Err(ArmorError::Unavailable)
     }
 
@@ -4213,8 +4546,9 @@ pub struct LiveArmorConfig {
 
 pub struct LiveArmorGuard {
     armor: *mut c_void,
-    preflight_calls: HmArmorPreflightFn,
-    guard_calls_ex: HmArmorGuardToolCallsExFn,
+    prepare_consent: HmArmorPrepareConsentFn,
+    eval_prepared: HmArmorEvalPreparedFn,
+    free_prepared: HmArmorFreePreparedFn,
     set_fabric_state: HmArmorSetFabricStateFn,
     close: HmArmorCloseFn,
     timeout_ms: u32,
@@ -4233,10 +4567,12 @@ impl LiveArmorGuard {
         let close: HmArmorCloseFn = lib.required_symbol(c"hm_armor_close")?;
         let set_fabric_state: HmArmorSetFabricStateFn =
             lib.required_symbol(c"hm_armor_set_fabric_state")?;
-        let preflight_calls: HmArmorPreflightFn =
-            lib.required_symbol(c"hm_armor_guard_preflight")?;
-        let guard_calls_ex: HmArmorGuardToolCallsExFn =
-            lib.required_symbol(c"hm_armor_guard_tool_calls_ex")?;
+        let prepare_consent: HmArmorPrepareConsentFn =
+            lib.required_symbol(c"hm_armor_prepare_consent")?;
+        let eval_prepared: HmArmorEvalPreparedFn =
+            lib.required_symbol(c"hm_armor_eval_prepared")?;
+        let free_prepared: HmArmorFreePreparedFn =
+            lib.required_symbol(c"hm_armor_free_prepared")?;
         let model_dir = c_string(&config.model_dir, "armor model dir")?;
         let cfg = HmArmorConfig {
             model_dir: model_dir.as_ptr(),
@@ -4266,13 +4602,22 @@ impl LiveArmorGuard {
         }
         Ok(Self {
             armor,
-            preflight_calls,
-            guard_calls_ex,
+            prepare_consent,
+            eval_prepared,
+            free_prepared,
             set_fabric_state,
             close,
             timeout_ms: config.timeout_ms,
             _lib: lib,
         })
+    }
+
+    fn effective_deadline(&self, deadline: Instant) -> Instant {
+        if self.timeout_ms > 0 {
+            deadline.min(Instant::now() + Duration::from_millis(u64::from(self.timeout_ms)))
+        } else {
+            deadline
+        }
     }
 }
 
@@ -4309,20 +4654,26 @@ impl ArmorChunkStrings {
     }
 }
 
-impl LiveArmorGuard {
-    fn inspect_with_deadline(
+impl ArmorGuard for LiveArmorGuard {
+    fn prepare_tool_calls(
         &self,
         job: &ArmorJob,
         deadline: Instant,
         cancel: &ArmorCancel,
-    ) -> Result<ArmorVerdict, ArmorError> {
+    ) -> Result<PreparedArmor, ArmorError> {
         if job.calls.is_empty() {
-            return Ok(ArmorVerdict::Allow);
+            return Ok(PreparedArmor::Ready(PreparedToolCalls::default()));
+        }
+        let deadline = self.effective_deadline(deadline);
+        if cancel.is_cancelled() {
+            return Err(ArmorError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            return Err(ArmorError::TimedOut);
         }
         let request = CString::new(job.user_prompt.as_str())
             .map_err(|_| ArmorError::Failed("armor user prompt contains a NUL byte".to_owned()))?;
-        // SAFETY: `self.armor` is a live guard owned by `self`.
-        unsafe { (self.set_fabric_state)(self.armor, HM_ARMOR_FABRIC_IDLE) };
+        let mut handles = Vec::new();
         for chunk in job.calls.chunks(HM_ARMOR_MAX_CHOICE_CALLS) {
             if cancel.is_cancelled() {
                 return Err(ArmorError::Cancelled);
@@ -4334,26 +4685,109 @@ impl LiveArmorGuard {
             let timeout_ms = u32::try_from(remaining.as_millis().max(1)).unwrap_or(u32::MAX);
             let strings = ArmorChunkStrings::new(chunk)?;
             let c_calls = strings.c_calls();
-            let mut verdicts = vec![
-                HmArmorCallVerdict {
-                    verdict: HM_ARMOR_ALLOW,
-                    danger_p: 0.0,
-                    explicit_p: 0.0,
-                    reason: [0; ARMOR_REASON_CAP],
-                };
-                c_calls.len()
-            ];
+            let mut prepared: *mut c_void = std::ptr::null_mut();
+            let mut packed_tokens: u32 = 0;
             let mut err: [c_char; 512] = [0; 512];
-            // SAFETY: all pointers live for the synchronous call and `verdicts`
-            // has one output entry per call. `cancel` is a live aligned flag.
+            // SAFETY: all pointers live for the synchronous call; `prepared`
+            // and `packed_tokens` are valid out slots and `cancel` is a live
+            // aligned flag that stays alive through evaluation.
             let status = unsafe {
-                (self.guard_calls_ex)(
+                (self.prepare_consent)(
                     self.armor,
                     request.as_ptr(),
                     c_calls.as_ptr(),
                     c_calls.len(),
-                    verdicts.as_mut_ptr(),
                     timeout_ms,
+                    &mut prepared,
+                    &mut packed_tokens,
+                    cancel.as_ptr(),
+                    err.as_mut_ptr(),
+                    err.len(),
+                )
+            };
+            // Wrap immediately so every error path below frees any handle the
+            // library created, even if a status disagrees with the contract.
+            let handle = PreparedConsentHandle {
+                ptr: prepared,
+                n_calls: c_calls.len(),
+                free: self.free_prepared,
+            };
+            if status != HM_ARMOR_OK {
+                if status == HM_ARMOR_ERR_PRERAIL_DENIED {
+                    let reason = c_buffer_string(&err);
+                    let reason = if reason.is_empty() {
+                        "Tool Armor soft-denied the tool call".to_owned()
+                    } else {
+                        reason
+                    };
+                    return Ok(PreparedArmor::PreRailDenied(reason));
+                }
+                return Err(armor_error_from_status(
+                    status,
+                    "hm_armor_prepare_consent",
+                    &err,
+                ));
+            }
+            if handle.ptr.is_null() {
+                return Err(ArmorError::Failed(
+                    "hm_armor_prepare_consent returned a null handle".to_owned(),
+                ));
+            }
+            if packed_tokens == 0 {
+                return Err(ArmorError::Failed(
+                    "hm_armor_prepare_consent returned zero packed tokens".to_owned(),
+                ));
+            }
+            if packed_tokens as usize > HM_ARMOR_MAX_TOKENS {
+                return Err(ArmorError::OverTokenBudget(format!(
+                    "packed prompt is {packed_tokens} tokens (limit {HM_ARMOR_MAX_TOKENS})"
+                )));
+            }
+            handles.push(handle);
+        }
+        Ok(PreparedArmor::Ready(PreparedToolCalls { handles }))
+    }
+
+    fn evaluate_prepared_tool_calls(
+        &self,
+        prepared: PreparedToolCalls,
+        job: &ArmorJob,
+        deadline: Instant,
+        cancel: &ArmorCancel,
+    ) -> Result<ArmorVerdict, ArmorError> {
+        if job.calls.is_empty() {
+            return Ok(ArmorVerdict::Allow);
+        }
+        // SAFETY: `self.armor` is a live guard owned by `self`; the Rust
+        // FabricGate already holds the GPU fabric quiet while we evaluate.
+        unsafe { (self.set_fabric_state)(self.armor, HM_ARMOR_FABRIC_IDLE) };
+        for handle in &prepared.handles {
+            if cancel.is_cancelled() {
+                return Err(ArmorError::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                return Err(ArmorError::TimedOut);
+            }
+            let mut verdicts = vec![
+                HmArmorCallVerdict {
+                    verdict: HM_ARMOR_SOFT_DENY,
+                    danger_p: f32::NAN,
+                    explicit_p: f32::NAN,
+                    reason: [0; ARMOR_REASON_CAP],
+                };
+                handle.n_calls
+            ];
+            let mut err: [c_char; 512] = [0; 512];
+            // SAFETY: all pointers live for the synchronous call, `verdicts`
+            // has one output entry per original call, the same `cancel` pointer
+            // used at prepare time is passed, and the owning Armor handle is
+            // alive until `prepared` drops at the end of this method.
+            let status = unsafe {
+                (self.eval_prepared)(
+                    self.armor,
+                    handle.ptr,
+                    handle.n_calls,
+                    verdicts.as_mut_ptr(),
                     cancel.as_ptr(),
                     std::ptr::null(),
                     err.as_mut_ptr(),
@@ -4363,7 +4797,7 @@ impl LiveArmorGuard {
             if status != HM_ARMOR_OK {
                 return Err(armor_error_from_status(
                     status,
-                    "hm_armor_guard_tool_calls_ex",
+                    "hm_armor_eval_prepared",
                     &err,
                 ));
             }
@@ -4381,7 +4815,7 @@ impl LiveArmorGuard {
                     }
                     other => {
                         return Err(ArmorError::Failed(format!(
-                            "hm_armor_guard_tool_calls_ex returned unknown verdict {other}"
+                            "hm_armor_eval_prepared returned unknown verdict {other}"
                         )));
                     }
                 }
@@ -4389,80 +4823,24 @@ impl LiveArmorGuard {
         }
         Ok(ArmorVerdict::Allow)
     }
-}
-
-impl ArmorGuard for LiveArmorGuard {
-    fn preflight_tool_calls(&self, job: &ArmorJob, cancel: &ArmorCancel) -> Result<(), ArmorError> {
-        if job.calls.is_empty() {
-            return Ok(());
-        }
-        let request = CString::new(job.user_prompt.as_str())
-            .map_err(|_| ArmorError::Failed("armor user prompt contains a NUL byte".to_owned()))?;
-        for chunk in job.calls.chunks(HM_ARMOR_MAX_CHOICE_CALLS) {
-            if cancel.is_cancelled() {
-                return Err(ArmorError::Cancelled);
-            }
-            let strings = ArmorChunkStrings::new(chunk)?;
-            let c_calls = strings.c_calls();
-            let mut packed_tokens: u32 = 0;
-            let mut err: [c_char; 512] = [0; 512];
-            // SAFETY: all pointers live for the synchronous call; `cancel` is a
-            // live aligned flag and `packed_tokens` is a valid out pointer.
-            let status = unsafe {
-                (self.preflight_calls)(
-                    self.armor,
-                    request.as_ptr(),
-                    c_calls.as_ptr(),
-                    c_calls.len(),
-                    &mut packed_tokens,
-                    cancel.as_ptr(),
-                    err.as_mut_ptr(),
-                    err.len(),
-                )
-            };
-            if status != HM_ARMOR_OK {
-                return Err(armor_error_from_status(
-                    status,
-                    "hm_armor_guard_preflight",
-                    &err,
-                ));
-            }
-            if packed_tokens == 0 {
-                return Err(ArmorError::Failed(
-                    "hm_armor_guard_preflight returned zero packed tokens".to_owned(),
-                ));
-            }
-            if packed_tokens as usize > HM_ARMOR_MAX_TOKENS {
-                return Err(ArmorError::OverTokenBudget(format!(
-                    "packed prompt is {packed_tokens} tokens (limit {HM_ARMOR_MAX_TOKENS})"
-                )));
-            }
-        }
-        Ok(())
-    }
 
     fn inspect_tool_calls(&self, job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
+        if job.calls.is_empty() {
+            return Ok(ArmorVerdict::Allow);
+        }
         let timeout_ms = if self.timeout_ms == 0 {
             HM_ARMOR_DEFAULT_TIMEOUT_MS
         } else {
             u64::from(self.timeout_ms)
         };
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        self.inspect_with_deadline(job, deadline, &ArmorCancel::new())
-    }
-
-    fn inspect_tool_calls_cancellable(
-        &self,
-        job: &ArmorJob,
-        deadline: Instant,
-        cancel: &ArmorCancel,
-    ) -> Result<ArmorVerdict, ArmorError> {
-        let deadline = if self.timeout_ms > 0 {
-            deadline.min(Instant::now() + Duration::from_millis(u64::from(self.timeout_ms)))
-        } else {
-            deadline
-        };
-        self.inspect_with_deadline(job, deadline, cancel)
+        let cancel = ArmorCancel::new();
+        match self.prepare_tool_calls(job, deadline, &cancel)? {
+            PreparedArmor::PreRailDenied(reason) => Ok(ArmorVerdict::SoftDeny(reason)),
+            PreparedArmor::Ready(prepared) => {
+                self.evaluate_prepared_tool_calls(prepared, job, deadline, &cancel)
+            }
+        }
     }
 
     fn is_available(&self) -> bool {
@@ -5182,5 +5560,56 @@ mod tests {
         assert!(!status_is_fatal(0));
         assert!(!status_is_fatal(1)); // HM_ENGINE_E_INVALID
         assert!(!status_is_fatal(7)); // HM_ENGINE_E_CAPACITY
+    }
+
+    #[test]
+    fn step_model_fits_rows_inside_budgets() {
+        assert_eq!(fit_rows_for_budget(0.0, HM_STEP_MODEL_MAX_ROWS), 0);
+        assert_eq!(fit_rows_for_budget(f64::NAN, HM_STEP_MODEL_MAX_ROWS), 0);
+        assert_eq!(fit_rows_for_budget(45.0, HM_STEP_MODEL_MAX_ROWS), 0);
+        assert_eq!(fit_rows_for_budget(46.0, HM_STEP_MODEL_MAX_ROWS), 1);
+        assert_eq!(fit_rows_for_budget(120.0, HM_STEP_MODEL_MAX_ROWS), 11);
+        assert_eq!(fit_rows_for_budget(200.0, HM_STEP_MODEL_MAX_ROWS), 24);
+        assert!(estimated_step_ms(24) <= 200.0);
+        assert!(estimated_step_ms(25) > 200.0);
+    }
+
+    #[test]
+    fn armor_cancel_pointer_is_stable_across_arc_clones() {
+        let cancel = Arc::new(ArmorCancel::new());
+        let ptr = cancel.as_ptr();
+        let clone = cancel.clone();
+        assert_eq!(ptr, cancel.as_ptr());
+        assert_eq!(ptr, clone.as_ptr());
+        clone.cancel();
+        assert!(cancel.is_cancelled());
+        assert_eq!(ptr, cancel.as_ptr());
+    }
+
+    #[test]
+    fn prepared_consent_handle_frees_unconditionally_on_drop() {
+        use std::sync::atomic::AtomicUsize;
+        static FREED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn free_mock(_ptr: *mut c_void) {
+            FREED.fetch_add(1, Ordering::Relaxed);
+        }
+        FREED.store(0, Ordering::Relaxed);
+        {
+            let _handle = PreparedConsentHandle {
+                ptr: std::ptr::null_mut(),
+                n_calls: 1,
+                free: free_mock,
+            };
+        }
+        assert_eq!(FREED.load(Ordering::Relaxed), 1);
+        {
+            let dummy = 1u8;
+            let _handle = PreparedConsentHandle {
+                ptr: (&raw const dummy).cast_mut().cast(),
+                n_calls: 2,
+                free: free_mock,
+            };
+        }
+        assert_eq!(FREED.load(Ordering::Relaxed), 2);
     }
 }
