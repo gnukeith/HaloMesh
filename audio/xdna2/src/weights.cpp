@@ -253,6 +253,10 @@ bool validate_checkpoint_at(const std::string &model_dir, const std::string &pat
         }
         expected_begin = span.end;
     }
+    if (expected_begin != payload_bytes) {
+        err = "safetensors payload has trailing unaccounted bytes";
+        return false;
+    }
 
     // Validate all 939 tensor names and exact shapes.
     if (!require_tensor(h, "preprocessor.featurizer.fb", "BF16", {1, 128, 257}, err) ||

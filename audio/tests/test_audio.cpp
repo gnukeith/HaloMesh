@@ -917,6 +917,46 @@ void test_real_model(const std::string &dir) {
     }
 }
 
+void test_safetensors_bounds_and_dup_keys() {
+    std::string path = "/tmp/hm_audio_st_test_" + std::to_string(::getpid()) + ".safetensors";
+    auto write_st = [&](const std::string &hdr, size_t payload) {
+        uint64_t hlen = uint64_t(hdr.size());
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char *>(&hlen), 8);
+        f.write(hdr.data(), std::streamsize(hdr.size()));
+        std::vector<char> z(payload, 0);
+        if (payload) f.write(z.data(), std::streamsize(payload));
+        CHECK(f.good());
+    };
+    hm::st::Header h;
+    std::string err;
+
+    // 1. Duplicate JSON keys must be rejected so data_end cannot be spoofed.
+    write_st(R"({"a":{"dtype":"BF16","shape":[2],"data_offsets":[0,4]},"a":{"dtype":"BF16","shape":[2],"data_offsets":[96,100]}})", 100);
+    CHECK(!hm::st::read_header(path, h, err));
+
+    // 2. Shape multiplication overflow wrapping to 0 must be rejected.
+    write_st(R"({"w":{"dtype":"BF16","shape":[4294967296,4294967296],"data_offsets":[0,0]}})", 0);
+    CHECK(!hm::st::read_header(path, h, err));
+
+    // 3. elements * elem_size overflow wrapping to 0 must be rejected.
+    write_st(R"({"w":{"dtype":"BF16","shape":[2147483648,4294967296],"data_offsets":[0,0]}})", 0);
+    CHECK(!hm::st::read_header(path, h, err));
+
+    // 4. Negative data_offsets wrapping data_base + end must be rejected.
+    std::string neg = R"({"w":{"dtype":"BF16","shape":[8],"data_offsets":[-100,-84]}})";
+    neg.resize(92, ' ');
+    write_st(neg, 16);
+    CHECK(!hm::st::read_header(path, h, err));
+
+    // 5. Valid tensor still succeeds.
+    write_st(R"({"w":{"dtype":"BF16","shape":[4],"data_offsets":[0,8]}})", 8);
+    CHECK(hm::st::read_header(path, h, err));
+    CHECK(h.tensors.count("w") == 1 && h.data_end == 8);
+
+    ::unlink(path.c_str());
+}
+
 } // namespace
 
 int main() {
@@ -927,6 +967,7 @@ int main() {
     test_chunking(cfg);
     test_tts_hook();
     test_streaming();
+    test_safetensors_bounds_and_dup_keys();
 
     const char *env = std::getenv("HALOMESH_COHERE_MODEL");
     if (env && *env) {

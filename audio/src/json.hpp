@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -132,6 +133,8 @@ private:
                         uint32_t lo = hex4();
                         if (lo < 0xdc00 || lo > 0xdfff) fail("bad surrogate");
                         cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+                        fail("lone low surrogate");
                     }
                     append_utf8(out, cp);
                     break;
@@ -152,9 +155,21 @@ private:
             v.kind = Value::Kind::Object;
             skip();
             if (consume('}')) return v;
+            std::unordered_set<std::string> seen;
             for (;;) {
                 skip();
                 std::string key = string_literal();
+                if (v.object_keys.size() < 16) {
+                    for (const auto &existing : v.object_keys) {
+                        if (existing == key) fail("duplicate JSON object key");
+                    }
+                } else {
+                    if (seen.empty()) {
+                        seen.reserve(v.object_keys.size() * 2);
+                        for (const auto &existing : v.object_keys) seen.insert(existing);
+                    }
+                    if (!seen.insert(key).second) fail("duplicate JSON object key");
+                }
                 skip();
                 expect(':');
                 Value member = value(depth + 1);
