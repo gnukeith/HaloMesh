@@ -732,3 +732,55 @@ fn dsml_template_plan_builds_aligned_markers_and_matches_tail() {
         "tool_choice must seed the selected invoke: {text}"
     );
 }
+
+#[test]
+fn dsml_template_uses_first_required_match_or_smallest_optional() {
+    let token = tokenizer();
+    let req = request(
+        r#"{"model":"m","messages":[{"role":"user","content":"read"}],"tools":[
+            {"name":"bad\"name"},
+            {"namespace":{"name":"fs"},"function":{"name":"read","parameters":{
+                "properties":{"a":{"type":"integer"},"z":{"type":["null","string"]}},
+                "required":[null,"missing","z","a","z"]
+            }}},
+            {"name":"fs::read","parameters":{"properties":{"wrong":{}}}},
+            {"name":"write","parameters":{
+                "properties":{"z":{"type":"string"},"a":{"type":["number","null"]}},
+                "required":["missing"]
+            }}
+        ]}"#,
+    );
+    let plan = DsmlTemplatePlan::build(&req, &token).expect("template plan");
+    assert_eq!(plan.drafts().len(), 4);
+    for (draft, (tool, name, string)) in plan.drafts()[2..]
+        .iter()
+        .zip([("fs::read", "z", true), ("write", "a", false)])
+    {
+        let marker = format!("<{DSML} invoke name=\"{tool}\">\n");
+        let param = format!("<{DSML} parameter name=\"{name}\" string=\"{string}\">");
+        assert_eq!(draft.marker_tokens, token.encode(&marker).unwrap());
+        assert_eq!(draft.draft_tokens, token.encode(&param).unwrap());
+    }
+}
+
+#[test]
+fn dsml_template_caps_raw_tools_but_orders_all_parameters() {
+    let token = tokenizer();
+    let mut tools = vec![Value::Null; 63];
+    let mut required = vec!["missing"; 64];
+    required.push("z");
+    tools.push(json!({"name":"last","parameters":{
+        "properties":{"a":{},"z":{"type":"string"}},"required":required
+    }}));
+    tools.push(json!({"name":"outside"}));
+    let mut req = request(
+        r#"{"model":"m","messages":[],"tool_choice":{"type":"function","function":{"name":"outside"}}}"#,
+    );
+    req.tools = Some(tools);
+    let plan = DsmlTemplatePlan::build(&req, &token).expect("template plan");
+    let first = token.decode(&plan.drafts()[0].draft_tokens).unwrap();
+    assert_eq!(
+        first,
+        format!("<{DSML} invoke name=\"last\">\n<{DSML} parameter name=\"z\" string=\"true\">")
+    );
+}
