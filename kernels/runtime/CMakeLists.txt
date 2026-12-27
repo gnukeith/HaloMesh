@@ -117,7 +117,8 @@ target_compile_definitions(test_runtime PRIVATE __HIP_PLATFORM_AMD__
     HM_TEST_TOKEN_MAP_PATH="${ROOT}/../transport/data/engram_token_map.bin")
 target_link_options(test_runtime PRIVATE -Wl,--wrap=hm_rdma_engine_exchange_inline
     -Wl,--wrap=hm_rdma_exchange_idle_worker
-    -Wl,--wrap=hm_rdma_engine_acquire_ex -Wl,--wrap=hm_rdma_engine_allreduce
+    -Wl,--wrap=hm_rdma_engine_acquire_ex -Wl,--wrap=hm_rdma_engine_acquire_chunked
+    -Wl,--wrap=hm_rdma_engine_allreduce
     -Wl,--wrap=hm_rdma_allreduce_signal -Wl,--wrap=hm_rdma_allgather_bytes)
 target_link_libraries(test_runtime PRIVATE
     "${HALOMESH_KERNEL_ARCHIVE}" halomesh_transport_pic

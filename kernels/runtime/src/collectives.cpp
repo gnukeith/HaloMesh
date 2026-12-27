@@ -11,7 +11,23 @@
 namespace hmrt {
 
 static constexpr uint32_t kChunkElems = kRdmaMaxPayload / 4;
-static constexpr size_t kPrefillModeBytes = 65536;
+
+uint32_t collective_mode(uint32_t n, bool in_fp32, bool out_fp32) {
+    const uint32_t in_dt = in_fp32 ? HM_RDMA_DTYPE_FP32 : HM_RDMA_DTYPE_BF16;
+    const uint32_t out_dt = out_fp32 ? HM_RDMA_DTYPE_FP32 : HM_RDMA_DTYPE_BF16;
+    uint32_t mode = in_fp32
+        ? (out_fp32 ? HM_RDMA_MODE_ONE_ROUND_FP32 : HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16)
+        : (out_fp32 ? HM_RDMA_MODE_ONE_ROUND_BF16 : HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16);
+    if (n > 0) {
+        (void)hm_rdma_select_mode_for_dtype(
+            uint64_t(n) * 4u, in_dt, out_dt, HM_RDMA_CROSSOVER_COST_BYTES_DEFAULT, &mode);
+    }
+    return mode;
+}
+
+uint32_t bf16_mode(uint32_t n, bool fp32) {
+    return collective_mode(n, fp32, false);
+}
 
 static hm_engine_status_t map_t_at(hm_transport_status_t st, const char *where, uint32_t bytes,
                                    uint32_t mode) {
@@ -101,8 +117,13 @@ static hm_engine_status_t run_pipe(Engine &e, PipeJob job, hm_rdma_collective_t 
     return st;
 }
 
+bool should_spin_sync(const Engine &e, uint32_t count) {
+    return e.gpu_spin_sync && e.rdma_zero_copy && e.gpu_sync_flag &&
+           count <= e.gpu_spin_sync_max_elems;
+}
+
 bool sync_producer(Engine &e, unsigned count) {
-    if (e.gpu_spin_sync && e.rdma_zero_copy && e.gpu_sync_flag && count <= 65536) {
+    if (should_spin_sync(e, count)) {
         using Clock = std::chrono::steady_clock;
         const auto seq = ++e.gpu_sync_seq;
         if (!ops::signal_seq(e.stream,e.gpu_sync_flag,seq)) return false;
@@ -122,7 +143,10 @@ bool sync_producer(Engine &e, unsigned count) {
 
 static hm_engine_status_t take_slot(Engine &e, uint32_t payload, uint32_t mode,
                                     hm_rdma_collective_t &c) {
-    auto status = hm_rdma_engine_acquire_ex(e.fabric.rdma, payload, mode, 0, 0, 0, &c);
+    hm_transport_status_t status =
+        (e.rdma_chunks > 0 && is_two_round_mode(mode))
+            ? hm_rdma_engine_acquire_chunked(e.fabric.rdma, payload, mode, e.rdma_chunks, &c)
+            : hm_rdma_engine_acquire_ex(e.fabric.rdma, payload, mode, 0, 0, 0, &c);
     return map_t_at(status, "acquire", payload, mode);
 }
 
@@ -369,9 +393,7 @@ static hm_engine_status_t reduce(Engine &e, const Input *src, Output *dst, uint3
     for (uint32_t off = 0; off < count; off += kChunkElems) {
         uint32_t n = std::min(kChunkElems, count - off);
         uint32_t pad = (n + 31u) & ~31u;
-        uint32_t mode;
-        if constexpr (sizeof(Output) == 2) mode = bf16_mode(n, sizeof(Input) == 4);
-        else mode = n * 4 >= kPrefillModeBytes ? HM_RDMA_MODE_TWO_ROUND_FP32 : HM_RDMA_MODE_ONE_ROUND_FP32;
+        uint32_t mode = collective_mode(pad, sizeof(Input) == 4, sizeof(Output) == 4);
         if (e.pipe) {
             auto st = post_transfer(e,src+off,dst+off,n*sizeof(Input),n*sizeof(Output),pad*4,mode);
             if (st != HM_ENGINE_OK) return st;
