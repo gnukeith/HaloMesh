@@ -85,7 +85,8 @@ FfnGraphKey make_ffn_graph_key(const Engine &e, uint16_t layer, uint32_t rows, u
     k.normalized = normalized ? 1u : 0u;
     k.flags = uint8_t((e.tier1_fusions ? 1u : 0u) |
                       (e.hc_m1_8blk ? 2u : 0u) |
-                      (e.rho_telemetry ? 4u : 0u));
+                      (e.rho_telemetry ? 4u : 0u) |
+                      (e.gate_m1_fuse ? 8u : 0u));
     k.tx = reinterpret_cast<uintptr_t>(tx);
     return k;
 }

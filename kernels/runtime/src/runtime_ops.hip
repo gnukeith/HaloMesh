@@ -46,10 +46,12 @@ __device__ __forceinline__ uint8_t encode4(float x) {
     return uint8_t(((bits(x) >> 28) & 8u) | ((a > .25f) + (a >= .75f) + (a > 1.25f) +
                                             (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.0f)));
 }
-__device__ __forceinline__ float softplus_dev(float z) {
+/* Explicit FMA matching hm::softplus compiled without -ffp-contract=off in
+ * ops.hip::select_routes and linear.hip::moe_fast_route_and_quant (v_fmamk_f32). */
+__device__ __forceinline__ float softplus_fma(float z) {
     if (z > 20.f) return z;
-    float e = expf(z), t = 1.f + e;
-    return log2f(t) * 0x1.62e43p-1f + (e - (t - 1.f)) / t;
+    const float e = expf(z), t = 1.f + e;
+    return fmaf(log2f(t), 0x1.62e43p-1f, (e - (t - 1.f)) / t);
 }
 __device__ __constant__ float kRopeFreq[2][32] = {
     {1.000000000e+00f, 7.498942018e-01f, 5.623413324e-01f, 4.216965139e-01f, 3.162277639e-01f,
@@ -409,14 +411,14 @@ __global__ void k_hc_proj_sinkhorn(const Bf8 *x, const Fl4 *fn, const float *sca
         if (lane < 8) {
             float mv = real(__hip_atomic_load(mix_u + lane, __ATOMIC_ACQUIRE,
                                               __HIP_MEMORY_SCOPE_AGENT));
-            float z = mv * scale[lane / 4] + base[lane];
+            float z = fmaf(mv, scale[lane / 4], base[lane]);
             if (!isfinite(z)) hm::reject(err);
             float p = 1.f / (1.f + expf(-z));
             out[lane] = lane < 4 ? p + eps : 2.f * p;
         }
         float mv8 = real(__hip_atomic_load(mix_u + 8 + lane, __ATOMIC_ACQUIRE,
                                            __HIP_MEMORY_SCOPE_AGENT));
-        float a = mv8 * scale[2] + base[8 + lane];
+        float a = fmaf(mv8, scale[2], base[8 + lane]);
         if (!isfinite(a)) hm::reject(err);
         a = expf(a - hm::maximum<4>(a));
         a = a / hc_sum4<1>(a) + eps;
@@ -1573,7 +1575,7 @@ __global__ void k_moe_route(const float *logits, const float *bias, const float 
         uint32_t e = lane + i * 32u;
         score[i] = -INFINITY;
         if (e < experts) {
-            float v = sqrtf(softplus_dev(logits[size_t(r) * experts + e]));
+            float v = sqrtf(softplus_fma(logits[size_t(r) * experts + e]));
             raw[warp][e] = v;
             score[i] = v + bptr[e];
         }
@@ -1693,14 +1695,6 @@ __device__ __forceinline__ void quant_group_m1(float v, MoeGroup &dst, uint32_t 
     const MoePair pair{static_cast<_Float16>(a), static_cast<_Float16>(b)};
     if (!(lane & 1u)) dst.pairs[lane >> 1] = pair;
     if (!lane) dst.scale = s;
-}
-
-/* Explicit FMA matching hm::softplus compiled without -ffp-contract=off in
- * ops.hip::select_routes and linear.hip::moe_fast_route_and_quant (v_fmamk_f32). */
-__device__ __forceinline__ float softplus_fma(float z) {
-    if (z > 20.f) return z;
-    const float e = expf(z), t = 1.f + e;
-    return fmaf(log2f(t), 0x1.62e43p-1f, (e - (t - 1.f)) / t);
 }
 
 /* Exact mirror of hm::route_row<false> using softplus_fma for 0-ULP parity with
