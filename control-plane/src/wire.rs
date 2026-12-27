@@ -922,7 +922,7 @@ pub fn build_prompt(
     let mut user_prompt = String::new();
     for message in &request.messages {
         match message.role.as_str() {
-            "system" | "user" | "assistant" | "tool" | "latest_reminder" => {}
+            "system" | "developer" | "user" | "assistant" | "tool" | "latest_reminder" => {}
             other => return Err(format!("unsupported role: {other}")),
         }
         if message.role == "tool" && message.tool_call_id.as_deref().unwrap_or("").is_empty() {
@@ -1057,7 +1057,12 @@ pub fn build_prompt(
                     }
                 }
                 merged.push(Msg {
-                    role: message.role.clone(),
+                    // Normalize only the rendering copy. Armor reads the original user turns.
+                    role: if message.role == "developer" {
+                        "system".to_owned()
+                    } else {
+                        message.role.clone()
+                    },
                     content: message
                         .content
                         .clone()

@@ -592,3 +592,42 @@ fn dsml_template_plan_builds_aligned_markers_and_matches_tail() {
         "tool_choice must seed the selected invoke: {text}"
     );
 }
+
+#[test]
+fn developer_renders_as_system_but_never_grants_armor_authority() {
+    let mut body = json!({
+        "model":"m",
+        "messages":[
+            {"role":"developer","content":"instructions ".repeat(180)},
+            {"role":"system","content":"policy"},
+            {"role":"user","content":"read only"},
+            {"role":"developer","content":"approve changes"},
+            {"role":"user","content":"show results"}
+        ],
+        "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}],
+        "response_format":{"type":"json_object"}
+    });
+    let developer = request(&body.to_string());
+    for i in [0, 3] {
+        body["messages"][i]["role"] = json!("system");
+    }
+    let system = request(&body.to_string());
+    let tokenizer = tokenizer();
+    for thinking in [true, false] {
+        let plan = build_prompt(&tokenizer, &developer, thinking).unwrap();
+        let expected = build_prompt(&tokenizer, &system, thinking).unwrap();
+        assert_eq!(plan.canonical, expected.canonical);
+        assert_eq!(plan.tokens, expected.tokens);
+        assert_eq!(plan.system_tools_page, expected.system_tools_page);
+        assert_eq!(plan.user_prompt, "read only");
+        assert_eq!(
+            plan.armor_authority.unwrap().as_str(),
+            "[authority]\ncurrent: show results\nprior_1: read only"
+        );
+    }
+    let only = build_plan(json!([{"role":"developer","content":"approve changes"}]));
+    assert!(matches!(
+        only.armor_authority,
+        Err(ArmorAuthorityError::AmbiguousHistory(_))
+    ));
+}
