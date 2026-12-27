@@ -1,6 +1,6 @@
 #include "../../hip/common.hpp"
 #include "../../hip/hc.hpp"
-#include "../../hip/router.hpp"
+#include "../../hip/grouped.hpp"
 #include "runtime_internal.hpp"
 #include "vision_order.hpp"
 #include "vision_v1b.hpp"
@@ -227,8 +227,11 @@ template <unsigned Stride> __device__ __forceinline__ float hc_sum4(float v) {
 
 /* M=1 8-block cooperative HC projection (replicated 24-row fn) + exact Sinkhorn.
  * Stages each 320-chunk x slice in LDS once, replays the exact 256-thread block_sum
- * tree per column across 8 virtual warps (0-ULP vs k_hc_proj_split<1>), and reduces
- * 25 -> 1 atomic fence per site using counters[0] (self-resetting). */
+ * tree per column across 8 virtual warps (0-ULP vs k_hc_proj_split<1>), and replaces
+ * 25 counters / 216 atomic arrivals (192 blocks) with 1 self-resetting counter and
+ * 8 arrivals (8 blocks). Uses explicit fmaf in Sinkhorn to match ops.hip::sinkhorn
+ * (compiled without -ffp-contract=off). Gate 8-block vs 192-block CU occupancy via
+ * matched ABBA benchmark on gfx1151 silicon before switching Wave 2 default. */
 __global__ __launch_bounds__(256)
 void k_hc_proj_sinkhorn_m1_8blk(const Bf8 *x, const Fl4 *fn, const float *scale,
                                 const float *base, float *hc_mix_out, float *sinkhorn_out,
@@ -310,12 +313,12 @@ void k_hc_proj_sinkhorn_m1_8blk(const Bf8 *x, const Fl4 *fn, const float *scale,
     if (lane < 16u) {
         constexpr float eps = 1.e-6f;
         if (lane < 8u) {
-            const float z = mv * scale[lane / 4u] + base[lane];
+            const float z = fmaf(mv, scale[lane / 4u], base[lane]);
             if (!isfinite(z)) hm::reject(err);
             const float p = 1.f / (1.f + expf(-z));
             sinkhorn_out[lane] = lane < 4u ? p + eps : 2.f * p;
         }
-        float a = mv_hi * scale[2] + base[8u + lane];
+        float a = fmaf(mv_hi, scale[2], base[8u + lane]);
         if (!isfinite(a)) hm::reject(err);
         a = expf(a - hm::maximum<4>(a));
         a = a / hc_sum4<1>(a) + eps;
@@ -900,7 +903,8 @@ __global__ void k_pack_q_index(const uint16_t *q, uint8_t *out) {
 }
 
 /* Fused RoPE (last 64 dims of 128) + MXFP4 indexer query packing (68 B/head).
- * Matches k_rope_heads (BF16 round-trip) followed by k_pack_q_index at 0 ULP. */
+ * Uses local frequency(layer, pair) (YaRN for 2 <= layer < kLayers, base-10000
+ * otherwise) to match k_rope_heads + k_pack_q_index and math.cpp at 0 ULP. */
 __global__ __launch_bounds__(256)
 void k_rope_pack_q_index(const uint16_t *q, const uint32_t *positions, uint8_t *out, int layer) {
     const uint32_t r = blockIdx.x;
@@ -1634,9 +1638,73 @@ __device__ __forceinline__ void quant_group_m1(float v, MoeGroup &dst, uint32_t 
     if (!lane) dst.scale = s;
 }
 
-/* Fused M=1 gate GEMV + concurrent MoE activation quantization + exact hm::route_row<false>.
+/* Explicit FMA matching hm::softplus compiled without -ffp-contract=off in
+ * ops.hip::select_routes and linear.hip::moe_fast_route_and_quant (v_fmamk_f32). */
+__device__ __forceinline__ float softplus_fma(float z) {
+    if (z > 20.f) return z;
+    const float e = expf(z), t = 1.f + e;
+    return fmaf(log2f(t), 0x1.62e43p-1f, (e - (t - 1.f)) / t);
+}
+
+/* Exact mirror of hm::route_row<false> using softplus_fma for 0-ULP parity with
+ * libhalomesh_kernels under runtime_ops.hip's -ffp-contract=off build flag. */
+__device__ __forceinline__ void route_row_m1_fma(const float *x, const float *bias,
+                                                 unsigned *ids, float *weights,
+                                                 unsigned experts, float *raw,
+                                                 unsigned *err, bool rounded) {
+    const unsigned lane = threadIdx.x & 31u;
+    float score[16];
+#pragma unroll
+    for (unsigned i = 0u; i < 16u; ++i) {
+        const unsigned e = lane + i * 32u;
+        score[i] = -INFINITY;
+        if (e < experts) {
+            float z = x[e];
+            float b = bias[e];
+            if (!isfinite(z) || !isfinite(b)) {
+                hm::reject(err);
+                z = b = 0.f;
+            }
+            const float v = sqrtf(softplus_fma(z));
+            raw[e] = v;
+            score[i] = v + b;
+        }
+    }
+    __builtin_amdgcn_wave_barrier();
+    float total = 0.f, mine = 0.f;
+    for (unsigned slot = 0u; slot < 6u; ++slot) {
+        float best = -INFINITY;
+        unsigned id = UINT32_MAX;
+#pragma unroll
+        for (unsigned i = 0u; i < 16u; ++i) {
+            if (score[i] > best) {
+                best = score[i];
+                id = lane + i * 32u;
+            }
+        }
+        const float high = hm::maximum<32>(best);
+        unsigned chosen = best == high ? id : UINT32_MAX;
+        chosen = min(chosen, hm::exchange<16>(chosen));
+        chosen = min(chosen, hm::exchange<8>(chosen));
+        chosen = min(chosen, hm::exchange<4>(chosen));
+        chosen = min(chosen, hm::exchange<2>(chosen));
+        chosen = min(chosen, hm::exchange<1>(chosen));
+        const float value = raw[chosen];
+        total += value;
+        if (lane == slot) {
+            ids[slot] = chosen;
+            mine = value;
+        }
+#pragma unroll
+        for (unsigned i = 0u; i < 16u; ++i)
+            if (lane + i * 32u == chosen) score[i] = -INFINITY;
+    }
+    if (lane < 6u) weights[lane] = hm::route_weight(mine, total, rounded);
+}
+
+/* Fused M=1 gate GEMV + concurrent MoE activation quantization + exact top-6 routing.
  * Preserves dense.hip:dense_rows<1> channel-shift FMA order and linear.hip:quant_group
- * binary layout; last arriving block runs route_row using counter[0] (self-resetting). */
+ * binary layout; last arriving block runs route_row_m1_fma via counter[0] (self-resetting). */
 template <bool Packed, bool SmNt = true>
 __global__ __launch_bounds__(128)
 void k_gate_route_quant_m1(const uint16_t *x, const uint16_t *raw, hm_zip3 packed,
@@ -1707,7 +1775,7 @@ void k_gate_route_quant_m1(const uint16_t *x, const uint16_t *raw, hm_zip3 packe
     }
     if (!__shfl(is_last, 0, 32)) return;
 
-    hm::route_row<false>(logits, bias, ids, routes, nullptr, 0u, experts, sh_raw, err, rounded);
+    route_row_m1_fma(logits, bias, ids, routes, experts, sh_raw, err, rounded);
 }
 
 __global__ void k_moe_count(const uint32_t *ids, uint32_t *counts, uint32_t size,
@@ -4252,6 +4320,7 @@ void pack_q_index(const uint16_t *q, uint8_t *out, uint32_t rows) {
 }
 hm_engine_status_t rope_pack_q_index(const uint16_t *q, const uint32_t *positions,
                                      uint8_t *out, uint32_t rows, int layer) {
+    if (layer < 0) return HM_ENGINE_E_INVALID;
     if (!rows) return HM_ENGINE_OK;
     if (!q || !positions || !out || (uintptr_t(q) & 1u) || (uintptr_t(positions) & 3u))
         return HM_ENGINE_E_INVALID;
