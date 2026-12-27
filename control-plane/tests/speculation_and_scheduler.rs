@@ -3,7 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use halomesh_control_plane::scheduler::{DrrPlanner, FabricGate, PendingUserWork, adaptive_k_star};
+use halomesh_control_plane::scheduler::{
+    DrrPlanner, FabricGate, PendingUserWork, PlanEntry, adaptive_k_star,
+};
 use halomesh_control_plane::speculation::{
     DraftNode, EcoSpecConfig, SpecConfig, SpecScope, SuffixSpeculator, eco_spec_select,
 };
@@ -418,6 +420,173 @@ fn drr_lead_cap_bounds_k512_coder_against_six_peers() {
     );
     assert!(coder >= peer_min, "coder must still make progress");
     assert!(peer_max - peer_min <= 1, "interactive peers stay fair");
+}
+
+struct TestRng(u64);
+
+impl TestRng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn pick<T: Copy>(&mut self, values: &[T]) -> T {
+        values[(self.next() % values.len() as u64) as usize]
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+/// Aggregate-equivalent empty peer session: forcing the two-item general path
+/// gives the same grants and state as one item, so it is an oracle for the
+/// single-item fast path without a second implementation in this test.
+fn shadowed_item(item: &PendingUserWork) -> [PendingUserWork; 2] {
+    [
+        item.clone(),
+        PendingUserWork {
+            user_id: item.user_id,
+            pending_prefill_tokens: 0,
+            active_decodes: 0,
+            acceptance_permille: item.acceptance_permille,
+            coalesced_tool_prefill: false,
+        },
+    ]
+}
+
+#[test]
+fn drr_single_item_matches_general_path_black_box() {
+    let users = [1u32, 2, 3, 17];
+    let chunks = [0u32, 1, 3, 64, 256, 512, 2048];
+    let specs = [0u32, 1, 8, 16, 512];
+    for (quantum, lead_cap, seed) in [
+        (1u32, 0u32, 0x1234_5678_9abc_def1u64),
+        (256, 5, 0x0f0f_1e1e_2d2d_3c3cu64),
+        (7, 512, 0xfeed_face_dead_beefu64),
+    ] {
+        let budgets: &[u32] = if quantum <= 3 {
+            &[0, 1, 2, 3, 8, 16, 64, 384]
+        } else {
+            &[0, 1, 2, 3, 8, 16, 64, 384, 4096, 8192]
+        };
+        let mut fast = DrrPlanner::with_lead_cap(quantum, lead_cap);
+        let mut general = DrrPlanner::with_lead_cap(quantum, lead_cap);
+        let mut rng = TestRng(seed);
+        for step in 0..500 {
+            let max_batch_tokens = rng.pick(budgets);
+            let chunk_cap = rng.pick(&chunks);
+            let spec_max_k = rng.pick(&specs);
+            if rng.below(4) != 0 {
+                let item = PendingUserWork {
+                    user_id: rng.pick(&users),
+                    pending_prefill_tokens: rng.pick(&[0, 1, 17, 256, 300, 512, 8192]),
+                    active_decodes: rng.pick(&[0, 1, 2, 4, 64, 256]),
+                    acceptance_permille: rng.pick(&[0, 1, 200, 500, 1000, 1001]),
+                    coalesced_tool_prefill: rng.below(2) == 0,
+                };
+                let planned = fast.plan(
+                    std::slice::from_ref(&item),
+                    max_batch_tokens,
+                    chunk_cap,
+                    spec_max_k,
+                );
+                let expected = general.plan(
+                    &shadowed_item(&item),
+                    max_batch_tokens,
+                    chunk_cap,
+                    spec_max_k,
+                );
+                assert_eq!(
+                    planned, expected,
+                    "seed {seed:#x} step {step} quantum {quantum} lead {lead_cap}"
+                );
+            } else {
+                let count = 1 + rng.below(4) as usize;
+                let work: Vec<_> = (0..count)
+                    .map(|_| PendingUserWork {
+                        user_id: rng.pick(&users),
+                        pending_prefill_tokens: rng.pick(&[0, 1, 25, 512, 4096]),
+                        active_decodes: rng.pick(&[0, 1, 3, 16]),
+                        acceptance_permille: rng.pick(&[0, 100, 500, 1000, 1001]),
+                        coalesced_tool_prefill: rng.below(2) == 0,
+                    })
+                    .collect();
+                assert_eq!(
+                    fast.plan(&work, max_batch_tokens, chunk_cap, spec_max_k),
+                    general.plan(&work, max_batch_tokens, chunk_cap, spec_max_k),
+                    "seed {seed:#x} step {step} quantum {quantum} lead {lead_cap}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn drr_single_item_pressure_plan_and_future_fairness_contract() {
+    let item = PendingUserWork {
+        user_id: 7,
+        pending_prefill_tokens: 512,
+        active_decodes: 256,
+        acceptance_permille: 0,
+        coalesced_tool_prefill: false,
+    };
+    let mut planner = DrrPlanner::new(256);
+    for _ in 0..16 {
+        assert_eq!(
+            planner.plan(std::slice::from_ref(&item), 8192, 512, 8),
+            vec![PlanEntry {
+                user_id: 7,
+                decode_rows: 256,
+                k_star: 0,
+                prefill_tokens: 512,
+                free_decode_ride_along: 0,
+            }]
+        );
+    }
+    let work = vec![
+        PendingUserWork {
+            user_id: 1,
+            pending_prefill_tokens: 400,
+            active_decodes: 1,
+            acceptance_permille: 1000,
+            coalesced_tool_prefill: true,
+        },
+        PendingUserWork {
+            user_id: 2,
+            pending_prefill_tokens: 400,
+            active_decodes: 1,
+            acceptance_permille: 1000,
+            coalesced_tool_prefill: true,
+        },
+    ];
+    let mut fresh = DrrPlanner::new(256);
+    let planned = planner.plan(&work, 300, 512, 8);
+    assert_eq!(planned, fresh.plan(&work, 300, 512, 8));
+    let next = vec![
+        PendingUserWork {
+            user_id: 1,
+            pending_prefill_tokens: 300,
+            active_decodes: 1,
+            acceptance_permille: 500,
+            coalesced_tool_prefill: false,
+        },
+        PendingUserWork {
+            user_id: 2,
+            pending_prefill_tokens: 300,
+            active_decodes: 1,
+            acceptance_permille: 500,
+            coalesced_tool_prefill: false,
+        },
+    ];
+    assert_eq!(
+        planner.plan(&next, 1024, 512, 8),
+        fresh.plan(&next, 1024, 512, 8)
+    );
 }
 
 #[test]
