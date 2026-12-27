@@ -1,5 +1,6 @@
 #include "../../hip/common.hpp"
 #include "../../hip/hc.hpp"
+#include "../../hip/router.hpp"
 #include "runtime_internal.hpp"
 #include "vision_order.hpp"
 #include "vision_v1b.hpp"
@@ -219,11 +220,115 @@ __global__ void k_hc_proj_split(const Bf8 *x, const Fl4 *fn, unsigned col_off, u
         out[j*out_cols+col_off+m] = total(j*16+8)*rsqrtf(total(j*16)/kHcDim + 1e-20f);
 }
 
-#if HM_TIER1_EAGER_FUSIONS
 template <unsigned Stride> __device__ __forceinline__ float hc_sum4(float v) {
     v += hm::exchange<Stride>(v);
     return v + hm::exchange<Stride * 2>(v);
 }
+
+/* M=1 8-block cooperative HC projection (replicated 24-row fn) + exact Sinkhorn.
+ * Stages each 320-chunk x slice in LDS once, replays the exact 256-thread block_sum
+ * tree per column across 8 virtual warps (0-ULP vs k_hc_proj_split<1>), and reduces
+ * 25 -> 1 atomic fence per site using counters[0] (self-resetting). */
+__global__ __launch_bounds__(256)
+void k_hc_proj_sinkhorn_m1_8blk(const Bf8 *x, const Fl4 *fn, const float *scale,
+                                const float *base, float *hc_mix_out, float *sinkhorn_out,
+                                float *partial, uint32_t *counters, uint32_t *err) {
+    constexpr unsigned chunks = kHcDim / 8;
+    constexpr unsigned split_chunks = chunks / 8;
+    const unsigned split = blockIdx.x;
+    const unsigned t = threadIdx.x;
+    const unsigned wave = t >> 5;
+    const unsigned lane = t & 31u;
+    const unsigned start = split * split_chunks;
+
+    __shared__ Bf8 sh_x[split_chunks];
+    __shared__ float sh_ss[8];
+    __shared__ float sh_dot[25];
+
+    const Bf8 x0 = x[start + t];
+    sh_x[t] = x0;
+    float ss = hc_square(0.f, x0);
+    if (t < 64u) {
+        const Bf8 x1 = x[start + 256u + t];
+        sh_x[256u + t] = x1;
+        ss = hc_square(ss, x1);
+    }
+    ss = hm::sum_wave(ss);
+    if (!lane) sh_ss[wave] = ss;
+    hm::sync_lds();
+
+    if (!wave) {
+        const float s = hm::sum_wave((lane < 8u) ? sh_ss[lane] : 0.f);
+        if (!lane) sh_dot[24] = s;
+    }
+
+    for (unsigned c = 0u; c < 3u; ++c) {
+        const unsigned m = wave * 3u + c;
+        const Fl4 *wm = fn + 2u * (size_t(m) * chunks + start);
+        float wsum = 0.f;
+        for (unsigned vw = 0u; vw < 8u; ++vw) {
+            const unsigned idx = vw * 32u + lane;
+            const Fl4 *w0 = wm + 2u * idx;
+            float d = hc_dot(0.f, sh_x[idx], w0[0], w0[1]);
+            if (vw < 2u) {
+                const unsigned idx2 = idx + 256u;
+                const Fl4 *w1 = wm + 2u * idx2;
+                d = hc_dot(d, sh_x[idx2], w1[0], w1[1]);
+            }
+            const float v = hm::sum_wave(d);
+            if (lane == vw) wsum = v;
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        wsum = hm::sum_wave(wsum);
+        if (!lane) sh_dot[m] = wsum;
+    }
+    hm::sync_lds();
+
+    if (wave != 0u) return;
+    if (lane < 25u) partial[split * 32u + lane] = sh_dot[lane];
+    __threadfence();
+    int is_last = 0;
+    if (!lane) {
+        is_last = (__hip_atomic_fetch_add(counters, 1u, __ATOMIC_ACQ_REL,
+                                          __HIP_MEMORY_SCOPE_AGENT) == 7u) ? 1 : 0;
+        if (is_last) counters[0] = 0u;
+    }
+    if (!__shfl(is_last, 0, 32)) return;
+
+    float sum = 0.f;
+    if (lane < 25u) {
+        const auto *pu = reinterpret_cast<const unsigned *>(partial);
+#pragma unroll
+        for (unsigned s = 0u; s < 8u; ++s) {
+            sum += real(pu[s * 32u + lane]);
+        }
+    }
+    const float ss_total = __shfl(sum, 24, 32);
+    const float mv = sum * rsqrtf(ss_total / kHcDim + 1e-20f);
+    if (lane < 24u) hc_mix_out[lane] = mv;
+    const float mv_hi = __shfl(mv, int(8u + (lane & 15u)), 32);
+    if (lane < 16u) {
+        constexpr float eps = 1.e-6f;
+        if (lane < 8u) {
+            const float z = mv * scale[lane / 4u] + base[lane];
+            if (!isfinite(z)) hm::reject(err);
+            const float p = 1.f / (1.f + expf(-z));
+            sinkhorn_out[lane] = lane < 4u ? p + eps : 2.f * p;
+        }
+        float a = mv_hi * scale[2] + base[8u + lane];
+        if (!isfinite(a)) hm::reject(err);
+        a = expf(a - hm::maximum<4>(a));
+        a = a / hc_sum4<1>(a) + eps;
+        a /= hc_sum4<4>(a) + eps;
+        for (int iter = 1; iter < 20; ++iter) {
+            a /= hc_sum4<1>(a) + eps;
+            a /= hc_sum4<4>(a) + eps;
+        }
+        hm::store(sinkhorn_out, HM_FP32, 8u + lane, a, err);
+    }
+}
+
+#if HM_TIER1_EAGER_FUSIONS
 
 /* F1b: Fused HC projection (replicated 24-row fn, M=1..16) + exact Sinkhorn.
  * Uses counters[0..23] for per-column 8-split arrival and counters[24] for
@@ -792,6 +897,41 @@ __global__ void k_pack_q_index(const uint16_t *q, uint8_t *out) {
         if (lane == 0) dst[64 + g] = sc;
     }
     (void)lane;
+}
+
+/* Fused RoPE (last 64 dims of 128) + MXFP4 indexer query packing (68 B/head).
+ * Matches k_rope_heads (BF16 round-trip) followed by k_pack_q_index at 0 ULP. */
+__global__ __launch_bounds__(256)
+void k_rope_pack_q_index(const uint16_t *q, const uint32_t *positions, uint8_t *out, int layer) {
+    const uint32_t r = blockIdx.x;
+    const uint32_t head = blockIdx.y * 8u + (threadIdx.x >> 5);
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint16_t *src = q + (size_t(r) * 32u + head) * 128u;
+    uint8_t *dst = out + (size_t(r) * 32u + head) * 68u;
+    auto pack_group = [&](int g, float x) {
+        const float peak = hm::maximum<32>(fabsf(x));
+        const uint8_t sc = ceil_scale(fmaxf(peak, 6.f * 0x1p-126f) / 6.f);
+        const float s = e8m0(sc);
+        const uint8_t code = encode4(x / s);
+        const uint8_t other = uint8_t(hm::exchange<1>(unsigned(code)));
+        if (!(lane & 1u)) dst[g * 16 + int(lane >> 1)] = uint8_t(code | (other << 4));
+        if (lane == 0u) dst[64 + g] = sc;
+    };
+    pack_group(0, expand(src[lane]));
+    pack_group(1, expand(src[32u + lane]));
+    const float phase = float(positions[r]) * frequency(layer, int(lane));
+    float s_all, c_all;
+    sincosf(phase, &s_all, &c_all);
+#pragma unroll
+    for (int g = 2; g < 4; ++g) {
+        const int pair = (g - 2) * 16 + int(lane >> 1);
+        const float s = __shfl(s_all, pair, 32);
+        const float c = __shfl(c_all, pair, 32);
+        const float v = expand(src[unsigned(g) * 32u + lane]);
+        const float other = hm::exchange<1>(v);
+        const float rot = (lane & 1u) ? (v * c + other * s) : (v * c - other * s);
+        pack_group(g, expand(bf16(rot)));
+    }
 }
 __global__ void k_table_fill(uint32_t *dst, const uint32_t *src, uint32_t stride, unsigned used) {
     uint32_t r = blockIdx.x;
@@ -1476,6 +1616,100 @@ __global__ void k_moe_route(const float *logits, const float *bias, const float 
         weights[size_t(r) * topk + lane] = round_bf16 ? expand(bf16(route)) : route;
     }
 }
+using MoePair = _Float16 __attribute__((ext_vector_type(2)));
+struct MoeGroup {
+    MoePair pairs[16];
+    float scale;
+};
+static_assert(sizeof(MoeGroup) == HM_GROUP_BYTES);
+
+__device__ __forceinline__ void quant_group_m1(float v, MoeGroup &dst, uint32_t *err) {
+    const unsigned lane = threadIdx.x & 31u;
+    if (!isfinite(v)) hm::reject(err);
+    const float s = hm::activation_scale(fmaxf(hm::maximum<32>(fabsf(v)), 1.e-4f));
+    const float a = hm::expand(hm::round_e4m3(v * hm::inverse_activation_scale(s)));
+    const float b = hm::exchange<1>(a);
+    const MoePair pair{static_cast<_Float16>(a), static_cast<_Float16>(b)};
+    if (!(lane & 1u)) dst.pairs[lane >> 1] = pair;
+    if (!lane) dst.scale = s;
+}
+
+/* Fused M=1 gate GEMV + concurrent MoE activation quantization + exact hm::route_row<false>.
+ * Preserves dense.hip:dense_rows<1> channel-shift FMA order and linear.hip:quant_group
+ * binary layout; last arriving block runs route_row using counter[0] (self-resetting). */
+template <bool Packed, bool SmNt = true>
+__global__ __launch_bounds__(128)
+void k_gate_route_quant_m1(const uint16_t *x, const uint16_t *raw, hm_zip3 packed,
+                           const float *bias, float *logits, uint32_t *ids, float *routes,
+                           MoeGroup *moe_groups, uint32_t *counter, unsigned experts, unsigned k,
+                           bool rounded, uint32_t *err) {
+    const unsigned wave = threadIdx.x >> 5;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned col = blockIdx.x * 4u + wave;
+    const unsigned total_waves = gridDim.x * 4u;
+    const unsigned k_groups = k >> 5;
+
+    for (unsigned g = col; g < k_groups; g += total_waves) {
+        quant_group_m1(expand(x[size_t(g) * 32u + lane]), moe_groups[g], err);
+    }
+
+    __shared__ float sh_raw[512];
+    if (col < experts) {
+        float acc[4]{};
+        const unsigned groups = k >> 3;
+        const unsigned q = lane & 3u;
+        const unsigned shift = (k >= 2048u && !(k % 1024u)) ? ((col * 8u) % groups) : 0u;
+        auto gidx = [&](unsigned step) {
+            const unsigned g = step + shift;
+            return g >= groups ? g - groups : g;
+        };
+        if constexpr (Packed) {
+            constexpr auto Policy = SmNt ? hm::bench::Load::sm_nt : hm::bench::Load::normal;
+            const hm::ZipRow zr = hm::zip_row(packed, col, k, q);
+            for (unsigned step = lane; step < groups; step += 32u) {
+                const unsigned group = gidx(step);
+                const hm::ZipLoad ld = hm::fetch8_row<Policy>(zr, group);
+                const hm::ZipStrip v =
+                    hm::unzip8(packed, hm::zip_quad_block(ld.word), size_t(group) * 8u, ld.sm);
+                hm::ZipStrip a;
+                __builtin_memcpy(&a, __builtin_assume_aligned(x + size_t(group) * 8u, 16),
+                                 sizeof(a));
+#pragma unroll
+                for (unsigned j = 0u; j < 8u; ++j)
+                    acc[j & 3u] = fmaf(expand(v[j]), expand(a[j]), acc[j & 3u]);
+            }
+        } else {
+            const size_t row_base = size_t(col) * k;
+            for (unsigned step = lane; step < groups; step += 32u) {
+                const unsigned group = gidx(step);
+                const Bf8 v = hm::weight_load<hm::bench::Load::nt, Bf8>(
+                    raw, (row_base + size_t(group) * 8u) * sizeof(uint16_t));
+                const Bf8 a = hm::load<Bf8>(x + size_t(group) * 8u);
+#pragma unroll
+                for (unsigned j = 0u; j < 8u; ++j)
+                    acc[j & 3u] = fmaf(expand(v[j]), expand(a[j]), acc[j & 3u]);
+            }
+        }
+        const float sum = hm::sum_wave(hm::dense_sum(acc));
+        if (!lane) sh_raw[wave] = sum;
+    }
+    hm::sync_lds();
+
+    if (wave != 0u) return;
+    const unsigned out_col = blockIdx.x * 4u + lane;
+    if (lane < 4u && out_col < experts) hm::store(logits, HM_FP32, out_col, sh_raw[lane], err);
+    __threadfence();
+    int is_last = 0;
+    if (!lane) {
+        is_last = (__hip_atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL,
+                                          __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1u) ? 1 : 0;
+        if (is_last) counter[0] = 0u;
+    }
+    if (!__shfl(is_last, 0, 32)) return;
+
+    hm::route_row<false>(logits, bias, ids, routes, nullptr, 0u, experts, sh_raw, err, rounded);
+}
+
 __global__ void k_moe_count(const uint32_t *ids, uint32_t *counts, uint32_t size,
                             uint32_t experts, uint32_t *err) {
     uint32_t i = blockIdx.x * 128u + threadIdx.x;
@@ -3800,6 +4034,54 @@ hm_engine_status_t hc_proj_sinkhorn(const uint16_t *x, const float *fn, uint32_t
     return HM_ENGINE_E_INVALID;
 #endif
 }
+hm_engine_status_t hc_proj_sinkhorn_m1_8blk(const uint16_t *x, const float *fn,
+                                            const float *scale, const float *base,
+                                            float *hc_mix_out, float *sinkhorn_out,
+                                            float *partial, uint32_t *counters) {
+    if (!x || !fn || !scale || !base || !hc_mix_out || !sinkhorn_out || !partial || !counters ||
+        (uintptr_t(x) & 15u) || (uintptr_t(fn) & 15u) || (uintptr_t(scale) & 3u) ||
+        (uintptr_t(base) & 3u) || (uintptr_t(hc_mix_out) & 3u) || (uintptr_t(sinkhorn_out) & 3u) ||
+        (uintptr_t(partial) & 3u) || (uintptr_t(counters) & 3u))
+        return HM_ENGINE_E_INVALID;
+    k_hc_proj_sinkhorn_m1_8blk<<<8u, 256u, 0, g_stream>>>(
+        reinterpret_cast<const Bf8 *>(x), reinterpret_cast<const Fl4 *>(fn), scale, base,
+        hc_mix_out, sinkhorn_out, partial, counters, g_err);
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+}
+hm_engine_status_t gate_route_quant_m1(const uint16_t *x, const TensorRef &gate_w,
+                                       const float *bias, float *logits, uint32_t *ids,
+                                       float *routes, void *moe_groups, uint32_t *counter,
+                                       bool round_bf16) {
+    if (!x || !bias || !logits || !ids || !routes || !moe_groups || !counter ||
+        gate_w.dtype != DType::BF16 || gate_w.rows < 6u || gate_w.rows > 512u ||
+        !gate_w.cols || gate_w.cols > 65536u || (gate_w.cols % 32u) ||
+        (uintptr_t(x) & 15u) || (uintptr_t(bias) & 3u) || (uintptr_t(logits) & 3u) ||
+        (uintptr_t(ids) & 3u) || (uintptr_t(routes) & 3u) || (uintptr_t(moe_groups) & 15u) ||
+        (uintptr_t(counter) & 3u))
+        return HM_ENGINE_E_INVALID;
+    const unsigned grid = (gate_w.rows + 3u) / 4u;
+    auto *groups = static_cast<MoeGroup *>(moe_groups);
+    if (gate_w.is_zip3) {
+        const auto &z = gate_w.zip3;
+        if (!z.sign_mantissa || !z.planes || (uintptr_t(z.planes) & 3u) || !z.prefix ||
+            (uintptr_t(z.prefix) & 3u) || !z.exponents || z.first > 249u)
+            return HM_ENGINE_E_INVALID;
+        if ((uintptr_t(z.sign_mantissa) & 7u) == 0u)
+            k_gate_route_quant_m1<true, true><<<grid, 128u, 0, g_stream>>>(
+                x, nullptr, z, bias, logits, ids, routes, groups, counter, gate_w.rows,
+                gate_w.cols, round_bf16, g_err);
+        else
+            k_gate_route_quant_m1<true, false><<<grid, 128u, 0, g_stream>>>(
+                x, nullptr, z, bias, logits, ids, routes, groups, counter, gate_w.rows,
+                gate_w.cols, round_bf16, g_err);
+    } else {
+        if (!gate_w.ptr || (uintptr_t(gate_w.ptr) & 15u)) return HM_ENGINE_E_INVALID;
+        k_gate_route_quant_m1<false, false><<<grid, 128u, 0, g_stream>>>(
+            x, reinterpret_cast<const uint16_t *>(gate_w.ptr), hm_zip3{}, bias, logits, ids,
+            routes, groups, counter, gate_w.rows, gate_w.cols, round_bf16, g_err);
+    }
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+}
 hm_engine_status_t pack_window_fused(uint16_t *kv_full, const uint16_t *kv_norm,
                                      const uint32_t *positions, uint32_t rows, int layer,
                                      uint8_t *packed_out, uint16_t *dfly_dst) {
@@ -3967,6 +4249,14 @@ void compression_step(const float *kv_cur, const float *gate_cur, uint32_t rows,
 }
 void pack_q_index(const uint16_t *q, uint8_t *out, uint32_t rows) {
     if (rows) k_pack_q_index<<<dim3(rows, 4), 256, 0, g_stream>>>(q, out);
+}
+hm_engine_status_t rope_pack_q_index(const uint16_t *q, const uint32_t *positions,
+                                     uint8_t *out, uint32_t rows, int layer) {
+    if (!rows) return HM_ENGINE_OK;
+    if (!q || !positions || !out || (uintptr_t(q) & 1u) || (uintptr_t(positions) & 3u))
+        return HM_ENGINE_E_INVALID;
+    k_rope_pack_q_index<<<dim3(rows, 4u), 256u, 0, g_stream>>>(q, positions, out, layer);
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 }
 void table_fill_rows(uint32_t *dst, const uint32_t *src, uint32_t rows, uint32_t stride, unsigned used) {
     if (rows && used) k_table_fill<<<rows, used <= 32 ? 32 : 256, 0, g_stream>>>(dst, src, stride, used);
