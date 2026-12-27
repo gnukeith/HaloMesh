@@ -10,8 +10,12 @@ use halomesh_control_plane::prefix::{
 const TOK: [u8; 32] = [7; 32];
 
 fn cache_with(quota: u64) -> PrefixCache {
+    cache_with_limit(quota, 256 * 1024 * 1024 - 2_000_000)
+}
+
+fn cache_with_limit(quota: u64, limit: u64) -> PrefixCache {
     let budget = Arc::new(Mutex::new(
-        MemoryBudget::new(256 * 1024 * 1024, 1_000_000, 1_000_000).expect("budget"),
+        MemoryBudget::new(limit + 2_000_000, 1_000_000, 1_000_000).expect("budget"),
     ));
     PrefixCache::with_user_quota(budget, quota)
 }
@@ -467,4 +471,105 @@ fn verified_scalar_bounds_fail_closed_on_overflow_and_invalid_pool() {
     assert!(halomesh_core::kv_evict_allowed(true, false, false));
     assert!(halomesh_core::kv_evict_allowed(false, true, false));
     assert!(!halomesh_core::kv_evict_allowed(true, true, true));
+}
+
+#[test]
+fn three_users_keep_verified_anchors_under_churn_and_purge_at_the_global_limit() {
+    let unit = CHECKPOINT_BYTES + PAGE_PAYLOAD_BYTES;
+    let cap = 6 * unit;
+    let mut cache = cache_with_limit(3 * unit, cap);
+    let anchor = vec![1; PAGE_TOKENS];
+    let mut prompt = anchor.clone();
+    prompt.push(42);
+    let mut leaves = Vec::new();
+    for owner in 1..=3 {
+        cache.observe_prefix_divergence(owner, 7, TOK, &prompt, Some(128));
+        cache
+            .insert_checkpoint(owner, 7, TOK, anchor.clone())
+            .unwrap();
+        leaves.push(
+            cache
+                .insert_checkpoint(owner, 7, TOK, vec![2; PAGE_TOKENS])
+                .unwrap(),
+        );
+    }
+    for value in 3..10 {
+        for (owner, leaf) in (1..=3).zip(&mut leaves) {
+            let next = vec![value; PAGE_TOKENS];
+            assert_eq!(kv_used(&cache), cap);
+            assert_eq!(
+                cache.insert_checkpoint(owner, 7, TOK, next.clone()),
+                Err(PrefixError::QuotaExceeded)
+            );
+            assert_eq!(cache.evict_lru_for(owner).unwrap(), Some(*leaf));
+            assert_eq!(kv_used(&cache), cap - unit);
+            *leaf = cache.insert_checkpoint(owner, 7, TOK, next).unwrap();
+            for user in 1..=3 {
+                assert!(cache.contains_complete(user, 7, TOK, &anchor));
+                assert_eq!(cache.user_used_bytes(user), 2 * unit);
+            }
+        }
+    }
+    assert_eq!(cache.evict_lru_for(4).unwrap(), None);
+    for owner in 1..=3 {
+        assert_eq!(cache.purge_user(owner).unwrap(), 2);
+        assert!(!cache.contains_complete(owner, 7, TOK, &anchor));
+        assert_eq!(cache.user_used_bytes(owner), 0);
+        assert_eq!(kv_used(&cache), u64::from(3 - owner) * 2 * unit);
+    }
+    assert_eq!(cache.checkpoint_count(), 0);
+    assert_eq!(cache.page_count(), 0);
+    assert_eq!(cache.divergence_scope_count(), 0);
+}
+
+#[test]
+fn reused_parents_outlive_fresh_leaves_but_yield_to_verified_anchors() {
+    let mut cache = cache_with(64 * 1024 * 1024);
+    let tokens = vec![4; 3 * PAGE_TOKENS];
+    let anchor = cache
+        .insert_checkpoint(1, 7, TOK, tokens[..128].to_vec())
+        .unwrap();
+    cache.observe_prefix_divergence(1, 7, TOK, &tokens, Some(128));
+    let parent = cache
+        .insert_checkpoint(1, 7, TOK, tokens[..256].to_vec())
+        .unwrap();
+    for _ in 0..3 {
+        let hit = cache.acquire_prefix(1, 7, TOK, &tokens).unwrap().unwrap();
+        assert_eq!(hit.checkpoint_id, parent);
+        assert!(cache.release_checkpoint(1, parent).unwrap());
+    }
+    let leaf = cache.insert_checkpoint(1, 7, TOK, tokens).unwrap();
+    assert_eq!(cache.evict_lru_for(1).unwrap(), Some(leaf));
+    assert_eq!(cache.evict_lru_for(1).unwrap(), Some(parent));
+    assert_eq!(cache.evict_lru_for(1).unwrap(), Some(anchor));
+    assert_eq!(kv_used(&cache), 0);
+}
+
+#[test]
+fn anchor_priority_is_scoped_and_does_not_pin_after_revocation() {
+    let mut cache = cache_with(64 * 1024 * 1024);
+    let tokens = vec![4; PAGE_TOKENS];
+    let mut prompt = tokens.clone();
+    prompt.push(1);
+    cache.observe_prefix_divergence(1, 7, TOK, &prompt, Some(128));
+    let other = cache
+        .insert_checkpoint(1, 7, TOK, vec![9; PAGE_TOKENS])
+        .unwrap();
+    let anchor = cache.insert_checkpoint(1, 7, TOK, tokens.clone()).unwrap();
+    let different_model = cache.insert_checkpoint(1, 8, TOK, tokens.clone()).unwrap();
+    cache.set_user_quota(CHECKPOINT_BYTES + PAGE_PAYLOAD_BYTES);
+    assert_eq!(cache.evict_lru_for(2).unwrap(), Some(other));
+    assert_eq!(cache.evict_lru_for(2).unwrap(), Some(different_model));
+    assert_eq!(cache.evict_lru_for(2).unwrap(), None);
+    let hit = cache.acquire_prefix(1, 7, TOK, &prompt).unwrap().unwrap();
+    assert_eq!(hit.checkpoint_id, anchor);
+    cache.pin_warm(1, anchor).unwrap();
+    assert_eq!(cache.purge_user(1).unwrap(), 0);
+    assert!(cache.is_purge_pending(1));
+    assert!(cache.acquire_prefix(1, 7, TOK, &tokens).unwrap().is_none());
+    assert_eq!(cache.checkpoint_refcount(anchor), Some(1));
+    assert!(cache.release_checkpoint(1, anchor).unwrap());
+    assert!(!cache.is_purge_pending(1));
+    assert_eq!(cache.checkpoint_count(), 0);
+    assert_eq!(kv_used(&cache), 0);
 }

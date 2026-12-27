@@ -255,6 +255,8 @@ struct Checkpoint {
     pages: Vec<u64>,
     image_fingerprint: [u8; 32],
     refcount: u32,
+    system_tools_anchor: bool,
+    parent_hits: u8,
     last_used: u64,
 }
 
@@ -274,6 +276,8 @@ pub struct PrefixDivergenceStats {
 
 struct DivergenceScopeEntry {
     pages: Vec<[u8; 32]>,
+    // A retention hint only. Cache admission still requires exact tokens and image identity.
+    anchor: Option<(usize, [u8; 32])>,
     last_used: u64,
 }
 
@@ -337,6 +341,7 @@ impl PrefixDivergenceTracker {
                 key,
                 DivergenceScopeEntry {
                     pages: current,
+                    anchor: None,
                     last_used: tick,
                 },
             );
@@ -795,6 +800,15 @@ impl PrefixCache {
                 parent_page_id = page_id;
             }
         }
+        let system_tools_anchor = image_digests.is_empty()
+            && self
+                .divergence
+                .scopes
+                .get(&(owner, model, tokenizer))
+                .and_then(|entry| entry.anchor)
+                .is_some_and(|(len, digest)| {
+                    len == tokens.len() && digest == prefix_digest(&tokens, tokenizer, model, owner)
+                });
         let now = self.tick();
         self.checkpoints.insert(
             checkpoint_id,
@@ -809,6 +823,8 @@ impl PrefixCache {
                 pages: page_ids,
                 image_fingerprint: tree_key.image_fingerprint,
                 refcount: 0,
+                system_tools_anchor,
+                parent_hits: 0,
                 last_used: now,
             },
         );
@@ -918,6 +934,9 @@ impl PrefixCache {
             .expect("checked cp");
         cp.refcount = cp.refcount.saturating_add(1);
         cp.last_used = now;
+        if matched < tokens.len() && token_len > 0 {
+            cp.parent_hits = cp.parent_hits.saturating_add(1);
+        }
         Ok(Some(PrefixHit {
             checkpoint_id,
             matched_tokens: token_len,
@@ -1060,46 +1079,31 @@ impl PrefixCache {
         Ok(true)
     }
 
-    /// Evict the requester's own oldest unpinned checkpoint first; only evict
-    /// another user's checkpoint when that user is over its soft quota.
+    /// Prefer one-shot leaves, then reused parents, then system/tool anchors.
+    /// Priority never pins a checkpoint or changes which owners are eligible.
     pub fn evict_lru_for(&mut self, requester: u32) -> Result<Option<u64>, PrefixError> {
-        let own = self
-            .checkpoints
-            .values()
-            .filter(|cp| cp.refcount == 0 && cp.owner == requester)
-            .min_by_key(|cp| (cp.last_used, cp.id))
-            .map(|cp| cp.id);
-        let candidate = own.or_else(|| {
-            self.checkpoints
-                .values()
-                .filter(|cp| cp.refcount == 0)
-                .filter(|cp| {
-                    let same_user = cp.owner == requester;
-                    let victim_over_quota = self.user_used(cp.owner) > self.user_quota;
-                    let victim_pinned = self
-                        .warm_pins
-                        .get(&cp.owner)
-                        .is_some_and(|pins| pins.contains(&cp.id));
-                    halomesh_core::kv_evict_allowed(same_user, victim_over_quota, victim_pinned)
-                })
-                .min_by_key(|cp| (cp.last_used, cp.id))
-                .map(|cp| cp.id)
-        });
-        let Some(id) = candidate else {
-            return Ok(None);
-        };
-        self.evict_checkpoint(id)?;
-        Ok(Some(id))
-    }
-
-    /// Global LRU eviction reserved for internal maintenance only.
-    #[allow(dead_code)]
-    fn evict_lru(&mut self) -> Result<Option<u64>, PrefixError> {
         let candidate = self
             .checkpoints
             .values()
-            .filter(|cp| cp.refcount == 0)
-            .min_by_key(|cp| (cp.last_used, cp.id))
+            .filter(|cp| {
+                let same_user = cp.owner == requester;
+                let over_quota = !same_user && self.user_used(cp.owner) > self.user_quota;
+                let pinned = cp.refcount > 0
+                    || self
+                        .warm_pins
+                        .get(&cp.owner)
+                        .is_some_and(|pins| pins.contains(&cp.id));
+                halomesh_core::kv_evict_allowed(same_user, over_quota, pinned)
+            })
+            .min_by_key(|cp| {
+                (
+                    cp.owner != requester,
+                    cp.system_tools_anchor,
+                    cp.parent_hits,
+                    cp.last_used,
+                    cp.id,
+                )
+            })
             .map(|cp| cp.id);
         let Some(id) = candidate else {
             return Ok(None);
@@ -1230,8 +1234,42 @@ impl PrefixCache {
         tokens: &[u32],
         system_tools_page: Option<u32>,
     ) -> PrefixDivergenceStats {
-        self.divergence
-            .observe(owner, model, tokenizer, tokens, system_tools_page)
+        let stats = self
+            .divergence
+            .observe(owner, model, tokenizer, tokens, system_tools_page);
+        let Some(end) = system_tools_page
+            .map(|n| n as usize)
+            .filter(|&n| n > 0 && n <= tokens.len() && n.is_multiple_of(PAGE_TOKENS))
+        else {
+            return stats;
+        };
+        let anchor = &tokens[..end];
+        if anchor.contains(&IMAGE_TOKEN_ID) {
+            return stats;
+        }
+        // Publication can precede or follow observation. Never confer anchor
+        // priority on a longer prompt just because it shares the static prefix.
+        let key = TreeKey {
+            scope: CacheScope {
+                owner,
+                model,
+                tokenizer,
+            },
+            image_fingerprint: [0; 32],
+        };
+        if let Some((id, matched)) = self
+            .trees
+            .get(&key)
+            .and_then(|root| find_longest_checkpoint(root, anchor))
+            && matched == end
+            && let Some(cp) = self.checkpoints.get_mut(&id)
+        {
+            cp.system_tools_anchor = true;
+        }
+        if let Some(entry) = self.divergence.scopes.get_mut(&(owner, model, tokenizer)) {
+            entry.anchor = Some((end, prefix_digest(anchor, tokenizer, model, owner)));
+        }
+        stats
     }
 
     pub fn divergence_scope_count(&self) -> usize {
