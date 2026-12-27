@@ -1089,6 +1089,61 @@ void test_full_request_equivalence_and_bytes() {
         HM_CHECK(hm_ocr_purge_owner(spec_only, 901u, e0, sizeof(e0)) == HM_OCR_OK);
         hm_ocr_close(spec_only);
         hm_ocr_close(unified);
+
+        // Multi-threaded (threads_per_worker=4) unified batch+spec parity vs spec_only.
+        auto open_mt = [&](uint32_t flags) {
+            hm_ocr_config_t cfg{};
+            cfg.abi_version = HM_OCR_ABI_VERSION;
+            cfg.struct_size = sizeof(cfg);
+            cfg.recognition_model_dir = dir.c_str();
+            cfg.dp_workers = 2u;
+            cfg.threads_per_worker = 4u;
+            cfg.max_new_tokens = 12u;
+            cfg.flags = flags;
+            cfg.speculative_draft_k = 3u;
+            char merr[256]{};
+            hm_ocr_engine_t *eng = nullptr;
+            HM_CHECK(hm_ocr_open(&cfg, &eng, merr, sizeof(merr)) == HM_OCR_OK && eng);
+            return eng;
+        };
+        hm_ocr_engine_t *spec_mt = open_mt(HM_OCR_FLAG_PACK_N32 | HM_OCR_FLAG_ENABLE_SPECULATIVE);
+        hm_ocr_engine_t *uni_mt = open_mt(
+            HM_OCR_FLAG_PACK_N32 | HM_OCR_FLAG_BATCH_DECODE | HM_OCR_FLAG_ENABLE_SPECULATIVE);
+        r0 = r1 = nullptr;
+        HM_CHECK(hm_ocr_recognize_crops(spec_mt, 903u, seed.crops.data(), 1u, 20000u, &r0, e0,
+                                        sizeof(e0)) == HM_OCR_OK && r0);
+        HM_CHECK(hm_ocr_recognize_crops(uni_mt, 903u, seed.crops.data(), 1u, 20000u, &r1, e1,
+                                        sizeof(e1)) == HM_OCR_OK && r1);
+        hm_ocr_result_free(r0);
+        hm_ocr_result_free(r1);
+        r0 = r1 = nullptr;
+        HM_CHECK(hm_ocr_recognize_crops(spec_mt, 903u, spec_cs.crops.data(),
+                                        spec_cs.crops.size(), 20000u, &r0, e0, sizeof(e0)) ==
+                     HM_OCR_OK && r0);
+        HM_CHECK(hm_ocr_recognize_crops(uni_mt, 903u, spec_cs.crops.data(),
+                                        spec_cs.crops.size(), 20000u, &r1, e1, sizeof(e1)) ==
+                     HM_OCR_OK && r1);
+        HM_CHECK(hm_ocr_result_count(r0) == 3u && hm_ocr_result_count(r1) == 3u);
+        for (size_t i = 0; i < 3u; ++i) {
+            const auto s0 = snap_result(r0, i);
+            const auto s1 = snap_result(r1, i);
+            HM_CHECK(s0.tokens == s1.tokens);
+            HM_CHECK(s0.text == s1.text);
+            if (i < 2u) {
+                HM_CHECK(s1.stats.spec_proposed > 0u);
+                HM_CHECK(s1.stats.spec_accepted > 0u);
+                HM_CHECK(s1.stats.spec_verify_steps < 11u);
+            } else {
+                HM_CHECK(s1.stats.spec_proposed == 0u);
+                HM_CHECK(s1.stats.spec_accepted == 0u);
+            }
+        }
+        hm_ocr_result_free(r0);
+        hm_ocr_result_free(r1);
+        HM_CHECK(hm_ocr_purge_owner(spec_mt, 903u, e0, sizeof(e0)) == HM_OCR_OK);
+        HM_CHECK(hm_ocr_purge_owner(uni_mt, 903u, e1, sizeof(e1)) == HM_OCR_OK);
+        hm_ocr_close(spec_mt);
+        hm_ocr_close(uni_mt);
     }
 
     const std::vector<std::pair<uint32_t, uint32_t>> dims = {

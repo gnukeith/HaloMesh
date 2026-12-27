@@ -2,13 +2,17 @@
 #include "../layout/src/thread_pool.hpp"
 #include "test_common.hpp"
 
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <random>
+#include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -309,6 +313,158 @@ void test_bf16_vec_edges_and_pool_scrub() {
     std::cout << "[PASS] BF16 vector edge-case parity & pool scratch purge-scrub tests\n";
 }
 
+void test_pool_concurrency_recovery_and_subset_dispatch() {
+    // 1. Cross-thread active-lease scrub must wait for release and wipe active scratch.
+    {
+        std::atomic<bool> lease_held{false};
+        std::atomic<bool> released{false};
+        std::atomic<bool> scrub_done{false};
+        std::atomic<bool> scrub_returned_early{false};
+        std::atomic<bool> worker_ok{false};
+        std::thread holder([&]() {
+            {
+                auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute, 4u);
+                for (uint32_t t = 0; t < 4u; ++t) {
+                    lease.scratch(t).panels.assign(32u, 0x5A5Au);
+                    lease.scratch(t).col.assign(32u, 1.25f);
+                }
+                lease_held.store(true, std::memory_order_release);
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                released.store(true, std::memory_order_release);
+            }
+            while (!scrub_done.load(std::memory_order_acquire)) std::this_thread::yield();
+            auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute, 4u);
+            bool clean = true;
+            for (uint32_t t = 0; t < 4u; ++t) {
+                for (uint16_t v : lease.scratch(t).panels) clean = clean && (v == 0u);
+                for (float v : lease.scratch(t).col) {
+                    clean = clean && (std::bit_cast<uint32_t>(v) == 0u);
+                }
+            }
+            worker_ok.store(clean, std::memory_order_release);
+        });
+        while (!lease_held.load(std::memory_order_acquire)) std::this_thread::yield();
+        hm::ocr_pool::scrub_all_thread_pools();
+        if (!released.load(std::memory_order_acquire)) {
+            scrub_returned_early.store(true, std::memory_order_release);
+        }
+        scrub_done.store(true, std::memory_order_release);
+        holder.join();
+        HM_CHECK(!scrub_returned_early.load(std::memory_order_acquire));
+        HM_CHECK(worker_ok.load(std::memory_order_acquire));
+    }
+
+    // 2. Nested CropPrep -> first-touch Compute while another thread scrubs must
+    //    neither deadlock nor skip scrubbing the newly registered Compute slot.
+    {
+        std::atomic<bool> prep_held{false};
+        std::atomic<bool> scrub_started{false};
+        std::atomic<bool> scrub_done{false};
+        std::atomic<bool> nested_clean{false};
+        std::thread prep_thread([&]() {
+            {
+                auto prep = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::CropPrep, 2u);
+                prep.scratch(0u).panels.assign(16u, 0x7777u);
+                prep_held.store(true, std::memory_order_release);
+                while (!scrub_started.load(std::memory_order_acquire)) std::this_thread::yield();
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                {
+                    auto comp = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute, 4u);
+                    comp.scratch(0u).panels.assign(16u, 0xBEEFu);
+                    comp.scratch(0u).bpack.assign(16u, -9.0f);
+                }
+            }
+            while (!scrub_done.load(std::memory_order_acquire)) std::this_thread::yield();
+            bool clean = true;
+            {
+                auto prep = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::CropPrep, 2u);
+                for (uint16_t v : prep.scratch(0u).panels) clean = clean && (v == 0u);
+            }
+            {
+                auto comp = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute, 4u);
+                for (uint16_t v : comp.scratch(0u).panels) clean = clean && (v == 0u);
+                for (float v : comp.scratch(0u).bpack) {
+                    clean = clean && (std::bit_cast<uint32_t>(v) == 0u);
+                }
+            }
+            nested_clean.store(clean, std::memory_order_release);
+        });
+        std::thread scrubber([&]() {
+            while (!prep_held.load(std::memory_order_acquire)) std::this_thread::yield();
+            scrub_started.store(true, std::memory_order_release);
+            hm::ocr_pool::scrub_all_thread_pools();
+            scrub_done.store(true, std::memory_order_release);
+        });
+        prep_thread.join();
+        scrubber.join();
+        HM_CHECK(nested_clean.load(std::memory_order_acquire));
+    }
+
+    // 3. Concurrent double-scrub while a worker thread cycles acquire/write/release.
+    {
+        std::atomic<bool> stop{false};
+        std::thread writer([&]() {
+            for (int i = 0; i < 64; ++i) {
+                auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute, 4u);
+                lease.scratch(0u).ap.assign(16u, static_cast<uint32_t>(i + 1));
+            }
+            stop.store(true, std::memory_order_release);
+        });
+        std::thread s1([&]() {
+            while (!stop.load(std::memory_order_acquire)) hm::ocr_pool::scrub_all_thread_pools();
+            hm::ocr_pool::scrub_all_thread_pools();
+        });
+        std::thread s2([&]() {
+            while (!stop.load(std::memory_order_acquire)) hm::ocr_pool::scrub_all_thread_pools();
+            hm::ocr_pool::scrub_all_thread_pools();
+        });
+        writer.join();
+        s1.join();
+        s2.join();
+    }
+
+    // 4. Transient task exception must not permanently poison the calling thread's pool.
+    {
+        bool threw = false;
+        try {
+            auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute, 4u);
+            lease.parallel_for(8, [&](int tid, int beg, int end) {
+                (void)beg;
+                (void)end;
+                if (tid == 2) throw std::runtime_error("transient boom");
+            });
+        } catch (const std::runtime_error &e) {
+            threw = std::strstr(e.what(), "transient boom") != nullptr;
+        }
+        HM_CHECK(threw);
+
+        std::vector<int> hits(8, 0);
+        auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute, 4u);
+        lease.parallel_for(8, [&](int tid, int beg, int end) {
+            HM_CHECK(tid >= 0 && tid < 4);
+            for (int i = beg; i < end; ++i) hits[static_cast<size_t>(i)] += 1;
+        });
+        for (int h : hits) HM_CHECK(h == 1);
+    }
+
+    // 5. Grow-only interleaved subset dispatch (16 -> 8 -> 16 -> 1 -> 8 -> 16)
+    //    covers every item exactly once with tid strictly in [0, active_threads).
+    {
+        const uint32_t seq[] = {16u, 8u, 16u, 1u, 8u, 16u};
+        for (uint32_t nt : seq) {
+            const int items = nt == 8u ? 8 : 64;
+            std::vector<int> seen(static_cast<size_t>(items), 0);
+            auto lease = hm::ocr_pool::acquire_slot(hm::ocr_pool::PoolRole::Compute, nt);
+            lease.parallel_for(items, [&](int tid, int beg, int end) {
+                HM_CHECK(tid >= 0 && static_cast<uint32_t>(tid) < nt);
+                for (int i = beg; i < end; ++i) seen[static_cast<size_t>(i)] += 1;
+            });
+            for (int s : seen) HM_CHECK(s == 1);
+        }
+    }
+    std::cout << "[PASS] Pool cross-thread scrub, nested deadlock freedom, recovery & subset dispatch tests\n";
+}
+
 } // namespace
 
 int main() {
@@ -316,5 +472,6 @@ int main() {
     test_gemm_shapes_and_invariance();
     test_norms_and_activations();
     test_bf16_vec_edges_and_pool_scrub();
+    test_pool_concurrency_recovery_and_subset_dispatch();
     return 0;
 }

@@ -36,7 +36,7 @@ typedef struct {
     uint32_t abi_version;        /* must equal HM_LAYOUT_ABI_VERSION */
     uint32_t struct_size;        /* must equal sizeof(hm_layout_config_t) */
     const char *model_dir;       /* dir with config.json, preprocessor_config.json, model.safetensors */
-    uint32_t threads;            /* 0 -> 1; CPU compute threads */
+    uint32_t threads;            /* 0 -> 1; max 256; CPU compute threads */
     float score_threshold;       /* <= 0 -> 0.3f (PaddleOCR-VL-1.8 default) */
     uint8_t enable_nms;          /* 1 -> quad NMS (iou_same=0.6, iou_diff=0.98) */
     uint8_t enable_merge_bboxes; /* 1 -> per-class containment merge */

@@ -31,6 +31,23 @@ void scrub_vec(std::vector<T> &v) {
     }
 }
 
+template <typename T>
+void scrub_resize(std::vector<T> &v, size_t new_size) {
+    if (new_size < v.size()) {
+        ::explicit_bzero(v.data() + new_size, (v.size() - new_size) * sizeof(T));
+    }
+    v.resize(new_size);
+}
+
+struct ScrubNestedInt32OnExit {
+    std::vector<std::vector<int32_t>> &data;
+    ~ScrubNestedInt32OnExit() {
+        for (auto &v : data) {
+            if (!v.empty()) ::explicit_bzero(v.data(), v.size() * sizeof(int32_t));
+        }
+    }
+};
+
 void scrub_string(std::string &s) {
     if (!s.empty()) {
         ::explicit_bzero(s.data(), s.size());
@@ -534,7 +551,7 @@ hm_ocr_status_t run_llm_grouped_forward(const RecognitionModel &model,
         kernels::pack_a_m12k2_bf16(scratch.act_bf16.data(), scratch.ap_buf.data(),
                                    static_cast<int>(total_rows), static_cast<int>(H));
     }
-    out_logits.resize(total_rows * c.vocab_size);
+    scrub_resize(out_logits, total_rows * c.vocab_size);
     project_rows_bf16(scratch.act_bf16.data(), use_packed ? scratch.ap_buf.data() : nullptr,
                       model.lm_head_w().data, use_packed ? &packed->lm_head_w : nullptr,
                       out_logits.data(), static_cast<int>(total_rows),
@@ -827,8 +844,17 @@ hm_ocr_status_t batch_decode_greedy_exact(const RecognitionModel &model,
         std::vector<BatchTokenSpan> spans;
         std::vector<float> embeds;
         std::vector<float> logits;
+        ScrubNestedInt32OnExit wipe_drafts{drafts};
+        ScrubOnExit wipe_pt{pt};
+        ScrubOnExit wipe_ph{ph};
+        ScrubOnExit wipe_pw{pw};
         ScrubOnExit wipe_embeds{embeds};
         ScrubOnExit wipe_logits{logits};
+        const size_t max_step_tokens = n_rows * (1u + static_cast<size_t>(eff_draft_k));
+        drafts.reserve(n_rows);
+        pt.reserve(max_step_tokens);
+        ph.reserve(max_step_tokens);
+        pw.reserve(max_step_tokens);
         while (true) {
             bool any_active = false;
             for (const auto &s : state) any_active = any_active || s.active;
@@ -865,11 +891,12 @@ hm_ocr_status_t batch_decode_greedy_exact(const RecognitionModel &model,
             const bool decoding = saw_decode;
 
             const size_t n_active = active_idx.size();
+            for (size_t j = n_active; j < drafts.size(); ++j) scrub_vec(drafts[j]);
             drafts.resize(n_active);
             spans.resize(n_active);
-            pt.clear();
-            ph.clear();
-            pw.clear();
+            scrub_vec(pt);
+            scrub_vec(ph);
+            scrub_vec(pw);
             size_t total_tokens = 0u;
             for (size_t j = 0; j < n_active; ++j) {
                 const auto &s = state[active_idx[j]];
@@ -880,17 +907,18 @@ hm_ocr_status_t batch_decode_greedy_exact(const RecognitionModel &model,
                 const uint32_t max_k_now = std::min<uint32_t>(
                     {eff_draft_k, rem_tokens > 0u ? rem_tokens - 1u : 0u,
                      rem_kv > 0u ? rem_kv - 1u : 0u});
-                drafts[j].clear();
+                scrub_vec(drafts[j]);
+                if (eff_draft_k > 0u) drafts[j].reserve(eff_draft_k);
                 if (max_k_now > 0u && !s.spec->disable_spec) {
                     proposer.propose(s.spec->task, s.tokens, history, max_k_now, drafts[j]);
-                    if (drafts[j].size() > max_k_now) drafts[j].resize(max_k_now);
+                    if (drafts[j].size() > max_k_now) scrub_resize(drafts[j], max_k_now);
                 }
                 const uint32_t span_len = 1u + static_cast<uint32_t>(drafts[j].size());
                 spans[j] = {s.spec->kv, start_pos, total_tokens, span_len};
                 total_tokens += span_len;
             }
 
-            embeds.resize(total_tokens * H);
+            scrub_resize(embeds, total_tokens * H);
             pt.reserve(total_tokens);
             ph.reserve(total_tokens);
             pw.reserve(total_tokens);

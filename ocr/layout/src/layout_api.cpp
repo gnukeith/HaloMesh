@@ -442,6 +442,10 @@ HM_OCR_API hm_ocr_status_t hm_layout_open(const hm_layout_config_t *cfg,
         write_err(err, err_len, "unsupported hm_layout_config_t flags");
         return HM_OCR_ERR_UNSUPPORTED;
     }
+    if (cfg->threads > hm::ocr_pool::BoundedSpinBarrier::kMaxParticipants) {
+        write_err(err, err_len, "threads exceeds maximum (256)");
+        return HM_OCR_ERR_INVALID;
+    }
     if (!std::isfinite(cfg->score_threshold) || cfg->score_threshold >= 1.0f ||
         !std::isfinite(cfg->deform_conf_thresh) || cfg->deform_conf_thresh > 1.0f ||
         !std::isfinite(cfg->deform_min_roll) || !std::isfinite(cfg->deform_min_shear) ||
