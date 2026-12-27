@@ -1931,22 +1931,27 @@ async fn audio_transcriptions(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let body = read_body(req, state.config.max_body_bytes).await?;
-    let form = parse_multipart(&content_type, &body).map_err(ApiError::bad_request)?;
-    let file = form
-        .fields
-        .get("file")
-        .ok_or_else(|| ApiError::bad_request("multipart field 'file' is required"))?;
-    let filename = file
-        .filename
-        .clone()
-        .unwrap_or_else(|| "audio.bin".to_owned());
-    let bytes = file.bytes.clone();
-    let model = form
-        .fields
-        .get("model")
-        .and_then(|field| String::from_utf8(field.bytes.clone()).ok())
-        .unwrap_or_else(|| "halomesh-audio".to_owned());
+    let body = normalize_audio_body(read_body(req, state.config.max_body_bytes).await?);
+    let (filename, bytes, model) = {
+        let mut form = parse_multipart(&content_type, &body).map_err(ApiError::bad_request)?;
+        let mut file = form
+            .fields
+            .remove("file")
+            .ok_or_else(|| ApiError::bad_request("multipart field 'file' is required"))?;
+        let filename = file
+            .filename
+            .take()
+            .unwrap_or_else(|| "audio.bin".to_owned());
+        let bytes = detach_upload_bytes(&body, file.bytes);
+        let model = form
+            .fields
+            .get("model")
+            .and_then(|field| std::str::from_utf8(field.bytes).ok())
+            .map(str::to_owned)
+            .unwrap_or_else(|| "halomesh-audio".to_owned());
+        (filename, bytes, model)
+    };
+    drop(body);
     let audio = state.audio.clone();
     let user_id = auth.user_id;
     let result =
@@ -1960,22 +1965,36 @@ async fn audio_transcriptions(
     }
 }
 
-struct MultipartField {
-    filename: Option<String>,
-    bytes: Vec<u8>,
+fn normalize_audio_body(body: Bytes) -> Bytes {
+    // Release any oversized or shared transport read buffer so backing capacity matches body.len().
+    Bytes::from(Vec::from(body).into_boxed_slice())
 }
 
-struct MultipartForm {
-    fields: HashMap<String, MultipartField>,
+const DETACH_BODY_THRESHOLD: usize = 64 * 1024;
+
+fn detach_upload_bytes(body: &Bytes, file_bytes: &[u8]) -> Bytes {
+    // Bound extra backing-body bytes pinned in the blocking worker regardless of file size.
+    if body.len().saturating_sub(file_bytes.len()) > DETACH_BODY_THRESHOLD {
+        Bytes::copy_from_slice(file_bytes)
+    } else {
+        body.slice_ref(file_bytes)
+    }
+}
+
+struct MultipartField<'a> {
+    filename: Option<String>,
+    bytes: &'a [u8],
+}
+
+struct MultipartForm<'a> {
+    fields: HashMap<String, MultipartField<'a>>,
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 fn parse_boundary(content_type: &str) -> Result<String, String> {
@@ -2060,14 +2079,17 @@ fn parse_disposition(header_text: &str) -> Result<(String, Option<String>), Stri
     Ok((name, filename))
 }
 
-fn parse_multipart(content_type: &str, body: &[u8]) -> Result<MultipartForm, String> {
+fn parse_multipart<'a>(content_type: &str, body: &'a [u8]) -> Result<MultipartForm<'a>, String> {
     let boundary = parse_boundary(content_type)?;
-    let delimiter = format!("--{boundary}");
-    let delimiter = delimiter.as_bytes();
+    let mut needle = Vec::with_capacity(4 + boundary.len());
+    needle.extend_from_slice(b"\r\n--");
+    needle.extend_from_slice(boundary.as_bytes());
+    let delimiter = &needle[2..];
     let mut fields = HashMap::new();
     if !body.starts_with(delimiter) {
         return Err("multipart body does not start with boundary".to_owned());
     }
+    let part_finder = memchr::memmem::Finder::new(&needle);
     let mut cursor = 0usize;
     let mut parts = 0usize;
     loop {
@@ -2100,13 +2122,7 @@ fn parse_multipart(content_type: &str, body: &[u8]) -> Result<MultipartForm, Str
             .map_err(|_| "multipart headers are not UTF-8".to_owned())?;
         let data_start = header_end + 4;
         // The next delimiter must be preceded by CRLF and start a line.
-        let needle = {
-            let mut needle = Vec::with_capacity(2 + delimiter.len());
-            needle.extend_from_slice(b"\r\n");
-            needle.extend_from_slice(delimiter);
-            needle
-        };
-        let Some(next_rel) = find_bytes(&body[data_start..], &needle) else {
+        let Some(next_rel) = part_finder.find(&body[data_start..]) else {
             return Err("unterminated multipart part".to_owned());
         };
         let data_end = data_start + next_rel;
@@ -2119,7 +2135,7 @@ fn parse_multipart(content_type: &str, body: &[u8]) -> Result<MultipartForm, Str
             name,
             MultipartField {
                 filename,
-                bytes: data.to_vec(),
+                bytes: data,
             },
         );
         parts += 1;
@@ -2258,4 +2274,293 @@ async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
         header::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn multipart_part(boundary: &str, attrs: &str, data: &[u8]) -> Vec<u8> {
+        let mut out =
+            format!("--{boundary}\r\nContent-Disposition: form-data; {attrs}\r\n\r\n").into_bytes();
+        out.extend_from_slice(data);
+        out.extend_from_slice(b"\r\n");
+        out
+    }
+
+    fn wrap_multipart(boundary: &str, parts: &[&[u8]], closing_crlf: bool) -> Vec<u8> {
+        let mut body = parts.concat();
+        body.extend_from_slice(format!("--{boundary}--").as_bytes());
+        if closing_crlf {
+            body.extend_from_slice(b"\r\n");
+        }
+        body
+    }
+
+    #[test]
+    fn find_bytes_preserves_empty_overlap_and_boundary_contracts() {
+        assert_eq!(find_bytes(b"abc", b""), None);
+        assert_eq!(find_bytes(b"", b""), None);
+        assert_eq!(find_bytes(b"abc", b"abca"), None);
+        assert_eq!(find_bytes(b"ababa", b"aba"), Some(0));
+        assert_eq!(find_bytes(b"aaab", b"aab"), Some(1));
+
+        let needle = b"\r\n--fixture-boundary";
+        let mut hay = vec![0u8; 4096];
+        // Near-miss missing final byte must not match.
+        hay[123..123 + needle.len() - 1].copy_from_slice(&needle[..needle.len() - 1]);
+        assert_eq!(find_bytes(&hay, needle), None);
+        hay[2048..2048 + needle.len()].copy_from_slice(needle);
+        hay[3000..3000 + needle.len()].copy_from_slice(needle);
+        assert_eq!(find_bytes(&hay, needle), Some(2048));
+    }
+
+    #[test]
+    fn parse_multipart_borrows_binary_payload_and_handles_empty_part() {
+        let boundary = "clip-boundary";
+        let content_type = format!("multipart/form-data; boundary=\"{boundary}\"");
+        let payload = b"\x00\xff\r\n--clip-boundarX\r\n\r\n\r\npayload";
+        let model_part = multipart_part(boundary, "name=\"model\"", b"m1");
+        let file_part = multipart_part(boundary, "name=\"file\"; filename=\"音.wav\"", payload);
+        let body = wrap_multipart(boundary, &[&model_part, &file_part], true);
+
+        let form = parse_multipart(&content_type, &body).expect("valid multipart");
+        assert_eq!(form.fields.len(), 2);
+        assert_eq!(form.fields["model"].bytes, b"m1");
+        let file = &form.fields["file"];
+        assert_eq!(file.filename.as_deref(), Some("音.wav"));
+        assert_eq!(file.bytes, payload);
+        let body_start = body.as_ptr() as usize;
+        let body_end = body_start + body.len();
+        let file_ptr = file.bytes.as_ptr() as usize;
+        assert!(file_ptr >= body_start && file_ptr + file.bytes.len() <= body_end);
+
+        let empty_part = multipart_part(boundary, "name=file; filename=\"empty.wav\"", b"");
+        let empty_body = wrap_multipart(boundary, &[&empty_part], false);
+        let empty_form = parse_multipart(&content_type, &empty_body).expect("empty valid");
+        assert_eq!(
+            empty_form.fields["file"].filename.as_deref(),
+            Some("empty.wav")
+        );
+        assert!(empty_form.fields["file"].bytes.is_empty());
+    }
+
+    #[test]
+    fn parse_multipart_enforces_limits_and_error_contracts() {
+        let boundary = "clip";
+        let content_type = "multipart/form-data; boundary=clip";
+
+        let parts: Vec<Vec<u8>> = (0..16)
+            .map(|i| multipart_part(boundary, &format!("name=\"{i}\""), b"v"))
+            .collect();
+        let refs: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+        let max_body = wrap_multipart(boundary, &refs, true);
+        assert_eq!(
+            parse_multipart(content_type, &max_body)
+                .unwrap()
+                .fields
+                .len(),
+            16
+        );
+
+        let dup_part = multipart_part(boundary, "name=\"2\"", b"v");
+        let mut dup_refs = refs.clone();
+        dup_refs.push(&dup_part);
+        assert_eq!(
+            parse_multipart(content_type, &wrap_multipart(boundary, &dup_refs, true))
+                .err()
+                .as_deref(),
+            Some("duplicate multipart field: 2")
+        );
+
+        let extra_part = multipart_part(boundary, "name=\"16\"", b"v");
+        let mut over_refs = refs;
+        over_refs.push(&extra_part);
+        assert_eq!(
+            parse_multipart(content_type, &wrap_multipart(boundary, &over_refs, true))
+                .err()
+                .as_deref(),
+            Some("too many multipart fields")
+        );
+
+        assert_eq!(
+            parse_multipart("application/json", b"{}").err().as_deref(),
+            Some("audio upload must be multipart/form-data")
+        );
+        assert_eq!(
+            parse_multipart("multipart/form-data", b"").err().as_deref(),
+            Some("missing multipart boundary")
+        );
+        assert_eq!(
+            parse_multipart("multipart/form-data; boundary=a; boundary=a", b"")
+                .err()
+                .as_deref(),
+            Some("duplicate multipart boundary")
+        );
+        assert_eq!(
+            parse_multipart(
+                &format!("multipart/form-data; boundary={}", "b".repeat(71)),
+                b""
+            )
+            .err()
+            .as_deref(),
+            Some("invalid multipart boundary")
+        );
+        assert_eq!(
+            parse_multipart(content_type, b"bad").err().as_deref(),
+            Some("multipart body does not start with boundary")
+        );
+        assert_eq!(
+            parse_multipart(content_type, b"--clip\r\nno-end")
+                .err()
+                .as_deref(),
+            Some("truncated multipart headers")
+        );
+        let huge_headers = format!("--clip\r\n{}\r\n\r\ndata\r\n--clip--\r\n", "b".repeat(8193));
+        assert_eq!(
+            parse_multipart(content_type, huge_headers.as_bytes())
+                .err()
+                .as_deref(),
+            Some("multipart headers too large")
+        );
+        assert_eq!(
+            parse_multipart(content_type, b"--clip\r\n\xff\r\n\r\n")
+                .err()
+                .as_deref(),
+            Some("multipart headers are not UTF-8")
+        );
+        let file = multipart_part(boundary, "name=file", b"abc");
+        assert_eq!(
+            parse_multipart(content_type, &file).err().as_deref(),
+            Some("unterminated multipart part")
+        );
+        let trailing = [file.as_slice(), b"--clip--\r\nx"].concat();
+        assert_eq!(
+            parse_multipart(content_type, &trailing).err().as_deref(),
+            Some("unexpected bytes after closing multipart boundary")
+        );
+        let bad_delim = [file.as_slice(), b"--clipX\r\n--clip--\r\n"].concat();
+        assert_eq!(
+            parse_multipart(content_type, &bad_delim).err().as_deref(),
+            Some("malformed multipart delimiter")
+        );
+        let dup_name = wrap_multipart(
+            boundary,
+            &[&multipart_part(boundary, "name=file; name=file", b"")],
+            true,
+        );
+        assert_eq!(
+            parse_multipart(content_type, &dup_name).err().as_deref(),
+            Some("duplicate field name attribute")
+        );
+        let bad_filename = wrap_multipart(
+            boundary,
+            &[&multipart_part(
+                boundary,
+                "name=file; filename=\"bad\x7f\"",
+                b"",
+            )],
+            true,
+        );
+        assert_eq!(
+            parse_multipart(content_type, &bad_filename)
+                .err()
+                .as_deref(),
+            Some("invalid multipart filename")
+        );
+    }
+
+    #[test]
+    fn detach_upload_bytes_bounds_extra_body_retention() {
+        let boundary = "clip";
+        let content_type = "multipart/form-data; boundary=clip";
+        let is_within = |body: &Bytes, slice: &Bytes| {
+            let body_start = body.as_ptr() as usize;
+            let body_end = body_start + body.len();
+            let ptr = slice.as_ptr() as usize;
+            ptr >= body_start && ptr + slice.len() <= body_end
+        };
+
+        let large_other = vec![b'B'; 128 * 1024];
+        for file_len in [
+            0,
+            DETACH_BODY_THRESHOLD,
+            DETACH_BODY_THRESHOLD + 1024,
+            128 * 1024,
+            8 * 1024 * 1024 + 1024,
+        ] {
+            let payload = vec![b'A'; file_len];
+            let file_part = multipart_part(boundary, "name=\"file\"", &payload);
+            let other_part = multipart_part(boundary, "name=\"other\"", &large_other);
+            let body = Bytes::from(wrap_multipart(boundary, &[&file_part, &other_part], true));
+            let form = parse_multipart(content_type, &body).expect("valid multipart");
+            let detached = detach_upload_bytes(&body, form.fields["file"].bytes);
+            assert_eq!(detached.as_ref(), payload.as_slice());
+            if file_len == 0 {
+                assert!(detached.is_empty());
+            } else {
+                assert!(
+                    !is_within(&body, &detached),
+                    "file_len={file_len} must detach when extra body bytes exceed threshold"
+                );
+            }
+        }
+
+        // Exact threshold boundary: extra == DETACH_BODY_THRESHOLD stays zero-copy,
+        // extra == DETACH_BODY_THRESHOLD + 1 detaches.
+        let payload = vec![b'A'; DETACH_BODY_THRESHOLD + 1024];
+        let file_part = multipart_part(boundary, "name=\"file\"", &payload);
+        let empty_other = multipart_part(boundary, "name=\"other\"", b"");
+        let base_overhead =
+            wrap_multipart(boundary, &[&file_part, &empty_other], true).len() - payload.len();
+        for (extra_target, expect_zero_copy) in [
+            (DETACH_BODY_THRESHOLD, true),
+            (DETACH_BODY_THRESHOLD + 1, false),
+        ] {
+            let pad = vec![b'B'; extra_target - base_overhead];
+            let other_part = multipart_part(boundary, "name=\"other\"", &pad);
+            let body = Bytes::from(wrap_multipart(boundary, &[&file_part, &other_part], true));
+            assert_eq!(body.len() - payload.len(), extra_target);
+            let form = parse_multipart(content_type, &body).expect("valid multipart");
+            let slice = detach_upload_bytes(&body, form.fields["file"].bytes);
+            assert_eq!(slice.as_ref(), payload.as_slice());
+            assert_eq!(is_within(&body, &slice), expect_zero_copy);
+        }
+
+        // Normal upload above the threshold stays zero-copy.
+        let body = Bytes::from(wrap_multipart(boundary, &[&file_part], true));
+        let form = parse_multipart(content_type, &body).expect("valid multipart");
+        let slice = detach_upload_bytes(&body, form.fields["file"].bytes);
+        assert_eq!(slice.as_ref(), payload.as_slice());
+        assert!(is_within(&body, &slice));
+    }
+
+    #[test]
+    fn normalize_audio_body_drops_oversized_backing_buffer() {
+        let len = 1024;
+        let backing = Bytes::from(vec![b'x'; 512 * 1024]);
+        let shared = backing.slice(128 * 1024..128 * 1024 + len);
+        let orig_start = backing.as_ptr() as usize;
+        let orig_end = orig_start + backing.len();
+
+        let norm_shared = normalize_audio_body(shared);
+        let norm_ptr = norm_shared.as_ptr() as usize;
+        assert_eq!(norm_shared.len(), len);
+        assert!(norm_ptr < orig_start || norm_ptr >= orig_end);
+        assert_eq!(Vec::from(norm_shared).capacity(), len);
+
+        // Drop the extra handle so only the slice owns the 512 KiB buffer.
+        let unique = backing.slice(256 * 1024..256 * 1024 + len);
+        drop(backing);
+        let norm_unique = normalize_audio_body(unique);
+        assert_eq!(norm_unique.len(), len);
+        assert_eq!(Vec::from(norm_unique).capacity(), len);
+
+        // Empty and already exact-capacity buffers stay zero-copy.
+        assert!(normalize_audio_body(Bytes::new()).is_empty());
+        let exact = Bytes::from(vec![b'y'; 4096]);
+        let exact_ptr = exact.as_ptr();
+        let norm_exact = normalize_audio_body(exact);
+        assert_eq!(norm_exact.as_ptr(), exact_ptr);
+    }
 }
