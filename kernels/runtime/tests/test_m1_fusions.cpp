@@ -25,19 +25,6 @@
 #include <string_view>
 #include <vector>
 
-namespace hmrt::ops {
-hm_engine_status_t hc_proj_sinkhorn_m1_8blk(const uint16_t *x, const float *fn,
-                                            const float *scale, const float *base,
-                                            float *hc_mix_out, float *sinkhorn_out,
-                                            float *partial, uint32_t *counters);
-hm_engine_status_t gate_route_quant_m1(const uint16_t *x, const TensorRef &gate_w,
-                                       const float *bias, float *logits, uint32_t *ids,
-                                       float *routes, void *moe_groups, uint32_t *counter,
-                                       bool round_bf16);
-hm_engine_status_t rope_pack_q_index(const uint16_t *q, const uint32_t *positions,
-                                     uint8_t *out, uint32_t rows, int layer);
-} // namespace hmrt::ops
-
 namespace {
 
 using namespace hmrt;
@@ -1267,6 +1254,9 @@ void test_gpu_live_parity() {
             hw[size_t(e) * k] = pin_w[e];
             hbias[e] = (e < 6u) ? 10.f : 0.f;
         }
+        // Suppress random rows e >= 8 so top-6 genuinely selects pinned rows 0..5
+        // (including BF16 0.0289307) rather than random large-dot-product rows.
+        for (unsigned e = unsigned(pin_w.size()); e < experts; ++e) hbias[e] = -100.f;
         HostZip3 zip(hw);
 
         uint16_t *dx = nullptr, *dw = nullptr;
@@ -1334,6 +1324,7 @@ void test_gpu_live_parity() {
 
             CHECK(std::memcmp(hlr.data(), hlg.data(), experts * 4u) == 0);
             CHECK(ir == ig);
+            for (uint32_t id : ig) CHECK(id < 6u);
             CHECK(std::memcmp(rr.data(), rg.data(), 24u) == 0);
             CHECK(c0 == 0u && err == 0u);
             std::vector<uint8_t> expected_grp((k / 32u) * HM_GROUP_BYTES);

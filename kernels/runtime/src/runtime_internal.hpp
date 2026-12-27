@@ -1190,6 +1190,7 @@ struct Engine {
     uint32_t shortlist = 4096, grouped_min = 65;
     uint32_t pingpong_min = 256;
     bool yoco_skip = true, pair_qkv = true, cp_graph = false, tier1_fusions = false;
+    bool hc_m1_8blk = false;
     bool pingpong = true, rdma_zero_copy = true;
     std::unique_ptr<CpProgram> cp;
     bool cp_capture() const { return cp && cp->capturing; }
@@ -1743,6 +1744,14 @@ void hc_proj(const uint16_t *x, const float *fn, uint32_t local_rows, uint32_t n
 hm_engine_status_t hc_proj_sinkhorn(const uint16_t *x, const float *fn, uint32_t n_rows,
                                     const float *scale, const float *base, float *hc_mix_out,
                                     float *sinkhorn_out, float *partial, uint32_t *counters);
+hm_engine_status_t hc_proj_sinkhorn_m1_8blk(const uint16_t *x, const float *fn,
+                                            const float *scale, const float *base,
+                                            float *hc_mix_out, float *sinkhorn_out,
+                                            float *partial, uint32_t *counters);
+hm_engine_status_t gate_route_quant_m1(const uint16_t *x, const TensorRef &gate_w,
+                                       const float *bias, float *logits, uint32_t *ids,
+                                       float *routes, void *moe_groups, uint32_t *counter,
+                                       bool round_bf16 = false);
 hm_engine_status_t pack_window_fused(uint16_t *kv_full, const uint16_t *kv_norm,
                                      const uint32_t *positions, uint32_t rows, int layer,
                                      uint8_t *packed_out, uint16_t *dfly_dst = nullptr);
@@ -1823,6 +1832,8 @@ constexpr bool valid_latent_scale(unsigned code) { return code > 0 && code < 127
 void decode_groups(Engine &e, unsigned cr, unsigned groups);
 void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage, bool reuse = false);
 void pack_q_index(const uint16_t *q, uint8_t *out, uint32_t rows);
+hm_engine_status_t rope_pack_q_index(const uint16_t *q, const uint32_t *positions,
+                                     uint8_t *out, uint32_t rows, int layer);
 void table_fill_rows(uint32_t *dst, const uint32_t *src, uint32_t rows, uint32_t stride, unsigned used);
 void fill_index_lengths(const uint32_t *positions, uint32_t cr, uint32_t rows, uint32_t *lengths);
 void fill_identity_topk(const uint32_t *positions, uint32_t cr, uint32_t rows, uint32_t *topk_pos,
@@ -1886,6 +1897,19 @@ hm_engine_status_t ring_update_and_shared_indices(uint8_t *ring, const uint8_t *
                                                   const uint32_t *positions, uint32_t width,
                                                   uint32_t w_start, uint32_t win_span, uint32_t cr,
                                                   const uint32_t *picks, const int32_t *unpacked);
+inline bool can_fuse_hc_m1_8blk(const Engine &e, const TensorRef &fn, uint32_t rows,
+                                uint32_t original) {
+    return e.hc_m1_8blk && rows == 1u && original == 1u && fn.replicated && fn.rows == 24u;
+}
+inline bool can_fuse_gate_route_m1(const Engine &e, const ModelWeights::LayerW &L, uint32_t rows,
+                                   uint32_t original) {
+    return rows == 1u && original == 1u && !e.plan.n_image_rows && L.gate_w.replicated &&
+           L.gate_w.dtype == DType::BF16 && L.gate_w.rows == kExperts &&
+           L.gate_w.cols == kHidden && L.experts_count == kExperts && L.moe_topk == kTopK &&
+           L.gate_bias_all != nullptr && L.experts_dev != nullptr && e.moe_groups != nullptr &&
+           e.hc_counters != nullptr &&
+           (L.gate_w.is_zip3 || (L.gate_w.ptr && (uintptr_t(L.gate_w.ptr) & 15u) == 0u));
+}
 inline bool can_fuse_multi_kv_window(const AttentionBatch &batch, unsigned cr, bool reuse) {
     if (!batch.size || (cr != 0u && !reuse)) return false;
     for (unsigned i = 0; i < batch.size; ++i) {

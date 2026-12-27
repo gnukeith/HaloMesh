@@ -4215,7 +4215,8 @@ static void test_switches() {
     const std::optional<std::string> saved_t1 = old_t1 ? std::optional<std::string>(old_t1) : std::nullopt;
     CHECK(unsetenv("HALOMESH_TIER1_FUSIONS") == 0);
     for (auto name : {"HALOMESH_HIP_GRAPHS", "HALOMESH_BATCH_SPEC_ADAPTIVE", "HALOMESH_GPU_SPIN_SYNC",
-                      "HALOMESH_CP_GRAPH", "HALOMESH_YOCO_SKIP", "HALOMESH_V16_PAIR_QKV"}) {
+                      "HALOMESH_CP_GRAPH", "HALOMESH_YOCO_SKIP", "HALOMESH_V16_PAIR_QKV",
+                      "HALOMESH_HC_M1_8BLK"}) {
         const char *old = std::getenv(name);
         const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
         Engine e;
@@ -4225,16 +4226,57 @@ static void test_switches() {
         }
         auto enabled = [&] {
             if (std::string_view(name) == "HALOMESH_CP_GRAPH") return e.cp_graph;
+            if (std::string_view(name) == "HALOMESH_HC_M1_8BLK") return e.hc_m1_8blk;
             if (std::string_view(name) == "HALOMESH_YOCO_SKIP") return e.yoco_skip;
             if (std::string_view(name) == "HALOMESH_V16_PAIR_QKV") return e.pair_qkv;
             return std::string_view(name) == "HALOMESH_HIP_GRAPHS" ?
             e.hip_graphs : std::string_view(name) == "HALOMESH_GPU_SPIN_SYNC" ? e.gpu_spin_sync : e.adaptive; };
+        const bool default_on = std::string_view(name) != "HALOMESH_CP_GRAPH" &&
+                                std::string_view(name) != "HALOMESH_HC_M1_8BLK";
         CHECK(setenv(name, "1", 1) == 0 && runtime_options(e) && enabled());
         CHECK(setenv(name, "0", 1) == 0 && runtime_options(e) && !enabled());
-        CHECK(unsetenv(name) == 0 && runtime_options(e) && enabled() == (std::string_view(name) != "HALOMESH_CP_GRAPH"));
+        CHECK(unsetenv(name) == 0 && runtime_options(e) && enabled() == default_on);
         if (saved) CHECK(setenv(name, saved->c_str(), 1) == 0);
     }
     if (saved_t1) CHECK(setenv("HALOMESH_TIER1_FUSIONS", saved_t1->c_str(), 1) == 0);
+    {
+        Engine e;
+        TensorRef fn{};
+        fn.replicated = true;
+        fn.rows = 24u;
+        CHECK(!ops::can_fuse_hc_m1_8blk(e, fn, 1u, 1u));
+        e.hc_m1_8blk = true;
+        CHECK(ops::can_fuse_hc_m1_8blk(e, fn, 1u, 1u));
+        CHECK(!ops::can_fuse_hc_m1_8blk(e, fn, 2u, 2u));
+        CHECK(!ops::can_fuse_hc_m1_8blk(e, fn, 1u, 2u));
+        fn.replicated = false;
+        CHECK(!ops::can_fuse_hc_m1_8blk(e, fn, 1u, 1u));
+
+        ModelWeights::LayerW L{};
+        alignas(16) uint8_t dummy_w[32]{};
+        float dummy_bias[1]{};
+        hm_expert dummy_ex{};
+        uint32_t dummy_cnt[1]{};
+        L.gate_w.replicated = true;
+        L.gate_w.dtype = DType::BF16;
+        L.gate_w.rows = kExperts;
+        L.gate_w.cols = kHidden;
+        L.gate_w.ptr = dummy_w;
+        L.experts_count = kExperts;
+        L.moe_topk = kTopK;
+        L.gate_bias_all = dummy_bias;
+        L.experts_dev = &dummy_ex;
+        e.moe_groups = dummy_w;
+        e.hc_counters = dummy_cnt;
+        CHECK(ops::can_fuse_gate_route_m1(e, L, 1u, 1u));
+        CHECK(!ops::can_fuse_gate_route_m1(e, L, 2u, 2u));
+        CHECK(!ops::can_fuse_gate_route_m1(e, L, 1u, 17u));
+        e.plan.n_image_rows = 1u;
+        CHECK(!ops::can_fuse_gate_route_m1(e, L, 1u, 1u));
+        e.plan.n_image_rows = 0u;
+        L.gate_w.replicated = false;
+        CHECK(!ops::can_fuse_gate_route_m1(e, L, 1u, 1u));
+    }
 }
 
 static void test_dspark_options() {
