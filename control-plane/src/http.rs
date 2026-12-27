@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::{Bytes, BytesMut};
-use futures_util::stream;
+use futures_util::{FutureExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -1959,7 +1959,9 @@ impl SseState {
             );
         }
         if let Some(task) = self.edit_view_task.take() {
-            let _ = task.await;
+            // Edit-view indexing is best-effort; never hold the [DONE] flush
+            // behind an unfinished tokenization worker.
+            let _ = task.now_or_never();
         }
         self.finalized = true;
     }
