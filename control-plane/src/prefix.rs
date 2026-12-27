@@ -493,35 +493,25 @@ fn remove_checkpoint_tokens(root: &mut RadixNode, tokens: &[u32]) -> Option<u64>
     go(root, tokens, 0).0
 }
 
-fn page_image_digests(tokens: &[u32], image_digests: &[[u8; 32]]) -> Vec<[u8; 32]> {
-    let full_blocks = tokens.len() / PAGE_TOKENS;
-    let mut out = Vec::with_capacity(full_blocks);
-    let mut occurrence = 0usize;
-    for block_index in 0..full_blocks {
-        let block = &tokens[block_index * PAGE_TOKENS..(block_index + 1) * PAGE_TOKENS];
-        let mut hasher = blake3::Hasher::new();
-        let mut any = false;
-        for token in block {
-            if *token == IMAGE_TOKEN_ID {
-                any = true;
-                match image_digests.get(occurrence) {
-                    Some(digest) => {
-                        hasher.update(digest);
-                    }
-                    None => {
-                        hasher.update(b"missing-image");
-                    }
-                }
-                occurrence += 1;
-            }
-        }
-        out.push(if any {
-            *hasher.finalize().as_bytes()
-        } else {
-            [0u8; 32]
+fn page_image_digest(
+    block: &[u32],
+    image_digests: &mut std::slice::Iter<'_, [u8; 32]>,
+) -> [u8; 32] {
+    let occurrences = block
+        .iter()
+        .filter(|&&token| token == IMAGE_TOKEN_ID)
+        .count();
+    if occurrences == 0 {
+        return [0; 32];
+    }
+    let mut hasher = blake3::Hasher::new();
+    for _ in 0..occurrences {
+        hasher.update(match image_digests.next() {
+            Some(digest) => digest,
+            None => b"missing-image",
         });
     }
-    out
+    *hasher.finalize().as_bytes()
 }
 
 pub struct PrefixCache {
@@ -670,7 +660,7 @@ impl PrefixCache {
         tokenizer: [u8; 32],
         tokens: Vec<u32>,
     ) -> Result<u64, PrefixError> {
-        self.insert_checkpoint_with_images(owner, model, tokenizer, tokens, &[])
+        self.insert_checkpoint_from_slice(owner, model, tokenizer, &tokens, &[])
     }
 
     /// Insert a checkpoint whose image positions are bound to content digests.
@@ -682,6 +672,17 @@ impl PrefixCache {
         model: u64,
         tokenizer: [u8; 32],
         tokens: Vec<u32>,
+        image_digests: &[[u8; 32]],
+    ) -> Result<u64, PrefixError> {
+        self.insert_checkpoint_from_slice(owner, model, tokenizer, &tokens, image_digests)
+    }
+
+    pub(crate) fn insert_checkpoint_from_slice(
+        &mut self,
+        owner: u32,
+        model: u64,
+        tokenizer: [u8; 32],
+        tokens: &[u32],
         image_digests: &[[u8; 32]],
     ) -> Result<u64, PrefixError> {
         if self.is_purge_pending(owner) {
@@ -702,7 +703,7 @@ impl PrefixCache {
         if let Some((existing, matched)) = self
             .trees
             .get(&tree_key)
-            .and_then(|root| find_longest_checkpoint(root, &tokens))
+            .and_then(|root| find_longest_checkpoint(root, tokens))
             && matched == tokens.len()
         {
             let now = self.tick();
@@ -711,41 +712,36 @@ impl PrefixCache {
             }
             return Ok(existing);
         }
-        let full_blocks = tokens.len() / PAGE_TOKENS;
-        let tail_len = tokens.len() % PAGE_TOKENS;
-        let block_image_digests = page_image_digests(&tokens, image_digests);
-
-        // Preflight every page identity in parent order. Once a page misses,
-        // its fresh parent id makes every later page miss as well.
-        let mut plan: Vec<(PageKey, Option<u64>)> = Vec::with_capacity(full_blocks);
-        let mut parent_page_id = 0u64;
-        let mut reuse_count = 0usize;
-        for block_index in 0..full_blocks {
-            let block = tokens[block_index * PAGE_TOKENS..(block_index + 1) * PAGE_TOKENS].to_vec();
-            let key = PageKey {
+        let (blocks, tail) = tokens.as_chunks::<PAGE_TOKENS>();
+        let mut remaining = blocks.iter().enumerate();
+        let mut images = image_digests.iter();
+        let mut next_key = |parent_page_id| {
+            remaining.next().map(|(block_index, block)| PageKey {
                 owner,
                 model,
                 tokenizer,
                 parent_page_id,
                 block_index: block_index as u32,
-                tokens: block,
-                image_digest: block_image_digests[block_index],
+                tokens: block.to_vec(),
+                image_digest: page_image_digest(block, &mut images),
+            })
+        };
+
+        // A missing page gets a fresh ID, so none of its descendants can match.
+        // Keep the first miss and resume the same image cursor only after admission.
+        let mut page_ids = Vec::new();
+        let mut pending = next_key(0);
+        while let Some(key) = &pending {
+            let Some(&page_id) = self.page_index.get(key) else {
+                break;
             };
-            if plan.len() == reuse_count
-                && let Some(existing) = self.page_index.get(&key).copied()
-                && self.pages.get(&existing).is_some_and(|page| page.live)
-            {
-                plan.push((key, Some(existing)));
-                reuse_count += 1;
-                parent_page_id = existing;
-            } else {
-                plan.push((key, None));
-                // A fresh page ID is unknown; mark subsequent parents as fresh
-                // with a unique sentinel resolved after allocation.
-                parent_page_id = 0;
+            if !self.pages.get(&page_id).is_some_and(|page| page.live) {
+                break;
             }
+            page_ids.push(page_id);
+            pending = next_key(page_id);
         }
-        let new_page_count = full_blocks - reuse_count;
+        let new_page_count = blocks.len() - page_ids.len();
         let delta = CHECKPOINT_BYTES
             .saturating_add((new_page_count as u64).saturating_mul(PAGE_PAYLOAD_BYTES));
         let slots_needed = u32::try_from(new_page_count).map_err(|_| PrefixError::SlotExhausted)?;
@@ -763,37 +759,28 @@ impl PrefixCache {
             }
         };
 
-        // Materialize pages. Reused pages pin; new pages get fresh IDs whose
-        // parent pointer is the immediately preceding page.
-        let mut page_ids = Vec::with_capacity(full_blocks);
-        let mut parent_page_id = 0u64;
-        for (index, (mut key, existing)) in plan.into_iter().enumerate() {
-            if let Some(page_id) = existing {
-                if let Some(page) = self.pages.get_mut(&page_id) {
-                    page.refcount = page.refcount.saturating_add(1);
-                }
-                page_ids.push(page_id);
-                parent_page_id = page_id;
-            } else {
-                // The preflight key stored parent_page_id=0 for fresh pages;
-                // bind the true parent chain before indexing.
-                key.parent_page_id = parent_page_id;
-                let page_id = self.allocate_page_id(owner).expect("preflighted slot");
-                let page = Page {
-                    id: page_id,
-                    owner,
-                    model,
-                    block_index: index as u32,
-                    tokens: key.tokens.clone(),
-                    key: key.clone(),
-                    refcount: 1,
-                    live: true,
-                };
-                self.page_index.insert(key, page_id);
-                self.pages.insert(page_id, page);
-                page_ids.push(page_id);
-                parent_page_id = page_id;
+        page_ids.reserve_exact(new_page_count);
+        for page_id in &page_ids {
+            if let Some(page) = self.pages.get_mut(page_id) {
+                page.refcount = page.refcount.saturating_add(1);
             }
+        }
+        while let Some(key) = pending {
+            let page_id = self.allocate_page_id(owner).expect("preflighted slot");
+            let page = Page {
+                id: page_id,
+                owner,
+                model,
+                block_index: key.block_index,
+                tokens: key.tokens.clone(),
+                key: key.clone(),
+                refcount: 1,
+                live: true,
+            };
+            self.page_index.insert(key, page_id);
+            self.pages.insert(page_id, page);
+            page_ids.push(page_id);
+            pending = next_key(page_id);
         }
         let now = self.tick();
         self.checkpoints.insert(
@@ -803,9 +790,9 @@ impl PrefixCache {
                 owner,
                 model,
                 tokenizer,
-                token_len: full_blocks * PAGE_TOKENS,
-                tail_len,
-                tokens: tokens.clone(),
+                token_len: blocks.len() * PAGE_TOKENS,
+                tail_len: tail.len(),
+                tokens: tokens.to_vec(),
                 pages: page_ids,
                 image_fingerprint: tree_key.image_fingerprint,
                 refcount: 0,
@@ -813,7 +800,7 @@ impl PrefixCache {
             },
         );
         let root = self.trees.entry(tree_key).or_default();
-        let node = insert_path(root, &tokens);
+        let node = insert_path(root, tokens);
         node.checkpoint = Some(checkpoint_id);
         Ok(checkpoint_id)
     }
@@ -1503,5 +1490,254 @@ mod tests {
         assert_eq!(b.kv_limit(), 8_500_000);
         b.try_reserve(POOL_ENGRAM, 2_000_000).expect("engram");
         assert_eq!(b.kv_limit(), 6_500_000);
+    }
+
+    #[test]
+    fn checkpoint_quota_counts_only_new_pages_after_image_divergence() {
+        use halomesh_core::page_id_make;
+
+        let exact = 2 * CHECKPOINT_BYTES + 5 * PAGE_PAYLOAD_BYTES;
+        let budget = Arc::new(Mutex::new(MemoryBudget::new(exact, 0, 0).unwrap()));
+        let mut cache = PrefixCache::with_user_quota(budget.clone(), exact - 1);
+        let mut tokens = vec![7; 3 * PAGE_TOKENS + 1];
+        tokens[0] = IMAGE_TOKEN_ID;
+        tokens[PAGE_TOKENS] = IMAGE_TOKEN_ID;
+        let insert = |cache: &mut PrefixCache, images: &[[u8; 32]]| {
+            cache.insert_checkpoint_with_images(1, 2, [3; 32], tokens.clone(), images)
+        };
+        let missing_second = [[4; 32]];
+        assert_eq!(insert(&mut cache, &[[4; 32], [5; 32]]), Ok(1));
+        assert_eq!(
+            insert(&mut cache, &missing_second),
+            Err(PrefixError::QuotaExceeded)
+        );
+        let shared = page_id_make(1, 1);
+        assert_eq!(cache.page_refcount(shared), Some(1));
+        assert_eq!(
+            cache.user_used_bytes(1),
+            CHECKPOINT_BYTES + 3 * PAGE_PAYLOAD_BYTES
+        );
+
+        cache.set_user_quota(exact);
+        assert_eq!(insert(&mut cache, &missing_second), Ok(2));
+        let hit = cache
+            .acquire_prefix_with_images(1, 2, [3; 32], &tokens, &missing_second)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.checkpoint_id, 2);
+        assert_eq!(
+            hit.page_ids,
+            [shared, page_id_make(1, 4), page_id_make(1, 5)]
+        );
+        assert_eq!(cache.page_refcount(shared), Some(2));
+        assert_eq!(cache.user_used_bytes(1), exact);
+        assert_eq!(budget.lock().unwrap().kv_used(), exact);
+        assert!(cache.release_checkpoint(1, 2).unwrap());
+    }
+
+    #[test]
+    fn checkpoint_hit_and_slot_errors_precede_budget_checks() {
+        let budget = Arc::new(Mutex::new(MemoryBudget::new(10_000_000, 0, 0).unwrap()));
+        let mut cache = PrefixCache::with_user_quota(budget.clone(), 10_000_000);
+        let insert =
+            |cache: &mut PrefixCache, len| cache.insert_checkpoint(1, 2, [3; 32], vec![7; len]);
+        cache.next_page_slot = u32::MAX - 1;
+        assert_eq!(insert(&mut cache, PAGE_TOKENS), Ok(1));
+        assert_eq!(insert(&mut cache, PAGE_TOKENS + 1), Ok(2));
+        cache.set_user_quota(0);
+        std::panic::catch_unwind(|| {
+            let _guard = budget.lock().unwrap();
+            panic!("poison budget");
+        })
+        .unwrap_err();
+        assert_eq!(insert(&mut cache, 0), Err(PrefixError::InvalidPage));
+        assert_eq!(insert(&mut cache, PAGE_TOKENS), Ok(1));
+        assert_eq!(
+            insert(&mut cache, 2 * PAGE_TOKENS),
+            Err(PrefixError::SlotExhausted)
+        );
+        assert_eq!(
+            insert(&mut cache, 1),
+            Err(PrefixError::Budget(BudgetError::BrokenInvariant))
+        );
+        cache.next_checkpoint_id = u64::MAX;
+        assert_eq!(insert(&mut cache, 1), Err(PrefixError::SlotExhausted));
+        assert_eq!(insert(&mut cache, PAGE_TOKENS), Ok(1));
+    }
+
+    #[test]
+    fn partial_reuse_quota_failure_preserves_state_and_retry_reuses_pages() {
+        use halomesh_core::page_id_make;
+
+        let shared_pages = 3;
+        let total_pages = 5;
+        let shared_len = shared_pages * PAGE_TOKENS;
+        let total_len = total_pages * PAGE_TOKENS + 17;
+        let tokens: Vec<u32> = (0..total_len as u32).map(|i| i + 1).collect();
+        let base_cost = CHECKPOINT_BYTES + shared_pages as u64 * PAGE_PAYLOAD_BYTES;
+        let full_cost = CHECKPOINT_BYTES + total_pages as u64 * PAGE_PAYLOAD_BYTES;
+        let budget = Arc::new(Mutex::new(MemoryBudget::new(4 * full_cost, 0, 0).unwrap()));
+        let mut cache = PrefixCache::with_user_quota(budget.clone(), base_cost);
+
+        assert_eq!(
+            cache.insert_checkpoint(1, 2, [3; 32], tokens[..shared_len].to_vec()),
+            Ok(1)
+        );
+        let live_before = cache.all_live_page_ids();
+        let next_page_slot_before = cache.next_page_slot;
+        let next_checkpoint_before = cache.next_checkpoint_id;
+        assert_eq!(live_before.len(), shared_pages);
+
+        // One extra new page fits the quota; the full insert needs two.
+        cache.set_user_quota(base_cost + PAGE_PAYLOAD_BYTES);
+        assert_eq!(
+            cache.insert_checkpoint(1, 2, [3; 32], tokens.clone()),
+            Err(PrefixError::QuotaExceeded)
+        );
+        assert_eq!(cache.checkpoint_count(), 1);
+        assert_eq!(cache.page_count(), shared_pages);
+        assert_eq!(cache.user_used_bytes(1), base_cost);
+        assert_eq!(budget.lock().unwrap().kv_used(), base_cost);
+        assert_eq!(cache.all_live_page_ids(), live_before);
+        assert_eq!(cache.next_page_slot, next_page_slot_before);
+        assert_eq!(cache.next_checkpoint_id, next_checkpoint_before);
+        for slot in 1..=shared_pages {
+            assert_eq!(cache.page_refcount(page_id_make(1, slot as u32)), Some(1));
+        }
+        assert!(!cache.contains_complete(1, 2, [3; 32], &tokens));
+        let partial = cache
+            .acquire_prefix(1, 2, [3; 32], &tokens)
+            .unwrap()
+            .unwrap();
+        assert_eq!(partial.checkpoint_id, 1);
+        assert_eq!(partial.matched_tokens, shared_len);
+        assert_eq!(
+            partial.page_ids,
+            (1..=shared_pages as u32)
+                .map(|slot| page_id_make(1, slot))
+                .collect::<Vec<_>>()
+        );
+        assert!(cache.release_checkpoint(1, 1).unwrap());
+
+        cache.set_user_quota(2 * CHECKPOINT_BYTES + total_pages as u64 * PAGE_PAYLOAD_BYTES);
+        assert_eq!(
+            cache.insert_checkpoint(1, 2, [3; 32], tokens.clone()),
+            Ok(2)
+        );
+        let hit = cache
+            .acquire_prefix(1, 2, [3; 32], &tokens)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.checkpoint_id, 2);
+        assert_eq!(hit.matched_tokens, total_pages * PAGE_TOKENS);
+        assert_eq!(hit.tail_len, 17);
+        assert_eq!(
+            hit.page_ids,
+            (1..=total_pages as u32)
+                .map(|slot| page_id_make(1, slot))
+                .collect::<Vec<_>>()
+        );
+        for slot in 1..=shared_pages as u32 {
+            assert_eq!(cache.page_refcount(page_id_make(1, slot)), Some(2));
+        }
+        for slot in shared_pages as u32 + 1..=total_pages as u32 {
+            assert_eq!(cache.page_refcount(page_id_make(1, slot)), Some(1));
+        }
+        let expected = 2 * CHECKPOINT_BYTES + total_pages as u64 * PAGE_PAYLOAD_BYTES;
+        assert_eq!(cache.user_used_bytes(1), expected);
+        assert_eq!(budget.lock().unwrap().kv_used(), expected);
+        assert!(cache.release_checkpoint(1, 2).unwrap());
+    }
+
+    #[test]
+    fn large_checkpoint_quota_pressure_rejects_cleanly_and_exact_hit_bypasses_quota() {
+        use halomesh_core::page_id_make;
+
+        const LARGE_TOKENS: usize = 1_040_048;
+        const SMALL_TOKENS: usize = 512;
+        const VICTIMS: u64 = 8;
+        let large_pages = LARGE_TOKENS / PAGE_TOKENS;
+        let small_charge =
+            CHECKPOINT_BYTES + (SMALL_TOKENS / PAGE_TOKENS) as u64 * PAGE_PAYLOAD_BYTES;
+        let large_charge = CHECKPOINT_BYTES + large_pages as u64 * PAGE_PAYLOAD_BYTES;
+        assert!(large_charge > 256 * 1024 * 1024);
+        let tokens: Vec<u32> = (0..LARGE_TOKENS as u32).map(|i| i + 1).collect();
+        let budget = Arc::new(Mutex::new(MemoryBudget::new(4 << 30, 0, 0).unwrap()));
+        let mut cache = PrefixCache::with_user_quota(budget.clone(), 256 * 1024 * 1024);
+        for victim in 1..=VICTIMS {
+            let small: Vec<u32> = (0..SMALL_TOKENS as u32)
+                .map(|i| i + 1000 * victim as u32)
+                .collect();
+            assert_eq!(cache.insert_checkpoint(1, 2, [3; 32], small), Ok(victim));
+        }
+        let live_before = cache.all_live_page_ids();
+        let slot_before = cache.next_page_slot;
+        let checkpoint_before = cache.next_checkpoint_id;
+        assert_eq!(
+            cache.page_count() as u64,
+            VICTIMS * (SMALL_TOKENS / PAGE_TOKENS) as u64
+        );
+
+        assert_eq!(
+            cache.insert_checkpoint_from_slice(1, 2, [3; 32], &tokens, &[]),
+            Err(PrefixError::QuotaExceeded)
+        );
+        assert_eq!(cache.checkpoint_count() as u64, VICTIMS);
+        assert_eq!(cache.page_count() as u64, VICTIMS * 4);
+        assert_eq!(cache.user_used_bytes(1), VICTIMS * small_charge);
+        assert_eq!(budget.lock().unwrap().kv_used(), VICTIMS * small_charge);
+        assert_eq!(cache.all_live_page_ids(), live_before);
+        assert_eq!(cache.next_page_slot, slot_before);
+        assert_eq!(cache.next_checkpoint_id, checkpoint_before);
+        assert!(
+            cache
+                .acquire_prefix(1, 2, [3; 32], &tokens)
+                .unwrap()
+                .is_none()
+        );
+
+        cache.set_user_quota(VICTIMS * small_charge + large_charge);
+        assert_eq!(
+            cache.insert_checkpoint_from_slice(1, 2, [3; 32], &tokens, &[]),
+            Ok(VICTIMS + 1)
+        );
+        let checkpoint_id = VICTIMS + 1;
+        assert_eq!(
+            cache.checkpoint_len(checkpoint_id),
+            Some(large_pages * PAGE_TOKENS)
+        );
+        let expected = VICTIMS * small_charge + large_charge;
+        assert_eq!(cache.user_used_bytes(1), expected);
+        assert_eq!(budget.lock().unwrap().kv_used(), expected);
+        assert_eq!(cache.page_count(), VICTIMS as usize * 4 + large_pages);
+        let hit = cache
+            .acquire_prefix(1, 2, [3; 32], &tokens)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.checkpoint_id, checkpoint_id);
+        assert_eq!(hit.matched_tokens, large_pages * PAGE_TOKENS);
+        assert_eq!(hit.tail_len, LARGE_TOKENS - large_pages * PAGE_TOKENS);
+        assert_eq!(hit.page_ids.len(), large_pages);
+        let first_slot = VICTIMS as u32 * 4 + 1;
+        let last_slot = first_slot + large_pages as u32 - 1;
+        assert_eq!(hit.page_ids[0], page_id_make(1, first_slot));
+        assert_eq!(*hit.page_ids.last().unwrap(), page_id_make(1, last_slot));
+        assert!(cache.release_checkpoint(1, checkpoint_id).unwrap());
+
+        cache.set_user_quota(0);
+        assert_eq!(
+            cache.insert_checkpoint_from_slice(1, 2, [3; 32], &tokens, &[]),
+            Ok(checkpoint_id)
+        );
+        assert_eq!(cache.checkpoint_count() as u64, VICTIMS + 1);
+        assert_eq!(cache.page_count(), VICTIMS as usize * 4 + large_pages);
+        assert_eq!(cache.user_used_bytes(1), expected);
+        assert_eq!(budget.lock().unwrap().kv_used(), expected);
+
+        cache.purge_user(1).unwrap();
+        assert_eq!(cache.checkpoint_count(), 0);
+        assert_eq!(cache.page_count(), 0);
+        assert_eq!(cache.user_used_bytes(1), 0);
+        assert_eq!(budget.lock().unwrap().kv_used(), 0);
     }
 }
