@@ -133,7 +133,8 @@ WorkspaceBytes workspace_layout(Engine &e) {
     if (dfly) descriptors(e.w.dfly->layers);
     size.staging = rows*kTopK*4*4 + 2*kLayers*sizeof(AttentionBatch) + kMaxRows*2*4 +
                    kEngramLandingBytes + kGatherBytes*(1+unsigned(dual)) +
-                   (dual ? 4096 : 0) + (e.gpu_spin_sync && e.rdma_zero_copy ? 4096 : 0);
+                   (dual ? 4096 : 0) + (e.gpu_spin_sync && e.rdma_zero_copy ? 4096 : 0) +
+                   (e.rho_telemetry ? 4096 : 0);
     if (e.cp_graph) {
         // Engram waits only have a completion signal. Each reduction has three.
         size.signals = (3*kCpOps-2*std::size(kEngramLayers))*sizeof(uint64_t);

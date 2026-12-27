@@ -2315,29 +2315,31 @@ static void test_batched_spec() {
         for (unsigned i = 0; i < 256; ++i) {
             CHECK(p.slots[i].token_count >= 2);
             if (p.slots[i].token_count == 3) {
-                CHECK(i%2);
+                // Water-fill raises slower floor (even: ema 2.0) before faster (odd: ema 3.0).
+                CHECK(!(i % 2));
                 ++extra;
             }
         }
         CHECK(extra == 64);
         // Greedy model drafts are deterministic, just like suffixes. Equal
-        // five-token proposals must still compete by their acceptance EMA.
+        // five-token proposals equalize the minimum expected token floor.
         for (unsigned i = 0; i < 256; ++i) {
             seq[i].pending_q_deterministic = true;
             seq[i].ema_accept = i%2 ? 3.25f : 2.75f;
         }
         CHECK(step_plan_build(e,batch,p) == HM_ENGINE_OK && p.rows.size() == kSpecBatchRows);
         for (unsigned i = 0; i < 256; ++i)
-            CHECK(p.slots[i].token_count == (i%2 && i < 128 ? 3u : 2u));
-        // A long external template with a poor old model EMA gets first use
-        // of the available rows, without starving any other active slot.
+            CHECK(p.slots[i].token_count == ((i % 2 == 0) && i < 128 ? 3u : 2u));
+        // A long suffix hit already achieves E(1)=1.93 with 1 draft, so water-fill
+        // gives extra rows to lower-floor peers instead of letting suffix hog 65 rows.
         auto &suffix = seq.back();
         suffix.pending_draft_count = 128;
         suffix.ema_accept = 1.f;
         suffix.suffix_hit = true;
         CHECK(step_plan_build(e,batch,p) == HM_ENGINE_OK && p.rows.size() == kSpecBatchRows);
-        CHECK(p.slots.back().token_count == 66);
-        for (unsigned i = 0; i < 255; ++i) CHECK(p.slots[i].token_count == 2);
+        CHECK(p.slots.back().token_count == 2);
+        for (unsigned i = 0; i < 255; ++i)
+            CHECK(p.slots[i].token_count == ((i % 2 == 0) && i < 128 ? 3u : 2u));
         // A plain request carries only its anchor. Its old drafts must neither
         // consume the row budget nor prevent other users from verifying.
         suffix.sp.flags = 0;
@@ -4045,7 +4047,9 @@ static void test_draft_budget() {
             const auto &s = b.slots[i];
             CHECK(s.base == first && s.slot == unsigned(seq[i].slot) && s.anchor == 400+i);
             CHECK(s.count >= 1 && s.count <= 5);
-            if (n == 256) CHECK(s.count == (i%2 && i < 128 ? 2u : 1u));
+            // Water-fill raises the slowest stream floor first: even indices
+            // (ema 2.75, E(1) = 1.636) receive the 64 extra drafts before odd (ema 3.25, E(1) = 1.692).
+            if (n == 256) CHECK(s.count == ((i % 2 == 0) && i < 128 ? 2u : 1u));
             first += s.count;
         }
         CHECK(first == b.rows);
@@ -4054,8 +4058,128 @@ static void test_draft_budget() {
     DraftBatch b;
     CHECK(plan_drafts(e,requests,256,b) == HM_ENGINE_OK);
     CHECK(b.size == 255 && seq.back().suffix_hit && seq.back().pending_draft_count == 128);
-    CHECK(b.rows == 255);
-    for (unsigned i = 0; i < b.size; ++i) CHECK(b.slots[i].count == 1);
+    // Water-fill keeps suffix at 1 draft (E(1)=1.93) and allocates the 64 extra rows to raise
+    // the 64 slowest non-suffix peers (even indices < 128) to 2 drafts each.
+    CHECK(b.rows == 319);
+    for (unsigned i = 0; i < b.size; ++i)
+        CHECK(b.slots[i].count == ((i % 2 == 0) && i < 128 ? 2u : 1u));
+}
+
+static void test_confidence_waterfill_and_rho() {
+    // 1. DSpark confidence sigmoid clamping and temperature scaling.
+    CHECK(std::abs(SeqState::confidence_prob(0.f, 1.f) - 0.5f) < 1e-6f);
+    CHECK(SeqState::confidence_prob(1000.f, 1.f) > 0.999999f);
+    CHECK(SeqState::confidence_prob(-1000.f, 1.f) < 1e-6f);
+    CHECK(SeqState::confidence_prob(NAN, 1.f) == 0.5f);
+    CHECK(SeqState::confidence_prob(2.f, 2.f) < SeqState::confidence_prob(2.f, 1.f));
+
+    // 2. Online temperature calibration updates only visited positions.
+    {
+        SeqState s;
+        s.conf_count = 4;
+        for (unsigned d = 0; d < 4; ++d) {
+            s.conf_logits[d] = 2.0f;
+            s.conf_probs[d] = SeqState::confidence_prob(2.0f, s.conf_temp[d]);
+        }
+        const float orig_t = s.conf_temp[0];
+        // Verify 5 rows (1 anchor + 4 drafts), accept 1 draft -> d=0 accepted, d=1 rejected, d=2,3 unvisited.
+        s.observe(5, 2);
+        CHECK(s.conf_temp[0] < orig_t); // accepted positive logit lowers temperature (sharper)
+        CHECK(s.conf_temp[1] > orig_t); // rejected positive logit raises temperature (softer)
+        CHECK(s.conf_temp[2] == orig_t && s.conf_temp[3] == orig_t); // unvisited untouched
+    }
+
+    // 3. Water-fill fairness: slower stream reaches common floor before faster/suffix stream.
+    {
+        SeqState fast, slow;
+        fast.suffix_hit = true;
+        slow.ema_accept = 1.8f;
+        DraftQuota q[2] = {DraftQuota(fast, 5, true, true), DraftQuota(slow, 5, true, true)};
+        allocate_drafts(q, 4, WaterfillConfig{2, 0, 0, 0.f, false});
+        CHECK(q[0].granted == 1u && q[1].granted == 3u);
+    }
+
+    // 4. Calibrated confidence trimming eliminates discarded low-survival tail drafts.
+    {
+        SeqState s;
+        s.conf_count = 5;
+        float probs[5] = {0.85f, 0.70f, 0.30f, 0.15f, 0.10f};
+        for (unsigned i = 0; i < 5; ++i) s.conf_probs[i] = probs[i];
+        // Cumulative survival: S(1)=0.85, S(2)=0.595, S(3)=0.1785, S(4)=0.0268, S(5)=0.00268.
+        DraftQuota q[1] = {DraftQuota(s, 5, true, true)};
+        allocate_drafts(q, 5, WaterfillConfig{1, 0, 0, 0.05f, false});
+        CHECK(q[0].granted == 3u);
+    }
+
+    // 5. Total expert budget cap enforces U(base + extra) <= max_experts.
+    {
+        SeqState a, b;
+        a.ema_accept = 3.f;
+        b.ema_accept = 3.f;
+        DraftQuota q[2] = {DraftQuota(a, 5, true, true), DraftQuota(b, 5, true, true)};
+        // base_rows = 2 (U(2) = 11.91); cap = 40 experts => max M = 6 (U(6)=34.67, U(7)=40.11) => extra = 4.
+        allocate_drafts(q, 10, WaterfillConfig{2, 40, 0, 0.f, false});
+        CHECK(q[0].granted + q[1].granted == 4u);
+        CHECK(expected_unique_experts(2u + q[0].granted + q[1].granted) <= 40.0);
+        CHECK(expected_unique_experts(2u + q[0].granted + q[1].granted + 1u) > 40.0);
+    }
+
+    // 6. Lead cap zeroes drafts for leading stream while lagging peer catches up.
+    {
+        SeqState lead, lag;
+        lead.fair_tokens = 4;
+        lag.fair_tokens = 0;
+        DraftQuota q[2] = {DraftQuota(lead, 5, true, true), DraftQuota(lag, 5, true, true)};
+        allocate_drafts(q, 10, WaterfillConfig{2, 0, 3, 0.f, false});
+        CHECK(q[0].granted == 0u && q[1].granted == 5u);
+        // Solo stream is never lead-capped.
+        DraftQuota solo[1] = {DraftQuota(lead, 5, true, true)};
+        allocate_drafts(solo, 5, WaterfillConfig{1, 0, 3, 0.f, false});
+        CHECK(solo[0].granted == 5u);
+    }
+
+    // 7. Per-step rho expert-collision telemetry math.
+    {
+        uint32_t no_overlap[6] = {1, 5, 17, 42, 100, 383};
+        auto r0 = compute_rho_stats(no_overlap, 1, 6, kExperts);
+        CHECK(r0.unique_experts_sum == 6u && r0.total_route_slots == 6u && r0.rho == 1.0);
+
+        uint32_t full_overlap[24];
+        for (int r = 0; r < 4; ++r)
+            for (int k = 0; k < 6; ++k) full_overlap[r * 6 + k] = no_overlap[k];
+        auto r1 = compute_rho_stats(full_overlap, 4, 6, kExperts);
+        CHECK(r1.unique_experts_sum == 6u && r1.total_route_slots == 24u &&
+              std::abs(r1.rho - 0.25) < 1e-9);
+
+        uint32_t half_overlap[12] = {0, 1, 2, 3, 4, 5, 3, 4, 5, 6, 7, 8};
+        auto r2 = compute_rho_stats(half_overlap, 2, 6, kExperts);
+        CHECK(r2.unique_experts_sum == 9u && r2.total_route_slots == 12u &&
+              std::abs(r2.rho - 0.75) < 1e-9);
+
+        RhoTelemetry tel;
+        tel.record(r1);
+        tel.record(r2);
+        CHECK(tel.total_steps == 2u && tel.total_unique_sum == 15u && tel.total_route_slots == 36u);
+        CHECK(std::abs(tel.mean_rho() - (15.0 / 36.0)) < 1e-9);
+    }
+
+    // 8. Env options parsing for water-fill, confidence, and rho telemetry.
+    {
+        Engine e;
+        CHECK(setenv("HALOMESH_SPEC_LEAD_CAP", "4", 1) == 0 &&
+              setenv("HALOMESH_SPEC_EXPERT_BUDGET", "160", 1) == 0 &&
+              setenv("HALOMESH_SPEC_CONFIDENCE", "0", 1) == 0 &&
+              setenv("HALOMESH_SPEC_MIN_PROB", "0.125", 1) == 0 &&
+              setenv("HALOMESH_RHO_TELEMETRY", "1", 1) == 0);
+        CHECK(runtime_options(e) && e.spec_lead_cap == 4u && e.spec_expert_budget == 160u &&
+              !e.spec_confidence && std::abs(e.spec_min_prob - 0.125f) < 1e-6f && e.rho_telemetry);
+        CHECK(setenv("HALOMESH_SPEC_MIN_PROB", "1.5", 1) == 0 && !runtime_options(e));
+        CHECK(unsetenv("HALOMESH_SPEC_LEAD_CAP") == 0 &&
+              unsetenv("HALOMESH_SPEC_EXPERT_BUDGET") == 0 &&
+              unsetenv("HALOMESH_SPEC_CONFIDENCE") == 0 &&
+              unsetenv("HALOMESH_SPEC_MIN_PROB") == 0 &&
+              unsetenv("HALOMESH_RHO_TELEMETRY") == 0);
+    }
 }
 
 static void test_adaptive_draft_limits() {
@@ -7162,6 +7286,7 @@ int main(int argc, char **argv) {
     test_dfly_groups();
     test_draft_batch();
     test_draft_budget();
+    test_confidence_waterfill_and_rho();
     test_adaptive_draft_limits();
     {
         Engine e;

@@ -1197,7 +1197,7 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
 }
 
 /* ------------------------------- FFN ------------------------------------ */
-static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t rows,
+static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t layer, uint32_t rows,
                                  const uint16_t *x_norm, uint32_t base, const uint16_t **direct,
                                  OutputReduction *reserved, ProjectionSlice slice) {
     hm_context ctx = ctx_of(e);
@@ -1271,6 +1271,8 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
                 auto rc = L.experts_u2_dev ? hm_moe_grouped_prefill_u2(ctx,{gp,L.experts_u2_dev}) :
                                             hm_moe_grouped_prefill(ctx,gp);
                 if (rc != HM_OK) return HM_ENGINE_E_HIP;
+                if (e.rho_telemetry && e.rho_counts)
+                    ops::count_unique_experts(e.gate_ids, cnt * topk, experts, layer, e.rho_counts);
             }
         } else {
             // The fused schedule takes raw routed weights and the text bias.
@@ -1327,6 +1329,8 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
                            : hm_moe_persistent_fast(ctx, p, e.moe_coop_blocks));
                 if (mst != HM_OK) return HM_ENGINE_E_HIP;
             }
+            if (e.rho_telemetry && e.rho_counts)
+                ops::count_unique_experts(e.gate_ids, rows * topk, experts, layer, e.rho_counts);
         }
     } else {
         return HM_ENGINE_E_INVALID; /* only the 40-layer backbone runs this path */
@@ -1464,7 +1468,7 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
             }
             st = normalize();
             if (st != HM_ENGINE_OK) return st;
-            return ffn ? do_ffn(e,L,n,x,base,direct,reserved,source)
+            return ffn ? do_ffn(e,L,uint32_t(layer),n,x,base,direct,reserved,source)
                        : do_attention_layer(e,L,layer,n,x,runs,base,direct,reserved,source,
                                             !e.pipe && batch.start && e.plan.slots.size() == 1);
         };
@@ -2407,6 +2411,10 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     }
     /* Start async Engram NVMe prefetch for layers 1 and 14 behind embedding + layer 0. */
     e.prefetch.post(rows);
+    if (e.rho_telemetry && e.rho_counts) {
+        if (hipMemsetAsync(e.rho_counts, 0, (3u + kLayers) * sizeof(uint32_t), stream) != hipSuccess)
+            return HM_ENGINE_E_HIP;
+    }
     hm_engine_status_t st;
     auto &first_seq = *e.slot_seq[runs.front().seqslot];
     const YocoPlan yoco(plan,runs.front().p0,first_seq.prefix_end,e.yoco_skip,first_seq.cuts);
@@ -2476,6 +2484,19 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         auto status = propose_batch(e, {requests,pending}, next_active, plan.step_id);
         if (status != HM_ENGINE_OK) return status;
         status = check_device_error(e);
+        if (status == HM_ENGINE_OK && e.rho_telemetry && e.rho_counts) {
+            RhoStepStats rs{};
+            rs.unique_experts_sum = __atomic_load_n(&e.rho_counts[0], __ATOMIC_ACQUIRE);
+            rs.total_route_slots = __atomic_load_n(&e.rho_counts[1], __ATOMIC_ACQUIRE);
+            rs.layer_samples = __atomic_load_n(&e.rho_counts[2], __ATOMIC_ACQUIRE);
+            for (int l = 0; l < kLayers; ++l)
+                rs.layer_unique[l] = __atomic_load_n(&e.rho_counts[3u + uint32_t(l)], __ATOMIC_ACQUIRE);
+            if (rs.total_route_slots)
+                rs.rho = double(rs.unique_experts_sum) / double(rs.total_route_slots);
+            if (rs.layer_samples)
+                rs.mean_unique_experts = double(rs.unique_experts_sum) / double(rs.layer_samples);
+            e.rho_stats.record(rs);
+        }
         return status != HM_ENGINE_OK ? status : sink.status;
     };
     HeadRows head;
@@ -2652,7 +2673,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                 st = mtp_seed(e, valid_rows, row_seqslot, run.row0);
                 if (st != HM_ENGINE_OK) return st;
             }
-            if (!prefill) s->observe(count,valid_rows);
+            if (!prefill) {
+                s->observe(count,valid_rows);
+                if (decodes >= 2) s->fair_tokens += uint32_t(emitted_tokens.size());
+                else s->fair_tokens = 0;
+            }
             s->processed += valid_rows;
             for (uint32_t tok_id : emitted_tokens) {
                 sink.emit(*s,run.slot_index,tok_id);
@@ -2669,6 +2694,19 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                        pending < kSpecSlots) {
                 requests[pending++] = {s,emitted_tokens.back()};
                 ++prefill_ready;
+            }
+        }
+        if (decodes >= 2) {
+            uint32_t min_fair = UINT32_MAX;
+            for (const auto &run : runs) {
+                if (plan.slots[run.slot_index].kind != 0) continue;
+                min_fair = std::min(min_fair, e.slot_seq[run.seqslot]->fair_tokens);
+            }
+            if (min_fair > 0 && min_fair != UINT32_MAX) {
+                for (const auto &run : runs) {
+                    if (plan.slots[run.slot_index].kind != 0) continue;
+                    e.slot_seq[run.seqslot]->fair_tokens -= min_fair;
+                }
             }
         }
         if (multi && !e.w.dfly && spec_any) {
@@ -2703,7 +2741,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         }
         sink.emit(*s,plan.rows[r].slot_index,token);
         const auto &meta = plan.slots[plan.rows[r].slot_index];
-        if (!meta.kind) s->observe(1, 1);
+        if (!meta.kind) {
+            s->observe(1, 1);
+            if (decodes >= 2) s->fair_tokens += 1u;
+            else s->fair_tokens = 0;
+        }
         if (!plan.spec_replay && batch_draft && (sp.flags & 1u) && !s->finished &&
             (meta.kind == 0 || meta.kind == 1)) {
             if (meta.kind == 0) {
@@ -2712,6 +2754,19 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             } else if (pending < kSpecSlots) {
                 requests[pending++] = {s,token};
                 ++prefill_ready;
+            }
+        }
+    }
+    if (decodes >= 2) {
+        uint32_t min_fair = UINT32_MAX;
+        for (const auto &run : runs) {
+            if (plan.slots[run.slot_index].kind != 0) continue;
+            min_fair = std::min(min_fair, e.slot_seq[run.seqslot]->fair_tokens);
+        }
+        if (min_fair > 0 && min_fair != UINT32_MAX) {
+            for (const auto &run : runs) {
+                if (plan.slots[run.slot_index].kind != 0) continue;
+                e.slot_seq[run.seqslot]->fair_tokens -= min_fair;
             }
         }
     }
