@@ -857,7 +857,9 @@ fn live_armor_load_error_is_fail_closed_and_models_verdicts() {
     .expect("missing library must fail closed");
     assert!(missing.contains("dlopen"), "unexpected error: {missing}");
 
-    let lib = repo_path("armor/build/libhalomesh_armor.so");
+    let lib = std::env::var("HALOMESH_ARMOR_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| repo_path("armor/build/libhalomesh_armor.so"));
     if !lib.exists() {
         eprintln!("skipping live armor checks: {} missing", lib.display());
         return;
