@@ -631,3 +631,96 @@ fn developer_renders_as_system_but_never_grants_armor_authority() {
         Err(ArmorAuthorityError::AmbiguousHistory(_))
     ));
 }
+
+#[test]
+fn prompt_keeps_anchor_and_deepest_distinct_turn_pages() {
+    let mut messages = vec![json!({"role":"system","content":"policy ".repeat(260)})];
+    for i in 0..7 {
+        messages.push(json!({"role":"user","content":format!("{i} {}", "read ".repeat(165))}));
+        messages.push(json!({"role":"assistant","content":"report ".repeat(170)}));
+    }
+    messages.push(json!({"role":"user","content":"done"}));
+    let plan = build_plan(json!(messages));
+    let tokenizer = tokenizer();
+    let mut pages = Vec::new();
+    for (end, _) in plan
+        .canonical
+        .match_indices(USER)
+        .chain(plan.canonical.match_indices(ASSISTANT))
+    {
+        let prefix = tokenizer.encode(&plan.canonical[..end]).unwrap();
+        assert!(plan.tokens.starts_with(&prefix));
+        pages.push((prefix.len() / 128 * 128) as u32);
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    assert!(pages.len() > 8);
+    assert_eq!(plan.system_tools_page, Some(pages[0]));
+    assert_eq!(
+        plan.prefix_boundaries,
+        [&pages[..1], &pages[pages.len() - 7..]].concat()
+    );
+}
+
+#[test]
+fn tool_and_image_turns_use_only_complete_text_pages_before_the_image() {
+    let plan = build_plan(json!([
+        {"role":"user", "content":"read ".repeat(190)},
+        {"role":"assistant","content":"calling ".repeat(200),
+         "tool_calls":[{"id":"c","type":"function","function":{"name":"read","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"c","content":"result ".repeat(190)},
+        {"role":"assistant","content":"done ".repeat(150)},
+        {"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},
+                                  {"type":"text","text":"after ".repeat(300)}]}
+    ]));
+    let tokenizer = tokenizer();
+    let mut pages = Vec::new();
+    let image = plan.canonical.find(IMG).unwrap();
+    for (end, _) in plan.canonical[..image]
+        .match_indices(USER)
+        .skip(1)
+        .chain(plan.canonical[..image].match_indices(ASSISTANT))
+    {
+        let prefix = tokenizer.encode(&plan.canonical[..end]).unwrap();
+        assert!(plan.tokens.starts_with(&prefix));
+        pages.push((prefix.len() / 128 * 128) as u32);
+    }
+    pages.sort_unstable();
+    assert_eq!(pages.len(), 4);
+    assert_eq!(plan.system_tools_page, None);
+    assert_eq!(plan.prefix_boundaries, pages);
+    assert_eq!(plan.image_hashes, [plan.images[0].digest]);
+    assert_eq!(&*plan.tokens, tokenizer.encode(&plan.canonical).unwrap());
+}
+
+#[test]
+fn added_token_across_assistant_turns_drops_only_the_split_cut() {
+    let tokenizer = tokenizer();
+    let req = request(
+        &json!({"model":"m","messages":[
+            {"role":"system","content":"policy ".repeat(180)},
+            {"role":"user","content":"read ".repeat(180)},
+            {"role":"assistant","content":format!("{}<｜Us", "text ".repeat(180)), "wo_eos":true},
+            {"role":"assistant","content":format!("er｜>{}", "more ".repeat(180))},
+            {"role":"user","content":"continue"}
+        ]})
+        .to_string(),
+    );
+    let plan = build_prompt(&tokenizer, &req, false).unwrap();
+    assert_eq!(&*plan.tokens, tokenizer.encode(&plan.canonical).unwrap());
+    let mut ends = plan.canonical.match_indices(USER);
+    let first = ends.next().unwrap().0;
+    let split = ends.next().unwrap().0 + "<｜Us".len();
+    let last = ends.next().unwrap().0;
+    assert!(
+        !plan
+            .tokens
+            .starts_with(&tokenizer.encode(&plan.canonical[..split]).unwrap())
+    );
+    let expected = [first, plan.canonical.find(ASSISTANT).unwrap(), last].map(|end| {
+        let prefix = tokenizer.encode(&plan.canonical[..end]).unwrap();
+        assert!(plan.tokens.starts_with(&prefix));
+        (prefix.len() / 128 * 128) as u32
+    });
+    assert_eq!(plan.prefix_boundaries, expected);
+}

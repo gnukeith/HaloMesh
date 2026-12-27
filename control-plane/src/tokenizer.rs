@@ -36,9 +36,13 @@ impl From<std::io::Error> for TokenizerError {
     }
 }
 
+/// (byte end in the rendered text, exclusive token end in the full encoding).
+type PromptCuts = Vec<(usize, usize)>;
+
 pub struct HfTokenizer {
     inner: tokenizers::Tokenizer,
     hash: [u8; 32],
+    piece_bytes: Vec<u16>,
 }
 
 impl HfTokenizer {
@@ -48,7 +52,29 @@ impl HfTokenizer {
         let hash = *blake3::hash(&bytes).as_bytes();
         let inner =
             tokenizers::from_bytes(&bytes).map_err(|err| TokenizerError::Load(err.to_string()))?;
-        Ok(Self { inner, hash })
+        // ByteLevel spells each raw byte as one character, even for pieces of
+        // a UTF-8 code point. Added tokens instead contain literal UTF-8.
+        let mut piece_bytes = Vec::new();
+        if matches!(inner.get_model(), tokenizers::pipeline::Model::BPE(bpe) if bpe.is_byte_level())
+        {
+            piece_bytes.resize(inner.get_vocab_size(true), 0);
+            for (id, added) in inner.get_added_vocabulary().get_added_tokens_decoder() {
+                if let Some(width) = piece_bytes.get_mut(id as usize) {
+                    *width = u16::try_from(added.content.len()).unwrap_or(0);
+                }
+            }
+            // Like the ByteLevel decoder, prefer model bytes for shared IDs.
+            for (piece, id) in inner.get_vocab(false) {
+                if let Some(width) = piece_bytes.get_mut(id as usize) {
+                    *width = u16::try_from(piece.chars().count()).unwrap_or(0);
+                }
+            }
+        }
+        Ok(Self {
+            inner,
+            hash,
+            piece_bytes,
+        })
     }
 
     pub fn hash(&self) -> [u8; 32] {
@@ -68,6 +94,63 @@ impl HfTokenizer {
             .map(|encoding| encoding.ids().to_vec())
             .unwrap_or_default();
         Ok(ids)
+    }
+
+    /// Map sorted byte ends onto the canonical encoding. A ByteLevel merge
+    /// across one cut invalidates only that cut.
+    pub(crate) fn encode_prompt(
+        &self,
+        text: &str,
+        ends: &[usize],
+    ) -> Result<(Vec<u32>, PromptCuts), TokenizerError> {
+        if self.piece_bytes.is_empty() || self.inner.get_padding().is_some() {
+            let (ids, indices) = self.encode_verified_boundaries(text, ends)?;
+            return Ok((
+                ids,
+                ends.iter()
+                    .copied()
+                    .zip(indices.unwrap_or_default())
+                    .collect(),
+            ));
+        }
+        let mut ids = Vec::with_capacity(text.len() / 4);
+        self.inner
+            .encode_into(text, &EncodeOptions::no_specials(), &mut ids)
+            .map_err(|err| TokenizerError::Encode(err.to_string()))?;
+        let ids: Vec<u32> = ids.into_iter().map(tokenizers::Token::id).collect();
+        let mut matched = Vec::new();
+        if ends.is_empty() || ids.is_empty() {
+            return Ok((ids, matched));
+        }
+        // Normalization, stripped whitespace or truncation can invalidate
+        // offsets. Require the entire byte stream (including specials) back.
+        let decoded = self
+            .inner
+            .decode(&ids, &DecodeOptions::keep_specials())
+            .map_err(|err| TokenizerError::Decode(err.to_string()))?;
+        if decoded != text {
+            return Ok((ids, matched));
+        }
+        let mut cuts = ends.iter().copied().peekable();
+        let mut offset = 0;
+        for (index, &id) in ids.iter().enumerate() {
+            let Some(&width) = self.piece_bytes.get(id as usize).filter(|&&n| n != 0) else {
+                return Ok((ids, Vec::new()));
+            };
+            offset += usize::from(width);
+            while let Some(&end) = cuts.peek()
+                && end <= offset
+            {
+                if end == offset && index + 1 < ids.len() {
+                    matched.push((end, index + 1));
+                }
+                cuts.next();
+            }
+        }
+        if offset != text.len() {
+            matched.clear();
+        }
+        Ok((ids, matched))
     }
 
     /// Map byte boundaries to token indices with an exact token-ID identity
@@ -217,6 +300,29 @@ mod tests {
     fn fixture_tokenizer() -> Option<HfTokenizer> {
         let path = std::env::var("HALOMESH_TOKENIZER_PATH").ok()?;
         HfTokenizer::from_file(path).ok()
+    }
+
+    #[test]
+    fn prompt_cuts_ignore_splits_inside_special_tokens_and_bpe_pieces() {
+        let t = fixture_tokenizer().expect("published tokenizer");
+        assert!(!t.piece_bytes.is_empty());
+        let left = "\u{1f30d} hello";
+        let right = "<｜User｜>";
+        let text = format!("{left}{right}world");
+        let ends = [
+            left.len() - 1,
+            left.len(),
+            left.len() + 1,
+            left.len() + right.len(),
+        ];
+        let (ids, cuts) = t.encode_prompt(&text, &ends).unwrap();
+        assert_eq!(ids, t.encode(&text).unwrap());
+        let expected = [ends[1], ends[3]].map(|end| {
+            let prefix = t.encode(&text[..end]).unwrap();
+            assert!(ids.starts_with(&prefix));
+            (end, prefix.len())
+        });
+        assert_eq!(cuts, expected);
     }
 
     #[test]

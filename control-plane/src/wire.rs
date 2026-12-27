@@ -1210,7 +1210,9 @@ pub fn build_prompt(
 
     // 4. Render.
     let mut prompt = String::from(BOS);
-    let mut system_tools_byte_end: Option<usize> = None;
+    let mut system_tools_byte_end = None;
+    let mut turn_ends = Vec::new();
+    let leading_system = merged.iter().take_while(|m| m.role == "system").count();
     let mut images: Vec<ImageRecord> = Vec::new();
     let mut validated_images: HashSet<[u8; 32]> = HashSet::new();
     let mut render_image_block =
@@ -1364,8 +1366,13 @@ pub fn build_prompt(
             }
             other => return Err(format!("Unknown role: {other}")),
         }
-        if message.role == "system" && merged[..=index].iter().all(|prior| prior.role == "system") {
+        if index + 1 == leading_system {
             system_tools_byte_end = Some(prompt.len());
+            turn_ends.push(prompt.len());
+        } else if matches!(message.role.as_str(), "assistant" | "user") && images.is_empty() {
+            // Tool results render as user turns. The live prefix ABI carries
+            // no image digests, so never advertise a cut spanning an image.
+            turn_ends.push(prompt.len());
         }
         let transition = index + 1 == merged.len()
             || matches!(
@@ -1401,25 +1408,12 @@ pub fn build_prompt(
     let prompt_opens_think = thinking && prompt.ends_with(THINK_OPEN);
     let armor_authority = build_armor_authority(&request.messages, &validated_images);
 
-    let mut verified_boundary_index: Option<usize> = None;
-    let tokens = match system_tools_byte_end {
-        Some(byte_end) if byte_end > 0 && byte_end < prompt.len() => {
-            let (tokens, indices) = tokenizer
-                .encode_verified_boundaries(&prompt, &[byte_end])
-                .map_err(|err| format!("tokenizer failed: {err}"))?;
-            verified_boundary_index = indices.and_then(|mut values| {
-                if values.len() == 1 {
-                    values.pop()
-                } else {
-                    None
-                }
-            });
-            tokens
-        }
-        _ => tokenizer
-            .encode(&prompt)
-            .map_err(|err| format!("tokenizer failed: {err}"))?,
-    };
+    if turn_ends.last() == Some(&prompt.len()) {
+        turn_ends.pop();
+    }
+    let (tokens, cuts) = tokenizer
+        .encode_prompt(&prompt, &turn_ends)
+        .map_err(|err| format!("tokenizer failed: {err}"))?;
     if tokens.is_empty() {
         return Err("prompt produced zero tokens".to_owned());
     }
@@ -1434,12 +1428,23 @@ pub fn build_prompt(
         ));
     }
     let image_hashes = images.iter().map(|image| image.digest).collect();
-    let system_tools_page = verified_boundary_index
-        .map(|token_index| ((token_index / PAGE_TOKENS) * PAGE_TOKENS) as u32);
-    let prefix_boundaries = system_tools_page
-        .filter(|page| *page > 0 && (*page as usize) < tokens.len())
-        .into_iter()
-        .collect();
+    const MAX_CUTS: usize = 8;
+    let mut system_tools_page = None;
+    let mut prefix_boundaries = Vec::new();
+    for (end, index) in cuts {
+        let page = u32::try_from(index / PAGE_TOKENS * PAGE_TOKENS)
+            .map_err(|_| "prefix cut exceeds ABI range")?;
+        if Some(end) == system_tools_byte_end {
+            system_tools_page = Some(page);
+        }
+        if page > 0 && prefix_boundaries.last() != Some(&page) {
+            prefix_boundaries.push(page);
+        }
+    }
+    if prefix_boundaries.len() > MAX_CUTS {
+        let keep = usize::from(system_tools_page.is_some_and(|page| page > 0));
+        prefix_boundaries.drain(keep..keep + prefix_boundaries.len() - MAX_CUTS);
+    }
     Ok(PromptPlan {
         tokens: Arc::from(tokens),
         canonical: prompt,
