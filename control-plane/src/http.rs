@@ -521,13 +521,7 @@ fn publish_checkpoint(
         return;
     }
     for attempt in 0..=8 {
-        match cache.insert_checkpoint_with_images(
-            owner,
-            model_id,
-            tok_hash,
-            tokens.to_vec(),
-            image_digests,
-        ) {
+        match cache.insert_checkpoint_from_slice(owner, model_id, tok_hash, tokens, image_digests) {
             Ok(_) => return,
             Err(PrefixError::QuotaExceeded) | Err(PrefixError::Budget(_)) => {
                 if attempt == 8 || cache.evict_lru_for(owner).ok().flatten().is_none() {
