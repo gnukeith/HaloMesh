@@ -1,6 +1,7 @@
 #include "bucket_plan.hpp"
 #include "execution_policy.hpp"
 #include "runtime.hpp"
+#include "xdna2_test_harness.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -25,21 +26,8 @@
 namespace {
 
 using namespace hm::audio::xdna2;
-
-struct FakeClock {
-    uint64_t now_ns = 1000000000ull;
-    std::vector<uint64_t> sleeps;
-    bool fail_sleep = false;
-};
-
-uint64_t fake_now(void *user) { return static_cast<FakeClock *>(user)->now_ns; }
-bool fake_sleep(uint64_t delay, void *user) {
-    auto *c = static_cast<FakeClock *>(user);
-    c->sleeps.push_back(delay);
-    if (c->fail_sleep) return false;
-    c->now_ns += delay;
-    return true;
-}
+using hm::audio::xdna2::test::FakeClock;
+using hm::audio::xdna2::test::make_clock;
 
 class FakeGemmXrt final : public XrtHostApi {
 public:
@@ -245,11 +233,7 @@ bool setup(Fixture &f, std::string &err) {
     f.manifest = make_shared_manifest();
     f.exec.set_host_api(&f.fake);
     XrtExecutionConfig cfg;
-    ExecutionClock c;
-    c.now_ns = fake_now;
-    c.sleep_ns = fake_sleep;
-    c.user = &f.clock;
-    cfg.clock = c;
+    cfg.clock = make_clock(f.clock);
     if (f.exec.configure(cfg, err) != HM_AUDIO_OK) return false;
     if (f.exec.initialize("/fake/aot", f.manifest, err) != HM_AUDIO_OK) return false;
     return true;

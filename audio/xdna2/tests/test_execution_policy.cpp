@@ -1,6 +1,7 @@
 #include "bucket_plan.hpp"
 #include "execution_policy.hpp"
 #include "runtime.hpp"
+#include "xdna2_test_harness.hpp"
 
 #include <array>
 #include <cmath>
@@ -302,22 +303,13 @@ public:
 };
 
 AotManifest make_manifest() {
-    AotManifest m;
-    m.fastflowlm_version = kPinnedFlmVersion;
-    m.fastflowlm_commit = kPinnedFlmCommit;
-    m.fastflowlm_license = kPinnedFlmLicense;
-    m.aie_build_image = kPinnedAieBuildImage;
-    m.xrt_version = kPinnedXrtVersion;
-    m.mlir_aie_commit = kPinnedMlirAieCommit;
-    m.peano_version = kPinnedPeanoVersion;
-    m.precision = kPureBf16PrecisionId;
-    const std::array<uint32_t, kNumBuckets> durs = {1u, 2u, 4u, 8u, 16u, 35u};
+    AotManifest m = hm::audio::xdna2::test::make_manifest_base();
     for (uint32_t i = 0; i < kNumBuckets; ++i) {
-        m.buckets[i].duration_s = durs[i];
+        const uint32_t d = m.buckets[i].duration_s;
         m.buckets[i].xclbin.rel_path =
-            "xclbins/enc_" + std::to_string(durs[i]) + "s.xclbin";
+            "xclbins/enc_" + std::to_string(d) + "s.xclbin";
         m.buckets[i].switches.rel_path =
-            "xclbins/enc_" + std::to_string(durs[i]) + "s.switches";
+            "xclbins/enc_" + std::to_string(d) + "s.switches";
     }
     m.dec_one_xclbin.rel_path = "xclbins/dec_one.xclbin";
     m.dec_one_switches.rel_path = "xclbins/dec_one.switches";
@@ -1095,16 +1087,6 @@ void test_executor_invocation_and_budget() {
     CHECK(f.exec.execute_kernel(XrtKernelSlot::Encoder1s, f.encoder_invocation, ereq, err) ==
           HM_AUDIO_ERR_BACKEND);
     CHECK(f.fake.launch_calls == launches_before_refusal);
-
-    // Legacy signatures stay fail-closed with explicit pending-ABI / BO-import diagnostics.
-    CHECK(f.exec.run_encoder_bucket(f.bucket4s, 0x1000, 0, true, err) ==
-          HM_AUDIO_ERR_UNSUPPORTED);
-    CHECK(err.find("xrt::bo") != std::string::npos);
-    CHECK(f.exec.run_decoder_verify(0, 1, err) == HM_AUDIO_ERR_INVALID);
-    CHECK(f.exec.run_decoder_verify(17, 1, err) == HM_AUDIO_ERR_INVALID);
-    CHECK(f.exec.run_decoder_verify(1, 0, err) == HM_AUDIO_ERR_INVALID);
-    CHECK(f.exec.run_decoder_verify(1, 9, err) == HM_AUDIO_ERR_INVALID);
-    CHECK(f.exec.run_decoder_verify(1, 8, err) == HM_AUDIO_ERR_UNSUPPORTED);
 }
 
 void test_executor_pending_abi_and_weights_gate() {
@@ -1112,12 +1094,7 @@ void test_executor_pending_abi_and_weights_gate() {
     {
         ReadyFixture f;
         CHECK(setup_ready_fixture(f, false, false, err));
-        // No ABI installed -> legacy and generic entry points fail closed without launching.
-        CHECK(f.exec.run_encoder_bucket(f.bucket4s, 0x1000, 0, true, err) ==
-              HM_AUDIO_ERR_BACKEND);
-        CHECK(err.find("ABI") != std::string::npos);
-        CHECK(f.exec.run_decoder_verify(1, 8, err) == HM_AUDIO_ERR_BACKEND);
-        CHECK(f.fake.launch_calls == 0);
+        // No ABI installed -> execute_kernel fails closed without launching.
         CHECK(f.exec.execute_kernel(XrtKernelSlot::Encoder4s, f.encoder_invocation,
                                     encoder_request(f.bucket4s), err) == HM_AUDIO_ERR_BACKEND);
         CHECK(f.fake.launch_calls == 0);

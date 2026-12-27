@@ -1,4 +1,5 @@
 #include "rowops_runtime.hpp"
+#include "xdna2_test_harness.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,18 +26,10 @@
 namespace {
 
 using namespace hm::audio::xdna2;
-
-struct FakeClock {
-    uint64_t now_ns = 1000000000ull;
-};
-
-uint64_t fake_now(void *user) { return static_cast<FakeClock *>(user)->now_ns; }
-bool fake_sleep(uint64_t delay, void *user) {
-    static_cast<FakeClock *>(user)->now_ns += delay;
-    return true;
-}
-
-std::string sha(char c) { return std::string(64, c); }
+using hm::audio::xdna2::test::FakeClock;
+using hm::audio::xdna2::test::make_clock;
+using hm::audio::xdna2::test::make_manifest_base;
+using hm::audio::xdna2::test::sha;
 
 uint16_t load16(const std::vector<uint8_t> &v, size_t off) {
     return uint16_t(v[off]) | (uint16_t(v[off + 1]) << 8u);
@@ -334,18 +327,8 @@ struct FakeHost final : XrtHostApi {
 };
 
 AotManifest make_manifest() {
-    AotManifest m;
-    m.fastflowlm_version = kPinnedFlmVersion;
-    m.fastflowlm_commit = kPinnedFlmCommit;
-    m.fastflowlm_license = kPinnedFlmLicense;
-    m.aie_build_image = kPinnedAieBuildImage;
-    m.xrt_version = kPinnedXrtVersion;
-    m.mlir_aie_commit = kPinnedMlirAieCommit;
-    m.peano_version = kPinnedPeanoVersion;
-    m.precision = kPureBf16PrecisionId;
-    const std::array<uint32_t, kNumBuckets> durs = {1u, 2u, 4u, 8u, 16u, 35u};
+    AotManifest m = make_manifest_base();
     for (uint32_t i = 0; i < kNumBuckets; ++i) {
-        m.buckets[i].duration_s = durs[i];
         m.buckets[i].xclbin.rel_path = "xclbins/b" + std::to_string(i) + ".xclbin";
         m.buckets[i].xclbin.sha256 = sha('a');
         m.buckets[i].switches.rel_path = "xclbins/s" + std::to_string(i) + ".switches";
@@ -369,11 +352,7 @@ bool load_fixture(Fixture &f, const RowOpsLimits &limits, bool with_tables, bool
                   std::string &err) {
     f.exec.set_host_api(&f.fake);
     XrtExecutionConfig cfg;
-    ExecutionClock c;
-    c.now_ns = fake_now;
-    c.sleep_ns = fake_sleep;
-    c.user = &f.clock;
-    cfg.clock = c;
+    cfg.clock = make_clock(f.clock);
     if (f.exec.configure(cfg, err) != HM_AUDIO_OK) return false;
     AotManifest m = make_manifest();
     if (f.exec.initialize("/fake/aot", m, err) != HM_AUDIO_OK) return false;
@@ -868,11 +847,7 @@ void test_partial_failures_and_lifecycle() {
         XrtAotExecutor exec;
         exec.set_host_api(&fake);
         XrtExecutionConfig cfg;
-        ExecutionClock c;
-        c.now_ns = fake_now;
-        c.sleep_ns = fake_sleep;
-        c.user = &clock;
-        cfg.clock = c;
+        cfg.clock = make_clock(clock);
         CHECK(exec.configure(cfg, err) == HM_AUDIO_OK);
         CHECK(exec.initialize("/fake/aot", make_manifest(), err) == HM_AUDIO_OK);
         fake.rowops_arg_count = 5;

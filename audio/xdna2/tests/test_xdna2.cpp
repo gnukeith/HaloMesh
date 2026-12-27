@@ -41,105 +41,7 @@ namespace {
 using namespace hm::audio::xdna2;
 
 // ---------------------------------------------------------------------------
-// 1. Test-only BF16/FP32 lane oracle for gemm_bf16_mac_elem_64.cc (NOT in plugin)
-// ---------------------------------------------------------------------------
-
-uint16_t f32_to_bf16_rne(float x) {
-    uint32_t u = 0;
-    std::memcpy(&u, &x, sizeof(u));
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return uint16_t(u >> 16);
-}
-
-float bf16_to_f32(uint16_t b) {
-    const uint32_t u = uint32_t(b) << 16;
-    float f = 0.0f;
-    std::memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-// Mirrors the exact 4-quadrant 8x8 outer-product mac_elem_64 loop in
-// audio/xdna2/kernels/gemm_bf16_mac_elem_64.cc for mathematical verification.
-void verify_model_gemm_bf16_16x16_mac_elem_64(const std::vector<uint16_t> &a_k16,
-                                              const std::vector<uint16_t> &b_k16,
-                                              std::vector<uint16_t> &c_quads, int k_dim) {
-    std::array<float, 64> acc00{}, acc01{}, acc10{}, acc11{};
-    for (int k = 0; k < k_dim; ++k) {
-        const uint16_t *ak = a_k16.data() + size_t(k) * 16;
-        const uint16_t *bk = b_k16.data() + size_t(k) * 16;
-        for (int r = 0; r < 8; ++r) {
-            const float a0 = bf16_to_f32(ak[r]);
-            const float a1 = bf16_to_f32(ak[r + 8]);
-            for (int c = 0; c < 8; ++c) {
-                const float b0 = bf16_to_f32(bk[c]);
-                const float b1 = bf16_to_f32(bk[c + 8]);
-                acc00[size_t(r * 8 + c)] += a0 * b0;
-                acc01[size_t(r * 8 + c)] += a0 * b1;
-                acc10[size_t(r * 8 + c)] += a1 * b0;
-                acc11[size_t(r * 8 + c)] += a1 * b1;
-            }
-        }
-    }
-    c_quads.resize(256);
-    for (size_t i = 0; i < 64; ++i) {
-        c_quads[0 + i] = f32_to_bf16_rne(acc00[i]);
-        c_quads[64 + i] = f32_to_bf16_rne(acc01[i]);
-        c_quads[128 + i] = f32_to_bf16_rne(acc10[i]);
-        c_quads[192 + i] = f32_to_bf16_rne(acc11[i]);
-    }
-}
-
-void test_mac_elem_64_tile_math() {
-    // Test Cohere encoder K=768 and decoder K=1024 including Layer-11 massive activations (+/-800)
-    // alongside tiny neighbors (0.015625) in the same 8-element block.
-    for (int k_dim : {768, 1024}) {
-        std::vector<uint16_t> a_k16(size_t(k_dim) * 16);
-        std::vector<uint16_t> b_k16(size_t(k_dim) * 16);
-        uint64_t rng = uint64_t(k_dim) ^ 0x9e3779b97f4a7c15ull;
-        auto next_u32 = [&]() {
-            rng = rng * 6364136223846793005ull + 1442695040888963407ull;
-            return uint32_t(rng >> 32);
-        };
-        for (size_t i = 0; i < a_k16.size(); ++i) {
-            const float v = (float(int32_t(next_u32() % 2001u) - 1000) / 1000.0f) * 0.25f;
-            a_k16[i] = f32_to_bf16_rne(v);
-        }
-        for (size_t i = 0; i < b_k16.size(); ++i) {
-            const float v = (float(int32_t(next_u32() % 2001u) - 1000) / 1000.0f) * 0.25f;
-            b_k16[i] = f32_to_bf16_rne(v);
-        }
-        // Inject massive activations (+/-800) and small neighbor values in one 8-element block.
-        a_k16[0] = f32_to_bf16_rne(800.0f);
-        a_k16[1] = f32_to_bf16_rne(0.015625f);
-        a_k16[9] = f32_to_bf16_rne(-800.0f);
-        b_k16[0] = f32_to_bf16_rne(0.015625f);
-        b_k16[1] = f32_to_bf16_rne(1.0f);
-
-        std::vector<uint16_t> c_quads;
-        verify_model_gemm_bf16_16x16_mac_elem_64(a_k16, b_k16, c_quads, k_dim);
-
-        // Compare every element of the 16x16 tile against naive BF16->FP32 matmul (0 ULP exact).
-        for (int r = 0; r < 16; ++r) {
-            for (int c = 0; c < 16; ++c) {
-                float acc = 0.0f;
-                for (int k = 0; k < k_dim; ++k) {
-                    acc += bf16_to_f32(a_k16[size_t(k) * 16 + size_t(r)]) *
-                           bf16_to_f32(b_k16[size_t(k) * 16 + size_t(c)]);
-                }
-                const uint16_t want = f32_to_bf16_rne(acc);
-                const int qr = r / 8;
-                const int qc = c / 8;
-                const int quad_idx = qr * 2 + qc;
-                const uint16_t got =
-                    c_quads[size_t(quad_idx) * 64 + size_t((r % 8) * 8 + (c % 8))];
-                CHECK(got == want);
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 2. SHA-256 & AOT Manifest integrity / path-traversal / precision tests
+// 1. SHA-256 & AOT Manifest integrity / path-traversal / precision tests
 // ---------------------------------------------------------------------------
 
 void test_sha256_and_aot_manifest() {
@@ -953,7 +855,6 @@ void test_real_cohere_checkpoint(const std::string &model_dir) {
 } // namespace
 
 int main() {
-    test_mac_elem_64_tile_math();
     test_sha256_and_aot_manifest();
     test_bucket_plan_and_pacer();
     test_amdxdna_runtime_and_bounded_sync();

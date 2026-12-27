@@ -1,6 +1,7 @@
 #include "bucket_plan.hpp"
 #include "execution_policy.hpp"
 #include "runtime.hpp"
+#include "xdna2_test_harness.hpp"
 
 #include <array>
 #include <cstdint>
@@ -22,19 +23,10 @@
 namespace {
 
 using namespace hm::audio::xdna2;
-
-struct FakeClock {
-    uint64_t now_ns = 1000000000ull;
-    std::vector<uint64_t> sleeps;
-};
-
-uint64_t fake_now(void *user) { return static_cast<FakeClock *>(user)->now_ns; }
-bool fake_sleep(uint64_t delay, void *user) {
-    auto *c = static_cast<FakeClock *>(user);
-    c->sleeps.push_back(delay);
-    c->now_ns += delay;
-    return true;
-}
+using hm::audio::xdna2::test::FakeClock;
+using hm::audio::xdna2::test::make_clock;
+using hm::audio::xdna2::test::make_manifest_base;
+using hm::audio::xdna2::test::sha;
 
 struct SharedUnitFake : XrtHostApi {
     struct Unit {
@@ -206,28 +198,17 @@ struct SharedUnitFake : XrtHostApi {
     void release_run(uint64_t run) override { (void)run; }
 };
 
-std::string sha(char c) { return std::string(64, c); }
-
 AotManifest make_manifest(bool shared_encoder, bool same_path_different_digest = false) {
-    AotManifest m;
-    m.fastflowlm_version = kPinnedFlmVersion;
-    m.fastflowlm_commit = kPinnedFlmCommit;
-    m.fastflowlm_license = kPinnedFlmLicense;
-    m.aie_build_image = kPinnedAieBuildImage;
-    m.xrt_version = kPinnedXrtVersion;
-    m.mlir_aie_commit = kPinnedMlirAieCommit;
-    m.peano_version = kPinnedPeanoVersion;
-    m.precision = kPureBf16PrecisionId;
-    const std::array<uint32_t, kNumBuckets> durs = {1u, 2u, 4u, 8u, 16u, 35u};
+    AotManifest m = make_manifest_base();
     for (uint32_t i = 0; i < kNumBuckets; ++i) {
-        m.buckets[i].duration_s = durs[i];
+        const uint32_t d = m.buckets[i].duration_s;
         m.buckets[i].xclbin.rel_path =
             shared_encoder ? "xclbins/enc_shared.xclbin"
-                           : "xclbins/enc_" + std::to_string(durs[i]) + "s.xclbin";
+                           : "xclbins/enc_" + std::to_string(d) + "s.xclbin";
         m.buckets[i].xclbin.sha256 =
             (same_path_different_digest && i == 5) ? sha('f') : sha('a');
         m.buckets[i].switches.rel_path =
-            "xclbins/sw_" + std::to_string(durs[i]) + "s.switches";
+            "xclbins/sw_" + std::to_string(d) + "s.switches";
         m.buckets[i].switches.sha256 = sha('c');
     }
     m.dec_one_xclbin.rel_path = "xclbins/dec_one.xclbin";
@@ -285,11 +266,7 @@ bool configure_and_init(Fixture &f, const AotManifest &m, uint64_t max_single, u
                         std::string &err) {
     f.exec.set_host_api(&f.fake);
     XrtExecutionConfig cfg;
-    ExecutionClock c;
-    c.now_ns = fake_now;
-    c.sleep_ns = fake_sleep;
-    c.user = &f.clock;
-    cfg.clock = c;
+    cfg.clock = make_clock(f.clock);
     cfg.max_single_bo_bytes = max_single;
     cfg.max_total_bo_bytes = max_total;
     if (f.exec.configure(cfg, err) != HM_AUDIO_OK) return false;

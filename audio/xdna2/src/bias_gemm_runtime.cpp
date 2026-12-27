@@ -81,17 +81,6 @@ bool read_file_capped(const std::string &path, uint64_t cap, std::vector<uint8_t
     return true;
 }
 
-uint64_t frontend_m_total(BiasGemmFrontendKind kind, uint32_t valid_mel, std::string &err) {
-    const uint64_t t = valid_mel;
-    switch (kind) {
-    case BiasGemmFrontendKind::FirstConv9x256: return ((t + 1ull) / 2ull) * 64ull;
-    case BiasGemmFrontendKind::PointwiseStage1: return ((t + 3ull) / 4ull) * 32ull;
-    case BiasGemmFrontendKind::PointwiseStage2: return ((t + 7ull) / 8ull) * 16ull;
-    }
-    err = "unknown biased GEMM front-end kind";
-    return 0;
-}
-
 } // namespace
 
 KernelAbi bias_gemm_kernel_abi() {
@@ -194,30 +183,6 @@ bool bias_gemm_mpad_for_valid_mel(uint32_t valid_mel, uint32_t &m_valid, uint32_
     return bias_gemm_mpad_for_chunk(m_valid, m_pad, err);
 }
 
-bool bias_gemm_frontend_plan(BiasGemmFrontendKind kind, uint32_t valid_mel,
-                             BiasGemmFrontendPlan &out, std::string &err) {
-    out = BiasGemmFrontendPlan{};
-    if (valid_mel == 0 || valid_mel > kMaxMelFrames) {
-        err = "valid_mel must be within 1..3501 for biased front-end plan";
-        return false;
-    }
-    const uint64_t total = frontend_m_total(kind, valid_mel, err);
-    if (total == 0) return false;
-    out.kind = kind;
-    out.valid_mel = valid_mel;
-    out.m_total = total;
-    uint64_t offset = 0;
-    while (offset < total) {
-        const uint64_t remaining = total - offset;
-        const uint32_t len = uint32_t(std::min<uint64_t>(remaining, 448ull));
-        uint32_t mpad = 0;
-        if (!bias_gemm_mpad_for_chunk(len, mpad, err)) return false;
-        out.chunks.push_back(BiasGemmChunk{uint32_t(offset), len, mpad});
-        offset += len;
-    }
-    return true;
-}
-
 bool bias_gemm_valid_shape(uint32_t cols, const BiasGemmShapeSpec &spec, bias::Layout &out,
                            std::string &err) {
     out = bias::Layout{0, 0, 0, 0};
@@ -255,30 +220,6 @@ std::vector<BiasGemmShapeSpec> bias_gemm_manifest_shapes(uint32_t cols) {
         }
     }
     return out;
-}
-
-const std::array<BiasGemmPlanEntry, 9> &bias_gemm_plan_table() {
-    static const std::array<BiasGemmPlanEntry, 9> table = {{
-        {"ffn_gate_up", BiasGemmPriority::Ffn, 768u, 2304u, 96u, false,
-         BiasGemmFrontendKind::FirstConv9x256},
-        {"ffn_down", BiasGemmPriority::Ffn, 2304u, 768u, 48u, false,
-         BiasGemmFrontendKind::FirstConv9x256},
-        {"attn_out_or_second_pointwise", BiasGemmPriority::PointwiseOutput, 768u, 768u, 48u, false,
-         BiasGemmFrontendKind::FirstConv9x256},
-        {"first_pointwise", BiasGemmPriority::PointwiseOutput, 768u, 1536u, 24u, false,
-         BiasGemmFrontendKind::FirstConv9x256},
-        {"ctc_head", BiasGemmPriority::CtcSubsampler, 768u, 15104u, 1u, false,
-         BiasGemmFrontendKind::FirstConv9x256},
-        {"subsampler_out", BiasGemmPriority::CtcSubsampler, 4096u, 768u, 1u, false,
-         BiasGemmFrontendKind::FirstConv9x256},
-        {"frontend_first_conv", BiasGemmPriority::CtcSubsampler, 9u, 256u, 1u, true,
-         BiasGemmFrontendKind::FirstConv9x256},
-        {"frontend_pointwise_stage1", BiasGemmPriority::CtcSubsampler, 256u, 256u, 1u, true,
-         BiasGemmFrontendKind::PointwiseStage1},
-        {"frontend_pointwise_stage2", BiasGemmPriority::CtcSubsampler, 256u, 256u, 1u, true,
-         BiasGemmFrontendKind::PointwiseStage2},
-    }};
-    return table;
 }
 
 bool pack_bias_gemm_weights(const bias::Layout &layout, const uint16_t *w_nk,
@@ -493,20 +434,6 @@ struct BiasGemmRuntime::Impl {
             return false;
         }
         return true;
-    }
-
-    hm_audio_status_t release_owned(uint64_t handle, std::string &err) {
-        auto it = owned.find(handle);
-        if (it == owned.end()) {
-            err = "biased GEMM BO is not owned by runtime";
-            return HM_AUDIO_ERR_INVALID;
-        }
-        if (exec && exec->is_ready()) {
-            const auto st = exec->release_bo(handle, err);
-            if (st != HM_AUDIO_OK) return st;
-        }
-        owned.erase(it);
-        return HM_AUDIO_OK;
     }
 
     void release_frontend_switches(ShapeRec &rec, std::string &err) {
@@ -976,57 +903,6 @@ hm_audio_status_t BiasGemmRuntime::read_output(uint32_t shape_id, uint64_t bo_c,
     for (size_t i = 0; i < packed.size(); ++i) packed[i] = load_le16(raw.data() + i * 2u);
     if (!unpack_bias_gemm_output(rec.layout, packed.data(), m_valid, out, err)) {
         return HM_AUDIO_ERR_INVALID;
-    }
-    err.clear();
-    return HM_AUDIO_OK;
-}
-
-hm_audio_status_t BiasGemmRuntime::release_shape(uint32_t shape_id, std::string &err) {
-    if (!impl_ || !impl_->initialized) {
-        err = "biased GEMM runtime is not initialized";
-        return HM_AUDIO_ERR_NPU_UNAVAILABLE;
-    }
-    const auto sit = impl_->shapes.find(shape_id);
-    if (sit == impl_->shapes.end()) {
-        err = "unknown biased GEMM shape id";
-        return HM_AUDIO_ERR_INVALID;
-    }
-    if (sit->second.switches_ready && sit->second.instr_bo != 0) {
-        const uint64_t h = sit->second.instr_bo;
-        sit->second.switches_ready = false;
-        sit->second.instr_bo = 0;
-        sit->second.instr_words = 0;
-        if (impl_->owned.find(h) != impl_->owned.end()) {
-            const auto st = impl_->release_owned(h, err);
-            if (st != HM_AUDIO_OK) return st;
-        }
-    }
-    impl_->shapes.erase(sit);
-    err.clear();
-    return HM_AUDIO_OK;
-}
-
-hm_audio_status_t BiasGemmRuntime::release_buffer(uint64_t handle, std::string &err) {
-    if (!impl_ || !impl_->initialized) {
-        err = "biased GEMM runtime is not initialized";
-        return HM_AUDIO_ERR_NPU_UNAVAILABLE;
-    }
-    for (const auto &[id, rec] : impl_->shapes) {
-        (void)id;
-        if (rec.switches_ready && rec.instr_bo == handle) {
-            err = "biased GEMM instruction BO is owned by an active shape; release shape first";
-            return HM_AUDIO_ERR_INVALID;
-        }
-    }
-    const bool was_weight = impl_->weights.erase(handle) != 0;
-    const bool was_owned = impl_->owned.find(handle) != impl_->owned.end();
-    if (!was_weight && !was_owned) {
-        err = "biased GEMM BO handle is not tracked";
-        return HM_AUDIO_ERR_INVALID;
-    }
-    if (was_owned) {
-        const auto st = impl_->release_owned(handle, err);
-        if (st != HM_AUDIO_OK) return st;
     }
     err.clear();
     return HM_AUDIO_OK;

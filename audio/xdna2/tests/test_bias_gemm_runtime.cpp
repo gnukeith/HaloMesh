@@ -1,4 +1,5 @@
 #include "bias_gemm_runtime.hpp"
+#include "xdna2_test_harness.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,33 +25,14 @@
 
 namespace {
 using namespace hm::audio::xdna2;
-
-struct ClockState {
-    uint64_t now_ns = 1000000000ull;
-    std::vector<uint64_t> sleeps;
-};
-
-uint64_t fake_now(void *user) { return static_cast<ClockState *>(user)->now_ns; }
-bool fake_sleep(uint64_t delay_ns, void *user) {
-    static_cast<ClockState *>(user)->sleeps.push_back(delay_ns);
-    static_cast<ClockState *>(user)->now_ns += delay_ns;
-    return true;
-}
-
-std::string sha(char c) { return std::string(64u, c); }
+using hm::audio::xdna2::test::FakeClock;
+using hm::audio::xdna2::test::make_clock;
+using hm::audio::xdna2::test::make_manifest_base;
+using hm::audio::xdna2::test::sha;
 
 AotManifest make_manifest() {
-    AotManifest m;
-    m.precision = kPureBf16PrecisionId;
-    m.xrt_version = kPinnedXrtVersion;
-    m.fastflowlm_version = kPinnedFlmVersion;
-    m.fastflowlm_commit = kPinnedFlmCommit;
-    m.fastflowlm_license = kPinnedFlmLicense;
-    m.aie_build_image = kPinnedAieBuildImage;
-    m.mlir_aie_commit = kPinnedMlirAieCommit;
-    m.peano_version = kPinnedPeanoVersion;
+    AotManifest m = make_manifest_base();
     for (uint32_t i = 0; i < kNumBuckets; ++i) {
-        m.buckets[i].duration_s = bucket_table()[i].duration_s;
         m.buckets[i].xclbin.rel_path = "xclbins/enc_" + std::to_string(i) + ".xclbin";
         m.buckets[i].xclbin.sha256 = sha('a');
         m.buckets[i].switches.rel_path = "xclbins/enc_" + std::to_string(i) + ".switches";
@@ -386,18 +368,10 @@ struct FakeBiasHost final : XrtHostApi {
 
 struct Fixture {
     FakeBiasHost fake;
-    ClockState clock;
+    FakeClock clock;
     XrtAotExecutor exec;
     std::unique_ptr<BiasGemmRuntime> rt;
 };
-
-ExecutionClock make_clock(ClockState &c) {
-    ExecutionClock clk;
-    clk.now_ns = fake_now;
-    clk.sleep_ns = fake_sleep;
-    clk.user = &c;
-    return clk;
-}
 
 bool setup_fixture(Fixture &f, uint32_t cols, const BiasGemmLimits &limits, bool initialize_rt,
                    std::string &err) {
@@ -482,38 +456,6 @@ void test_abi_plan_and_frontend() {
     CHECK(bias_gemm_mpad_for_chunk(209, chunk_mpad, err) && chunk_mpad == 448);
     CHECK(!bias_gemm_mpad_for_chunk(449, chunk_mpad, err));
 
-    BiasGemmFrontendPlan p1;
-    CHECK(bias_gemm_frontend_plan(BiasGemmFrontendKind::FirstConv9x256, 100, p1, err));
-    CHECK(p1.m_total == 3200 && p1.chunks.size() == 8u);
-    CHECK(p1.chunks.back().offset_m == 3136 && p1.chunks.back().valid_m == 64 &&
-          p1.chunks.back().m_padded == 64);
-    BiasGemmFrontendPlan p2;
-    CHECK(bias_gemm_frontend_plan(BiasGemmFrontendKind::PointwiseStage1, 100, p2, err));
-    CHECK(p2.m_total == 800 && p2.chunks.size() == 2u && p2.chunks.back().m_padded == 448);
-    BiasGemmFrontendPlan p3;
-    CHECK(bias_gemm_frontend_plan(BiasGemmFrontendKind::PointwiseStage2, 100, p3, err));
-    CHECK(p3.m_total == 208 && p3.chunks.size() == 1u && p3.chunks.back().m_padded == 208);
-    BiasGemmFrontendPlan p35a, p35b, p35c;
-    CHECK(bias_gemm_frontend_plan(BiasGemmFrontendKind::FirstConv9x256, 3501, p35a, err));
-    CHECK(bias_gemm_frontend_plan(BiasGemmFrontendKind::PointwiseStage1, 3501, p35b, err));
-    CHECK(bias_gemm_frontend_plan(BiasGemmFrontendKind::PointwiseStage2, 3501, p35c, err));
-    CHECK(p35a.m_total == 112064 && p35a.chunks.size() == 251u);
-    CHECK(p35b.m_total == 28032 && p35b.chunks.size() == 63u);
-    CHECK(p35c.m_total == 7008 && p35c.chunks.size() == 16u);
-    CHECK(p35a.chunks.size() + p35b.chunks.size() + p35c.chunks.size() == 330u);
-    for (const auto *p : {&p35a, &p35b, &p35c}) {
-        uint64_t covered = 0;
-        for (const auto &c : p->chunks) {
-            CHECK(c.valid_m >= 1 && c.valid_m <= 448 && c.offset_m == covered);
-            uint32_t want = 0;
-            CHECK(bias_gemm_mpad_for_chunk(c.valid_m, want, err) && c.m_padded == want);
-            covered += c.valid_m;
-        }
-        CHECK(covered == p->m_total);
-    }
-    CHECK(!bias_gemm_frontend_plan(BiasGemmFrontendKind::FirstConv9x256, 0, p1, err));
-    CHECK(!bias_gemm_frontend_plan(BiasGemmFrontendKind::FirstConv9x256, 3502, p1, err));
-
     for (uint32_t cols : {1u, 2u}) {
         const auto shapes = bias_gemm_manifest_shapes(cols);
         CHECK(shapes.size() == 48u);
@@ -534,20 +476,6 @@ void test_abi_plan_and_frontend() {
     CHECK(!bias_gemm_valid_shape(1, BiasGemmShapeSpec{16, 9, 15104}, bad_layout, err));
     CHECK(bias_gemm_valid_shape(1, BiasGemmShapeSpec{16, 768, 15104}, bad_layout, err) &&
           bad_layout.logical_n() == 14965u);
-
-    const auto &plan = bias_gemm_plan_table();
-    uint32_t total = 0;
-    for (const auto &e : plan) total += e.count;
-    CHECK(total == 221u);
-    CHECK(plan[0].count == 96u && plan[0].priority == BiasGemmPriority::Ffn);
-    CHECK(plan[1].count == 48u && plan[1].priority == BiasGemmPriority::Ffn);
-    CHECK(plan[2].count == 48u && plan[2].priority == BiasGemmPriority::PointwiseOutput);
-    CHECK(plan[3].count == 24u && plan[3].priority == BiasGemmPriority::PointwiseOutput);
-    CHECK(plan[4].k_valid == 768u && plan[4].n_padded == 15104u);
-    CHECK(plan[5].k_valid == 4096u && plan[5].n_padded == 768u);
-    CHECK(plan[6].frontend && plan[6].frontend_kind == BiasGemmFrontendKind::FirstConv9x256);
-    CHECK(plan[7].frontend_kind == BiasGemmFrontendKind::PointwiseStage1);
-    CHECK(plan[8].frontend_kind == BiasGemmFrontendKind::PointwiseStage2);
 }
 
 // ---------------------------------------------------------------------------

@@ -335,12 +335,6 @@ public:
     std::string fault_reason() const;
     uint64_t pacing_bytes_accounted() const;
 
-    // Legacy v1/v2 signatures. These validate arguments fail-closed and return an explicit
-    // pending-ABI / XRT-BO-import error because mel_bo_xdna_addr is not an xrt::bo handle.
-    hm_audio_status_t run_encoder_bucket(const BucketSelection &bucket, uint64_t mel_bo_xdna_addr,
-                                         uint64_t mel_offset, bool run_ctc_head, std::string &err);
-    hm_audio_status_t run_decoder_verify(uint32_t batch_size, uint32_t verify_k, std::string &err);
-
 private:
     struct Impl;
     Impl *impl_ = nullptr;
