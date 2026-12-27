@@ -110,36 +110,6 @@ static hm_engine_status_t gather_topk(Engine &e, const TensorRef &w, const Tenso
     return allgather_columns(e,local,rows,w.rows,w.row_off,full_rows,out_full,split);
 }
 
-void moe_bucket_fill(const uint32_t *ids, const float *routes, uint32_t rows, uint32_t topk,
-                     uint32_t experts, uint32_t *offsets, uint32_t *cursor,
-                     uint32_t *job_rows, float *job_routes) {
-    for (uint32_t e = 0; e <= experts; ++e) offsets[e] = 0;
-    for (uint32_t i = 0; i < rows * topk; ++i) offsets[size_t(ids[i]) + 1]++;
-    for (uint32_t e = 0; e < experts; ++e) offsets[e + 1] += offsets[e];
-    for (uint32_t e = 0; e < experts; ++e) cursor[e] = offsets[e];
-    for (uint32_t r = 0; r < rows; ++r) {
-        for (uint32_t s = 0; s < topk; ++s) {
-            uint32_t id = ids[size_t(r) * topk + s];
-            uint32_t pos = cursor[id]++;
-            job_rows[pos] = r;
-            job_routes[pos] = routes[size_t(r) * topk + s];
-        }
-    }
-}
-
-MoeBucket moe_bucket_experts(const uint32_t *ids, const float *routes, uint32_t rows,
-                             uint32_t topk, uint32_t experts) {
-    MoeBucket out;
-    out.offsets.assign(size_t(experts) + 1, 0);
-    out.job_rows.resize(size_t(rows) * topk);
-    out.job_routes.resize(size_t(rows) * topk);
-    std::vector<uint32_t> cursor;
-    cursor.resize(experts);
-    moe_bucket_fill(ids, routes, rows, topk, experts, out.offsets.data(), cursor.data(),
-                    out.job_rows.data(), out.job_routes.data());
-    return out;
-}
-
 /* ----------------------------- Engram ---------------------------------- */
 struct EngCols {
     int col[8];

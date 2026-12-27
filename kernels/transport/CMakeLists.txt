@@ -33,10 +33,6 @@ add_executable(ar_bench src/ar_bench.cpp)
 target_link_libraries(ar_bench PRIVATE halomesh_transport)
 target_compile_options(ar_bench PRIVATE -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
 
-add_executable(rdma_coherency_torture bench/rdma_coherency_torture.cpp)
-target_link_libraries(rdma_coherency_torture PRIVATE halomesh_transport)
-target_compile_options(rdma_coherency_torture PRIVATE -Wall -Wextra -Werror)
-
 enable_testing()
 add_executable(test_transport tests/test_transport.cpp)
 target_link_libraries(test_transport PRIVATE halomesh_transport)
@@ -45,7 +41,6 @@ target_compile_definitions(test_transport PRIVATE
 )
 target_compile_options(test_transport PRIVATE -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
 add_test(NAME transport_tests COMMAND test_transport)
-add_test(NAME coherency_torture COMMAND rdma_coherency_torture)
 
 add_executable(reduce_bench bench/reduce_bench.cpp)
 target_link_libraries(reduce_bench PRIVATE halomesh_transport)

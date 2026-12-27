@@ -260,17 +260,6 @@ struct Rank {
         }
     }
 
-    void gather_rows() {
-        hm_engram_row_t local[HM_ENGRAM_COLS_PER_RANK]{}, full[HM_ENGRAM_COLS]{};
-        for (unsigned i = 0; i < HM_ENGRAM_COLS_PER_RANK; ++i)
-            std::memset(local[i].payload, engine.cfg.node_id * 8 + i, sizeof(local[i].payload));
-        REQUIRE(hm_rdma_engine_engram_gather(&engine, 1, local, full, 0) == HM_TRANSPORT_OK);
-        for (unsigned i = 0; i < HM_ENGRAM_COLS; ++i) {
-            unsigned value = hm_engram_column_owner(i) * 8 + hm_engram_column_local_index(i);
-            for (auto b : full[i].payload) REQUIRE(b == value);
-        }
-    }
-
     void check_retirement() {
         // All incoming data is complete. Only the final outgoing read of
         // this output slot is outstanding, on the last lane of the last link.
@@ -344,7 +333,6 @@ struct Rank {
                               HM_RDMA_MODE_PREFILL_BF16_RS_AG, HM_RDMA_MODE_PREFILL_RS_BF16_AG,
                               HM_RDMA_MODE_TWO_ROUND_FP32}) {
                 run_collective(bytes, mode);
-                gather_rows();
             }
         }
     }

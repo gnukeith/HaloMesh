@@ -70,8 +70,6 @@ typedef enum hm_transport_status {
 #define HM_RDMA_DEFAULT_QPS 4u
 #define HM_RDMA_STRIPE_MIN_BYTES 262144ULL /* 256 KiB */
 #define HM_RDMA_INLINE_MAX_BYTES 96u
-#define HM_RDMA_CONTROL_STEPS 64u
-#define HM_RDMA_CONTROL_BYTES 4096u
 #define HM_RDMA_KEY_BYTES 32u
 #define HM_RDMA_NONCE_BYTES 32u
 #define HM_RDMA_MAC_BYTES 32u
@@ -391,48 +389,6 @@ hm_transport_status_t hm_rdma_hello_encode(
     const hm_rdma_hello_t *hello, uint8_t out[HM_RDMA_HELLO_BYTES]);
 hm_transport_status_t hm_rdma_hello_decode(
     const uint8_t *bytes, uint32_t len, hm_rdma_hello_t *out_hello);
-hm_transport_status_t hm_rdma_hello_auth(
-    const uint8_t key[HM_RDMA_KEY_BYTES],
-    const hm_rdma_hello_t *a,
-    const hm_rdma_hello_t *b,
-    uint8_t mac[HM_RDMA_MAC_BYTES]);
-hm_transport_status_t hm_rdma_hello_auth_verify(
-    const uint8_t key[HM_RDMA_KEY_BYTES],
-    const hm_rdma_hello_t *a,
-    const hm_rdma_hello_t *b,
-    const uint8_t mac[HM_RDMA_MAC_BYTES]);
-
-/* Sampling record packing (little-endian, architecture independent). */
-#define HM_RDMA_SAMPLE12_BYTES 12u
-#define HM_RDMA_SPEC_DRAFT_BYTES 16u
-#define HM_RDMA_SPEC_VERIFY_BYTES 8u
-#define HM_RDMA_SPEC_REJECT_BYTES 12u
-
-void hm_rdma_pack_gumbel12(double score, uint32_t token, uint8_t out[HM_RDMA_SAMPLE12_BYTES]);
-void hm_rdma_unpack_gumbel12(const uint8_t in[HM_RDMA_SAMPLE12_BYTES], double *score, uint32_t *token);
-void hm_rdma_pack_spec_draft(
-    double draft_score, uint32_t draft_token, float logz_q, uint8_t out[HM_RDMA_SPEC_DRAFT_BYTES]);
-void hm_rdma_unpack_spec_draft(
-    const uint8_t in[HM_RDMA_SPEC_DRAFT_BYTES], double *draft_score, uint32_t *draft_token, float *logz_q);
-void hm_rdma_pack_spec_verify(float logz_p, float delta, uint8_t out[HM_RDMA_SPEC_VERIFY_BYTES]);
-void hm_rdma_unpack_spec_verify(const uint8_t in[HM_RDMA_SPEC_VERIFY_BYTES], float *logz_p, float *delta);
-
-/* Optional bit-exact BF16 Wave32/static-LUT exponent packer for wire compression. */
-hm_transport_status_t hm_rdma_bf16_wave32_pack(
-    const uint16_t *weights, uint32_t count, uint8_t *out, uint64_t capacity, uint64_t *out_bytes);
-hm_transport_status_t hm_rdma_bf16_wave32_unpack(
-    const uint8_t *packed, uint64_t packed_bytes, uint16_t *weights, uint32_t count);
-
-/* Strict consecutive step_id control ring state (64 x 4 KiB in engine).
- * step_id starts at 1, matching kernels/include/halomesh_engine.h. */
-typedef struct hm_rdma_control_state {
-    uint64_t next_step;
-    uint32_t steps;
-} hm_rdma_control_state_t;
-
-void hm_rdma_control_init(hm_rdma_control_state_t *state, uint32_t steps);
-hm_transport_status_t hm_rdma_control_next(
-    hm_rdma_control_state_t *state, uint64_t step_id, uint32_t *slot_out);
 
 hm_transport_status_t hm_rdma_config_default(hm_rdma_config_t *cfg, uint32_t node_id);
 
@@ -527,11 +483,6 @@ hm_transport_status_t hm_rdma_engine_exchange_inline(
     hm_rdma_engine_t *engine,
     hm_rdma_inline_exchange_t *exchange,
     uint64_t timeout_ns);
-/* Strict consecutive step dispatch on the 64 x 4 KiB control ring. */
-hm_transport_status_t hm_rdma_engine_control_step(
-    hm_rdma_engine_t *engine,
-    uint64_t step_id,
-    uint32_t *slot_out);
 void hm_rdma_engine_destroy(hm_rdma_engine_t *engine);
 
 /* ========================================================================== */
@@ -609,8 +560,7 @@ hm_transport_status_t hm_engram_hash_state_push(
 
 /* Canonical Engram column order is global col 0..23 (ngram_idx * 8 + head).
  * Rank-local shard order is the ascending global col subset owned by the rank,
- * matching ops/shard_model.py. hm_rdma_engine_engram_gather returns rows in
- * canonical global column order. */
+ * matching ops/shard_model.py. */
 uint32_t hm_engram_column_owner(uint32_t col);
 uint32_t hm_engram_column_local_index(uint32_t col);
 uint32_t hm_engram_global_column(uint32_t rank, uint32_t local_index);
@@ -748,15 +698,6 @@ hm_transport_status_t hm_engram_gather_8col_progressive_flat(
     hm_engram_chunk_callback_t on_chunk,
     void *cb_ctx,
     const uint32_t *cancel_flag);
-
-/* 8-column remote gather: each rank contributes its 8 local columns in local
- * shard order; output is 24 columns in canonical global column order. */
-hm_transport_status_t hm_rdma_engine_engram_gather(
-    hm_rdma_engine_t *engine,
-    uint32_t token_count,
-    const hm_engram_row_t *local_rows_8,
-    hm_engram_row_t *out_rows_24,
-    uint64_t timeout_ns);
 
 #ifdef __cplusplus
 }

@@ -104,7 +104,6 @@ struct hm_rdma_engine {
     void *alloc_ctx = nullptr;
     void *tx_pool = nullptr;
     void *out_pool = nullptr;
-    void *control_ring = nullptr;
     hm_transport::LinkRuntime links[HM_RDMA_LINKS];
     uint32_t peer_link[HM_RDMA_WORLD_SIZE] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
     uint64_t next_seq = 0;
@@ -128,7 +127,6 @@ struct hm_rdma_engine {
     uint64_t acquired_output_bytes = 0;
     uint32_t acquired_stripe_lanes[HM_RDMA_LINKS][2]{}; /* phase[0]=DATA, [1]=PHASE2 */
     uint64_t next_inline_seq = 0;
-    hm_rdma_control_state_t control{};
     bool connected = false;
     bool in_flight = false;
     std::atomic<bool> api_busy{false};

@@ -996,51 +996,7 @@ void test_bootstrap_cfg_validation() {
     unlink(key_path.c_str());
 }
 
-void test_wave32_sampling_and_auth() {
-    std::vector<uint16_t> weights(96);
-    for (size_t i = 0; i < weights.size(); ++i) {
-        uint16_t exp = static_cast<uint16_t>(120 + (i % 7));
-        uint16_t mant = static_cast<uint16_t>((i * 37) & 0x7f);
-        uint16_t sign = static_cast<uint16_t>((i % 11) == 0 ? 0x8000 : 0);
-        weights[i] = static_cast<uint16_t>(sign | (exp << 7) | mant);
-    }
-    weights[5] = 0x8001; // deliberate escape
-    std::vector<uint8_t> packed(4096);
-    uint64_t packed_bytes = 0;
-    CHECK_EQ_INT(
-        hm_rdma_bf16_wave32_pack(
-            weights.data(), static_cast<uint32_t>(weights.size()), packed.data(),
-            packed.size(), &packed_bytes),
-        HM_TRANSPORT_OK);
-    CHECK(packed_bytes < weights.size() * 2);
-    std::vector<uint16_t> decoded(weights.size(), 0);
-    CHECK_EQ_INT(
-        hm_rdma_bf16_wave32_unpack(
-            packed.data(), packed_bytes, decoded.data(), static_cast<uint32_t>(weights.size())),
-        HM_TRANSPORT_OK);
-    CHECK(decoded == weights);
-    packed[packed_bytes - 1] ^= 0x01;
-    CHECK(
-        hm_rdma_bf16_wave32_unpack(
-            packed.data(), packed_bytes, decoded.data(), static_cast<uint32_t>(weights.size())) !=
-        HM_TRANSPORT_OK);
-
-    uint8_t rec[HM_RDMA_SPEC_DRAFT_BYTES];
-    hm_rdma_pack_spec_draft(1.25, 12345u, -3.5f, rec);
-    double score = 0;
-    uint32_t token = 0;
-    float logz = 0;
-    hm_rdma_unpack_spec_draft(rec, &score, &token, &logz);
-    CHECK(score == 1.25);
-    CHECK_EQ_INT(token, 12345u);
-    CHECK(logz == -3.5f);
-    uint8_t vrec[HM_RDMA_SPEC_VERIFY_BYTES];
-    hm_rdma_pack_spec_verify(2.0f, -1.25f, vrec);
-    float lz2 = 0, delta = 0;
-    hm_rdma_unpack_spec_verify(vrec, &lz2, &delta);
-    CHECK(lz2 == 2.0f);
-    CHECK(delta == -1.25f);
-
+void test_fabric_addrs_and_hello() {
     CHECK_EQ_INT(
         hm_rdma_validate_fabric_addrs("10.10.12.1", "10.10.12.2", 30), HM_TRANSPORT_OK);
     CHECK_EQ_INT(
@@ -1058,10 +1014,9 @@ void test_wave32_sampling_and_auth() {
         hm_rdma_validate_fabric_addrs("10.10.12.1", "10.10.12.2", 24),
         HM_TRANSPORT_E_CONFINEMENT);
 
-    // Hello serialization + authenticated transcript tamper detection.
-    hm_rdma_hello_t h0, h1;
+    // Hello serialization.
+    hm_rdma_hello_t h0;
     std::memset(&h0, 0, sizeof(h0));
-    std::memset(&h1, 0, sizeof(h1));
     h0.magic = HM_RDMA_HELLO_MAGIC;
     h0.version = HM_RDMA_HELLO_VERSION;
     h0.node_id = 0;
@@ -1108,9 +1063,6 @@ void test_wave32_sampling_and_auth() {
     for (uint32_t i = 0; i < HM_RDMA_NONCE_BYTES; ++i) {
         h0.nonce[i] = static_cast<uint8_t>(i);
     }
-    h1 = h0;
-    h1.node_id = 1;
-    h1.peer_id = 0;
     uint8_t hbytes[HM_RDMA_HELLO_BYTES];
     CHECK_EQ_INT(hm_rdma_hello_encode(&h0, hbytes), HM_TRANSPORT_OK);
     hm_rdma_hello_t hdec;
@@ -1130,16 +1082,6 @@ void test_wave32_sampling_and_auth() {
     for (uint32_t i = 0; i < sizeof(key); ++i) {
         key[i] = static_cast<uint8_t>(i + 1);
     }
-    uint8_t mac[HM_RDMA_MAC_BYTES];
-    CHECK_EQ_INT(hm_rdma_hello_auth(key, &h0, &h1, mac), HM_TRANSPORT_OK);
-    uint8_t mac_swapped[HM_RDMA_MAC_BYTES];
-    CHECK_EQ_INT(hm_rdma_hello_auth(key, &h1, &h0, mac_swapped), HM_TRANSPORT_OK);
-    CHECK(std::memcmp(mac, mac_swapped, HM_RDMA_MAC_BYTES) == 0);
-    CHECK_EQ_INT(hm_rdma_hello_auth_verify(key, &h0, &h1, mac), HM_TRANSPORT_OK);
-    hm_rdma_hello_t tampered = h1;
-    tampered.qpn += 1;
-    CHECK_EQ_INT(
-        hm_rdma_hello_auth_verify(key, &h0, &tampered, mac), HM_TRANSPORT_E_AUTH);
 
     std::string key_path = make_temp_path("halomesh_key");
     CHECK(!key_path.empty());
@@ -1159,17 +1101,6 @@ void test_wave32_sampling_and_auth() {
         CHECK(std::memcmp(loaded, zeros, sizeof(loaded)) == 0);
         unlink(key_path.c_str());
     }
-
-    hm_rdma_control_state_t cs;
-    hm_rdma_control_init(&cs, HM_RDMA_CONTROL_STEPS);
-    uint32_t cslot = 99;
-    // step_id starts at 1 matching hm_step_batch_t.
-    CHECK_EQ_INT(hm_rdma_control_next(&cs, 0, &cslot), HM_TRANSPORT_E_INVALID);
-    CHECK_EQ_INT(hm_rdma_control_next(&cs, 1, &cslot), HM_TRANSPORT_OK);
-    CHECK_EQ_INT(cslot, 0);
-    CHECK_EQ_INT(hm_rdma_control_next(&cs, 3, &cslot), HM_TRANSPORT_E_RDMA_PROTOCOL);
-    CHECK_EQ_INT(hm_rdma_control_next(&cs, 2, &cslot), HM_TRANSPORT_OK);
-    CHECK_EQ_INT(cslot, 1);
 }
 
 void test_cpu_affinity() {
@@ -2734,7 +2665,7 @@ int main() {
     test_concurrent_reducers();
     test_reduce3_large_small_large_transition();
     test_bootstrap_cfg_validation();
-    test_wave32_sampling_and_auth();
+    test_fabric_addrs_and_hello();
     test_engram_tier0_and_gather();
     test_engram_progressive_gather();
     test_engram_progressive_flat();

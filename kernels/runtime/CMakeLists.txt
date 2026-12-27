@@ -139,7 +139,7 @@ enable_testing()
 # Header-only exactness / fusion / cancellation tests and the runtime-linked
 # dispatch, lifecycle, eviction and Pod-13 reviewer tests share one object
 # library so a single cross-build qualifies every vision peer slice.
-foreach(name IN ITEMS test_vision_dpp_v2 test_vision_v1b test_vision_paired
+foreach(name IN ITEMS test_vision_dpp_v2 test_vision_v1b
                       test_vision_fused_independent)
     add_executable(${name} tests/${name}.cpp)
     target_include_directories(${name} PRIVATE "${ROOT}/src")

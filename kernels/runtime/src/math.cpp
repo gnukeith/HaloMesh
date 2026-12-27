@@ -76,14 +76,6 @@ float yarn_frequency(int layer, int pair) {
     return f * (1.f - ramp) + (f / 16.f) * ramp;
 }
 
-void rope_freq_batch(int layer, uint32_t pos, float *cos_out, float *sin_out) {
-    for (int i = 0; i < 32; ++i) {
-        float phase = float(pos) * yarn_frequency(layer, i);
-        cos_out[i] = std::cos(phase);
-        sin_out[i] = std::sin(phase);
-    }
-}
-
 float sqrtsoftplus(float x) {
     if (x > 20.f) return std::sqrt(x);
     return std::sqrt(std::log1p(std::exp(x)));

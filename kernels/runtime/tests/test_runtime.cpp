@@ -208,9 +208,6 @@ static void test_math() {
     CHECK(std::fabs(yarn_frequency(2, 20) - blended) < 1e-6f);
     CHECK(std::fabs(yarn_frequency(2, 31) - float(1.0 / std::pow(160000.f, 31.f / 32.f)) / 16.f) <
           1e-8f);
-    float co[32], si[32];
-    rope_freq_batch(0, 0, co, si);
-    for (int i = 0; i < 32; ++i) CHECK(std::fabs(co[i] - 1.f) < 1e-6f && std::fabs(si[i]) < 1e-6f);
     /* Engram 4-gram hashing and DEAD blocking. */
     uint64_t primes[24], offsets[24];
     engram_primes_offsets(0, primes, offsets);
@@ -1617,7 +1614,7 @@ static void test_resident_sizes(const IndexFile &idx, Engine &primary) {
     size_t dspark = common+aligned(idx.section_sizes[1])+aligned(side[0]+side[1]+side[2]);
     size_t dfly = common+aligned(draft.section_sizes[3])+aligned(side[0]+side[2])+aligned(side[3]);
     size_t pools = 4*HM_RDMA_RING_DEPTH*kRdmaMaxPayload;
-    size_t control = HM_RDMA_LINKS*5*4096+HM_RDMA_CONTROL_STEPS*HM_RDMA_CONTROL_BYTES;
+    size_t control = HM_RDMA_LINKS*5*4096;
     CHECK(dspark > common && dfly > common && pools == 2560ull*1024*1024);
 
     // Match load_shards' MTP replacement with the real ZIP3 drafter, binding
@@ -2050,41 +2047,6 @@ static void test_mtp_ring_wrap() {
         for (unsigned i = 0; i < 5; ++i) CHECK(slot.key(n+i) == kWindow+i);
         CHECK(slot.key(n+5) == UINT32_MAX);
     }
-}
-
-static void test_moe_buckets() {
-    constexpr uint32_t rows = 6, topk = 2, experts = 5;
-    uint32_t ids[rows * topk] = {3, 1, 1, 0, 3, 2, 4, 1, 0, 4, 2, 3};
-    float routes[rows * topk];
-    for (uint32_t i = 0; i < rows * topk; ++i) routes[i] = float(i + 1);
-    MoeBucket b = moe_bucket_experts(ids, routes, rows, topk, experts);
-    CHECK(b.offsets.size() == experts + 1);
-    CHECK(b.offsets[0] == 0 && b.offsets[1] == 2 && b.offsets[2] == 5 && b.offsets[3] == 7 &&
-          b.offsets[4] == 10 && b.offsets[5] == 12);
-    CHECK(b.job_rows.size() == rows * topk && b.job_routes.size() == rows * topk);
-    std::vector<uint8_t> seen(rows * topk, 0);
-    for (uint32_t e = 0; e < experts; ++e) {
-        uint32_t prev = 0;
-        bool first = true;
-        for (uint32_t i = b.offsets[e]; i < b.offsets[e + 1]; ++i) {
-            uint32_t r = b.job_rows[i];
-            if (!first) CHECK(r >= prev);
-            prev = r;
-            first = false;
-            uint32_t idx = uint32_t(b.job_routes[i]) - 1;
-            CHECK(idx < rows * topk);
-            CHECK(ids[idx] == e);
-            CHECK(idx / topk == r);
-            CHECK(routes[idx] == b.job_routes[i]);
-            CHECK(!seen[idx]);
-            seen[idx] = 1;
-        }
-    }
-    for (uint8_t v : seen) CHECK(v == 1);
-    MoeBucket empty = moe_bucket_experts(nullptr, nullptr, 0, topk, experts);
-    CHECK(empty.offsets.size() == experts + 1 && empty.job_rows.empty() &&
-          empty.job_routes.empty());
-    for (uint32_t e = 0; e <= experts; ++e) CHECK(empty.offsets[e] == 0);
 }
 
 static void test_one_hot() {
@@ -6161,41 +6123,6 @@ static void test_tier1_fusions() {
               HM_ENGINE_E_INVALID);
 #endif
     }
-
-    /* 6. Exact eligible launch cut counts for b=1 and b=7 (eager strict order, AQL disabled). */
-    {
-        /* b=1 (1x1 decode, U2 or raw, pair_qkv=1, kv_unpack_reuse=1, greedy, DFly2, eager non-graph) */
-        const auto b1_eager = ops::tier1_eligible_launch_cuts(1u, false, true, true, true, true, true, true);
-        CHECK(b1_eager.f1a == 78u && b1_eager.f1b == 80u && b1_eager.f2_f3 == 120u &&
-              b1_eager.f4 == 80u && b1_eager.f5 == 40u && b1_eager.f6 == 1u);
-        CHECK(b1_eager.kernel_cuts() == 399u && b1_eager.dfly_d2d_copies == 3u &&
-              b1_eager.total_cuts() == 402u);
-
-        /* b=1 with HIP graph decode capture active (F4 skipped on graph path) */
-        const auto b1_graph = ops::tier1_eligible_launch_cuts(1u, false, true, true, true, true, true, false);
-        CHECK(b1_graph.f4 == 0u && b1_graph.kernel_cuts() == 319u && b1_graph.total_cuts() == 322u);
-
-        /* b=7 multi-seq (7x1 decode, U2 shards, eager non-graph) */
-        const auto b7_multi_u2 = ops::tier1_eligible_launch_cuts(7u, true, true, true, true, true, true, true);
-        CHECK(b7_multi_u2.f1a == 78u && b7_multi_u2.f1b == 80u && b7_multi_u2.f2_f3 == 120u &&
-              b7_multi_u2.f4 == 32u && b7_multi_u2.f5 == 80u && b7_multi_u2.f6 == 1u);
-        CHECK(b7_multi_u2.kernel_cuts() == 391u && b7_multi_u2.dfly_d2d_copies == 3u &&
-              b7_multi_u2.total_cuts() == 394u);
-
-        /* b=7 multi-seq on raw shards (F5 saves 40 instead of 80 because raw already fused route+sched) */
-        const auto b7_multi_raw = ops::tier1_eligible_launch_cuts(7u, true, false, true, true, true, true, true);
-        CHECK(b7_multi_raw.f5 == 40u && b7_multi_raw.kernel_cuts() == 351u &&
-              b7_multi_raw.total_cuts() == 354u);
-
-        /* b=7 single-seq spec verify (1x7, U2 shards, eager non-graph) */
-        const auto b7_spec_u2 = ops::tier1_eligible_launch_cuts(7u, false, true, true, true, true, true, true);
-        CHECK(b7_spec_u2.f4 == 80u && b7_spec_u2.f5 == 80u && b7_spec_u2.kernel_cuts() == 439u &&
-              b7_spec_u2.total_cuts() == 442u);
-
-        /* Negative gates: image rows disable F5; sampled rows disable F6; kv_unpack_reuse=0 limits F4c to 2. */
-        const auto b7_img_sampled = ops::tier1_eligible_launch_cuts(7u, true, true, true, false, false, true, true, true);
-        CHECK(b7_img_sampled.f4 == 2u && b7_img_sampled.f5 == 0u && b7_img_sampled.f6 == 0u);
-    }
 }
 
 static void test_health_and_abort() {
@@ -7148,7 +7075,6 @@ int main(int argc, char **argv) {
     test_spec_math();
     test_suffix_confidence();
     test_mtp_ring_wrap();
-    test_moe_buckets();
     test_one_hot();
     test_spec_greedy_flags();
     test_spec_verify_plan();

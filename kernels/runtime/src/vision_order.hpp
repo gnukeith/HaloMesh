@@ -81,8 +81,5 @@ inline bool parse_flag_01(const char *name, uint32_t &out) {
 
 namespace ops {
 void vision_attention_dpp_v2(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens);
-void vision_attention_dpp_v2_slice(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens,
-                                   uint32_t head_off, uint32_t head_count,
-                                   uint32_t q_tile_off, uint32_t q_tile_count);
 } // namespace ops
 } // namespace hmrt

@@ -659,17 +659,6 @@ __global__ void k_hc_mean(const uint16_t *h, uint16_t *out, uint32_t out_off, ui
         o[d] = bf16(v * 0.25f);
     }
 }
-__global__ void k_swiglu(const uint16_t *gate, const uint16_t *up, const float *route,
-                         uint32_t inter, uint16_t *out) {
-    uint32_t r = blockIdx.x;
-    for (uint32_t j = threadIdx.x; j < inter; j += blockDim.x) {
-        float g = fminf(expand(gate[size_t(r) * inter + j]), 10.f);
-        float u = fmaxf(-10.f, fminf(10.f, expand(up[size_t(r) * inter + j])));
-        float v = (g / (1.f + expf(-g))) * u;
-        if (route) v *= route[r];
-        out[size_t(r) * inter + j] = bf16(v);
-    }
-}
 __global__ void k_mul_cast(const float *x, float scale, uint16_t *y, size_t n) {
     size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) y[i] = bf16(x[i] * scale);
@@ -2654,16 +2643,6 @@ template <unsigned Threads>
 __global__ __launch_bounds__(Threads)
 void k_vision_attn_dpp_v2(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens,
                           uint32_t head_off, uint32_t q_tile_off, unsigned *err) {
-#if defined(HM_VISION_DPP_PAIRED) && HM_VISION_DPP_PAIRED
-#ifdef __FAST_MATH__
-#error "Paired vision attention requires strict FP32 arithmetic"
-#endif
-#pragma clang fp contract(off)
-    // Qualification builds only. Keep the existing DPP opt-in and small grid.
-    constexpr bool paired = Threads == 256u;
-#else
-    constexpr bool paired = false;
-#endif
     constexpr unsigned kHalfWaves = Threads / 16u;
     constexpr unsigned kQPerHalf = 8u;
     constexpr unsigned kBr = kHalfWaves * kQPerHalf;
@@ -2729,35 +2708,6 @@ void k_vision_attn_dpp_v2(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens,
                 asm("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2]" : "=v"(dot) : "v"(dot));
                 dots[qi] = dot;
             }
-            if constexpr (paired) {
-                // After the DPP tree every lane has the same eight scores.
-                // Pair i and i+8 within each half-wave. They track the same
-                // peak for query i and evaluate alpha and p in one exp issue.
-                float selected = dots[0];
-#pragma unroll
-                for (unsigned i = 1; i < kQPerHalf; ++i)
-                    if (qslot == i) selected = dots[i];
-                float score = selected * 0.125f;
-                float peak = fmaxf(m[0], score);
-                float arg = (half_lane < 8u ? m[0] : score) - peak;
-                m[0] = peak;
-                unsigned factors = bits(expf(arg));
-                auto permute = [&](unsigned sel) {
-                    return real(__builtin_amdgcn_permlane16(0u, factors, sel, sel, false, true));
-                };
-                // Selectors use one nibble per destination. Both halves
-                // maintain the strict denominator in ascending key order.
-                l[0] = l[0] * permute(0x76543210u) + permute(0xfedcba98u);
-#pragma unroll
-                for (unsigned qi = 0; qi < kQPerHalf; ++qi) {
-                    float alpha = permute(0x11111111u * qi);
-                    float p = permute(0x11111111u * (qi + 8u));
-#pragma unroll
-                    for (int d = 0; d < 4; ++d)
-                        acc[qi][d] = acc[qi][d] * alpha + p * vv[d];
-                }
-                continue;
-            }
             vision_order::SoftmaxStep st[kQPerHalf];
 #pragma unroll
             for (unsigned qi = 0; qi < kQPerHalf; ++qi) st[qi] = vision_order::prepare(m[qi], dots[qi]);
@@ -2784,16 +2734,6 @@ void k_vision_attn_dpp_v2(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens,
             }
         }
         hm::sync_lds();
-    }
-    if constexpr (paired) {
-        // Broadcast before the query tail mask so every source lane is live.
-        unsigned sums = bits(l[0]), peaks = bits(m[0]);
-#pragma unroll
-        for (unsigned qi = 0; qi < kQPerHalf; ++qi) {
-            unsigned sel = 0x11111111u * qi;
-            l[qi] = real(__builtin_amdgcn_permlane16(0u, sums, sel, sel, false, true));
-            m[qi] = real(__builtin_amdgcn_permlane16(0u, peaks, sel, sel, false, true));
-        }
     }
 #pragma unroll
     for (unsigned qi = 0; qi < kQPerHalf; ++qi) {
@@ -2942,19 +2882,6 @@ __global__ void k_vision_grid(const uint16_t *x, uint16_t *out, uint32_t n_h, ui
                 dst[c * ratio * ratio + dy * ratio + dx] = v;
             }
     }
-}
-__global__ void k_rms_f32(const float *x, const uint16_t *w, uint16_t *y, uint32_t width,
-                          float eps) {
-    __shared__ float sh[8];
-    uint32_t r = blockIdx.x;
-    const float *xr = x + size_t(r) * width;
-    uint16_t *yr = y + size_t(r) * width;
-    float ss = 0.f;
-    for (uint32_t d = threadIdx.x; d < width; d += blockDim.x) ss += xr[d] * xr[d];
-    ss = block_sum(ss, sh);
-    float inv = rsqrtf(ss / float(width) + eps);
-    for (uint32_t d = threadIdx.x; d < width; d += blockDim.x)
-        yr[d] = bf16(xr[d] * inv * expand(w[d]));
 }
 __global__ void k_add_bias_b(const uint16_t *x, const uint16_t *bias, uint16_t *y, uint32_t cols) {
     uint32_t r = blockIdx.x;
@@ -3926,10 +3853,6 @@ void hc_mean(const uint16_t *h, uint32_t rows, uint16_t *out, uint32_t out_off,
              uint32_t out_stride) {
     if (rows) k_hc_mean<<<rows, 256, 0, g_stream>>>(h, out, out_off, out_stride);
 }
-void swiglu_bf16(const uint16_t *gate, const uint16_t *up, const float *route, uint32_t rows,
-                 uint32_t inter, uint16_t *out) {
-    if (rows) k_swiglu<<<rows, 256, 0, g_stream>>>(gate, up, route, inter, out);
-}
 void mul_cast_bf16(const float *x, float scale, uint16_t *y, size_t n) {
     size_t b = (n + 255) / 256;
     if (b) k_mul_cast<<<unsigned(b), 256, 0, g_stream>>>(x, scale, y, n);
@@ -4345,22 +4268,19 @@ void vision_attention(const uint16_t *qkv, uint16_t *out, unsigned n, VisionAtte
     else
         k_vision_attn_wmma<<<dim3((n+63)/64,16),128,0,g_stream>>>(qkv,out,n,g_err);
 }
-void vision_attention_dpp_v2_slice(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens,
-                                   uint32_t head_off, uint32_t head_count,
-                                   uint32_t q_tile_off, uint32_t q_tile_count) {
-    if (!n_tokens || !head_count || !q_tile_count) return;
-    if (vision_order::use_large_tile(n_tokens))
-        k_vision_attn_dpp_v2<256u><<<dim3(q_tile_count, head_count), 256, 0, g_stream>>>(
-            qkv, out, n_tokens, head_off, q_tile_off, g_err);
-    else
-        k_vision_attn_dpp_v2<128u><<<dim3(q_tile_count, head_count), 128, 0, g_stream>>>(
-            qkv, out, n_tokens, head_off, q_tile_off, g_err);
-}
 void vision_attention_dpp_v2(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens) {
     if (!n_tokens) return;
-    unsigned br = vision_order::use_large_tile(n_tokens) ? vision_order::kDppV2TileLarge
-                                                         : vision_order::kDppV2TileSmall;
-    vision_attention_dpp_v2_slice(qkv, out, n_tokens, 0u, 16u, 0u, (n_tokens + br - 1u) / br);
+    if (vision_order::use_large_tile(n_tokens)) {
+        uint32_t tiles = (n_tokens + vision_order::kDppV2TileLarge - 1u) /
+                         vision_order::kDppV2TileLarge;
+        k_vision_attn_dpp_v2<256u><<<dim3(tiles, 16u), 256, 0, g_stream>>>(
+            qkv, out, n_tokens, 0u, 0u, g_err);
+    } else {
+        uint32_t tiles = (n_tokens + vision_order::kDppV2TileSmall - 1u) /
+                         vision_order::kDppV2TileSmall;
+        k_vision_attn_dpp_v2<128u><<<dim3(tiles, 16u), 128, 0, g_stream>>>(
+            qkv, out, n_tokens, 0u, 0u, g_err);
+    }
 }
 void vision_silu_mul(const uint16_t *w1out, uint16_t *y, uint32_t rows, uint32_t inter) {
     if (rows) k_vision_silu<<<rows, 256, 0, g_stream>>>(w1out, y, inter);
@@ -4373,10 +4293,6 @@ void vision_aligner_grid(const uint16_t *x, uint16_t *out, uint32_t n_h, uint32_
                          uint32_t dim, uint32_t ratio) {
     uint32_t nllm = ((n_h + ratio - 1) / ratio) * ((n_w + ratio - 1) / ratio);
     if (nllm) k_vision_grid<<<nllm, 256, 0, g_stream>>>(x, out, n_h, n_w, dim, ratio);
-}
-void rms_norm_f32_bf16(const float *x, const uint16_t *w, uint16_t *y, uint32_t rows,
-                       uint32_t width, float eps) {
-    if (rows) k_rms_f32<<<rows, 256, 0, g_stream>>>(x, w, y, width, eps);
 }
 void add_bias_bf16(const uint16_t *x, const uint16_t *bias, uint16_t *y, uint32_t rows,
                    uint32_t cols) {

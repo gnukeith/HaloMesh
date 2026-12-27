@@ -302,7 +302,6 @@ void flat_extents(uint64_t total, uint64_t out[3]);
 uint16_t f32_to_bf16(float x);
 float bf16_to_f32(uint16_t b);
 float yarn_frequency(int layer, int pair);
-void rope_freq_batch(int layer, uint32_t pos, float *cos_out, float *sin_out);
 float sqrtsoftplus(float x);
 void route_topk_ref(const float *logits, const float *bias, int experts, int topk,
                     uint32_t *ids, float *weights);
@@ -1251,16 +1250,6 @@ uint8_t storage_unpack(uint32_t storage, const uint8_t *src, uint64_t stored, ui
 void blake3_digest(const uint8_t *data, size_t n, uint8_t out[32]);
 
 /* Pure host helpers (unit-tested). */
-struct MoeBucket {
-    std::vector<uint32_t> job_rows;   /* token row per (expert, slot), ascending expert */
-    std::vector<float> job_routes;    /* route weight parallel to job_rows */
-    std::vector<uint32_t> offsets;    /* experts + 1 prefix counts */
-};
-void moe_bucket_fill(const uint32_t *ids, const float *routes, uint32_t rows, uint32_t topk,
-                     uint32_t experts, uint32_t *offsets, uint32_t *cursor,
-                     uint32_t *job_rows, float *job_routes);
-MoeBucket moe_bucket_experts(const uint32_t *ids, const float *routes, uint32_t rows,
-                             uint32_t topk, uint32_t experts);
 bool spec_greedy(const SampleParams &sp);
 inline bool spec_unfiltered(const SampleParams &sp) {
     return sp.temperature > 0.f && sp.top_k == 0u && !(sp.top_p > 0.f && sp.top_p < 1.f);
@@ -1790,8 +1779,6 @@ void rope_apply(uint16_t *x, const uint32_t *positions, uint32_t rows, uint32_t 
                 uint32_t last_dims, int layer, int inverse);
 void hc_mean(const uint16_t *h, uint32_t rows, uint16_t *out, uint32_t out_off,
              uint32_t out_stride);
-void swiglu_bf16(const uint16_t *gate, const uint16_t *up, const float *route, uint32_t rows,
-                 uint32_t inter, uint16_t *out);
 void mul_cast_bf16(const float *x, float scale, uint16_t *y, size_t n);
 void scale_round_bf16_to_f32(const uint16_t *x, float scale, float *y, size_t n);
 void bias_cast_bf16(const float *x, const uint16_t *bias, uint16_t *y, uint32_t rows,
@@ -1894,57 +1881,6 @@ inline bool can_fuse_multi_kv_window(const AttentionBatch &batch, unsigned cr, b
     }
     return true;
 }
-struct Tier1LaunchCuts {
-    uint32_t f1a = 0;
-    uint32_t f1b = 0;
-    uint32_t f2_f3 = 0;
-    uint32_t f4 = 0;
-    uint32_t f5 = 0;
-    uint32_t f6 = 0;
-    uint32_t dfly_d2d_copies = 0;
-    constexpr uint32_t kernel_cuts() const { return f1a + f1b + f2_f3 + f4 + f5 + f6; }
-    constexpr uint32_t total_cuts() const { return kernel_cuts() + dfly_d2d_copies; }
-};
-inline Tier1LaunchCuts tier1_eligible_launch_cuts(
-    uint32_t rows, bool multi_seq, bool u2_shards, bool pair_qkv, bool kv_unpack_reuse,
-    bool all_greedy, bool has_dfly = true, bool eager_non_graph = true,
-    bool has_image_rows = false, bool replicated_dense = true) {
-    Tier1LaunchCuts c{};
-    if (!rows) return c;
-    // F1a: 40 attn + 38 non-Engram ffn transitions (skips L0->L1 and L13->L14).
-    for (int layer = 0; layer < kLayers; ++layer) {
-        c.f1a += 1u;
-        if (!is_engram_layer(layer + 1)) c.f1a += 1u;
-    }
-    // F1b: replicated 24-row HC projection + Sinkhorn for n <= 8.
-    if (replicated_dense && rows <= 8u) c.f1b = uint32_t(kLayers) * 2u;
-    // F2+F3: paired Q-norm + KV-norm + RoPE + FP8 window quant (or KV-only when unpaired).
-    const bool paired = pair_qkv && rows <= 16u && replicated_dense;
-    c.f2_f3 = uint32_t(kLayers) * (paired ? 3u : 2u);
-    if (has_dfly) c.dfly_d2d_copies = 3u;
-    // F4: eager non-graph KV prep / direct build / multi-seq window fusion.
-    if (eager_non_graph) {
-        if (!multi_seq && rows == 1u) {
-            c.f4 = uint32_t(kLayers) * 2u;
-        } else if (!multi_seq && rows > 1u && rows <= kAttnBatchRows) {
-            c.f4 = uint32_t(kLayers) * 2u;
-        } else if (multi_seq && rows > 1u) {
-            for (int layer = 0; layer < kLayers; ++layer) {
-                const bool cr0 = compress_ratio(layer) == 0;
-                const bool reuse = kv_unpack_reuse && layer > 2 && !is_index_source(layer);
-                if (cr0 || reuse) c.f4 += 1u;
-            }
-        }
-    }
-    // F5: MoE route + schedule/quant on text-only decode (M=1..8).
-    if (!has_image_rows) {
-        if (rows == 1u) c.f5 = uint32_t(kLayers);
-        else if (rows >= 2u && rows <= 8u) c.f5 = uint32_t(kLayers) * (u2_shards ? 2u : 1u);
-    }
-    // F6: fused head GEMV + local argmax for all-greedy M <= 16.
-    if (all_greedy && rows <= 16u) c.f6 = 1u;
-    return c;
-}
 void attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
                               const uint8_t *pages, const uint32_t *table, uint32_t page_count,
                               uint32_t source, const int32_t *topk_pos, uint16_t *kv_out,
@@ -2017,8 +1953,6 @@ void vision_silu_mul(const uint16_t *w1out, uint16_t *y, uint32_t rows, uint32_t
 void vision_gelu_bf16(const float *x, uint16_t *y, size_t n);
 void vision_aligner_grid(const uint16_t *x, uint16_t *out, uint32_t n_h, uint32_t n_w,
                          uint32_t dim, uint32_t ratio);
-void rms_norm_f32_bf16(const float *x, const uint16_t *w, uint16_t *y, uint32_t rows,
-                       uint32_t width, float eps);
 void add_bias_bf16(const uint16_t *x, const uint16_t *bias, uint16_t *y, uint32_t rows,
                    uint32_t cols);
 void add_bf16(const uint16_t *a, const uint16_t *b, uint16_t *y, size_t n);
