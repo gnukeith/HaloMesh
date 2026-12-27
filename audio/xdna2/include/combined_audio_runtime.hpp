@@ -118,6 +118,9 @@ public:
 
     // Must be set before open; injected API must outlive the binder.
     void set_host_api(XrtHostApi *api);
+    bool set_execution_clock(const ExecutionClock &clock, std::string &err);
+    bool set_pacing_policy(const PacingPolicy &policy, std::string &err);
+    uint64_t pacing_bytes_accounted() const;
 
     // Authenticates SHA256SUMS and resident.json against pinned deployment anchors,
     // hashes every listed package file, verifies the resident ABI/manifest, loads one

@@ -12,6 +12,8 @@ public:
     ~ResidentGraph() override;
     void initialize(XrtHostApi &, const std::string &model_dir, const std::string &package_dir);
     std::unique_ptr<NpuChunk> open(std::string &err) override;
+    bool is_ready() const override;
+    uint32_t active_cols() const override;
 
 private:
     struct Panel {
@@ -36,7 +38,9 @@ private:
     std::string why;
     uint64_t reserved = 0;
     bool failed = false;
+#ifdef HALOMESH_AUDIO_ALLOW_HOST_ROWOPS
     bool host_rowops = false;
+#endif
 
     void check(hm_audio_status_t st);
     void charge(uint64_t bytes);

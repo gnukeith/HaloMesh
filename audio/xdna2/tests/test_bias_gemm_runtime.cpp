@@ -753,7 +753,8 @@ void test_runtime_parity_and_caps() {
     CHECK(f.fake.syncs.size() == 2u);
     CHECK(f.fake.syncs[0].dir == DmaDirection::ToDevice && f.fake.syncs[0].size == layout1.a_bytes());
     CHECK(f.fake.syncs[1].dir == DmaDirection::FromDevice && f.fake.syncs[1].size == layout1.c_bytes());
-    CHECK(f.exec.pacing_bytes_accounted() - paced0 == layout1.a_bytes() + layout1.c_bytes());
+    CHECK(f.exec.pacing_bytes_accounted() - paced0 ==
+          layout1.a_bytes() + layout1.b_bytes() + layout1.c_bytes());
     BiasGemmMemoryReport r1 = f.rt->memory_report();
     CHECK(r1.last_dma_bytes == layout1.a_bytes() + layout1.c_bytes());
     CHECK(r1.dma_bytes_total == r1.last_dma_bytes);

@@ -5,6 +5,7 @@ set(HALOMESH_XDNA2_XRT_ROOT "" CACHE PATH "Optional root containing XRT 2.25.0 d
 set(HALOMESH_XDNA2_AOT_DIR "" CACHE PATH "Optional directory with verified Pure BF16 AOT xclbin/switches")
 option(HALOMESH_XDNA2_STATIC_XRT "Prefer static XRT 2.25.0 archives (libxrt_coreutil.a, libxrt_core.a, libaiebu.a)" ON)
 option(HALOMESH_XDNA2_RESIDENT_DEV_CANDIDATE "Build opt-in resident-graph development candidate plugin (never production default)" OFF)
+option(HALOMESH_AUDIO_ALLOW_HOST_ROWOPS "Dev/test only: compile HALOMESH_AUDIO_HOST_ROWOPS=1 host rowops path (forbidden in Release builds)" OFF)
 
 # Probe host XRT 2.25.0 dev headers and libraries (never downloads or installs anything).
 find_path(HALOMESH_XDNA2_XRT_INCLUDE_DIR
@@ -122,6 +123,15 @@ target_include_directories(halomesh_audio_xdna2_core
         "${CMAKE_CURRENT_SOURCE_DIR}/../src"
 )
 target_compile_options(halomesh_audio_xdna2_core PRIVATE ${XDNA2_FLAGS})
+if(HALOMESH_AUDIO_ALLOW_HOST_ROWOPS)
+    string(TOUPPER "${CMAKE_BUILD_TYPE}" _hm_audio_bt)
+    if(NOT _hm_audio_bt STREQUAL "DEBUG")
+        message(FATAL_ERROR
+            "HALOMESH_AUDIO_ALLOW_HOST_ROWOPS=ON requires CMAKE_BUILD_TYPE=Debug; "
+            "forbidden in production Release builds (got '${CMAKE_BUILD_TYPE}')")
+    endif()
+    target_compile_definitions(halomesh_audio_xdna2_core PRIVATE HALOMESH_AUDIO_ALLOW_HOST_ROWOPS=1)
+endif()
 
 set(XDNA2_XRT_LIBS)
 if(HALOMESH_XDNA2_HAS_XRT)

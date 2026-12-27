@@ -21,6 +21,8 @@ public:
 struct NpuGraph {
     virtual ~NpuGraph() = default;
     virtual std::unique_ptr<NpuChunk> open(std::string &err) = 0;
+    virtual bool is_ready() const { return false; }
+    virtual uint32_t active_cols() const { return 0; }
 };
 
 struct SessionState {

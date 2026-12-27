@@ -959,6 +959,35 @@ void CombinedAudioBinder::set_host_api(XrtHostApi *api) {
     impl_->api = api;
 }
 
+bool CombinedAudioBinder::set_execution_clock(const ExecutionClock &clock, std::string &err) {
+    if (!impl_ || impl_->open) {
+        err = "combined binder clock must be set before open";
+        return false;
+    }
+    if (!validate_execution_clock(clock, err)) return false;
+    impl_->clock = (clock.now_ns && clock.sleep_ns) ? clock : default_execution_clock();
+    err.clear();
+    return true;
+}
+
+bool CombinedAudioBinder::set_pacing_policy(const PacingPolicy &policy, std::string &err) {
+    if (!impl_ || impl_->open) {
+        err = "combined binder pacing policy must be set before open";
+        return false;
+    }
+    if (!validate_operation_limits(impl_->limits, policy, err)) return false;
+    impl_->pacing_policy = policy;
+    impl_->pacer.set_policy(policy);
+    err.clear();
+    return true;
+}
+
+uint64_t CombinedAudioBinder::pacing_bytes_accounted() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->dispatch_mu);
+    return impl_->pacer.total_bytes_accounted();
+}
+
 hm_audio_status_t CombinedAudioBinder::open_resident_package(const std::string &package_dir,
                                                              std::string &err) {
     if (!impl_) {
@@ -1454,6 +1483,8 @@ hm_audio_status_t CombinedAudioBinder::dispatch(uint32_t program_id, uint64_t bo
             DmaTransfer{bo2, DmaDirection::FromDevice, 0, prog.c_bytes},
         };
         req.kind = OperationKind::BiasGemm;
+        // Charge resident weight panel reads alongside per-call A/C host DMA.
+        req.explicit_bytes = prog.b_bytes;
         req.host_dma_bytes = prog.a_bytes + prog.c_bytes;
     } else {
         if (!impl_->verify_bo(bo0, 3, KernelBoFlag::HostOnly, sizeof(rowops::Input), err) ||
@@ -1467,9 +1498,9 @@ hm_audio_status_t CombinedAudioBinder::dispatch(uint32_t program_id, uint64_t bo
             DmaTransfer{bo2, DmaDirection::FromDevice, 0, sizeof(rowops::Output)},
         };
         req.kind = OperationKind::RowOps;
+        req.explicit_bytes = 0;
         req.host_dma_bytes = sizeof(rowops::Input) + sizeof(rowops::Aux) + sizeof(rowops::Output);
     }
-    req.explicit_bytes = 0;
     OperationBudget budget;
     const uint64_t now = impl_->clock.now_ns ? impl_->clock.now_ns(impl_->clock.user) : 0;
     if (!plan_operation_budget(req, impl_->limits, impl_->pacing_policy, impl_->pacer, now,

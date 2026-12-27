@@ -118,6 +118,8 @@ public:
     std::unique_ptr<NpuChunk> open(std::string &err) override {
         return inner_ ? inner_->open(err) : std::unique_ptr<NpuChunk>{};
     }
+    bool is_ready() const override { return inner_ && inner_->is_ready(); }
+    uint32_t active_cols() const override { return inner_ ? inner_->active_cols() : 0u; }
 
 private:
     std::unique_ptr<XrtHostApi> host_;
@@ -203,6 +205,15 @@ hm_audio_status_t resident_dev_load_impl(const char *model_dir, const char *pack
             return HM_AUDIO_ERR_BACKEND;
         }
         ctx->graph = std::make_unique<ResidentOwnedGraph>(std::move(host), std::move(inner));
+#ifndef HALOMESH_XDNA2_RESIDENT_DEV_TEST_HOOK
+        const hm_audio_status_t dev_st = ctx->device.open(
+            std::getenv("HALOMESH_AUDIO_DEVICE"), default_linux_syscall_ops(), e);
+        if (dev_st != HM_AUDIO_OK) {
+            ctx->graph.reset();
+            set_err(err, err_len, e);
+            return dev_st;
+        }
+#endif
         guard.armed = false; // ResidentOwnedGraph releases the exclusive flag on teardown
         *ctx_out = ctx.release();
         clear_err(err, err_len);
@@ -333,11 +344,13 @@ void xdna2_unload(void *raw_ctx) {
     delete ctx;
 }
 
-hm_audio_status_t xdna2_transcribe_features(void *raw_ctx, const float *log_mel, int frames,
+hm_audio_status_t transcribe_features_impl(void *raw_ctx, const float *log_mel, int frames,
                                             const uint8_t *frame_mask, int num_mels,
                                             const char *language, int transcript_mode,
-                                            char *out_text, size_t out_text_cap, char *err,
+                                            char *out_text, size_t out_text_cap,
+                                            uint32_t *out_verify_passes, char *err,
                                             size_t err_len) {
+    if (out_verify_passes) *out_verify_passes = 0;
     try {
         if (out_text && out_text_cap) out_text[0] = 0;
         if (!raw_ctx || !log_mel || !frame_mask || !out_text || out_text_cap == 0) {
@@ -400,10 +413,13 @@ hm_audio_status_t xdna2_transcribe_features(void *raw_ctx, const float *log_mel,
         std::vector<uint32_t> tokens, proposed;
         tokens.reserve(s.max_decoder_tokens);
         CtcVerifyResult result;
+        uint32_t verify_passes = 0;
         while (s.chunk) {
             s.ctc_spec.propose_draft(s.draft, ctx->tokenizer, proposed);
             const size_t remaining = s.max_decoder_tokens - tokens.size();
             if (proposed.size() >= remaining) proposed.resize(remaining - 1);
+            ++verify_passes;
+            if (out_verify_passes) *out_verify_passes = verify_passes;
             st = decode_step(*ctx, s, proposed, result, e);
             if (st != HM_AUDIO_OK) {
                 set_err(err, err_len, e);
@@ -434,6 +450,16 @@ hm_audio_status_t xdna2_transcribe_features(void *raw_ctx, const float *log_mel,
     }
 }
 
+hm_audio_status_t xdna2_transcribe_features(void *raw_ctx, const float *log_mel, int frames,
+                                            const uint8_t *frame_mask, int num_mels,
+                                            const char *language, int transcript_mode,
+                                            char *out_text, size_t out_text_cap, char *err,
+                                            size_t err_len) {
+    return transcribe_features_impl(raw_ctx, log_mel, frames, frame_mask, num_mels, language,
+                                    transcript_mode, out_text, out_text_cap, nullptr, err,
+                                    err_len);
+}
+
 hm_audio_status_t xdna2_query_caps(void *raw_ctx, uint64_t *caps, uint32_t *max_batch,
                                    uint32_t *max_verify_k, uint64_t *sram_bytes, char *err,
                                    size_t err_len) {
@@ -453,14 +479,21 @@ hm_audio_status_t xdna2_query_caps(void *raw_ctx, uint64_t *caps, uint32_t *max_
     try {
         auto &ctx = *static_cast<PluginContext *>(raw_ctx);
         std::lock_guard<std::mutex> lock(ctx.mu);
-        const bool ready = ctx.open_chunk && ctx.executor.weights_resident() &&
-                           ctx.executor.is_ready() && !ctx.executor.faulted();
+        const bool legacy_ready = ctx.open_chunk && ctx.executor.weights_resident() &&
+                                  ctx.executor.is_ready() && !ctx.executor.faulted() &&
+                                  ctx.device.is_open();
+        const uint32_t resident_cols = ctx.graph ? ctx.graph->active_cols() : 0u;
+        const bool resident_ready = ctx.graph && ctx.graph->is_ready() &&
+                                    resident_cols > 0u && resident_cols <= 8u &&
+                                    ctx.device.is_open() && !ctx.executor.faulted();
+        const bool ready = legacy_ready || resident_ready;
+        const uint32_t cols = resident_ready ? resident_cols : ctx.device.active_cols();
         *caps = HM_AUDIO_CAP_V2;
         if (ready) *caps |= HM_AUDIO_CAP_NATIVE_BF16 | HM_AUDIO_CAP_POWER_PACING |
                              HM_AUDIO_CAP_CTC_SPEC_K8 | HM_AUDIO_CAP_SESSIONS;
         *max_batch = ready ? 1u : 0u;
         *max_verify_k = ready ? kMaxVerifyK : 0u;
-        *sram_bytes = ready ? ctx.device.active_cols() * (kMemTileTotalBytes / 8u) : 0;
+        *sram_bytes = ready ? uint64_t(cols) * (kMemTileTotalBytes / 8u) : 0;
     } catch (...) {
         set_err(err, err_len, "cannot query live XDNA2 capabilities");
         return HM_AUDIO_ERR_BACKEND;
@@ -1179,13 +1212,27 @@ hm_audio_status_t shared_context_transcribe_impl(
             return HM_AUDIO_ERR_BACKEND;
         }
     }
-    const uint64_t job_bytes = estimate_chunk_bf16_bytes(sel, kMaxVerifyK, true, 1u);
-    const uint64_t now = s->clock.now_ns ? s->clock.now_ns(s->clock.user) : 0;
-    const uint64_t delay = s->pacer.consume_bytes(job_bytes, now);
+    // Pre-charge the 1-pass minimum before starting work, then reconcile any
+    // additional verify passes so short clips are not over-paced by kMaxVerifyK=8
+    // and longer clips are not under-paced.
+    const uint64_t min_job_bytes = estimate_chunk_bf16_bytes(sel, 1u, true, 1u);
+    uint64_t now = s->clock.now_ns ? s->clock.now_ns(s->clock.user) : 0;
+    uint64_t delay = s->pacer.consume_bytes(min_job_bytes, now);
     if (delay != 0 && s->clock.sleep_ns) (void)s->clock.sleep_ns(delay, s->clock.user);
-    const hm_audio_status_t st =
-        xdna2_transcribe_features(s->ctx, log_mel, frames, frame_mask, num_mels, language,
-                                  transcript_mode, out_text, out_text_cap, err, err_len);
+    uint32_t verify_passes = 0;
+    const hm_audio_status_t st = transcribe_features_impl(
+        s->ctx, log_mel, frames, frame_mask, num_mels, language, transcript_mode, out_text,
+        out_text_cap, &verify_passes, err, err_len);
+    if (verify_passes > 1u) {
+        const uint64_t actual_bytes = estimate_chunk_bf16_bytes(sel, verify_passes, true, 1u);
+        const uint64_t extra_bytes =
+            actual_bytes > min_job_bytes ? actual_bytes - min_job_bytes : 0u;
+        if (extra_bytes != 0u) {
+            now = s->clock.now_ns ? s->clock.now_ns(s->clock.user) : 0;
+            delay = s->pacer.consume_bytes(extra_bytes, now);
+            if (delay != 0 && s->clock.sleep_ns) (void)s->clock.sleep_ns(delay, s->clock.user);
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(s->mu);
         const auto cit = s->callers.find(caller->caller_token);
