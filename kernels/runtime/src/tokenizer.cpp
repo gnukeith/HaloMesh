@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cstdio>
 #include <fstream>
@@ -166,6 +167,9 @@ struct Tok {
     int u2b[0x300];
     uint32_t max_added_len = 0;
     std::array<std::vector<uint32_t>, 256> added_by_first;
+    std::array<std::string, 256> byte_syms;
+    std::array<uint32_t, 256> byte_vocab{};
+    uint32_t max_rank = 0;
     bool add_bos = false;
 };
 
@@ -356,61 +360,345 @@ static void initialize_byte_map(Tok &t) {
     }
 }
 
-static void bpe_piece(const Tok &t, const std::vector<uint8_t> &bytes, std::vector<uint32_t> &out) {
-    std::vector<std::string> syms;
-    syms.reserve(bytes.size());
-    for (uint8_t b : bytes) {
-        std::string s;
-        put_utf8(s, t.b2u[b]);
-        syms.push_back(std::move(s));
+static constexpr uint32_t kBpeNoRank = UINT32_MAX;
+static constexpr uint32_t kBpeDeadSym = UINT32_MAX;
+static constexpr uint32_t kBpeUnknownVocab = UINT32_MAX;
+static constexpr int32_t kBpeNoNode = -1;
+
+/* Bitset of active pair ranks with constant-time minimum lookup. */
+class RankSet {
+    std::vector<std::vector<uint64_t>> levels_;
+
+public:
+    void init(uint32_t max_rank) {
+        levels_.clear();
+        size_t words = (size_t(max_rank) + 64) / 64;
+        levels_.emplace_back(words, 0);
+        while (levels_.back().size() > 1) {
+            size_t next = (levels_.back().size() + 63) / 64;
+            levels_.emplace_back(next, 0);
+        }
     }
-    while (syms.size() > 1) {
-        uint32_t best_rank = UINT32_MAX;
-        size_t best_pos = 0;
-        for (size_t i = 0; i + 1 < syms.size(); ++i) {
-            std::string key = syms[i];
-            key.push_back('\0');
-            key += syms[i + 1];
-            auto it = t.ranks.find(key);
-            if (it != t.ranks.end() && it->second < best_rank) {
-                best_rank = it->second;
-                best_pos = i;
-            }
+    bool empty() const { return levels_.back()[0] == 0; }
+    void add(uint32_t rank) {
+        size_t word = size_t(rank) >> 6;
+        uint64_t mask = uint64_t(1) << (rank & 63);
+        uint64_t &low = levels_[0][word];
+        if (low & mask) return;
+        bool was_zero = low == 0;
+        low |= mask;
+        size_t lower = word;
+        for (size_t lvl = 1; was_zero && lvl < levels_.size(); ++lvl) {
+            size_t upper_word = lower >> 6;
+            uint64_t upper_mask = uint64_t(1) << (lower & 63);
+            uint64_t &word_ref = levels_[lvl][upper_word];
+            was_zero = word_ref == 0;
+            word_ref |= upper_mask;
+            lower = upper_word;
         }
-        if (best_rank == UINT32_MAX) break;
-        std::string key = syms[best_pos];
-        key.push_back('\0');
-        key += syms[best_pos + 1];
-        std::string merged = syms[best_pos] + syms[best_pos + 1];
-        std::vector<std::string> next;
-        next.reserve(syms.size());
-        for (size_t i = 0; i < syms.size();) {
-            if (i + 1 < syms.size()) {
-                std::string k2 = syms[i];
-                k2.push_back('\0');
-                k2 += syms[i + 1];
-                if (k2 == key) {
-                    next.push_back(merged);
-                    i += 2;
-                    continue;
-                }
-            }
-            next.push_back(syms[i]);
-            ++i;
-        }
-        syms.swap(next);
     }
-    for (const auto &s : syms) {
-        auto it = t.vocab.find(s);
-        if (it == t.vocab.end()) {
-            out.push_back(kPadId);
-            continue;
+    void remove(uint32_t rank) {
+        size_t word = size_t(rank) >> 6;
+        uint64_t mask = uint64_t(1) << (rank & 63);
+        uint64_t &low = levels_[0][word];
+        if (!(low & mask)) return;
+        low &= ~mask;
+        bool became_zero = low == 0;
+        size_t lower = word;
+        for (size_t lvl = 1; became_zero && lvl < levels_.size(); ++lvl) {
+            size_t upper_word = lower >> 6;
+            uint64_t upper_mask = uint64_t(1) << (lower & 63);
+            uint64_t &word_ref = levels_[lvl][upper_word];
+            word_ref &= ~upper_mask;
+            became_zero = word_ref == 0;
+            lower = upper_word;
         }
-        out.push_back(it->second);
+    }
+    uint32_t min() const {
+        size_t word = size_t(std::countr_zero(levels_.back()[0]));
+        for (size_t lvl = levels_.size() - 1; lvl-- > 0;) {
+            word = word * 64 + size_t(std::countr_zero(levels_[lvl][word]));
+        }
+        return uint32_t(word);
+    }
+};
+
+struct BpeNode {
+    int32_t prev = kBpeNoNode;
+    int32_t next = kBpeNoNode;
+    int32_t bprev = kBpeNoNode;
+    int32_t bnext = kBpeNoNode;
+    uint32_t sym = kBpeDeadSym;
+    uint32_t edge_rank = kBpeNoRank;
+    uint32_t egen = 0;
+};
+
+struct BpeOcc {
+    uint32_t node;
+    uint32_t gen;
+};
+
+struct BpePairEntry {
+    uint64_t key = 0;
+    uint32_t rank = kBpeNoRank;
+    uint32_t epoch = 0;
+};
+
+struct BpeWorkspace {
+    static constexpr uint32_t kCacheBits = 9;
+    static constexpr size_t kCacheSize = size_t(1) << kCacheBits;
+    static constexpr uint32_t kBucketBlockBits = 12;
+    static constexpr size_t kBucketBlockSize = size_t(1) << kBucketBlockBits;
+    static constexpr uint32_t kPersistentEpoch = UINT32_MAX;
+    static constexpr size_t kSmallPieceLimit = 64;
+
+    std::vector<BpeNode> nodes;
+    std::array<uint32_t, kSmallPieceLimit> small_a{};
+    std::array<uint32_t, kSmallPieceLimit> small_b{};
+    std::vector<std::string> merged_syms;
+    std::vector<uint32_t> merged_vocab;
+    std::vector<std::vector<int32_t>> bucket_heads;
+    std::vector<BpeOcc> occ;
+    std::array<BpePairEntry, kCacheSize> pair_cache{};
+    RankSet ranks;
+    std::string keybuf;
+    uint32_t epoch = 0;
+    uint32_t live = 0;
+    bool large_ready = false;
+
+    void prepare_large(uint32_t max_rank) {
+        if (large_ready) return;
+        ranks.init(max_rank);
+        bucket_heads.resize(size_t(max_rank >> kBucketBlockBits) + 1);
+        large_ready = true;
+    }
+    const std::string &sym(const Tok &t, uint32_t id) const {
+        return id < 256 ? t.byte_syms[id] : merged_syms[id - 256];
+    }
+    int32_t bucket_head(uint32_t rank) const {
+        const auto &block = bucket_heads[rank >> kBucketBlockBits];
+        return block.empty() ? kBpeNoNode : block[rank & (kBucketBlockSize - 1)];
+    }
+    int32_t &bucket_head_ref(uint32_t rank) {
+        auto &block = bucket_heads[rank >> kBucketBlockBits];
+        if (block.empty()) block.assign(kBucketBlockSize, kBpeNoNode);
+        return block[rank & (kBucketBlockSize - 1)];
+    }
+};
+
+static uint32_t pair_rank_ids(const Tok &t, BpeWorkspace &ws, uint32_t left, uint32_t right) {
+    uint64_t key = (uint64_t(left) << 32) | right;
+    size_t slot = size_t((key * 0x9E3779B97F4A7C15ull) >> (64 - BpeWorkspace::kCacheBits));
+    BpePairEntry &entry = ws.pair_cache[slot];
+    bool fresh = entry.epoch == ws.epoch || entry.epoch == BpeWorkspace::kPersistentEpoch;
+    if (fresh && entry.key == key) return entry.rank;
+    const std::string &left_str = ws.sym(t, left);
+    const std::string &right_str = ws.sym(t, right);
+    ws.keybuf.clear();
+    ws.keybuf.append(left_str);
+    ws.keybuf.push_back('\0');
+    ws.keybuf.append(right_str);
+    auto it = t.ranks.find(ws.keybuf);
+    uint32_t rank = it == t.ranks.end() ? kBpeNoRank : it->second;
+    entry.key = key;
+    entry.rank = rank;
+    entry.epoch = (left < 256 && right < 256) ? BpeWorkspace::kPersistentEpoch : ws.epoch;
+    return rank;
+}
+
+static uint32_t pair_rank(const Tok &t, BpeWorkspace &ws, uint32_t l, uint32_t r) {
+    return pair_rank_ids(t, ws, ws.nodes[l].sym, ws.nodes[r].sym);
+}
+
+static void edge_remove(BpeWorkspace &ws, uint32_t l) {
+    BpeNode &node = ws.nodes[l];
+    uint32_t rank = node.edge_rank;
+    if (rank != kBpeNoRank) {
+        int32_t bp = node.bprev;
+        int32_t bn = node.bnext;
+        if (bp != kBpeNoNode) ws.nodes[bp].bnext = bn;
+        else ws.bucket_head_ref(rank) = bn;
+        if (bn != kBpeNoNode) ws.nodes[bn].bprev = bp;
+        if (ws.bucket_head(rank) == kBpeNoNode) ws.ranks.remove(rank);
+        node.edge_rank = kBpeNoRank;
+    }
+    node.bprev = kBpeNoNode;
+    node.bnext = kBpeNoNode;
+    ++node.egen;
+}
+
+static void edge_add(const Tok &t, BpeWorkspace &ws, uint32_t l, uint32_t r) {
+    uint32_t rank = pair_rank(t, ws, l, r);
+    BpeNode &node = ws.nodes[l];
+    node.edge_rank = rank;
+    if (rank != kBpeNoRank) {
+        int32_t &head = ws.bucket_head_ref(rank);
+        bool was_empty = head == kBpeNoNode;
+        node.bprev = kBpeNoNode;
+        node.bnext = head;
+        if (head != kBpeNoNode) ws.nodes[head].bprev = int32_t(l);
+        head = int32_t(l);
+        if (was_empty) ws.ranks.add(rank);
     }
 }
 
-static void encode_segment(const Tok &t, const std::string &seg, std::vector<uint32_t> &out) {
+static uint32_t make_merged_symbol(const Tok &t, BpeWorkspace &ws, uint32_t left, uint32_t right) {
+    std::string merged = ws.sym(t, left);
+    merged.append(ws.sym(t, right));
+    uint32_t id = 256 + uint32_t(ws.merged_syms.size());
+    ws.merged_syms.push_back(std::move(merged));
+    ws.merged_vocab.push_back(kBpeUnknownVocab);
+    return id;
+}
+
+static uint32_t symbol_vocab_id(const Tok &t, BpeWorkspace &ws, uint32_t sym) {
+    if (sym < 256) return t.byte_vocab[sym];
+    uint32_t pool = sym - 256;
+    uint32_t id = ws.merged_vocab[pool];
+    if (id == kBpeUnknownVocab) {
+        auto it = t.vocab.find(ws.merged_syms[pool]);
+        id = it == t.vocab.end() ? kPadId : it->second;
+        ws.merged_vocab[pool] = id;
+    }
+    return id;
+}
+
+static void merge_nodes(const Tok &t, BpeWorkspace &ws, uint32_t l, uint32_t merged_sym) {
+    BpeNode &left = ws.nodes[l];
+    uint32_t r = uint32_t(left.next);
+    BpeNode &right = ws.nodes[r];
+    int32_t p = left.prev;
+    int32_t q = right.next;
+    edge_remove(ws, l);
+    edge_remove(ws, r);
+    if (p != kBpeNoNode) edge_remove(ws, uint32_t(p));
+    left.sym = merged_sym;
+    left.next = q;
+    if (q != kBpeNoNode) ws.nodes[q].prev = int32_t(l);
+    right.prev = kBpeNoNode;
+    right.next = kBpeNoNode;
+    right.bprev = kBpeNoNode;
+    right.bnext = kBpeNoNode;
+    right.edge_rank = kBpeNoRank;
+    right.sym = kBpeDeadSym;
+    ++right.egen;
+    --ws.live;
+    if (p != kBpeNoNode) edge_add(t, ws, uint32_t(p), l);
+    if (q != kBpeNoNode) edge_add(t, ws, l, uint32_t(q));
+}
+
+static void bpe_piece(const Tok &t, const std::vector<uint8_t> &bytes, std::vector<uint32_t> &out,
+                      BpeWorkspace &ws) {
+    if (bytes.empty()) return;
+    if (bytes.size() == 1) {
+        out.push_back(t.byte_vocab[bytes[0]]);
+        return;
+    }
+    if (t.ranks.empty()) {
+        for (uint8_t b : bytes) out.push_back(t.byte_vocab[b]);
+        return;
+    }
+    ++ws.epoch;
+    if (ws.epoch == 0) {
+        for (auto &entry : ws.pair_cache) entry.epoch = 0;
+        ws.epoch = 1;
+    }
+    ws.merged_syms.clear();
+    ws.merged_vocab.clear();
+    size_t n = bytes.size();
+    if (n <= BpeWorkspace::kSmallPieceLimit) {
+        for (size_t i = 0; i < n; ++i) ws.small_a[i] = bytes[i];
+        uint32_t *cur = ws.small_a.data();
+        uint32_t *next = ws.small_b.data();
+        size_t count = n;
+        while (count > 1) {
+            uint32_t best = kBpeNoRank;
+            size_t best_pos = 0;
+            for (size_t i = 0; i + 1 < count; ++i) {
+                uint32_t rank = pair_rank_ids(t, ws, cur[i], cur[i + 1]);
+                if (rank < best) {
+                    best = rank;
+                    best_pos = i;
+                }
+            }
+            if (best == kBpeNoRank) break;
+            uint32_t merged = make_merged_symbol(t, ws, cur[best_pos], cur[best_pos + 1]);
+            size_t out_count = 0;
+            for (size_t i = 0; i < count;) {
+                if (i + 1 < count && pair_rank_ids(t, ws, cur[i], cur[i + 1]) == best) {
+                    next[out_count++] = merged;
+                    i += 2;
+                } else {
+                    next[out_count++] = cur[i++];
+                }
+            }
+            std::swap(cur, next);
+            count = out_count;
+        }
+        for (size_t i = 0; i < count; ++i) out.push_back(symbol_vocab_id(t, ws, cur[i]));
+        return;
+    }
+    ws.prepare_large(t.max_rank);
+    if (ws.nodes.size() < n) ws.nodes.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        BpeNode &node = ws.nodes[i];
+        node.prev = i ? int32_t(i - 1) : kBpeNoNode;
+        node.next = i + 1 < n ? int32_t(i + 1) : kBpeNoNode;
+        node.bprev = kBpeNoNode;
+        node.bnext = kBpeNoNode;
+        node.sym = bytes[i];
+        node.edge_rank = kBpeNoRank;
+        node.egen = 0;
+    }
+    ws.live = uint32_t(n);
+    for (size_t i = 0; i + 1 < n; ++i) edge_add(t, ws, uint32_t(i), uint32_t(i + 1));
+    while (!ws.ranks.empty()) {
+        uint32_t winner = ws.ranks.min();
+        int32_t head = ws.bucket_head(winner);
+        uint32_t first = uint32_t(head);
+        BpeNode &first_node = ws.nodes[first];
+        uint32_t first_right = uint32_t(first_node.next);
+        uint32_t left_sym = first_node.sym;
+        uint32_t right_sym = ws.nodes[first_right].sym;
+        bool same_symbol = left_sym == right_sym || ws.sym(t, left_sym) == ws.sym(t, right_sym);
+        uint32_t merged_sym = make_merged_symbol(t, ws, left_sym, right_sym);
+        ws.occ.clear();
+        for (int32_t x = head; x != kBpeNoNode; x = ws.nodes[x].bnext)
+            ws.occ.push_back({uint32_t(x), ws.nodes[x].egen});
+        if (same_symbol && ws.occ.size() * 4 >= ws.live) {
+            uint32_t cur = 0;
+            while (cur != uint32_t(kBpeNoNode)) {
+                if (ws.nodes[cur].edge_rank == winner) {
+                    merge_nodes(t, ws, cur, merged_sym);
+                    int32_t next = ws.nodes[cur].next;
+                    cur = next == kBpeNoNode ? uint32_t(kBpeNoNode) : uint32_t(next);
+                } else {
+                    int32_t next = ws.nodes[cur].next;
+                    cur = next == kBpeNoNode ? uint32_t(kBpeNoNode) : uint32_t(next);
+                }
+            }
+        } else {
+            if (same_symbol)
+                std::sort(ws.occ.begin(), ws.occ.end(),
+                          [](const BpeOcc &a, const BpeOcc &b) { return a.node < b.node; });
+            for (const BpeOcc &item : ws.occ) {
+                BpeNode &node = ws.nodes[item.node];
+                if (node.sym == kBpeDeadSym || node.egen != item.gen ||
+                    node.edge_rank != winner)
+                    continue;
+                merge_nodes(t, ws, item.node, merged_sym);
+            }
+        }
+    }
+    for (uint32_t cur = 0; cur != uint32_t(kBpeNoNode);) {
+        out.push_back(symbol_vocab_id(t, ws, ws.nodes[cur].sym));
+        int32_t next = ws.nodes[cur].next;
+        cur = next == kBpeNoNode ? uint32_t(kBpeNoNode) : uint32_t(next);
+    }
+}
+
+static void encode_segment(const Tok &t, const std::string &seg, std::vector<uint32_t> &out,
+                           BpeWorkspace &ws) {
     std::vector<size_t> offs;
     auto cps = utf8_cps(seg, &offs);
     auto run = [&](const std::vector<uint32_t> &in, int step) {
@@ -431,7 +719,7 @@ static void encode_segment(const Tok &t, const std::string &seg, std::vector<uin
                 size_t a = step1[q] + step2[p] + step3[z];
                 size_t b = step1[q] + step2[p] + step3[z + 1];
                 std::vector<uint8_t> bytes(seg.begin() + offs[a], seg.begin() + offs[b]);
-                bpe_piece(t, bytes, out);
+                bpe_piece(t, bytes, out, ws);
             }
         }
     }
@@ -466,6 +754,11 @@ hm_engine_status_t tokenizer_load(Engine &e, const char *path) {
         tok->vocab.emplace(kv.first, id);
         tok->id_to_token[id] = kv.first;
     }
+    for (int b = 0; b < 256; ++b) {
+        put_utf8(tok->byte_syms[b], tok->b2u[b]);
+        auto it = tok->vocab.find(tok->byte_syms[b]);
+        tok->byte_vocab[b] = it == tok->vocab.end() ? kPadId : it->second;
+    }
     for (size_t i = 0; i < merges->a.size(); ++i) {
         const std::string &m = merges->a[i].s;
         size_t sp = m.find(' ');
@@ -473,7 +766,8 @@ hm_engine_status_t tokenizer_load(Engine &e, const char *path) {
         std::string key = m.substr(0, sp);
         key.push_back('\0');
         key += m.substr(sp + 1);
-        tok->ranks.emplace(std::move(key), uint32_t(i));
+        if (tok->ranks.emplace(std::move(key), uint32_t(i)).second)
+            tok->max_rank = std::max(tok->max_rank, uint32_t(i));
     }
     if (added && added->t == J::ARR) {
         for (const auto &a : added->a) {
@@ -546,27 +840,36 @@ std::string tokenizer_decode(const Tok &t, uint32_t token_id, bool *special) {
 }
 
 static void encode_text(const Tok &t, const std::string &text, std::vector<uint32_t> &out) {
+    std::unique_ptr<BpeWorkspace> bpe;
     size_t i = 0, seg_start = 0;
     while (i < text.size()) {
         unsigned char c = (unsigned char)text[i];
         const AddedTok *match = nullptr;
+        size_t remaining = text.size() - i;
         for (uint32_t idx : t.added_by_first[c]) {
             const AddedTok &a = t.added[idx];
-            if (text.size() - i >= a.content.size() &&
-                text.compare(i, a.content.size(), a.content) == 0) {
+            if (remaining < a.content.size()) continue;
+            if (a.content.size() > 1 && text[i + 1] != a.content[1]) continue;
+            if (text.compare(i, a.content.size(), a.content) == 0) {
                 match = &a;
                 break;
             }
         }
         if (match) {
-            if (i > seg_start) encode_segment(t, text.substr(seg_start, i - seg_start), out);
+            if (i > seg_start) {
+                if (!bpe) bpe = std::make_unique<BpeWorkspace>();
+                encode_segment(t, text.substr(seg_start, i - seg_start), out, *bpe);
+            }
             out.push_back(match->id);
             i += match->content.size();
             seg_start = i;
         } else
             ++i;
     }
-    if (seg_start < text.size()) encode_segment(t, text.substr(seg_start), out);
+    if (seg_start < text.size()) {
+        if (!bpe) bpe = std::make_unique<BpeWorkspace>();
+        encode_segment(t, text.substr(seg_start), out, *bpe);
+    }
 }
 
 hm_engine_status_t tokenizer_encode(Engine &e, const hm_tokenize_req_t &req, hm_tokenize_out_t *out) {
