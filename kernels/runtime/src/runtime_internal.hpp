@@ -1092,12 +1092,14 @@ struct EngramPrefetch {
     };
     using Gather = decltype(&hm_engram_gather_8col_progressive_flat);
     hm_engine_status_t start(Engine &e, Gather gather = hm_engram_gather_8col_progressive_flat,
-                             std::span<uint8_t> test_landing = {});
+                             std::span<uint8_t> test_landing = {}, bool snapshot_io = false);
     Job &next();
     void post(uint32_t rows);
     void stop();
+    bool running() const { return worker.joinable(); }
     void read_consumer_stats(uint64_t (&checks)[2], uint64_t (&stalls)[2],
                              uint64_t (&wait_ns)[2]) const;
+    void read_io_stats(EngramIoCounters (&out)[2]) const;
     ~EngramPrefetch() { stop(); }
 private:
     std::thread worker;
@@ -1105,6 +1107,8 @@ private:
     uint32_t cancel = 0;
     Job jobs[2];
     uint32_t current = 0;
+    mutable std::mutex stats_mu;
+    EngramIoCounters io_snapshot[2]{};
     // One producer (the serialized step), one reader. Zero means idle.
     std::atomic<uint32_t> request{0};
 };
@@ -1145,7 +1149,7 @@ struct DecodeGraph {
 // geometry M in [1, kFfnGraphMaxRows] and layer/buffer state (zero attention,
 // zero 512-key KV padding, zero cooperative kernels, safe across 0..1M context).
 inline constexpr uint32_t kFfnGraphMaxRows = 16u;
-inline constexpr size_t kFfnGraphMaxEntries = 512u;
+inline constexpr size_t kFfnGraphMaxEntries = 4096u;
 
 struct FfnGraphKey {
     uint16_t layer = 0;
@@ -1184,10 +1188,10 @@ struct FfnGraphCache {
     size_t max_entries = kFfnGraphMaxEntries;
 
     ~FfnGraphCache();
-    void reset();
+    void reset(void *stream = nullptr);
     Entry *find(const FfnGraphKey &key);
-    Entry &allocate_slot(const FfnGraphKey &key);
-    void erase(const FfnGraphKey &key);
+    Entry &allocate_slot(const FfnGraphKey &key, void *stream = nullptr);
+    void erase(const FfnGraphKey &key, void *stream = nullptr);
     bool is_warmed(uint32_t rows) const {
         return rows >= 1u && rows <= kFfnGraphMaxRows &&
                (warmed_rows_mask & (1u << (rows - 1u))) != 0u;
@@ -1930,12 +1934,15 @@ hm_engine_status_t exchange_residual_sums(Engine &e, const float *local_sums, ui
 hm_engine_status_t readback_pick(Engine &e, uint32_t *chosen);
 hm_engine_status_t save_predecessor(Engine &e, SeqState &seq, uint32_t first, uint32_t count,
                                     bool copy_tail = true);
-// Guarantees Token-0 / verified token emission runs before post-emit
-// predecessor saving, MTP seeding, prefix capture, and deferred offer creation.
-template<class EmitFn, class PostFn>
-inline hm_engine_status_t run_emit_then_bookkeep(EmitFn &&emit, PostFn &&post) {
-    hm_engine_status_t st = emit();
-    if (st != HM_ENGINE_OK) return st;
+// Guarantees Token-0 / verified token emission runs before bookkeeping, while
+// always running rollback cleanup for any runs already emitted if a later run fails.
+template<class EmitFn, class RollbackFn, class PostFn>
+inline hm_engine_status_t run_emit_then_bookkeep(EmitFn &&emit, RollbackFn &&rollback,
+                                                 PostFn &&post) {
+    const hm_engine_status_t emit_st = emit();
+    const hm_engine_status_t rb_st = rollback(emit_st);
+    if (emit_st != HM_ENGINE_OK) return emit_st;
+    if (rb_st != HM_ENGINE_OK) return rb_st;
     return post();
 }
 hm_engine_status_t greedy_verify_picks(Engine &e, const StepPlan &plan, uint32_t remaining,
@@ -2304,7 +2311,8 @@ void dspark_confidence_step(const float *base_dot, const uint16_t *markov_embed,
                             const TensorRef &w, const uint32_t *full_idx, uint32_t rows,
                             float *out);
 void count_unique_experts(const uint32_t *ids, uint32_t total_slots, uint32_t experts,
-                          uint32_t layer_idx, uint32_t *out);
+                          uint32_t layer_idx, uint32_t *out, uint32_t chunk_flags = 3u,
+                          uint32_t lane_idx = 0u);
 void image_merge(uint16_t *emb, const uint8_t *kinds, const uint32_t *embed_rows,
                  uint32_t rows, const uint16_t *img_start, const uint16_t *img_end,
                  const uint16_t *img_newline, const uint16_t *img_embeds);

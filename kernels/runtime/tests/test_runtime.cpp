@@ -4513,6 +4513,28 @@ static void test_engram_planner_and_stats() {
         CHECK(diag.consumer_checks[1] == 1 && diag.consumer_stalls[1] == 1 &&
               diag.consumer_wait_ns[1] > 0);
 
+        // Verify live prefetch worker thread publishes race-free mutex-guarded IO snapshots.
+        std::vector<uint8_t> fake_landing(kEngramLandingBytes, 0);
+        auto wrapped_gather = +[](hm_engram_reader_t *r, const hm_engram_tier0_t *t0,
+                                  hm_engram_cache_t *t1, const uint64_t *ids, uint32_t nrows,
+                                  uint32_t chunk, uint8_t *dst, uint64_t tmo, uint32_t *ready_out,
+                                  hm_engram_chunk_callback_t cb, void *ctx, const uint32_t *cancel_flag) {
+            return hm_engram_gather_8col_progressive_flat(
+                r, t0, t1, ids, nrows, chunk, dst, tmo, ready_out, cb, ctx, cancel_flag);
+        };
+        CHECK(e.prefetch.start(e, wrapped_gather, fake_landing, true) == HM_ENGINE_OK);
+        CHECK(e.prefetch.running());
+        auto &wjob = e.prefetch.next();
+        for (int li = 0; li < 2; ++li)
+            for (unsigned j = 0; j < 8; ++j) wjob.ids[li][j] = j;
+        e.prefetch.post(1);
+        CHECK(wjob.wait(0, 1) && wjob.wait(1, 1));
+        auto live_diag = engram_diagnostics(e);
+        CHECK(live_diag.io[0].hit_rows == 16 && live_diag.io[0].miss_rows == 8);
+        CHECK(live_diag.io[1].miss_rows == 8 && live_diag.io[1].submitted_blocks == 1);
+        e.prefetch.stop();
+        CHECK(!e.prefetch.running());
+
         for (int li = 0; li < 2; ++li) {
             hm_engram_cache_destroy(e.eng_tier1[li]);
             hm_engram_reader_close(e.eng_reader[li]);
@@ -4874,6 +4896,25 @@ static void test_ffn_graph_cache() {
     L.moe_topk = kTopK;
     CHECK(!can_use_ffn_graph(e, L, 0, 1, 1, 1, false)); // default OFF
     e.ffn_graph = true;
+    // HALOMESH_HIP_GRAPHS=0 must disable FFN graph capture/replay even when HALOMESH_FFN_GRAPH=1.
+    e.hip_graphs = false;
+    CHECK(!can_use_ffn_graph(e, L, 0, 1, 1, 1, false));
+    {
+        const char *old_g = std::getenv("HALOMESH_HIP_GRAPHS");
+        const char *old_f = std::getenv("HALOMESH_FFN_GRAPH");
+        const std::optional<std::string> sg = old_g ? std::optional<std::string>(old_g) : std::nullopt;
+        const std::optional<std::string> sf = old_f ? std::optional<std::string>(old_f) : std::nullopt;
+        Engine e_env;
+        CHECK(setenv("HALOMESH_HIP_GRAPHS", "0", 1) == 0 &&
+              setenv("HALOMESH_FFN_GRAPH", "1", 1) == 0 && runtime_options(e_env));
+        CHECK(!e_env.hip_graphs && e_env.ffn_graph);
+        CHECK(!can_use_ffn_graph(e_env, L, 0, 1, 1, 1, false));
+        if (sg) CHECK(setenv("HALOMESH_HIP_GRAPHS", sg->c_str(), 1) == 0);
+        else CHECK(unsetenv("HALOMESH_HIP_GRAPHS") == 0);
+        if (sf) CHECK(setenv("HALOMESH_FFN_GRAPH", sf->c_str(), 1) == 0);
+        else CHECK(unsetenv("HALOMESH_FFN_GRAPH") == 0);
+    }
+    e.hip_graphs = true;
     for (uint32_t m = 1; m <= kFfnGraphMaxRows; ++m)
         CHECK(can_use_ffn_graph(e, L, 0, m, m, m, false));
     CHECK(!can_use_ffn_graph(e, L, 0, 0, 0, 0, false));
@@ -4921,6 +4962,28 @@ static void test_ffn_graph_cache() {
     CHECK(cache.find(k0) != nullptr && cache.find(k_tx) != nullptr && cache.find(k_alt) != nullptr);
     cache.reset();
     CHECK(cache.entries.empty() && cache.index.empty() && !cache.is_warmed(6));
+
+    // 3b. Default capacity >= 4096 covers >= 2048 distinct (layer, rows, slot) keys with 0 evictions.
+    {
+        static_assert(kFfnGraphMaxEntries >= 4096u);
+        FfnGraphCache large;
+        CHECK(large.max_entries >= 4096u);
+        std::vector<FfnGraphKey> keys;
+        keys.reserve(2048);
+        for (uint16_t layer = 0; layer < 40u && keys.size() < 2048u; ++layer) {
+            for (uint32_t slot = 0; slot < 8u && keys.size() < 2048u; ++slot) {
+                for (uint32_t rows = 1u; rows <= 7u && keys.size() < 2048u; ++rows) {
+                    auto k = make_ffn_graph_key(e, layer, rows, slot, false, true, &dummy_a);
+                    auto &en = large.allocate_slot(k);
+                    en.populated = true;
+                    keys.push_back(k);
+                }
+            }
+        }
+        CHECK(keys.size() == 2048u && large.entries.size() == 2048u && large.evictions == 0u);
+        for (const auto &k : keys) CHECK(large.find(k) != nullptr);
+        CHECK(large.hits == 2048u);
+    }
 
     // 4. Opt-in GPU capture + replay check on real HIP stream.
     if (!gpu_tests()) return;
@@ -6987,20 +7050,46 @@ static void test_late_seeds() {
             CHECK(dpeer.spec_drafts[j] == 500u + j && dpeer.rows[j + 1u].token_id == 500u + j);
     }
 
-    // Post-Token-0 ordering helper: emit fires strictly before save_predecessor/bookkeeping,
-    // and bookkeeping is skipped if emission returns an error.
+    // Post-Token-0 ordering helper: emit fires strictly before rollback and post-emit
+    // bookkeeping; if a later run fails emit after run 0 emitted, rollback STILL runs
+    // for run 0 while post-emit drafting/capture is skipped and the original error propagates.
     {
         std::vector<int> order;
         auto st = run_emit_then_bookkeep(
             [&]() { order.push_back(1); return HM_ENGINE_OK; },
-            [&]() { order.push_back(2); return HM_ENGINE_OK; });
-        CHECK(st == HM_ENGINE_OK && order.size() == 2u && order[0] == 1 && order[1] == 2);
+            [&](hm_engine_status_t) { order.push_back(2); return HM_ENGINE_OK; },
+            [&]() { order.push_back(3); return HM_ENGINE_OK; });
+        CHECK(st == HM_ENGINE_OK && order == (std::vector<int>{1, 2, 3}));
 
+        // Multi-run partial-emit failure: run 0 commits and emits, run 1 fails emit.
+        bool committed[2] = {false, false};
+        bool rolled_back[2] = {false, false};
+        bool post_ran = false;
         order.clear();
         auto err_st = run_emit_then_bookkeep(
-            [&]() { order.push_back(1); return HM_ENGINE_E_HIP; },
-            [&]() { order.push_back(2); return HM_ENGINE_OK; });
-        CHECK(err_st == HM_ENGINE_E_HIP && order.size() == 1u && order[0] == 1);
+            [&]() -> hm_engine_status_t {
+                order.push_back(10); // run 0 emits
+                committed[0] = true;
+                order.push_back(11); // run 1 fails before committing
+                return HM_ENGINE_E_PROTOCOL;
+            },
+            [&](hm_engine_status_t emit_st) -> hm_engine_status_t {
+                CHECK(emit_st == HM_ENGINE_E_PROTOCOL);
+                for (int ri = 0; ri < 2; ++ri) {
+                    if (!committed[ri]) continue;
+                    rolled_back[ri] = true;
+                    order.push_back(20 + ri);
+                }
+                return HM_ENGINE_OK;
+            },
+            [&]() -> hm_engine_status_t {
+                post_ran = true;
+                order.push_back(30);
+                return HM_ENGINE_OK;
+            });
+        CHECK(err_st == HM_ENGINE_E_PROTOCOL);
+        CHECK(rolled_back[0] && !rolled_back[1] && !post_ran);
+        CHECK(order == (std::vector<int>{10, 11, 20}));
     }
 }
 

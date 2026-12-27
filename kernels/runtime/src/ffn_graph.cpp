@@ -1,12 +1,29 @@
 #include "runtime_internal.hpp"
+#include <hip/hip_runtime.h>
 #include <algorithm>
 #include <limits>
 
 namespace hmrt {
 
+static void destroy_entry_graph(DecodeGraph &g, void *stream) {
+    // Synchronize the owning stream before destroying an instantiated graph
+    // exec on cold-path LRU eviction or failed capture cleanup so in-flight
+    // replays cannot reference freed graph state.
+    if (g.exec && stream) (void)hipStreamSynchronize(static_cast<hipStream_t>(stream));
+    g.reset();
+}
+
 FfnGraphCache::~FfnGraphCache() { reset(); }
 
-void FfnGraphCache::reset() {
+void FfnGraphCache::reset(void *stream) {
+    if (stream) {
+        for (const auto &e : entries) {
+            if (e.graph.exec) {
+                (void)hipStreamSynchronize(static_cast<hipStream_t>(stream));
+                break;
+            }
+        }
+    }
     for (auto &e : entries) e.graph.reset();
     entries.clear();
     index.clear();
@@ -24,12 +41,12 @@ FfnGraphCache::Entry *FfnGraphCache::find(const FfnGraphKey &key) {
     return &entry;
 }
 
-FfnGraphCache::Entry &FfnGraphCache::allocate_slot(const FfnGraphKey &key) {
+FfnGraphCache::Entry &FfnGraphCache::allocate_slot(const FfnGraphKey &key, void *stream) {
     ++misses;
     auto it = index.find(key);
     if (it != index.end()) {
         auto &entry = entries[it->second];
-        entry.graph.reset();
+        destroy_entry_graph(entry.graph, stream);
         entry.populated = false;
         entry.last_used = ++clock;
         return entry;
@@ -50,17 +67,17 @@ FfnGraphCache::Entry &FfnGraphCache::allocate_slot(const FfnGraphKey &key) {
         }
     }
     index.erase(entries[victim].key);
-    entries[victim].graph.reset();
+    destroy_entry_graph(entries[victim].graph, stream);
     entries[victim] = Entry{key, {}, ++clock, false};
     index.emplace(key, victim);
     ++evictions;
     return entries[victim];
 }
 
-void FfnGraphCache::erase(const FfnGraphKey &key) {
+void FfnGraphCache::erase(const FfnGraphKey &key, void *stream) {
     auto it = index.find(key);
     if (it == index.end()) return;
-    entries[it->second].graph.reset();
+    destroy_entry_graph(entries[it->second].graph, stream);
     entries[it->second].populated = false;
     index.erase(it);
 }
@@ -68,7 +85,7 @@ void FfnGraphCache::erase(const FfnGraphKey &key) {
 bool can_use_ffn_graph(const Engine &e, const ModelWeights::LayerW &L, uint32_t base,
                        uint32_t rows, uint32_t batch_count, uint32_t slice_original,
                        bool has_pipe) {
-    return e.ffn_graph && !has_pipe && !e.plan.n_image_rows &&
+    return e.hip_graphs && e.ffn_graph && !has_pipe && !e.plan.n_image_rows &&
            base == 0u && rows >= 1u && rows <= kFfnGraphMaxRows &&
            rows == batch_count && slice_original == rows &&
            L.hc_ffn_fn.replicated && L.gate_w.replicated &&
