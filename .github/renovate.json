@@ -1,0 +1,140 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:best-practices"
+  ],
+  "timezone": "UTC",
+  "schedule": [
+    "before 06:00 on Monday"
+  ],
+  "automerge": false,
+  "dependencyDashboard": {
+    "enabled": true
+  },
+  "internalChecksFilter": "strict",
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "labels": [
+    "dependencies"
+  ],
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "enabled": true,
+    "addLabels": [
+      "security"
+    ],
+    "minimumReleaseAge": "0 days",
+    "internalChecksFilter": "none"
+  },
+  "lockFileMaintenance": {
+    "enabled": false
+  },
+  "packageRules": [
+    {
+      "description": "Enforce a 5-day release quarantine across all active ecosystems",
+      "matchManagers": [
+        "cargo",
+        "bun",
+        "npm",
+        "github-actions"
+      ],
+      "minimumReleaseAge": "5 days"
+    },
+    {
+      "description": "Exempt non-version update types without release timestamps from minimumReleaseAge",
+      "matchUpdateTypes": [
+        "pin",
+        "pinDigest",
+        "replacement",
+        "bump",
+        "lockFileMaintenance"
+      ],
+      "minimumReleaseAge": null
+    },
+    {
+      "description": "Keep Cargo dev-dependencies idiomatic instead of exact pinning via Cargo.lock",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchDepTypes": [
+        "dev-dependencies"
+      ],
+      "rangeStrategy": "update-lockfile"
+    },
+    {
+      "description": "Group non-major Rust control-plane crate updates (excluding verified core)",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchFileNames": [
+        "control-plane/**",
+        "!control-plane/core/**"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "rust-control-plane-deps",
+      "addLabels": [
+        "rust"
+      ]
+    },
+    {
+      "description": "Keep formally verified control-plane core updates isolated and flagged for Anneal re-verification",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchFileNames": [
+        "control-plane/core/**"
+      ],
+      "groupName": null,
+      "addLabels": [
+        "rust",
+        "verification"
+      ]
+    },
+    {
+      "description": "Group non-major Bun/Svelte updates in tools/dfly-bucket together",
+      "matchManagers": [
+        "bun",
+        "npm"
+      ],
+      "matchFileNames": [
+        "tools/dfly-bucket/**"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "pin",
+        "digest"
+      ],
+      "groupName": "dfly-bucket-deps",
+      "addLabels": [
+        "tools"
+      ]
+    },
+    {
+      "description": "Pin all GitHub Actions to immutable commit SHAs and label CI PRs",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "pinDigests": true,
+      "addLabels": [
+        "ci"
+      ]
+    },
+    {
+      "description": "Group non-major GitHub Actions updates and initial digest pins",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch",
+        "digest",
+        "pinDigest"
+      ],
+      "groupName": "github-actions"
+    }
+  ]
+}
