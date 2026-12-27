@@ -1943,14 +1943,12 @@ enum StepTiming {
     MixedPrefill { tokens: usize },
 }
 
-fn shared_aligned_prefix_tokens(a: &[u32], b: &[u32]) -> usize {
-    let gran = HM_LIVE_PREFIX_GRANULARITY as usize;
-    let limit = a.len().min(b.len()).saturating_sub(1) / gran * gran;
-    let mut matched = 0usize;
-    while matched + gran <= limit && a[matched..matched + gran] == b[matched..matched + gran] {
-        matched += gran;
-    }
-    matched
+fn shares_longer_live_prefix(a: &[u32], b: &[u32], cached: usize) -> bool {
+    let block = HM_LIVE_PREFIX_GRANULARITY as usize;
+    // A resumed session may end mid-block. Match through the next boundary
+    // and leave at least one token in each prompt for prefill.
+    let end = (cached / block * block).saturating_add(block);
+    end < a.len().min(b.len()) && a[..end] == b[..end]
 }
 
 struct EmaState {
@@ -2546,6 +2544,8 @@ impl EngineWorker {
         }
     }
 
+    // Keep both queue scans small when cancelled jobs bypass this check.
+    #[inline(never)]
     fn should_defer_for_live_prefix(&self, active: &[ActiveSeq], job: &Job) -> bool {
         if !self.prefix_cache_enabled
             || (self.ext.attach_prefix.is_none() && self.attach_prefix_ex.is_none())
@@ -2565,8 +2565,11 @@ impl EngineWorker {
                 && seq.job.request.scope_hash == req.scope_hash
                 && seq.job.request.images.is_empty()
                 && seq.input_len >= HM_LIVE_PREFIX_MIN_TOKENS
-                && shared_aligned_prefix_tokens(&seq.job.request.input_tokens, &req.input_tokens)
-                    > seq.prefix_tokens
+                && shares_longer_live_prefix(
+                    &seq.job.request.input_tokens,
+                    &req.input_tokens,
+                    seq.prefix_tokens,
+                )
         })
     }
 
@@ -4806,6 +4809,32 @@ impl Backend for MockBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_prefix_deferral_matches_aligned_shared_length() {
+        let prompt = [7; 385];
+        for len in [0usize, 1, 127, 128, 129, 255, 256, 257, 384, 385] {
+            for common in 0..=len {
+                let mut other = prompt;
+                if common < len {
+                    other[common] = 8;
+                }
+                // Count complete shared blocks, leaving the last token for prefill.
+                let matched = common.min(len.saturating_sub(1)) / 128 * 128;
+                for cached in [0, 1, 127, 128, 129, 255, 256, 257, 383, 384, usize::MAX] {
+                    for (a, b) in [(&prompt[..len], &other[..]), (&other[..], &prompt[..len])] {
+                        assert_eq!(
+                            shares_longer_live_prefix(a, b, cached),
+                            matched > cached,
+                            "lengths=({}, {}), common={common}, cached={cached}",
+                            a.len(),
+                            b.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn latency_budget_clamps_and_defaults_to_abi_safe_values() {
