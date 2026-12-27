@@ -256,11 +256,43 @@ function shardDateName(tsMs: number): string {
   return `${y}-${m}-${day}.jsonl`;
 }
 
+interface LifetimeCategoryTotals {
+  trajectories: number;
+  supervised_tokens: number;
+  prompt_tokens: number;
+}
+
+interface LifetimeSplitTotals {
+  trajectories: number;
+  supervised_tokens: number;
+}
+
+interface LifetimeCache {
+  dataVersion: number;
+  hasTriggers: boolean;
+  agg: {
+    trajectories: number;
+    supervised_tokens: number;
+    prompt_tokens: number;
+    cached_tokens: number;
+    thinking_tokens: number;
+    tool_trace_tokens: number;
+    tool_calls_total: number;
+    long_context_trajectories: number;
+    exact_id_trajectories: number;
+    last_ingest_ms: number | null;
+  };
+  categories: Record<TraceCategory, LifetimeCategoryTotals>;
+  splits: Record<SplitName, LifetimeSplitTotals>;
+}
+
 export class TraceBucketStore {
   readonly bucketDir: string;
   readonly tracesDir: string;
   readonly dbPath: string;
   private readonly db: Database;
+  private readonly readStatsTx: (recentLimit: number) => BucketStats;
+  private lifetime: LifetimeCache | undefined;
 
   constructor(bucketDir: string) {
     this.bucketDir = bucketDir;
@@ -304,6 +336,7 @@ export class TraceBucketStore {
       );
       INSERT OR IGNORE INTO meta(key, value) VALUES ('duplicates_skipped', 0);
     `);
+    this.readStatsTx = this.db.transaction((recentLimit: number) => this.readStats(recentLimit));
   }
 
   close(): void {
@@ -324,6 +357,8 @@ export class TraceBucketStore {
     const existing = this.db
       .query<{ id: number }, [string]>("SELECT id FROM traces WHERE dedup_sha256 = ?")
       .get(dedupSha);
+    // A trigger can rewrite or suppress a row, or keep a write even if it raises FAIL.
+    if (this.lifetime?.hasTriggers) this.lifetime = undefined;
     if (existing) {
       this.db.exec("UPDATE meta SET value = value + 1 WHERE key = 'duplicates_skipped'");
       return {
@@ -350,7 +385,7 @@ export class TraceBucketStore {
       mode: 0o600,
     });
 
-    this.db
+    const { changes } = this.db
       .query(
         `INSERT INTO traces (
           request_id, dedup_sha256, ts_ms, model, user_id, category, split,
@@ -385,6 +420,35 @@ export class TraceBucketStore {
         shardName,
       );
 
+    const lifetime = this.lifetime;
+    if (lifetime && changes === 1) {
+      // Externally written rows can seed subtotals that JS addition cannot round exactly.
+      if (!this.hasSafeCounters(lifetime)) {
+        this.lifetime = undefined;
+      } else {
+        const { agg, categories, splits } = lifetime;
+        const cat = categories[category];
+        const group = splits[split];
+        agg.trajectories++;
+        agg.supervised_tokens += trace.completion_tokens;
+        agg.prompt_tokens += trace.prompt_tokens;
+        agg.cached_tokens += trace.cached_tokens;
+        agg.thinking_tokens += trace.reasoning_tokens;
+        agg.tool_calls_total += toolNames.length;
+        if (toolNames.length > 0) agg.tool_trace_tokens += trace.completion_tokens;
+        if (isLongContext) agg.long_context_trajectories++;
+        if (hasExactIds) agg.exact_id_trajectories++;
+        agg.last_ingest_ms = Math.max(agg.last_ingest_ms ?? trace.ts_ms, trace.ts_ms);
+        cat.trajectories++;
+        cat.supervised_tokens += trace.completion_tokens;
+        cat.prompt_tokens += trace.prompt_tokens;
+        group.trajectories++;
+        group.supervised_tokens += trace.completion_tokens;
+        // SQLite sums integers exactly beyond the range of JS addition.
+        if (!this.hasSafeCounters(lifetime)) this.lifetime = undefined;
+      }
+    }
+
     return {
       accepted: true,
       duplicate: false,
@@ -395,24 +459,25 @@ export class TraceBucketStore {
     };
   }
 
-  getStats(recentLimit = 40): BucketStats {
-    const now = Date.now();
+  private hasSafeCounters(lifetime: LifetimeCache): boolean {
+    const { agg, categories, splits } = lifetime;
+    return (
+      Object.values(agg).every((v) => v === null || Number.isSafeInteger(v)) &&
+      Object.values(categories).every(
+        (c) =>
+          Number.isSafeInteger(c.trajectories) &&
+          Number.isSafeInteger(c.supervised_tokens) &&
+          Number.isSafeInteger(c.prompt_tokens),
+      ) &&
+      Object.values(splits).every(
+        (s) => Number.isSafeInteger(s.trajectories) && Number.isSafeInteger(s.supervised_tokens),
+      )
+    );
+  }
+
+  private loadLifetime(dataVersion: number): LifetimeCache {
     const agg = this.db
-      .query<
-        {
-          trajectories: number;
-          supervised_tokens: number;
-          prompt_tokens: number;
-          cached_tokens: number;
-          thinking_tokens: number;
-          tool_trace_tokens: number;
-          tool_calls_total: number;
-          long_context_trajectories: number;
-          exact_id_trajectories: number;
-          last_ingest_ms: number | null;
-        },
-        []
-      >(
+      .query<LifetimeCache["agg"], []>(
         `SELECT
           COUNT(*) AS trajectories,
           COALESCE(SUM(completion_tokens), 0) AS supervised_tokens,
@@ -428,19 +493,76 @@ export class TraceBucketStore {
       )
       .get();
 
+    if (!agg) throw new Error("Missing trace totals");
+    // The category index lacks token counts, so walking it revisits the table for every row.
+    const catRows = this.db
+      .query<LifetimeCategoryTotals & { category: string }, []>(
+        `SELECT category, COUNT(*) AS trajectories,
+          COALESCE(SUM(completion_tokens), 0) AS supervised_tokens,
+          COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens
+         FROM traces NOT INDEXED GROUP BY category`,
+      )
+      .all();
+    const splitRows = this.db
+      .query<LifetimeSplitTotals & { split: string }, []>(
+        `SELECT split, COUNT(*) AS trajectories,
+          COALESCE(SUM(completion_tokens), 0) AS supervised_tokens
+         FROM traces GROUP BY split`,
+      )
+      .all();
+    const getCategory = (category: TraceCategory) =>
+      catRows.find((r) => r.category === category) ?? {
+        trajectories: 0,
+        supervised_tokens: 0,
+        prompt_tokens: 0,
+      };
+    const getSplit = (split: SplitName) => {
+      const row = splitRows.find((r) => r.split === split);
+      return { trajectories: row?.trajectories ?? 0, supervised_tokens: row?.supervised_tokens ?? 0 };
+    };
+    return {
+      dataVersion,
+      hasTriggers: this.db
+        .query("SELECT 1 FROM sqlite_schema WHERE type = 'trigger' LIMIT 1")
+        .get() !== null,
+      agg,
+      categories: {
+        coding: getCategory("coding"),
+        thinking: getCategory("thinking"),
+        tool_call: getCategory("tool_call"),
+        chat: getCategory("chat"),
+      },
+      splits: { train: getSplit("train"), val: getSplit("val"), test: getSplit("test") },
+    };
+  }
+
+  getStats(recentLimit = 40): BucketStats {
+    // Pin the version check and all queries to one SQLite snapshot.
+    return this.readStatsTx(recentLimit);
+  }
+
+  private readStats(recentLimit: number): BucketStats {
+    const now = Date.now();
+    // Only commits by other connections change this connection's data_version.
+    const version = this.db.query<{ data_version: number }, []>("PRAGMA data_version").get();
+    if (!version) throw new Error("Missing SQLite data version");
+    if (this.lifetime?.dataVersion !== version.data_version) {
+      this.lifetime = this.loadLifetime(version.data_version);
+    }
+    const { agg, categories: categoryCounts, splits } = this.lifetime;
     const dupRow = this.db
       .query<{ value: number }, []>("SELECT value FROM meta WHERE key = 'duplicates_skipped'")
       .get();
 
-    const trajectories = agg?.trajectories ?? 0;
-    const supervisedTokens = agg?.supervised_tokens ?? 0;
-    const promptTokens = agg?.prompt_tokens ?? 0;
-    const cachedTokens = agg?.cached_tokens ?? 0;
-    const thinkingTokens = agg?.thinking_tokens ?? 0;
-    const toolTraceTokens = agg?.tool_trace_tokens ?? 0;
+    const trajectories = agg.trajectories;
+    const supervisedTokens = agg.supervised_tokens;
+    const promptTokens = agg.prompt_tokens;
+    const cachedTokens = agg.cached_tokens;
+    const thinkingTokens = agg.thinking_tokens;
+    const toolTraceTokens = agg.tool_trace_tokens;
     const directContentTokens = Math.max(0, supervisedTokens - thinkingTokens);
-    const longContextTrajectories = agg?.long_context_trajectories ?? 0;
-    const exactIdTrajectories = agg?.exact_id_trajectories ?? 0;
+    const longContextTrajectories = agg.long_context_trajectories;
+    const exactIdTrajectories = agg.exact_id_trajectories;
     const longContextShare = trajectories > 0 ? longContextTrajectories / trajectories : 0;
     const exactIdShare = trajectories > 0 ? exactIdTrajectories / trajectories : 0;
 
@@ -452,50 +574,25 @@ export class TraceBucketStore {
     const medianTtft = median(perfRows.map((r) => r.ttft_ms).filter((v) => v > 0));
     const medianTps = median(perfRows.map((r) => r.decode_tok_s).filter((v) => v > 0));
 
-    const catRows = this.db
-      .query<
-        { category: string; trajectories: number; supervised_tokens: number; prompt_tokens: number },
-        []
-      >(
-        `SELECT category, COUNT(*) AS trajectories,
-          COALESCE(SUM(completion_tokens), 0) AS supervised_tokens,
-          COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens
-         FROM traces GROUP BY category`,
-      )
-      .all();
-    const catMap = new Map(catRows.map((r) => [r.category, r]));
     const categories: CategoryQuota[] = (["coding", "thinking", "tool_call", "chat"] as const).map(
       (cat) => {
-        const row = catMap.get(cat);
+        const row = categoryCounts[cat];
         const targetShare = TRACE_TARGETS.categoryShares[cat];
-        const sup = row?.supervised_tokens ?? 0;
+        const sup = row.supervised_tokens;
         const actualShare = supervisedTokens > 0 ? sup / supervisedTokens : 0;
         return {
           category: cat,
           label: CATEGORY_LABELS[cat],
           target_share: targetShare,
           target_tokens: Math.round(TRACE_TARGETS.fullTokens * targetShare),
-          trajectories: row?.trajectories ?? 0,
+          trajectories: row.trajectories,
           supervised_tokens: sup,
-          prompt_tokens: row?.prompt_tokens ?? 0,
+          prompt_tokens: row.prompt_tokens,
           actual_share: actualShare,
           delta_share: actualShare - targetShare,
         };
       },
     );
-
-    const splitRows = this.db
-      .query<{ split: string; trajectories: number; supervised_tokens: number }, []>(
-        `SELECT split, COUNT(*) AS trajectories,
-          COALESCE(SUM(completion_tokens), 0) AS supervised_tokens
-         FROM traces GROUP BY split`,
-      )
-      .all();
-    const splitMap = new Map(splitRows.map((r) => [r.split, r]));
-    const getSplit = (s: SplitName) => ({
-      trajectories: splitMap.get(s)?.trajectories ?? 0,
-      supervised_tokens: splitMap.get(s)?.supervised_tokens ?? 0,
-    });
 
     const cutoff24h = now - 24 * 3_600_000;
     const window24h = this.db
@@ -728,19 +825,19 @@ export class TraceBucketStore {
         thinking_tokens: thinkingTokens,
         tool_trace_tokens: toolTraceTokens,
         direct_content_tokens: directContentTokens,
-        tool_calls_total: agg?.tool_calls_total ?? 0,
+        tool_calls_total: agg.tool_calls_total,
         long_context_trajectories: longContextTrajectories,
         long_context_share: longContextShare,
         exact_id_trajectories: exactIdTrajectories,
         exact_id_share: exactIdShare,
         median_ttft_ms: Math.round(medianTtft),
         median_decode_tok_s: Math.round(medianTps * 100) / 100,
-        last_ingest_ms: agg?.last_ingest_ms ?? null,
+        last_ingest_ms: agg.last_ingest_ms,
       },
       splits: {
-        train: getSplit("train"),
-        val: getSplit("val"),
-        test: getSplit("test"),
+        train: { ...splits.train },
+        val: { ...splits.val },
+        test: { ...splits.test },
       },
       storage: {
         shard_files: shardFiles,
