@@ -15,11 +15,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 static int g_failures = 0;
@@ -148,6 +150,194 @@ std::string make_temp_path(const char *prefix) {
     return std::string();
 }
 
+// Lex identifiers and punctuation from the local sources so the fixture runs
+// offline. The production token map and rolling hash still determine the rows.
+std::vector<uint32_t> code_tokens() {
+    std::vector<uint32_t> ids;
+    for (const char *name : {"rdma_fabric.cpp", "ar_bench.cpp", "reduce3.hpp", "rdma_runtime.hpp"}) {
+        if (ids.size() == 65536) break;
+        std::vector<uint8_t> src;
+        CHECK(read_whole_file(std::string(HM_TRANSPORT_DATA_DIR) + "/../src/" + name, src));
+        for (size_t i = 0; i < src.size() && ids.size() < 65536;) {
+            uint32_t id = src[i++];
+            if (std::isalnum(id) || id == '_') {
+                while (i < src.size() && (std::isalnum(src[i]) || src[i] == '_'))
+                    id = id * 131u + src[i++];
+            } else if (std::isspace(id)) {
+                while (i < src.size() && std::isspace(src[i])) ++i;
+            }
+            ids.push_back(id % HM_ENGRAM_RAW_VOCAB);
+        }
+    }
+    return ids;
+}
+
+void test_rotated_gather(const uint32_t (&cols)[8], const uint64_t (&starts)[8],
+                         hm_engram_tier0_config_t pin) {
+    // Sparse shard at the real column offsets. Pin just the first slot of
+    // the selected range so this test needs no multi-GiB allocation.
+    const auto path = make_temp_path("halomesh_rotation");
+    const int fd = open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(fd >= 0);
+    if (fd < 0) return;
+    for (unsigned j = 0; j < 8; ++j) {
+        uint8_t page[HM_ENGRAM_BLOCK_BYTES]{};
+        make_row_payload(cols[j], page + (starts[j] % HM_ENGRAM_ROWS_PER_BLOCK) *
+                                          HM_ENGRAM_ROW_SLOT_BYTES);
+        const auto offset = starts[j] / HM_ENGRAM_ROWS_PER_BLOCK * sizeof(page);
+        CHECK_EQ_INT(pwrite(fd, page, sizeof(page), offset), sizeof(page));
+    }
+    close(fd);
+    pin.row_count = 1;
+    hm_engram_tier0_t *tier0 = nullptr;
+    hm_engram_reader_t *reader = nullptr;
+    hm_engram_cache_t *cache = nullptr;
+    hm_engram_cache_config_t cfg{};
+    cfg.capacity_rows = 128;
+    CHECK_EQ_INT(hm_engram_tier0_create(&pin, &tier0), HM_TRANSPORT_OK);
+    CHECK_EQ_INT(hm_engram_tier0_load(tier0, path.c_str(), 0), HM_TRANSPORT_OK);
+    CHECK_EQ_INT(hm_engram_reader_open(path.c_str(), 8, &reader), HM_TRANSPORT_OK);
+    CHECK_EQ_INT(hm_engram_cache_create(&cfg, &cache), HM_TRANSPORT_OK);
+    unlink(path.c_str());
+    if (reader && tier0 && cache) {
+        uint8_t out[8 * HM_ENGRAM_ROW_SLOT_BYTES];
+        uint32_t ready = 0;
+        uint64_t proposed[8];
+        std::copy_n(starts, 8, proposed);
+        ++proposed[0];  // Rejected token reads the next, zero-filled slot.
+        auto gather = [&](const uint64_t *rows, hm_engram_chunk_callback_t cb) {
+            std::memset(out, 0xff, sizeof(out));
+            return hm_engram_gather_8col_progressive_flat(
+                reader, tier0, cache, rows, 1, 1, out, 0, &ready, cb, nullptr, nullptr);
+        };
+        CHECK_EQ_INT(gather(proposed, [](uint32_t, void *) { return 1; }),
+                     HM_TRANSPORT_E_CANCELLED);
+        CHECK_EQ_INT(ready, 1);
+        CHECK_EQ_INT(out[0], 0);
+        hm_engram_cache_stats_t stats{};
+        CHECK_EQ_INT(hm_engram_cache_stats(cache, &stats), HM_TRANSPORT_OK);
+        CHECK_EQ_INT(stats.inserts, 0);
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            const auto prior = reader->stats;
+            CHECK_EQ_INT(gather(starts, nullptr), HM_TRANSPORT_OK);
+            CHECK_EQ_INT(ready, 1);
+            for (unsigned j = 0; j < 8; ++j) {
+                uint8_t expected[HM_ENGRAM_ROW_SLOT_BYTES];
+                make_row_payload(cols[j], expected);
+                CHECK(std::memcmp(out + j * sizeof(expected), expected, sizeof(expected)) == 0);
+            }
+            CHECK_EQ_INT(reader->stats.hit_rows - prior.hit_rows, pass ? 8 : 1);
+            CHECK_EQ_INT(reader->stats.miss_rows - prior.miss_rows, pass ? 0 : 7);
+            CHECK_EQ_INT(reader->stats.submitted_blocks - prior.submitted_blocks, pass ? 0 : 7);
+            CHECK((reader->stats.wait_calls > prior.wait_calls) == !pass);
+            CHECK((reader->stats.wait_ns > prior.wait_ns) == !pass);
+        }
+    }
+    hm_engram_reader_close(reader);
+    hm_engram_cache_destroy(cache);
+    hm_engram_tier0_destroy(tier0);
+}
+
+void test_engram_pinning(hm_engram_hash_state_t *state) {
+    auto ids = code_tokens();
+    CHECK_EQ_INT(ids.size(), 65536);
+    std::vector<hm_engram_hash_row_t> hashes(ids.size());
+    CHECK_EQ_INT(hm_engram_hash_state_reset(state), HM_TRANSPORT_OK);
+    for (size_t i = 0; i < ids.size(); ++i)
+        CHECK_EQ_INT(hm_engram_hash_state_push(state, ids[i], 1, &hashes[i]), HM_TRANSPORT_OK);
+
+    constexpr uint64_t gib = 1ull << 30;
+    // Equal-budget fixture with 106 GiB of other allocations plus 2.5 GiB RDMA.
+    constexpr uint64_t available = 122 * gib - 106 * gib - 5 * gib / 2;
+    constexpr uint64_t reserve = 256u << 20;
+    for (unsigned rotation : {0u, 2u}) {
+        size_t before = 0, after = 0;
+        for (unsigned rank = 0; rank < 3; ++rank) {
+            uint32_t cols[8]{};
+            uint64_t starts[8]{}, rows = 0;
+            unsigned n = 0;
+            for (unsigned col = 0; col < 24; ++col) {
+                if ((col % 8 + col / 8 + rotation) % 3 != rank) continue;
+                cols[n] = col;
+                starts[n++] = rows;
+                rows += hm_engram_bucket_prime(0, col);
+            }
+            CHECK_EQ_INT(n, 8);
+            hm_transport::EngramCachePlan plan;
+            auto configure = [&](uint64_t budget) {
+                return hm_transport::plan_engram_cache(cols, starts, rank, budget, available, plan);
+            };
+            CHECK(!hm_transport::plan_engram_cache(cols, starts, 3, available, available, plan));
+            CHECK(!configure(available + 1));
+            const auto saved = cols[0];
+            cols[0] = cols[1];
+            CHECK(!configure(available));
+            cols[0] = saved;
+            ++starts[1];
+            CHECK(!configure(available));
+            --starts[1];
+            CHECK(hm_transport::plan_engram_cache(cols, starts, rank, UINT64_MAX, UINT64_MAX, plan));
+            CHECK_EQ_INT(plan.tier1_rows, 10000000);
+            CHECK(configure(reserve));
+            CHECK(!plan.pin.row_count && !plan.tier1_rows);
+            // Both open-addressed tables double near a power-of-two boundary.
+            CHECK(configure(reserve + 768ull * (1u << 20)));
+            CHECK(plan.tier1_rows < (1u << 20));
+            CHECK(configure(4 * gib));
+            CHECK(!plan.pin.row_count && plan.tier1_rows == (4 * gib - reserve) / 768);
+            CHECK(configure(available));
+            CHECK_EQ_INT(plan.pin.rank, rank);
+            CHECK_EQ_INT(plan.pin.ngram_idx, (rank + 3 - rotation) % 3 == 1 ? 1 : 2);
+            const auto pin = plan.pin;
+            uint64_t selected = 0;
+            for (unsigned j = 0; j < n; ++j) {
+                if (cols[j] / 8 != pin.ngram_idx) continue;
+                CHECK_EQ_INT(starts[j], pin.local_row_start + selected);
+                selected += hm_engram_bucket_prime(0, cols[j]);
+            }
+            CHECK_EQ_INT(pin.row_count, selected);
+            test_rotated_gather(cols, starts, pin);
+            const uint64_t cost = reserve + pin.row_count * HM_ENGRAM_ROW_SLOT_BYTES;
+            CHECK(cost + 768ull * plan.tier1_rows <= available);
+            // Cold start, admission after each 4096-token step. Even if every
+            // row stays in the small S3 queue, this trace must fit without eviction.
+            auto replay = [&](bool baseline) {
+                std::unordered_set<uint64_t> resident, blocks;
+                size_t reads = 0;
+                for (size_t i = 0; i < hashes.size(); ++i) {
+                    if (i % 4096 == 0) {
+                        reads += blocks.size();
+                        blocks.clear();
+                    }
+                    for (unsigned j = 0; j < 8; ++j) {
+                        const auto col = cols[j];
+                        const uint64_t row = starts[j] + hashes[i].row_id[0][col] -
+                                             hm_engram_bucket_offset(0, col);
+                        const bool pinned = row >= pin.local_row_start &&
+                                            row - pin.local_row_start < pin.row_count;
+                        if (baseline ? col / 8 == 1 : pinned) continue;
+                        if (resident.insert(row).second)
+                            blocks.insert(row / HM_ENGRAM_ROWS_PER_BLOCK);
+                    }
+                }
+                CHECK(resident.size() <= plan.tier1_rows / 10);
+                return reads + blocks.size();
+            };
+            before = std::max(before, replay(true));
+            after = std::max(after, replay(false));
+            CHECK(configure(cost));
+            CHECK(plan.pin.row_count == pin.row_count && !plan.tier1_rows);
+            CHECK(configure(cost - 1));
+            CHECK(plan.pin.row_count < pin.row_count);
+            CHECK(configure(12 * gib));
+            CHECK(plan.pin.row_count && reserve + plan.pin.row_count * HM_ENGRAM_ROW_SLOT_BYTES +
+                  768ull * plan.tier1_rows <= 12 * gib);
+        }
+        std::printf("Engram rotation %u, busiest rank blocks %zu -> %zu\n", rotation, before, after);
+        CHECK(before > 0 && after * 5 <= before * 4);
+    }
+}
+
 void test_engram_hash_vectors() {
     std::vector<uint8_t> raw;
     const char *env_map = std::getenv("HM_ENGRAM_TOKEN_MAP");
@@ -231,6 +421,7 @@ void test_engram_hash_vectors() {
     bad.token_map = dup_map.data();
     CHECK_EQ_INT(hm_engram_hash_state_create(&bad, &bad_state), HM_TRANSPORT_E_HASH);
     CHECK_EQ_INT(hm_engram_hash_state_create(nullptr, &bad_state), HM_TRANSPORT_E_INVALID);
+    test_engram_pinning(state);
     hm_engram_hash_state_destroy(state);
 
     // Hash state owns its token map copy: caller mutation must not affect it.
@@ -2522,6 +2713,11 @@ void test_engram_ring_flags_and_sqpoll() {
         CHECK_EQ_INT(hm_engram_reader_ring_flags(reader, &flags), HM_TRANSPORT_OK);
         CHECK_EQ_INT(flags & IORING_SETUP_SQPOLL, 0u);
         CHECK(!reader->ring.sqpoll);
+        const uint64_t one = 0;
+        hm_engram_row_t row{};
+        CHECK_EQ_INT(hm_engram_reader_read_rows(reader, &one, 1, &row, 0), HM_TRANSPORT_OK);
+        CHECK_EQ_INT(reader->stats.submitted_blocks, 1);
+        CHECK_EQ_INT(reader->stats.wait_calls, 1);
         hm_engram_reader_close(reader);
     }
     restore();
@@ -2571,6 +2767,10 @@ void test_engram_cold_scatter() {
             hm_engram_cache_stats_t stats{};
             CHECK_EQ_INT(hm_engram_cache_stats(cache, &stats), HM_TRANSPORT_OK);
             CHECK_EQ_INT(__atomic_load_n(reader->ring.sq_tail, __ATOMIC_ACQUIRE) - start, 3);
+            CHECK_EQ_INT(reader->stats.hit_rows, 2 * tokens);
+            CHECK_EQ_INT(reader->stats.miss_rows, 6 * tokens);
+            CHECK_EQ_INT(reader->stats.submitted_blocks, 3);
+            CHECK(reader->stats.wait_calls > 0 && reader->stats.wait_ns > 0);
             CHECK(scratch == reader->row_order.data());
             CHECK_EQ_INT(stats.inserts, 6);
             CHECK_EQ_INT(stats.hits, tokens * (pass ? 8 : 1));

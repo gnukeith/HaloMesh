@@ -6,6 +6,29 @@
 
 namespace hm_transport {
 
+struct EngramCachePlan {
+    hm_engram_tier0_config_t pin{};
+    uint32_t tier1_rows = 0;  // per layer
+};
+
+// Supply the resolved Layer 1 layout and this rank's remaining RAM after
+// non-cache allocations, including the registered transport pools.
+bool plan_engram_cache(const uint32_t (&columns)[HM_ENGRAM_COLS_PER_RANK],
+                       const uint64_t (&starts)[HM_ENGRAM_COLS_PER_RANK],
+                       uint32_t rank, uint64_t hot_bytes, uint64_t available_bytes,
+                       EngramCachePlan &plan);
+
+// Cumulative per reader. Sample between jobs under the same serialization
+// as the reader. Row counts cover gathers, including cancelled lookups.
+// wait_ns covers GETEVENTS calls (including submission), not GPU stalls.
+struct EngramIoStats {
+    uint64_t hit_rows = 0;
+    uint64_t miss_rows = 0;
+    uint64_t submitted_blocks = 0;
+    uint64_t wait_calls = 0;
+    uint64_t wait_ns = 0;
+};
+
 struct IoRing {
     int fd = -1;
     struct io_uring_params params{};
@@ -37,6 +60,7 @@ struct hm_engram_reader {
     int file_fd = -1;
     uint64_t file_size = 0;
     hm_transport::IoRing ring{};
+    hm_transport::EngramIoStats stats{};
     uint8_t *staging = nullptr;
     uint32_t staging_slots = 0;
     uint32_t staging_capacity = 0;

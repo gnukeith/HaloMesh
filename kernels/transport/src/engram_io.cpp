@@ -28,20 +28,8 @@ uint64_t now_ns() {
     return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
 }
 
-int uring_enter(int fd, unsigned to_submit, unsigned min_complete, unsigned flags) {
-    return static_cast<int>(syscall(
-        __NR_io_uring_enter, fd, to_submit, min_complete, flags, nullptr, 0));
-}
-
 int uring_register(int fd, unsigned opcode, const void *arg, unsigned nr_args) {
     return static_cast<int>(syscall(__NR_io_uring_register, fd, opcode, arg, nr_args));
-}
-
-int uring_enter_ext(
-    int fd, unsigned to_submit, unsigned min_complete, unsigned flags,
-    const void *arg, size_t argsz) {
-    return static_cast<int>(syscall(
-        __NR_io_uring_enter, fd, to_submit, min_complete, flags, arg, argsz));
 }
 
 /* ========================================================================== */
@@ -253,34 +241,56 @@ hm_transport_status_t setup_io_ring(IoRing &ring, int fixed_file_fd, unsigned en
     return HM_TRANSPORT_OK;
 }
 
-int submit_sqes(IoRing &ring, unsigned count) {
-    if (ring.sqpoll) {
-        const unsigned flags = __atomic_load_n(ring.sq_flags, __ATOMIC_ACQUIRE);
-        if ((flags & IORING_SQ_NEED_WAKEUP) != 0) {
-            const int rc = uring_enter(ring.fd, 0, 0, IORING_ENTER_SQ_WAKEUP);
-            if (rc < 0) {
-                return rc;
-            }
+hm_transport_status_t submit_and_wait(hm_engram_reader_t &reader, unsigned tail,
+                                      unsigned count, uint64_t deadline, bool short_wait) {
+    auto &ring = reader.ring;
+    const uint64_t start = now_ns();
+    if (start >= deadline) return HM_TRANSPORT_E_TIMEOUT;
+    uint64_t remaining = deadline - start;
+    if (short_wait && remaining > 1000000) remaining = 1000000;
+    __kernel_timespec ts{};
+    ts.tv_sec = remaining / 1000000000ULL;
+    ts.tv_nsec = remaining % 1000000000ULL;
+    io_uring_getevents_arg arg{};
+    arg.ts = reinterpret_cast<uint64_t>(&ts);
+    unsigned flags = IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG;
+    if (count) {
+        __atomic_store_n(ring.sq_tail, tail, __ATOMIC_RELEASE);
+        if (ring.sqpoll) {
+            // Linux io_uring.c requires a full store/load barrier here so
+            // the poller cannot miss the new tail as it goes to sleep.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (__atomic_load_n(ring.sq_flags, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP)
+                flags |= IORING_ENTER_SQ_WAKEUP;
+            reader.stats.submitted_blocks += count;
+            count = 0;  // The poller owns submission.
         }
-        return static_cast<int>(count);
     }
-    return uring_enter(ring.fd, count, 0, 0);
+    const long rc = syscall(__NR_io_uring_enter, ring.fd, count, 1, flags, &arg, sizeof(arg));
+    const int err = errno;
+    ++reader.stats.wait_calls;
+    reader.stats.wait_ns += now_ns() - start;
+    if (rc < 0) {
+        if (!count && (err == EINTR || err == ETIME || err == ETIMEDOUT))
+            return HM_TRANSPORT_OK;  // Recheck the CQ, cancellation and deadline.
+        return HM_TRANSPORT_E_IO;
+    }
+    reader.stats.submitted_blocks += rc;
+    // A positive submit count can mask a wait timeout. Only CQEs prove completion.
+    return rc == count ? HM_TRANSPORT_OK : HM_TRANSPORT_E_IO;
 }
 
 hm_transport_status_t submit_and_reap(
-    IoRing &ring,
-    uint8_t *staging,
+    hm_engram_reader_t &reader,
     const uint64_t *blocks,
     size_t count,
     uint64_t deadline) {
+    auto &ring = reader.ring;
     if (count == 0) {
         return HM_TRANSPORT_OK;
     }
     if (count > ring.sq_entries) {
         return HM_TRANSPORT_E_CAPACITY;
-    }
-    if (now_ns() >= deadline) {
-        return HM_TRANSPORT_E_TIMEOUT;
     }
     unsigned tail = __atomic_load_n(ring.sq_tail, __ATOMIC_ACQUIRE);
     for (size_t u = 0; u < count; ++u) {
@@ -291,21 +301,20 @@ hm_transport_status_t submit_and_reap(
         sqe->flags = IOSQE_FIXED_FILE;
         sqe->fd = 0;
         sqe->off = blocks[u] * static_cast<uint64_t>(HM_ENGRAM_BLOCK_BYTES);
-        sqe->addr = reinterpret_cast<uint64_t>(staging + u * HM_ENGRAM_BLOCK_BYTES);
+        sqe->addr = reinterpret_cast<uint64_t>(reader.staging + u * HM_ENGRAM_BLOCK_BYTES);
         sqe->len = HM_ENGRAM_BLOCK_BYTES;
         sqe->buf_index = 0;
         sqe->user_data = static_cast<uint64_t>(u);
         ring.sq_array[idx] = idx;
         ++tail;
     }
-    __atomic_store_n(ring.sq_tail, tail, __ATOMIC_RELEASE);
-    int submitted = submit_sqes(ring, static_cast<unsigned>(count));
-    if (submitted < 0 || static_cast<size_t>(submitted) != count) {
-        return HM_TRANSPORT_E_IO;
-    }
+    unsigned pending = static_cast<unsigned>(count);
     size_t reaped = 0;
     int first_error = 0;
     while (reaped < count) {
+        const auto st = submit_and_wait(reader, tail, pending, deadline, false);
+        if (st != HM_TRANSPORT_OK) return st;
+        pending = 0;
         unsigned cq_head = __atomic_load_n(ring.cq_head, __ATOMIC_RELAXED);
         unsigned cq_tail = __atomic_load_n(ring.cq_tail, __ATOMIC_ACQUIRE);
         while (cq_head != cq_tail) {
@@ -321,32 +330,6 @@ hm_transport_status_t submit_and_reap(
             ++cq_head;
         }
         __atomic_store_n(ring.cq_head, cq_head, __ATOMIC_RELEASE);
-        if (reaped >= count) {
-            break;
-        }
-        uint64_t now = now_ns();
-        if (now >= deadline) {
-            return HM_TRANSPORT_E_TIMEOUT;
-        }
-        uint64_t rem_ns = deadline - now;
-        struct __kernel_timespec ts;
-        ts.tv_sec = static_cast<__s64>(rem_ns / 1000000000ULL);
-        ts.tv_nsec = static_cast<__s64>(rem_ns % 1000000000ULL);
-        struct io_uring_getevents_arg arg;
-        std::memset(&arg, 0, sizeof(arg));
-        arg.ts = reinterpret_cast<uint64_t>(&ts);
-        int rc = uring_enter_ext(
-            ring.fd, 0, 1, IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG,
-            &arg, sizeof(arg));
-        if (rc < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == ETIME || errno == ETIMEDOUT) {
-                return HM_TRANSPORT_E_TIMEOUT;
-            }
-            return HM_TRANSPORT_E_IO;
-        }
     }
     return first_error != 0 ? static_cast<hm_transport_status_t>(first_error) : HM_TRANSPORT_OK;
 }
@@ -411,14 +394,16 @@ struct OpenMap {
     uint32_t mask = 0;
     uint32_t used = 0;
 
-    bool init(uint64_t min_capacity) {
-        if (min_capacity > (1ULL << 30)) {
-            return false;
-        }
+    static uint32_t capacity_for(uint64_t min_capacity) {
+        if (min_capacity > (1ULL << 30)) return 0;
         uint32_t cap = 8;
-        while (cap < min_capacity) {
-            cap <<= 1;
-        }
+        while (cap < min_capacity) cap <<= 1;
+        return cap;
+    }
+
+    bool init(uint64_t min_capacity) {
+        const auto cap = capacity_for(min_capacity);
+        if (!cap) return false;
         entries.assign(cap, TableEntry{});
         mask = cap - 1;
         used = 0;
@@ -761,6 +746,67 @@ int32_t alloc_cache_slot(hm_engram_cache_t *cache) {
 
 }  // namespace
 
+bool hm_transport::plan_engram_cache(
+    const uint32_t (&columns)[HM_ENGRAM_COLS_PER_RANK],
+    const uint64_t (&starts)[HM_ENGRAM_COLS_PER_RANK],
+    uint32_t rank, uint64_t hot_bytes, uint64_t available_bytes,
+    EngramCachePlan &plan) {
+    plan = {};
+    if (rank >= HM_RDMA_WORLD_SIZE || hot_bytes > available_bytes) return false;
+    // Expected cold lookups per thousand tokens per column, from held-out
+    // code reuse (65.7%, 43.5%, 29.5%). The loaded layout determines fanout.
+    constexpr unsigned miss_cost[] = {343, 565, 705};
+    struct Family {
+        uint64_t first = 0, rows = 0;
+        unsigned score = 0;
+        bool contiguous = true;
+    } families[HM_ENGRAM_MAX_NGRAM_SIZE - 1]{};
+    uint32_t seen = 0;
+    uint64_t cursor = 0;
+    for (unsigned i = 0; i < HM_ENGRAM_COLS_PER_RANK; ++i) {
+        const auto col = columns[i];
+        if (col >= HM_ENGRAM_COLS || (seen & (1u << col)) || starts[i] != cursor)
+            return false;
+        seen |= 1u << col;
+        const unsigned family = col / HM_ENGRAM_N_HEADS;
+        auto &f = families[family];
+        if (!f.rows) f.first = cursor;
+        if (f.first + f.rows != cursor) f.contiguous = false;
+        f.score += miss_cost[family];
+        f.rows += kPrimes[0][col];
+        cursor += kPrimes[0][col];
+    }
+
+    constexpr uint64_t reserve = 256u << 20;
+    if (hot_bytes <= reserve) return true;
+    uint64_t budget = hot_bytes - reserve;
+    unsigned best = 0;
+    for (unsigned i = 0; i < HM_ENGRAM_MAX_NGRAM_SIZE - 1; ++i) {
+        const auto &f = families[i];
+        if (f.contiguous && f.score > best && f.rows <= budget / HM_ENGRAM_ROW_SLOT_BYTES) {
+            plan.pin = {0, rank, i, f.first, f.rows};
+            best = f.score;
+        }
+    }
+    budget -= plan.pin.row_count * HM_ENGRAM_ROW_SLOT_BYTES;
+
+    // Keep the 384-byte charge, but account for power-of-two map rounding
+    // when both tables grow at once. Each layer gets half the remainder.
+    uint32_t lo = 0, hi = std::min<uint64_t>(budget / 2 / 384, 10000000);
+    while (lo < hi) {
+        const uint32_t n = (lo + hi + 1) / 2;
+        const uint32_t ghosts = std::max(1u, n / 4);
+        const uint64_t bytes = n * (sizeof(CacheSlot) + sizeof(int32_t)) +
+            ghosts * (sizeof(GhostEntry) + sizeof(int32_t)) +
+            (OpenMap::capacity_for(2 * n + 8) + OpenMap::capacity_for(2 * ghosts + 8)) *
+                sizeof(TableEntry);
+        if (bytes <= budget / 2) lo = n;
+        else hi = n - 1;
+    }
+    plan.tier1_rows = lo >= 2 ? lo : 0;
+    return true;
+}
+
 // Sorting by row groups both equal rows and their containing disk pages.
 // Only page indices for the current staging batch need additional storage.
 hm_transport_status_t hm_engram_reader::read_pending(hm_engram_row_t *out, uint64_t timeout_ns) {
@@ -786,7 +832,7 @@ hm_transport_status_t hm_engram_reader::read_pending(hm_engram_row_t *out, uint6
         }
         block_run_start.push_back(next);
         hm_transport_status_t st = submit_and_reap(
-            ring, staging, blocks_scratch.data(), blocks_scratch.size(), deadline);
+            *this, blocks_scratch.data(), blocks_scratch.size(), deadline);
         if (st != HM_TRANSPORT_OK) {
             failed = true;
             return st;
@@ -1598,6 +1644,10 @@ hm_transport_status_t hm_engram_gather_8col(
             if (!reader) return HM_TRANSPORT_E_INVALID;
             reader->row_order.push_back({row, i});
         }
+        if (reader) {
+            reader->stats.hit_rows += total - reader->row_order.size();
+            reader->stats.miss_rows += reader->row_order.size();
+        }
         if (!reader || reader->row_order.empty()) return HM_TRANSPORT_OK;
         if (reader->failed) return HM_TRANSPORT_E_FATAL;
         hm_transport_status_t st = reader->read_pending(out_rows, timeout_ns);
@@ -1703,6 +1753,10 @@ hm_transport_status_t gather_8col_progressive_impl(
                 chunk = num_chunks - 1;
             }
             r->prog_reqs.push_back({row, idx, chunk});
+        }
+        if (r) {
+            r->stats.hit_rows += total - r->prog_reqs.size();
+            r->stats.miss_rows += r->prog_reqs.size();
         }
         if (r == nullptr || r->prog_reqs.empty()) {
             for (uint32_t c = 0; c < num_chunks; ++c) {
@@ -1900,102 +1954,52 @@ hm_transport_status_t gather_8col_progressive_impl(
                 }
             }
             __atomic_store_n(r->ring.cq_head, cq_head, __ATOMIC_RELEASE);
-            if (error != HM_TRANSPORT_OK || cancelled) {
-                if (in_flight == 0) break;
-            } else {
-                if (cancel_flag != nullptr &&
-                    __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0) {
-                    cancelled = true;
-                    if (in_flight == 0) break;
+            if (cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE))
+                cancelled = true;
+            unsigned submitted = 0;
+            if (error == HM_TRANSPORT_OK && !cancelled && next_block < r->prog_blocks.size()) {
+                const unsigned sq_head =
+                    __atomic_load_n(r->ring.sq_head, __ATOMIC_ACQUIRE);
+                const unsigned used = sq_tail - sq_head;
+                const unsigned sq_capacity =
+                    r->ring.sq_entries > used ? r->ring.sq_entries - used : 0u;
+                for (uint32_t slot = 0;
+                     slot < qd && next_block < r->prog_blocks.size() &&
+                     submitted < sq_capacity;
+                     ++slot) {
+                    if (r->prog_slot_block[slot] != UINT32_MAX) continue;
+                    const unsigned idx = sq_tail & *r->ring.sq_mask;
+                    struct io_uring_sqe *sqe = &r->ring.sqes[idx];
+                    std::memset(sqe, 0, sizeof(*sqe));
+                    sqe->opcode = IORING_OP_READ_FIXED;
+                    sqe->flags = IOSQE_FIXED_FILE;
+                    sqe->fd = 0;
+                    sqe->off = r->prog_blocks[next_block].block *
+                               static_cast<uint64_t>(HM_ENGRAM_BLOCK_BYTES);
+                    sqe->addr = reinterpret_cast<uint64_t>(
+                        r->staging +
+                        static_cast<size_t>(slot) * HM_ENGRAM_BLOCK_BYTES);
+                    sqe->len = HM_ENGRAM_BLOCK_BYTES;
+                    sqe->buf_index = 0;
+                    sqe->user_data = slot;
+                    r->ring.sq_array[idx] = idx;
+                    r->prog_slot_block[slot] =
+                        static_cast<uint32_t>(next_block);
+                    ++sq_tail;
+                    ++next_block;
+                    ++submitted;
+                    ++in_flight;
                 }
-            }
-            if (error == HM_TRANSPORT_OK && !cancelled &&
-                next_block < r->prog_blocks.size()) {
-                const uint64_t now = now_ns();
-                if (now >= deadline) {
-                    error = HM_TRANSPORT_E_TIMEOUT;
-                    r->failed = true;
-                } else {
-                    unsigned submitted = 0;
-                    const unsigned sq_head =
-                        __atomic_load_n(r->ring.sq_head, __ATOMIC_ACQUIRE);
-                    const unsigned used = sq_tail - sq_head;
-                    const unsigned sq_capacity =
-                        r->ring.sq_entries > used ? r->ring.sq_entries - used : 0u;
-                    for (uint32_t slot = 0;
-                         slot < qd && next_block < r->prog_blocks.size() &&
-                         submitted < sq_capacity;
-                         ++slot) {
-                        if (r->prog_slot_block[slot] != UINT32_MAX) continue;
-                        const unsigned idx = sq_tail & *r->ring.sq_mask;
-                        struct io_uring_sqe *sqe = &r->ring.sqes[idx];
-                        std::memset(sqe, 0, sizeof(*sqe));
-                        sqe->opcode = IORING_OP_READ_FIXED;
-                        sqe->flags = IOSQE_FIXED_FILE;
-                        sqe->fd = 0;
-                        sqe->off = r->prog_blocks[next_block].block *
-                                   static_cast<uint64_t>(HM_ENGRAM_BLOCK_BYTES);
-                        sqe->addr = reinterpret_cast<uint64_t>(
-                            r->staging +
-                            static_cast<size_t>(slot) * HM_ENGRAM_BLOCK_BYTES);
-                        sqe->len = HM_ENGRAM_BLOCK_BYTES;
-                        sqe->buf_index = 0;
-                        sqe->user_data = slot;
-                        r->ring.sq_array[idx] = idx;
-                        r->prog_slot_block[slot] =
-                            static_cast<uint32_t>(next_block);
-                        ++sq_tail;
-                        ++next_block;
-                        ++submitted;
-                        ++in_flight;
-                    }
-                    if (submitted > 0) {
-                        __atomic_store_n(r->ring.sq_tail, sq_tail, __ATOMIC_RELEASE);
-                        const int rc = submit_sqes(r->ring, submitted);
-                        if (rc < 0 || static_cast<unsigned>(rc) != submitted) {
-                            error = HM_TRANSPORT_E_IO;
-                            r->failed = true;
-                        }
-                    } else if (in_flight == 0) {
-                        error = HM_TRANSPORT_E_IO;
-                        r->failed = true;
-                    }
-                }
-            }
-            if (error == HM_TRANSPORT_OK && !cancelled &&
-                in_flight == 0 && next_block >= r->prog_blocks.size()) {
-                break;
-            }
-            if ((error != HM_TRANSPORT_OK || cancelled) && in_flight == 0) {
-                break;
-            }
-            uint64_t now = now_ns();
-            if (now >= deadline) {
-                if (error == HM_TRANSPORT_OK) {
-                    error = HM_TRANSPORT_E_TIMEOUT;
+                if (!submitted && !in_flight) {
+                    error = HM_TRANSPORT_E_IO;
                     r->failed = true;
                 }
-                break;
             }
-            uint64_t rem = deadline - now;
-            if (cancel_flag != nullptr && rem > 1000000ULL) rem = 1000000ULL;
-            if ((error != HM_TRANSPORT_OK || cancelled) && rem > 1000000ULL) {
-                rem = 1000000ULL;
-            }
-            struct __kernel_timespec ts;
-            ts.tv_sec = static_cast<__s64>(rem / 1000000000ULL);
-            ts.tv_nsec = static_cast<__s64>(rem % 1000000000ULL);
-            struct io_uring_getevents_arg arg;
-            std::memset(&arg, 0, sizeof(arg));
-            arg.ts = reinterpret_cast<uint64_t>(&ts);
-            const int rc = uring_enter_ext(
-                r->ring.fd, 0, 1,
-                IORING_ENTER_GETEVENTS | IORING_ENTER_EXT_ARG, &arg,
-                sizeof(arg));
-            if (rc < 0) {
-                if (errno == EINTR) continue;
-                if (errno == ETIME || errno == ETIMEDOUT) continue;
-                error = HM_TRANSPORT_E_IO;
+            if (in_flight == 0) break;
+            const auto st = submit_and_wait(*r, sq_tail, submitted, deadline,
+                                            cancel_flag || cancelled || error != HM_TRANSPORT_OK);
+            if (st != HM_TRANSPORT_OK) {
+                if (error == HM_TRANSPORT_OK) error = st;
                 r->failed = true;
                 break;
             }
