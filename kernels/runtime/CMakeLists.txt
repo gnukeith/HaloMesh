@@ -49,6 +49,7 @@ endif()
 set(ROOT "${CMAKE_CURRENT_SOURCE_DIR}")
 set(KERNEL_INC "${ROOT}/../include")
 set(TRANSPORT_INC "${ROOT}/../transport/include")
+set(TRANSPORT_SRC "${ROOT}/../transport/src")
 
 add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/unicode_tables.inc"
@@ -84,7 +85,7 @@ add_dependencies(halomesh_runtime unicode_tables runtime_ops)
 target_compile_definitions(halomesh_runtime PRIVATE __HIP_PLATFORM_AMD__
     HM_TIER1_EAGER_FUSIONS=${HM_TIER1_DEF})
 target_include_directories(halomesh_runtime PUBLIC "${ROOT}/include" PRIVATE
-    "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}")
+    "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}" "${TRANSPORT_SRC}")
 target_compile_options(halomesh_runtime PRIVATE -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off -fvisibility=hidden)
 target_compile_features(halomesh_runtime PRIVATE cxx_std_20)
@@ -106,7 +107,7 @@ add_executable(test_runtime tests/test_runtime.cpp tests/fabric_parity.cpp ${SOU
     "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o")
 add_dependencies(test_runtime unicode_tables runtime_ops)
 target_include_directories(test_runtime PRIVATE "${ROOT}/include" "${ROOT}/src"
-    "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}")
+    "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}" "${TRANSPORT_SRC}")
 target_compile_options(test_runtime PRIVATE -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off)
 target_compile_definitions(test_runtime PRIVATE __HIP_PLATFORM_AMD__
@@ -152,7 +153,7 @@ endforeach()
 add_library(vision_test_runtime OBJECT ${SOURCES})
 add_dependencies(vision_test_runtime unicode_tables runtime_ops)
 target_include_directories(vision_test_runtime PRIVATE "${ROOT}/include" "${ROOT}/src"
-    "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}")
+    "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}" "${TRANSPORT_SRC}")
 target_compile_options(vision_test_runtime PRIVATE -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off)
 target_compile_definitions(vision_test_runtime PRIVATE __HIP_PLATFORM_AMD__)
@@ -162,7 +163,7 @@ function(vision_runtime_test name source)
         "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o")
     add_dependencies(${name} unicode_tables runtime_ops)
     target_include_directories(${name} PRIVATE "${ROOT}/include" "${ROOT}/src"
-        "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}")
+        "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}" "${TRANSPORT_SRC}")
     target_compile_options(${name} PRIVATE -Wall -Wextra -Werror
         -fno-fast-math -ffp-contract=off)
     target_compile_definitions(${name} PRIVATE __HIP_PLATFORM_AMD__)

@@ -880,7 +880,44 @@ struct EngramPolicy {
     hm_engram_tier0_config_t pin{};
     uint32_t tier1_rows = 0;
 };
-EngramPolicy engram_policy(const ModelWeights &w, unsigned rank, uint64_t budget);
+struct EngramIoCounters {
+    uint64_t hit_rows = 0;
+    uint64_t miss_rows = 0;
+    uint64_t submitted_blocks = 0;
+    uint64_t wait_calls = 0;
+    uint64_t wait_ns = 0;
+};
+struct EngramDiagnostics {
+    EngramIoCounters io[2]{};
+    uint64_t consumer_checks[2]{};
+    uint64_t consumer_stalls[2]{};
+    uint64_t consumer_wait_ns[2]{};
+    uint64_t rdma_pool_bytes = 0;
+    uint64_t available_bytes = 0;
+    uint64_t tier0_rows = 0;
+    uint32_t tier0_ngram_idx = 0;
+    uint32_t tier1_rows_per_layer = 0;
+};
+inline uint64_t rdma_pinned_pool_bytes(uint32_t slots = HM_RDMA_RING_DEPTH) {
+    const uint64_t stride = (uint64_t(kRdmaMaxPayload) + 4095ULL) & ~4095ULL;
+    const uint64_t data_pools = 4ULL * uint64_t(slots) * stride;
+    const uint64_t ctrl = uint64_t(HM_RDMA_CONTROL_STEPS) * HM_RDMA_CONTROL_BYTES +
+                          2ULL * 5ULL * 4096ULL;
+    return data_pools + ctrl;
+}
+inline uint64_t engram_available_bytes(uint64_t ram_cap_bytes, uint64_t non_cache_bytes,
+                                       uint32_t rdma_slots = HM_RDMA_RING_DEPTH,
+                                       uint64_t external_reserve_bytes = 0) {
+    const uint64_t pinned = rdma_pinned_pool_bytes(rdma_slots);
+    if (non_cache_bytes > UINT64_MAX - pinned) return 0;
+    const uint64_t used = non_cache_bytes + pinned;
+    if (used > UINT64_MAX - external_reserve_bytes) return 0;
+    const uint64_t total = used + external_reserve_bytes;
+    return ram_cap_bytes > total ? ram_cap_bytes - total : 0;
+}
+EngramPolicy engram_policy(const ModelWeights &w, unsigned rank, uint64_t budget,
+                           uint64_t available_bytes = UINT64_MAX);
+EngramDiagnostics engram_diagnostics(const Engine &e);
 
 struct EngramPrefetch {
     struct Job {
@@ -888,6 +925,9 @@ struct EngramPrefetch {
         std::span<uint8_t> payloads[2];
         uint8_t *mapped[2]{};
         std::atomic<int> ready[2]{};
+        std::atomic<uint64_t> consumer_checks[2]{};
+        std::atomic<uint64_t> consumer_stalls[2]{};
+        std::atomic<uint64_t> consumer_wait_ns[2]{};
         bool wait(unsigned layer, unsigned end);
     };
     using Gather = decltype(&hm_engram_gather_8col_progressive_flat);
@@ -896,6 +936,8 @@ struct EngramPrefetch {
     Job &next();
     void post(uint32_t rows);
     void stop();
+    void read_consumer_stats(uint64_t (&checks)[2], uint64_t (&stalls)[2],
+                             uint64_t (&wait_ns)[2]) const;
     ~EngramPrefetch() { stop(); }
 private:
     std::thread worker;
@@ -1171,6 +1213,9 @@ struct Engine {
 
     /* engram */
     EngramPrefetch prefetch;
+    EngramDiagnostics engram_diag{};
+    uint64_t node_ram_cap_bytes = 0;
+    uint64_t external_ram_reserve_bytes = 0;
     uint32_t *engram_token_map = nullptr;
     uint32_t reader_flags[2]{};
     hm_engram_reader_t *eng_reader[2] = {nullptr, nullptr};
