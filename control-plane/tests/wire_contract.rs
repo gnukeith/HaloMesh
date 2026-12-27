@@ -8,7 +8,7 @@ use common::{dechunk, make_state, temp_dir};
 use halomesh_control_plane::ffi::{
     ArmorCancel, ArmorError, ArmorGuard, ArmorJob, ArmorVerdict, AudioBackend, AudioError,
     AudioResult, Backend, BackendError, BatchRequest, BatchResult, DispatchTicket, FinishReason,
-    TokenSink, UnavailableArmor, UnavailableAudio,
+    PreparedArmor, PreparedToolCalls, TokenSink, UnavailableArmor, UnavailableAudio,
 };
 use halomesh_control_plane::http::{AppConfig, AppState, build_router};
 use halomesh_control_plane::keys::KeyStore;
@@ -98,16 +98,20 @@ impl RecordingArmor {
 }
 
 impl ArmorGuard for RecordingArmor {
-    fn preflight_tool_calls(
+    fn prepare_tool_calls(
         &self,
         _job: &ArmorJob,
+        _deadline: Instant,
         _cancel: &ArmorCancel,
-    ) -> Result<(), ArmorError> {
-        self.preflight.clone()
+    ) -> Result<PreparedArmor, ArmorError> {
+        self.preflight
+            .clone()
+            .map(|()| PreparedArmor::Ready(PreparedToolCalls::default()))
     }
 
-    fn inspect_tool_calls_cancellable(
+    fn evaluate_prepared_tool_calls(
         &self,
+        _prepared: PreparedToolCalls,
         job: &ArmorJob,
         _deadline: Instant,
         _cancel: &ArmorCancel,
@@ -1233,27 +1237,56 @@ async fn armor_gate_fail_closed_parity_across_streaming_and_non_streaming() {
     }
 }
 
+struct PreRailArmor;
+
+impl ArmorGuard for PreRailArmor {
+    fn prepare_tool_calls(
+        &self,
+        _job: &ArmorJob,
+        _deadline: Instant,
+        _cancel: &ArmorCancel,
+    ) -> Result<PreparedArmor, ArmorError> {
+        Ok(PreparedArmor::PreRailDenied(
+            "deterministic rail: destructive command".to_owned(),
+        ))
+    }
+
+    fn evaluate_prepared_tool_calls(
+        &self,
+        _prepared: PreparedToolCalls,
+        _job: &ArmorJob,
+        _deadline: Instant,
+        _cancel: &ArmorCancel,
+    ) -> Result<ArmorVerdict, ArmorError> {
+        Err(ArmorError::Failed(
+            "pre-rail denial must not evaluate or touch FabricGate".to_owned(),
+        ))
+    }
+
+    fn inspect_tool_calls(&self, _job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
+        Err(ArmorError::Failed(
+            "pre-rail denial must not evaluate".to_owned(),
+        ))
+    }
+}
+
 struct CancellableArmor {
     jobs: Mutex<Vec<ArmorJob>>,
 }
 
 impl ArmorGuard for CancellableArmor {
-    fn preflight_tool_calls(
+    fn prepare_tool_calls(
         &self,
         _job: &ArmorJob,
+        _deadline: Instant,
         _cancel: &ArmorCancel,
-    ) -> Result<(), ArmorError> {
-        Ok(())
+    ) -> Result<PreparedArmor, ArmorError> {
+        Ok(PreparedArmor::Ready(PreparedToolCalls::default()))
     }
 
-    fn inspect_tool_calls(&self, _job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
-        Err(ArmorError::Failed(
-            "cancellable path was not used".to_owned(),
-        ))
-    }
-
-    fn inspect_tool_calls_cancellable(
+    fn evaluate_prepared_tool_calls(
         &self,
+        _prepared: PreparedToolCalls,
         job: &ArmorJob,
         deadline: Instant,
         cancel: &ArmorCancel,
@@ -1268,6 +1301,12 @@ impl ArmorGuard for CancellableArmor {
             std::thread::sleep(Duration::from_millis(2));
         }
         Err(ArmorError::Cancelled)
+    }
+
+    fn inspect_tool_calls(&self, _job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
+        Err(ArmorError::Failed(
+            "cancellable path was not used".to_owned(),
+        ))
     }
 }
 
@@ -1334,6 +1373,63 @@ async fn armor_token_budget_preflight_fails_before_fabric_gate() {
     assert!(text.contains("armor_over_token_budget"), "body: {text}");
     assert!(text.contains("too_many_calls"), "body: {text}");
     assert!(armor.jobs.lock().expect("jobs").is_empty());
+    assert!(!scheduler.fabric_gate().burst_active());
+    assert_eq!(scheduler.fabric_gate().burst_waiting(), 0);
+    drop(_decode);
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn armor_prerail_denies_as_soft_deny_without_touching_fabric_gate() {
+    let dir = temp_dir("armor-prerail");
+    let keys =
+        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
+    let user = keys.add_key(Some(94), true, false).expect("user");
+    let key = user.raw_key.clone();
+    let backend = Arc::new(ScriptedBackend::new(
+        split_chars(&tool_call_fixture(), 64)
+            .into_iter()
+            .map(|chunk| (chunk, 0))
+            .collect(),
+        7,
+    ));
+    let config = AppConfig {
+        armor_gate_timeout: Duration::from_millis(300),
+        ..AppConfig::default()
+    };
+    let state = make_state(
+        keys,
+        backend,
+        Arc::new(PreRailArmor),
+        Arc::new(UnavailableAudio),
+        config,
+    );
+    let scheduler = state.scheduler.clone();
+    let (addr, server) = spawn(state).await;
+    let _decode = scheduler
+        .fabric_gate()
+        .try_enter_decode()
+        .expect("hold decode to prove pre-rail precedes FabricGate");
+    let started = Instant::now();
+    let (status, _, body) = http_request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[("Authorization", &format!("Bearer {key}"))],
+        "application/json",
+        armor_tool_request(false).as_bytes(),
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "pre-rail denial must not wait for FabricGate: {:?}",
+        started.elapsed()
+    );
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("armor_denied"), "body: {text}");
+    assert!(!text.contains("\"tool_calls\""), "must not emit tool calls");
     assert!(!scheduler.fabric_gate().burst_active());
     assert_eq!(scheduler.fabric_gate().burst_waiting(), 0);
     drop(_decode);

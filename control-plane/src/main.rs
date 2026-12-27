@@ -12,10 +12,10 @@ unsafe extern "C" {
 use axum::serve::ListenerExt;
 use halomesh_control_plane::ffi::{
     ArmorGuard, AudioBackend, Backend, DEFAULT_MAX_BATCH_SEQS, DEFAULT_MIXED_PREFILL_CHUNK_MIN,
-    DEFAULT_SOLO_PREFILL_CHUNK, DEFAULT_STEP_BUDGET_MS, HM_MAX_BATCH_SEQS,
+    DEFAULT_SOLO_PREFILL_CHUNK, DEFAULT_STEP_BUDGET_MS, FfiBackend, HM_MAX_BATCH_SEQS,
     HM_MIXED_PREFILL_CHUNK_MAX, HM_MIXED_PREFILL_CHUNK_MIN, HM_STEP_PREFILL_RING_TOKENS,
     LatencyBudget, LiveArmorConfig, LiveArmorGuard, LiveAudioBackend, LiveAudioConfig,
-    LiveFabricConfig, LiveFabricLink, LiveRuntimeBackend, LiveRuntimeConfig, MAX_STEP_BUDGET_MS,
+    LiveFabricConfig, LiveFabricLink, LiveRuntimeConfig, MAX_STEP_BUDGET_MS,
     MIN_SOLO_PREFILL_CHUNK, MIN_STEP_BUDGET_MS, UnavailableArmor, UnavailableAudio,
     UnavailableBackend,
 };
@@ -24,8 +24,9 @@ use halomesh_control_plane::keys::KeyStore;
 use halomesh_control_plane::metrics::Metrics;
 use halomesh_control_plane::prefix::{MemoryBudget, PrefixCache, PrefixCoalescer};
 use halomesh_control_plane::scheduler::{
-    DEFAULT_FAIRNESS_LEAD_CAP, DEFAULT_SUFFIX_MAX_K, MAX_FAIRNESS_LEAD_CAP, MAX_SUFFIX_K,
-    Scheduler, SchedulerConfig,
+    DEFAULT_DRR_PREFILL_QUANTUM, DEFAULT_FAIRNESS_LEAD_CAP, DEFAULT_FAIRNESS_MAX_DRAFTS,
+    DEFAULT_SUFFIX_MAX_K, FairnessConfig, MAX_DRR_PREFILL_QUANTUM, MAX_FAIRNESS_LEAD_CAP,
+    MAX_FAIRNESS_MAX_DRAFTS, MAX_SUFFIX_K, MIN_DRR_PREFILL_QUANTUM, Scheduler, SchedulerConfig,
 };
 use halomesh_control_plane::session::{
     DEFAULT_MAX_PARKED_SESSIONS, DEFAULT_SESSION_TTL_SECS, MAX_PARKED_SESSION_CEILING,
@@ -210,6 +211,32 @@ fn parse_fairness_lead_cap_env() -> Result<u32, Box<dyn Error>> {
     Ok(value as u32)
 }
 
+fn parse_fairness_max_drafts_env() -> Result<u32, Box<dyn Error>> {
+    let Some(value) = parse_optional_u64_env("HALOMESH_FAIRNESS_MAX_DRAFTS")? else {
+        return Ok(DEFAULT_FAIRNESS_MAX_DRAFTS);
+    };
+    if !(1..=MAX_FAIRNESS_MAX_DRAFTS as u64).contains(&value) {
+        return Err(format!(
+            "HALOMESH_FAIRNESS_MAX_DRAFTS must be in 1..={MAX_FAIRNESS_MAX_DRAFTS}, got {value}"
+        )
+        .into());
+    }
+    Ok(value as u32)
+}
+
+fn parse_drr_prefill_quantum_env() -> Result<u32, Box<dyn Error>> {
+    let Some(value) = parse_optional_u64_env("HALOMESH_DRR_PREFILL_QUANTUM")? else {
+        return Ok(DEFAULT_DRR_PREFILL_QUANTUM);
+    };
+    if !(MIN_DRR_PREFILL_QUANTUM as u64..=MAX_DRR_PREFILL_QUANTUM as u64).contains(&value) {
+        return Err(format!(
+            "HALOMESH_DRR_PREFILL_QUANTUM must be in {MIN_DRR_PREFILL_QUANTUM}..={MAX_DRR_PREFILL_QUANTUM}, got {value}"
+        )
+        .into());
+    }
+    Ok(value as u32)
+}
+
 fn parse_session_config_env() -> Result<(usize, std::time::Duration), Box<dyn Error>> {
     let max_parked = match parse_optional_u64_env("HALOMESH_MAX_PARKED_SESSIONS")? {
         Some(value) => {
@@ -251,7 +278,11 @@ fn parse_context_env() -> Result<usize, Box<dyn Error>> {
     }
 }
 
-fn build_backend(tokenizer_path: &str) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
+fn build_backend(
+    tokenizer_path: &str,
+    fairness: FairnessConfig,
+    metrics: Arc<Metrics>,
+) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
     let Some(lib_path) = configured_env("HALOMESH_RUNTIME_LIB")? else {
         return Ok(Arc::new(UnavailableBackend));
     };
@@ -329,9 +360,10 @@ fn build_backend(tokenizer_path: &str) -> Result<Arc<dyn Backend>, Box<dyn Error
         session_max_parked,
         session_ttl,
         fabric,
+        fairness,
     };
-    LiveRuntimeBackend::open(&config)
-        .map(|backend| Arc::new(backend) as Arc<dyn Backend>)
+    FfiBackend::open_live(&config)
+        .map(|backend| Arc::new(backend.with_metrics(metrics)) as Arc<dyn Backend>)
         .map_err(|err| format!("failed to attach live HaloMesh runtime: {err}").into())
 }
 
@@ -384,6 +416,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let max_context_tokens = parse_context_env()?;
     let suffix_max_k = parse_suffix_max_k_env()?;
     let fairness_lead_cap = parse_fairness_lead_cap_env()?;
+    let fairness_max_drafts = parse_fairness_max_drafts_env()?;
+    let drr_prefill_quantum = parse_drr_prefill_quantum_env()?;
+    let fairness = FairnessConfig {
+        lead_cap: fairness_lead_cap,
+        max_drafts: fairness_max_drafts,
+        drr_prefill_quantum,
+    }
+    .clamped();
     let backend_timeout_secs = parse_optional_u64_env("HALOMESH_BACKEND_TIMEOUT_SECS")?;
     let served_model =
         configured_env("HALOMESH_MODEL_ID")?.unwrap_or_else(|| DEFAULT_MODEL_ID.to_owned());
@@ -409,9 +449,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         quota,
     )));
     let coalescer = Arc::new(PrefixCoalescer::new());
+    let metrics = Arc::new(Metrics::new());
     // A configured live component must attach cleanly; never fall back to a
     // placeholder when its library, shards, fabric, model, or NPU is missing.
-    let backend = build_backend(&tokenizer_path)?;
+    let backend = build_backend(&tokenizer_path, fairness, metrics.clone())?;
     let monitor_backend = backend.is_available();
     let watch_backend = backend.clone();
     let armor = build_armor()?;
@@ -424,11 +465,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             max_context_tokens,
             tokenizer_fingerprint: tokenizer.hash(),
             suffix_max_k,
-            fairness_lead_cap,
+            fairness_lead_cap: fairness.lead_cap,
+            fairness_max_drafts: fairness.max_drafts,
+            drr_prefill_quantum: fairness.drr_prefill_quantum,
             ..SchedulerConfig::default()
         },
     ));
-    let metrics = Arc::new(Metrics::new());
     let mut config = AppConfig::default();
     if let Some(secs) = backend_timeout_secs {
         let timeout = std::time::Duration::from_secs(secs);

@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 
 use crate::ffi::{
     ARMOR_FAIL_NONE, ArmorCall, ArmorCancel, ArmorError, ArmorGuard, ArmorJob, ArmorVerdict,
-    AudioBackend, AudioError, BackendError, FinishReason, PrefixAttach, RingSink, StringSink,
-    TokenRing, TokenRingEntry, TokenSlot,
+    AudioBackend, AudioError, BackendError, FinishReason, PrefixAttach, PreparedArmor, RingSink,
+    StringSink, TokenRing, TokenRingEntry, TokenSlot,
 };
 use crate::keys::{AuthContext, KeyError, KeyStore};
 use crate::metrics::Metrics;
@@ -590,8 +590,16 @@ async fn run_armor(
     let task_cancel = cancel.clone();
     let gate_scheduler = scheduler.clone();
     let mut handle = tokio::task::spawn_blocking(move || -> Result<ArmorVerdict, ArmorError> {
-        // Exact native token-budget preflight runs before FabricGate.
-        armor.preflight_tool_calls(&job, &task_cancel)?;
+        // Tokenization, token-budget preflight, and deterministic pre-rails run
+        // outside FabricGate; a pre-rail denial returns SOFT_DENY without ever
+        // pausing GPU decode.
+        let prepared = armor.prepare_tool_calls(&job, deadline, &task_cancel)?;
+        let prepared = match prepared {
+            PreparedArmor::PreRailDenied(reason) => {
+                return Ok(ArmorVerdict::SoftDeny(reason));
+            }
+            PreparedArmor::Ready(prepared) => prepared,
+        };
         if task_cancel.is_cancelled() {
             return Err(ArmorError::Cancelled);
         }
@@ -608,7 +616,7 @@ async fn run_armor(
                 ArmorError::TimedOut
             });
         };
-        armor.inspect_tool_calls_cancellable(&job, deadline, &task_cancel)
+        armor.evaluate_prepared_tool_calls(prepared, &job, deadline, &task_cancel)
     });
     match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), &mut handle).await {
         Ok(joined) => {
