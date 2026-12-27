@@ -183,3 +183,14 @@ The 20 edited files, including this ledger, produced 216 performance matches, 34
 ### Open target checks
 
 No target GPU or cluster was accessed. The opt-in GPU tests and three-rank parity runner still need strict and WMMA comparisons, full versus sliced ViT, reuse on and off, checkpoint and token parity, and signed-zero broadcast checks. Exercise live distributed purge, concurrent snapshot eviction, restart and missing-rank rejection before deployment. Measure disk and DMA contention and run the interleaved V16 comparison described above. Neither a two-second TTFT nor a 20× to 50× vision speedup has been established.
+
+## Offline weight-codec negative census, 2026-12-27
+
+**Verdict: rejected. Keep 2-bit HMU2 for decode.** Do not retry either candidate below without a new encoding mechanism or hardware decode primitive.
+
+An offline lossless codec census against the real checkpoint weights evaluated two candidates for reducing decode weight bytes without modifying native published weights or precision:
+
+- **1-bit top-2 routed scale coding:** drops exception-free routed expert matrices from `44,549 / 47,232` to `0 / 47,232` per rank (every matrix spills into the exception path) and grows MTP scale storage by `+52%`. Rejected as a net storage and decode regression.
+- **Two-field BF16 Huffman coding:** cuts attention weight bytes by `18.36%` and overall `M=1` active bytes by `8.18%`, but raises decode cost to `26.75` instructions per element compared to `7.5` instructions per element for the existing unpack path (`3.57x` instruction overhead for an `8.18%` byte reduction). Rejected for decode because decode compute overhead outweighs the modest bandwidth reduction.
+
+Retain the existing 2-bit HMU2 scale packing for all decode and prefill paths.
