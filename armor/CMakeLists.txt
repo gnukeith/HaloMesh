@@ -13,7 +13,7 @@ if(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/.gitignore")
 endif()
 
 set(ARMOR_SOURCES src/armor.cpp src/prerails.cpp src/consent.cpp src/kernels.cpp src/model.cpp src/thread_pool.cpp
-    src/tp3_transport.cpp src/tp3_model.cpp src/tokenizer.cpp src/safetensors.cpp)
+    src/tokenizer.cpp src/safetensors.cpp)
 set(ARMOR_CXX_FLAGS -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Werror -fvisibility=hidden
     -mtune=znver5 -fno-math-errno -fno-trapping-math
     -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512bf16 -mfma)
@@ -21,7 +21,7 @@ set(ARMOR_CXX_FLAGS -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Werror -fvisibility=h
 add_library(halomesh_armor SHARED ${ARMOR_SOURCES})
 target_include_directories(halomesh_armor PUBLIC include PRIVATE src)
 target_compile_options(halomesh_armor PRIVATE ${ARMOR_CXX_FLAGS})
-target_link_libraries(halomesh_armor PRIVATE OpenMP::OpenMP_CXX pthread)
+target_link_libraries(halomesh_armor PRIVATE pthread)
 
 add_library(halomesh_armor_static STATIC ${ARMOR_SOURCES})
 target_include_directories(halomesh_armor_static PUBLIC include PRIVATE src)
@@ -39,6 +39,11 @@ target_include_directories(test_armor_unit PRIVATE include src)
 target_compile_options(test_armor_unit PRIVATE ${ARMOR_CXX_FLAGS})
 target_link_libraries(test_armor_unit PRIVATE halomesh_armor_static OpenMP::OpenMP_CXX)
 add_test(NAME armor_unit COMMAND test_armor_unit)
+
+add_executable(test_consent_reference_fidelity tests/test_consent_reference_fidelity.cpp)
+target_compile_options(test_consent_reference_fidelity PRIVATE ${ARMOR_CXX_FLAGS})
+target_link_libraries(test_consent_reference_fidelity PRIVATE halomesh_armor_static)
+add_test(NAME consent_reference_fidelity COMMAND test_consent_reference_fidelity)
 
 add_executable(test_tokenizer_merges tests/test_tokenizer_merges.cpp)
 target_include_directories(test_tokenizer_merges PRIVATE include src)
@@ -63,12 +68,6 @@ target_include_directories(test_spin_barrier_pool PRIVATE include src)
 target_compile_options(test_spin_barrier_pool PRIVATE ${ARMOR_CXX_FLAGS})
 target_link_libraries(test_spin_barrier_pool PRIVATE halomesh_armor_static OpenMP::OpenMP_CXX)
 add_test(NAME spin_barrier_pool COMMAND test_spin_barrier_pool)
-
-add_executable(test_tp3_sharding tests/test_tp3_sharding.cpp)
-target_include_directories(test_tp3_sharding PRIVATE include src)
-target_compile_options(test_tp3_sharding PRIVATE ${ARMOR_CXX_FLAGS})
-target_link_libraries(test_tp3_sharding PRIVATE halomesh_armor_static OpenMP::OpenMP_CXX)
-add_test(NAME tp3_sharding COMMAND test_tp3_sharding)
 
 add_executable(test_armor_real tests/test_armor_real.cpp)
 target_include_directories(test_armor_real PRIVATE include src)
@@ -95,10 +94,17 @@ if(DEFINED ENV{HALOMESH_D1_MODEL} AND NOT "$ENV{HALOMESH_D1_MODEL}" STREQUAL "")
 endif()
 
 # The default Armor library keeps its local CPU ABI and has no RDMA link dependency.
-add_library(halomesh_armor_tp3 STATIC src/tp3_consent.cpp src/tp3_guard.cpp)
+add_library(halomesh_armor_tp3 STATIC src/tp3_consent.cpp src/tp3_guard.cpp
+    src/tp3_transport.cpp src/tp3_model.cpp)
 target_compile_options(halomesh_armor_tp3 PRIVATE ${ARMOR_CXX_FLAGS})
 target_include_directories(halomesh_armor_tp3 PUBLIC include ../kernels/transport/include PRIVATE src)
 target_link_libraries(halomesh_armor_tp3 PUBLIC halomesh_armor_static)
+add_executable(test_tp3_sharding tests/test_tp3_sharding.cpp)
+target_include_directories(test_tp3_sharding PRIVATE include src)
+target_compile_options(test_tp3_sharding PRIVATE ${ARMOR_CXX_FLAGS})
+target_link_libraries(test_tp3_sharding PRIVATE halomesh_armor_tp3)
+add_test(NAME tp3_sharding COMMAND test_tp3_sharding)
+
 add_executable(test_tp3_consent tests/test_tp3_consent.cpp)
 target_compile_options(test_tp3_consent PRIVATE ${ARMOR_CXX_FLAGS})
 target_include_directories(test_tp3_consent PRIVATE src)
