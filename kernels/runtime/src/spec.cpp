@@ -1275,7 +1275,9 @@ hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> reques
             return HM_ENGINE_E_PROTOCOL;
     }
     DraftBatch batch;
-    auto st = plan_drafts(e, requests, active, batch, e.suffix_limit ? step : 0);
+    // Unconditionally defer learned drafting off the Token-0 / emit critical path;
+    // resolve_drafts runs the drafter at the start of the next verification step.
+    auto st = plan_drafts(e, requests, active, batch, step);
     if (st != HM_ENGINE_OK || !batch.size) return st;
     return run_drafts(e, batch, step);
 }
@@ -1290,9 +1292,9 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
         unsigned first = base;
         if (slot.token_count > plan.rows.size() - base) return HM_ENGINE_E_PROTOCOL;
         base += slot.token_count;
-        // With seeds enabled every learned verification needs its offer.
+        // Every learned verification slot carries a deferred offer resolved here.
         bool learned = !slot.kind && !slot.draft_source && slot.token_count > 1;
-        if (slot.deferred != (learned && e.suffix_limit)) return HM_ENGINE_E_PROTOCOL;
+        if (slot.deferred != learned) return HM_ENGINE_E_PROTOCOL;
         if (!slot.deferred) continue;
         auto *s = seq_lookup(e, slot.seq_id, false);
         if (!plan.spec_verify || plan.spec_replay ||
