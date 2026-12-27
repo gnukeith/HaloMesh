@@ -435,9 +435,7 @@ apply_plan() {
   if [[ "$NO_STOP_SERVICE" -eq 0 ]]; then
     run_cmd sudo install -d -m 0700 "$STATE_DIR"
     if systemctl is-active --quiet "$SERVICE"; then
-      if [[ ! -f "${STATE_DIR}/service.active" ]]; then
-        run_shell "systemctl is-active '${SERVICE}' > '${STATE_DIR}/service.active'"
-      fi
+      run_shell "if [ ! -f '${STATE_DIR}/service.active' ]; then systemctl is-active '${SERVICE}' > '${STATE_DIR}/service.active'; fi"
       run_cmd sudo systemctl stop "$SERVICE"
       stopped=1
     fi
@@ -456,9 +454,9 @@ apply_plan() {
     exit 1
   fi
   print_note "Stop LLDP agents; LFC and PFC cannot coexist."
-  if [[ "$NO_STOP_SERVICE" -eq 0 && ! -f "${STATE_DIR}/lldp_units.active" ]]; then
+  if [[ "$NO_STOP_SERVICE" -eq 0 ]]; then
     if [[ "$APPLY" -eq 1 ]]; then
-      run_shell "for u in lldpad.service lldpad.socket lldpd.service; do if systemctl is-active --quiet \"\$u\"; then echo \"\$u\"; fi; done > '${STATE_DIR}/lldp_units.active'"
+      run_shell "if [ ! -f '${STATE_DIR}/lldp_units.active' ]; then for u in lldpad.service lldpad.socket lldpd.service; do if systemctl is-active --quiet \"\$u\"; then echo \"\$u\"; fi; done > '${STATE_DIR}/lldp_units.active'; fi"
     else
       print_note "Save active LLDP units once to ${STATE_DIR}/lldp_units.active"
     fi
@@ -471,9 +469,7 @@ apply_plan() {
     iface="${INTERFACES[$idx]}"
     if [[ -e "/sys/class/net/${iface}" ]]; then
       saved_mtu=$(cat "/sys/class/net/${iface}/mtu" 2>/dev/null || echo 1500)
-      if [[ ! -f "${STATE_DIR}/${iface}.mtu" ]]; then
-        run_shell "printf '%s\n' '${saved_mtu}' > '${STATE_DIR}/${iface}.mtu'"
-      fi
+      run_shell "if [ ! -f '${STATE_DIR}/${iface}.mtu' ]; then printf '%s\n' '${saved_mtu}' > '${STATE_DIR}/${iface}.mtu'; fi"
     fi
     iface_driver="$(driver_of "$iface" || true)"
     do_ice_config=1
@@ -647,21 +643,53 @@ rollback_plan() {
   run_cmd sudo rm -f "$UNIT_FILE"
   run_cmd sudo systemctl daemon-reload
   run_cmd sudo systemctl disable halomesh-rdma.service 2>/dev/null || true
+  local state_sudo=""
+  local state_unreadable=0
+  if [[ "$EUID" -ne 0 ]]; then
+    if [[ "$APPLY" -eq 1 ]]; then
+      state_sudo="sudo"
+    elif [[ ! -r "$STATE_DIR" ]]; then
+      if sudo -n true 2>/dev/null; then
+        state_sudo="sudo -n"
+      else
+        state_unreadable=1
+      fi
+    fi
+  fi
+  if [[ "$state_unreadable" -eq 1 ]]; then
+    print_note "Note: ${STATE_DIR} is root-only (0700) and non-interactive sudo is unavailable; saved baseline values cannot be previewed (run with sudo or --rollback --apply)."
+  fi
+  state_dir_exists() {
+    if [[ -n "$state_sudo" ]]; then $state_sudo test -d "$STATE_DIR"
+    else [[ -r "$STATE_DIR" && -d "$STATE_DIR" ]]; fi
+  }
+  state_file_exists() {
+    if [[ -n "$state_sudo" ]]; then $state_sudo test -f "$1"
+    else [[ -r "$1" && -f "$1" ]]; fi
+  }
+  state_read_file() {
+    if [[ -n "$state_sudo" ]]; then $state_sudo cat "$1" 2>/dev/null || true
+    else cat "$1" 2>/dev/null || true; fi
+  }
+  state_list_irq_files() {
+    if [[ -n "$state_sudo" ]]; then $state_sudo find "$STATE_DIR" -maxdepth 1 -type f -name 'irq_*.affinity' 2>/dev/null | sort
+    else find "$STATE_DIR" -maxdepth 1 -type f -name 'irq_*.affinity' 2>/dev/null | sort; fi
+  }
   print_note "Restore saved NIC MSI-X IRQ affinities and irqbalance state."
-  if [[ -d "$STATE_DIR" ]]; then
-    for f in "${STATE_DIR}"/irq_*.affinity; do
-      [[ -e "$f" ]] || continue
+  if state_dir_exists; then
+    while IFS= read -r f; do
+      [[ -n "$f" ]] || continue
       irq="${f##*/irq_}"
       irq="${irq%.affinity}"
       [[ "$irq" =~ ^[0-9]+$ ]] || continue
-      saved_aff="$(cat "$f" 2>/dev/null || true)"
+      saved_aff="$(state_read_file "$f")"
       if [[ "$saved_aff" =~ ^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$ ]]; then
         run_cmd sudo sh -c "echo '${saved_aff}' > '/proc/irq/${irq}/smp_affinity_list'"
       fi
       run_cmd sudo rm -f "$f"
-    done
-    if [[ -f "${STATE_DIR}/irqbalance.was_enabled" ]]; then
-      if [[ "$(cat "${STATE_DIR}/irqbalance.was_enabled")" == "yes" ]]; then
+    done < <(state_list_irq_files)
+    if state_file_exists "${STATE_DIR}/irqbalance.was_enabled"; then
+      if [[ "$(state_read_file "${STATE_DIR}/irqbalance.was_enabled")" == "yes" ]]; then
         run_cmd sudo systemctl enable --now irqbalance.service
       fi
       run_cmd sudo rm -f "${STATE_DIR}/irqbalance.was_enabled"
@@ -684,9 +712,9 @@ rollback_plan() {
     else
       print_note "Interface ${iface}: non-ice rxe interface; restore MTU and ARP only."
     fi
-    if [[ -f "${STATE_DIR}/${iface}.mtu" ]]; then
+    if state_file_exists "${STATE_DIR}/${iface}.mtu"; then
       local mtu
-      mtu=$(cat "${STATE_DIR}/${iface}.mtu")
+      mtu="$(state_read_file "${STATE_DIR}/${iface}.mtu")"
       run_cmd sudo ip link set dev "$iface" mtu "$mtu"
       run_cmd sudo rm -f "${STATE_DIR}/${iface}.mtu"
     else
@@ -710,18 +738,18 @@ rollback_plan() {
     run_cmd sudo firewall-cmd --reload
   fi
   run_cmd sudo modprobe irdma
-  if [[ "$NO_STOP_SERVICE" -eq 0 && -f "${STATE_DIR}/service.active" ]]; then
-    if [[ "$(cat "${STATE_DIR}/service.active")" == "active" ]]; then
+  if [[ "$NO_STOP_SERVICE" -eq 0 ]] && state_file_exists "${STATE_DIR}/service.active"; then
+    if [[ "$(state_read_file "${STATE_DIR}/service.active")" == "active" ]]; then
       run_cmd sudo systemctl start "$SERVICE"
     fi
     run_cmd sudo rm -f "${STATE_DIR}/service.active"
   fi
-  if [[ "$NO_STOP_SERVICE" -eq 0 && -f "${STATE_DIR}/lldp_units.active" ]]; then
+  if [[ "$NO_STOP_SERVICE" -eq 0 ]] && state_file_exists "${STATE_DIR}/lldp_units.active"; then
     print_note "Restore active LLDP services saved in the original baseline."
     while IFS= read -r lldp_unit; do
       [[ -n "$lldp_unit" ]] || continue
       run_cmd sudo systemctl start "$lldp_unit"
-    done < "${STATE_DIR}/lldp_units.active"
+    done < <(state_read_file "${STATE_DIR}/lldp_units.active")
     run_cmd sudo rm -f "${STATE_DIR}/lldp_units.active"
   else
     print_note "No saved LLDP baseline; restore LLDP services manually if this host needs them."

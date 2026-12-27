@@ -164,21 +164,9 @@ fi
 # Preserve the original boot/ZRAM/TTM baseline once across repeated applies.
 run_cmd sudo install -d -m 0755 "$STATE_DIR"
 if [[ "$APPLY" -eq 1 ]]; then
-  if [[ ! -f "${STATE_DIR}/default_target" ]]; then
-    systemctl get-default 2>/dev/null > "${STATE_DIR}/default_target" || true
-  fi
-  if [[ ! -f "${STATE_DIR}/zram_saved" ]]; then
-    if [[ -f /etc/systemd/zram-generator.conf ]]; then
-      cp -a /etc/systemd/zram-generator.conf "${STATE_DIR}/zram-generator.conf.orig"
-      echo present > "${STATE_DIR}/zram_saved"
-    else
-      echo absent > "${STATE_DIR}/zram_saved"
-    fi
-  fi
-  if [[ ! -f "${STATE_DIR}/ttm_args" ]]; then
-    grep -oE 'ttm\.(pages_limit|page_pool_size)=[0-9]+' /proc/cmdline 2>/dev/null \
-      | tr '\n' ' ' | sed 's/ $//' > "${STATE_DIR}/ttm_args" || true
-  fi
+  run_shell "if [ ! -f '${STATE_DIR}/default_target' ]; then systemctl get-default 2>/dev/null > '${STATE_DIR}/default_target' || true; fi"
+  run_shell "if [ ! -f '${STATE_DIR}/zram_saved' ]; then if [ -f /etc/systemd/zram-generator.conf ]; then cp -a /etc/systemd/zram-generator.conf '${STATE_DIR}/zram-generator.conf.orig' && echo present > '${STATE_DIR}/zram_saved'; else echo absent > '${STATE_DIR}/zram_saved'; fi; fi"
+  run_shell "if [ ! -f '${STATE_DIR}/ttm_args' ]; then grep -oE 'ttm\\.(pages_limit|page_pool_size)=[0-9]+' /proc/cmdline 2>/dev/null | tr '\\n' ' ' | sed 's/ \$//' > '${STATE_DIR}/ttm_args' || true; fi"
 else
   echo "# Save original default target, ZRAM config, and TTM args once under ${STATE_DIR}"
 fi
