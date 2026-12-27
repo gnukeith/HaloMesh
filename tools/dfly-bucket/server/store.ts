@@ -219,16 +219,77 @@ export function computeDedupHash(trace: IngestTrace): string {
   return h.digest("hex");
 }
 
-/** Deterministic 80/10/10 split keyed by prompt prefix anchor so multi-turn
- *  sessions never leak across train/val/test. */
+const SPLIT_ANCHOR_MAX_CHARS = 16_384;
+
+function normalizeAnchor(text: string): string {
+  return text.replace(/\r\n/g, "\n").trim().slice(0, SPLIT_ANCHOR_MAX_CHARS);
+}
+
+function extractMessageText(content: unknown, depth = 0): string {
+  if (depth > 4) return "";
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      if (!isRecord(block)) continue;
+      if (typeof block.text === "string") {
+        parts.push(block.text);
+      } else if (block.type === "tool_result") {
+        const nested = extractMessageText(block.content, depth + 1);
+        if (nested.length > 0) parts.push(nested);
+      }
+    }
+    return parts.join("\n");
+  }
+  if (isRecord(content) && typeof content.text === "string") return content.text;
+  return "";
+}
+
+function conversationAnchor(trace: IngestTrace): string | null {
+  const messages = trace.messages;
+  if (!Array.isArray(messages) || messages.length === 0) return null;
+  let fallback: string | null = null;
+  for (const raw of messages) {
+    if (!isRecord(raw)) continue;
+    const role = typeof raw.role === "string" ? raw.role : "";
+    if (role === "system" || role === "developer") continue;
+    const content = normalizeAnchor(extractMessageText(raw.content));
+    let toolCalls = "";
+    if (Array.isArray(raw.tool_calls) && raw.tool_calls.length > 0) {
+      const serialized = JSON.stringify(raw.tool_calls);
+      if (typeof serialized === "string") {
+        toolCalls = normalizeAnchor(serialized);
+      }
+    }
+    const body = content.length > 0 ? content : toolCalls;
+    if (body.length === 0) continue;
+    if (role === "user") {
+      return `user\0${body}`;
+    }
+    if (fallback === null) {
+      fallback = `${role}\0${body}`;
+    }
+  }
+  return fallback;
+}
+
+/** Deterministic 80/10/10 split keyed by conversation identity past any
+ *  static system/tools preamble, so multi-turn sessions stay in one split
+ *  while distinct tasks spread across train/val/test. Legacy traces without
+ *  `messages` fall back to their token prefix or preview. */
 export function assignSplit(trace: IngestTrace): SplitName {
   const h = createHash("sha256");
   h.update(String(trace.user_id));
-  h.update(":");
-  if (trace.prompt_token_ids && trace.prompt_token_ids.length > 0) {
-    // Anchor on the first 256 prompt tokens (system + session header)
+  h.update("\0");
+  const anchor = conversationAnchor(trace);
+  if (anchor !== null) {
+    h.update("conversation\0");
+    h.update(anchor);
+  } else if (trace.prompt_token_ids && trace.prompt_token_ids.length > 0) {
+    h.update("pids\0");
     h.update(trace.prompt_token_ids.slice(0, 256).join(","));
   } else {
+    h.update("preview\0");
     h.update(trace.prompt_preview.slice(0, 256));
   }
   const digest = h.digest();

@@ -45,6 +45,8 @@ const store = new TraceBucketStore(BUCKET_DIR);
 const ingestToken = loadIngestToken();
 const sseClients = new Set<ReadableStreamDefaultController<Uint8Array>>();
 const encoder = new TextEncoder();
+const STATS_BROADCAST_COALESCE_MS = 250;
+let statsBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
 
 function broadcastStats(): void {
   if (sseClients.size === 0) return;
@@ -56,6 +58,17 @@ function broadcastStats(): void {
       sseClients.delete(client);
     }
   }
+}
+
+// Ingest can arrive far faster than dashboards need updates; coalesce bursts
+// into at most one stats query/broadcast per window instead of running the
+// SQLite aggregates and statfs per trace.
+function scheduleStatsBroadcast(): void {
+  if (sseClients.size === 0 || statsBroadcastTimer !== null) return;
+  statsBroadcastTimer = setTimeout(() => {
+    statsBroadcastTimer = null;
+    broadcastStats();
+  }, STATS_BROADCAST_COALESCE_MS);
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -176,7 +189,7 @@ const server = Bun.serve({
         return jsonResponse({ error: parsed.error }, 400);
       }
       const result = store.ingest(parsed.trace);
-      broadcastStats();
+      scheduleStatsBroadcast();
       return jsonResponse(result, result.duplicate ? 200 : 201);
     }
 
@@ -188,16 +201,17 @@ const server = Bun.serve({
   },
 });
 
-process.on("SIGINT", () => {
+function shutdown(): void {
+  if (statsBroadcastTimer !== null) {
+    clearTimeout(statsBroadcastTimer);
+    statsBroadcastTimer = null;
+  }
   server.stop();
   store.close();
   process.exit(0);
-});
-process.on("SIGTERM", () => {
-  server.stop();
-  store.close();
-  process.exit(0);
-});
+}
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);
 
 process.stdout.write(
   `halomesh-dfly-bucket listening on http://${server.hostname}:${server.port} (dir=${BUCKET_DIR}, auth=${ingestToken.length > 0 ? "bearer" : "open"})\n`,

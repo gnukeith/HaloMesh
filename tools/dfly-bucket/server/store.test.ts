@@ -138,6 +138,107 @@ describe("TraceBucketStore", () => {
     }
   });
 
+  test("keys message-based splits past the static harness prefix and keeps multi-turn sessions grouped", () => {
+    const systemPrompt = "You are a coding harness. ".repeat(120);
+    const tools = [
+      {
+        type: "function",
+        function: {
+          name: "write_file",
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string" },
+              content: { type: "string" },
+            },
+          },
+        },
+      },
+    ];
+    const staticPrefixTokens = Array.from({ length: 300 }, (_, i) => i + 1);
+    const parseTrace = (payload: Record<string, unknown>) => {
+      const parsed = parseIngestTrace(payload);
+      if (!parsed.ok) throw new Error(parsed.error);
+      return parsed.trace;
+    };
+    const firstTask = "Refactor the scheduler queue in src/scheduler.rs";
+    const turnOne = parseTrace({
+      request_id: "conv-1-turn-1",
+      model: "deepseek-v4.1-flash-1214",
+      user_id: 17,
+      prompt_tokens: 400,
+      completion_tokens: 32,
+      prompt_token_ids: staticPrefixTokens,
+      completion_token_ids: [9001],
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: firstTask },
+      ],
+      tools,
+    });
+    const turnTwo = parseTrace({
+      request_id: "conv-1-turn-2",
+      model: "deepseek-v4.1-flash-1214",
+      user_id: 17,
+      prompt_tokens: 480,
+      completion_tokens: 48,
+      prompt_token_ids: [...staticPrefixTokens, 7001, 7002],
+      completion_token_ids: [9002],
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: firstTask },
+        { role: "assistant", content: "First pass done." },
+        { role: "user", content: "Add a regression test now." },
+      ],
+      tools,
+    });
+    const blockTurn = parseTrace({
+      request_id: "conv-1-block-turn",
+      model: "deepseek-v4.1-flash-1214",
+      user_id: 17,
+      prompt_tokens: 420,
+      completion_tokens: 24,
+      prompt_token_ids: staticPrefixTokens,
+      completion_token_ids: [9003],
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: [{ type: "text", text: firstTask }] },
+      ],
+      tools,
+    });
+    expect(assignSplit(turnOne)).toBe(assignSplit(turnTwo));
+    expect(assignSplit(blockTurn)).toBe(assignSplit(turnOne));
+
+    const counts: Record<"train" | "val" | "test", number> = { train: 0, val: 0, test: 0 };
+    const total = 500;
+    for (let index = 0; index < total; index++) {
+      const trace = parseTrace({
+        request_id: `task-${index}`,
+        model: "deepseek-v4.1-flash-1214",
+        user_id: 17,
+        prompt_tokens: 600,
+        completion_tokens: 96,
+        prompt_token_ids: staticPrefixTokens,
+        completion_token_ids: [1000 + index],
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: `Task ${index}: update module_${index}.ts and add focused tests.` },
+        ],
+        tools,
+      });
+      counts[assignSplit(trace)] += 1;
+    }
+    expect(counts.train).toBeGreaterThan(0);
+    expect(counts.val).toBeGreaterThan(0);
+    expect(counts.test).toBeGreaterThan(0);
+    expect(counts.train / total).toBeGreaterThan(0.7);
+    expect(counts.train / total).toBeLessThan(0.9);
+    expect(counts.val / total).toBeGreaterThan(0.04);
+    expect(counts.val / total).toBeLessThan(0.16);
+    expect(counts.test / total).toBeGreaterThan(0.04);
+    expect(counts.test / total).toBeLessThan(0.16);
+  });
+
   test("rejects malformed payloads cleanly", () => {
     expect(parseIngestTrace(null).ok).toBe(false);
     expect(parseIngestTrace({ model: "m" }).ok).toBe(false);
