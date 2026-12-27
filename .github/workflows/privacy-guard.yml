@@ -1,0 +1,87 @@
+name: Privacy & Secret Guard
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: privacy-guard-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  privacy-guard:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select trusted privacy guard script
+        id: guard
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          GUARD_PATH="ops/check_privacy.py"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ] && git cat-file -e "${BASE_SHA}:ops/check_privacy.py" 2>/dev/null; then
+            TRUSTED_GUARD="${RUNNER_TEMP}/trusted_check_privacy.py"
+            git show "${BASE_SHA}:ops/check_privacy.py" > "${TRUSTED_GUARD}"
+            GUARD_PATH="${TRUSTED_GUARD}"
+          fi
+          echo "path=${GUARD_PATH}" >> "$GITHUB_OUTPUT"
+
+      - name: Scan all tracked files for PII, secrets, and private infrastructure
+        env:
+          GUARD_PATH: ${{ steps.guard.outputs.path }}
+        run: python3 "$GUARD_PATH" --all
+
+      - name: Scan PR, pushed commits, and annotated tags for PII and secrets
+        env:
+          GUARD_PATH: ${{ steps.guard.outputs.path }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          ZERO="0000000000000000000000000000000000000000"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            python3 "$GUARD_PATH" --commit-range "${BASE_SHA}..${HEAD_SHA}"
+          elif [ "$AFTER_SHA" = "$ZERO" ]; then
+            exit 0
+          else
+            if [ "$REF_TYPE" = "tag" ]; then
+              python3 "$GUARD_PATH" --tag "$REF_NAME"
+            fi
+            if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "$ZERO" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+              python3 "$GUARD_PATH" --commit-range "${BEFORE_SHA}..${AFTER_SHA}^{commit}"
+            elif [ -n "$DEFAULT_BRANCH" ] && git rev-parse --verify --quiet "origin/${DEFAULT_BRANCH}" >/dev/null && [ "$(git rev-parse "origin/${DEFAULT_BRANCH}")" != "$(git rev-parse "${AFTER_SHA}^{commit}")" ]; then
+              python3 "$GUARD_PATH" --commit-range "origin/${DEFAULT_BRANCH}..${AFTER_SHA}^{commit}"
+            else
+              python3 "$GUARD_PATH" --commit-range "${AFTER_SHA}^{commit}"
+            fi
+          fi
+
+  privacy-guard-tests:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run privacy guard unit tests
+        run: python3 ops/test_check_privacy.py -v
