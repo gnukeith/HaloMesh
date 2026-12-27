@@ -577,17 +577,19 @@ hm_status_t launch_index(hm_context c, hm_index p, unsigned *maxima, unsigned ro
     return waves10 ? launch.template operator()<8, 10>() : launch.template operator()<8, 1>();
 }
 
-unsigned query_tile(unsigned m) {
+unsigned query_tile(unsigned m, bool compact) {
+    if (!compact) return m <= 4 ? 4 : m <= 8 ? 8 : 16;
     return m <= 4 ? 4 : m < 16 ? 8 : 16;
 }
 } // namespace
 
 hm_status_t hm_index_iu8(hm_context c, hm_index p) {
-    return launch_index(c, p, nullptr, p.m == 1 ? 1 : query_tile(p.m), true);
+    return launch_index(c, p, nullptr, p.m == 1 ? 1 : query_tile(p.m, p.candidate_ids != nullptr),
+                        true);
 }
 hm_status_t hm_index_iu8_with_maxima(hm_context c, hm_index p, unsigned *maxima) {
     if (!aligned(maxima, 4)) return HM_INVALID_ARGUMENT;
-    return launch_index(c, p, maxima, query_tile(p.m), true);
+    return launch_index(c, p, maxima, query_tile(p.m, p.candidate_ids != nullptr), true);
 }
 hm_status_t hm::bench::index_rows(hm_context c, hm_index p, unsigned rows, bool waves10) {
     if (rows != 1 && rows != 4 && rows != 8) return HM_INVALID_ARGUMENT;

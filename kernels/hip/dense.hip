@@ -678,7 +678,8 @@ hm_status_t hm_mode_a_gemv(hm_context c, const hm_bf16 *x, hm_mode_a w, float *y
 }
 template <class W, class Y>
 static hm_status_t launch_prefill(hm_context c, const hm_bf16 *x, W w, Y *y,
-                                  unsigned m, unsigned n, unsigned k, bool persistent = true) {
+                                  unsigned m, unsigned n, unsigned k, bool persistent = true,
+                                  bool cached = false) {
     if (!hm::valid(c) || !hm::aligned(x) || !matrix(w) || !hm::aligned(y, alignof(Y)) || !m ||
         m > 65535 * 64 || !n || n > INT32_MAX || !k || k % 16)
         return HM_INVALID_ARGUMENT;
@@ -686,7 +687,9 @@ static hm_status_t launch_prefill(hm_context c, const hm_bf16 *x, W w, Y *y,
         if (!hm::aligned(w)) return HM_INVALID_ARGUMENT;
     } else if (k % 32)
         return HM_INVALID_ARGUMENT;
-    if (m <= 16 && n <= INT32_MAX / 32 && !(k % 32)) return launch_rows(c, x, w, y, m, n, k);
+    if (m <= 16 && n <= INT32_MAX / 32 && !(k % 32))
+        return cached ? rows_with_load<bench::Load::normal, false>(c, x, w, y, m, n, k)
+                      : launch_rows(c, x, w, y, m, n, k);
     if constexpr (std::is_pointer_v<W> || (std::is_same_v<W, hm_zip3> && std::is_same_v<Y, float>)) {
         if (unsigned cols = persistent ? hm::persistent_cols(m, n, k, HM_TARGET_WGPS) : 0) {
             auto run = [&]<unsigned Cols>() {
@@ -759,6 +762,14 @@ hm_status_t hm_zip3_gemm(hm_context c, const hm_bf16 *x, hm_zip3 w, float *y, un
 hm_status_t hm_zip3_gemm_bf16(hm_context c, const hm_bf16 *x, hm_zip3 w, hm_bf16 *y, unsigned m,
                               unsigned n, unsigned k) {
     return launch_prefill(c, x, w, y, m, n, k);
+}
+hm_status_t hm_bf16_gemm_cached(hm_context c, const hm_bf16 *x, const hm_bf16 *w, float *y,
+                                unsigned m, unsigned n, unsigned k) {
+    return launch_prefill(c, x, w, y, m, n, k, true, true);
+}
+hm_status_t hm_zip3_gemm_cached(hm_context c, const hm_bf16 *x, hm_zip3 w, float *y, unsigned m,
+                                unsigned n, unsigned k) {
+    return launch_prefill(c, x, w, y, m, n, k, true, true);
 }
 
 hm_status_t hm_bf16_gemm_pair_bf16(hm_context c, const hm_bf16 *x, const hm_bf16 *a,
