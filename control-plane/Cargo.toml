@@ -25,6 +25,7 @@ arc-swap = "1"
 bytes = "1"
 futures-util = "0.3"
 base64 = "0.22"
+memchr = "2.8.4"
 tokenizers = { version = "1.0.0", features = ["regex"] }
 halomesh_core = { path = "core" }
 
