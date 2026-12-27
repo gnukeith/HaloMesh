@@ -12,7 +12,7 @@ use halomesh_control_plane::http::{AppConfig, AppState, build_router};
 use halomesh_control_plane::keys::KeyStore;
 use halomesh_control_plane::prefix::{Claim, CoalesceKey};
 use halomesh_control_plane::session::SESSION_HEADER;
-use halomesh_control_plane::speculation::SpecScope;
+use halomesh_control_plane::speculation::{SpecFormat, SpecScope};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -673,6 +673,117 @@ async fn session_header_is_strict_and_revoke_purges_speculation_and_sessions() {
     .await;
     assert_eq!(status, 200);
     assert_eq!(spy.purged.lock().expect("purged").len(), 2);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn chat_indexes_json_escaped_edit_views_and_key_revoke_purges_them() {
+    let dir = temp_dir("edit-views");
+    let admin_key = "hm1_admin_key_for_tests_0123456789abcdef";
+    let keys = Arc::new(
+        KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), Some(admin_key)).expect("keys"),
+    );
+    let user = keys.add_key(Some(42), true, false).expect("user");
+    let key_id = user.info.id;
+    let bearer = format!("Bearer {}", user.raw_key);
+    let bearer_admin = format!("Bearer {admin_key}");
+    let state = default_state(keys.clone(), Arc::new(MockBackend::new()));
+    let (addr, server) = spawn(state.clone()).await;
+    let source = "pub fn add(a: u32, b: u32) -> u32 {\n    let note = \"quoted \\\\ value\";\n    a + b\n}\n";
+    let body = serde_json::json!({
+        "model": "deepseek-v4.1",
+        "messages": [
+            {"role": "system", "content": "static harness prompt ".repeat(20)},
+            {"role": "user", "content": "fix the add function"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": source}
+        ],
+        "max_tokens": 8
+    })
+    .to_string();
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[("Authorization", bearer.as_str())],
+        &body,
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let quoted = serde_json::to_string(source).expect("escape source");
+    let escaped = &quoted[1..quoted.len() - 1];
+    let escaped_tokens = state.tokenizer.encode(escaped).expect("encode escaped");
+    assert!(escaped_tokens.len() > 8);
+    let context = &escaped_tokens[..escaped_tokens.len() - 3];
+    let expected_tail = &escaped_tokens[escaped_tokens.len() - 3..];
+    let scope = SpecScope {
+        user_id: 42,
+        model_id: model_scope_id("deepseek-v4.1"),
+        tokenizer_hash: state.scheduler.config().tokenizer_fingerprint,
+    };
+    {
+        let speculator = state.scheduler.speculator().lock().expect("speculator");
+        let plan = speculator
+            .query(scope, context)
+            .expect("escaped view match");
+        assert_eq!(plan.format, SpecFormat::JsonEscaped);
+        assert_eq!(plan.draft_tokens, expected_tail);
+        assert!(
+            speculator
+                .query(
+                    SpecScope {
+                        user_id: 43,
+                        ..scope
+                    },
+                    context,
+                )
+                .is_none()
+        );
+        assert!(
+            speculator
+                .query(
+                    SpecScope {
+                        model_id: model_scope_id("other-model"),
+                        ..scope
+                    },
+                    context,
+                )
+                .is_none()
+        );
+        assert!(
+            speculator
+                .query(
+                    SpecScope {
+                        tokenizer_hash: [9; 32],
+                        ..scope
+                    },
+                    context,
+                )
+                .is_none()
+        );
+    }
+
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        &format!("/admin/keys/{key_id}/revoke"),
+        &[("Authorization", bearer_admin.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    {
+        let speculator = state.scheduler.speculator().lock().expect("speculator");
+        assert!(
+            speculator.query(scope, context).is_none(),
+            "key revocation must purge format-aware speculation views"
+        );
+    }
 
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);

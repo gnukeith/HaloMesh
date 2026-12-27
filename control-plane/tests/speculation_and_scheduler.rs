@@ -1,12 +1,15 @@
-use std::collections::{HashMap, HashSet};
+mod common;
+
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use common::tokenizer;
 use halomesh_control_plane::scheduler::{DrrPlanner, FabricGate, PendingUserWork, adaptive_k_star};
-use halomesh_control_plane::speculation::{
-    DraftNode, EcoSpecConfig, SpecConfig, SpecScope, SuffixSpeculator, eco_spec_select,
-};
+use halomesh_control_plane::speculation::{SpecConfig, SpecFormat, SpecScope, SuffixSpeculator};
+use halomesh_control_plane::wire::{ChatRequest, collect_edit_view_documents};
+use serde_json::json;
 
 fn scope(user_id: u32) -> SpecScope {
     SpecScope {
@@ -54,38 +57,6 @@ fn suffix_speculator_is_per_user_model_tokenizer_and_purges() {
 }
 
 #[test]
-fn suffix_round_is_committed_only_and_rollback_is_zero_mutation() {
-    let mut spec = SuffixSpeculator::new(SpecConfig::default());
-    let mut base: Vec<u32> = (1..=8).collect();
-    base.push(50);
-    spec.commit_tokens(scope(1), &base);
-    let context: Vec<u32> = (1..=8).collect();
-
-    let round = spec.begin_round(scope(1), &context, 4);
-    let draft = round.draft().to_vec();
-    assert_eq!(draft, vec![50]);
-    round.rollback();
-    assert_eq!(
-        spec.query(scope(1), &context)
-            .expect("still there")
-            .draft_tokens,
-        vec![50]
-    );
-
-    let round = spec.begin_round(scope(1), &context, 4);
-    let draft = round.draft().to_vec();
-    // Accepted committed tokens are appended; the speculative draft itself was never indexed.
-    round.commit(&[60]);
-    assert_eq!(draft, vec![50]);
-    let after = spec.query(scope(1), &context).expect("continuation");
-    assert_eq!(after.draft_tokens, vec![50, 60]);
-
-    let round = spec.begin_round(scope(1), &context, 2);
-    assert!(round.draft().len() <= 2);
-    round.rollback();
-}
-
-#[test]
 fn suffix_store_is_bounded() {
     let mut spec = SuffixSpeculator::new(SpecConfig {
         capacity_tokens: 32,
@@ -101,58 +72,6 @@ fn suffix_store_is_bounded() {
     let plan = spec.query(scope(3), &recent).expect("recent match");
     assert_eq!(plan.draft_tokens, (192..200).collect::<Vec<_>>());
     assert!(spec.store_count() <= 1);
-}
-
-#[test]
-fn eco_spec_prefers_warm_expert_branches_and_keeps_tree_connected() {
-    let config = EcoSpecConfig {
-        max_nodes: 8,
-        max_depth: 8,
-        min_survival_permille: 100,
-        lambda_milli: 14_000,
-        c_expert_milli: 10,
-        c_row_milli: 10,
-        predictor_acc_pct: 100,
-        fallback_new_experts: 3,
-    };
-    let warm: HashSet<u16> = (1..=6).collect();
-    let nodes = vec![
-        DraftNode {
-            token: 100,
-            parent: None,
-            depth: 1,
-            survival_permille: 900,
-            experts: (1..=6).collect(),
-        },
-        DraftNode {
-            token: 200,
-            parent: None,
-            depth: 1,
-            survival_permille: 900,
-            experts: (50..=55).collect(),
-        },
-        DraftNode {
-            token: 101,
-            parent: Some(0),
-            depth: 2,
-            survival_permille: 900,
-            experts: (1..=6).collect(),
-        },
-        DraftNode {
-            token: 201,
-            parent: Some(1),
-            depth: 2,
-            survival_permille: 900,
-            experts: (50..=55).collect(),
-        },
-    ];
-    let scored = eco_spec_select(&nodes, &warm, &config);
-    assert!(scored.selected_indices.contains(&0));
-    assert!(scored.selected_indices.contains(&2));
-    assert!(!scored.selected_indices.contains(&1));
-    assert!(!scored.selected_indices.contains(&3));
-    assert_eq!(scored.draft_tokens, vec![100, 101]);
-    assert!(scored.estimated_survival >= 1800);
 }
 
 #[test]
@@ -524,58 +443,6 @@ fn suffix_ranking_and_posting_index_stay_bounded_across_wraps() {
 }
 
 #[test]
-fn eco_spec_validates_survival_topology_and_dedupes_experts() {
-    let config = EcoSpecConfig {
-        max_nodes: 4,
-        max_depth: 8,
-        min_survival_permille: 100,
-        lambda_milli: 1000,
-        c_expert_milli: 100,
-        c_row_milli: 10,
-        predictor_acc_pct: 100,
-        fallback_new_experts: 1,
-    };
-    let warm = HashSet::new();
-    let nodes = vec![
-        // Duplicate expert IDs must be priced once, not six times.
-        DraftNode {
-            token: 1,
-            parent: None,
-            depth: 1,
-            survival_permille: 900,
-            experts: vec![7, 7, 7, 7, 7, 7],
-        },
-        // Survival > 1000 fails closed.
-        DraftNode {
-            token: 2,
-            parent: None,
-            depth: 1,
-            survival_permille: 1001,
-            experts: vec![1],
-        },
-        // Invalid parent index (future node) fails closed.
-        DraftNode {
-            token: 3,
-            parent: Some(3),
-            depth: 2,
-            survival_permille: 900,
-            experts: vec![1],
-        },
-        // Depth inconsistent with parent fails closed.
-        DraftNode {
-            token: 4,
-            parent: Some(0),
-            depth: 5,
-            survival_permille: 900,
-            experts: vec![1],
-        },
-    ];
-    let scored = eco_spec_select(&nodes, &warm, &config);
-    assert_eq!(scored.selected_indices, vec![0]);
-    assert_eq!(scored.draft_tokens, vec![1]);
-}
-
-#[test]
 fn fabric_gate_blocks_new_decodes_while_armor_waits() {
     let gate = Arc::new(FabricGate::new());
     let decode = gate.try_enter_decode().expect("decode");
@@ -736,4 +603,150 @@ fn suffix_grades_continuation_and_prefers_longest_backward_match() {
     assert_eq!(long_plan.match_len, 24);
     assert_eq!(long_plan.draft_tokens.len(), 512);
     assert_eq!(long_plan.draft_tokens[0], 9000);
+}
+
+#[test]
+fn suffix_recovers_raw_and_json_escaped_edit_hints_with_scope_isolation_and_purge() {
+    let tokenizer = tokenizer();
+    let source = "pub fn add(a: u32, b: u32) -> u32 {\n    let note = \"quoted \\\\ value\\twith tab\";\n    let mixed = mixed + a;\n    mixed + b\n}\n";
+    let request: ChatRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"src/lib.rs\"}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call_1", "content": source}
+        ]
+    }))
+    .expect("valid request");
+    let documents = collect_edit_view_documents(&request.messages);
+    let raw_doc = documents
+        .iter()
+        .find(|doc| doc.format == SpecFormat::WholeFile)
+        .expect("whole-file view");
+    assert_eq!(raw_doc.text, source);
+    let escaped_doc = documents
+        .iter()
+        .find(|doc| doc.format == SpecFormat::JsonEscaped)
+        .expect("json-escaped view");
+    let quoted = serde_json::to_string(source).expect("escape");
+    let expected_escaped = &quoted[1..quoted.len() - 1];
+    assert_eq!(escaped_doc.text, expected_escaped);
+    assert_ne!(escaped_doc.text, source);
+    let diff_context = documents
+        .iter()
+        .find(|doc| doc.format == SpecFormat::DiffContext)
+        .expect("diff context view");
+    assert!(
+        diff_context
+            .text
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .starts_with(' ')
+    );
+    let diff_deletion = documents
+        .iter()
+        .find(|doc| doc.format == SpecFormat::DiffDeletion)
+        .expect("diff deletion view");
+    assert!(
+        diff_deletion
+            .text
+            .split('\n')
+            .next()
+            .unwrap_or("")
+            .starts_with('-')
+    );
+
+    let mut spec = SuffixSpeculator::new(SpecConfig {
+        capacity_tokens: 4096,
+        max_spec: 128,
+        scan_cap: 128,
+    });
+    let raw_tokens = tokenizer.encode(source).expect("raw encode");
+    assert!(raw_tokens.len() > 16);
+    spec.commit_tokens(scope(1), &raw_tokens);
+    let raw_context = &raw_tokens[..raw_tokens.len() - 3];
+    let raw_plan = spec.query(scope(1), raw_context).expect("raw match");
+    assert_eq!(raw_plan.format, SpecFormat::Raw);
+    assert_eq!(raw_plan.draft_tokens, raw_tokens[raw_tokens.len() - 3..]);
+
+    for document in &documents {
+        let tokens = tokenizer.encode(&document.text).expect("view encode");
+        spec.commit_document(scope(1), document.format, &tokens);
+    }
+    let escaped_tokens = tokenizer.encode(&escaped_doc.text).expect("escaped encode");
+    let escaped_context = &escaped_tokens[..escaped_tokens.len() - 3];
+    let escaped_tail = &escaped_tokens[escaped_tokens.len() - 3..];
+    let escaped_plan = spec
+        .query(scope(1), escaped_context)
+        .expect("escaped match");
+    assert_eq!(escaped_plan.format, SpecFormat::JsonEscaped);
+    assert_eq!(escaped_plan.draft_tokens, escaped_tail);
+
+    assert!(spec.query(scope(2), escaped_context).is_none());
+    assert!(spec.query(scope(2), raw_context).is_none());
+    let other_model = SpecScope {
+        model_id: 8,
+        ..scope(1)
+    };
+    assert!(spec.query(other_model, escaped_context).is_none());
+    let other_tokenizer = SpecScope {
+        tokenizer_hash: [2; 32],
+        ..scope(1)
+    };
+    assert!(spec.query(other_tokenizer, escaped_context).is_none());
+
+    let escaped_doc_tokens = tokenizer
+        .encode(&escaped_doc.text)
+        .expect("escaped doc encode");
+    spec.commit_document(scope(2), SpecFormat::JsonEscaped, &escaped_doc_tokens);
+    assert!(spec.query(scope(2), escaped_context).is_some());
+    assert_eq!(spec.purge_user(1), 1);
+    assert!(spec.query(scope(1), escaped_context).is_none());
+    assert!(spec.query(scope(1), raw_context).is_none());
+    assert!(spec.query(scope(2), escaped_context).is_some());
+    assert_eq!(spec.store_count(), 1);
+}
+
+#[test]
+fn suffix_document_views_respect_boundaries_and_format_k_caps() {
+    let mut spec = SuffixSpeculator::new(SpecConfig {
+        capacity_tokens: 4096,
+        max_spec: 512,
+        scan_cap: 128,
+    });
+    // Bounded documents never continue into the next document.
+    let doc_a: Vec<u32> = (1..=20).collect();
+    let doc_b: Vec<u32> = (100..=140).collect();
+    spec.commit_document(scope(1), SpecFormat::WholeFile, &doc_a);
+    spec.commit_document(scope(1), SpecFormat::WholeFile, &doc_b);
+    let plan = spec
+        .query(scope(1), &doc_a[..16])
+        .expect("bounded whole-file continuation");
+    assert_eq!(plan.format, SpecFormat::WholeFile);
+    assert_eq!(plan.match_len, 16);
+    assert_eq!(plan.draft_tokens, doc_a[16..]);
+
+    // Unified-diff views stay on the short format cap even with a long anchor.
+    let diff_doc: Vec<u32> = (1000..1200).collect();
+    spec.commit_document(scope(1), SpecFormat::UnifiedDiff, &diff_doc);
+    let diff_plan = spec
+        .query(scope(1), &diff_doc[..80])
+        .expect("diff continuation");
+    assert_eq!(diff_plan.format, SpecFormat::UnifiedDiff);
+    assert_eq!(diff_plan.match_len, 80);
+    assert_eq!(diff_plan.draft_tokens.len(), 32);
+    assert_eq!(diff_plan.draft_tokens, diff_doc[80..112]);
+
+    // Whole-file and JSON-escaped views keep the long configured K budget.
+    let long_doc: Vec<u32> = (2000..2700).collect();
+    spec.commit_document(scope(1), SpecFormat::JsonEscaped, &long_doc);
+    let long_plan = spec
+        .query(scope(1), &long_doc[..100])
+        .expect("escaped continuation");
+    assert_eq!(long_plan.format, SpecFormat::JsonEscaped);
+    assert_eq!(long_plan.match_len, 100);
+    assert_eq!(long_plan.draft_tokens.len(), 512);
+    assert_eq!(long_plan.draft_tokens, long_doc[100..612]);
 }

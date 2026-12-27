@@ -31,18 +31,16 @@ use crate::prefix::{
 };
 use crate::scheduler::{Scheduler, SchedulerCompletion, SchedulerError};
 use crate::session::{SESSION_HEADER, SessionKey, SessionRequest, parse_session_id};
+use crate::speculation::SpecScope;
 use crate::template::DsmlTemplatePlan;
 use crate::tokenizer::{HfTokenizer, IncrementalDetokenizer};
-use crate::trace_sink::{
-    TracePayload, TraceSampling, TraceSink, TraceToolCall, now_unix_ms,
-    prompt_preview_from_messages,
-};
+use crate::trace_sink::{TracePayload, TraceSampling, TraceSink, TraceToolCall, now_unix_ms};
 use crate::wire::{
-    ArmorAuthority, ArmorAuthorityError, ChatRequest, ChunkMeta, OutputEvent, OutputParser,
-    ParsedOutput, ParsedToolCall, build_prompt, content_chunk, finish_chunk, reasoning_chunk,
+    ArmorAuthority, ArmorAuthorityError, ChatMessage, ChatRequest, ChunkMeta, OutputEvent,
+    OutputParser, ParsedCallValidator, ParsedOutput, ParsedToolCall, build_prompt,
+    collect_edit_view_documents, content_chunk, finish_chunk, reasoning_chunk,
     resolve_format_options, resolve_max_tokens, resolve_sampling, role_chunk, sse_error_frame,
-    sse_frame, tool_args_chunk, tool_start_chunk, usage_chunk, validate_parsed_calls,
-    validate_tool_choice,
+    sse_frame, tool_args_chunk, tool_start_chunk, usage_chunk, validate_tool_choice,
 };
 
 #[derive(Debug, Clone)]
@@ -86,9 +84,8 @@ impl Default for AppConfig {
 struct TraceCapture {
     sink: Arc<TraceSink>,
     request_id: String,
-    prompt_token_ids: Vec<u32>,
-    messages: Value,
-    tools: Value,
+    prompt_token_ids: Arc<[u32]>,
+    raw_request_body: Bytes,
     has_tools_declared: bool,
     sampling: TraceSampling,
 }
@@ -110,7 +107,6 @@ impl TraceCapture {
         completion_token_ids: Vec<u32>,
         parsed: &ParsedOutput,
     ) {
-        let prompt_preview = prompt_preview_from_messages(&self.messages);
         let tool_calls = parsed
             .tool_calls
             .iter()
@@ -136,12 +132,13 @@ impl TraceCapture {
             has_tools_declared: self.has_tools_declared,
             prompt_token_ids: self.prompt_token_ids,
             completion_token_ids,
-            prompt_preview,
+            prompt_preview: String::new(),
             reasoning_content: parsed.reasoning.clone(),
             content: parsed.content.clone(),
             tool_calls,
-            messages: self.messages,
-            tools: self.tools,
+            messages: Value::Array(Vec::new()),
+            tools: Value::Array(Vec::new()),
+            raw_request_body: Some(self.raw_request_body),
             sampling: self.sampling,
         });
     }
@@ -966,6 +963,35 @@ async fn acquire_or_coalesce(
     }
 }
 
+/// Tokenize bounded edit document views and index them under the user's
+/// speculation scope. Only called when the backend consumes seed drafts; the
+/// scope mirrors the scheduler/worker scope so owner, model, and tokenizer
+/// isolation plus key-revocation purge cover document views too.
+fn commit_edit_views(state: &AppState, scope: SpecScope, messages: &[ChatMessage]) {
+    let documents = collect_edit_view_documents(messages);
+    if documents.is_empty() {
+        return;
+    }
+    let mut tokenized = Vec::with_capacity(documents.len());
+    for document in documents {
+        if let Ok(tokens) = state.tokenizer.encode(&document.text)
+            && !tokens.is_empty()
+        {
+            tokenized.push((document.format, tokens));
+        }
+    }
+    if tokenized.is_empty() {
+        return;
+    }
+    let speculator = state.scheduler.speculator();
+    for (format, tokens) in tokenized {
+        let Ok(mut guard) = speculator.lock() else {
+            return;
+        };
+        guard.commit_document(scope, format, &tokens);
+    }
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     req: Request,
@@ -996,33 +1022,24 @@ async fn chat_completions(
         return Err(ApiError::forbidden());
     }
     let armor_enforced = armor_decision == 2;
+    let call_validator = ParsedCallValidator::from_request(&request);
 
     let plan = build_prompt(&state.tokenizer, &request, thinking).map_err(ApiError::bad_request)?;
-    let trace_capture = state.config.trace_sink.as_ref().map(|sink| {
-        let raw_val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let messages = raw_val
-            .get("messages")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        let tools = raw_val
-            .get("tools")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        let has_tools_declared = tools.as_array().is_some_and(|a| !a.is_empty());
-        TraceCapture {
-            sink: sink.clone(),
-            request_id: completion_id(),
-            prompt_token_ids: plan.tokens.clone(),
-            messages,
-            tools,
-            has_tools_declared,
-            sampling: TraceSampling {
-                temperature: sampling.temperature,
-                top_p: sampling.top_p,
-                top_k: sampling.top_k,
-                seed: request.seed,
-            },
-        }
+    let trace_capture = state.config.trace_sink.as_ref().map(|sink| TraceCapture {
+        sink: sink.clone(),
+        request_id: completion_id(),
+        prompt_token_ids: plan.tokens.clone(),
+        raw_request_body: body.clone(),
+        has_tools_declared: request
+            .tools
+            .as_ref()
+            .is_some_and(|tools| !tools.is_empty()),
+        sampling: TraceSampling {
+            temperature: sampling.temperature,
+            top_p: sampling.top_p,
+            top_k: sampling.top_k,
+            seed: request.seed,
+        },
     });
     if !plan.images.is_empty() && !state.config.vision_enabled {
         return Err(ApiError::bad_request(
@@ -1127,6 +1144,17 @@ async fn chat_completions(
         }
         return Err(ApiError::unavailable("model backend is not available"));
     }
+    if state.scheduler.supports_seed_drafts() {
+        commit_edit_views(
+            &state,
+            SpecScope {
+                user_id: target_user,
+                model_id,
+                tokenizer_hash: state.scheduler.config().tokenizer_fingerprint,
+            },
+            &request.messages,
+        );
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let include_usage = request
         .stream_options
@@ -1168,7 +1196,7 @@ async fn chat_completions(
                 &auth,
                 target_user,
                 &request.model,
-                plan.tokens.clone(),
+                plan.tokens.to_vec(),
                 max_tokens,
                 sampling,
                 armor_enforced,
@@ -1233,7 +1261,8 @@ async fn chat_completions(
             .finish()
             .map_err(|err| ApiError::internal(format!("malformed model output: {err}")))?;
         let parsed = parser.parsed();
-        validate_parsed_calls(&request, &parsed)
+        call_validator
+            .validate(&parsed)
             .map_err(|err| ApiError::internal(format!("invalid model tool call: {err}")))?;
         armor_gate(
             state.armor.clone(),
@@ -1362,7 +1391,7 @@ async fn chat_completions(
                 &auth,
                 target_user,
                 &request.model,
-                plan.tokens.clone(),
+                plan.tokens.to_vec(),
                 max_tokens,
                 sampling,
                 armor_enforced,
@@ -1408,7 +1437,7 @@ async fn chat_completions(
             request.model.clone(),
             opt_out,
             cancel,
-            request.clone(),
+            call_validator,
             state.config.stream_idle_timeout,
             state.config.stream_keepalive,
             use_engine_text,
@@ -1468,7 +1497,7 @@ struct SseState {
     pending_tool_events: Vec<OutputEvent>,
     finalized: bool,
     cancel: Arc<AtomicBool>,
-    request: ChatRequest,
+    call_validator: ParsedCallValidator,
     idle_timeout: Duration,
     keepalive: Duration,
     trace_capture: Option<TraceCapture>,
@@ -1504,7 +1533,7 @@ impl SseState {
         model: String,
         armor_opt_out: bool,
         cancel: Arc<AtomicBool>,
-        request: ChatRequest,
+        call_validator: ParsedCallValidator,
         idle_timeout: Duration,
         keepalive: Duration,
         use_engine_text: bool,
@@ -1546,7 +1575,7 @@ impl SseState {
             pending_tool_events: Vec::new(),
             finalized: false,
             cancel,
-            request,
+            call_validator,
             idle_timeout,
             keepalive,
             trace_capture,
@@ -1728,7 +1757,7 @@ impl SseState {
             }
         }
         let parsed = self.parser.parsed();
-        if let Err(err) = validate_parsed_calls(&self.request, &parsed) {
+        if let Err(err) = self.call_validator.validate(&parsed) {
             self.fail(
                 &format!("invalid model tool call: {err}"),
                 "server_error",
