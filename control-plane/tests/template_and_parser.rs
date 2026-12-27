@@ -724,3 +724,57 @@ fn added_token_across_assistant_turns_drops_only_the_split_cut() {
     });
     assert_eq!(plan.prefix_boundaries, expected);
 }
+
+#[test]
+fn context_sensitive_system_whitespace_cannot_promote_an_extra_page() {
+    let t = tokenizer();
+    let req = request(
+        &json!({"model":"m","messages":[
+            {"role":"system","content": "policy ".repeat(124) + "  "},
+            {"role":"assistant","content":"｜abc"}
+        ]})
+        .to_string(),
+    );
+    let plan = build_prompt(&t, &req, false).unwrap();
+    let prefix = t
+        .encode(&plan.canonical[..plan.system_tools_byte_end.unwrap()])
+        .unwrap();
+    assert_eq!(prefix.len(), 127);
+    assert!(!plan.tokens.starts_with(&prefix));
+    assert_eq!(plan.system_tools_page, None);
+    assert!(plan.prefix_boundaries.is_empty());
+}
+
+#[test]
+fn context_sensitive_assistant_whitespace_drops_only_the_unstable_cut() {
+    let t = tokenizer();
+    let req = request(
+        &json!({"model":"m","messages":[
+            {"role":"system","content":"policy ".repeat(160)},
+            {"role":"user","content":"read ".repeat(160)},
+            {"role":"assistant","content":"report ".repeat(180) + "  ", "wo_eos":true},
+            {"role":"assistant","content":format!("｜abc{}", "done ".repeat(200))},
+            {"role":"user","content":"continue"}
+        ]})
+        .to_string(),
+    );
+    let plan = build_prompt(&t, &req, false).unwrap();
+    let split = plan.canonical.find("｜abc").unwrap();
+    assert!(
+        !plan
+            .tokens
+            .starts_with(&t.encode(&plan.canonical[..split]).unwrap())
+    );
+    let expected = [
+        plan.system_tools_byte_end.unwrap(),
+        plan.canonical.find(ASSISTANT).unwrap(),
+        plan.canonical.rfind(USER).unwrap(),
+    ]
+    .map(|end| {
+        let prefix = t.encode(&plan.canonical[..end]).unwrap();
+        assert!(plan.tokens.starts_with(&prefix));
+        (prefix.len() / 128 * 128) as u32
+    });
+    assert_eq!(plan.prefix_boundaries, expected);
+    assert_eq!(&*plan.tokens, t.encode(&plan.canonical).unwrap());
+}

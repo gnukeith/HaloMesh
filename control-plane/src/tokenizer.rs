@@ -39,10 +39,16 @@ impl From<std::io::Error> for TokenizerError {
 /// (byte end in the rendered text, exclusive token end in the full encoding).
 type PromptCuts = Vec<(usize, usize)>;
 
+#[derive(Clone, Copy, Default)]
+struct Piece {
+    bytes: u16,
+    isolated: bool,
+}
+
 pub struct HfTokenizer {
     inner: tokenizers::Tokenizer,
     hash: [u8; 32],
-    piece_bytes: Vec<u16>,
+    pieces: Vec<Piece>,
 }
 
 impl HfTokenizer {
@@ -52,28 +58,40 @@ impl HfTokenizer {
         let hash = *blake3::hash(&bytes).as_bytes();
         let inner =
             tokenizers::from_bytes(&bytes).map_err(|err| TokenizerError::Load(err.to_string()))?;
-        // ByteLevel spells each raw byte as one character, even for pieces of
-        // a UTF-8 code point. Added tokens instead contain literal UTF-8.
-        let mut piece_bytes = Vec::new();
+        // The raw and normalized added-token passes both precede regex splitting.
+        // With identity normalization they match literal strings. Reject the
+        // entire shortcut if any match can depend on its neighbors.
+        let mut pieces = Vec::new();
+        let added = inner.get_added_vocabulary();
         if matches!(inner.get_model(), tokenizers::pipeline::Model::BPE(bpe) if bpe.is_byte_level())
+            && inner.get_normalizers().is_empty()
+            && inner.get_piece_normalizer().is_none()
+            && inner.get_truncation().is_none()
+            && inner.get_padding().is_none()
+            && added
+                .get_added_tokens_decoder()
+                .all(|(_, a)| !a.single_word && !a.lstrip && !a.rstrip && !a.control)
         {
-            piece_bytes.resize(inner.get_vocab_size(true), 0);
-            for (id, added) in inner.get_added_vocabulary().get_added_tokens_decoder() {
-                if let Some(width) = piece_bytes.get_mut(id as usize) {
-                    *width = u16::try_from(added.content.len()).unwrap_or(0);
+            pieces.resize(inner.get_vocab_size(true), Piece::default());
+            for (id, token) in added.get_added_tokens_decoder() {
+                if let Some(piece) = pieces.get_mut(id as usize) {
+                    piece.bytes = u16::try_from(token.content.len()).unwrap_or(0);
+                    piece.isolated = true;
                 }
             }
-            // Like the ByteLevel decoder, prefer model bytes for shared IDs.
-            for (piece, id) in inner.get_vocab(false) {
-                if let Some(width) = piece_bytes.get_mut(id as usize) {
-                    *width = u16::try_from(piece.chars().count()).unwrap_or(0);
+            // ByteLevel spells each raw byte as one character. A shared ID
+            // can also come from ordinary BPE, so it cannot prove isolation.
+            for (text, id) in inner.get_vocab(false) {
+                if let Some(piece) = pieces.get_mut(id as usize) {
+                    piece.bytes = u16::try_from(text.chars().count()).unwrap_or(0);
+                    piece.isolated = false;
                 }
             }
         }
         Ok(Self {
             inner,
             hash,
-            piece_bytes,
+            pieces,
         })
     }
 
@@ -103,27 +121,31 @@ impl HfTokenizer {
         text: &str,
         ends: &[usize],
     ) -> Result<(Vec<u32>, PromptCuts), TokenizerError> {
-        if self.piece_bytes.is_empty() || self.inner.get_padding().is_some() {
-            let (ids, indices) = self.encode_verified_boundaries(text, ends)?;
-            return Ok((
-                ids,
-                ends.iter()
-                    .copied()
-                    .zip(indices.unwrap_or_default())
-                    .collect(),
-            ));
+        let ends = ends
+            .chunk_by(|a, b| a == b)
+            .map(|group| group[0])
+            .filter(|&end| end > 0 && end < text.len() && text.is_char_boundary(end));
+        let mut matched = Vec::new();
+        if self.pieces.is_empty() {
+            let ids = self.encode(text)?;
+            for end in ends {
+                let prefix = self.encode(&text[..end])?;
+                if !prefix.is_empty() && prefix.len() < ids.len() && ids.starts_with(&prefix) {
+                    matched.push((end, prefix.len()));
+                }
+            }
+            return Ok((ids, matched));
         }
         let mut ids = Vec::with_capacity(text.len() / 4);
         self.inner
             .encode_into(text, &EncodeOptions::no_specials(), &mut ids)
             .map_err(|err| TokenizerError::Encode(err.to_string()))?;
         let ids: Vec<u32> = ids.into_iter().map(tokenizers::Token::id).collect();
-        let mut matched = Vec::new();
-        if ends.is_empty() || ids.is_empty() {
+        let mut cuts = ends.peekable();
+        if cuts.peek().is_none() || ids.is_empty() {
             return Ok((ids, matched));
         }
-        // Normalization, stripped whitespace or truncation can invalidate
-        // offsets. Require the entire byte stream (including specials) back.
+        // Ensure piece offsets refer to the original input, including specials.
         let decoded = self
             .inner
             .decode(&ids, &DecodeOptions::keep_specials())
@@ -131,20 +153,37 @@ impl HfTokenizer {
         if decoded != text {
             return Ok((ids, matched));
         }
-        let mut cuts = ends.iter().copied().peekable();
         let mut offset = 0;
+        let (mut start_byte, mut start_token) = (0, 0);
         for (index, &id) in ids.iter().enumerate() {
-            let Some(&width) = self.piece_bytes.get(id as usize).filter(|&&n| n != 0) else {
+            let Some(piece) = self.pieces.get(id as usize).filter(|p| p.bytes != 0) else {
                 return Ok((ids, Vec::new()));
             };
-            offset += usize::from(width);
+            offset += usize::from(piece.bytes);
+            let next = index + 1;
+            if piece.isolated {
+                (start_byte, start_token) = (offset, next);
+            }
             while let Some(&end) = cuts.peek()
                 && end <= offset
             {
-                if end == offset && index + 1 < ids.len() {
-                    matched.push((end, index + 1));
-                }
                 cuts.next();
+                if end != offset || next == ids.len() {
+                    continue;
+                }
+                // Leftmost literal matches before a cut survive truncation.
+                // At an added token the preceding regex input is complete.
+                // Otherwise recheck just the open piece, since even trailing
+                // whitespace can change token IDs with right context.
+                if piece.isolated
+                    || self
+                        .pieces
+                        .get(ids[next] as usize)
+                        .is_some_and(|p| p.isolated)
+                    || self.encode(&text[start_byte..end])? == ids[start_token..next]
+                {
+                    matched.push((end, next));
+                }
             }
         }
         if offset != text.len() {
@@ -299,13 +338,15 @@ mod tests {
 
     fn fixture_tokenizer() -> Option<HfTokenizer> {
         let path = std::env::var("HALOMESH_TOKENIZER_PATH").ok()?;
-        HfTokenizer::from_file(path).ok()
+        Some(HfTokenizer::from_file(path).expect("configured tokenizer"))
     }
 
     #[test]
     fn prompt_cuts_ignore_splits_inside_special_tokens_and_bpe_pieces() {
-        let t = fixture_tokenizer().expect("published tokenizer");
-        assert!(!t.piece_bytes.is_empty());
+        let Some(t) = fixture_tokenizer() else {
+            return;
+        };
+        assert!(!t.pieces.is_empty());
         let left = "\u{1f30d} hello";
         let right = "<｜User｜>";
         let text = format!("{left}{right}world");
@@ -323,6 +364,107 @@ mod tests {
             (end, prefix.len())
         });
         assert_eq!(cuts, expected);
+    }
+
+    #[test]
+    fn context_sensitive_whitespace_requires_prefix_identity() {
+        let Some(t) = fixture_tokenizer() else {
+            return;
+        };
+        let (ids, cuts) = t.encode_prompt("ab  ｜", &[4]).unwrap();
+        assert_eq!(ids, [425, 223, 223, 28217]);
+        assert_eq!(t.encode("ab  ").unwrap(), [425, 262]);
+        assert!(cuts.is_empty(), "{cuts:?}");
+    }
+
+    #[test]
+    fn adversarial_prompt_cuts_match_independent_prefix_encodes() {
+        let Some(mut t) = fixture_tokenizer() else {
+            return;
+        };
+        let starts = [
+            "",
+            "ab",
+            "中",
+            "e\u{301}",
+            "0",
+            "<｜",
+            "<｜User",
+            "｜DSML",
+            "<think>",
+            "<｜User｜>",
+            "<｜end▁of▁sentence｜>",
+            "<｜Assistant｜>x",
+        ];
+        let tails = [
+            "ab",
+            "a",
+            "1234",
+            "文",
+            "｜",
+            "<",
+            "<｜Us",
+            "｜DSML｜",
+            "<｜Assistant｜>",
+            "…",
+            "\u{1f30d}",
+            "x\r\n",
+        ];
+        let spaces = [
+            "", " ", "  ", "   ", "\t", "\t ", " \t", "\n", "\r", "\r\n", "\n  ", "  \n", "\u{a0}",
+            "\u{3000}", " \t  ",
+        ];
+        let suffixes = [
+            "｜",
+            "｜abc",
+            "!",
+            "。",
+            "中",
+            "  A",
+            "\t",
+            "\r\n",
+            "<｜User｜>",
+            "<｜Assistant｜>next",
+            "<｜end▁of▁sentence｜>",
+            "er｜>",
+        ];
+        let raw: Vec<_> = t
+            .inner
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .filter(|(id, a)| !a.normalized && t.pieces[*id as usize].isolated)
+            .take(12)
+            .map(|(_, a)| a.content)
+            .collect();
+        assert_eq!(raw.len(), 12);
+        let mut checked = 0;
+        for start in starts {
+            for tail in tails {
+                for space in spaces {
+                    let prefix = format!("{start}{tail}{space}");
+                    let end = prefix.len();
+                    let left = t.encode(&prefix).unwrap();
+                    for suffix in suffixes.into_iter().chain(raw.iter().map(String::as_str)) {
+                        let text = format!("{prefix}{suffix}");
+                        let full = t.encode(&text).unwrap();
+                        let (ids, cuts) = t
+                            .encode_prompt(&text, &[0, end, end, text.len(), text.len()])
+                            .unwrap();
+                        assert_eq!(ids, full);
+                        let expected = full.starts_with(&left).then_some((end, left.len()));
+                        assert_eq!(cuts, expected.as_slice(), "{prefix:?} + {suffix:?}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 51_840);
+        t.pieces.clear();
+        let text = "ab  ｜<｜User｜>x";
+        let (_, cuts) = t
+            .encode_prompt(text, &[0, 4, 4, 7, 7, text.len(), text.len()])
+            .unwrap();
+        assert_eq!(cuts, [(7, 4)]);
     }
 
     #[test]
