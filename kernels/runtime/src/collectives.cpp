@@ -49,7 +49,13 @@ bool RawGather::layout(ShardSplit split, unsigned rank, unsigned rows, unsigned 
     return offsets[rank] == stride*col_off && bytes[rank] == stride*local_cols;
 }
 
+static hm_engine_status_t retire_next_slot(Engine &e);
+
 static hm_engine_status_t gather_bytes(Engine &e, const RawGather &g) {
+    if (!e.pipe) {
+        auto st = retire_next_slot(e);
+        if (st != HM_ENGINE_OK) return st;
+    }
     auto rc = hm_rdma_allgather_bytes(e.fabric.rdma,0,g.offsets,g.bytes,
                                        g.buffer+g.offsets[e.cfg.rank],g.buffer);
     return map_t_at(rc,"allgather",g.bytes[e.cfg.rank],0);
@@ -101,7 +107,13 @@ static hm_engine_status_t run_pipe(Engine &e, PipeJob job, hm_rdma_collective_t 
     return st;
 }
 
+static void mark_retired_through(Engine &e, uint64_t gen) {
+    if (gen > e.retired_consume_gen) e.retired_consume_gen = gen;
+    if (e.retired_consume_gen >= e.consume_gen && e.consume_gen > 0) e.consuming = false;
+}
+
 bool sync_producer(Engine &e, unsigned count) {
+    const uint64_t gen_before = e.consume_gen;
     if (e.gpu_spin_sync && e.rdma_zero_copy && e.gpu_sync_flag && count <= 65536) {
         using Clock = std::chrono::steady_clock;
         const auto seq = ++e.gpu_sync_seq;
@@ -109,7 +121,10 @@ bool sync_producer(Engine &e, unsigned count) {
         const auto deadline = Clock::now()+std::chrono::milliseconds(20);
         do {
             for (unsigned i = 0; i < 64; ++i) {
-                if (__atomic_load_n(e.gpu_sync_flag,__ATOMIC_ACQUIRE) == seq) return true;
+                if (__atomic_load_n(e.gpu_sync_flag,__ATOMIC_ACQUIRE) == seq) {
+                    mark_retired_through(e, gen_before);
+                    return true;
+                }
 #if defined(__x86_64__)
                 _mm_pause();
 #endif
@@ -117,13 +132,59 @@ bool sync_producer(Engine &e, unsigned count) {
         } while (Clock::now() < deadline);
         ++e.gpu_sync_timeouts;
     }
-    return hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) == hipSuccess;
+    if (hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) != hipSuccess) return false;
+    mark_retired_through(e, gen_before);
+    return true;
+}
+
+hm_engine_status_t retire_all_consumed(Engine &e) {
+    if (!e.consuming) return HM_ENGINE_OK;
+    uint32_t latest_slot = UINT32_MAX;
+    uint64_t latest_gen = e.retired_consume_gen;
+    const unsigned slots = std::min<unsigned>(e.fabric_slots, HM_RDMA_MAX_SLOTS);
+    for (unsigned i = 0; i < slots; ++i) {
+        if (e.slot_consumed[i] && e.slot_consume_gen[i] > latest_gen) {
+            latest_gen = e.slot_consume_gen[i];
+            latest_slot = i;
+        }
+    }
+    if (latest_slot != UINT32_MAX) {
+        if (hipEventSynchronize(static_cast<hipEvent_t>(e.slot_consumed[latest_slot])) != hipSuccess)
+            return HM_ENGINE_E_HIP;
+        e.retired_consume_gen = e.consume_gen;
+    } else if (e.consumed) {
+        if (hipEventSynchronize(static_cast<hipEvent_t>(e.consumed)) != hipSuccess)
+            return HM_ENGINE_E_HIP;
+    }
+    e.consuming = false;
+    return HM_ENGINE_OK;
+}
+
+static hm_engine_status_t retire_slot(Engine &e, uint32_t slot) {
+    if (!e.consuming) return HM_ENGINE_OK;
+    if (slot < e.fabric_slots && slot < HM_RDMA_MAX_SLOTS && e.slot_consumed[slot]) {
+        const uint64_t g = e.slot_consume_gen[slot];
+        if (g > e.retired_consume_gen) {
+            if (hipEventSynchronize(static_cast<hipEvent_t>(e.slot_consumed[slot])) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+            mark_retired_through(e, g);
+        }
+        return HM_ENGINE_OK;
+    }
+    return retire_all_consumed(e);
+}
+
+static hm_engine_status_t retire_next_slot(Engine &e) {
+    if (!e.consuming) return HM_ENGINE_OK;
+    return retire_slot(e, hm_rdma_engine_peek_slot(e.fabric.rdma));
 }
 
 static hm_engine_status_t take_slot(Engine &e, uint32_t payload, uint32_t mode,
                                     hm_rdma_collective_t &c) {
     auto status = hm_rdma_engine_acquire_ex(e.fabric.rdma, payload, mode, 0, 0, 0, &c);
-    return map_t_at(status, "acquire", payload, mode);
+    auto st = map_t_at(status, "acquire", payload, mode);
+    if (st == HM_ENGINE_OK) e.last_acquired_slot = c.slot;
+    return st;
 }
 
 static hm_engine_status_t acquire(Engine &e, uint32_t payload, uint32_t mode,
@@ -131,11 +192,8 @@ static hm_engine_status_t acquire(Engine &e, uint32_t payload, uint32_t mode,
     if (!e.fabric.rdma || !e.fabric.connected) return HM_ENGINE_E_RDMA;
     auto pending = drain_reduction(e);
     if (pending != HM_ENGINE_OK) return pending;
-    if (e.consuming) {
-        if (hipEventSynchronize(static_cast<hipEvent_t>(e.consumed)) != hipSuccess)
-            return HM_ENGINE_E_HIP;
-        e.consuming = false;
-    }
+    auto rst = retire_next_slot(e);
+    if (rst != HM_ENGINE_OK) return rst;
     if (!overlap) return take_slot(e, payload, mode, c);
     auto &w = e.worker;
     if (!w.thread.joinable()) return HM_ENGINE_E_PROTOCOL;
@@ -147,6 +205,7 @@ static hm_engine_status_t acquire(Engine &e, uint32_t payload, uint32_t mode,
     c = w.collective;
     w.state.store(Worker::Idle);
     w.state.notify_one();
+    if (w.status == HM_ENGINE_OK) e.last_acquired_slot = c.slot;
     return w.status;
 }
 
@@ -157,7 +216,16 @@ static hm_engine_status_t run(Engine &e, hm_rdma_collective_t &c) {
                : map_t_at(st, "allreduce", c.payload_bytes, c.mode);
 }
 
-hm_engine_status_t record_consumed(Engine &e) {
+hm_engine_status_t record_consumed(Engine &e, uint32_t slot) {
+    const uint32_t s = slot == UINT32_MAX ? e.last_acquired_slot : slot;
+    if (s < e.fabric_slots && s < HM_RDMA_MAX_SLOTS && e.slot_consumed[s]) {
+        if (hipEventRecord(static_cast<hipEvent_t>(e.slot_consumed[s]),
+                           static_cast<hipStream_t>(e.stream)) != hipSuccess)
+            return HM_ENGINE_E_HIP;
+        e.slot_consume_gen[s] = ++e.consume_gen;
+        e.consuming = true;
+        return HM_ENGINE_OK;
+    }
     if (hipEventRecord(static_cast<hipEvent_t>(e.consumed), static_cast<hipStream_t>(e.stream)) != hipSuccess)
         return HM_ENGINE_E_HIP;
     e.consuming = true;
@@ -169,7 +237,7 @@ static hm_engine_status_t copy_result(Engine &e, const hm_rdma_collective_t &c, 
     if (!c.result || c.output_bytes < bytes || c.output_dtype != type) return HM_ENGINE_E_PROTOCOL;
     if (hipMemcpyAsync(dst, c.result, bytes, e.rdma_zero_copy ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice,
                        static_cast<hipStream_t>(e.stream)) != hipSuccess) return HM_ENGINE_E_HIP;
-    return record_consumed(e);
+    return record_consumed(e, c.slot);
 }
 
 void start_prefill_worker(Engine &e) {
@@ -482,6 +550,10 @@ hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_
     if (!e.fabric.connected || !e.fabric.rdma || !local_src || !dst_3x || !per_rank_bytes ||
         per_rank_bytes * 3u > HM_RDMA_MAX_PAYLOAD_BYTES)
         return HM_ENGINE_E_PROTOCOL;
+    if (!e.pipe) {
+        auto st = retire_next_slot(e);
+        if (st != HM_ENGINE_OK) return st;
+    }
     size_t offsets[3] = {0u, per_rank_bytes, 2u * per_rank_bytes};
     size_t bytes[3] = {per_rank_bytes, per_rank_bytes, per_rank_bytes};
     auto *out = static_cast<uint8_t *>(dst_3x);
@@ -494,6 +566,10 @@ hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_
 hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0) {
     if (!e.fabric.connected || !e.fabric.rdma || !n_words || n_words > kMaxPlanWords ||
         !words || (e.cfg.rank == 0) != is_rank0) return HM_ENGINE_E_PROTOCOL;
+    if (!e.pipe) {
+        auto st = retire_next_slot(e);
+        if (st != HM_ENGINE_OK) return st;
+    }
     const uint32_t bytes = n_words*sizeof(uint32_t);
     return map_t_at(hm_rdma_broadcast_bytes(e.fabric.rdma,0,0,words,bytes), "broadcast",bytes,0);
 }
@@ -509,6 +585,7 @@ hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count)
         if (!e.cfg.rank && hipMemcpyAsync(e.gather_buf,dev_vals+offset,bytes,
                 hipMemcpyDeviceToDevice,stream) != hipSuccess) return HM_ENGINE_E_HIP;
         if (hipStreamSynchronize(stream) != hipSuccess) return HM_ENGINE_E_HIP;
+        mark_retired_through(e, e.consume_gen);
         auto st = map_t_at(hm_rdma_broadcast_bytes(e.fabric.rdma,0,0,e.gather_buf,bytes),
                            "image broadcast",bytes,0);
         if (st != HM_ENGINE_OK) return st;
@@ -531,10 +608,13 @@ hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_
     return gather_bytes(e,g);
 }
 
-hm_engine_status_t gather_full_logits_batch(Engine &e, const float *local_dev, uint32_t n_rows,
-                                            uint32_t n_local, uint32_t col_off, float *host_full) {
+hm_engine_status_t gather_full_logits_batch_owned(Engine &e, const float *local_dev,
+                                                  uint32_t n_rows, uint32_t n_local,
+                                                  uint32_t col_off, uint32_t owner_rank,
+                                                  uint32_t world, float *host_full) {
     if (!e.fabric.connected || !e.fabric.rdma || !local_dev || !host_full || !n_rows ||
-        n_rows > kMaxBatchLogitsRows || size_t(n_rows)*n_local > size_t(n_rows)*kVocab)
+        n_rows > kMaxBatchLogitsRows || size_t(n_rows)*n_local > size_t(n_rows)*kVocab ||
+        !world || owner_rank >= world)
         return HM_ENGINE_E_PROTOCOL;
     RawGather g{};
     if (!g.layout(ShardSplit::Block32,e.cfg.rank,n_rows,n_local,col_off,kVocab,sizeof(float)))
@@ -557,12 +637,17 @@ hm_engine_status_t gather_full_logits_batch(Engine &e, const float *local_dev, u
     for (unsigned rank = 0; rank < 3; ++rank) {
         const uint32_t cols = uint32_t(sizes[rank]);
         const float *src = staged+g.offsets[rank]/sizeof(float);
-        for (uint32_t row = 0; row < n_rows; ++row)
+        for (uint32_t row = owner_rank; row < n_rows; row += world)
             std::memcpy(host_full+size_t(row)*kVocab+col_off_r,src+size_t(row)*cols,
                         size_t(cols)*sizeof(float));
         col_off_r += cols;
     }
     return HM_ENGINE_OK;
+}
+
+hm_engine_status_t gather_full_logits_batch(Engine &e, const float *local_dev, uint32_t n_rows,
+                                            uint32_t n_local, uint32_t col_off, float *host_full) {
+    return gather_full_logits_batch_owned(e, local_dev, n_rows, n_local, col_off, 0u, 1u, host_full);
 }
 
 hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uint64_t timeout_ns) {

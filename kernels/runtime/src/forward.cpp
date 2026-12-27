@@ -88,6 +88,20 @@ hm_engine_status_t linear_bf16_to_f32(Engine &e, const uint16_t *x, const Tensor
     return st == HM_OK ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 }
 
+hm_engine_status_t linear_bf16_to_f32_cached(Engine &e, const uint16_t *x, const TensorRef &w,
+                                             uint32_t rows, float *out) {
+    if (!rows) return HM_ENGINE_OK;
+    hm_context ctx = ctx_of(e);
+    uint32_t n = w.rows, k = w.cols;
+    if (w.is_zip3) {
+        auto status = hm_zip3_gemm_cached(ctx, x, w.zip3, out, rows, n, k);
+        return status == HM_OK ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+    }
+    auto status = hm_bf16_gemm_cached(ctx, x, reinterpret_cast<const hm_bf16 *>(w.ptr), out, rows,
+                                      n, k);
+    return status == HM_OK ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+}
+
 
 hm_engine_status_t project_hc(Engine &e, const uint16_t *cur, const TensorRef &fn, unsigned rows,
                               unsigned original) {
@@ -1515,10 +1529,8 @@ static hm_engine_status_t dual_prefill(Engine &e, TargetBatch (&batches)[2], con
     auto start = static_cast<hipEvent_t>(e.split_start), done = static_cast<hipEvent_t>(e.split_done);
     if (hipEventRecord(start,a_stream) != hipSuccess ||
         hipStreamWaitEvent(b_stream,start,0) != hipSuccess) return HM_ENGINE_E_HIP;
-    // Retire the embedding's mapped result once, before either lane acquires.
-    if (e.consuming && hipEventSynchronize(static_cast<hipEvent_t>(e.consumed)) != hipSuccess)
-        return HM_ENGINE_E_HIP;
-    e.consuming = false;
+    // Retire any mapped collective results once, before either lane acquires.
+    if (auto rst = retire_all_consumed(e); rst != HM_ENGINE_OK) return rst;
     PipeState pipe;
     struct PipeBinding {
         Engine &a, &b;
@@ -2547,13 +2559,10 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                         {want-r0, avail, kMaxBatchLogitsRows});
                     auto &batch = e.p_raw_batch_buf;
                     if (batch.size() < size_t(g)*kVocab) batch.resize(size_t(g)*kVocab);
-                    st = gather_full_logits_batch(e,logits,g,e.w.head_rows,e.w.head_off,
-                                                  batch.data());
-                    if (st != HM_ENGINE_OK) return st;
-                    for (uint32_t j = 0; j < g; ++j) {
-                        const uint32_t r = r0+j;
-                        if (emitted_tokens.size() >= remaining) { stop = true; break; }
-                        const float *p_raw = batch.data()+size_t(j)*kVocab;
+                    auto verify_one_row = [&](uint32_t j, uint32_t &out_tok,
+                                              bool &out_accepted) -> hm_engine_status_t {
+                        const uint32_t r = r0 + j;
+                        const float *p_raw = batch.data() + size_t(j) * kVocab;
                         build_distribution(p_raw, kVocab, sp.temperature, sp.top_k, sp.top_p,
                                            p_probs);
                         Rng vrng(mix64(sp.seed ^ (plan.step_id * 0x9e3779b97f4a7c15ULL) ^
@@ -2572,12 +2581,9 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                                 if (!(qd > 0.0 && qd <= 1.0)) return HM_ENGINE_E_PROTOCOL;
                                 double u = vrng.uniform01();
                                 if (u * qd < p_probs[d]) {
-                                    emitted_tokens.push_back(d);
-                                    if (sp.eos_token_id != 0 && d == sp.eos_token_id) {
-                                        stop = true;
-                                        break;
-                                    }
-                                    continue;
+                                    out_tok = d;
+                                    out_accepted = true;
+                                    return HM_ENGINE_OK;
                                 }
                                 std::copy(p_probs.begin(), p_probs.end(), residual.begin());
                                 for (uint32_t ci = 0; ci < sq.count; ++ci) {
@@ -2590,23 +2596,20 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                                 double z = 0.0;
                                 for (int t = 0; t < kVocab; ++t) z += residual[t];
                                 if (!(z > 0.0) || !std::isfinite(z)) return HM_ENGINE_E_PROTOCOL;
-                                emitted_tokens.push_back(sample_distribution(residual, vrng));
-                                stop = true;
-                                break;
+                                out_tok = sample_distribution(residual, vrng);
+                                out_accepted = false;
+                                return HM_ENGINE_OK;
                             }
-                            if (s->pending_q_probs.size() < size_t(r+1)*kVocab)
+                            if (s->pending_q_probs.size() < size_t(r + 1) * kVocab)
                                 return HM_ENGINE_E_PROTOCOL;
                             const double *qp = &s->pending_q_probs[size_t(r) * kVocab];
                             double qd = qp[d];
                             if (!(qd > 0 && qd <= 1)) return HM_ENGINE_E_PROTOCOL;
                             double u = vrng.uniform01();
                             if (u * qd < p_probs[d]) {
-                                emitted_tokens.push_back(d);
-                                if (sp.eos_token_id != 0 && d == sp.eos_token_id) {
-                                    stop = true;
-                                    break;
-                                }
-                                continue;
+                                out_tok = d;
+                                out_accepted = true;
+                                return HM_ENGINE_OK;
                             }
                             double z = 0.0;
                             for (int t = 0; t < kVocab; ++t) {
@@ -2616,12 +2619,104 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                                 z += rv;
                             }
                             if (!(z > 0.0) || !std::isfinite(z)) return HM_ENGINE_E_PROTOCOL;
-                            emitted_tokens.push_back(sample_distribution(residual,vrng));
-                            stop = true;
-                            break;
+                            out_tok = sample_distribution(residual, vrng);
+                            out_accepted = false;
+                            return HM_ENGINE_OK;
                         }
                         /* Row V - 1 samples a pure target bonus token (no proposal). */
-                        emitted_tokens.push_back(sample_distribution(p_probs, vrng));
+                        out_tok = sample_distribution(p_probs, vrng);
+                        out_accepted = false;
+                        return HM_ENGINE_OK;
+                    };
+
+                    const unsigned me = e.cfg.rank;
+                    const bool cyclic_sharded =
+                        g >= 3u && g <= 12u && e.fabric.connected && e.fabric.rdma &&
+                        me < HM_RDMA_WORLD_SIZE &&
+                        unsigned(e.fabric.peer_link[(me + 1) % 3]) < HM_RDMA_LINKS &&
+                        unsigned(e.fabric.peer_link[(me + 2) % 3]) < HM_RDMA_LINKS &&
+                        e.fabric.peer_link[(me + 1) % 3] != e.fabric.peer_link[(me + 2) % 3];
+                    if (cyclic_sharded) {
+                        st = gather_full_logits_batch_owned(e, logits, g, e.w.head_rows,
+                                                            e.w.head_off, me, HM_RDMA_WORLD_SIZE,
+                                                            batch.data());
+                        if (st != HM_ENGINE_OK) return st;
+                        struct RowDecision {
+                            uint32_t tok;
+                            uint32_t flags; // bit 0: accepted, bit 1: error
+                        };
+                        static_assert(sizeof(RowDecision) == 8);
+                        const uint32_t max_owned = (g + 2u) / 3u;
+                        RowDecision local_dec[4]{};
+                        for (uint32_t j = me; j < g; j += 3u) {
+                            uint32_t tok = 0;
+                            bool acc = false;
+                            auto rst = verify_one_row(j, tok, acc);
+                            const uint32_t idx = j / 3u;
+                            if (rst != HM_ENGINE_OK || tok >= uint32_t(kVocab)) {
+                                local_dec[idx] = {0u, 2u};
+                            } else {
+                                local_dec[idx] = {tok, acc ? 1u : 0u};
+                            }
+                        }
+                        hm_rdma_inline_exchange_t ex{};
+                        ex.length = max_owned * uint32_t(sizeof(RowDecision));
+                        std::memcpy(ex.local, local_dec, ex.length);
+                        st = exchange_inline(e, ex, 0);
+                        if (st != HM_ENGINE_OK) return st;
+                        for (uint32_t j = 0; j < g; ++j) {
+                            const uint32_t r = r0 + j;
+                            if (emitted_tokens.size() >= remaining) { stop = true; break; }
+                            const unsigned owner = j % 3u;
+                            const uint32_t idx = j / 3u;
+                            RowDecision dec{};
+                            if (owner == me) {
+                                dec = local_dec[idx];
+                            } else {
+                                const int link = e.fabric.peer_link[owner];
+                                std::memcpy(&dec,
+                                            ex.peer[link] + idx * sizeof(RowDecision),
+                                            sizeof(RowDecision));
+                            }
+                            if ((dec.flags & 2u) || dec.tok >= uint32_t(kVocab))
+                                return HM_ENGINE_E_PROTOCOL;
+                            emitted_tokens.push_back(dec.tok);
+                            if (r + 1 < count) {
+                                if (dec.flags & 1u) {
+                                    if (sp.eos_token_id != 0 && dec.tok == sp.eos_token_id) {
+                                        stop = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                stop = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        st = gather_full_logits_batch(e, logits, g, e.w.head_rows, e.w.head_off,
+                                                      batch.data());
+                        if (st != HM_ENGINE_OK) return st;
+                        for (uint32_t j = 0; j < g; ++j) {
+                            const uint32_t r = r0 + j;
+                            if (emitted_tokens.size() >= remaining) { stop = true; break; }
+                            uint32_t tok = 0;
+                            bool acc = false;
+                            st = verify_one_row(j, tok, acc);
+                            if (st != HM_ENGINE_OK) return st;
+                            emitted_tokens.push_back(tok);
+                            if (r + 1 < count) {
+                                if (acc) {
+                                    if (sp.eos_token_id != 0 && tok == sp.eos_token_id) {
+                                        stop = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                stop = true;
+                                break;
+                            }
+                        }
                     }
                     r0 += g;
                 }

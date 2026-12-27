@@ -253,6 +253,16 @@ void workspace_free(Engine &e) {
     if (e.produced) report_cleanup(hipEventDestroy(static_cast<hipEvent_t>(e.produced)));
     if (e.consumed) report_cleanup(hipEventDestroy(static_cast<hipEvent_t>(e.consumed)));
     e.produced = e.consumed = nullptr;
+    for (unsigned i = 0; i < HM_RDMA_MAX_SLOTS; ++i) {
+        if (e.slot_consumed[i]) {
+            report_cleanup(hipEventDestroy(static_cast<hipEvent_t>(e.slot_consumed[i])));
+            e.slot_consumed[i] = nullptr;
+        }
+        e.slot_consume_gen[i] = 0;
+    }
+    e.consume_gen = e.retired_consume_gen = 0;
+    e.last_acquired_slot = UINT32_MAX;
+    e.consuming = false;
     if (!e.seqs.empty()) {
         std::vector<SeqState *> all;
         for (auto &kv : e.seqs) all.push_back(kv.second);
@@ -796,6 +806,17 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     if (hm_rdma_config_default(&rc, cfg.node_id) != HM_TRANSPORT_OK) return HM_ENGINE_E_RDMA;
     if (!rc.slots || rc.slots > HM_RDMA_MAX_SLOTS) return HM_ENGINE_E_RDMA;
     e.fabric_slots = rc.slots;
+    for (unsigned i = 0; i < rc.slots; ++i) {
+        if (!e.slot_consumed[i]) {
+            hipEvent_t ev = nullptr;
+            if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+            e.slot_consumed[i] = ev;
+        }
+        e.slot_consume_gen[i] = 0;
+    }
+    e.consume_gen = e.retired_consume_gen = 0;
+    e.last_acquired_slot = UINT32_MAX;
     if (e.cp_graph) {
         if (!e.hip_graphs || !e.rdma_zero_copy || rc.slots < 2 || !replicated_decode(e.w))
             return HM_ENGINE_E_INVALID;
@@ -855,7 +876,8 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
         hm_rdma_inline_exchange_t ex{};
         const uint32_t mode_bits =
             uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
-            (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2);
+            (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2) |
+            (5u << 16); /* Stage-3 final rev 5: zero-RAM Core-8192 + cyclic sampled + M=9 kernels */
         uint32_t pre[2] = {kCmdReady, mode_bits};
         ex.length = sizeof(pre);
         std::memcpy(ex.local, pre, sizeof(pre));

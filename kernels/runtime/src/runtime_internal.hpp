@@ -707,6 +707,9 @@ struct Dspine2Batch {
     }
 };
 static_assert(sizeof(Dspine2Batch)+256 <= 4096);
+struct Dspine2PrevToks {
+    uint32_t tok[kDspine2Slots]{};
+};
 constexpr size_t dfly_partial_bytes(unsigned sequences, unsigned width) {
     return size_t(sequences)*kDflyRows*width*32*4*sizeof(float);
 }
@@ -912,6 +915,8 @@ struct ModelWeights {
         uint32_t core_local_rows = 0;
         uint32_t core_local_off = 0;
         uint16_t *core_embed_rep = nullptr;   /* [kDspine2CoreK, kHidden] bf16 */
+        std::array<uint16_t, kVocab> core_tok_to_idx{}; /* [kVocab] -> Core index (0xffff if absent) */
+        uint16_t mask_core_idx = 0xffffu;     /* Core index of kDspine2MaskToken if present */
         float *fp32_controls_dev = nullptr;   /* resolved rec_gate sigmoid [kDspine2SpineDim] */
         float ctrl_read_res[2] = {0.25f, 0.25f};
         float ctrl_beta[2] = {2.0f, 2.0f};
@@ -1064,6 +1069,10 @@ struct Engine {
     uint64_t engram_hot_bytes = 0;
     Fabric fabric;
     void *consumed = nullptr, *produced = nullptr;
+    void *slot_consumed[HM_RDMA_MAX_SLOTS]{};
+    uint64_t slot_consume_gen[HM_RDMA_MAX_SLOTS]{};
+    uint64_t consume_gen = 0, retired_consume_gen = 0;
+    uint32_t last_acquired_slot = UINT32_MAX;
     bool consuming = false;
     struct PrefillWorker {
         enum State { Idle, Acquire, Posted, Async, Graph, Complete, Stop };
@@ -1417,7 +1426,8 @@ bool sync_producer(Engine &e, unsigned count);
 void start_prefill_worker(Engine &e);
 void stop_prefill_worker(Engine &e);
 hm_engine_status_t drain_reduction(Engine &e);
-hm_engine_status_t record_consumed(Engine &e);
+hm_engine_status_t record_consumed(Engine &e, uint32_t slot = UINT32_MAX);
+hm_engine_status_t retire_all_consumed(Engine &e);
 static_assert(kWindow == HM_PAGE_TOKENS);
 // The first rejected write to each ring position displaced its last accepted
 // value. Later wraps are irrelevant. Rows are addressed in step order.
@@ -1716,6 +1726,8 @@ hm_engine_status_t linear_bf16_to_bf16(Engine &e, const uint16_t *x, const Tenso
                                        unsigned original = 0);
 hm_engine_status_t linear_bf16_to_f32(Engine &e, const uint16_t *x, const TensorRef &w,
                                       uint32_t rows, float *out, unsigned original = 0);
+hm_engine_status_t linear_bf16_to_f32_cached(Engine &e, const uint16_t *x, const TensorRef &w,
+                                             uint32_t rows, float *out);
 hm_engine_status_t apply_wo_a(Engine &e, const ModelWeights::LayerW &L, uint32_t rows,
                               const uint16_t *x_bf16, uint16_t *y_bf16, bool preserve_rows = false,
                               ProjectionSlice slice = {});
@@ -1769,7 +1781,8 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run = 
 hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool greedy, uint64_t step);
 hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, bool greedy, uint64_t step);
 void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32_t rows,
-                        uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals);
+                        uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals,
+                        bool ordered = true);
 hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
                                  unsigned active, uint64_t step);
 uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, uint32_t minimum);
@@ -1829,6 +1842,11 @@ void dspine2_swa_residual_scatter(uint16_t *ring, const uint8_t *target_win_ring
                                   const uint16_t *swa_kv, const uint16_t *swa_kv_norm,
                                   const uint16_t *swa_gate, const uint32_t *positions, uint32_t rows);
 void dspine2_prepare(Engine &e, const Dspine2Batch &batch);
+void dspine2_embed_from_core(const uint16_t *core_embed_rep, Dspine2PrevToks anchor_core_idx,
+                             uint32_t mask_core_idx, uint32_t bs, uint16_t *x_blocks,
+                             uint16_t *anchor_embeds);
+void dspine2_scatter_bf16_rows(const uint16_t *src_chunk, const uint32_t *src_dst_pairs,
+                               uint32_t count, uint16_t *dst_table);
 void dspine2_entry_norm_cat(const Dspine2Batch &batch, const uint16_t *x_blocks,
                             const uint16_t *mtp_enorm, const uint16_t *mtp_hnorm,
                             const uint16_t *ctx_enorm, const uint16_t *ctx_hnorm,
@@ -1858,7 +1876,7 @@ void dspine2_spine_write_lift(uint16_t *streams, const uint16_t *h_pre, const fl
                               const uint16_t *w_out, float write_scale, uint32_t bs);
 void dspine2_tail_hoist_norm(const uint16_t *h_base, const uint16_t *tail_h_norm_w,
                              uint16_t *hn_out, float *rms_base_out, uint32_t bs);
-void dspine2_tail_step_act(const uint16_t *tail_gu_e_cache, const uint32_t *prev_tokens,
+void dspine2_tail_step_act(const uint16_t *tail_gu_e_cache, Dspine2PrevToks prev_tokens,
                            const uint16_t *gh_all, const uint16_t *uh_all, uint32_t slot,
                            uint32_t local_inter, uint16_t *act_out, uint32_t bs);
 void dspine2_tail_rms_align(const uint16_t *h_base, const uint16_t *down_out,
@@ -2224,6 +2242,10 @@ hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_
  * transpose the rank-major wire layout into n_rows row-major kVocab rows. */
 hm_engine_status_t gather_full_logits_batch(Engine &e, const float *local_dev, uint32_t n_rows,
                                             uint32_t n_local, uint32_t col_off, float *host_full);
+hm_engine_status_t gather_full_logits_batch_owned(Engine &e, const float *local_dev,
+                                                  uint32_t n_rows, uint32_t n_local,
+                                                  uint32_t col_off, uint32_t owner_rank,
+                                                  uint32_t world, float *host_full);
 hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uint64_t timeout_ns);
 hm_engine_status_t exchange_idle_worker(Engine &e, hm_rdma_inline_exchange_t &ex,
                                         uint64_t timeout_ns, uint32_t step_cmd);

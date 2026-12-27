@@ -32,19 +32,22 @@ inline uint64_t dspine2_mix64(uint64_t x) {
 hm_engine_status_t dspine2_allgather_topk(Engine &e, const uint32_t *dev_ids,
                                           const float *dev_vals, uint32_t rows, uint32_t k,
                                           std::vector<uint32_t> &merged_ids,
-                                          std::vector<float> &merged_vals) {
+                                          std::vector<float> &merged_vals, bool ordered = true,
+                                          bool already_synced = false) {
     const size_t n = size_t(rows) * k;
     const size_t per_rank_bytes = n * (sizeof(uint32_t) + sizeof(float));
-    if (e.dspine2_pkt_local.size() < per_rank_bytes) e.dspine2_pkt_local.resize(per_rank_bytes);
+    if (!already_synced) {
+        if (e.dspine2_pkt_local.size() < per_rank_bytes) e.dspine2_pkt_local.resize(per_rank_bytes);
+        auto stream = static_cast<hipStream_t>(e.stream);
+        if (hipMemcpyAsync(e.dspine2_pkt_local.data(), dev_ids, n * sizeof(uint32_t),
+                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipMemcpyAsync(e.dspine2_pkt_local.data() + n * sizeof(uint32_t), dev_vals,
+                           n * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            !sync_producer(e, uint32_t(n)))
+            return HM_ENGINE_E_HIP;
+    }
     if (e.dspine2_pkt_all.size() < per_rank_bytes * 3u)
         e.dspine2_pkt_all.resize(per_rank_bytes * 3u);
-    auto stream = static_cast<hipStream_t>(e.stream);
-    if (hipMemcpyAsync(e.dspine2_pkt_local.data(), dev_ids, n * sizeof(uint32_t),
-                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
-        hipMemcpyAsync(e.dspine2_pkt_local.data() + n * sizeof(uint32_t), dev_vals,
-                       n * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
-        !sync_producer(e, uint32_t(n)))
-        return HM_ENGINE_E_HIP;
     auto st = allgather_equal_bytes(e, e.dspine2_pkt_local.data(), per_rank_bytes,
                                     e.dspine2_pkt_all.data());
     if (st != HM_ENGINE_OK) return st;
@@ -60,7 +63,7 @@ hm_engine_status_t dspine2_allgather_topk(Engine &e, const uint32_t *dev_ids,
     if (merged_ids.size() < n) merged_ids.resize(n);
     if (merged_vals.size() < n) merged_vals.resize(n);
     dspine2_merge_topk(e.dspine2_rank_ids.data(), e.dspine2_rank_vals.data(), rows, k, k,
-                       merged_ids.data(), merged_vals.data());
+                       merged_ids.data(), merged_vals.data(), ordered);
     return HM_ENGINE_OK;
 }
 
@@ -108,27 +111,34 @@ hm_engine_status_t dspine2_stage_attention(Engine &e, const ModelWeights::LayerW
     auto st = linear_bf16_to_bf16(e, e.x_norm, L.wq_a, L.wq_a_fp8 ? &L.wq_a_scale : nullptr, rows,
                                   e.qr_full);
     if (st != HM_ENGINE_OK) return st;
-    if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.qr_full), bf(L.q_norm),
-                        reinterpret_cast<hm_bf16 *>(e.qr_full), rows, kQLora, 1e-20f) != HM_OK)
-        return HM_ENGINE_E_HIP;
+    st = linear_bf16_to_bf16(e, e.x_norm, L.wkv, L.wkv_fp8 ? &L.wkv_scale : nullptr, rows,
+                             e.kv_full);
+    if (st != HM_ENGINE_OK) return st;
+    if (e.tier1_fusions) {
+        st = ops::qnorm_and_pack_window(e.qr_full, bf(L.q_norm), e.kv_full, bf(L.kv_norm),
+                                        e.group_last_dev, rows, int(kDraftRopeLayer), nullptr,
+                                        nullptr, true);
+        if (st != HM_ENGINE_OK) return st;
+    } else {
+        if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.qr_full), bf(L.q_norm),
+                            reinterpret_cast<hm_bf16 *>(e.qr_full), rows, kQLora, 1e-20f) != HM_OK)
+            return HM_ENGINE_E_HIP;
+        if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.kv_full), bf(L.kv_norm),
+                            reinterpret_cast<hm_bf16 *>(e.kv_full), rows, kKVDim, 1e-20f) != HM_OK)
+            return HM_ENGINE_E_HIP;
+        ops::rope_apply(e.kv_full, e.group_last_dev, rows, kKVDim, kRopeDim, int(kDraftRopeLayer),
+                        0);
+        if (hm_window_kv_quant_fp8(ctx, reinterpret_cast<const hm_bf16 *>(e.kv_full), e.packed_qkv,
+                                   rows) != HM_OK ||
+            hm_window_kv_unpack_fp8(ctx, e.packed_qkv, reinterpret_cast<hm_bf16 *>(e.kv_full),
+                                    rows) != HM_OK)
+            return HM_ENGINE_E_HIP;
+    }
     st = linear_bf16_to_bf16(e, e.qr_full, L.wq_b, L.wq_b_fp8 ? &L.wq_b_scale : nullptr, rows,
                              e.q_buf);
     if (st != HM_ENGINE_OK) return st;
     ops::rope_apply_heads(e.q_buf, e.group_last_dev, rows, L.local_heads, kHeadDim, kRopeDim,
                           int(kDraftRopeLayer));
-
-    st = linear_bf16_to_bf16(e, e.x_norm, L.wkv, L.wkv_fp8 ? &L.wkv_scale : nullptr, rows,
-                             e.kv_full);
-    if (st != HM_ENGINE_OK) return st;
-    if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.kv_full), bf(L.kv_norm),
-                        reinterpret_cast<hm_bf16 *>(e.kv_full), rows, kKVDim, 1e-20f) != HM_OK)
-        return HM_ENGINE_E_HIP;
-    ops::rope_apply(e.kv_full, e.group_last_dev, rows, kKVDim, kRopeDim, int(kDraftRopeLayer), 0);
-    if (hm_window_kv_quant_fp8(ctx, reinterpret_cast<const hm_bf16 *>(e.kv_full), e.packed_qkv,
-                               rows) != HM_OK ||
-        hm_window_kv_unpack_fp8(ctx, e.packed_qkv, reinterpret_cast<hm_bf16 *>(e.kv_full), rows) !=
-            HM_OK)
-        return HM_ENGINE_E_HIP;
 
     ops::dspine2_context(e, batch, stage);
     ops::dspine2_attention(e, L, batch);
@@ -163,19 +173,24 @@ hm_engine_status_t dspine2_spine_hop(Engine &e, const Dspine2Batch &batch, uint3
     ops::dspine2_hc_collapse(streams, hc_attn24, e.x_norm, rows);
 
     // Compact sender slots 0..6 for each sequence into e.ffn_out_x [bs * 7, kHidden].
-    for (uint32_t b = 0; b < bs; ++b) {
-        if (hipMemcpyAsync(e.ffn_out_x + size_t(b) * (kDspine2Block - 1) * kHidden,
-                           e.x_norm + size_t(b) * kDspine2Block * kHidden,
-                           size_t(kDspine2Block - 1) * kHidden * 2, hipMemcpyDeviceToDevice,
-                           stream) != hipSuccess)
-            return HM_ENGINE_E_HIP;
+    // For solo bs == 1, slots 0..6 are already contiguous at e.x_norm.
+    const uint16_t *snd_src = e.x_norm;
+    if (bs > 1u) {
+        for (uint32_t b = 0; b < bs; ++b) {
+            if (hipMemcpyAsync(e.ffn_out_x + size_t(b) * (kDspine2Block - 1) * kHidden,
+                               e.x_norm + size_t(b) * kDspine2Block * kHidden,
+                               size_t(kDspine2Block - 1) * kHidden * 2, hipMemcpyDeviceToDevice,
+                               stream) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+        }
+        snd_src = e.ffn_out_x;
     }
 
     // 2. Layer-to-lexical SwiGLU translator (row-sharded down/gate -> col-sharded up -> 1 AR).
     uint16_t *hn_s = e.tmp_bf16;
     uint16_t *g_buf = hn_s + size_t(snd_rows) * kHidden;
     uint16_t *d_buf = g_buf + size_t(snd_rows) * d.read_gate[hop].rows;
-    if (hm_rmsnorm_bf16(ctx, e.ffn_out_x, bf(d.read_norms[hop]), hn_s, snd_rows, kHidden,
+    if (hm_rmsnorm_bf16(ctx, snd_src, bf(d.read_norms[hop]), hn_s, snd_rows, kHidden,
                         kDspine2BridgeEps) != HM_OK)
         return HM_ENGINE_E_HIP;
     auto st = linear_bf16_to_bf16(e, hn_s, d.read_gate[hop], nullptr, snd_rows, g_buf);
@@ -345,32 +360,188 @@ hm_engine_status_t dspine2_select_token(Engine &e, SeqState &seq, const uint32_t
 } // namespace
 
 void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32_t rows,
-                        uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals) {
-    struct Entry {
-        float val;
-        uint32_t id;
-    };
+                        uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals,
+                        bool ordered) {
     const size_t stride = size_t(rows) * k_per_rank;
-    thread_local std::vector<Entry> buf;
-    buf.reserve(std::max<size_t>(3u * k_per_rank, 3u * kDspine2Pass1TopK));
+    auto pack_key = [](float val, uint32_t id) -> uint64_t {
+        uint32_t raw = 0;
+        std::memcpy(&raw, &val, sizeof(raw));
+        const uint32_t neg_zero = (raw == 0x80000000u) ? 1u : 0u;
+        const uint32_t cmp = neg_zero ? 0u : raw;
+        const uint32_t asc = (cmp & 0x80000000u) ? ~cmp : (cmp ^ 0x80000000u);
+        const uint32_t desc = ~asc;
+        return (uint64_t(desc) << 32) | (uint64_t(id) << 1) | uint64_t(neg_zero);
+    };
+    auto unpack_key = [](uint64_t key, uint32_t &id, float &val) {
+        id = uint32_t((key >> 1) & 0x7fffffffu);
+        const uint32_t desc = uint32_t(key >> 32);
+        const uint32_t asc = ~desc;
+        const uint32_t cmp = (asc & 0x80000000u) ? (asc ^ 0x80000000u) : ~asc;
+        const uint32_t raw = (key & 1u) ? 0x80000000u : cmp;
+        std::memcpy(&val, &raw, sizeof(val));
+    };
+
+    thread_local std::vector<uint64_t> keys;
+    thread_local std::vector<uint64_t> keep_buf;
+    thread_local std::vector<uint64_t> tmp_buf;
+    thread_local std::vector<uint64_t> bnd_buf;
+    const size_t max_in = 3u * size_t(k_per_rank);
+    if (keys.capacity() < max_in) keys.reserve(std::max<size_t>(max_in, 3u * kDspine2Pass1TopK));
+    if (keep_buf.capacity() < k_out) keep_buf.reserve(std::max<size_t>(k_out, kDspine2Pass1TopK));
+    if (tmp_buf.capacity() < k_out) tmp_buf.reserve(std::max<size_t>(k_out, kDspine2Pass1TopK));
+    if (bnd_buf.capacity() < max_in) bnd_buf.reserve(std::max<size_t>(max_in, 3u * kDspine2Pass1TopK));
+
+    uint32_t hist[2048];
     for (uint32_t r = 0; r < rows; ++r) {
-        buf.clear();
+        keys.clear();
+        bool high_id = false;
+        uint32_t or_id = 0u;
         for (unsigned rank = 0; rank < 3u; ++rank) {
             const uint32_t *ids = rank_ids + size_t(rank) * stride + size_t(r) * k_per_rank;
             const float *vals = rank_vals + size_t(rank) * stride + size_t(r) * k_per_rank;
             for (uint32_t i = 0; i < k_per_rank; ++i) {
-                if (ids[i] != UINT32_MAX && std::isfinite(vals[i])) buf.push_back({vals[i], ids[i]});
+                const uint32_t id = ids[i];
+                const float v = vals[i];
+                if (id == UINT32_MAX || !std::isfinite(v)) continue;
+                if (id >= 0x80000000u) {
+                    high_id = true;
+                    break;
+                }
+                or_id |= id;
+                keys.push_back(pack_key(v, id));
+            }
+            if (high_id) break;
+        }
+        if (high_id) {
+            // Fallback for synthetic IDs >= 2^31 (unreachable for vocab/core IDs).
+            struct Entry {
+                float val;
+                uint32_t id;
+            };
+            std::vector<Entry> fb;
+            fb.reserve(max_in);
+            for (unsigned rank = 0; rank < 3u; ++rank) {
+                const uint32_t *ids = rank_ids + size_t(rank) * stride + size_t(r) * k_per_rank;
+                const float *vals = rank_vals + size_t(rank) * stride + size_t(r) * k_per_rank;
+                for (uint32_t i = 0; i < k_per_rank; ++i)
+                    if (ids[i] != UINT32_MAX && std::isfinite(vals[i])) fb.push_back({vals[i], ids[i]});
+            }
+            auto cmp = [](const Entry &a, const Entry &b) {
+                return a.val != b.val ? a.val > b.val : a.id < b.id;
+            };
+            const size_t keep = std::min<size_t>(k_out, fb.size());
+            if (keep < fb.size()) std::nth_element(fb.begin(), fb.begin() + keep, fb.end(), cmp);
+            if (ordered) std::sort(fb.begin(), fb.begin() + keep, cmp);
+            for (size_t i = 0; i < keep; ++i) {
+                out_ids[size_t(r) * k_out + i] = fb[i].id;
+                out_vals[size_t(r) * k_out + i] = fb[i].val;
+            }
+            for (size_t i = keep; i < k_out; ++i) {
+                out_ids[size_t(r) * k_out + i] = UINT32_MAX;
+                out_vals[size_t(r) * k_out + i] = -INFINITY;
+            }
+            continue;
+        }
+
+        const size_t n_valid = keys.size();
+        const size_t keep = std::min<size_t>(k_out, n_valid);
+        keep_buf.clear();
+        if (keep == 0u) {
+            // Nothing valid; fill sentinels below.
+        } else if (keep == n_valid) {
+            keep_buf.assign(keys.begin(), keys.end());
+        } else if (n_valid <= 64u) {
+            std::nth_element(keys.begin(), keys.begin() + keep, keys.end());
+            keep_buf.assign(keys.begin(), keys.begin() + keep);
+        } else {
+            std::memset(hist, 0, sizeof(hist));
+            for (uint64_t k : keys) ++hist[k >> 53];
+            size_t acc = 0;
+            uint32_t cut_b = 0;
+            for (; cut_b < 2048u; ++cut_b) {
+                if (acc + hist[cut_b] >= keep) break;
+                acc += hist[cut_b];
+            }
+            const size_t need_bnd = keep - acc;
+            bnd_buf.clear();
+            for (uint64_t k : keys) {
+                const uint32_t b = uint32_t(k >> 53);
+                if (b < cut_b)
+                    keep_buf.push_back(k);
+                else if (b == cut_b)
+                    bnd_buf.push_back(k);
+            }
+            if (need_bnd > 0u && need_bnd < bnd_buf.size()) {
+                // Partition at need_bnd - 1 so bnd_buf[need_bnd - 1] is guaranteed to be
+                // the exact need_bnd-th smallest key in the boundary bucket.
+                std::nth_element(bnd_buf.begin(), bnd_buf.begin() + (need_bnd - 1u), bnd_buf.end());
+                if (!ordered) {
+                    const uint64_t thresh_cmp = bnd_buf[need_bnd - 1u] & ~1ULL;
+                    size_t added = 0;
+                    for (uint64_t k : keys) {
+                        if (uint32_t(k >> 53) == cut_b && (k & ~1ULL) < thresh_cmp) {
+                            keep_buf.push_back(k);
+                            ++added;
+                        }
+                    }
+                    for (uint64_t k : keys) {
+                        if (added == need_bnd) break;
+                        if (uint32_t(k >> 53) == cut_b && (k & ~1ULL) == thresh_cmp) {
+                            keep_buf.push_back(k);
+                            ++added;
+                        }
+                    }
+                } else {
+                    keep_buf.insert(keep_buf.end(), bnd_buf.begin(), bnd_buf.begin() + need_bnd);
+                }
+            } else {
+                keep_buf.insert(keep_buf.end(), bnd_buf.begin(), bnd_buf.begin() + need_bnd);
             }
         }
-        auto cmp = [](const Entry &a, const Entry &b) {
-            return a.val != b.val ? a.val > b.val : a.id < b.id;
-        };
-        const size_t keep = std::min<size_t>(k_out, buf.size());
-        if (keep < buf.size()) std::nth_element(buf.begin(), buf.begin() + keep, buf.end(), cmp);
-        std::sort(buf.begin(), buf.begin() + keep, cmp);
+
+        if (ordered && keep > 1u) {
+            if (keep <= 64u || or_id >= (1u << 18)) {
+                std::sort(keep_buf.begin(), keep_buf.end());
+            } else {
+                // Exact 5-pass LSD radix sort over active bits:
+                // ID bits [1..9] (9b), [10..18] (9b), score desc bits [32..42] (11b),
+                // [43..53] (11b), [54..63] (10b).
+                tmp_buf.resize(keep);
+                uint64_t *src = keep_buf.data();
+                uint64_t *dst = tmp_buf.data();
+                auto pass = [&](unsigned shift, unsigned bits) {
+                    const uint32_t buckets = 1u << bits;
+                    const uint64_t mask = uint64_t(buckets - 1u);
+                    uint32_t cnt[2048];
+                    std::memset(cnt, 0, buckets * sizeof(uint32_t));
+                    for (size_t i = 0; i < keep; ++i) ++cnt[(src[i] >> shift) & mask];
+                    uint32_t off = 0;
+                    for (uint32_t b = 0; b < buckets; ++b) {
+                        uint32_t c = cnt[b];
+                        cnt[b] = off;
+                        off += c;
+                    }
+                    for (size_t i = 0; i < keep; ++i) {
+                        uint64_t k = src[i];
+                        dst[cnt[(k >> shift) & mask]++] = k;
+                    }
+                    std::swap(src, dst);
+                };
+                pass(1u, 9u);
+                pass(10u, 9u);
+                pass(32u, 11u);
+                pass(43u, 11u);
+                pass(54u, 10u);
+                if (src != keep_buf.data()) std::memcpy(keep_buf.data(), src, keep * sizeof(uint64_t));
+            }
+        }
+
         for (size_t i = 0; i < keep; ++i) {
-            out_ids[size_t(r) * k_out + i] = buf[i].id;
-            out_vals[size_t(r) * k_out + i] = buf[i].val;
+            uint32_t id = 0;
+            float v = 0.f;
+            unpack_key(keep_buf[i], id, v);
+            out_ids[size_t(r) * k_out + i] = id;
+            out_vals[size_t(r) * k_out + i] = v;
         }
         for (size_t i = keep; i < k_out; ++i) {
             out_ids[size_t(r) * k_out + i] = UINT32_MAX;
@@ -435,18 +606,22 @@ hm_engine_status_t dspine2_init_caches(Engine &e) {
 
     // 2. Validate Core-8192 IDs, memory headroom, and allocate all device caches locally.
     if (local_st == HM_ENGINE_OK) {
+        d.core_tok_to_idx.fill(0xffffu);
         std::array<int64_t, kDspine2CoreK> core_i64{};
         if (hipMemcpy(core_i64.data(), d.core_ids.ptr, kDspine2CoreK * sizeof(int64_t),
                       hipMemcpyDeviceToHost) != hipSuccess) {
             local_st = HM_ENGINE_E_HIP;
         } else {
             for (uint32_t i = 0; i < kDspine2CoreK; ++i) {
-                if (core_i64[i] < 0 || core_i64[i] >= kVocab) {
+                if (core_i64[i] < 0 || core_i64[i] >= kVocab ||
+                    d.core_tok_to_idx[size_t(core_i64[i])] != 0xffffu) {
                     local_st = HM_ENGINE_E_LOAD;
                     break;
                 }
                 core_u32[i] = uint32_t(core_i64[i]);
+                d.core_tok_to_idx[core_u32[i]] = uint16_t(i);
             }
+            if (local_st == HM_ENGINE_OK) d.mask_core_idx = d.core_tok_to_idx[kDspine2MaskToken];
         }
     }
     if (local_st == HM_ENGINE_OK) {
@@ -483,25 +658,61 @@ hm_engine_status_t dspine2_init_caches(Engine &e) {
         }
     }
 
-    // Agree on cache-preflight status across all 3 ranks with deterministic error precedence.
+    // Pre-reserve host scratch and compute Core-8192 digest before the preflight barrier
+    // so any single-rank bad_alloc is exchanged cleanly as HM_ENGINE_E_CAPACITY without stranding.
+    uint8_t core_digest[32]{};
+    if (local_st == HM_ENGINE_OK) {
+        try {
+            const size_t max_p1 = size_t(kDspine2Slots) * kDspine2Block * kDspine2Pass1TopK;
+            const size_t max_pkt = max_p1 * (sizeof(uint32_t) + sizeof(float));
+            e.dspine2_pkt_local.reserve(max_pkt);
+            e.dspine2_pkt_all.reserve(max_pkt * 3u);
+            e.dspine2_rank_ids.reserve(max_p1 * 3u);
+            e.dspine2_rank_vals.reserve(max_p1 * 3u);
+            e.dspine2_merged_ids.reserve(max_p1);
+            e.dspine2_merged_vals.reserve(max_p1);
+            e.dspine2_step_ids.reserve(size_t(kDspine2Slots) * (kDspine2Block - 1u) *
+                                       kDspine2Pass1TopK);
+            e.dspine2_step_scores.reserve(size_t(kDspine2Slots) * kDspine2Pass1TopK);
+            blake3_digest(reinterpret_cast<const uint8_t *>(core_u32.data()),
+                          core_u32.size() * sizeof(uint32_t), core_digest);
+        } catch (const std::bad_alloc &) {
+            local_st = HM_ENGINE_E_CAPACITY;
+        }
+    }
+
+    // Agree on cache-preflight status AND exact ordered Core-8192 ID digest across all 3 ranks
+    // with deterministic error precedence.
     {
-        constexpr uint32_t kDspine2PreflightTag = 0x44535032u;
+        constexpr uint32_t kDspine2PreflightTag = 0x44535035u;
+        struct PreflightMsg {
+            uint32_t tag;
+            uint32_t status;
+            uint8_t digest[32];
+        } msg{kDspine2PreflightTag, uint32_t(local_st), {}};
+        static_assert(sizeof(PreflightMsg) == 40u && sizeof(PreflightMsg) <= HM_RDMA_INLINE_MAX_BYTES);
+        std::memcpy(msg.digest, core_digest, sizeof(core_digest));
         hm_rdma_inline_exchange_t ex{};
-        uint32_t msg[2] = {kDspine2PreflightTag, uint32_t(local_st)};
         ex.length = sizeof(msg);
-        std::memcpy(ex.local, msg, sizeof(msg));
+        std::memcpy(ex.local, &msg, sizeof(msg));
         auto bar_st = exchange_inline(e, ex, 30000000000ULL);
         if (bar_st != HM_ENGINE_OK) return bar_st;
         uint32_t statuses[3] = {uint32_t(local_st), 0u, 0u};
+        bool digest_mismatch = false;
         for (int p = 0; p < 2; ++p) {
-            uint32_t peer[2]{};
-            std::memcpy(peer, ex.peer[p], sizeof(peer));
-            if (peer[0] != kDspine2PreflightTag) return HM_ENGINE_E_PROTOCOL;
-            statuses[p + 1] = peer[1];
+            PreflightMsg peer{};
+            std::memcpy(&peer, ex.peer[p], sizeof(peer));
+            if (peer.tag != kDspine2PreflightTag) return HM_ENGINE_E_PROTOCOL;
+            statuses[p + 1] = peer.status;
+            if (local_st == HM_ENGINE_OK && peer.status == uint32_t(HM_ENGINE_OK) &&
+                std::memcmp(peer.digest, core_digest, sizeof(core_digest)) != 0) {
+                digest_mismatch = true;
+            }
         }
         std::sort(statuses, statuses + 3);
         for (uint32_t s : statuses)
             if (s != uint32_t(HM_ENGINE_OK)) return static_cast<hm_engine_status_t>(s);
+        if (digest_mismatch) return HM_ENGINE_E_PROTOCOL;
     }
 
     // Populate balanced Core-8192 head rows and replicated Core-8192 embeddings in 256-row chunks.
@@ -525,62 +736,99 @@ hm_engine_status_t dspine2_init_caches(Engine &e) {
                 hipSuccess)
                 return HM_ENGINE_E_HIP;
         }
-
-        // Replicated Core-8192 embedding table (all 8,192 rows on every rank).
-        ops::fill_zero(e.tmp_bf16, size_t(cnt) * kHidden * 2);
-        ops::embed_gather(e.w.embed, cnt, e.group_start_dev, e.tmp_bf16, kHidden);
-        st = allreduce_bf16_inplace(e, e.tmp_bf16, cnt * kHidden);
-        if (st != HM_ENGINE_OK) return st;
-        if (hipMemcpyAsync(d.core_embed_rep + size_t(c0) * kHidden, e.tmp_bf16,
-                           size_t(cnt) * kHidden * 2, hipMemcpyDeviceToDevice, stream) !=
-            hipSuccess)
-            return HM_ENGINE_E_HIP;
     }
 
-    // 3. Unzip hidden-side tail_gu_h [2*local_inter, 5120] and precompute tail_gu_e_cache
-    //    [kVocab, 2*local_inter] BF16 for zero-GEMV embedding-side tail lookups.
+    // 3. Unzip hidden-side tail_gu_h [2*local_inter, 5120], scatter Core-8192 embeddings
+    //    into d.core_embed_rep (zero extra GPU RAM, zero extra startup collectives), and
+    //    precompute tail_gu_e_cache [kVocab, 2*local_inter] BF16 in one pass.
     ops::dspine2_unzip_cols(d.tail_gate_proj, 0, kHidden, d.tail_gu_h);
     ops::dspine2_unzip_cols(d.tail_up_proj, 0, kHidden, d.tail_gu_h + size_t(local_inter) * kHidden);
     ops::dspine2_unzip_cols(d.tail_gate_proj, kHidden, kHidden, w_gate_e);
     ops::dspine2_unzip_cols(d.tail_up_proj, kHidden, kHidden, w_up_e);
 
+    auto agree_init_status = [&](hm_engine_status_t status) -> hm_engine_status_t {
+        constexpr uint32_t kInitSyncTag = 0x44534953u;
+        uint32_t msg[2] = {kInitSyncTag, uint32_t(status)};
+        hm_rdma_inline_exchange_t ex{};
+        ex.length = sizeof(msg);
+        std::memcpy(ex.local, msg, sizeof(msg));
+        auto bar_st = exchange_inline(e, ex, 30000000000ULL);
+        if (bar_st != HM_ENGINE_OK) return bar_st;
+        uint32_t statuses[3] = {uint32_t(status), 0u, 0u};
+        for (int p = 0; p < 2; ++p) {
+            uint32_t peer[2]{};
+            std::memcpy(peer, ex.peer[p], sizeof(peer));
+            if (peer[0] != kInitSyncTag) return HM_ENGINE_E_PROTOCOL;
+            statuses[p + 1] = peer[1];
+        }
+        std::sort(statuses, statuses + 3);
+        for (uint32_t s : statuses)
+            if (s != uint32_t(HM_ENGINE_OK)) return static_cast<hm_engine_status_t>(s);
+        return HM_ENGINE_OK;
+    };
+
     constexpr uint32_t kVocabChunk = 512;
     uint32_t chunk_ids[kVocabChunk]{};
+    uint32_t core_pairs[kVocabChunk]{};
     uint16_t *g_buf = e.tmp_bf16 + size_t(kVocabChunk) * kHidden;
     uint16_t *u_buf = g_buf + size_t(kVocabChunk) * local_inter;
+    hm_engine_status_t chunk_st = HM_ENGINE_OK;
     for (uint32_t v0 = 0; v0 < uint32_t(kVocab); v0 += kVocabChunk) {
         const uint32_t cnt = std::min(kVocabChunk, uint32_t(kVocab) - v0);
-        for (uint32_t i = 0; i < cnt; ++i) chunk_ids[i] = v0 + i;
-        if (hipMemcpyAsync(e.group_start_dev, chunk_ids, cnt * sizeof(uint32_t),
-                           hipMemcpyHostToDevice, stream) != hipSuccess)
-            return HM_ENGINE_E_HIP;
-        ops::fill_zero(e.tmp_bf16, size_t(cnt) * kHidden * 2);
-        ops::embed_gather(e.w.embed, cnt, e.group_start_dev, e.tmp_bf16, kHidden);
-        auto st = allreduce_bf16_inplace(e, e.tmp_bf16, cnt * kHidden);
+        uint32_t n_core = 0;
+        for (uint32_t i = 0; i < cnt; ++i) {
+            chunk_ids[i] = v0 + i;
+            const uint16_t cidx = d.core_tok_to_idx[v0 + i];
+            if (cidx < kDspine2CoreK) core_pairs[n_core++] = (uint32_t(cidx) << 16) | i;
+        }
+        if (chunk_st == HM_ENGINE_OK) {
+            if (hipMemcpyAsync(e.group_start_dev, chunk_ids, cnt * sizeof(uint32_t),
+                               hipMemcpyHostToDevice, stream) != hipSuccess ||
+                hipMemsetAsync(e.tmp_bf16, 0, size_t(cnt) * kHidden * 2, stream) != hipSuccess) {
+                chunk_st = HM_ENGINE_E_HIP;
+            } else {
+                ops::embed_gather(e.w.embed, cnt, e.group_start_dev, e.tmp_bf16, kHidden);
+                const hipError_t launch_err = hipGetLastError();
+                const hipError_t sync_err = hipStreamSynchronize(stream);
+                if (launch_err != hipSuccess || sync_err != hipSuccess)
+                    chunk_st = HM_ENGINE_E_HIP;
+            }
+        }
+        auto st = agree_init_status(chunk_st);
         if (st != HM_ENGINE_OK) return st;
-        if (hm_rmsnorm_bf16(ctx, e.tmp_bf16, bf(d.tail_embed_norm), e.tmp_bf16, cnt, kHidden,
+        st = allreduce_bf16_inplace(e, e.tmp_bf16, cnt * kHidden);
+        if (st != HM_ENGINE_OK) return st;
+        chunk_st = HM_ENGINE_OK;
+        // Scatter Core-8192 reduced BF16 embeddings before in-place tail RMSNorm.
+        if (n_core) {
+            if (hipMemcpyAsync(e.tmp_u32, core_pairs, n_core * sizeof(uint32_t),
+                               hipMemcpyHostToDevice, stream) != hipSuccess)
+                chunk_st = HM_ENGINE_E_HIP;
+            else
+                ops::dspine2_scatter_bf16_rows(e.tmp_bf16, e.tmp_u32, n_core, d.core_embed_rep);
+        }
+        if (chunk_st == HM_ENGINE_OK &&
+            hm_rmsnorm_bf16(ctx, e.tmp_bf16, bf(d.tail_embed_norm), e.tmp_bf16, cnt, kHidden,
                             kDspine2BridgeEps) != HM_OK)
-            return HM_ENGINE_E_HIP;
-        if (hm_bf16_gemm_bf16(ctx, e.tmp_bf16, w_gate_e, g_buf, cnt, local_inter, kHidden) !=
-                HM_OK ||
-            hm_bf16_gemm_bf16(ctx, e.tmp_bf16, w_up_e, u_buf, cnt, local_inter, kHidden) != HM_OK)
-            return HM_ENGINE_E_HIP;
-        ops::dspine2_interleave_gu(g_buf, u_buf,
-                                   d.tail_gu_e_cache + size_t(v0) * 2u * local_inter, cnt,
-                                   local_inter);
+            chunk_st = HM_ENGINE_E_HIP;
+        if (chunk_st == HM_ENGINE_OK &&
+            (hm_bf16_gemm_bf16(ctx, e.tmp_bf16, w_gate_e, g_buf, cnt, local_inter, kHidden) !=
+                 HM_OK ||
+             hm_bf16_gemm_bf16(ctx, e.tmp_bf16, w_up_e, u_buf, cnt, local_inter, kHidden) != HM_OK))
+            chunk_st = HM_ENGINE_E_HIP;
+        if (chunk_st == HM_ENGINE_OK) {
+            ops::dspine2_interleave_gu(g_buf, u_buf,
+                                       d.tail_gu_e_cache + size_t(v0) * 2u * local_inter, cnt,
+                                       local_inter);
+            const hipError_t launch_err = hipGetLastError();
+            const hipError_t sync_err = hipStreamSynchronize(stream);
+            if (launch_err != hipSuccess || sync_err != hipSuccess)
+                chunk_st = HM_ENGINE_E_HIP;
+        }
     }
+    if (auto st = agree_init_status(chunk_st); st != HM_ENGINE_OK) return st;
+
     if (hipStreamSynchronize(stream) != hipSuccess) return HM_ENGINE_E_HIP;
-    // Pre-reserve host scratch for zero-allocation DSpine2 drafting on hot paths.
-    const size_t max_p1 = size_t(kDspine2Slots) * kDspine2Block * kDspine2Pass1TopK;
-    const size_t max_pkt = max_p1 * (sizeof(uint32_t) + sizeof(float));
-    e.dspine2_pkt_local.reserve(max_pkt);
-    e.dspine2_pkt_all.reserve(max_pkt * 3u);
-    e.dspine2_rank_ids.reserve(max_p1 * 3u);
-    e.dspine2_rank_vals.reserve(max_p1 * 3u);
-    e.dspine2_merged_ids.reserve(max_p1);
-    e.dspine2_merged_vals.reserve(max_p1);
-    e.dspine2_step_ids.reserve(size_t(kDspine2Slots) * (kDspine2Block - 1u) * kDspine2Pass1TopK);
-    e.dspine2_step_scores.reserve(size_t(kDspine2Slots) * kDspine2Pass1TopK);
     return check_device_error(e);
 }
 
@@ -733,31 +981,46 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
     const uint32_t rows = batch.rows();
 
     // ==================== Pillar 1: Entry Fusion + Slot Init ====================
+    // Zero-RAM local gather from d.core_embed_rep when all anchors & mask hit Core-8192.
     ops::dspine2_prepare(e, batch);
-    const uint16_t *emb_res = nullptr;
-    {
-        OutputReduction reduction;
-        auto st = reduction.begin(e, rows * kHidden, false);
-        if (st != HM_ENGINE_OK) return st;
-        uint16_t *local = reduction.dest(e.x_norm);
-        ops::fill_zero(local, size_t(rows) * kHidden * 2);
-        ops::embed_gather(e.w.embed, rows, e.group_start_dev, local, kHidden);
-        st = reduction.finish(e, local, e.x_norm, &emb_res);
-        if (st != HM_ENGINE_OK) return st;
+    bool all_core = (d.mask_core_idx < kDspine2CoreK);
+    Dspine2PrevToks anchor_core{};
+    for (uint32_t b = 0; b < bs && all_core; ++b) {
+        const uint32_t a = batch.slots[b].anchor;
+        if (a >= uint32_t(kVocab) || d.core_tok_to_idx[a] >= kDspine2CoreK) {
+            all_core = false;
+        } else {
+            anchor_core.tok[b] = d.core_tok_to_idx[a];
+        }
     }
-    if (emb_res != e.x_norm) {
-        if (hipMemcpyAsync(e.x_norm, emb_res, size_t(rows) * kHidden * 2, hipMemcpyDeviceToDevice,
-                           stream) != hipSuccess)
-            return HM_ENGINE_E_HIP;
-        auto st = record_consumed(e);
-        if (st != HM_ENGINE_OK) return st;
-    }
-    // Preserve raw anchor embeddings in e.img_embed [bs, kHidden] for Pillar 2 Spine Slot 0.
-    for (uint32_t b = 0; b < bs; ++b) {
-        if (hipMemcpyAsync(e.img_embed + size_t(b) * kHidden,
-                           e.x_norm + size_t(b) * kDspine2Block * kHidden, kHidden * 2,
-                           hipMemcpyDeviceToDevice, stream) != hipSuccess)
-            return HM_ENGINE_E_HIP;
+    if (all_core) {
+        ops::dspine2_embed_from_core(d.core_embed_rep, anchor_core, d.mask_core_idx, bs, e.x_norm,
+                                     e.img_embed);
+    } else {
+        const uint16_t *emb_res = nullptr;
+        {
+            OutputReduction reduction;
+            auto st = reduction.begin(e, rows * kHidden, false);
+            if (st != HM_ENGINE_OK) return st;
+            uint16_t *local = reduction.dest(e.x_norm);
+            ops::fill_zero(local, size_t(rows) * kHidden * 2);
+            ops::embed_gather(e.w.embed, rows, e.group_start_dev, local, kHidden);
+            st = reduction.finish(e, local, e.x_norm, &emb_res);
+            if (st != HM_ENGINE_OK) return st;
+        }
+        if (emb_res != e.x_norm) {
+            if (hipMemcpyAsync(e.x_norm, emb_res, size_t(rows) * kHidden * 2,
+                               hipMemcpyDeviceToDevice, stream) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+            auto st = record_consumed(e);
+            if (st != HM_ENGINE_OK) return st;
+        }
+        for (uint32_t b = 0; b < bs; ++b) {
+            if (hipMemcpyAsync(e.img_embed + size_t(b) * kHidden,
+                               e.x_norm + size_t(b) * kDspine2Block * kHidden, kHidden * 2,
+                               hipMemcpyDeviceToDevice, stream) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+        }
     }
 
     uint16_t *mtp_eh = e.tmp_bf16;
@@ -770,6 +1033,7 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
     // MTPFusionSlot0 (eh_proj, col-sharded) + ContextAwareSlotInit down (col-sharded) -> 1 AllReduce!
     const uint32_t ctx_down_rows = (kDspine2Block - 1) * kDspine2CtxRank;
     const uint16_t *entry_proj = nullptr;
+    uint32_t entry_slot = UINT32_MAX;
     {
         OutputReduction reduction;
         auto st = reduction.begin(e, bs * (kHidden + ctx_down_rows), true);
@@ -784,6 +1048,7 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
         if (st != HM_ENGINE_OK) return st;
         st = reduction.finish(e, local, e.attn_out_x, &entry_proj);
         if (st != HM_ENGINE_OK) return st;
+        entry_slot = reduction.slot.slot;
     }
     const uint16_t *mtp_delta = entry_proj;
     uint16_t *ctx_lat = e.tmp_bf16;
@@ -791,6 +1056,7 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
 
     // ContextAwareSlotInit up[0..6] (col-sharded -> ONE batched AllReduce for all 7 slots!).
     const uint16_t *ctx_deltas = nullptr;
+    uint32_t ctx_slot = UINT32_MAX;
     {
         OutputReduction reduction;
         auto st = reduction.begin(e, bs * (kDspine2Block - 1) * kHidden, true);
@@ -825,6 +1091,7 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
         }
         st = reduction.finish(e, local, e.ffn_out_x, &ctx_deltas);
         if (st != HM_ENGINE_OK) return st;
+        ctx_slot = reduction.slot.slot;
     }
 
     uint16_t *cur = e.h_bf16;
@@ -832,52 +1099,91 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
     ops::dspine2_entry_finish(batch, e.x_norm, mtp_delta, bf(d.gate), bf(d.slot_embed), ctx_deltas,
                               raw_slot0_rms, cur);
     if (entry_proj != e.attn_out_x) {
-        auto st = record_consumed(e);
+        auto st = record_consumed(e, entry_slot);
         if (st != HM_ENGINE_OK) return st;
     }
     if (ctx_deltas != e.ffn_out_x) {
-        auto st = record_consumed(e);
+        auto st = record_consumed(e, ctx_slot);
         if (st != HM_ENGINE_OK) return st;
     }
 
     // ==================== 3-Stage Backbone + Pillar 2 Pre-MoE 2-Hop Spine ====================
     const float *pre_src = e.pre_mix;
     uint32_t pre_stride = 4;
+    bool pre_normalized = false;
+    auto run_hc_sink = [&](const TensorRef &fn, const TensorRef &sc, const TensorRef &base,
+                           float *out24) -> hm_engine_status_t {
+        if (e.tier1_fusions && fn.replicated && fn.rows == 24u && rows <= 16u) {
+            return ops::hc_proj_sinkhorn(cur, fp(fn), rows, fp(sc), fp(base), e.hc_mix, out24,
+                                         e.hc_partial, e.hc_counters);
+        }
+        auto st = project_hc(e, cur, fn, rows);
+        if (st != HM_ENGINE_OK) return st;
+        return hm_mhc_sinkhorn_fp32(ctx, e.hc_mix, fp(sc), fp(base), out24, rows) == HM_OK
+                   ? HM_ENGINE_OK
+                   : HM_ENGINE_E_HIP;
+    };
     for (unsigned stage = 0; stage < 3u; ++stage) {
         const auto &L = d.layers[stage];
-        auto st = project_hc(e, cur, L.hc_attn_fn, rows);
+        auto st = run_hc_sink(L.hc_attn_fn, L.hc_attn_scale, L.hc_attn_base, e.hc_attn24);
         if (st != HM_ENGINE_OK) return st;
-        if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix, fp(L.hc_attn_scale), fp(L.hc_attn_base),
-                                 e.hc_attn24, rows) != HM_OK)
-            return HM_ENGINE_E_HIP;
-        st = ops::hc_pre_rmsnorm(cur, pre_src, pre_stride, bf(L.attn_norm), rows, e.x_norm);
-        if (st != HM_ENGINE_OK) return st;
+        if (!pre_normalized) {
+            st = ops::hc_pre_rmsnorm(cur, pre_src, pre_stride, bf(L.attn_norm), rows, e.x_norm);
+            if (st != HM_ENGINE_OK) return st;
+        }
 
         const uint16_t *attn_res = nullptr;
         st = dspine2_stage_attention(e, L, batch, stage, &attn_res);
         if (st != HM_ENGINE_OK) return st;
-        ops::hc_post(attn_res, cur, e.hc_attn24, rows, nxt);
+
+        const bool has_spine = (stage == 1u || stage == 2u);
+        bool ffn_normalized = false;
+        if (e.tier1_fusions && !has_spine) {
+            if (hm_hc_post_collapse_rmsnorm_bf16(
+                    ctx, reinterpret_cast<const hm_bf16 *>(attn_res),
+                    reinterpret_cast<const hm_bf16 *>(cur), e.hc_attn24,
+                    reinterpret_cast<const hm_bf16 *>(L.ffn_norm.ptr),
+                    reinterpret_cast<hm_bf16 *>(nxt), reinterpret_cast<hm_bf16 *>(e.x_norm), rows,
+                    kHidden, 1e-20f) != HM_OK)
+                return HM_ENGINE_E_HIP;
+            ffn_normalized = true;
+        } else {
+            ops::hc_post(attn_res, cur, e.hc_attn24, rows, nxt);
+        }
         if (attn_res != e.attn_out_x && (st = record_consumed(e)) != HM_ENGINE_OK) return st;
         std::swap(cur, nxt);
 
         // Pillar 2: Pre-MoE 2-Hop Spine on Stage 1 (hop=0) and Stage 2 (hop=1).
-        if (stage == 1u || stage == 2u) {
+        if (has_spine) {
             st = dspine2_spine_hop(e, batch, stage - 1u, cur, e.hc_attn24, e.img_embed);
             if (st != HM_ENGINE_OK) return st;
         }
 
-        st = project_hc(e, cur, L.hc_ffn_fn, rows);
+        st = run_hc_sink(L.hc_ffn_fn, L.hc_ffn_scale, L.hc_ffn_base, e.hc_ffn24);
         if (st != HM_ENGINE_OK) return st;
-        if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix, fp(L.hc_ffn_scale), fp(L.hc_ffn_base), e.hc_ffn24,
-                                 rows) != HM_OK)
-            return HM_ENGINE_E_HIP;
-        st = ops::hc_pre_rmsnorm(cur, e.hc_attn24, 24, bf(L.ffn_norm), rows, e.x_norm);
-        if (st != HM_ENGINE_OK) return st;
+        if (!ffn_normalized) {
+            st = ops::hc_pre_rmsnorm(cur, e.hc_attn24, 24, bf(L.ffn_norm), rows, e.x_norm);
+            if (st != HM_ENGINE_OK) return st;
+        }
 
         const uint16_t *moe_res = nullptr;
         st = dspine2_moe_top3(e, L, rows, e.x_norm, &moe_res);
         if (st != HM_ENGINE_OK) return st;
-        ops::hc_post(moe_res, cur, e.hc_ffn24, rows, nxt);
+        if (e.tier1_fusions) {
+            const uint16_t *next_norm =
+                stage + 1u < 3u ? bf(d.layers[stage + 1u].attn_norm) : bf(d.final_norm);
+            if (hm_hc_post_collapse_rmsnorm_bf16(
+                    ctx, reinterpret_cast<const hm_bf16 *>(moe_res),
+                    reinterpret_cast<const hm_bf16 *>(cur), e.hc_ffn24,
+                    reinterpret_cast<const hm_bf16 *>(next_norm),
+                    reinterpret_cast<hm_bf16 *>(nxt), reinterpret_cast<hm_bf16 *>(e.x_norm), rows,
+                    kHidden, 1e-20f) != HM_OK)
+                return HM_ENGINE_E_HIP;
+            pre_normalized = true;
+        } else {
+            ops::hc_post(moe_res, cur, e.hc_ffn24, rows, nxt);
+            pre_normalized = false;
+        }
         if (moe_res != e.ffn_out_x && (st = record_consumed(e)) != HM_ENGINE_OK) return st;
         std::swap(cur, nxt);
         pre_src = e.hc_ffn24;
@@ -885,51 +1191,77 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
     }
 
     // Final stage2.norm -> h_base [bs, 8, 5120] in e.x_norm.
-    auto st = ops::hc_pre_rmsnorm(cur, pre_src, pre_stride, bf(d.final_norm), rows, e.x_norm);
-    if (st != HM_ENGINE_OK) return st;
+    hm_engine_status_t st = HM_ENGINE_OK;
+    if (!pre_normalized) {
+        st = ops::hc_pre_rmsnorm(cur, pre_src, pre_stride, bf(d.final_norm), rows, e.x_norm);
+        if (st != HM_ENGINE_OK) return st;
+    }
 
     // ==================== Pillar 3: Pass-1 Top-1024 + 7-Step Single-Vocab E Tail ====================
+    uint32_t max_count = 0;
+    for (uint32_t b = 0; b < bs; ++b) max_count = std::max(max_count, batch.slots[b].count);
+
     const uint32_t k_cand = kDspine2Pass1TopK;
     st = linear_bf16_to_f32(e, e.x_norm, e.w.head, rows, e.index_logits);
     if (st != HM_ENGINE_OK) return st;
     ops::dspine2_topk_local(e.index_logits, rows, e.w.head_rows, e.w.head_off, k_cand,
                             e.dspine2_cand_ids, e.dspine2_cand_vals);
+
+    const size_t p1_n = size_t(rows) * k_cand;
+    const size_t p1_bytes = p1_n * (sizeof(uint32_t) + sizeof(float));
+    if (e.dspine2_pkt_local.size() < p1_bytes) e.dspine2_pkt_local.resize(p1_bytes);
+    if (hipMemcpyAsync(e.dspine2_pkt_local.data(), e.dspine2_cand_ids, p1_n * sizeof(uint32_t),
+                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipMemcpyAsync(e.dspine2_pkt_local.data() + p1_n * sizeof(uint32_t), e.dspine2_cand_vals,
+                       p1_n * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        !sync_producer(e, uint32_t(p1_n)))
+        return HM_ENGINE_E_HIP;
+
+    // Overlap independent tail_h_norm + paired GU_h (35.4 MB) on GPU while CPU runs
+    // Pass-1 RDMA AllGather, radix merge, slot-0 selection, and candidate packing.
+    const uint32_t snd_rows = bs * (kDspine2Block - 1);
+    const uint32_t local_inter = d.tail_gate_proj.rows;
+    if (max_count > 1u) {
+        uint16_t *hn_slots = e.tmp_bf16;
+        ops::dspine2_tail_hoist_norm(e.x_norm, bf(d.tail_h_norm), hn_slots, e.dspine2_tail_rms, bs);
+        if (snd_rows <= 16u) {
+            if (hm_bf16_gemm_pair_bf16(ctx, hn_slots, d.tail_gu_h,
+                                       d.tail_gu_h + size_t(local_inter) * kHidden,
+                                       e.dspine2_tail_gh, e.dspine2_tail_uh, snd_rows, local_inter,
+                                       local_inter, kHidden) != HM_OK)
+                return HM_ENGINE_E_HIP;
+        } else {
+            if (hm_bf16_gemm_bf16(ctx, hn_slots, d.tail_gu_h, e.dspine2_tail_gh, snd_rows,
+                                  local_inter, kHidden) != HM_OK ||
+                hm_bf16_gemm_bf16(ctx, hn_slots, d.tail_gu_h + size_t(local_inter) * kHidden,
+                                  e.dspine2_tail_uh, snd_rows, local_inter, kHidden) != HM_OK)
+                return HM_ENGINE_E_HIP;
+        }
+    }
+
     st = dspine2_allgather_topk(e, e.dspine2_cand_ids, e.dspine2_cand_vals, rows, k_cand,
-                                e.dspine2_merged_ids, e.dspine2_merged_vals);
+                                e.dspine2_merged_ids, e.dspine2_merged_vals, !greedy, true);
     if (st != HM_ENGINE_OK) return st;
 
     // Slot 0 selection directly from Pass-1 (tail_protect_slot0 = true).
-    uint32_t prev_toks[kDspine2Slots]{};
-    uint32_t max_count = 0;
+    Dspine2PrevToks prev_toks{};
     for (uint32_t b = 0; b < bs; ++b) {
         auto &seq = *e.slot_seq[batch.slots[b].slot];
-        max_count = std::max(max_count, batch.slots[b].count);
         seq.pending_q_sparse.clear();
         if (!greedy) seq.pending_q_sparse.resize(batch.slots[b].count);
         const size_t s0_off = size_t(b) * kDspine2Block * k_cand;
         uint32_t tok0 = 0;
-        st = dspine2_select_token(
-            e, seq, e.dspine2_merged_ids.data() + s0_off, e.dspine2_merged_vals.data() + s0_off,
-            k_cand, greedy, step, 0, greedy ? nullptr : &seq.pending_q_sparse[0], &tok0);
+        st = dspine2_select_token(e, seq, e.dspine2_merged_ids.data() + s0_off,
+                                  e.dspine2_merged_vals.data() + s0_off, k_cand, greedy, step, 0,
+                                  greedy ? nullptr : &seq.pending_q_sparse[0], &tok0);
         if (st != HM_ENGINE_OK) return st;
-        prev_toks[b] = tok0;
+        prev_toks.tok[b] = tok0;
         seq.pending_drafts[0] = tok0;
         seq.pending_draft_count = 1;
         seq.pending_q_deterministic = greedy;
     }
 
     if (max_count <= 1u) return HM_ENGINE_OK;
-
-    // Hoist tail_h_norm(h_base[:, 1:8]) and GU_h once across all 7 slots.
-    const uint32_t snd_rows = bs * (kDspine2Block - 1);
-    const uint32_t local_inter = d.tail_gate_proj.rows;
-    uint16_t *hn_slots = e.tmp_bf16;
-    ops::dspine2_tail_hoist_norm(e.x_norm, bf(d.tail_h_norm), hn_slots, e.dspine2_tail_rms, bs);
-    if (hm_bf16_gemm_bf16(ctx, hn_slots, d.tail_gu_h, e.dspine2_tail_gh, snd_rows, local_inter,
-                          kHidden) != HM_OK ||
-        hm_bf16_gemm_bf16(ctx, hn_slots, d.tail_gu_h + size_t(local_inter) * kHidden,
-                          e.dspine2_tail_uh, snd_rows, local_inter, kHidden) != HM_OK)
-        return HM_ENGINE_E_HIP;
 
     const size_t tail_id_count = size_t(max_count - 1u) * bs * k_cand;
     if (e.dspine2_step_ids.size() < tail_id_count) e.dspine2_step_ids.resize(tail_id_count);
@@ -953,22 +1285,19 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
 
     for (uint32_t j = 1u; j < max_count; ++j) {
         const size_t step_id_off = size_t(j - 1u) * bs * k_cand;
-        if (hipMemcpyAsync(e.group_start_dev, prev_toks, bs * sizeof(uint32_t),
-                           hipMemcpyHostToDevice, stream) != hipSuccess)
-            return HM_ENGINE_E_HIP;
 
-        // 1. Lookup precomputed GU_e[prev_tok] + add hoisted GU_h + unclipped SwiGLU.
-        ops::dspine2_tail_step_act(d.tail_gu_e_cache, e.group_start_dev, e.dspine2_tail_gh,
+        // 1. Lookup precomputed GU_e[prev_tok] + add hoisted GU_h + unclipped SwiGLU (by-value toks).
+        ops::dspine2_tail_step_act(d.tail_gu_e_cache, prev_toks, e.dspine2_tail_gh,
                                    e.dspine2_tail_uh, j - 1u, local_inter, act_buf, bs);
 
-        // 2. Column-sharded tail_down_proj (ZIP3/BF16, ~13.5 MB MALL-friendly) + 1 FP32 AllReduce.
+        // 2. Column-sharded tail_down_proj (MALL-cached normal loads) + 1 FP32 AllReduce.
         const uint16_t *down_out = nullptr;
         {
             OutputReduction reduction;
             st = reduction.begin(e, bs * kHidden, true);
             if (st != HM_ENGINE_OK) return st;
             float *local = reduction.dest(e.tmp_f32);
-            st = linear_bf16_to_f32(e, act_buf, d.tail_down_proj, bs, local);
+            st = linear_bf16_to_f32_cached(e, act_buf, d.tail_down_proj, bs, local);
             if (st != HM_ENGINE_OK) return st;
             st = reduction.finish(e, local, e.attn_out_x, &down_out);
             if (st != HM_ENGINE_OK) return st;
@@ -980,7 +1309,7 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
         if (down_out != e.attn_out_x && (st = record_consumed(e)) != HM_ENGINE_OK) return st;
 
         // 4. Score locally owned Top-1024 candidates directly into mapped RDMA FP32 buffer
-        //    and read reduced host scores directly (saves 7 waits + 21 staging/D2H copies).
+        //    (zero global atomics, zero D2H copies) and select y_j on host.
         F32HostReduction score_red;
         st = score_red.begin(e, bs * k_cand);
         if (st != HM_ENGINE_OK) return st;
@@ -991,17 +1320,16 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
         st = score_red.finish(e, e.dspine2_cand_vals, e.dspine2_step_scores.data());
         if (st != HM_ENGINE_OK) return st;
 
-        // 5. Select y_j (greedy or exact sparse-Q sampled).
         for (uint32_t b = 0; b < bs; ++b) {
             if (j >= batch.slots[b].count) continue;
             auto &seq = *e.slot_seq[batch.slots[b].slot];
             uint32_t tok = 0;
-            st = dspine2_select_token(
-                e, seq, e.dspine2_step_ids.data() + step_id_off + size_t(b) * k_cand,
-                e.dspine2_step_scores.data() + size_t(b) * k_cand, k_cand, greedy, step, j,
-                greedy ? nullptr : &seq.pending_q_sparse[j], &tok);
+            st = dspine2_select_token(e, seq, e.dspine2_step_ids.data() + step_id_off + size_t(b) * k_cand,
+                                      e.dspine2_step_scores.data() + size_t(b) * k_cand, k_cand,
+                                      greedy, step, j, greedy ? nullptr : &seq.pending_q_sparse[j],
+                                      &tok);
             if (st != HM_ENGINE_OK) return st;
-            prev_toks[b] = tok;
+            prev_toks.tok[b] = tok;
             seq.pending_drafts[j] = tok;
             seq.pending_draft_count = j + 1u;
             seq.pending_q_deterministic = greedy;

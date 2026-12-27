@@ -236,28 +236,42 @@ __global__ void k_hc_proj_sinkhorn(const Bf8 *x, const Fl4 *fn, const float *sca
     unsigned m = blockIdx.x, split = blockIdx.y, t = threadIdx.x;
     unsigned start = R == 1 ? split * (chunks / 8) : split * 32;
     unsigned end = R == 1 ? start + chunks / 8 : chunks;
+    float *const partial_base = partial;
     float ss[R]{}, dot[R]{};
-    for (unsigned i = start + t; i < end; i += 256) {
-        auto *w = fn + 2 * (m * chunks + i);
-        Fl4 lo = w[0], hi = w[1];
+    if (!m) {
+        for (unsigned i = start + t; i < end; i += 256) {
+            auto *w = fn + 2 * (m * chunks + i);
+            Fl4 lo = w[0], hi = w[1];
 #pragma unroll
-        for (unsigned j = 0; j < R; ++j) {
-            Bf8 v = x[j * chunks + i];
-            ss[j] = hc_square(ss[j], v);
-            dot[j] = hc_dot(dot[j], v, lo, hi);
-            if constexpr (R > 8) __builtin_amdgcn_sched_barrier(0);
+            for (unsigned j = 0; j < R; ++j) {
+                Bf8 v = x[j * chunks + i];
+                ss[j] = hc_square(ss[j], v);
+                dot[j] = hc_dot(dot[j], v, lo, hi);
+                if constexpr (R > 8) __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+    } else {
+        for (unsigned i = start + t; i < end; i += 256) {
+            auto *w = fn + 2 * (m * chunks + i);
+            Fl4 lo = w[0], hi = w[1];
+#pragma unroll
+            for (unsigned j = 0; j < R; ++j) {
+                Bf8 v = x[j * chunks + i];
+                dot[j] = hc_dot(dot[j], v, lo, hi);
+                if constexpr (R > 8) __builtin_amdgcn_sched_barrier(0);
+            }
         }
     }
     __shared__ float sh[8];
     partial += m * R * 16;
 #pragma unroll
     for (unsigned j = 0; j < R; ++j) {
-        float s = R == 1 ? block_sum(ss[j], sh) : hm::sum_wave(ss[j]);
-        float d = R == 1 ? block_sum(dot[j], sh) : hm::sum_wave(dot[j]);
-        if (!t) {
-            partial[j * 16 + split] = s;
-            partial[j * 16 + 8 + split] = d;
+        if (!m) {
+            float s = R == 1 ? block_sum(ss[j], sh) : hm::sum_wave(ss[j]);
+            if (!t) partial[j * 16 + split] = s;
         }
+        float d = R == 1 ? block_sum(dot[j], sh) : hm::sum_wave(dot[j]);
+        if (!t) partial[j * 16 + 8 + split] = d;
     }
     if (t >= 32) return;
     int col_last = 0;
@@ -283,14 +297,30 @@ __global__ void k_hc_proj_sinkhorn(const Bf8 *x, const Fl4 *fn, const float *sca
             }
             return ((v[0] + v[4]) + (v[2] + v[6])) + ((v[1] + v[5]) + (v[3] + v[7]));
         };
-        for (unsigned j = 0; j < R; ++j)
-            hc_mix_out[j * 24 + m] = total(j * 16 + 8) * rsqrtf(total(j * 16) / kHcDim + 1e-20f);
+        for (unsigned j = 0; j < R; ++j) {
+            if (!m) partial_base[j * 16] = rsqrtf(total(j * 16) / kHcDim + 1e-20f);
+            hc_mix_out[j * 24 + m] = total(j * 16 + 8);
+        }
         __threadfence();
         all_last = (__hip_atomic_fetch_add(counters + 24, 1u, __ATOMIC_ACQ_REL,
                                            __HIP_MEMORY_SCOPE_AGENT) == 23u) ? 1 : 0;
         if (all_last) counters[24] = 0;
     }
     if (!__shfl(all_last, 0, 32)) return;
+    /* Apply shared inv_rms from column 0 to all 24 columns in parallel before Sinkhorn. */
+    for (unsigned r = 0; r < R; ++r) {
+        const float inv = real(__hip_atomic_load(
+            reinterpret_cast<const unsigned *>(partial_base) + r * 16, __ATOMIC_ACQUIRE,
+            __HIP_MEMORY_SCOPE_AGENT));
+        if (t < 24u) {
+            auto *mix_u = reinterpret_cast<unsigned *>(hc_mix_out + r * 24 + t);
+            float raw_dot =
+                real(__hip_atomic_load(mix_u, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT));
+            __hip_atomic_store(mix_u, __float_as_uint(raw_dot * inv), __ATOMIC_RELAXED,
+                               __HIP_MEMORY_SCOPE_AGENT);
+        }
+    }
+    __threadfence();
     /* Exact 16-lane Sinkhorn matching ops.hip::sinkhorn bit-for-bit. */
     constexpr float eps = 1.e-6f;
     const unsigned lane = t % 16, half = t / 16;
@@ -3768,7 +3798,9 @@ __global__ void k_dspine2_context(Dspine2Batch batch, unsigned stage, const uint
                                   uint32_t *err) {
     constexpr unsigned win_end = kWindow;
     constexpr unsigned glob_end = kWindow + kDspine2SparseTopK;
-    const unsigned b = blockIdx.y, r = blockIdx.x, lane = threadIdx.x;
+    const unsigned b = blockIdx.y, lane = threadIdx.x;
+    const unsigned raw_r = blockIdx.x;
+    const unsigned r = (stage > 0u && raw_r >= win_end) ? (raw_r + kDspine2SparseTopK) : raw_r;
     const auto &s = batch.slots[b];
     const uint16_t *ring = windows + (size_t(s.slot) * 3 + stage) * kWindow * kHeadDim;
     const uint32_t *table = tables + size_t(s.slot) * kPageTableStride;
@@ -4199,12 +4231,52 @@ __global__ void k_dspine2_tail_hoist_norm(const uint16_t *h_base, const uint16_t
         dst[d] = bf16(expand(src[d]) * inv * expand(tail_h_norm_w[d]));
 }
 
-__global__ void k_dspine2_tail_step_act(const uint16_t *tail_gu_e_cache, const uint32_t *prev_tokens,
-                                        const uint16_t *gh_all, const uint16_t *uh_all,
-                                        uint32_t slot, uint32_t local_inter, uint16_t *act_out,
-                                        uint32_t *err) {
+__global__ void k_dspine2_embed_from_core(const uint16_t *core_embed_rep,
+                                          Dspine2PrevToks anchor_core_idx, uint32_t mask_core_idx,
+                                          uint16_t *x_blocks, uint16_t *anchor_embeds,
+                                          uint32_t *err) {
+    const unsigned b = blockIdx.y, slot = blockIdx.x;
+    const uint32_t cidx = slot == 0u ? anchor_core_idx.tok[b] : mask_core_idx;
+    if (cidx >= kDspine2CoreK) {
+        if (!threadIdx.x) hm::reject(err, HM_INVALID_ARGUMENT);
+        return;
+    }
+    const uint4 *src = reinterpret_cast<const uint4 *>(core_embed_rep + size_t(cidx) * kHidden);
+    uint4 *dst =
+        reinterpret_cast<uint4 *>(x_blocks + (size_t(b) * kDspine2Block + slot) * kHidden);
+    uint4 *anc =
+        slot == 0u ? reinterpret_cast<uint4 *>(anchor_embeds + size_t(b) * kHidden) : nullptr;
+    constexpr unsigned vecs = kHidden / 8u;
+    for (unsigned i = threadIdx.x; i < vecs; i += 256u) {
+        uint4 v = src[i];
+        dst[i] = v;
+        if (anc) anc[i] = v;
+    }
+}
+
+__global__ void k_dspine2_scatter_bf16_rows(const uint16_t *src_chunk,
+                                            const uint32_t *src_dst_pairs, uint16_t *dst_table,
+                                            uint32_t *err) {
+    const unsigned idx = blockIdx.x;
+    const uint32_t packed = src_dst_pairs[idx];
+    const uint32_t src_row = packed & 0xffffu;
+    const uint32_t dst_row = packed >> 16;
+    if (dst_row >= kDspine2CoreK) {
+        if (!threadIdx.x) hm::reject(err, HM_INVALID_ARGUMENT);
+        return;
+    }
+    const uint4 *src = reinterpret_cast<const uint4 *>(src_chunk + size_t(src_row) * kHidden);
+    uint4 *out = reinterpret_cast<uint4 *>(dst_table + size_t(dst_row) * kHidden);
+    constexpr unsigned vecs = kHidden / 8u;
+    for (unsigned i = threadIdx.x; i < vecs; i += 256u) out[i] = src[i];
+}
+
+__global__ void k_dspine2_tail_step_act(const uint16_t *tail_gu_e_cache,
+                                        Dspine2PrevToks prev_tokens, const uint16_t *gh_all,
+                                        const uint16_t *uh_all, uint32_t slot,
+                                        uint32_t local_inter, uint16_t *act_out, uint32_t *err) {
     const unsigned b = blockIdx.x;
-    const uint32_t tok = prev_tokens[b];
+    const uint32_t tok = prev_tokens.tok[b];
     if (tok >= uint32_t(kVocab)) {
         if (!threadIdx.x) hm::reject(err, HM_INVALID_ARGUMENT);
         return;
@@ -4312,6 +4384,66 @@ __global__ void k_dspine2_interleave_gu(const uint16_t *g_in, const uint16_t *u_
 }
 
 template <bool Packed>
+__device__ __forceinline__ float dspine2_cand_dot(const hm::ZipStrip *xb, const uint16_t *raw,
+                                                  hm_zip3 packed, unsigned col, unsigned lane,
+                                                  unsigned q) {
+    constexpr unsigned groups = kHidden / 8;
+    const unsigned shift = (col * 8u) % groups;
+    auto gidx = [&](unsigned step) {
+        unsigned g = step + shift;
+        return g >= groups ? g - groups : g;
+    };
+    float sums[4]{};
+    if constexpr (Packed) {
+        const hm::ZipRow zr = hm::zip_row(packed, col, kHidden, q);
+        const size_t offset = size_t(q) * 8u;
+        hm::ZipLoad s0 = lane < groups ? hm::fetch8_row<hm::bench::Load::normal>(zr, gidx(lane))
+                                       : hm::ZipLoad{};
+        hm::ZipLoad next =
+            lane + 32u < groups ? hm::fetch8_row<hm::bench::Load::normal>(zr, gidx(lane + 32u))
+                                : hm::ZipLoad{};
+        struct ZipCur {
+            unsigned a, b, c;
+            uint64_t sm, esc;
+        } cur{};
+        if (lane < groups) {
+            hm::ZipBlock p0 = hm::zip_quad_block(s0.word);
+            unsigned h0 = 0;
+            cur = {p0.a, p0.b, p0.c, s0.sm, hm::load_escapes(packed, p0, offset, h0)};
+        }
+        for (unsigned step = lane; step < groups; step += 32u) {
+            hm::ZipStrip v = hm::unzip8_core(packed, cur.a, cur.b, cur.c, offset, cur.sm, cur.esc);
+            hm::ZipBlock pn{};
+            uint64_t en = 0;
+            hm::ZipLoad next2{};
+            if (step + 32u < groups) {
+                pn = hm::zip_quad_block(next.word);
+                unsigned hn = 0;
+                en = hm::load_escapes(packed, pn, offset, hn);
+                if (step + 64u < groups)
+                    next2 = hm::fetch8_row<hm::bench::Load::normal>(zr, gidx(step + 64u));
+            }
+            const unsigned g = gidx(step);
+            hm::ZipStrip a;
+            __builtin_memcpy(&a, __builtin_assume_aligned(xb + g, 16), sizeof(a));
+            hm::dense_accumulate(sums, v, a);
+            cur = {pn.a, pn.b, pn.c, next.sm, en};
+            next = next2;
+        }
+    } else {
+        const hm::ZipStrip *wr = reinterpret_cast<const hm::ZipStrip *>(raw + size_t(col) * kHidden);
+        for (unsigned step = lane; step < groups; step += 32u) {
+            const unsigned g = gidx(step);
+            hm::ZipStrip v = wr[g];
+            hm::ZipStrip a;
+            __builtin_memcpy(&a, __builtin_assume_aligned(xb + g, 16), sizeof(a));
+            hm::dense_accumulate(sums, v, a);
+        }
+    }
+    return hm::sum_wave(hm::dense_sum(sums));
+}
+
+template <bool Packed>
 __global__ void k_dspine2_cand_score_shard(const hm::ZipStrip *x, const uint16_t *raw,
                                            hm_zip3 packed, const uint32_t *cand_ids,
                                            uint32_t k_cand, uint32_t head_off, uint32_t head_rows,
@@ -4329,37 +4461,10 @@ __global__ void k_dspine2_cand_score_shard(const hm::ZipStrip *x, const uint16_t
         if (!lane) scores_out[size_t(b) * k_cand + c] = 0.f;
         return;
     }
-    const unsigned col = gid - head_off;
     constexpr unsigned groups = kHidden / 8;
-    const unsigned shift = (col * 8u) % groups;
-    auto gidx = [&](unsigned step) {
-        unsigned g = step + shift;
-        return g >= groups ? g - groups : g;
-    };
-    const hm::ZipStrip *xb = x + size_t(b) * groups;
-    float sums[4]{};
-    if constexpr (Packed) {
-        const unsigned q = threadIdx.x & 3u;
-        const hm::ZipRow zr = hm::zip_row(packed, col, kHidden, q);
-        for (unsigned step = lane; step < groups; step += 32) {
-            const unsigned g = gidx(step);
-            hm::ZipLoad ld = hm::fetch8_row<hm::bench::Load::normal>(zr, g);
-            hm::ZipStrip v = hm::unzip8(packed, hm::zip_quad_block(ld.word), size_t(g) * 8, ld.sm);
-            hm::ZipStrip a;
-            __builtin_memcpy(&a, __builtin_assume_aligned(xb + g, 16), sizeof(a));
-            hm::dense_accumulate(sums, v, a);
-        }
-    } else {
-        const hm::ZipStrip *wr = reinterpret_cast<const hm::ZipStrip *>(raw + size_t(col) * kHidden);
-        for (unsigned step = lane; step < groups; step += 32) {
-            const unsigned g = gidx(step);
-            hm::ZipStrip v = wr[g];
-            hm::ZipStrip a;
-            __builtin_memcpy(&a, __builtin_assume_aligned(xb + g, 16), sizeof(a));
-            hm::dense_accumulate(sums, v, a);
-        }
-    }
-    float dot = hm::sum_wave(hm::dense_sum(sums));
+    const float dot =
+        dspine2_cand_dot<Packed>(x + size_t(b) * groups, raw, packed, gid - head_off, lane,
+                                 threadIdx.x & 3u);
     if (!lane) {
         if (!isfinite(dot)) hm::reject(err);
         scores_out[size_t(b) * k_cand + c] = dot;
@@ -4534,6 +4639,19 @@ void dspine2_prepare(Engine &e, const Dspine2Batch &batch) {
     if (batch.size)
         k_dspine2_prepare<<<batch.size, 32, 0, g_stream>>>(batch, e.group_start_dev, e.group_last_dev);
 }
+void dspine2_embed_from_core(const uint16_t *core_embed_rep, Dspine2PrevToks anchor_core_idx,
+                             uint32_t mask_core_idx, uint32_t bs, uint16_t *x_blocks,
+                             uint16_t *anchor_embeds) {
+    if (bs)
+        k_dspine2_embed_from_core<<<dim3(kDspine2Block, bs), 256, 0, g_stream>>>(
+            core_embed_rep, anchor_core_idx, mask_core_idx, x_blocks, anchor_embeds, g_err);
+}
+void dspine2_scatter_bf16_rows(const uint16_t *src_chunk, const uint32_t *src_dst_pairs,
+                               uint32_t count, uint16_t *dst_table) {
+    if (count)
+        k_dspine2_scatter_bf16_rows<<<count, 256, 0, g_stream>>>(src_chunk, src_dst_pairs,
+                                                                 dst_table, g_err);
+}
 void dspine2_entry_norm_cat(const Dspine2Batch &batch, const uint16_t *x_blocks,
                             const uint16_t *mtp_enorm, const uint16_t *mtp_hnorm,
                             const uint16_t *ctx_enorm, const uint16_t *ctx_hnorm,
@@ -4554,10 +4672,13 @@ void dspine2_entry_finish(const Dspine2Batch &batch, uint16_t *x_blocks,
 void dspine2_context(Engine &e, const Dspine2Batch &batch, unsigned stage) {
     static_assert(size_t(kDspine2Slots) * kDspine2ContextWidth * kHeadDim * 2 <= kAttnKvBytes);
     static_assert(size_t(kDspine2Slots) * kDspine2ContextWidth * 4 <= kAttnIdxBatchBytes);
-    if (batch.size)
-        k_dspine2_context<<<dim3(kDspine2ContextWidth, batch.size), 256, 0, g_stream>>>(
+    if (batch.size) {
+        const unsigned blocks_x =
+            stage == 0u ? kDspine2ContextWidth : (kWindow + kDspine2Block);
+        k_dspine2_context<<<dim3(blocks_x, batch.size), 256, 0, g_stream>>>(
             batch, stage, e.dfly_window, e.kv_pages, e.page_table_dev, e.kv_page_slot_count,
             e.dfly_global_kv, e.dfly_kv_page_cap, e.kv_full, e.attn_kv, e.attn_idx_batch, g_err);
+    }
 }
 void dspine2_attention(Engine &e, const ModelWeights::LayerW &l, const Dspine2Batch &batch) {
     const unsigned n = kDspine2Block * l.local_heads;
@@ -4622,7 +4743,7 @@ void dspine2_tail_hoist_norm(const uint16_t *h_base, const uint16_t *tail_h_norm
         k_dspine2_tail_hoist_norm<<<dim3(bs, kDspine2Block - 1), 256, 0, g_stream>>>(
             h_base, tail_h_norm_w, hn_out, rms_base_out);
 }
-void dspine2_tail_step_act(const uint16_t *tail_gu_e_cache, const uint32_t *prev_tokens,
+void dspine2_tail_step_act(const uint16_t *tail_gu_e_cache, Dspine2PrevToks prev_tokens,
                            const uint16_t *gh_all, const uint16_t *uh_all, uint32_t slot,
                            uint32_t local_inter, uint16_t *act_out, uint32_t bs) {
     if (bs && local_inter)
