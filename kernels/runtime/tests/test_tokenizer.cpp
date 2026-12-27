@@ -439,6 +439,30 @@ static void test_random_parity() {
     hmrt::tokenizer_free(engine);
 }
 
+static void test_deep_chain() {
+    TempDir dir;
+    auto syms = byte_symbols();
+    Spec spec;
+    spec.vocab = {{syms['a'], 400}, {syms['b'], 401}};
+    std::string current = syms['a'];
+    for (size_t n = 2; n <= 300; ++n) {
+        std::string next = current + syms['b'];
+        spec.merges.push_back({current, syms['b']});
+        current = std::move(next);
+        spec.vocab[current] = uint32_t(1000 + n);
+    }
+    std::string path = write_spec(dir, spec, "deep-chain.json");
+    hmrt::Engine engine;
+    CHECK(hmrt::tokenizer_load(engine, path.c_str()) == HM_ENGINE_OK);
+    for (size_t n : {size_t(64), size_t(65), size_t(128), size_t(300)}) {
+        std::string text(n, 'a');
+        for (size_t i = 1; i < n; ++i) text[i] = 'b';
+        auto got = encode_ids(engine, text);
+        CHECK(got == std::vector<uint32_t>{uint32_t(1000 + n)});
+    }
+    hmrt::tokenizer_free(engine);
+}
+
 int main() {
     test_full_round_before_new_pairs();
     test_overlap_leftmost();
@@ -448,6 +472,7 @@ int main() {
     test_raw_bytes_and_missing_byte();
     test_capacity_and_status();
     test_random_parity();
+    test_deep_chain();
     std::puts("test_tokenizer: all checks passed");
     return 0;
 }
