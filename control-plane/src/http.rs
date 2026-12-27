@@ -16,7 +16,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bytes::{Bytes, BytesMut};
 use futures_util::stream;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::ffi::{
@@ -24,7 +24,7 @@ use crate::ffi::{
     AudioBackend, AudioError, BackendError, FinishReason, PrefixAttach, RingSink, StringSink,
     TokenRing, TokenRingEntry, TokenSlot,
 };
-use crate::keys::{AuthContext, KeyError, KeyStore};
+use crate::keys::{AuthContext, KeyError, KeyInfo, KeyStore};
 use crate::metrics::Metrics;
 use crate::prefix::{
     Claim, CoalesceKey, LeaderGuard, PrefixCache, PrefixCoalescer, PrefixError, prefix_digest,
@@ -259,6 +259,11 @@ struct CreateKeyRequest {
     user_id: Option<u32>,
     armor_default: Option<bool>,
     admin: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct ListKeysResponse {
+    keys: Vec<KeyInfo>,
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -2113,7 +2118,7 @@ async fn admin_list_keys(
         .keys
         .list()
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    Ok(Json(json!({"keys": keys})).into_response())
+    Ok(Json(ListKeysResponse { keys }).into_response())
 }
 
 async fn admin_create_key(
