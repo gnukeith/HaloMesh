@@ -9,6 +9,7 @@
 #include <new>
 #include <sstream>
 #include <string_view>
+#include <type_traits>
 
 namespace hmrt {
 
@@ -377,12 +378,7 @@ static constexpr uint64_t kMaxBpeMergedSymbols = kMaxAbiTextBytes - 1;
 static constexpr uint64_t kMaxBpeSymbolId = 256 + kMaxBpeMergedSymbols - 1;
 static constexpr uint64_t kMaxBpePieces = kMaxAbiTextBytes / 2;
 static constexpr uint64_t kMaxBpeNodeGeneration = kMaxAbiTextBytes;
-static_assert(kMaxBpeNodeGeneration <= uint64_t(UINT32_MAX));
-static_assert(kMaxAbiTextBytes - 1 < uint64_t(kBpeNoNode));
-static_assert(kMaxEncodedPieceBytes < std::numeric_limits<uint64_t>::max());
-static_assert(kMaxBpeSymbolId > uint64_t(UINT32_MAX));
-static_assert(kMaxBpeSymbolId < kBpeDeadSym);
-static_assert(kMaxBpePieces < uint64_t(UINT32_MAX));
+static constexpr uint64_t kMaxBpeBucketEntries = 3 * (kMaxAbiTextBytes - 1);
 
 struct RankGreater {
     bool operator()(uint32_t a, uint32_t b) const { return a > b; }
@@ -414,6 +410,11 @@ struct BpePairEntry {
 struct BpeDesc {
     uint64_t off;
     uint64_t len;
+};
+
+struct SmallSym {
+    BpeSym sym;
+    uint64_t off;
 };
 
 struct BpeBucket {
@@ -466,10 +467,6 @@ struct BpeWorkspace {
     BpePairEntry &pair_entry(uint64_t key) {
         size_t slot = size_t((key * 0x9E3779B97F4A7C15ull) >> (64 - cache_bits));
         return pair_entries[slot];
-    }
-    void reset_pair_epochs() {
-        for (auto &entry : small_cache) entry.epoch = 0;
-        for (auto &entry : large_cache) entry.epoch = 0;
     }
     static uint32_t rank_hash(uint32_t rank) {
         uint32_t x = rank;
@@ -564,7 +561,53 @@ struct BpeWorkspace {
     uint32_t min_rank() const { return rank_heap.front(); }
 };
 
-static_assert(kMaxBpePieces < uint64_t(BpeWorkspace::kPersistentEpoch));
+using BpeNodeLink = decltype(BpeNode::prev);
+using BpeOffset = decltype(BpeNode::off);
+using BpeGeneration = decltype(BpeNode::egen);
+using BpeEpoch = decltype(BpeWorkspace::epoch);
+using BpeBucketCount = decltype(BpeWorkspace::bucket_used);
+
+static_assert(std::is_same_v<BpeNodeLink, uint32_t>);
+static_assert(std::is_same_v<decltype(BpeNode::next), BpeNodeLink>);
+static_assert(std::is_same_v<decltype(BpeNode::bprev), BpeNodeLink>);
+static_assert(std::is_same_v<decltype(BpeNode::bnext), BpeNodeLink>);
+static_assert(std::is_same_v<decltype(BpeBucket::head), BpeNodeLink>);
+static_assert(std::is_same_v<decltype(BpeOcc::node), BpeNodeLink>);
+static_assert(std::is_unsigned_v<BpeNodeLink>);
+static_assert(std::numeric_limits<BpeNodeLink>::max() == kBpeNoNode);
+static_assert(kMaxAbiTextBytes - 1 < uint64_t(std::numeric_limits<BpeNodeLink>::max()));
+
+static_assert(std::is_same_v<BpeOffset, uint64_t>);
+static_assert(std::is_same_v<decltype(BpeDesc::off), BpeOffset>);
+static_assert(std::is_same_v<decltype(BpeDesc::len), BpeOffset>);
+static_assert(std::is_same_v<decltype(SmallSym::off), BpeOffset>);
+static_assert(kMaxEncodedPieceBytes > uint64_t(UINT32_MAX));
+static_assert(std::numeric_limits<BpeOffset>::max() > kMaxEncodedPieceBytes);
+
+static_assert(std::is_same_v<BpeSym, uint64_t>);
+static_assert(std::is_same_v<decltype(BpeNode::sym), BpeSym>);
+static_assert(std::is_same_v<decltype(SmallSym::sym), BpeSym>);
+static_assert(std::is_same_v<decltype(BpePairEntry::key), uint64_t>);
+static_assert(std::is_unsigned_v<BpeSym>);
+static_assert(std::numeric_limits<BpeSym>::max() == kBpeDeadSym);
+static_assert(kMaxBpeSymbolId > uint64_t(UINT32_MAX));
+static_assert(kMaxBpeSymbolId < std::numeric_limits<BpeSym>::max());
+
+static_assert(std::is_same_v<BpeGeneration, uint32_t>);
+static_assert(std::is_same_v<decltype(BpeOcc::gen), BpeGeneration>);
+static_assert(std::is_unsigned_v<BpeGeneration>);
+static_assert(std::numeric_limits<BpeGeneration>::max() >= kMaxBpeNodeGeneration);
+
+static_assert(std::is_same_v<BpeEpoch, uint32_t>);
+static_assert(std::is_same_v<decltype(BpePairEntry::epoch), BpeEpoch>);
+static_assert(std::is_unsigned_v<BpeEpoch>);
+static_assert(BpeWorkspace::kPersistentEpoch == std::numeric_limits<BpeEpoch>::max());
+static_assert(kMaxBpePieces < std::numeric_limits<BpeEpoch>::max());
+
+static_assert(std::is_same_v<BpeBucketCount, size_t>);
+static_assert(std::is_unsigned_v<BpeBucketCount>);
+static_assert(kMaxBpeBucketEntries > uint64_t(UINT32_MAX));
+static_assert(kMaxBpeBucketEntries <= std::numeric_limits<BpeBucketCount>::max());
 
 struct LazyWorkspace {
     alignas(BpeWorkspace) unsigned char storage[sizeof(BpeWorkspace)];
@@ -603,6 +646,10 @@ static uint32_t lookup_pair_rank(const Tok &t, BpeWorkspace &ws, BpeSym left, Bp
 static constexpr bool bpe_pair_cacheable(BpeSym left, BpeSym right) {
     return left <= UINT32_MAX && right <= UINT32_MAX;
 }
+
+static_assert(bpe_pair_cacheable(BpeSym(UINT32_MAX), BpeSym(UINT32_MAX)));
+static_assert(!bpe_pair_cacheable(BpeSym(UINT32_MAX) + 1, 0));
+static_assert(!bpe_pair_cacheable(0, BpeSym(UINT32_MAX) + 1));
 
 static uint32_t pair_rank_ids(const Tok &t, BpeWorkspace &ws, BpeSym left, BpeSym right) {
     // The cache packs two cacheable IDs into 64 bits; rare IDs >= 2^32 bypass it exactly.
@@ -713,11 +760,6 @@ static void merge_nodes(const Tok &t, BpeWorkspace &ws, uint32_t l, BpeSym merge
     if (q != kBpeNoNode) edge_add(t, ws, l, q);
 }
 
-struct SmallSym {
-    BpeSym sym;
-    uint64_t off;
-};
-
 static void bpe_small_piece(const Tok &t, const std::vector<uint8_t> &bytes,
                             std::vector<uint32_t> &out, BpeWorkspace &ws) {
     std::array<SmallSym, BpeWorkspace::kSmallPieceLimit> first;
@@ -775,11 +817,7 @@ static void bpe_piece(const Tok &t, const std::vector<uint8_t> &bytes, std::vect
     }
     if (!ws_opt) ws_opt.emplace(cache_bits);
     BpeWorkspace &ws = *ws_opt;
-    ++ws.epoch;
-    if (ws.epoch == 0) {
-        ws.reset_pair_epochs();
-        ws.epoch = 1;
-    }
+    ++ws.epoch; // Pieces advancing epoch need >=2 bytes, so epoch never reaches kPersistentEpoch.
     prepare_piece_data(t, bytes, ws);
     size_t n = bytes.size();
     if (n <= BpeWorkspace::kSmallPieceLimit) {
