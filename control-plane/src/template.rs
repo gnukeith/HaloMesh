@@ -12,7 +12,6 @@ use crate::tokenizer::HfTokenizer;
 use crate::wire::{ChatRequest, DSML, qualified_name};
 
 const MAX_TEMPLATE_TOOLS: usize = 64;
-const MAX_TEMPLATE_PARAMS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TemplateDraft {
@@ -25,51 +24,32 @@ pub struct DsmlTemplatePlan {
     drafts: Vec<TemplateDraft>,
 }
 
-#[derive(Clone, Debug)]
-struct TemplateTool {
+struct TemplateTool<'a> {
     name: String,
-    params: Vec<(String, bool)>,
+    parameters: Option<&'a Value>,
 }
 
 impl DsmlTemplatePlan {
     /// Build structural drafts from `request.tools` using the exact tokenizer.
     pub fn build(request: &ChatRequest, tokenizer: &HfTokenizer) -> Option<Self> {
         let tools = extract_tools(request.tools.as_deref()?);
-        if tools.is_empty() {
-            return None;
-        }
-        let predicted = predicted_tool(request, &tools);
+        let predicted = predicted_tool(request, &tools)?;
         let mut drafts = Vec::new();
-        let calls_marker = format!("<{DSML} calls>\n");
-        if let Some(tool) = predicted
-            && let Some(draft) =
-                aligned_draft(tokenizer, &calls_marker, &first_invoke_segment(tool))
-        {
-            drafts.push(draft);
-        }
-        if let Some(tool) = predicted {
-            let typed_marker = format!("<{DSML} invoke name=\"");
-            if let Some(draft) = aligned_draft(
-                tokenizer,
-                &typed_marker,
-                &format!("{}\">\n{}", tool.name, first_param_segment(tool)),
-            ) {
+        let mut add_draft = |marker: &str, continuation: &str| {
+            if let Some(draft) = aligned_draft(tokenizer, marker, continuation) {
                 drafts.push(draft);
             }
-        }
-        for tool in predicted
-            .into_iter()
-            .chain(
-                tools
-                    .iter()
-                    .filter(|tool| predicted.is_none_or(|predicted| predicted.name != tool.name)),
-            )
-            .take(2)
-        {
-            let marker = format!("<{DSML} invoke name=\"{}\">\n", tool.name);
-            if let Some(draft) = aligned_draft(tokenizer, &marker, &first_param_segment(tool)) {
-                drafts.push(draft);
-            }
+        };
+        let invoke = invoke_marker(predicted);
+        let param = first_param_segment(predicted);
+        add_draft(&format!("<{DSML} calls>\n"), &format!("{invoke}{param}"));
+        add_draft(
+            &format!("<{DSML} invoke name=\""),
+            &format!("{}\">\n{param}", predicted.name),
+        );
+        add_draft(&invoke, &param);
+        if let Some(other) = tools.iter().find(|tool| tool.name != predicted.name) {
+            add_draft(&invoke_marker(other), &first_param_segment(other));
         }
         if drafts.is_empty() {
             return None;
@@ -99,22 +79,32 @@ impl DsmlTemplatePlan {
     }
 }
 
-fn first_invoke_segment(tool: &TemplateTool) -> String {
-    format!(
-        "<{DSML} invoke name=\"{}\">\n{}",
-        tool.name,
-        first_param_segment(tool)
-    )
+fn invoke_marker(tool: &TemplateTool<'_>) -> String {
+    format!("<{DSML} invoke name=\"{}\">\n", tool.name)
 }
 
-fn first_param_segment(tool: &TemplateTool) -> String {
-    match tool.params.first() {
-        Some((name, is_string)) => format!(
-            "<{DSML} parameter name=\"{name}\" string=\"{}\">",
-            if *is_string { "true" } else { "false" }
-        ),
-        None => format!("\n</{DSML} invoke>\n</{DSML} calls>"),
-    }
+fn first_param_segment(tool: &TemplateTool<'_>) -> String {
+    let Some((name, schema)) = tool.parameters.and_then(first_parameter) else {
+        return format!("\n</{DSML} invoke>\n</{DSML} calls>");
+    };
+    let is_string = match schema.get("type") {
+        Some(Value::String(kind)) => kind == "string",
+        Some(Value::Array(kinds)) => kinds.iter().any(|kind| kind.as_str() == Some("string")),
+        _ => false,
+    };
+    format!("<{DSML} parameter name=\"{name}\" string=\"{is_string}\">")
+}
+
+fn first_parameter(parameters: &Value) -> Option<(&String, &Value)> {
+    let properties = parameters.get("properties")?.as_object()?;
+    // Limit the result only after ordering. A late entry can still rank first.
+    parameters
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|item| properties.get_key_value(item.as_str()?))
+        .or_else(|| properties.iter().min_by_key(|(name, _)| *name))
 }
 
 fn aligned_draft(
@@ -142,7 +132,7 @@ fn aligned_draft(
     })
 }
 
-fn extract_tools(tools: &[Value]) -> Vec<TemplateTool> {
+fn extract_tools(tools: &[Value]) -> Vec<TemplateTool<'_>> {
     let mut out = Vec::with_capacity(tools.len().min(MAX_TEMPLATE_TOOLS));
     for tool in tools.iter().take(MAX_TEMPLATE_TOOLS) {
         let function = tool.get("function").unwrap_or(tool);
@@ -167,65 +157,18 @@ fn extract_tools(tools: &[Value]) -> Vec<TemplateTool> {
         if name.is_empty() || name.chars().any(|c| c == '"' || c.is_control()) {
             continue;
         }
-        let params = parameter_order(fn_obj.get("parameters"));
-        out.push(TemplateTool { name, params });
+        out.push(TemplateTool {
+            name,
+            parameters: fn_obj.get("parameters"),
+        });
     }
     out
 }
 
-fn parameter_order(parameters: Option<&Value>) -> Vec<(String, bool)> {
-    let Some(parameters) = parameters.and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    let properties = parameters
-        .get("properties")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let required: Vec<String> = parameters
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut seen = Vec::new();
-    for name in required {
-        if !seen.contains(&name) && properties.contains_key(&name) {
-            seen.push(name);
-        }
-    }
-    let mut optional: Vec<String> = properties
-        .keys()
-        .filter(|name| !seen.contains(name))
-        .cloned()
-        .collect();
-    optional.sort();
-    seen.extend(optional);
-    seen.truncate(MAX_TEMPLATE_PARAMS);
-    seen.into_iter()
-        .map(|name| {
-            let is_string = properties
-                .get(&name)
-                .and_then(|schema| schema.get("type"))
-                .is_some_and(|kind| match kind {
-                    Value::String(kind) => kind == "string",
-                    Value::Array(kinds) => kinds.iter().any(|kind| kind.as_str() == Some("string")),
-                    _ => false,
-                });
-            (name, is_string)
-        })
-        .collect()
-}
-
 fn predicted_tool<'a>(
     request: &ChatRequest,
-    tools: &'a [TemplateTool],
-) -> Option<&'a TemplateTool> {
+    tools: &'a [TemplateTool<'a>],
+) -> Option<&'a TemplateTool<'a>> {
     if let Some(Value::Object(choice)) = &request.tool_choice
         && let Some(name) = choice
             .get("function")
@@ -236,9 +179,6 @@ fn predicted_tool<'a>(
     {
         return Some(tool);
     }
-    if tools.len() == 1 {
-        return tools.first();
-    }
     tools.first()
 }
 
@@ -248,14 +188,21 @@ mod tests {
 
     #[test]
     fn tool_schema_parameter_order_is_deterministic() {
+        let parameters = serde_json::json!({
+            "properties": {"line": {"type": "integer"}, "path": {"type": "string"}},
+            "required": ["path"]
+        });
         let tool = TemplateTool {
             name: "read".to_owned(),
-            params: vec![("path".to_owned(), true), ("line".to_owned(), false)],
+            parameters: Some(&parameters),
         };
         assert_eq!(
             first_param_segment(&tool),
             format!("<{DSML} parameter name=\"path\" string=\"true\">")
         );
-        assert!(first_invoke_segment(&tool).contains("invoke name=\"read\""));
+        assert_eq!(
+            invoke_marker(&tool),
+            format!("<{DSML} invoke name=\"read\">\n")
+        );
     }
 }
