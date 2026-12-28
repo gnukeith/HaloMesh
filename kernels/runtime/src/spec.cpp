@@ -1135,10 +1135,13 @@ hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> reques
 // Resolve the surviving offers on all ranks after the normal plan broadcast,
 // before any target row, KV snapshot or callback can see an empty token.
 hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
+    if (plan.slots.size() > HM_STEP_MAX_SLOTS) return HM_ENGINE_E_PROTOCOL;
     struct Work { SeqState *seq; unsigned base; } pending[kSpecSlots];
+    uint32_t slot_new_count[HM_STEP_MAX_SLOTS] = {};
     unsigned n = 0, base = 0;
     for (unsigned i = 0; i < plan.slots.size(); ++i) {
         auto &slot = plan.slots[i];
+        slot_new_count[i] = slot.token_count;
         unsigned first = base;
         if (slot.token_count > plan.rows.size() - base) return HM_ENGINE_E_PROTOCOL;
         base += slot.token_count;
@@ -1172,6 +1175,7 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
     DraftRequest requests[kSpecSlots];
     DraftQuota quotas[kSpecSlots];
     auto meta = [&](Work w) -> SlotMeta & { return plan.slots[plan.rows[w.base].slot_index]; };
+    bool any_shortened = false;
     for (unsigned begin = 0; begin < n;) {
         auto step = pending[begin].seq->offer.step;
         unsigned size = 0;
@@ -1189,22 +1193,51 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
         if (st != HM_ENGINE_OK) return st;
         for (unsigned i = 0; i < size; ++i) {
             auto w = pending[begin + i];
-            auto &slot = meta(w);
+            const uint32_t slot_idx = plan.rows[w.base].slot_index;
+            auto &slot = plan.slots[slot_idx];
             auto &s = *w.seq;
-            if (s.pending_draft_count != quotas[i].granted ||
-                spec_verify_mode(s.offer.sp, false, s.pending_q_probs.size(), slot.token_count,
+            const bool count_ok = e.w.dspine2
+                                      ? (s.pending_draft_count >= 1u &&
+                                         s.pending_draft_count <= quotas[i].granted)
+                                      : (s.pending_draft_count == quotas[i].granted);
+            const uint32_t actual_tokens = s.pending_draft_count + 1u;
+            if (!count_ok ||
+                (!s.pending_q_sparse.empty() && s.pending_q_sparse.size() != s.pending_draft_count) ||
+                spec_verify_mode(s.offer.sp, false, s.pending_q_probs.size(), actual_tokens,
                                  s.sharded_q_count(), uint32_t(s.pending_q_sparse.size())) ==
                     SpecVerifyMode::Missing)
                 return HM_ENGINE_E_PROTOCOL;
-            for (unsigned j = 1; j < slot.token_count; ++j) {
+            for (unsigned j = 1; j < actual_tokens; ++j) {
                 auto token = s.pending_drafts[j - 1];
                 if (token >= kVocab) return HM_ENGINE_E_PROTOCOL;
                 plan.spec_drafts[w.base + j - 1] = plan.rows[w.base + j].token_id = token;
             }
+            slot_new_count[slot_idx] = actual_tokens;
+            if (actual_tokens < slot.token_count) any_shortened = true;
             slot.deferred = false;
             s.offer = {};
         }
         begin += size;
+    }
+    if (any_shortened) {
+        if (plan.rows.size() > kSpecCompMaxRows) return HM_ENGINE_E_PROTOCOL;
+        uint32_t new_drafts[kSpecCompMaxRows] = {};
+        uint32_t old_base = 0, new_base = 0;
+        for (unsigned i = 0; i < plan.slots.size(); ++i) {
+            auto &slot = plan.slots[i];
+            const uint32_t old_count = slot.token_count;
+            const uint32_t new_count = slot_new_count[i];
+            for (uint32_t j = 0; j < new_count; ++j) {
+                plan.rows[new_base + j] = plan.rows[old_base + j];
+                if (!slot.kind && j > 0u)
+                    new_drafts[new_base + j - 1u] = plan.spec_drafts[old_base + j - 1u];
+            }
+            slot.token_count = new_count;
+            old_base += old_count;
+            new_base += new_count;
+        }
+        plan.rows.resize(new_base);
+        std::copy_n(new_drafts, kSpecCompMaxRows, plan.spec_drafts);
     }
     return HM_ENGINE_OK;
 }

@@ -2236,6 +2236,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     if (plan.spec_verify && e.suffix_limit) {
         auto st = resolve_drafts(e, plan);
         if (st != HM_ENGINE_OK) return st;
+        rows = uint32_t(plan.rows.size());
+        if (!rows || rows > uint32_t(kMaxRows)) return HM_ENGINE_E_PROTOCOL;
     }
     /* Resolve active sequences and cancel slots in deterministic plan order. */
     for (const auto &sm : plan.slots) {
@@ -2629,70 +2631,15 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                         return HM_ENGINE_OK;
                     };
 
-                    const unsigned me = e.cfg.rank;
-                    const bool cyclic_sharded =
-                        g >= 3u && g <= 12u && e.fabric.connected && e.fabric.rdma &&
-                        me < HM_RDMA_WORLD_SIZE &&
-                        unsigned(e.fabric.peer_link[(me + 1) % 3]) < HM_RDMA_LINKS &&
-                        unsigned(e.fabric.peer_link[(me + 2) % 3]) < HM_RDMA_LINKS &&
-                        e.fabric.peer_link[(me + 1) % 3] != e.fabric.peer_link[(me + 2) % 3];
-                    if (cyclic_sharded) {
+                    if (use_cyclic_spec_verify(e, g)) {
+                        const uint32_t first_j = (e.cfg.rank + 3u - (r0 % 3u)) % 3u;
                         st = gather_full_logits_batch_owned(e, logits, g, e.w.head_rows,
-                                                            e.w.head_off, me, HM_RDMA_WORLD_SIZE,
-                                                            batch.data());
+                                                            e.w.head_off, first_j,
+                                                            HM_RDMA_WORLD_SIZE, batch.data());
                         if (st != HM_ENGINE_OK) return st;
-                        struct RowDecision {
-                            uint32_t tok;
-                            uint32_t flags; // bit 0: accepted, bit 1: error
-                        };
-                        static_assert(sizeof(RowDecision) == 8);
-                        const uint32_t max_owned = (g + 2u) / 3u;
-                        RowDecision local_dec[4]{};
-                        for (uint32_t j = me; j < g; j += 3u) {
-                            uint32_t tok = 0;
-                            bool acc = false;
-                            auto rst = verify_one_row(j, tok, acc);
-                            const uint32_t idx = j / 3u;
-                            if (rst != HM_ENGINE_OK || tok >= uint32_t(kVocab)) {
-                                local_dec[idx] = {0u, 2u};
-                            } else {
-                                local_dec[idx] = {tok, acc ? 1u : 0u};
-                            }
-                        }
-                        hm_rdma_inline_exchange_t ex{};
-                        ex.length = max_owned * uint32_t(sizeof(RowDecision));
-                        std::memcpy(ex.local, local_dec, ex.length);
-                        st = exchange_inline(e, ex, 0);
+                        st = cyclic_verify_exchange(e, r0, g, count, remaining, sp.eos_token_id,
+                                                    verify_one_row, emitted_tokens, stop);
                         if (st != HM_ENGINE_OK) return st;
-                        for (uint32_t j = 0; j < g; ++j) {
-                            const uint32_t r = r0 + j;
-                            if (emitted_tokens.size() >= remaining) { stop = true; break; }
-                            const unsigned owner = j % 3u;
-                            const uint32_t idx = j / 3u;
-                            RowDecision dec{};
-                            if (owner == me) {
-                                dec = local_dec[idx];
-                            } else {
-                                const int link = e.fabric.peer_link[owner];
-                                std::memcpy(&dec,
-                                            ex.peer[link] + idx * sizeof(RowDecision),
-                                            sizeof(RowDecision));
-                            }
-                            if ((dec.flags & 2u) || dec.tok >= uint32_t(kVocab))
-                                return HM_ENGINE_E_PROTOCOL;
-                            emitted_tokens.push_back(dec.tok);
-                            if (r + 1 < count) {
-                                if (dec.flags & 1u) {
-                                    if (sp.eos_token_id != 0 && dec.tok == sp.eos_token_id) {
-                                        stop = true;
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                stop = true;
-                                break;
-                            }
-                        }
                     } else {
                         st = gather_full_logits_batch(e, logits, g, e.w.head_rows, e.w.head_off,
                                                       batch.data());

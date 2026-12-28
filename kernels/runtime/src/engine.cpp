@@ -756,6 +756,15 @@ bool runtime_options(Engine &e) {
         if (r.ec != std::errc{} || r.ptr != end || !(e.prefix_budget >= 0 && e.prefix_budget <= 1))
             return false;
     }
+    if (const char *value = std::getenv("HALOMESH_DSPINE2_MIN_CUM_PROB")) {
+        const auto *end = value + std::strlen(value);
+        if (value == end || value[0] == '-') return false;
+        auto r = std::from_chars(value, end, e.dspine2_min_cum_prob);
+        if (r.ec != std::errc{} || r.ptr != end || !std::isfinite(e.dspine2_min_cum_prob) ||
+            !(e.dspine2_min_cum_prob >= 0.f && e.dspine2_min_cum_prob <= 1.f))
+            return false;
+        if (e.dspine2_min_cum_prob == 0.f) e.dspine2_min_cum_prob = 0.f;
+    }
     if (tier1 && (!HM_TIER1_EAGER_FUSIONS || cp)) return false;
     e.yoco_skip = yoco;
     e.pair_qkv = pair;
@@ -877,7 +886,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
         const uint32_t mode_bits =
             uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
             (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2) |
-            (5u << 16); /* Stage-3 final rev 5: zero-RAM Core-8192 + cyclic sampled + M=9 kernels */
+            (6u << 16); /* Stage-3 rev 6: lossless confidence early-stop + deferred plan compaction */
         uint32_t pre[2] = {kCmdReady, mode_bits};
         ex.length = sizeof(pre);
         std::memcpy(ex.local, pre, sizeof(pre));
@@ -925,12 +934,14 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     /* Startup readiness barrier: verify all 3 ranks completed setup with matching QPs and geometry. */
     {
         hm_rdma_inline_exchange_t ex{};
+        uint32_t dspine2_prob_bits = 0;
+        std::memcpy(&dspine2_prob_bits, &e.dspine2_min_cum_prob, sizeof(dspine2_prob_bits));
         uint32_t signature = uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1);
         for (uint32_t opt : {kPlanMagic, kCmdPurge, kCmdVisionSlice, kCmdVisionCancel,
                              unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
                              e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
                              e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
-                             uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.dspine2_k, e.spec_max_active, e.spec_multi_k, e.shortlist,
+                             uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.dspine2_k, dspine2_prob_bits, e.spec_max_active, e.spec_multi_k, e.shortlist,
                              e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
                              kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
                              uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync)})

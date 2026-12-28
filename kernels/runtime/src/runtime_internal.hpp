@@ -1279,6 +1279,7 @@ struct Engine {
     uint32_t suffix_limit = 128, suffix_min = 4;
     uint32_t dspark_k = kMtpBlock;
     uint32_t dspine2_k = kDspine2Block;
+    float dspine2_min_cum_prob = 0.30f;
     uint32_t spec_max_active = 3, spec_multi_k = 2;
     uint32_t shortlist = 4096, grouped_min = 65;
     uint32_t pingpong_min = 256;
@@ -1780,6 +1781,22 @@ DsparkBatch dspark_backbone(const Engine &e, const DsparkBatch &head, unsigned *
 hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run = run_drafts);
 hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool greedy, uint64_t step);
 hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, bool greedy, uint64_t step);
+hm_engine_status_t dspine2_select_token(Engine &e, SeqState &seq, const uint32_t *cand_ids,
+                                        const float *cand_scores, uint32_t k_cand, bool greedy,
+                                        uint64_t step_id, uint32_t depth,
+                                        SeqState::SparseQRow *out_sparse, uint32_t *out_tok,
+                                        double *out_prob = nullptr);
+hm_engine_status_t dspine2_pass1_prefix_lengths(Engine &e, const Dspine2Batch &batch,
+                                                const uint32_t *merged_ids,
+                                                const float *merged_vals, uint32_t k_cand,
+                                                double min_cum_prob, uint8_t *out_k);
+void dspine2_update_greedy_active(uint32_t bs, const Dspine2Batch &batch, uint32_t j,
+                                  const double *step_probs, double min_cum_prob, double *cum_prob,
+                                  uint32_t &active_mask);
+hm_engine_status_t dspine2_agree_error_and_payload(Engine &e, hm_engine_status_t local_st,
+                                                   const void *local_payload,
+                                                   uint32_t payload_bytes, void *owner_payload,
+                                                   uint32_t owner_rank = 0u);
 void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32_t rows,
                         uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals,
                         bool ordered = true);
@@ -2247,6 +2264,77 @@ hm_engine_status_t gather_full_logits_batch_owned(Engine &e, const float *local_
                                                   uint32_t col_off, uint32_t owner_rank,
                                                   uint32_t world, float *host_full);
 hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uint64_t timeout_ns);
+
+inline bool use_cyclic_spec_verify(const Engine &e, uint32_t g) {
+    const unsigned me = e.cfg.rank;
+    return g >= 1u && g <= 12u && e.fabric.connected && e.fabric.rdma &&
+           me < HM_RDMA_WORLD_SIZE &&
+           unsigned(e.fabric.peer_link[(me + 1) % 3]) < HM_RDMA_LINKS &&
+           unsigned(e.fabric.peer_link[(me + 2) % 3]) < HM_RDMA_LINKS &&
+           e.fabric.peer_link[(me + 1) % 3] != e.fabric.peer_link[(me + 2) % 3];
+}
+
+template <class VerifyFn>
+hm_engine_status_t cyclic_verify_exchange(Engine &e, uint32_t r0, uint32_t g, uint32_t count,
+                                          uint32_t remaining, uint32_t eos_token_id,
+                                          VerifyFn &&verify_one_row,
+                                          std::vector<uint32_t> &emitted_tokens, bool &stop) {
+    struct RowDecision {
+        uint32_t tok;
+        uint32_t flags; // bit 0: accepted, bit 1: error
+    };
+    static_assert(sizeof(RowDecision) == 8);
+    const unsigned me = e.cfg.rank;
+    const uint32_t max_owned = (g + 2u) / 3u;
+    const uint32_t first_j = (me + 3u - (r0 % 3u)) % 3u;
+    RowDecision local_dec[4]{};
+    for (uint32_t j = first_j; j < g; j += 3u) {
+        uint32_t tok = 0;
+        bool acc = false;
+        auto rst = verify_one_row(j, tok, acc);
+        const uint32_t idx = j / 3u;
+        if (rst != HM_ENGINE_OK || tok >= uint32_t(kVocab)) {
+            local_dec[idx] = {0u, 2u};
+        } else {
+            local_dec[idx] = {tok, acc ? 1u : 0u};
+        }
+    }
+    hm_rdma_inline_exchange_t ex{};
+    ex.length = max_owned * uint32_t(sizeof(RowDecision));
+    std::memcpy(ex.local, local_dec, ex.length);
+    auto st = exchange_inline(e, ex, 0);
+    if (st != HM_ENGINE_OK) return st;
+    for (uint32_t j = 0; j < g; ++j) {
+        const uint32_t r = r0 + j;
+        if (emitted_tokens.size() >= remaining) {
+            stop = true;
+            break;
+        }
+        const unsigned owner = r % 3u;
+        const uint32_t idx = j / 3u;
+        RowDecision dec{};
+        if (owner == me) {
+            dec = local_dec[idx];
+        } else {
+            const int link = e.fabric.peer_link[owner];
+            std::memcpy(&dec, ex.peer[link] + idx * sizeof(RowDecision), sizeof(RowDecision));
+        }
+        if ((dec.flags & 2u) || dec.tok >= uint32_t(kVocab)) return HM_ENGINE_E_PROTOCOL;
+        emitted_tokens.push_back(dec.tok);
+        if (r + 1 < count) {
+            if (dec.flags & 1u) {
+                if (eos_token_id != 0 && dec.tok == eos_token_id) {
+                    stop = true;
+                    break;
+                }
+                continue;
+            }
+            stop = true;
+            break;
+        }
+    }
+    return HM_ENGINE_OK;
+}
 hm_engine_status_t exchange_idle_worker(Engine &e, hm_rdma_inline_exchange_t &ex,
                                         uint64_t timeout_ns, uint32_t step_cmd);
 hm_engine_status_t check_device_error(Engine &e);

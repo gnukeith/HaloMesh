@@ -4313,6 +4313,28 @@ static void test_dspark_options() {
     CHECK(runtime_options(defaults) && defaults.dspark_k == 5);
     if (saved) CHECK(setenv(name, saved->c_str(), 1) == 0);
 
+    const char *min_prob = "HALOMESH_DSPINE2_MIN_CUM_PROB";
+    const char *old_mp = std::getenv(min_prob);
+    const std::optional<std::string> saved_mp =
+        old_mp ? std::optional<std::string>(old_mp) : std::nullopt;
+    CHECK(unsetenv(min_prob) == 0);
+    Engine mp_defaults;
+    CHECK(runtime_options(mp_defaults) && std::fabs(mp_defaults.dspine2_min_cum_prob - 0.30f) < 1e-6f);
+    for (auto bad : {"", "-0.1", "-0.0", "1.01", "nan", "inf", "0.3a", " 0.3", "+0.3"}) {
+        Engine bad_e;
+        CHECK(setenv(min_prob, bad, 1) == 0);
+        CHECK(!runtime_options(bad_e));
+    }
+    for (auto [txt, want] : {std::pair{"0", 0.0f}, std::pair{"0.0", 0.0f},
+                             std::pair{"0.25", 0.25f}, std::pair{"1", 1.0f},
+                             std::pair{"1.0", 1.0f}}) {
+        Engine ok_e;
+        CHECK(setenv(min_prob, txt, 1) == 0);
+        CHECK(runtime_options(ok_e) && std::fabs(ok_e.dspine2_min_cum_prob - want) < 1e-6f);
+    }
+    if (saved_mp) CHECK(setenv(min_prob, saved_mp->c_str(), 1) == 0);
+    else CHECK(unsetenv(min_prob) == 0);
+
     const char *suffix = "HALOMESH_SUFFIX_MAX_K";
     const char *value = std::getenv(suffix);
     const std::optional<std::string> previous = value ? std::optional<std::string>(value) : std::nullopt;
@@ -7239,6 +7261,485 @@ static void test_dspine2_runtime_and_lossless() {
     }
 }
 
+static void test_dspine2_early_stop_and_resolve_compact() {
+    Engine e;
+    e.w.dspine2 = std::make_unique<ModelWeights::Dspine2W>();
+    SeqState s0;
+    s0.seq_id = 101;
+    s0.slot = 0;
+    s0.emitted = 5;
+    s0.sp = {0.f, 1.f, 0, 123, 0, 0, 1};
+
+    // Greedy top-1 probability: peaked vs flat vs ties + sentinel filtering.
+    const uint32_t ids[5] = {42u, 17u, UINT32_MAX, 9u, 99u};
+    const float peaked[5] = {10.f, 0.f, 99.f, 0.f, NAN};
+    uint32_t tok = 0;
+    double prob = 0.0;
+    CHECK(dspine2_select_token(e, s0, ids, peaked, 5, true, 1, 0, nullptr, &tok, &prob) ==
+          HM_ENGINE_OK);
+    CHECK(tok == 42u && prob > 0.999 && prob <= 1.0);
+
+    const float tied[5] = {2.f, 2.f, 10.f, 2.f, INFINITY};
+    CHECK(dspine2_select_token(e, s0, ids, tied, 5, true, 1, 0, nullptr, &tok, &prob) ==
+          HM_ENGINE_OK);
+    CHECK(tok == 9u && std::fabs(prob - (1.0 / 3.0)) < 1e-9);
+
+    // Sampled probability must match the sparse-Q entry stored for the sampled token.
+    s0.sp.temperature = 0.8f;
+    s0.sp.top_p = 1.f;
+    s0.sp.top_k = 0;
+    SeqState::SparseQRow sparse{};
+    const float sampled_scores[5] = {3.f, 2.5f, 100.f, 1.f, -INFINITY};
+    CHECK(dspine2_select_token(e, s0, ids, sampled_scores, 5, false, 7, 2, &sparse, &tok, &prob) ==
+          HM_ENGINE_OK);
+    CHECK(sparse.count == 3u && prob > 0.0 && prob <= 1.0);
+    bool found = false;
+    for (uint32_t i = 0; i < sparse.count; ++i) {
+        if (sparse.ids[i] == tok) {
+            CHECK(std::fabs(sparse.probs[i] - prob) < 1e-12);
+            found = true;
+        }
+    }
+    CHECK(found);
+
+    // Solo deferred compaction: offered 8 drafts, DSpine2 early-stops at 2 (sampled mode).
+    e.suffix_limit = 512;
+    e.slot_seq.assign(4, nullptr);
+    SeqState seq[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        seq[i].seq_id = 300 + i;
+        seq[i].slot = int(i);
+        seq[i].processed = 12 + i;
+        seq[i].emitted = 2;
+        seq[i].sp = {0.7f, 0.95f, 40, 55 + i, 0, 0, 1};
+        e.slot_seq[i] = &seq[i];
+        e.seqs[seq[i].seq_id] = &seq[i];
+    }
+    seq[0].offer = {5, 111u, 8u, seq[0].sp};
+    StepPlan solo;
+    solo.step_id = 6;
+    solo.spec_verify = 1;
+    solo.slots.push_back({seq[0].seq_id, seq[0].processed, 9u, 0, 0, {}, seq[0].sp, 0, 0, 0, 0, true});
+    for (unsigned j = 0; j < 9; ++j)
+        solo.rows.push_back({seq[0].seq_id, seq[0].processed + j, j ? 0u : 111u, 0, 0, UINT32_MAX, 3u});
+    auto short_sampled = +[](Engine &engine, const DraftBatch &batch, uint64_t step) {
+        CHECK(step == 5 && batch.size == 1 && batch.slots[0].count == 8);
+        auto &s = *engine.slot_seq[batch.slots[0].slot];
+        s.pending_drafts[0] = 201u;
+        s.pending_drafts[1] = 202u;
+        s.pending_draft_count = 2;
+        s.pending_q_sparse.resize(2);
+        for (unsigned k = 0; k < 2; ++k) {
+            s.pending_q_sparse[k].count = 1;
+            s.pending_q_sparse[k].ids[0] = 201u + k;
+            s.pending_q_sparse[k].probs[0] = 1.0;
+        }
+        return HM_ENGINE_OK;
+    };
+    CHECK(resolve_drafts(e, solo, *short_sampled) == HM_ENGINE_OK);
+    CHECK(!solo.slots[0].deferred && solo.slots[0].token_count == 3u && solo.rows.size() == 3u);
+    CHECK(solo.rows[0].token_id == 111u && solo.rows[1].token_id == 201u && solo.rows[2].token_id == 202u);
+    CHECK(solo.spec_drafts[0] == 201u && solo.spec_drafts[1] == 202u);
+    for (unsigned j = 2; j < 10; ++j) CHECK(solo.spec_drafts[j] == 0u);
+    CHECK(seq[0].pending_q_sparse.size() == 2u);
+
+    // Negative: non-DSpine2 (dfly) must reject shortened draft counts.
+    e.w.dspine2.reset();
+    e.w.dfly = std::make_unique<ModelWeights::DflyW>();
+    seq[0].pending_draft_count = 0;
+    seq[0].pending_q_sparse.clear();
+    seq[0].offer = {5, 111u, 8u, seq[0].sp};
+    StepPlan bad_dfly;
+    bad_dfly.step_id = 6;
+    bad_dfly.spec_verify = 1;
+    bad_dfly.slots.push_back({seq[0].seq_id, seq[0].processed, 9u, 0, 0, {}, seq[0].sp, 0, 0, 0, 0, true});
+    for (unsigned j = 0; j < 9; ++j)
+        bad_dfly.rows.push_back({seq[0].seq_id, seq[0].processed + j, j ? 0u : 111u, 0, 0, UINT32_MAX, 3u});
+    CHECK(resolve_drafts(e, bad_dfly, *short_sampled) == HM_ENGINE_E_PROTOCOL);
+    e.w.dfly.reset();
+    e.w.dspine2 = std::make_unique<ModelWeights::Dspine2W>();
+
+    // Negative: sampled sparse-Q size mismatch must be rejected.
+    seq[0].pending_draft_count = 0;
+    seq[0].pending_q_sparse.clear();
+    seq[0].offer = {5, 111u, 8u, seq[0].sp};
+    StepPlan bad_sparse;
+    bad_sparse.step_id = 6;
+    bad_sparse.spec_verify = 1;
+    bad_sparse.slots.push_back({seq[0].seq_id, seq[0].processed, 9u, 0, 0, {}, seq[0].sp, 0, 0, 0, 0, true});
+    for (unsigned j = 0; j < 9; ++j)
+        bad_sparse.rows.push_back({seq[0].seq_id, seq[0].processed + j, j ? 0u : 111u, 0, 0, UINT32_MAX, 3u});
+    auto mismatch_sparse = +[](Engine &engine, const DraftBatch &batch, uint64_t) {
+        auto &s = *engine.slot_seq[batch.slots[0].slot];
+        s.pending_drafts[0] = 201u;
+        s.pending_drafts[1] = 202u;
+        s.pending_draft_count = 2;
+        s.pending_q_sparse.resize(8); // forgot to trim
+        return HM_ENGINE_OK;
+    };
+    CHECK(resolve_drafts(e, bad_sparse, *mismatch_sparse) == HM_ENGINE_E_PROTOCOL);
+
+    // Multi-slot mixed batch: prefill (2 rows) + deferred DSpine2 (offered 6 -> shortened to 2)
+    // + template-seeded decode (3 rows) + deferred DSpine2 (offered 4 -> full 4) + cancel slot.
+    seq[0].pending_draft_count = 0;
+    seq[0].pending_q_sparse.clear();
+    seq[0].sp.temperature = 0.f;
+    seq[1].sp.temperature = 0.f;
+    seq[2].sp.temperature = 0.f;
+    seq[0].offer = {9, 401u, 6u, seq[0].sp};
+    seq[2].offer = {9, 403u, 4u, seq[2].sp};
+    StepPlan mix;
+    mix.step_id = 10;
+    mix.spec_verify = 1;
+    mix.flags = kPrefillRing;
+    mix.slots.push_back({399u, 0u, 2u, 1, 1, {}, {0.f, 1.f, 0, 0, 0, 0, 0}, 2, 0, 0, 0, false});
+    mix.rows.push_back({399u, 0u, 50u, 0, 0, UINT32_MAX, 1u});
+    mix.rows.push_back({399u, 1u, 51u, 0, 0, UINT32_MAX, 3u});
+    mix.slots.push_back({seq[0].seq_id, seq[0].processed, 7u, 0, 0, {}, seq[0].sp, 0, 0, 0, 0, true});
+    for (unsigned j = 0; j < 7; ++j)
+        mix.rows.push_back({seq[0].seq_id, seq[0].processed + j, j ? 0u : 401u, 0, 1, UINT32_MAX, 3u});
+    mix.slots.push_back({seq[1].seq_id, seq[1].processed, 3u, 0, 0, {}, seq[1].sp, 0, 0, HM_DRAFT_SOURCE_TEMPLATE, 0, false});
+    mix.rows.push_back({seq[1].seq_id, seq[1].processed, 402u, 0, 2, UINT32_MAX, 3u});
+    mix.rows.push_back({seq[1].seq_id, seq[1].processed + 1, 601u, 0, 2, UINT32_MAX, 3u});
+    mix.rows.push_back({seq[1].seq_id, seq[1].processed + 2, 602u, 0, 2, UINT32_MAX, 3u});
+    mix.spec_drafts[9] = 601u;
+    mix.spec_drafts[10] = 602u;
+    mix.slots.push_back({seq[2].seq_id, seq[2].processed, 5u, 0, 0, {}, seq[2].sp, 0, 0, 0, 0, true});
+    for (unsigned j = 0; j < 5; ++j)
+        mix.rows.push_back({seq[2].seq_id, seq[2].processed + j, j ? 0u : 403u, 0, 3, UINT32_MAX, 3u});
+    mix.slots.push_back({400u, 0u, 0u, 3, 0, {}, {}, 0, 0, 0, 0, false});
+    CHECK(valid_spec_batch(mix));
+
+    auto multi_runner = +[](Engine &engine, const DraftBatch &batch, uint64_t step) {
+        CHECK(step == 9 && batch.size == 2);
+        auto &a = *engine.slot_seq[batch.slots[0].slot];
+        auto &b = *engine.slot_seq[batch.slots[1].slot];
+        a.pending_drafts[0] = 701u;
+        a.pending_drafts[1] = 702u;
+        a.pending_draft_count = 2;
+        a.pending_q_deterministic = true;
+        for (unsigned k = 0; k < 4; ++k) b.pending_drafts[k] = 801u + k;
+        b.pending_draft_count = 4;
+        b.pending_q_deterministic = true;
+        return HM_ENGINE_OK;
+    };
+    CHECK(resolve_drafts(e, mix, *multi_runner) == HM_ENGINE_OK);
+    CHECK(valid_spec_batch(mix));
+    CHECK(mix.rows.size() == 13u);
+    CHECK(mix.slots[0].token_count == 2u && mix.slots[1].token_count == 3u &&
+          mix.slots[2].token_count == 3u && mix.slots[3].token_count == 5u &&
+          mix.slots[4].token_count == 0u);
+    CHECK(mix.spec_drafts[2] == 701u && mix.spec_drafts[3] == 702u && mix.spec_drafts[4] == 0u);
+    CHECK(mix.spec_drafts[5] == 601u && mix.spec_drafts[6] == 602u && mix.spec_drafts[7] == 0u);
+    CHECK(mix.spec_drafts[8] == 801u && mix.spec_drafts[9] == 802u &&
+          mix.spec_drafts[10] == 803u && mix.spec_drafts[11] == 804u && mix.spec_drafts[12] == 0u);
+    for (unsigned j = 13; j < 20; ++j) CHECK(mix.spec_drafts[j] == 0u);
+
+    // Sampled Pass-1 prefix lengths: all-stop-at-zero, asymmetric slots, threshold equality,
+    // disabled threshold, and complete invariance to RNG seed.
+    {
+        seq[0].sp = {1.0f, 1.0f, 0, 11, 0, 0, 1};
+        seq[1].sp = {1.0f, 1.0f, 0, 22, 0, 0, 1};
+        Dspine2Batch db{};
+        db.size = 2;
+        db.slots[0] = {8u, 10u, 0u, 12u, nullptr, nullptr};
+        db.slots[1] = {8u, 20u, 1u, 13u, nullptr, nullptr};
+        constexpr uint32_t k = 4u;
+        std::vector<uint32_t> mids(size_t(2) * kDspine2Block * k, UINT32_MAX);
+        std::vector<float> mvals(size_t(2) * kDspine2Block * k, -INFINITY);
+        auto set_row = [&](uint32_t b, uint32_t j, float s0, float s1) {
+            const size_t off = (size_t(b) * kDspine2Block + j) * k;
+            mids[off + 0] = 5u;
+            mids[off + 1] = 6u;
+            mvals[off + 0] = s0;
+            mvals[off + 1] = s1;
+        };
+        // Slot 0: exact 50/50 split on slot 0 (max_p = 0.5), exact 1.0 on slots 1..7.
+        set_row(0, 0, 0.f, 0.f);
+        for (uint32_t j = 1; j < 8; ++j) set_row(0, j, 100.f, 0.f);
+        // Slot 1: exact 1.0 on all 8 slots.
+        for (uint32_t j = 0; j < 8; ++j) set_row(1, j, 100.f, 0.f);
+
+        uint8_t out_k[kDspine2Slots]{};
+        // Exact threshold equality 0.5 == 0.5 continues (slot 0 keeps all 8, slot 1 keeps all 8).
+        CHECK(dspine2_pass1_prefix_lengths(e, db, mids.data(), mvals.data(), k, 0.5, out_k) ==
+              HM_ENGINE_OK);
+        CHECK(out_k[0] == 8u && out_k[1] == 8u);
+        // Slightly below 1.0 on slot 1 drops cum below 0.5 -> slot 0 stops at 2, slot 1 keeps 8.
+        set_row(0, 1, 20.f, 0.f);
+        CHECK(dspine2_pass1_prefix_lengths(e, db, mids.data(), mvals.data(), k, 0.5, out_k) ==
+              HM_ENGINE_OK);
+        CHECK(out_k[0] == 2u && out_k[1] == 8u);
+        set_row(0, 1, 100.f, 0.f);
+        // Slightly above 0.5 -> asymmetric: slot 0 stops at 1, slot 1 keeps 8.
+        CHECK(dspine2_pass1_prefix_lengths(e, db, mids.data(), mvals.data(), k, 0.500001, out_k) ==
+              HM_ENGINE_OK);
+        CHECK(out_k[0] == 1u && out_k[1] == 8u);
+        // Invariant to RNG seed changes (prefix-only determinism).
+        seq[0].sp.seed = 999999ULL;
+        uint8_t out_k2[kDspine2Slots]{};
+        CHECK(dspine2_pass1_prefix_lengths(e, db, mids.data(), mvals.data(), k, 0.500001, out_k2) ==
+              HM_ENGINE_OK);
+        CHECK(out_k2[0] == out_k[0] && out_k2[1] == out_k[1]);
+        // Disabled threshold keeps full counts.
+        CHECK(dspine2_pass1_prefix_lengths(e, db, mids.data(), mvals.data(), k, 0.0, out_k) ==
+              HM_ENGINE_OK);
+        CHECK(out_k[0] == 8u && out_k[1] == 8u);
+        // All-stop-at-zero when both slots fall below threshold.
+        set_row(1, 0, 0.f, 0.f);
+        CHECK(dspine2_pass1_prefix_lengths(e, db, mids.data(), mvals.data(), k, 0.6, out_k) ==
+              HM_ENGINE_OK);
+        CHECK(out_k[0] == 1u && out_k[1] == 1u);
+
+        // Greedy active-mask stopping helper: threshold equality vs 1-ULP below & asymmetric.
+        double cum[kDspine2Slots] = {1.0, 1.0};
+        double p_eq[kDspine2Slots] = {0.5, 0.9};
+        uint32_t mask = 0x3u;
+        dspine2_update_greedy_active(2, db, 0, p_eq, 0.5, cum, mask);
+        CHECK(mask == 0x3u); // 0.5 == 0.5 continues
+        double cum_lo[kDspine2Slots] = {1.0, 1.0};
+        double p_lo[kDspine2Slots] = {0.4999999999999999, 0.9};
+        uint32_t mask_lo = 0x3u;
+        dspine2_update_greedy_active(2, db, 0, p_lo, 0.5, cum_lo, mask_lo);
+        CHECK(mask_lo == 0x2u); // slot 0 stops, slot 1 continues
+        double p_drop[kDspine2Slots] = {0.1, 0.4};
+        dspine2_update_greedy_active(2, db, 1, p_drop, 0.5, cum_lo, mask_lo);
+        CHECK(mask_lo == 0x0u); // both stopped
+    }
+
+    // 17 -> 16 boundary mixed-batch sampled compaction (14 template rows + 3 learned -> 16 rows).
+    {
+        seq[0].pending_draft_count = 0;
+        seq[0].pending_q_sparse.clear();
+        seq[0].sp = {0.7f, 0.95f, 40, 777, 0, 0, 1};
+        seq[1].sp = {0.7f, 0.95f, 40, 888, 0, 0, 1};
+        seq[0].offer = {15, 501u, 2u, seq[0].sp};
+        StepPlan b17;
+        b17.step_id = 16;
+        b17.spec_verify = 1;
+        // Slot 0: 14 template rows (anchor + 13 drafts)
+        b17.slots.push_back({seq[1].seq_id, seq[1].processed, 14u, 0, 0, {}, seq[1].sp, 0, 0,
+                             HM_DRAFT_SOURCE_TEMPLATE, 0, false});
+        for (unsigned j = 0; j < 14; ++j) {
+            uint32_t tok_id = 900u + j;
+            b17.rows.push_back({seq[1].seq_id, seq[1].processed + j, tok_id, 0, 0, UINT32_MAX, 3u});
+            if (j) b17.spec_drafts[j - 1] = tok_id;
+        }
+        // Slot 1: 3 learned rows (anchor + 2 deferred drafts) -> total 17 rows.
+        b17.slots.push_back({seq[0].seq_id, seq[0].processed, 3u, 0, 0, {}, seq[0].sp, 0, 0, 0, 0, true});
+        for (unsigned j = 0; j < 3; ++j)
+            b17.rows.push_back({seq[0].seq_id, seq[0].processed + j, j ? 0u : 501u, 0, 1, UINT32_MAX, 3u});
+        CHECK(b17.rows.size() == 17u && valid_spec_batch(b17));
+        auto one_draft_sampled = +[](Engine &engine, const DraftBatch &batch, uint64_t) {
+            auto &s = *engine.slot_seq[batch.slots[0].slot];
+            s.pending_drafts[0] = 555u;
+            s.pending_draft_count = 1;
+            s.pending_q_sparse.resize(1);
+            s.pending_q_sparse[0].count = 1;
+            s.pending_q_sparse[0].ids[0] = 555u;
+            s.pending_q_sparse[0].probs[0] = 1.0;
+            return HM_ENGINE_OK;
+        };
+        CHECK(resolve_drafts(e, b17, *one_draft_sampled) == HM_ENGINE_OK);
+        CHECK(b17.rows.size() == 16u && valid_spec_batch(b17));
+        CHECK(b17.slots[1].token_count == 2u && !b17.slots[1].deferred);
+        CHECK(b17.spec_drafts[14] == 555u && b17.spec_drafts[15] == 0u && b17.spec_drafts[16] == 0u);
+        CHECK(seq[0].pending_q_sparse.size() == 1u);
+    }
+
+    // Simulated 3-rank inline agreement: Rank-0 payload adoption (token + mask override),
+    // first/intermediate/final single-rank selection failure propagation, and g=2 cyclic
+    // verification row-decision agreement.
+    {
+        struct AgreePayload {
+            uint32_t mask;
+            uint32_t toks[kDspine2Slots];
+        };
+        struct ThreeRankCtx {
+            unsigned rank;
+            bool reversed;
+            hm_engine_status_t st[3];
+            AgreePayload payload[3];
+        };
+        auto run_agree = [](const hm_engine_status_t st[3], const AgreePayload payload[3],
+                            hm_engine_status_t out_st[3], AgreePayload out_payload[3]) {
+            for (bool reversed : {false, true}) {
+                for (unsigned r = 0; r < 3u; ++r) {
+                    Engine er;
+                    er.cfg.rank = r;
+                    ThreeRankCtx ctx{r, reversed, {st[0], st[1], st[2]}, {payload[0], payload[1], payload[2]}};
+                    InlinePeers peers{};
+                    peers.rank = r;
+                    peers.reversed = reversed;
+                    peers.custom_ctx = &ctx;
+                    peers.custom = +[](void *raw, hm_rdma_inline_exchange_t *ex, uint64_t) {
+                        auto *c = static_cast<ThreeRankCtx *>(raw);
+                        CHECK(ex->length == sizeof(uint32_t) + sizeof(AgreePayload));
+                        for (unsigned peer = 0; peer < 3u; ++peer) {
+                            if (peer == c->rank) continue;
+                            unsigned link = unsigned(peer > c->rank ? peer - 1u : peer) ^ c->reversed;
+                            uint32_t code = uint32_t(c->st[peer]);
+                            std::memcpy(ex->peer[link], &code, sizeof(code));
+                            std::memcpy(ex->peer[link] + sizeof(code), &c->payload[peer],
+                                        sizeof(AgreePayload));
+                        }
+                        return HM_TRANSPORT_OK;
+                    };
+                    er.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&peers);
+                    er.fabric.connected = true;
+                    for (unsigned p = 0; p < 3u; ++p)
+                        er.fabric.peer_link[p] = p == r ? -1 : int(peers.link(p));
+                    AgreePayload agreed{};
+                    out_st[r] = dspine2_agree_error_and_payload(
+                        er, st[r], &payload[r], sizeof(AgreePayload), &agreed);
+                    out_payload[r] = agreed;
+                }
+                CHECK(out_st[0] == out_st[1] && out_st[1] == out_st[2]);
+            }
+        };
+
+        // Case A: conflicting rank-local masks/tokens -> all 3 ranks adopt Rank 0 verbatim.
+        hm_engine_status_t all_ok[3] = {HM_ENGINE_OK, HM_ENGINE_OK, HM_ENGINE_OK};
+        AgreePayload p_conflict[3]{};
+        p_conflict[0] = {0x2u, {101u, 202u}};
+        p_conflict[1] = {0x3u, {999u, 202u}};
+        p_conflict[2] = {0x0u, {101u, 888u}};
+        hm_engine_status_t res_st[3]{};
+        AgreePayload res_p[3]{};
+        run_agree(all_ok, p_conflict, res_st, res_p);
+        for (unsigned r = 0; r < 3u; ++r) {
+            CHECK(res_st[r] == HM_ENGINE_OK);
+            CHECK(res_p[r].mask == 0x2u && res_p[r].toks[0] == 101u && res_p[r].toks[1] == 202u);
+        }
+
+        // Case B: single-rank selection failure (first/intermediate/final) propagates to all 3 ranks.
+        for (unsigned failing_rank : {0u, 1u, 2u}) {
+            hm_engine_status_t st_fail[3] = {HM_ENGINE_OK, HM_ENGINE_OK, HM_ENGINE_OK};
+            st_fail[failing_rank] = HM_ENGINE_E_HIP;
+            run_agree(st_fail, p_conflict, res_st, res_p);
+            CHECK(res_st[0] == HM_ENGINE_E_HIP && res_st[1] == HM_ENGINE_E_HIP &&
+                  res_st[2] == HM_ENGINE_E_HIP);
+        }
+        // Mixed error precedence: lowest non-OK status wins identically across all ranks.
+        hm_engine_status_t st_mixed[3] = {HM_ENGINE_E_CAPACITY, HM_ENGINE_OK, HM_ENGINE_E_HIP};
+        run_agree(st_mixed, p_conflict, res_st, res_p);
+        const hm_engine_status_t expected_min =
+            std::min(HM_ENGINE_E_CAPACITY, HM_ENGINE_E_HIP);
+        CHECK(res_st[0] == expected_min && res_st[1] == expected_min && res_st[2] == expected_min);
+
+        // Case C: Exercise production use_cyclic_spec_verify + cyclic_verify_exchange across
+        // g = 1, 2, 3 (including zero-owned ranks, rejection, and per-rank sparse-Q ownership
+        // where rank (j % 3) both sampled and verifies draft j).
+        {
+            // Verify sampled step-owner adoption for j = 1 (Rank 1 owns draft 1, not Rank 0).
+            AgreePayload owner1_res[3]{};
+            for (unsigned r = 0; r < 3u; ++r) {
+                Engine er;
+                er.cfg.rank = r;
+                ThreeRankCtx ctx{r, false, {all_ok[0], all_ok[1], all_ok[2]},
+                                 {p_conflict[0], p_conflict[1], p_conflict[2]}};
+                InlinePeers peers{};
+                peers.rank = r;
+                peers.custom_ctx = &ctx;
+                peers.custom = +[](void *raw, hm_rdma_inline_exchange_t *ex, uint64_t) {
+                    auto *c = static_cast<ThreeRankCtx *>(raw);
+                    for (unsigned peer = 0; peer < 3u; ++peer) {
+                        if (peer == c->rank) continue;
+                        unsigned link = unsigned(peer > c->rank ? peer - 1u : peer);
+                        uint32_t code = uint32_t(c->st[peer]);
+                        std::memcpy(ex->peer[link], &code, sizeof(code));
+                        std::memcpy(ex->peer[link] + sizeof(code), &c->payload[peer],
+                                    sizeof(AgreePayload));
+                    }
+                    return HM_TRANSPORT_OK;
+                };
+                er.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&peers);
+                er.fabric.connected = true;
+                for (unsigned p = 0; p < 3u; ++p)
+                    er.fabric.peer_link[p] = p == r ? -1 : int(peers.link(p));
+                CHECK(dspine2_agree_error_and_payload(er, HM_ENGINE_OK, &p_conflict[r],
+                                                      sizeof(AgreePayload), &owner1_res[r],
+                                                      1u) == HM_ENGINE_OK);
+                CHECK(owner1_res[r].toks[0] == 999u); // Rank 1's sampled token adopted by all 3
+            }
+
+            struct RowDec { uint32_t tok, flags; };
+            auto run_cyclic_case = [](uint32_t g, uint32_t r0, uint32_t count,
+                                      const RowDec auth[3], const std::vector<uint32_t> &want_emit,
+                                      bool want_stop) {
+                for (unsigned r = 0; r < 3u; ++r) {
+                    Engine er;
+                    er.cfg.rank = r;
+                    struct CycCtx {
+                        unsigned rank;
+                        uint32_t r0, g;
+                        RowDec auth[3];
+                    } cctx{r, r0, g, {auth[0], auth[1], auth[2]}};
+                    InlinePeers peers{};
+                    peers.rank = r;
+                    peers.custom_ctx = &cctx;
+                    peers.custom = +[](void *raw, hm_rdma_inline_exchange_t *ex, uint64_t) {
+                        auto *c = static_cast<CycCtx *>(raw);
+                        CHECK(ex->length == ((c->g + 2u) / 3u) * sizeof(RowDec));
+                        for (unsigned p = 0; p < 3u; ++p) {
+                            if (p == c->rank) continue;
+                            unsigned link = unsigned(p > c->rank ? p - 1u : p);
+                            RowDec peer_dec[4]{};
+                            for (uint32_t j = 0; j < c->g; ++j)
+                                if ((c->r0 + j) % 3u == p) peer_dec[j / 3u] = c->auth[j];
+                            std::memcpy(ex->peer[link], peer_dec, ex->length);
+                        }
+                        return HM_TRANSPORT_OK;
+                    };
+                    er.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&peers);
+                    er.fabric.connected = true;
+                    for (unsigned p = 0; p < 3u; ++p)
+                        er.fabric.peer_link[p] = p == r ? -1 : int(peers.link(p));
+                    CHECK(use_cyclic_spec_verify(er, g));
+                    CHECK(!use_cyclic_spec_verify(er, 0u));
+                    CHECK(!use_cyclic_spec_verify(er, 13u));
+
+                    std::vector<uint32_t> emitted;
+                    bool stop = false;
+                    uint32_t calls = 0;
+                    auto verify_fn = [&](uint32_t j, uint32_t &out_tok,
+                                         bool &out_acc) -> hm_engine_status_t {
+                        // Production ownership: only rank ((r0 + j) % 3) ever executes row j.
+                        CHECK((r0 + j) % 3u == r);
+                        ++calls;
+                        out_tok = auth[j].tok;
+                        out_acc = (auth[j].flags & 1u) != 0u;
+                        return (auth[j].flags & 2u) ? HM_ENGINE_E_PROTOCOL : HM_ENGINE_OK;
+                    };
+                    CHECK(cyclic_verify_exchange(er, r0, g, count, 16u, 0u, verify_fn, emitted,
+                                                 stop) == HM_ENGINE_OK);
+                    uint32_t expected_calls = 0;
+                    for (uint32_t j = 0; j < g; ++j)
+                        if ((r0 + j) % 3u == r) ++expected_calls;
+                    CHECK(calls == expected_calls);
+                    CHECK(emitted == want_emit && stop == want_stop);
+                }
+            };
+
+            // g = 1 (pure bonus row, Ranks 1 & 2 own 0 rows).
+            const RowDec g1[3] = {{301u, 0u}, {}, {}};
+            run_cyclic_case(1u, 0u, 1u, g1, {301u}, false);
+            // g = 2 (1 draft accepted by Rank 0 + bonus from Rank 1; Rank 2 owns 0 rows).
+            const RowDec g2_acc[3] = {{555u, 1u}, {777u, 0u}, {}};
+            run_cyclic_case(2u, 0u, 2u, g2_acc, {555u, 777u}, false);
+            // g = 2 (1 draft rejected by Rank 0 -> stops after row 0, ignores row 1 bonus).
+            const RowDec g2_rej[3] = {{556u, 0u}, {777u, 0u}, {}};
+            run_cyclic_case(2u, 0u, 2u, g2_rej, {556u}, true);
+            // g = 3 (2 drafts owned by Rank 0 & Rank 1 + bonus owned by Rank 2; Rank 1 rejects).
+            const RowDec g3_rej[3] = {{111u, 1u}, {222u, 0u}, {333u, 0u}};
+            run_cyclic_case(3u, 0u, 3u, g3_rej, {111u, 222u}, true);
+            // Non-zero r0 = 1, g = 2: Rank 1 owns r=1, Rank 2 owns r=2, Rank 0 owns 0 rows.
+            const RowDec g2_r1[3] = {{444u, 1u}, {555u, 0u}, {}};
+            run_cyclic_case(2u, 1u, 3u, g2_r1, {444u, 555u}, false);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 1) {
         if (argc != 2 || std::string_view(argv[1]) != "--fabric-parity" || !gpu_tests() ||
@@ -7386,6 +7887,7 @@ int main(int argc, char **argv) {
     test_hc_proj_sinkhorn_m9_16();
     test_fused_dedup_m9_16();
     test_sharded_gpu_spec_sampling();
+    test_dspine2_early_stop_and_resolve_compact();
     std::printf("runtime_tests: all checks passed\n");
     return 0;
 }
