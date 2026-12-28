@@ -605,6 +605,9 @@ pub struct TokenRing {
     pub done: AtomicBool,
     pub overflow: AtomicBool,
     pub result: Mutex<Option<Result<BatchResult, BackendError>>>,
+    created_at: std::time::Instant,
+    first_emit_ns: AtomicU64,
+    last_emit_ns: AtomicU64,
 }
 
 // SAFETY: slots/texts are disjoint by head/tail ownership and release/acquire
@@ -649,11 +652,24 @@ impl TokenRing {
             done: AtomicBool::new(false),
             overflow: AtomicBool::new(false),
             result: Mutex::new(None),
+            created_at: std::time::Instant::now(),
+            first_emit_ns: AtomicU64::new(0),
+            last_emit_ns: AtomicU64::new(0),
         })
     }
 
     pub fn has_text_storage(&self) -> bool {
         self.texts.is_some()
+    }
+
+    pub fn first_emit_at(&self) -> Option<std::time::Instant> {
+        let ns = self.first_emit_ns.load(Ordering::Acquire);
+        (ns > 0).then(|| self.created_at + std::time::Duration::from_nanos(ns))
+    }
+
+    pub fn last_emit_at(&self) -> Option<std::time::Instant> {
+        let ns = self.last_emit_ns.load(Ordering::Acquire);
+        (ns > 0).then(|| self.created_at + std::time::Duration::from_nanos(ns))
     }
 
     fn push_raw(&self, slot: TokenSlot, text: Option<&str>) -> bool {
@@ -684,6 +700,11 @@ impl TokenRing {
                 cell.bytes[..text_bytes.len()].copy_from_slice(text_bytes);
             }
         }
+        let stamp = (self.created_at.elapsed().as_nanos().min(u64::MAX as u128) as u64).max(1);
+        let _ = self
+            .first_emit_ns
+            .compare_exchange(0, stamp, Ordering::Release, Ordering::Relaxed);
+        self.last_emit_ns.store(stamp, Ordering::Release);
         self.head.store(head.wrapping_add(1), Ordering::Release);
         true
     }
@@ -1021,6 +1042,7 @@ pub struct StringSink {
     pub token_ids: Mutex<Vec<u32>>,
     pub tokens: AtomicU64,
     pub first_emit_at: Mutex<Option<std::time::Instant>>,
+    pub last_emit_at: Mutex<Option<std::time::Instant>>,
 }
 
 impl Default for StringSink {
@@ -1030,6 +1052,7 @@ impl Default for StringSink {
             token_ids: Mutex::new(Vec::new()),
             tokens: AtomicU64::new(0),
             first_emit_at: Mutex::new(None),
+            last_emit_at: Mutex::new(None),
         }
     }
 }
@@ -1046,13 +1069,17 @@ impl TokenSink for StringSink {
         } else {
             return false;
         }
+        let now = std::time::Instant::now();
+        if let Ok(mut first) = self.first_emit_at.lock()
+            && first.is_none()
+        {
+            *first = Some(now);
+        }
+        if let Ok(mut last) = self.last_emit_at.lock() {
+            *last = Some(now);
+        }
         if !text.is_empty() {
             self.tokens.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut first) = self.first_emit_at.lock()
-                && first.is_none()
-            {
-                *first = Some(std::time::Instant::now());
-            }
         }
         true
     }
@@ -5182,5 +5209,50 @@ mod tests {
         assert!(!status_is_fatal(0));
         assert!(!status_is_fatal(1)); // HM_ENGINE_E_INVALID
         assert!(!status_is_fatal(7)); // HM_ENGINE_E_CAPACITY
+    }
+
+    #[test]
+    fn token_id_sinks_record_producer_first_and_last_timestamps() {
+        let sink = StringSink::default();
+        assert!(sink.first_emit_at.lock().unwrap().is_none());
+        assert!(sink.last_emit_at.lock().unwrap().is_none());
+        assert!(sink.emit(42, "", 0, 0));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(sink.emit(43, "", 1, 0));
+        let first = sink.first_emit_at.lock().unwrap().expect("first emit");
+        let last = sink.last_emit_at.lock().unwrap().expect("last emit");
+        assert!(last >= first + std::time::Duration::from_millis(4));
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert_eq!(
+            sink.last_emit_at.lock().unwrap().unwrap(),
+            last,
+            "post-generation work must not advance last_emit_at"
+        );
+
+        let ring = TokenRing::new();
+        assert!(ring.first_emit_at().is_none());
+        assert!(ring.last_emit_at().is_none());
+        assert!(ring.push_slot(TokenSlot {
+            seq_id: 1,
+            token_id: 100,
+            index: 0,
+            flags: 0,
+        }));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(ring.push_slot(TokenSlot {
+            seq_id: 1,
+            token_id: 101,
+            index: 1,
+            flags: 0,
+        }));
+        let r_first = ring.first_emit_at().expect("ring first");
+        let r_last = ring.last_emit_at().expect("ring last");
+        assert!(r_last >= r_first + std::time::Duration::from_millis(4));
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert_eq!(
+            ring.last_emit_at().unwrap(),
+            r_last,
+            "consumer drain lag or Armor latency must not shift ring last_emit_at"
+        );
     }
 }

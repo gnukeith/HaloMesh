@@ -1257,18 +1257,19 @@ async fn chat_completions(
         };
         let reasoning_tokens = reasoning_token_count(&state.tokenizer, &parsed.reasoning);
         let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
-        let ttft_ms = sink
-            .first_emit_at
-            .lock()
-            .ok()
-            .and_then(|guard| *guard)
-            .map(|first| first.duration_since(started).as_millis().max(1) as u64)
+        let first_emit = sink.first_emit_at.lock().ok().and_then(|guard| *guard);
+        let last_emit = sink.last_emit_at.lock().ok().and_then(|guard| *guard);
+        let ttft_ms = first_emit
+            .map(|first| first.saturating_duration_since(started).as_millis().max(1) as u64)
             .unwrap_or(elapsed_ms);
         let output_tokens = result.output_tokens.max(1);
         let tps_x1000 = output_tokens
             .saturating_mul(1_000_000)
             .checked_div(elapsed_ms)
             .unwrap_or(0);
+        let decode_tps_x1000 = first_emit.zip(last_emit).and_then(|(first, last)| {
+            crate::metrics::compute_decode_tps_x1000(output_tokens, first, last)
+        });
         state.metrics.record(crate::metrics::Record {
             user_id: auth.user_id,
             model: &request.model,
@@ -1276,6 +1277,7 @@ async fn chat_completions(
             output_tokens,
             ttft_ms,
             tok_per_sec_x1000: tps_x1000,
+            decode_tok_per_sec_x1000: decode_tps_x1000,
             cache_hit_tokens: cached_tokens,
             armor_opt_out: opt_out,
         });
@@ -1779,16 +1781,20 @@ impl SseState {
         }
         self.queue.push_back(Bytes::from("data: [DONE]\n\n"));
         let elapsed_ms = self.started.elapsed().as_millis().max(1) as u64;
-        let ttft_ms = self
-            .first_token_at
+        let first_emit = self.ring.first_emit_at().or(self.first_token_at);
+        let last_emit = self.ring.last_emit_at();
+        let ttft_ms = first_emit
             .unwrap_or_else(Instant::now)
-            .duration_since(self.started)
+            .saturating_duration_since(self.started)
             .as_millis()
             .max(1) as u64;
         let tps_x1000 = output_tokens
             .saturating_mul(1_000_000)
             .checked_div(elapsed_ms)
             .unwrap_or(0);
+        let decode_tps_x1000 = first_emit.zip(last_emit).and_then(|(first, last)| {
+            crate::metrics::compute_decode_tps_x1000(output_tokens, first, last)
+        });
         self.metrics.record(crate::metrics::Record {
             user_id: self.metric_user,
             model: &self.model,
@@ -1796,6 +1802,7 @@ impl SseState {
             output_tokens,
             ttft_ms,
             tok_per_sec_x1000: tps_x1000,
+            decode_tok_per_sec_x1000: decode_tps_x1000,
             cache_hit_tokens: cached_tokens,
             armor_opt_out: self.armor_opt_out,
         });

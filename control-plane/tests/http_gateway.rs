@@ -260,6 +260,15 @@ async fn http_chat_armor_revocation_cache_and_admin_surfaces() {
         tps_value.contains('.'),
         "tok/s must be scaled in units: {tps_value}"
     );
+    let decode_tps_line = body
+        .lines()
+        .find(|line| line.starts_with("halomesh_decode_tokens_per_second_avg "))
+        .expect("decode tps metric");
+    let decode_tps_value = decode_tps_line.split_whitespace().nth(1).expect("value");
+    assert!(
+        decode_tps_value.contains('.'),
+        "decode tok/s must be scaled in units: {decode_tps_value}"
+    );
 
     // Tools with no emitted tool call do not trigger Armor at all.
     let tool_body = r#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"run ls"}],"tools":[{"type":"function","function":{"name":"bash"}}],"max_tokens":4}"#;
@@ -673,6 +682,133 @@ async fn session_header_is_strict_and_revoke_purges_speculation_and_sessions() {
     .await;
     assert_eq!(status, 200);
     assert_eq!(spy.purged.lock().expect("purged").len(), 2);
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn decode_metrics_measure_real_streaming_and_non_streaming_token_id_callbacks() {
+    struct TimedTokenIdBackend {
+        token_ids: Vec<u32>,
+    }
+
+    impl Backend for TimedTokenIdBackend {
+        fn submit_batch(
+            &self,
+            _ticket: &DispatchTicket,
+            _request: &BatchRequest,
+            sink: &dyn TokenSink,
+        ) -> Result<BatchResult, BackendError> {
+            for (idx, &tok) in self.token_ids.iter().enumerate() {
+                if idx > 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // Simulate native token-ID mode where callback text is empty.
+                assert!(sink.emit(tok, "", idx as u32, 0));
+            }
+            Ok(BatchResult {
+                input_tokens: 4,
+                output_tokens: self.token_ids.len() as u64,
+                cache_hit_tokens: 0,
+                output_text: String::new(),
+                finish_reason: halomesh_control_plane::ffi::FinishReason::Stop,
+            })
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn emits_token_text(&self) -> bool {
+            false
+        }
+    }
+
+    let dir = temp_dir("decode_metrics");
+    let admin_key = "hm1_admin_key_for_tests_0123456789abcdef";
+    let keys = Arc::new(
+        KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), Some(admin_key)).expect("keys"),
+    );
+    let user = keys.add_key(Some(77), false, false).expect("user key");
+    let bearer_user = format!("Bearer {}", user.raw_key);
+    let bearer_admin = format!("Bearer {admin_key}");
+    let tokenizer = common::tokenizer();
+    let token_ids = tokenizer
+        .encode("hello world from halomesh")
+        .expect("encode");
+    assert!(token_ids.len() >= 4, "need multi-token output");
+    let backend: Arc<dyn Backend> = Arc::new(TimedTokenIdBackend { token_ids });
+    let state = make_state(
+        keys,
+        backend,
+        Arc::new(UnavailableArmor),
+        Arc::new(UnavailableAudio),
+        AppConfig::default(),
+    );
+    let metrics = state.metrics.clone();
+    let (addr, server) = spawn(state).await;
+
+    // 1. Non-streaming token-ID completion.
+    let non_stream = r#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"hi"}],"max_tokens":16,"stream":false}"#;
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[("Authorization", bearer_user.as_str())],
+        non_stream,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let snap1 = metrics.snapshot();
+    assert_eq!(
+        snap1.decode_tok_per_sec_x1000.samples, 1,
+        "native non-streaming token-ID completion must record a decode sample"
+    );
+    assert!(
+        snap1.decode_tok_per_sec_x1000.avg > 10_000 && snap1.decode_tok_per_sec_x1000.avg < 500_000,
+        "unexpected non-streaming decode tok/s: {}",
+        snap1.decode_tok_per_sec_x1000.avg
+    );
+
+    // 2. Streaming token-ID completion.
+    let stream_req = r#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"hi"}],"max_tokens":16,"stream":true}"#;
+    let (status, _, _) = request(
+        addr,
+        "POST",
+        "/v1/chat/completions",
+        &[("Authorization", bearer_user.as_str())],
+        stream_req,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let snap2 = metrics.snapshot();
+    assert_eq!(
+        snap2.decode_tok_per_sec_x1000.samples, 2,
+        "streaming token-ID completion must also record a decode sample"
+    );
+    let (status, _, prom) = request(
+        addr,
+        "GET",
+        "/metrics",
+        &[("Authorization", bearer_admin.as_str())],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let avg_val: f64 = prom
+        .lines()
+        .find(|line| line.starts_with("halomesh_decode_tokens_per_second_avg "))
+        .expect("decode avg line")
+        .split_whitespace()
+        .nth(1)
+        .expect("value")
+        .parse()
+        .expect("float");
+    assert!(
+        avg_val > 10.0 && avg_val < 500.0,
+        "realistic decode tok/s: {avg_val}"
+    );
 
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
