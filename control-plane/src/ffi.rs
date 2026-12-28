@@ -840,6 +840,119 @@ pub enum BackendError {
     Cancelled,
 }
 
+/// Bounded, privacy-safe classification of a `BackendError::Rejected` reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RejectionInfo {
+    pub stage: &'static str,
+    pub status: Option<i32>,
+    pub step_id: Option<u64>,
+    pub status_kind: &'static str,
+}
+
+impl RejectionInfo {
+    const fn plain(stage: &'static str) -> Self {
+        Self {
+            stage,
+            status: None,
+            step_id: None,
+            status_kind: "none",
+        }
+    }
+}
+
+/// Maps `hm_engine_status_t` (see `kernels/include/halomesh_engine.h`) to a stable label.
+fn engine_status_kind(status: i32) -> &'static str {
+    match status {
+        0 => "ok",
+        1 => "invalid",
+        HM_ENGINE_E_HIP => "hip",
+        3 => "abi",
+        HM_ENGINE_E_RDMA => "rdma",
+        5 => "load",
+        6 => "budget",
+        7 => "capacity",
+        8 => "tokenizer",
+        9 => "protocol",
+        HM_ENGINE_E_NONFINITE => "nonfinite",
+        ..0 => "negative",
+        _ => "other",
+    }
+}
+
+fn parse_i32_strict(raw: &str) -> Option<i32> {
+    let digits = raw.strip_prefix('-').unwrap_or(raw);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| raw.parse::<i32>().ok())
+        .flatten()
+}
+
+fn parse_u64_strict(raw: &str) -> Option<u64> {
+    (!raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| raw.parse::<u64>().ok())
+        .flatten()
+}
+
+/// Classify a rejection string strictly against known emission sites.
+/// Unrecognized or decorated text becomes `stage="unknown"` with no numeric fields.
+pub(crate) fn classify_rejection(message: &str) -> RejectionInfo {
+    if let Some((site, rest)) = message.split_once(" failed with status ") {
+        let spec = match site {
+            "hm_engine_set_seq_images_scoped" => Some(("images_bind_scoped", false)),
+            "hm_engine_set_seq_images" => Some(("images_bind", false)),
+            "hm_engine_set_seq_sampling" => Some(("sampling_bind", false)),
+            "prefill_stage" => Some(("prefill_stage", false)),
+            "mixed_prefill_stage" => Some(("mixed_prefill_stage", false)),
+            "decode_step" => Some(("decode_step", true)),
+            "mixed_step" => Some(("mixed_step", true)),
+            "prefill_step" => Some(("prefill_step", true)),
+            "cancel_step" => Some(("cancel_step", true)),
+            _ => None,
+        };
+        if let Some((stage, has_step)) = spec {
+            let parsed = if has_step {
+                rest.split_once(" step_id ").and_then(|(status, step)| {
+                    Some((parse_i32_strict(status)?, Some(parse_u64_strict(step)?)))
+                })
+            } else {
+                parse_i32_strict(rest).map(|status| (status, None))
+            };
+            if let Some((status, step_id)) = parsed {
+                return RejectionInfo {
+                    stage,
+                    status: Some(status),
+                    step_id,
+                    status_kind: engine_status_kind(status),
+                };
+            }
+        }
+    }
+    RejectionInfo::plain(match message {
+        "vision spans are not supported by this engine ABI" => "images_unsupported",
+        "too many images in one request" => "images_count",
+        "image media type contains a NUL byte" => "images_media_type",
+        "session token count exceeds ABI range" => "sampling_range",
+        "token sink rejected output" => "token_sink",
+        "decode step emitted no token" => "decode_no_token",
+        "prompt has no tokens after cached prefix" => "prompt_empty",
+        "prompt position exceeds ABI range" | "generated position exceeds ABI range" => {
+            "position_range"
+        }
+        "engine step id space exhausted" => "step_id_exhausted",
+        "engine worker lock poisoned" => "worker_lock",
+        msg if matches!(
+            msg,
+            "failed to spawn compatibility backend" | "failed to spawn engine worker thread"
+        ) || msg
+            .strip_prefix("failed to spawn compatibility backend: ")
+            .or_else(|| msg.strip_prefix("failed to spawn engine worker thread: "))
+            .is_some_and(|detail| !detail.is_empty()) =>
+        {
+            "worker_spawn"
+        }
+        _ => "unknown",
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinishReason {
     Stop,
@@ -2422,8 +2535,9 @@ impl EngineWorker {
                     }
                 }
                 Err(status) => {
-                    let err =
-                        BackendError::Rejected(format!("cancel step failed with status {status}"));
+                    let err = BackendError::Rejected(format!(
+                        "cancel_step failed with status {status} step_id {step_id}"
+                    ));
                     for item in chunk {
                         item.fail(&err);
                     }
@@ -2998,7 +3112,9 @@ impl EngineWorker {
             ctx_ptr,
         );
         if let Err(status) = status {
-            let err = BackendError::Rejected(format!("kernel backend status {status}"));
+            let err = BackendError::Rejected(format!(
+                "decode_step failed with status {status} step_id {step_id}"
+            ));
             self.fail_staged_cancels(&err);
             self.abort_work(active, err);
             return;
@@ -3164,7 +3280,7 @@ impl EngineWorker {
                 self.broken.store(true, Ordering::Release);
             }
             active[chosen].terminal = Some(Err(BackendError::Rejected(format!(
-                "hm_engine_stage_prefill_tokens failed with status {status}"
+                "mixed_prefill_stage failed with status {status}"
             ))));
             self.decode_indices.clear();
             return;
@@ -3193,7 +3309,9 @@ impl EngineWorker {
             ctx_ptr,
         );
         if let Err(status) = status {
-            let err = BackendError::Rejected(format!("kernel backend status {status}"));
+            let err = BackendError::Rejected(format!(
+                "mixed_step failed with status {status} step_id {step_id}"
+            ));
             self.fail_staged_cancels(&err);
             self.abort_work(active, err);
             self.decode_indices.clear();
@@ -3329,7 +3447,7 @@ impl EngineWorker {
                     self.broken.store(true, Ordering::Release);
                 }
                 active[chosen].terminal = Some(Err(BackendError::Rejected(format!(
-                    "hm_engine_stage_prefill_tokens failed with status {status}"
+                    "prefill_stage failed with status {status}"
                 ))));
                 return;
             }
@@ -3362,7 +3480,9 @@ impl EngineWorker {
             ctx_ptr,
         );
         if let Err(status) = status {
-            let err = BackendError::Rejected(format!("kernel backend status {status}"));
+            let err = BackendError::Rejected(format!(
+                "prefill_step failed with status {status} step_id {step_id}"
+            ));
             self.fail_staged_cancels(&err);
             self.abort_work(active, err);
             return;
@@ -5211,5 +5331,199 @@ mod tests {
         assert!(!status_is_fatal(0));
         assert!(!status_is_fatal(1)); // HM_ENGINE_E_INVALID
         assert!(!status_is_fatal(7)); // HM_ENGINE_E_CAPACITY
+    }
+
+    #[test]
+    fn classify_rejection_and_engine_sites_preserve_stage_status_and_privacy() {
+        let info = |stage, status, step_id, status_kind| RejectionInfo {
+            stage,
+            status,
+            step_id,
+            status_kind,
+        };
+        for (raw, expected) in [
+            (
+                "hm_engine_set_seq_images_scoped failed with status 7",
+                info("images_bind_scoped", Some(7), None, "capacity"),
+            ),
+            (
+                "hm_engine_set_seq_images failed with status 1",
+                info("images_bind", Some(1), None, "invalid"),
+            ),
+            (
+                "hm_engine_set_seq_sampling failed with status 6",
+                info("sampling_bind", Some(6), None, "budget"),
+            ),
+            (
+                "prefill_stage failed with status 7",
+                info("prefill_stage", Some(7), None, "capacity"),
+            ),
+            (
+                "mixed_prefill_stage failed with status 4",
+                info("mixed_prefill_stage", Some(4), None, "rdma"),
+            ),
+            (
+                "prefill_step failed with status 7 step_id 42",
+                info("prefill_step", Some(7), Some(42), "capacity"),
+            ),
+            (
+                "mixed_step failed with status 2 step_id 101",
+                info("mixed_step", Some(2), Some(101), "hip"),
+            ),
+            (
+                "decode_step failed with status 10 step_id 999",
+                info("decode_step", Some(10), Some(999), "nonfinite"),
+            ),
+            (
+                "cancel_step failed with status -5 step_id 12",
+                info("cancel_step", Some(-5), Some(12), "negative"),
+            ),
+            (
+                "prefill_step failed with status 99 step_id 7",
+                info("prefill_step", Some(99), Some(7), "other"),
+            ),
+        ] {
+            assert_eq!(classify_rejection(raw), expected, "raw={raw}");
+        }
+        for (raw, stage) in [
+            (
+                "vision spans are not supported by this engine ABI",
+                "images_unsupported",
+            ),
+            ("too many images in one request", "images_count"),
+            ("image media type contains a NUL byte", "images_media_type"),
+            ("session token count exceeds ABI range", "sampling_range"),
+            ("token sink rejected output", "token_sink"),
+            ("decode step emitted no token", "decode_no_token"),
+            ("prompt has no tokens after cached prefix", "prompt_empty"),
+            ("prompt position exceeds ABI range", "position_range"),
+            ("generated position exceeds ABI range", "position_range"),
+            ("engine step id space exhausted", "step_id_exhausted"),
+            ("engine worker lock poisoned", "worker_lock"),
+            ("failed to spawn compatibility backend", "worker_spawn"),
+            (
+                "failed to spawn compatibility backend: Resource temporarily unavailable (os error 11)",
+                "worker_spawn",
+            ),
+            ("failed to spawn engine worker thread", "worker_spawn"),
+            (
+                "failed to spawn engine worker thread: permission denied /srv/private",
+                "worker_spawn",
+            ),
+        ] {
+            assert_eq!(
+                classify_rejection(raw),
+                RejectionInfo::plain(stage),
+                "raw={raw}"
+            );
+        }
+        for hostile in [
+            "canary-auth canary-path/img.bin image/png canary-model\nstage=fake",
+            "hm_engine_set_seq_images failed with status 7 canary",
+            "hm_engine_set_seq_images failed with status +7",
+            "prefill_stage failed with status 7 step_id 1",
+            "prefill_step failed with status 7",
+            "prefill_step failed with status 7 step_id -1",
+            "prefill_step failed with status 7 step_id 12 extra",
+            "failed to spawn engine worker thread: ",
+            "scheduler_capacity",
+        ] {
+            assert_eq!(
+                classify_rejection(hostile),
+                RejectionInfo::plain("unknown"),
+                "hostile={hostile}"
+            );
+        }
+
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        unsafe extern "C" fn mock_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            cb_ctx: *mut c_void,
+        ) -> c_int {
+            let b = unsafe { &*batch };
+            let fail_kind = ctx as usize as u8;
+            if b.slots[0].kind == fail_kind {
+                return 7;
+            }
+            let ev = HmTokenEvent {
+                seq_id: b.slots[0].seq_id,
+                token_id: 42,
+                index: 0,
+                flags: 0,
+                step_id: b.step_id,
+                text: std::ptr::null(),
+                text_len: 0,
+                slot_index: 0,
+            };
+            unsafe { cb(cb_ctx, &ev) };
+            0
+        }
+        unsafe extern "C" fn mock_img_cap(
+            _: *mut c_void,
+            _: u32,
+            _: u64,
+            _: *const HmRuntimeImage,
+            _: u32,
+        ) -> c_int {
+            7
+        }
+        let img = ImageRecord {
+            digest: [1; 32],
+            media_type: "image/png".to_owned(),
+            data: vec![1, 2, 3],
+            detail: None,
+        };
+        let ticket = DispatchTicket { _private: () };
+        for (backend, images, expected) in [
+            (
+                unsafe { FfiBackend::new(HM_STEP_KIND_PREFILL as usize as *mut c_void, mock_step) },
+                Vec::new(),
+                info("prefill_step", Some(7), Some(1), "capacity"),
+            ),
+            (
+                unsafe { FfiBackend::new(HM_STEP_KIND_DECODE as usize as *mut c_void, mock_step) },
+                Vec::new(),
+                info("decode_step", Some(7), Some(2), "capacity"),
+            ),
+            (
+                unsafe { FfiBackend::new(u8::MAX as usize as *mut c_void, mock_step) }
+                    .with_set_seq_images_scoped(mock_img_cap),
+                vec![img],
+                info("images_bind_scoped", Some(7), None, "capacity"),
+            ),
+        ] {
+            let req = BatchRequest {
+                user_id: 1,
+                scope_hash: 1,
+                model: "test".to_owned(),
+                model_id: 1,
+                tokenizer_hash: [0u8; 32],
+                input_tokens: vec![1, 2, 3],
+                max_tokens: 4,
+                sampling: SamplingParams::default(),
+                armor_enabled: false,
+                prefix: None,
+                seed: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                prefill_chunk: 64,
+                images,
+                session: None,
+                template: None,
+                prefix_boundaries: Vec::new(),
+                system_tools_page: None,
+            };
+            let Err(BackendError::Rejected(msg)) = backend.submit_batch(&ticket, &req, &NoopSink)
+            else {
+                panic!("expected Rejected");
+            };
+            assert_eq!(classify_rejection(&msg), expected);
+        }
     }
 }
