@@ -533,7 +533,34 @@ fn publish_checkpoint(
     }
 }
 
-fn map_scheduler_error(error: SchedulerError) -> ApiError {
+#[derive(Debug, Clone, Copy)]
+struct RejectionContext {
+    image_count: usize,
+    prompt_tokens: u64,
+    stream: bool,
+}
+
+fn format_backend_rejection(
+    reference: &str,
+    message: &str,
+    ctx: RejectionContext,
+) -> (String, String) {
+    let info = crate::ffi::classify_rejection(message);
+    let status = info
+        .status
+        .map_or_else(|| "none".to_owned(), |v| v.to_string());
+    let step_id = info
+        .step_id
+        .map_or_else(|| "none".to_owned(), |v| v.to_string());
+    let log_line = format!(
+        "halomesh-control-plane: backend_rejected ref={reference} stage={} status={status} status_kind={} step_id={step_id} images={} prompt_tokens={} stream={}",
+        info.stage, info.status_kind, ctx.image_count, ctx.prompt_tokens, ctx.stream
+    );
+    let client_message = format!("model backend rejected request (reference {reference})");
+    (client_message, log_line)
+}
+
+fn map_scheduler_error(error: SchedulerError, ctx: RejectionContext) -> ApiError {
     match error {
         SchedulerError::KeyRevoked => ApiError::unauthorized(),
         SchedulerError::Capacity => ApiError::new(
@@ -558,8 +585,10 @@ fn map_scheduler_error(error: SchedulerError) -> ApiError {
             ApiError::unavailable("model request cancelled")
         }
         SchedulerError::Backend(BackendError::Rejected(message)) => {
-            eprintln!("halomesh-control-plane: backend rejected request: {message}");
-            ApiError::internal("model backend rejected request")
+            let reference = completion_id();
+            let (client_message, log_line) = format_backend_rejection(&reference, &message, ctx);
+            eprintln!("{log_line}");
+            ApiError::internal(client_message)
         }
         SchedulerError::Invalid => ApiError::bad_request("invalid inference request"),
     }
@@ -1157,6 +1186,11 @@ async fn chat_completions(
         keys: state.keys.clone(),
         cache: state.cache.clone(),
     };
+    let rejection_ctx = RejectionContext {
+        image_count: plan.images.len(),
+        prompt_tokens,
+        stream: request.stream,
+    };
     if !request.stream {
         let sink = Arc::new(StringSink::default());
         let auth_task = auth.clone();
@@ -1205,7 +1239,7 @@ async fn chat_completions(
                 sink.clone(),
                 on_complete,
             )
-            .map_err(map_scheduler_error)?;
+            .map_err(|err| map_scheduler_error(err, rejection_ctx))?;
         // A disconnect drops this future without returning a timeout. The
         // completion callback still owns the leases until the worker stops.
         let mut cancel_guard = CancelInferenceOnDrop {
@@ -1220,7 +1254,7 @@ async fn chat_completions(
         cancel_guard.armed = false;
         let result = match joined {
             Err(_) => return Err(ApiError::internal("backend task join error")),
-            Ok(Err(err)) => return Err(map_scheduler_error(err)),
+            Ok(Err(err)) => return Err(map_scheduler_error(err, rejection_ctx)),
             Ok(Ok(value)) => value,
         };
         let text = sink
@@ -1407,7 +1441,7 @@ async fn chat_completions(
                 }),
                 on_complete,
             )
-            .map_err(map_scheduler_error)?;
+            .map_err(|err| map_scheduler_error(err, rejection_ctx))?;
         let meta = ChunkMeta {
             id: completion_id(),
             created: unix_secs(),
@@ -1426,6 +1460,7 @@ async fn chat_completions(
             state.config.armor_gate_timeout,
             target_user,
             plan.armor_authority.clone(),
+            plan.images.len(),
             prompt_tokens,
             matched_tokens,
             live_prefix_cache,
@@ -1484,6 +1519,7 @@ struct SseState {
     armor_gate_timeout: Duration,
     user_id: u32,
     armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
+    image_count: usize,
     prompt_tokens: u64,
     matched_tokens: u64,
     live_prefix_cache: bool,
@@ -1522,6 +1558,7 @@ impl SseState {
         armor_gate_timeout: Duration,
         user_id: u32,
         armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
+        image_count: usize,
         prompt_tokens: u64,
         matched_tokens: u64,
         live_prefix_cache: bool,
@@ -1562,6 +1599,7 @@ impl SseState {
             armor_gate_timeout,
             user_id,
             armor_authority,
+            image_count,
             prompt_tokens,
             matched_tokens,
             live_prefix_cache,
@@ -1704,17 +1742,25 @@ impl SseState {
         let result = match self.ring.take_result() {
             Some(Ok(result)) => result,
             Some(Err(err)) => {
-                if let BackendError::Rejected(message) = &err {
-                    eprintln!("halomesh-control-plane: backend rejected request: {message}");
-                }
                 let (kind, code, message) = match err {
                     BackendError::Unavailable => {
                         ("service_unavailable", 503, "model backend is not available")
                     }
                     BackendError::TimedOut => ("timeout", 504, "model backend timed out"),
                     BackendError::Cancelled => ("server_error", 500, "model request cancelled"),
-                    BackendError::Rejected(_) => {
-                        ("server_error", 500, "model backend rejected request")
+                    BackendError::Rejected(reason) => {
+                        let (client_message, log_line) = format_backend_rejection(
+                            &self.meta.id,
+                            &reason,
+                            RejectionContext {
+                                image_count: self.image_count,
+                                prompt_tokens: self.prompt_tokens,
+                                stream: true,
+                            },
+                        );
+                        eprintln!("{log_line}");
+                        self.fail(&client_message, "server_error", 500);
+                        return;
                     }
                 };
                 self.fail(message, kind, code);
@@ -2562,5 +2608,100 @@ mod tests {
         let exact_ptr = exact.as_ptr();
         let norm_exact = normalize_audio_body(exact);
         assert_eq!(norm_exact.as_ptr(), exact_ptr);
+    }
+
+    #[test]
+    fn rejection_log_and_client_message_shape_and_privacy() {
+        let assert_ref = |reference: &str| {
+            let hex = reference.strip_prefix("chatcmpl-").expect("prefix");
+            assert_eq!(hex.len(), 24);
+            assert!(hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        };
+        let reference = completion_id();
+        assert_ref(&reference);
+
+        let (client_msg, log_line) = format_backend_rejection(
+            &reference,
+            "prefill_step failed with status 7 step_id 42",
+            RejectionContext {
+                image_count: 2,
+                prompt_tokens: 150,
+                stream: true,
+            },
+        );
+        assert_eq!(
+            client_msg,
+            format!("model backend rejected request (reference {reference})")
+        );
+        assert_eq!(
+            log_line,
+            format!(
+                "halomesh-control-plane: backend_rejected ref={reference} stage=prefill_step status=7 status_kind=capacity step_id=42 images=2 prompt_tokens=150 stream=true"
+            )
+        );
+
+        let canary = "canary-auth canary-path/img.bin image/png canary-model hdr=abc\nstage=spoof";
+        let non_stream = RejectionContext {
+            image_count: 1,
+            prompt_tokens: 33,
+            stream: false,
+        };
+        let (canary_client, canary_log) = format_backend_rejection(&reference, canary, non_stream);
+        assert_eq!(
+            canary_client,
+            format!("model backend rejected request (reference {reference})")
+        );
+        assert_eq!(
+            canary_log,
+            format!(
+                "halomesh-control-plane: backend_rejected ref={reference} stage=unknown status=none status_kind=none step_id=none images=1 prompt_tokens=33 stream=false"
+            )
+        );
+        for forbidden in [
+            "canary-auth",
+            "canary-path",
+            "image/png",
+            "canary-model",
+            "hdr=abc",
+            "stage=spoof",
+            "\n",
+            "\r",
+        ] {
+            assert!(!canary_log.contains(forbidden) && !canary_client.contains(forbidden));
+        }
+
+        let (spawn_client, spawn_log) = format_backend_rejection(
+            &reference,
+            "failed to spawn engine worker thread: Resource temporarily unavailable (os error 11)",
+            non_stream,
+        );
+        assert_eq!(
+            spawn_client,
+            format!("model backend rejected request (reference {reference})")
+        );
+        assert_eq!(
+            spawn_log,
+            format!(
+                "halomesh-control-plane: backend_rejected ref={reference} stage=worker_spawn status=none status_kind=none step_id=none images=1 prompt_tokens=33 stream=false"
+            )
+        );
+        assert!(
+            !spawn_log.contains("Resource temporarily unavailable")
+                && !spawn_client.contains("os error")
+        );
+
+        let api_err = map_scheduler_error(
+            SchedulerError::Backend(BackendError::Rejected(canary.to_owned())),
+            non_stream,
+        );
+        assert_eq!(api_err.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(api_err.kind, "server_error");
+        assert!(!api_err.message.contains("canary-auth"));
+        let api_ref = api_err
+            .message
+            .strip_prefix("model backend rejected request (reference ")
+            .and_then(|s| s.strip_suffix(')'))
+            .expect("reference suffix");
+        assert_ref(api_ref);
     }
 }
