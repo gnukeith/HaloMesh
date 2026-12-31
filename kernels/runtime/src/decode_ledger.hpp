@@ -12,6 +12,7 @@
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace hmrt {
 namespace ledger {
@@ -501,7 +502,6 @@ inline bool draft_seed_source_allowed(DraftMode m, uint32_t sources, uint32_t wi
     case DraftMode::Legacy:
         return wire_source >= 1u && wire_source <= 3u;
     case DraftMode::Hybrid:
-        return wire_source == 1u || wire_source == 2u;
     case DraftMode::SuffixOnly:
         if (wire_source == 2u) return (sources & kSuffixSourceTemplate) != 0;
         if (wire_source == 1u) return (sources & kSuffixSourceStore) != 0;
@@ -520,6 +520,21 @@ constexpr uint32_t kOriginLearned = kNativeLearned;
 constexpr uint32_t kOriginPool = 1u << 4;
 constexpr uint32_t kOriginMask = 31u;
 constexpr uint32_t kMaxLedgerOrigin = 15u;
+
+inline bool draft_origin_allowed(DraftMode m, uint32_t sources, uint32_t origin) {
+    if (!origin) return true;
+    if (m == DraftMode::Legacy) return true;
+    if (m == DraftMode::Off) return false;
+    if (m == DraftMode::LearnedDspine2Only) return origin == kOriginLearned;
+    const uint32_t allowed = m == DraftMode::Hybrid
+        ? (kOriginTemplate | kOriginSuffixStore | kOriginNgram | kOriginLearned)
+        : (kOriginTemplate | kOriginSuffixStore | kOriginNgram);
+    if (origin & ~allowed) return false;
+    if ((origin & kOriginTemplate) && !(sources & kSuffixSourceTemplate)) return false;
+    if ((origin & kOriginSuffixStore) && !(sources & kSuffixSourceStore)) return false;
+    if ((origin & kOriginNgram) && !(sources & kSuffixSourceNgram)) return false;
+    return true;
+}
 
 inline uint32_t origin_from_wire_source(uint32_t wire_source) {
     switch (wire_source) {
@@ -558,6 +573,89 @@ inline std::string origin_sources_raw(uint32_t origin) {
     return s;
 }
 
+/* ---------------- Actual graph replay path (host-visible) ---------------- */
+enum ReplayPath : uint8_t {
+    kReplayEager = 0,
+    kReplayEagerWarmup = 1,
+    kReplayDecodeGraphCapture = 2,
+    kReplayDecodeGraphReplay = 3,
+    kReplayCpGraphCapture = 4,
+    kReplayCpGraphReplay = 5,
+};
+
+inline const char *replay_path_name(uint8_t p) {
+    switch (p) {
+    case kReplayEager: return "eager";
+    case kReplayEagerWarmup: return "eager_warmup";
+    case kReplayDecodeGraphCapture: return "decode_graph_capture";
+    case kReplayDecodeGraphReplay: return "decode_graph_replay";
+    case kReplayCpGraphCapture: return "cp_graph_capture";
+    case kReplayCpGraphReplay: return "cp_graph_replay";
+    }
+    return "eager";
+}
+
+// Pure model of the decode/CP graph path transitions used by host tests:
+// cold eager warmup -> capture+replay -> steady replay, plus invalidation.
+struct GraphPathState {
+    bool warmed = false;
+    bool decode_graph_ready = false;
+    bool cp_graph_ready = false;
+    uint8_t path = kReplayEager;
+    int graph_id = -1;
+
+    void begin_step() {
+        path = kReplayEager;
+        graph_id = -1;
+    }
+    void note_eager_warmup() {
+        path = kReplayEagerWarmup;
+        graph_id = -1;
+    }
+    void note_decode_capture(int shape) {
+        path = kReplayDecodeGraphCapture;
+        graph_id = shape;
+        decode_graph_ready = true;
+        warmed = true;
+    }
+    void note_decode_replay(int shape) {
+        if (path != kReplayDecodeGraphCapture) path = kReplayDecodeGraphReplay;
+        graph_id = shape;
+    }
+    void note_cp_capture(int shape) {
+        path = kReplayCpGraphCapture;
+        graph_id = shape;
+        cp_graph_ready = true;
+    }
+    void note_cp_replay(int shape) {
+        if (path != kReplayCpGraphCapture) path = kReplayCpGraphReplay;
+        graph_id = shape;
+    }
+    void invalidate() {
+        warmed = false;
+        decode_graph_ready = false;
+        cp_graph_ready = false;
+        begin_step();
+    }
+    uint8_t step(int shape, bool cp) {
+        begin_step();
+        if (shape < 0) return path;
+        if (cp) {
+            if (!cp_graph_ready) note_cp_capture(shape);
+            else note_cp_replay(shape);
+            return path;
+        }
+        if (!warmed) {
+            warmed = true;
+            note_eager_warmup();
+            return path;
+        }
+        if (!decode_graph_ready) note_decode_capture(shape);
+        else note_decode_replay(shape);
+        return path;
+    }
+};
+
 /* ---------------- Per-step runtime ledger (opt-in) ---------------- */
 struct StepLedger {
     uint64_t step_id = 0;
@@ -586,11 +684,40 @@ struct StepLedger {
     std::string state_hash_before = "unobserved";
     std::string state_hash_after = "unobserved";
     bool timing_measured = false;
+    double t_step_ms = 0.0;
     double t_plan_ms = 0.0, t_target_ms = 0.0, t_head_ms = 0.0, t_verify_ms = 0.0,
-           t_finish_ms = 0.0;
+           t_rollback_ms = 0.0, t_commit_ms = 0.0, t_draft_ms = 0.0, t_finish_ms = 0.0,
+           t_other_ms = 0.0;
     uint32_t cr = 0;
     KernelPath path;
 };
+
+// Host-wall timings for one forward_execute call. Step-level fields are shared
+// by every per-slot record of the same step_id; slot_* fields accumulate the
+// per-record slot phases so t_step_ms is never double-counted across slots.
+struct StepTiming {
+    bool measured = false;
+    double step_ms = 0.0, plan_ms = 0.0, target_ms = 0.0, head_ms = 0.0,
+           draft_ms = 0.0, finish_ms = 0.0;
+    double slot_verify_ms = 0.0, slot_rollback_ms = 0.0, slot_commit_ms = 0.0;
+};
+
+inline void finalize_timings(const StepTiming &t, std::vector<StepLedger> &records) {
+    if (!t.measured || records.empty()) return;
+    const double attributed = t.plan_ms + t.target_ms + t.head_ms + t.draft_ms + t.finish_ms +
+                              t.slot_verify_ms + t.slot_rollback_ms + t.slot_commit_ms;
+    const double other = t.step_ms > attributed ? t.step_ms - attributed : 0.0;
+    for (auto &r : records) {
+        r.timing_measured = true;
+        r.t_step_ms = t.step_ms;
+        r.t_plan_ms = t.plan_ms;
+        r.t_target_ms = t.target_ms;
+        r.t_head_ms = t.head_ms;
+        r.t_draft_ms = t.draft_ms;
+        r.t_finish_ms = t.finish_ms;
+        r.t_other_ms = other;
+    }
+}
 
 struct StepAccounting {
     uint32_t draft_accepted = 0;
@@ -677,6 +804,11 @@ inline std::string format_step_jsonl(const StepLedger &r) {
     s += ",\"state_hash_before\":\"" + json_escape(r.state_hash_before) + "\"";
     s += ",\"state_hash_after\":\"" + json_escape(r.state_hash_after) + "\"";
     s += ",\"timing_measured\":" + std::string(r.timing_measured ? "true" : "false");
+    s += ",\"timing_clock\":\"" + std::string(r.timing_measured ? "host_steady_clock" : "none") + "\"";
+    s += ",\"timing_boundary\":\"" +
+         std::string(r.timing_measured ? "host_wall_only_no_gpu_timestamps" : "unmeasured") + "\"";
+    s += ",\"timing_scope\":\"" +
+         std::string(r.timing_measured ? "step_shared+slot_phases" : "unmeasured") + "\"";
     auto ms = [&](const char *name, double v) {
         char buf[48];
         std::snprintf(buf, sizeof(buf), "%.4f", v);
@@ -685,11 +817,16 @@ inline std::string format_step_jsonl(const StepLedger &r) {
         s += "\":";
         s += buf;
     };
+    ms("t_step_ms", r.t_step_ms);
     ms("t_plan_ms", r.t_plan_ms);
     ms("t_target_ms", r.t_target_ms);
     ms("t_head_ms", r.t_head_ms);
     ms("t_verify_ms", r.t_verify_ms);
+    ms("t_rollback_ms", r.t_rollback_ms);
+    ms("t_commit_ms", r.t_commit_ms);
+    ms("t_draft_ms", r.t_draft_ms);
     ms("t_finish_ms", r.t_finish_ms);
+    ms("t_other_ms", r.t_other_ms);
     s += ",\"cr\":" + std::to_string(r.cr);
     s += ",\"graph_shape\":" + std::to_string(r.path.graph_shape);
     s += ",\"cliffs\":" + std::to_string(r.path.cliffs);

@@ -7155,6 +7155,9 @@ static void test_wave4_selector_and_reset() {
         CHECK(e.draft_mode == ledger::DraftMode::Hybrid && e.suffix_limit == 96 &&
               e.draft_suffix_sources ==
                   (ledger::kSuffixSourceTemplate | ledger::kSuffixSourceNgram));
+        suffix_k.set("0");
+        CHECK(!runtime_options(e));
+        suffix_k.set("96");
         if (const char *tmp = std::getenv("TMPDIR"); tmp && *tmp) {
             std::string path = std::string(tmp) + "/halomesh-ledger-test-" +
                                std::to_string(getpid()) + ".jsonl";
@@ -7376,6 +7379,119 @@ static void test_wave4_selector_and_reset() {
               ng.draft_origin == ledger::kOriginNgram && ndb.size == 0 && ndb.rows == 0);
         CHECK(propose_batch(e, {&nreq, 1}, 1, 1) == HM_ENGINE_OK);
         CHECK(run_drafts(e, ndb, 1) == HM_ENGINE_E_PROTOCOL);
+
+        // Stale ngram draft state is rejected when only template is selected.
+        SeqState stale;
+        stale.seq_id = 93;
+        stale.slot = 11;
+        stale.processed = 64;
+        stale.emitted = 1;
+        stale.sp.flags = 1;
+        stale.sp.temperature = 0.f;
+        stale.suffix_hit = true;
+        stale.draft_origin = ledger::kOriginNgram;
+        stale.pending_draft_count = 2;
+        stale.pending_drafts[0] = 1;
+        stale.pending_q_deterministic = true;
+        e.slot_seq[stale.slot] = e.seqs[stale.seq_id] = &stale;
+        e.draft_suffix_sources = ledger::kSuffixSourceTemplate;
+        hm_step_batch_t sb{};
+        sb.abi_version = HM_ENGINE_ABI_VERSION;
+        sb.world_size = HM_ENGINE_WORLD_SIZE;
+        sb.step_id = 3;
+        sb.n_slots = sb.n_inline_tokens = 1;
+        sb.slots[0].seq_id = stale.seq_id;
+        sb.slots[0].flags = 1;
+        sb.slots[0].token_count = 1;
+        sb.inline_tokens[0] = 100;
+        e.last_step_id = 2;
+        uint32_t before_stale = uint32_t(e.policy_violations);
+        StepPlan sp;
+        CHECK(step_plan_build(e, sb, sp) == HM_ENGINE_OK);
+        CHECK(e.policy_violations == before_stale + 1 && !sp.spec_verify &&
+              !stale.suffix_hit && stale.pending_draft_count == 0 &&
+              stale.draft_origin == 0 && !stale.pending_q_deterministic);
+    }
+
+    // Hybrid: selected gateway sources, ngram optional, learned fallback intact.
+    {
+        hm_engine e;
+        e.draft_mode = ledger::DraftMode::Hybrid;
+        e.suffix_limit = 32;
+        e.draft_suffix_sources = ledger::kSuffixSourceNgram;
+        e.w.dspine2 = std::make_unique<ModelWeights::Dspine2W>();
+        e.dspine2_k = 4;
+        e.slot_seq.resize(kMaxSeqSlots);
+        SeqState s;
+        s.seq_id = 94;
+        s.slot = 12;
+        s.processed = 64;
+        s.emitted = 1;
+        s.sp.flags = 1;
+        s.sp.temperature = 0.f;
+        e.slot_seq[s.slot] = e.seqs[s.seq_id] = &s;
+        uint32_t tokens[2] = {11, 12};
+        CHECK(hm_engine_seed_drafts(&e, s.seq_id, tokens, 2, HM_DRAFT_SOURCE_SUFFIX) ==
+              HM_ENGINE_E_INVALID);
+        CHECK(hm_engine_seed_drafts(&e, s.seq_id, tokens, 2, HM_DRAFT_SOURCE_TEMPLATE) ==
+              HM_ENGINE_E_INVALID);
+        e.seeds[s.seq_id] = {HM_DRAFT_SOURCE_SUFFIX, {21, 22}};
+        hm_step_batch_t b{};
+        b.abi_version = HM_ENGINE_ABI_VERSION;
+        b.world_size = HM_ENGINE_WORLD_SIZE;
+        b.step_id = 4;
+        b.n_slots = b.n_inline_tokens = 1;
+        b.slots[0].seq_id = s.seq_id;
+        b.slots[0].flags = 1;
+        b.slots[0].token_count = 1;
+        b.inline_tokens[0] = 100;
+        e.last_step_id = 3;
+        uint32_t before_seed = uint32_t(e.policy_violations);
+        StepPlan p;
+        CHECK(step_plan_build(e, b, p) == HM_ENGINE_OK);
+        CHECK(e.policy_violations == before_seed + 1 && e.seeds.empty() &&
+              !p.spec_verify && !p.slots[0].draft_source);
+
+        SeqState ng;
+        ng.seq_id = 95;
+        ng.slot = 13;
+        ng.processed = 64;
+        ng.emitted = 1;
+        ng.sp.flags = 1;
+        ng.sp.temperature = 0.f;
+        for (unsigned i = 0; i < 32; ++i) ng.history.append(i % 8);
+        e.slot_seq[ng.slot] = e.seqs[ng.seq_id] = &ng;
+        DraftRequest nreq{&ng, 100};
+        DraftBatch ndb;
+        CHECK(plan_drafts(e, {&nreq, 1}, 1, ndb) == HM_ENGINE_OK);
+        CHECK(ng.suffix_hit && ng.pending_draft_count > 0 &&
+              ng.draft_origin == ledger::kOriginNgram);
+
+        SeqState ls;
+        ls.seq_id = 96;
+        ls.slot = 14;
+        ls.processed = 64;
+        ls.emitted = 1;
+        ls.sp.flags = 1;
+        ls.sp.temperature = 0.f;
+        e.slot_seq[ls.slot] = e.seqs[ls.seq_id] = &ls;
+        DraftRequest lreq{&ls, 100};
+        DraftBatch ldb;
+        CHECK(plan_drafts(e, {&lreq, 1}, 1, ldb) == HM_ENGINE_OK);
+        CHECK(ldb.size == 1 && ldb.slots[0].count == 4 && ldb.rows == 4 &&
+              ls.draft_origin == ledger::kOriginLearned);
+
+        e.draft_suffix_sources = ledger::kSuffixSourceTemplate;
+        CHECK(hm_engine_seed_drafts(&e, s.seq_id, tokens, 2, HM_DRAFT_SOURCE_SUFFIX) ==
+              HM_ENGINE_E_INVALID);
+        CHECK(hm_engine_seed_drafts(&e, s.seq_id, tokens, 2, HM_DRAFT_SOURCE_TEMPLATE) ==
+              HM_ENGINE_OK);
+        e.seeds[s.seq_id] = {HM_DRAFT_SOURCE_SUFFIX, {31, 32}};
+        e.last_step_id = 4;
+        b.step_id = 5;
+        before_seed = uint32_t(e.policy_violations);
+        CHECK(step_plan_build(e, b, p) == HM_ENGINE_OK);
+        CHECK(e.policy_violations == before_seed + 1 && e.seeds.empty());
     }
 
     // Learned DSpine2 only: immediate non-deferred drafts, no suffix state.
@@ -7530,6 +7646,27 @@ static void test_wave4_selector_and_reset() {
         std::fclose(e.ledger.file);
         e.ledger.file = nullptr;
         std::free(mem);
+    }
+    // Failed/short ledger writes must not be counted as emitted records.
+    if (FILE *full = std::fopen("/dev/full", "a")) {
+        hm_engine e;
+        e.ledger.file = full;
+        e.ledger.enabled = true;
+        ledger::StepLedger rec;
+        rec.step_id = 7;
+        rec.seq_id = 3;
+        rec.kind = 0;
+        rec.route_observed = true;
+        rec.draft_source = "none";
+        rec.verify_count = rec.verify_row_count = rec.valid_rows = rec.emitted = 1;
+        rec.bonus = 1;
+        rec.timing_measured = true;
+        rec.t_step_ms = 0.1;
+        ledger_emit(e, rec);
+        CHECK(e.ledger.records == 0 && e.ledger.write_errors == 1 && e.ledger.write_failed);
+        CHECK(!e.ledger.enabled && e.ledger.file == nullptr);
+        ledger_emit(e, rec);
+        CHECK(e.ledger.records == 0 && e.ledger.write_errors == 1);
     }
 }
 
