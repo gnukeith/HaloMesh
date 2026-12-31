@@ -3,6 +3,14 @@
 #include "selection.hpp"
 #include "variants.hpp"
 #include <algorithm>
+#if defined(__HIPCC__) && defined(__AMDGCN__)
+#if defined(__AMDGCN_WAVE_SIZE__) && (__AMDGCN_WAVE_SIZE__ != 32)
+#error "index.hip requires wave32"
+#endif
+#if defined(__AMDGCN_WAVEFRONT_SIZE__) && (__AMDGCN_WAVEFRONT_SIZE__ != 32)
+#error "index.hip requires wave32"
+#endif
+#endif
 namespace {
 using namespace hm;
 using Bytes = int __attribute__((ext_vector_type(4)));
@@ -83,14 +91,9 @@ __global__ __attribute__((amdgpu_waves_per_eu(10))) void index_iu8(hm_index p, u
 // A 64-key slice never crosses a physical page (64 or 128 source rows).
 // Keep the expanded signed IU8 fragments in LDS, shared by all query rows.
 // Each pair of waves owns 16 columns and the original two groups of heads.
-template <unsigned Rows, bool Compact, bool Emit, unsigned MinWaves>
-__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(MinWaves)))
-void index_tile(hm_index p, auto... outputs) {
-    // Omit the unused maxima argument on full compact tiles so the error
-    // pointer loads together with the tail of the descriptor.
-    static_assert(sizeof...(outputs) == (Compact && Rows == 16 ? 1 : 2));
-    unsigned *targets[]{outputs...};
-    unsigned *err = targets[sizeof...(outputs) - 1];
+template <unsigned Rows, bool Compact, bool Emit>
+__device__ __forceinline__ void index_tile_legacy(hm_index p, unsigned *targets[],
+                                                  unsigned *err) {
     static_assert(!Compact || !Emit);
     constexpr unsigned chunks = Compact ? 8 : 1, span = 64 / chunks;
     unsigned width = score_width(p.n, Compact);
@@ -220,6 +223,223 @@ void index_tile(hm_index p, auto... outputs) {
             }
         }
     }
+}
+
+// Dense 16-row tiles keep key fragments and their key scales in VGPRs across
+// all rows, prefetch the next active row's query while the current row's WMMAs
+// run, fuse logits and block maxima into the row pass, and fold the 0.25f
+// un-scaling into the stored query scales. The shared partial buffer is
+// two-slot buffered by query slot so one barrier per row covers both the group
+// handoff and the next query slot.
+template <bool Emit>
+__device__ __forceinline__ void index_tile16_v2(hm_index p, unsigned *targets[],
+                                                unsigned *err) {
+    unsigned width = p.n;
+    unsigned t = threadIdx.x, lane = t % 16, half = t / 16 % 2, group = t / 32 % 2;
+    unsigned first = blockIdx.y * 16, start = blockIdx.x * 64, rows = min(16u, p.m - first);
+    unsigned col = t / 64 * 16 + lane;
+    unsigned h = t % 32, j = t / 32, k = t / 4, b = t % 4;
+    unsigned qg = h / 16, qhalf = h % 2, qi = (h % 16) / 2;
+    __shared__ const uint8_t *base[16];
+    __shared__ unsigned lengths[16];
+    __shared__ Bytes key[8][64], query[2][8][32];
+    __shared__ float ks[4][64];
+    __shared__ __align__(16) float qs[2][4][2][2][8];
+    __shared__ __align__(16) float weights[2][2][2][8];
+    __shared__ float partial[2][64];
+    if (t < rows) {
+        unsigned row = first + t, len = p.lengths[row];
+        if (len > p.n && !start) reject(err, HM_INVALID_ARGUMENT);
+        len = min(len, p.n);
+        lengths[t] = start < len ? min(64u, len - start) : 0;
+        const uint8_t *ptr = nullptr;
+        if (lengths[t]) {
+            if (p.keys)
+                ptr = p.keys + size_t(start) * HM_KEY_BYTES;
+            else {
+                PageRow page;
+                if (locate(p.pages, row, start, page))
+                    ptr = p.pages.data + page.key;
+                else {
+                    reject(err, HM_INVALID_ARGUMENT);
+                    lengths[t] = 0;
+                }
+            }
+        }
+        base[t] = ptr;
+    }
+    sync_lds();
+    // Inactive rows skip all query and key reads but still emit their masked
+    // logits and maxima.
+    if (group == 1 && !half) {
+        unsigned pos = start + col;
+        for (unsigned r = 0; r < rows; ++r) {
+            if (base[r] || pos >= width) continue;
+            p.logits[size_t(first + r) * width + pos] = -INFINITY;
+            if constexpr (Emit) {
+                if (!(col % 8)) {
+                    unsigned len = min(p.lengths[first + r], p.n);
+                    targets[0][size_t(first + r) * ((width + 7) / 8) + pos / 8] =
+                        emitted_key(0, pos / 8, len);
+                }
+            }
+        }
+    }
+    unsigned r = 0;
+    while (r < rows && !base[r]) ++r;
+    if (r < rows) {
+        const uint8_t *cached = base[r];
+        unsigned cached_len = min(64u, p.n - start);
+        if (k < cached_len) {
+            auto *v = base[r] + k * HM_KEY_BYTES;
+            key[2 * b][k] = fragment(v + b * 16);
+            key[2 * b + 1][k] = fragment(v + b * 16 + 8);
+            ks[b][k] = scale(v[64 + b]);
+        } else {
+            key[2 * b][k] = key[2 * b + 1][k] = {};
+            ks[b][k] = 0;
+        }
+        auto *q = p.q + ((first + r) * 32 + h) * HM_KEY_BYTES;
+        query[0][j][h] = fragment(q + j * 8);
+        if (j < 4) qs[0][j][qg][qhalf][qi] = scale(q[64 + j]) * 0.25f;
+        if (!j) weights[0][qg][qhalf][qi] = p.weights[(first + r) * 32 + h];
+        sync_lds();
+        Bytes key_reg[8];
+        float ks_reg[4];
+#pragma unroll
+        for (unsigned f = 0; f < 8; ++f) key_reg[f] = key[f][col];
+#pragma unroll
+        for (unsigned kb = 0; kb < 4; ++kb) ks_reg[kb] = ks[kb][col];
+        unsigned slot = 0;
+        for (;;) {
+            unsigned r_next = r + 1;
+            while (r_next < rows && !base[r_next]) ++r_next;
+            uint32_t qr0 = 0, qr1 = 0, qr2 = 0, qr3 = 0, qs_raw = 0;
+            float w_raw = 0;
+            if (r_next < rows) {
+                auto *q_next = p.q + ((first + r_next) * 32 + h) * HM_KEY_BYTES;
+                qr0 = load<uint16_t>(q_next + j * 8);
+                qr1 = load<uint16_t>(q_next + j * 8 + 2);
+                qr2 = load<uint16_t>(q_next + j * 8 + 4);
+                qr3 = load<uint16_t>(q_next + j * 8 + 6);
+                if (j < 4) qs_raw = load<uint8_t>(q_next + 64 + j);
+                if (!j) w_raw = p.weights[(first + r_next) * 32 + h];
+            }
+            unsigned head = group * 16;
+            float sum[8]{};
+#pragma unroll
+            for (unsigned g = 0; g < 4; ++g) {
+                Dot d{};
+#pragma unroll
+                for (unsigned f = 2 * g; f < 2 * g + 2; ++f)
+                    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                        true, query[slot][f][head + lane], true, key_reg[f], d, false);
+                float ksb = ks_reg[g];
+                float4 qlo = load<float4>(&qs[slot][g][group][half][0]);
+                sum[0] += float(d[0]) * qlo.x * ksb;
+                sum[1] += float(d[1]) * qlo.y * ksb;
+                sum[2] += float(d[2]) * qlo.z * ksb;
+                sum[3] += float(d[3]) * qlo.w * ksb;
+                float4 qhi = load<float4>(&qs[slot][g][group][half][4]);
+                sum[4] += float(d[4]) * qhi.x * ksb;
+                sum[5] += float(d[5]) * qhi.y * ksb;
+                sum[6] += float(d[6]) * qhi.z * ksb;
+                sum[7] += float(d[7]) * qhi.w * ksb;
+            }
+            float total = 0;
+            bool invalid = false;
+            float4 wlo = load<float4>(&weights[slot][group][half][0]);
+            invalid |= !isfinite(sum[0]);
+            total += fmaxf(sum[0], 0.f) * wlo.x;
+            invalid |= !isfinite(sum[1]);
+            total += fmaxf(sum[1], 0.f) * wlo.y;
+            invalid |= !isfinite(sum[2]);
+            total += fmaxf(sum[2], 0.f) * wlo.z;
+            invalid |= !isfinite(sum[3]);
+            total += fmaxf(sum[3], 0.f) * wlo.w;
+            float4 whi = load<float4>(&weights[slot][group][half][4]);
+            invalid |= !isfinite(sum[4]);
+            total += fmaxf(sum[4], 0.f) * whi.x;
+            invalid |= !isfinite(sum[5]);
+            total += fmaxf(sum[5], 0.f) * whi.y;
+            invalid |= !isfinite(sum[6]);
+            total += fmaxf(sum[6], 0.f) * whi.z;
+            invalid |= !isfinite(sum[7]);
+            total += fmaxf(sum[7], 0.f) * whi.w;
+            if (invalid && col < lengths[r]) reject(err);
+            total += exchange<16>(total);
+            if (!half && group == 0) partial[slot][col] = total;
+            if (r_next < rows) {
+                Bytes packed;
+                packed[0] = index_bytes(qr0);
+                packed[1] = index_bytes(qr1);
+                packed[2] = index_bytes(qr2);
+                packed[3] = index_bytes(qr3);
+                query[slot ^ 1][j][h] = packed;
+                if (j < 4) qs[slot ^ 1][j][qg][qhalf][qi] = scale(qs_raw) * 0.25f;
+                if (!j) weights[slot ^ 1][qg][qhalf][qi] = w_raw;
+            }
+            sync_lds();
+            if (group == 1 && !half) {
+                unsigned pos = start + col;
+                float out = -INFINITY;
+                if (pos < width && col < lengths[r]) {
+                    out = total + partial[slot][col];
+                    if (!isfinite(out)) reject(err);
+                }
+                if (pos < width) p.logits[size_t(first + r) * width + pos] = out;
+                if constexpr (Emit) {
+                    unsigned high = score_key(out);
+                    high = max(high, exchange<4>(high));
+                    high = max(high, exchange<2>(high));
+                    high = max(high, exchange<1>(high));
+                    if (!(col % 8) && pos < width) {
+                        unsigned len = min(p.lengths[first + r], p.n);
+                        targets[0][size_t(first + r) * ((width + 7) / 8) + pos / 8] =
+                            emitted_key(high, pos / 8, len);
+                    }
+                }
+            }
+            if (r_next >= rows) break;
+            auto *src = base[r_next];
+            unsigned count = min(64u, p.n - start);
+            if (src != cached || count > cached_len) {
+                if (k < count) {
+                    auto *v = src + k * HM_KEY_BYTES;
+                    key[2 * b][k] = fragment(v + b * 16);
+                    key[2 * b + 1][k] = fragment(v + b * 16 + 8);
+                    ks[b][k] = scale(v[64 + b]);
+                } else {
+                    key[2 * b][k] = key[2 * b + 1][k] = {};
+                    ks[b][k] = 0;
+                }
+                cached = src;
+                cached_len = count;
+                sync_lds();
+#pragma unroll
+                for (unsigned f = 0; f < 8; ++f) key_reg[f] = key[f][col];
+#pragma unroll
+                for (unsigned kb = 0; kb < 4; ++kb) ks_reg[kb] = ks[kb][col];
+            }
+            slot ^= 1;
+            r = r_next;
+        }
+    }
+}
+
+template <unsigned Rows, bool Compact, bool Emit, unsigned MinWaves>
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(MinWaves)))
+void index_tile(hm_index p, auto... outputs) {
+    // Omit the unused maxima argument on full compact tiles so the error
+    // pointer loads together with the tail of the descriptor.
+    static_assert(sizeof...(outputs) == (Compact && Rows == 16 ? 1 : 2));
+    unsigned *targets[]{outputs...};
+    unsigned *err = targets[sizeof...(outputs) - 1];
+    static_assert(!Compact || !Emit);
+    if constexpr (Rows == 16 && !Compact)
+        index_tile16_v2<Emit>(p, targets, err);
+    else
+        index_tile_legacy<Rows, Compact, Emit>(p, targets, err);
 }
 
 // Per row: cutoff prefix, remaining rank, 256 bins per tile. Reuse bins
@@ -599,6 +819,227 @@ size_t hm_select_scratch_bytes(unsigned m, unsigned n, int compact) {
     if (!m || m > 65535 || !n || n > HM_CONTEXT_MAX) return 0;
     return size_t(m) * row_words(n, compact) * sizeof(unsigned);
 }
+
+// One CTA per row ranks the top 2048 emitted block peaks, shortlists 513
+// blocks, then ranks their at most 4104 logits. Emitted peaks pin the newest
+// reachable block, so the shortlist always contains it. Invalid peaks or
+// reachable nonfinite logits fall back to a full dense scan for exact
+// diagnostics. All inter-wave state is 44,120 B of static LDS.
+constexpr unsigned shortlist_blocks = HM_TOP_TOKENS + 1;
+constexpr unsigned shortlist_keys = shortlist_blocks * 8;
+constexpr unsigned shortlist_threads = 256;
+constexpr unsigned shortlist_waves = shortlist_threads / 32;
+struct ShortlistShared {
+    unsigned bins[shortlist_waves][256];
+    unsigned sel_key[HM_TOP_BLOCKS];
+    unsigned sel_id[HM_TOP_BLOCKS];
+    unsigned short_blocks[shortlist_blocks];
+    unsigned cand_key[shortlist_keys];
+    unsigned own[256];
+    unsigned totals[shortlist_waves];
+    unsigned state[4];
+    unsigned bad;
+};
+static_assert(sizeof(ShortlistShared) == 44120u, "shortlist LDS layout changed");
+
+template <class KeyAt>
+__device__ __forceinline__ Cutoff shortlist_cutoff(ShortlistShared &sh, unsigned width,
+                                                    unsigned limit, KeyAt key_at) {
+    const unsigned t = threadIdx.x, wave = t >> 5;
+    const unsigned items = (width + shortlist_threads - 1) / shortlist_threads;
+    const unsigned start = wave * items * 32u + (t & 31u);
+    unsigned prefix = 0, rank = width > limit ? limit : 0;
+    for (int sh_i = 24; sh_i >= 0 && rank; sh_i -= 8) {
+        const unsigned shift = static_cast<unsigned>(sh_i);
+        for (unsigned i = t; i < shortlist_waves * 256u; i += shortlist_threads)
+            sh.bins[i >> 8][i & 255u] = 0;
+        sync_lds();
+        for (unsigned j = 0; j < items; ++j) {
+            const unsigned i = start + (j << 5);
+            if (i < width) {
+                const unsigned k = key_at(i);
+                if (matches(k, prefix, shift))
+                    atomicAdd(&sh.bins[wave][(k >> shift) & 255u], 1u);
+            }
+        }
+        sync_lds();
+        unsigned own = 0;
+        for (unsigned w = 0; w < shortlist_waves; ++w) own += sh.bins[w][t];
+        sh.own[t] = own;
+        sync_lds();
+        if (t == 0) {
+            unsigned acc = 0, key = 0, next_rank = 0;
+            bool found = false;
+            for (int bin = 255; bin >= 0; --bin) {
+                const unsigned count = sh.own[bin];
+                if (acc + count >= rank) {
+                    auto next = select_bin(prefix | (static_cast<unsigned>(bin) << shift),
+                                           rank - acc, count);
+                    key = next.key;
+                    next_rank = next.rank;
+                    found = true;
+                    break;
+                }
+                acc += count;
+            }
+            if (!found) key = next_rank = 0;
+            sh.state[0] = key;
+            sh.state[1] = next_rank;
+        }
+        sync_lds();
+        prefix = sh.state[0];
+        rank = sh.state[1];
+    }
+    return {prefix, rank};
+}
+
+template <class KeyAt, class Emit>
+__device__ __forceinline__ unsigned shortlist_scatter(ShortlistShared &sh, unsigned width,
+                                                       Cutoff cutoff, KeyAt key_at, Emit emit,
+                                                       uint8_t *block_mask = nullptr) {
+    const unsigned t = threadIdx.x, wave = t >> 5, lane = t & 31u;
+    const unsigned prefix = cutoff.key, rank = cutoff.rank;
+    const unsigned items = (width + shortlist_threads - 1) / shortlist_threads;
+    const unsigned start = wave * items * 32u + lane;
+    unsigned above = 0, ties = 0;
+    for (unsigned j = 0; j < items; ++j) {
+        const unsigned i = start + (j << 5);
+        const unsigned k = i < width ? key_at(i) : 0u;
+        above += __popc(static_cast<unsigned>(__ballot(k > prefix)));
+        ties += __popc(static_cast<unsigned>(__ballot(k && k == prefix)));
+    }
+    if (lane == 0) sh.totals[wave] = wave_winners(above, ties, rank);
+    sync_lds();
+    unsigned prior = 0, packed_total = 0;
+    for (unsigned w = 0; w < wave; ++w) prior += sh.totals[w];
+    for (unsigned w = 0; w < shortlist_waves; ++w) packed_total += sh.totals[w];
+    const unsigned total = kept_before(packed_total, rank);
+    unsigned dst = kept_before(prior, rank), seen = prior >> 16;
+    const unsigned lower = (1u << lane) - 1u;
+    for (unsigned j = 0; j < items; ++j) {
+        const unsigned i = start + (j << 5);
+        const unsigned k = i < width ? key_at(i) : 0u;
+        const bool tied = k && k == prefix;
+        const unsigned ties_mask = static_cast<unsigned>(__ballot(tied));
+        const bool keep = k > prefix || (tied && seen + __popc(ties_mask & lower) < rank);
+        const unsigned picks = static_cast<unsigned>(__ballot(keep));
+        const unsigned slot = dst + __popc(picks & lower);
+        if (block_mask && i < width) block_mask[i] = static_cast<uint8_t>(keep);
+        if (keep && i < width) emit(slot, i, k);
+        seen += __popc(ties_mask);
+        dst += __popc(picks);
+    }
+    sync_lds();
+    return total;
+}
+
+__global__ __launch_bounds__(shortlist_threads) void index_513_shortlist_kernel(
+    const float *scores, unsigned n, const unsigned *lengths, const unsigned *peaks,
+    int32_t *positions, uint8_t *blocks, unsigned *block_ids, unsigned *err, unsigned m) {
+    const unsigned r = blockIdx.x;
+    if (r >= m) return;
+    __shared__ ShortlistShared sh;
+    const unsigned t = threadIdx.x;
+    const unsigned len = lengths[r], eff = len < n ? len : n;
+    const unsigned width = (n + 7) / 8;
+    const unsigned pin = eff ? (eff - 1) / 8 : UINT32_MAX;
+    const float *row_scores = scores + size_t(r) * n;
+    const unsigned *row_peaks = peaks + size_t(r) * width;
+    int32_t *row_pos = positions + size_t(r) * HM_TOP_TOKENS;
+    uint8_t *row_mask = blocks ? blocks + size_t(r) * width : nullptr;
+    unsigned *row_blocks = block_ids ? block_ids + size_t(r) * HM_TOP_BLOCKS : nullptr;
+    if (t == 0) {
+        sh.bad = 0;
+        if (len > n) reject(err, HM_INVALID_ARGUMENT);
+    }
+    sync_lds();
+
+    auto peak_at = [&](unsigned i) { return row_peaks[i]; };
+    const Cutoff block_cutoff = shortlist_cutoff(sh, width, HM_TOP_BLOCKS, peak_at);
+    const unsigned sel_count = shortlist_scatter(
+        sh, width, block_cutoff, peak_at,
+        [&](unsigned slot, unsigned i, unsigned key) {
+            if (row_blocks) row_blocks[slot] = i;
+            sh.sel_key[slot] = key;
+            sh.sel_id[slot] = i;
+            if (key == UINT32_MAX && i != pin) atomicCAS(&sh.bad, 0u, 1u);
+        },
+        row_mask);
+    if (row_blocks)
+        for (unsigned i = sel_count + t; i < HM_TOP_BLOCKS; i += shortlist_threads)
+            row_blocks[i] = UINT32_MAX;
+    sync_lds();
+
+    bool local_done = false;
+    if (!sh.bad) {
+        auto sel_at = [&](unsigned i) { return sh.sel_key[i]; };
+        const Cutoff short_cutoff = shortlist_cutoff(sh, sel_count, shortlist_blocks, sel_at);
+        const unsigned short_count = shortlist_scatter(
+            sh, sel_count, short_cutoff, sel_at,
+            [&](unsigned slot, unsigned i, unsigned) { sh.short_blocks[slot] = sh.sel_id[i]; });
+        if (eff > 0 && short_count > 0) {
+            if (sh.short_blocks[short_count - 1] == pin) {
+                const unsigned full_blocks = short_count - 1;
+                const unsigned last_span = eff - pin * 8;
+                const unsigned cand_count = full_blocks * 8 + last_span;
+                for (unsigned idx = t; idx < cand_count; idx += shortlist_threads) {
+                    const unsigned slot = idx < full_blocks * 8 ? (idx >> 3) : full_blocks;
+                    const unsigned j = idx - slot * 8;
+                    const unsigned token = sh.short_blocks[slot] * 8 + j;
+                    unsigned k = score_key(row_scores[token]);
+                    if (k == UINT32_MAX) {
+                        atomicCAS(&sh.bad, 0u, 1u);
+                        k = 0;
+                    }
+                    sh.cand_key[idx] = k;
+                }
+                sync_lds();
+                if (!sh.bad) {
+                    auto cand_at = [&](unsigned i) { return sh.cand_key[i]; };
+                    const Cutoff token_cutoff =
+                        shortlist_cutoff(sh, cand_count, HM_TOP_TOKENS, cand_at);
+                    const unsigned picked = shortlist_scatter(
+                        sh, cand_count, token_cutoff, cand_at,
+                        [&](unsigned slot, unsigned i, unsigned) {
+                            const unsigned bslot = i < full_blocks * 8 ? (i >> 3) : full_blocks;
+                            const unsigned j = i - bslot * 8;
+                            row_pos[slot] =
+                                static_cast<int32_t>(sh.short_blocks[bslot] * 8 + j);
+                        });
+                    for (unsigned i = picked + t; i < HM_TOP_TOKENS; i += shortlist_threads)
+                        row_pos[i] = -1;
+                    local_done = true;
+                }
+            }
+        } else {
+            for (unsigned i = t; i < HM_TOP_TOKENS; i += shortlist_threads) row_pos[i] = -1;
+            local_done = true;
+        }
+    }
+    if (local_done) return;
+
+    if (t == 0) reject(err, HM_NONFINITE);
+    sync_lds();
+    auto full_key = [&](unsigned i) {
+        if (i >= eff) return 0u;
+        const unsigned k = score_key(row_scores[i]);
+        if (k != UINT32_MAX) return k;
+        reject(err, HM_NONFINITE);
+        return 0u;
+    };
+    const Cutoff token_cutoff = shortlist_cutoff(sh, n, HM_TOP_TOKENS, full_key);
+    const unsigned picked = shortlist_scatter(
+        sh, n, token_cutoff, full_key,
+        [&](unsigned slot, unsigned i, unsigned) { row_pos[slot] = static_cast<int32_t>(i); });
+    for (unsigned i = picked + t; i < HM_TOP_TOKENS; i += shortlist_threads) row_pos[i] = -1;
+}
+
+hm_status_t launch_shortlist(hm_context c, hm_selection p, const unsigned *maxima) {
+    index_513_shortlist_kernel<<<dim3(p.m), shortlist_threads, 0, stream(c)>>>(
+        p.logits, p.n, p.lengths, maxima, p.positions, p.blocks, p.block_ids, c.device_error, p.m);
+    return launched();
+}
+
 static hm_status_t select_scores(hm_context c, hm_selection p, const unsigned *maxima,
                                  bool combined = true) {
     size_t bytes = hm_select_scratch_bytes(p.m, p.n, p.candidate_ids != nullptr);
@@ -617,12 +1058,23 @@ static hm_status_t select_scores(hm_context c, hm_selection p, const unsigned *m
             overlaps(maxima, size, p.blocks, blocks) ||
             overlaps(maxima, size, p.block_ids, size_t(p.m) * HM_TOP_BLOCKS * sizeof(unsigned)))
             return HM_INVALID_ARGUMENT;
-        // With emitted peaks the two rankings are independent. Always dispatch
-        // non-cooperative kernels so concurrent HIP streams (DualPipe prefill)
-        // can never deadlock the gfx1151 cooperative queue against LDS-heavy
-        // kernels. Streaming select_local<512, 0> wins up to 40K or when rows
-        // already fill the WGPs; tiled select_pass wins for small-batch >= 64K.
-        if (combined && (p.n <= 40960u || 2u * p.m >= HM_TARGET_WGPS)) {
+        // With emitted peaks the two rankings are independent. Use the
+        // single-CTA 513-block shortlist where silicon calibration beats
+        // select_local, covering block_ids-only, mask-only and combined
+        // outputs in one launch without scratch. Always dispatch non-cooperative
+        // kernels so concurrent HIP streams (DualPipe prefill) can never
+        // deadlock the gfx1151 cooperative queue against LDS-heavy kernels.
+        // Streaming select_local<512, 0> wins up to 40K or when rows fill
+        // enough WGPs to avoid single-WGP bottlenecks: >=40% WGPs (M>=4)
+        // through 65K+512, >=60% WGPs (M>=6) through 131K+512, and >=100% WGPs
+        // (M>=10) at any context length.
+        if (combined && (p.block_ids || p.blocks) && shortlist_selection(p.m, p.n))
+            return launch_shortlist(c, p, maxima);
+        if (combined &&
+            (p.n <= 40960u ||
+             (p.n <= 65536u + HM_TOP_TOKENS && 5u * p.m >= HM_TARGET_WGPS) ||
+             (p.n <= 131072u + HM_TOP_TOKENS && 10u * p.m >= 3u * HM_TARGET_WGPS) ||
+             2u * p.m >= HM_TARGET_WGPS)) {
             Selection s{p, p.n, 0, 0, HM_TOP_TOKENS, maxima};
             dim3 rows(2, p.m);
             if (p.n <= 4096)

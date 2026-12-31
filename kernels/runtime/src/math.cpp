@@ -188,6 +188,29 @@ void engram_hash_row(int layer_idx, const int64_t tokens[4], uint32_t rows_out[2
     }
 }
 
+void engram_hash_cols(int layer_idx, const int64_t tokens[4], const uint32_t cols[8],
+                      uint32_t rows_out[8], int64_t pad_id) {
+    int64_t tok[4];
+    bool blocked = false;
+    for (int s = 0; s < 4; ++s) {
+        blocked = blocked || tokens[s] == HM_ENGRAM_DEAD;
+        tok[s] = blocked ? pad_id : tokens[s];
+    }
+    uint64_t primes[8], offsets[8];
+    for (int j = 0; j < 8; ++j) {
+        primes[j] = hm_engram_bucket_prime(uint32_t(layer_idx), cols[j]);
+        offsets[j] = hm_engram_bucket_offset(uint32_t(layer_idx), cols[j]);
+    }
+    uint64_t rolling = uint64_t(tok[0]) * kMultipliers[layer_idx][0];
+    for (int i = 1; i < 4; ++i) {
+        rolling ^= uint64_t(tok[i]) * kMultipliers[layer_idx][i];
+        for (int j = 0; j < 8; ++j) {
+            if (cols[j]/8u == uint32_t(i-1))
+                rows_out[j] = uint32_t(offsets[j] + rolling % primes[j]);
+        }
+    }
+}
+
 uint64_t Rng::next() {
     uint64_t z = (state += 0x9e3779b97f4a7c15ULL);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;

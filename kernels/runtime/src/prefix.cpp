@@ -259,7 +259,8 @@ hm_engine_status_t purge_prefixes(Engine &e, uint64_t scope, ScopeOp op, bool la
     }
     if (e.spec_q_slab_mask != live_spec_q_mask) precondition_violated = true;
     const bool worker_idle =
-        e.worker.state.load(std::memory_order_acquire) == Engine::PrefillWorker::Idle;
+        e.worker.state.load(std::memory_order_acquire) == Engine::PrefillWorker::Idle &&
+        pipe_queue_idle(e);
     const bool cp_idle = !e.cp_capture();
     const bool can_touch_gpu = worker_idle && cp_idle;
     if (!can_touch_gpu) {
@@ -598,6 +599,7 @@ hm_engine_status_t purge_prefixes(Engine &e, uint64_t scope, ScopeOp op, bool la
         e.host_job_routes || e.attention_batches || e.arg_host_buf ||
         e.prefetch.has_dma_buffers() ||
         e.p_raw_buf.capacity() || e.p_raw_batch_buf.capacity() || e.gather_stage_buf.capacity() ||
+        e.dist_idx_buf.capacity() || (e.lane_b && e.lane_b->dist_idx_buf.capacity()) ||
         e.dspine2_pkt_local.capacity() || e.dspine2_merged_ids.capacity() ||
         e.dspine2_merged_vals.capacity() || e.dspine2_step_ids.capacity() ||
         e.dspine2_step_scores.capacity()) {

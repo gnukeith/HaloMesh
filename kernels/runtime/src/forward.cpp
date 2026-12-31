@@ -1,4 +1,5 @@
 #include "runtime_internal.hpp"
+#include "dist_index.hpp"
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
@@ -297,16 +298,16 @@ hm_engine_status_t EngramPrefetch::start(Engine &e, Gather gather, std::span<uin
                 auto publish = [](unsigned n, void *ptr) {
                     auto &p = *static_cast<Progress *>(ptr);
                     if (__atomic_load_n(p.cancel_flag, __ATOMIC_ACQUIRE) != 0) return 1;
-                    // Do not expose the last chunk until the transport reports success.
-                    if (n < p.total) {
-                        int cur = p.ready.load(std::memory_order_acquire);
-                        while (cur >= 0) {
-                            if (p.ready.compare_exchange_weak(cur, int(n),
-                                                              std::memory_order_acq_rel,
-                                                              std::memory_order_acquire)) {
-                                p.ready.notify_all();
-                                break;
-                            }
+                    // Publish every chunk, including the last, as soon as its reads
+                    // complete; Tier-1 insertion runs afterwards and never changes
+                    // the payload bytes.
+                    int cur = p.ready.load(std::memory_order_acquire);
+                    while (cur >= 0) {
+                        if (p.ready.compare_exchange_weak(cur, int(n),
+                                                          std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+                            p.ready.notify_all();
+                            break;
                         }
                     }
                     return 0;
@@ -593,20 +594,13 @@ static hm_engine_status_t project_compressor(Engine &e, const ModelWeights::Laye
     return st == HM_ENGINE_OK ? project(l.comp_wgate,e.comp_gate_f32,e.tmp_f32) : st;
 }
 
-static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base, unsigned row,
-        unsigned count, unsigned n, const AttentionBatch *batch, unsigned slot = 0) {
-    const bool compact = layer > kCandidateLayer, candidates = layer == kCandidateLayer;
-    const unsigned cr = compress_ratio(layer), stride = index_stride(n,cr);
-    if (n <= kIndexTopK) {
-        ops::fill_identity_topk(e.row_pos_dev+base+row,cr,count,e.topk_pos+(base+row)*kIndexTopK,
-                                candidates ? e.cand_ids+(base+row)*kCandidateBlocks : nullptr);
-        return HM_ENGINE_OK;
-    }
-    const unsigned cap = index_chunk_rows(n,compact,cr);
-    if (!cap) return HM_ENGINE_E_CAPACITY;
-    auto ctx = ctx_of(e);
+static hm_engine_status_t index_queries_chunk(Engine &e, hm_context ctx, unsigned layer,
+        unsigned base, unsigned row_first, unsigned count, unsigned n,
+        unsigned stride, bool compact, bool candidates, unsigned cap,
+        const AttentionBatch *batch, unsigned slot) {
+    if (!count) return HM_ENGINE_OK;
     for (unsigned off = 0; off < count; off += cap) {
-        const unsigned m = std::min(cap,count-off), first = row+off;
+        const unsigned m = std::min(cap,count-off), first = row_first+off;
         if (batch) ops::multi_tables(e,batch,first,m,stride,false);
         else ops::table_fill_rows(e.seq_page_table_tmp,e.page_table_dev+slot*kPageTableStride,
                                   m,stride,stride);
@@ -643,6 +637,182 @@ static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base
         }
     }
     return HM_ENGINE_OK;
+}
+
+static hm_engine_status_t index_queries_dist(Engine &e, unsigned layer, unsigned base,
+        unsigned row, unsigned count, unsigned n, unsigned cr, unsigned stride,
+        bool candidates, unsigned cap, const AttentionBatch *batch, unsigned slot) {
+    auto &root = e.owner ? *e.owner : e;
+    const auto &plan = root.plan;
+    if (!e.gather_buf || e.dist_idx_buf.size() < dist_idx::kHostScratchWords)
+        return HM_ENGINE_E_CAPACITY;
+    if (root.cfg.world_size != dist_idx::kWorldSize || root.cfg.rank >= dist_idx::kWorldSize ||
+        (cr != 1u && cr != 2u) || size_t(base) + row + count > plan.rows.size())
+        return HM_ENGINE_E_PROTOCOL;
+    auto stream = static_cast<hipStream_t>(e.stream);
+    std::array<uint32_t, kMaxRows> lengths{};
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t pos = plan.rows[base + row + i].abs_pos;
+        if (pos >= HM_CONTEXT_MAX) return HM_ENGINE_E_PROTOCOL;
+        const uint32_t len = (pos + 1u) / cr;
+        if (len > n || len > HM_CONTEXT_MAX / cr) return HM_ENGINE_E_PROTOCOL;
+        lengths[i] = len;
+    }
+    // Every rank validates reachable local page mappings for ALL rows, including non-owned rows.
+    uint32_t local_status = 0;
+    std::array<uint32_t, kMaxSeqSlots> max_len{};
+    std::array<bool, kMaxSeqSlots> touched{};
+    if (batch) {
+        for (unsigned bi = 0; bi < batch->size; ++bi) {
+            const auto &a = batch->entries[bi];
+            const uint32_t lo = std::max<uint32_t>(a.row, row);
+            const uint32_t hi = std::min<uint32_t>(a.row + a.count, row + count);
+            if (lo >= hi) continue;
+            if (a.slot >= uint32_t(kMaxSeqSlots) || !e.slot_seq[a.slot])
+                return HM_ENGINE_E_PROTOCOL;
+            touched[a.slot] = true;
+            max_len[a.slot] = std::max(max_len[a.slot], lengths[hi - 1u - row]);
+        }
+    } else {
+        if (slot >= uint32_t(kMaxSeqSlots) || !e.slot_seq[slot]) return HM_ENGINE_E_PROTOCOL;
+        touched[slot] = true;
+        max_len[slot] = lengths[count - 1u];
+    }
+    for (unsigned s = 0; s < uint32_t(kMaxSeqSlots); ++s) {
+        if (!touched[s]) continue;
+        const auto &pages = e.slot_seq[s]->pages;
+        if (!dist_idx::pages_valid_for_row(pages.data(), pages.size(), e.kv_page_slot_count,
+                                           max_len[s], cr))
+            local_status |= dist_idx::kStatusBadPage;
+    }
+    const uint32_t me = root.cfg.rank;
+    const uint32_t own_lo = dist_idx::boundary(count, me);
+    const uint32_t own_hi = dist_idx::boundary(count, me + 1u);
+    const uint32_t page_status = local_status;
+    auto ctx = ctx_of(e);
+    if (!page_status) {
+        auto st = index_queries_chunk(e, ctx, layer, base, row + own_lo, own_hi - own_lo,
+                                      n, stride, false, candidates, cap, batch, slot);
+        if (st != HM_ENGINE_OK) {
+            root.fabric_fatal.store(true, std::memory_order_release);
+            return st;
+        }
+    }
+    const uint32_t n_chunks = dist_idx::chunk_count(count, candidates, kGatherBytes);
+    if (!n_chunks) return HM_ENGINE_E_CAPACITY;
+    // Sticky device_error (never cleared here) is read on the first chunk's
+    // device-to-host fence so the local scoring launch needs no extra sync.
+    uint32_t raw_err = 0;
+    bool raw_pending = false;
+    if (e.device_error) {
+        if (hipMemcpyAsync(&raw_err, e.device_error, sizeof(raw_err), hipMemcpyDeviceToHost,
+                           stream) != hipSuccess) {
+            root.fabric_fatal.store(true, std::memory_order_release);
+            return HM_ENGINE_E_HIP;
+        }
+        raw_pending = true;
+    }
+    bool fatal_gpu_err = false;
+    for (uint32_t c = 0; c < n_chunks; ++c) {
+        dist_idx::ChunkPlan cp{};
+        if (!dist_idx::build_chunk_plan(count, candidates, c, kGatherBytes, cp))
+            return HM_ENGINE_E_PROTOCOL;
+        const uint32_t my_rows = cp.row_count[me];
+        const bool fetch_rows = !local_status && my_rows;
+        uint32_t *tok_src = nullptr, *blk_src = nullptr;
+        if (fetch_rows) {
+            tok_src = e.dist_idx_buf.data();
+            const size_t src_off = size_t(base) + row + cp.row_lo[me];
+            if (hipMemcpyAsync(tok_src, e.topk_pos + src_off * kIndexTopK,
+                               size_t(my_rows) * kIndexTopK * sizeof(uint32_t),
+                               hipMemcpyDeviceToHost, stream) != hipSuccess) {
+                root.fabric_fatal.store(true, std::memory_order_release);
+                return HM_ENGINE_E_HIP;
+            }
+            if (candidates) {
+                blk_src = tok_src + size_t(my_rows) * kIndexTopK;
+                if (hipMemcpyAsync(blk_src, e.cand_ids + src_off * kCandidateBlocks,
+                                   size_t(my_rows) * kCandidateBlocks * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream) != hipSuccess) {
+                    root.fabric_fatal.store(true, std::memory_order_release);
+                    return HM_ENGINE_E_HIP;
+                }
+            }
+        }
+        if (raw_pending || fetch_rows) {
+            if (hipStreamSynchronize(stream) != hipSuccess) {
+                root.fabric_fatal.store(true, std::memory_order_release);
+                return HM_ENGINE_E_HIP;
+            }
+            if (raw_pending) {
+                local_status |= dist_idx::map_device_error(raw_err, fatal_gpu_err);
+                raw_pending = false;
+                if (local_status) tok_src = blk_src = nullptr;
+            }
+        }
+        auto *local_frame = reinterpret_cast<uint32_t *>(e.gather_buf + cp.byte_offsets[me]);
+        if (!dist_idx::pack_frame(candidates, local_status, my_rows, tok_src, blk_src,
+                                  local_frame, cp.byte_lengths[me] / sizeof(uint32_t)))
+            return HM_ENGINE_E_PROTOCOL;
+        auto st = allgather_index_chunk(e, cp.byte_offsets, cp.byte_lengths, e.gather_buf);
+        if (st != HM_ENGINE_OK) return st;
+        dist_idx::PeerOut peers[2]{};
+        for (unsigned p = 0; p < 2u; ++p) {
+            uint32_t *slot_ptr = e.dist_idx_buf.data() + size_t(p) * dist_idx::kPeerSlotWords;
+            peers[p].tokens = slot_ptr;
+            peers[p].blocks = candidates ? slot_ptr + size_t(dist_idx::per_rank_cap(true)) * kIndexTopK
+                                         : nullptr;
+        }
+        const uint32_t gstat = dist_idx::validate_chunk_frames(
+            candidates, me, lengths.data(), cp, e.gather_buf, kGatherBytes, peers);
+        if (gstat) {
+            std::fprintf(stderr,
+                         "halomesh_runtime: dist_index failed layer=%u chunk=%u/%u status=0x%x "
+                         "local=0x%x raw_err=%u\n",
+                         layer, c, n_chunks, gstat, local_status, raw_err);
+            if (fatal_gpu_err || (gstat & dist_idx::kStatusProtocol))
+                root.fabric_fatal.store(true, std::memory_order_release);
+            return HM_ENGINE_E_HIP;
+        }
+        for (unsigned p = 0; p < 2u; ++p) {
+            if (!peers[p].row_count) continue;
+            const size_t dst_off = size_t(base) + row + peers[p].row_lo;
+            if (hipMemcpyAsync(e.topk_pos + dst_off * kIndexTopK, peers[p].tokens,
+                               size_t(peers[p].row_count) * kIndexTopK * sizeof(uint32_t),
+                               hipMemcpyHostToDevice, stream) != hipSuccess ||
+                (candidates &&
+                 hipMemcpyAsync(e.cand_ids + dst_off * kCandidateBlocks, peers[p].blocks,
+                                size_t(peers[p].row_count) * kCandidateBlocks * sizeof(uint32_t),
+                                hipMemcpyHostToDevice, stream) != hipSuccess)) {
+                root.fabric_fatal.store(true, std::memory_order_release);
+                return HM_ENGINE_E_HIP;
+            }
+        }
+    }
+    return HM_ENGINE_OK;
+}
+
+static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base, unsigned row,
+        unsigned count, unsigned n, const AttentionBatch *batch, unsigned slot = 0,
+        bool in_graph = false, bool is_prefill = false) {
+    const bool compact = layer > kCandidateLayer, candidates = layer == kCandidateLayer;
+    const unsigned cr = compress_ratio(layer), stride = index_stride(n,cr);
+    if (n <= kIndexTopK) {
+        ops::fill_identity_topk(e.row_pos_dev+base+row,cr,count,e.topk_pos+(base+row)*kIndexTopK,
+                                candidates ? e.cand_ids+(base+row)*kCandidateBlocks : nullptr);
+        return HM_ENGINE_OK;
+    }
+    if (!count) return HM_ENGINE_OK;
+    const unsigned cap = index_chunk_rows(n,compact,cr);
+    if (!cap) return HM_ENGINE_E_CAPACITY;
+    const auto &root = e.owner ? *e.owner : e;
+    if (dist_idx::eligible(e.dist_index, root.cfg.world_size, root.cfg.rank,
+                           count, n, compact, in_graph || root.cp_capture(), is_prefill)) {
+        return index_queries_dist(e, layer, base, row, count, n, cr, stride,
+                                  candidates, cap, batch, slot);
+    }
+    return index_queries_chunk(e, ctx_of(e), layer, base, row, count, n, stride,
+                               compact, candidates, cap, batch, slot);
 }
 
 // Finish every source page before scoring the layer. A query indexes only its
@@ -773,6 +943,15 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
                         L.wq_a.dtype == DType::BF16 && L.wkv.dtype == DType::BF16 &&
                         L.wq_a.is_zip3 == L.wkv.is_zip3;
     hm_engine_status_t st = HM_ENGINE_OK;
+    // Lane A may publish its shared cache writes as soon as they are complete,
+    // before its attention kernels run, so lane B can start its own cache,
+    // index and attention work while A's attention executes.
+    bool cache_published = false;
+    auto publish_cache = [&]() -> hm_engine_status_t {
+        if (!e.pipe || e.owner || !e.last_span || cache_published) return HM_ENGINE_OK;
+        cache_published = true;
+        return cache_boundary(e,layer);
+    };
     if (paired && e.tier1_fusions) {
         if (L.wq_a.rows != kQLora || L.wkv.rows != kKVDim ||
             L.wq_a.cols != kHidden || L.wkv.cols != kHidden) return HM_ENGINE_E_LOAD;
@@ -905,7 +1084,11 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
             if (st != HM_ENGINE_OK) return st;
         }
         if (idx_src) {
-            st = index_queries(e,layer,base,0,rows,batch.max_groups,desc);
+            const auto &plan = (e.owner ? e.owner : &e)->plan;
+            const bool any_prefill = std::any_of(runs.begin(), runs.end(), [&](const Run &r) {
+                return plan.slots[r.slot_index].kind == 1;
+            });
+            st = index_queries(e,layer,base,0,rows,batch.max_groups,desc,0,graph,any_prefill);
             if (st != HM_ENGINE_OK) return st;
             if (int stage = ext_draft_pick_stage(e.weights(), layer); stage >= 0)
                 ops::multi_picks(e,desc,unsigned(stage),base);
@@ -1054,7 +1237,9 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
             continue;
         }
         if (idx_src) {
-            st = index_queries(e,layer,base,r0,cnt,(p0+cnt)/cr,nullptr,slot);
+            const auto &plan = (e.owner ? e.owner : &e)->plan;
+            const bool is_prefill = plan.slots[run.slot_index].kind == 1;
+            st = index_queries(e,layer,base,r0,cnt,(p0+cnt)/cr,nullptr,slot,graph,is_prefill);
             if (st != HM_ENGINE_OK) return st;
         }
         if (int stage_i = ext_draft_pick_stage(e.weights(), layer); stage_i >= 0) {
@@ -1102,6 +1287,8 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
                 ops::shared_kv_indices(e.attn_idx_batch, e.row_pos_dev + base + r0, cnt, stride,
                                        w_start, win_span, uint32_t(cr), picks, map);
             }
+            st = publish_cache();
+            if (st != HM_ENGINE_OK) return st;
             hm_attention pa{};
             pa.q = reinterpret_cast<const hm_bf16 *>(e.q_buf + size_t(r0) * local_heads * kHeadDim);
             pa.kv = reinterpret_cast<const hm_bf16 *>(bank);
@@ -1132,21 +1319,24 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
                 pa.positions = e.row_pos_dev+base+r0+off;
             }
         } else if (cnt > 1) {
+            st = publish_cache();
+            if (st != HM_ENGINE_OK) return st;
             // With a short query at long context, cache only selected rows.
             // Per-batch window spans are bounded by rows+127, even for a tail.
             const bool selected = stable && cnt*(kWindow+kIndexTopK) <= kSoloKvWidth;
+            const bool direct = e.mla_direct_feed && local_heads >= 16;
             unsigned used = 0;
             for (uint32_t off = 0; off < cnt;) {
                 const LongKvBatch batch(p0 + off, cnt - off, uint32_t(cr));
                 if (selected && batch.slots() > kSoloKvWidth-used) return HM_ENGINE_E_CAPACITY;
                 auto *kv_batch = selected ? bank+size_t(used)*kHeadDim : e.tmp_bf16;
                 auto *indices = selected ? map+off*(kWindow+kIndexTopK) : e.attn_idx_batch;
+                auto *table = e.page_table_dev + size_t(slot) * kPageTableStride;
                 ops::attention_kv_build_batch(
                     e.window_tmp + size_t(batch.window_start - w_start) * kWindowBytes, batch,
-                    e.kv_pages, e.page_table_dev + size_t(slot) * kPageTableStride,
-                    e.kv_page_slot_count, src_kind,
+                    e.kv_pages, table, e.kv_page_slot_count, src_kind,
                     reinterpret_cast<const int32_t *>(e.topk_pos + size_t(base + r0 + off) * kIndexTopK),
-                    kv_batch, indices,selected && reuse);
+                    kv_batch, indices, selected && reuse, direct);
                 used += batch.slots();
                 hm_attention pa{};
                 pa.q = reinterpret_cast<const hm_bf16 *>(
@@ -1163,6 +1353,9 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
                 pa.n = batch.slots();
                 pa.layer = layer;
                 pa.tree_start = 0;
+                if (direct)
+                    pa.pages = hm_kv_pages{e.kv_pages, table, uint32_t(kPageTableStride),
+                                           e.kv_page_slot_count, src_kind};
                 if (hm_sparse_mla(ctx, pa) != HM_OK) return HM_ENGINE_E_HIP;
                 off += batch.rows;
             }
@@ -1314,8 +1507,12 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
                 gp.k = kHidden;
                 gp.hidden = kMoeInter / 3;
                 gp.experts = experts;
-                auto rc = L.experts_u2_dev ? hm_moe_grouped_prefill_u2(ctx,{gp,L.experts_u2_dev}) :
-                                            hm_moe_grouped_prefill(ctx,gp);
+                const int panel = int(e.moe_panel);
+                auto rc = L.experts_u2_dev
+                    ? (panel ? hm_moe_grouped_prefill_u2_panel(ctx,{gp,L.experts_u2_dev},panel)
+                             : hm_moe_grouped_prefill_u2(ctx,{gp,L.experts_u2_dev}))
+                    : (panel ? hm_moe_grouped_prefill_panel(ctx,gp,panel)
+                             : hm_moe_grouped_prefill(ctx,gp));
                 if (rc != HM_OK) return HM_ENGINE_E_HIP;
             }
         } else {
@@ -2431,18 +2628,23 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         EngCols ec[2];
         if (!engram_local_cols(e, 0, ec[0]) || !engram_local_cols(e, 1, ec[1]))
             return HM_ENGINE_E_LOAD;
+        uint32_t local_cols[2][8];
+        uint64_t local_off[2][8];
+        for (int li = 0; li < 2; ++li)
+            for (int j = 0; j < 8; ++j) {
+                local_cols[li][j] = uint32_t(ec[li].col[j]);
+                local_off[li][j] = hm_engram_bucket_offset(uint32_t(li), local_cols[li][j]);
+            }
         int64_t pad_comp = int64_t(e.engram_token_map[kPadId]);
         for (uint32_t r = 0; r < rows; ++r) {
             SeqState *s = e.slot_seq[row_seqslot[r]];
             int64_t comp = engram_comp_id(tok[r], valid[r] != 0, e.engram_token_map);
             int64_t tokens[4] = {comp, s->eng_hist[0], s->eng_hist[1], s->eng_hist[2]};
             for (int li = 0; li < 2; ++li) {
-                uint32_t hr[24];
-                engram_hash_row(li, tokens, hr, pad_comp);
+                uint32_t hr[8];
+                engram_hash_cols(li, tokens, local_cols[li], hr, pad_comp);
                 for (int j = 0; j < 8; ++j) {
-                    int col = ec[li].col[j];
-                    uint64_t off = hm_engram_bucket_offset(uint32_t(li), uint32_t(col));
-                    uint64_t rem = hr[col] - off;
+                    uint64_t rem = hr[j] - local_off[li][j];
                     eng_prefetch.ids[li][size_t(r) * 8 + j] = ec[li].start[j] + rem;
                 }
             }

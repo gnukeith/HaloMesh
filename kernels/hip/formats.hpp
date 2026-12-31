@@ -195,6 +195,43 @@ HM_INLINE float fp8(unsigned u) {
     return real(mag | (u & 128) << 24);
 }
 
+// Opt-in direct-feed index tag: (page << 9) | row-in-page. HM_PAGE_ROWS is
+// 320, so nine row bits cover every latent slot in a page and the remaining
+// twenty bits hold page numbers below 2^21.
+enum : int32_t { HM_DIRECT_GROUP = 0x40000000, HM_DIRECT_ROW_MASK = 511 };
+HM_INLINE int32_t direct_latent_index(unsigned page, unsigned rp) {
+    return int32_t(HM_DIRECT_GROUP) | int32_t((page << 9) | rp);
+}
+HM_INLINE bool valid_latent_scale(unsigned code) { return code > 0 && code < 127; }
+
+// Exact FP4 x E4M3 -> BF16 conversion of one 16-channel scale group, the
+// same values unpack_latent_row and latent_value produce. `c` is a multiple
+// of 16. Invalid scales fill 0x7fc0 and return false so the caller rejects.
+struct LatentFragment {
+    uint16_t v[16];
+};
+HM_INLINE bool decode_latent_fragment(const uint8_t *row, unsigned c, LatentFragment &out) {
+    unsigned code = row[256u + (c >> 4)];
+    if (!valid_latent_scale(code)) {
+#ifdef __HIPCC__
+#pragma unroll
+#endif
+        for (unsigned i = 0; i < 16; ++i) out.v[i] = 0x7fc0;
+        return false;
+    }
+    float s = fp8(code);
+    const uint8_t *src = row + (c >> 1);
+#ifdef __HIPCC__
+#pragma unroll
+#endif
+    for (unsigned i = 0; i < 8; ++i) {
+        uint8_t byte = src[i];
+        out.v[2 * i] = bf16(fp4(byte & 15u) * s);
+        out.v[2 * i + 1] = bf16(fp4(byte >> 4) * s);
+    }
+    return true;
+}
+
 // E4M3 normals need an exponent bias adjustment. Subnormals fit the
 // high-byte lookup exactly. The caller rejects both NaN encodings.
 HM_INLINE unsigned fp8_pair(unsigned code) {

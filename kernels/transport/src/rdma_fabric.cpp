@@ -3616,6 +3616,40 @@ uint32_t hm_rdma_engine_peek_slot(const hm_rdma_engine_t *engine) {
     return static_cast<uint32_t>(engine->next_seq % engine->cfg.slots);
 }
 
+uint64_t hm_rdma_engine_next_seq(const hm_rdma_engine_t *engine) {
+    return engine == nullptr ? UINT64_MAX : engine->next_seq;
+}
+
+hm_transport_status_t hm_rdma_engine_slot_layout(
+    const hm_rdma_engine_t *engine, uint64_t seq, uint32_t payload_bytes, uint32_t mode,
+    void **tx, void **result_storage, uint32_t *input_bytes, uint32_t *output_bytes) {
+    if (engine == nullptr || tx == nullptr || result_storage == nullptr ||
+        input_bytes == nullptr || output_bytes == nullptr) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    if (engine->cfg.slots == 0 || payload_bytes == 0 ||
+        payload_bytes > engine->cfg.max_payload_bytes || (payload_bytes % 4) != 0 ||
+        (!is_one_round(mode) && !is_two_round(mode))) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    const uint64_t wire_bytes = bf16_input(mode) ? payload_bytes / 2 : payload_bytes;
+    if (mode == HM_RDMA_MODE_PREFILL_BF16_RS_AG && wire_bytes <= 128) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    if (engine->tx_pool == nullptr || engine->out_pool == nullptr) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    const uint32_t slot = static_cast<uint32_t>(seq % engine->cfg.slots);
+    const uint64_t out_bytes = bf16_output(mode) ? payload_bytes / 2 : payload_bytes;
+    *tx = static_cast<uint8_t *>(engine->tx_pool) +
+          static_cast<uint64_t>(slot) * engine->slot_stride;
+    *result_storage = static_cast<uint8_t *>(engine->out_pool) +
+                      static_cast<uint64_t>(slot) * engine->slot_stride;
+    *input_bytes = static_cast<uint32_t>(wire_bytes);
+    *output_bytes = static_cast<uint32_t>(out_bytes);
+    return HM_TRANSPORT_OK;
+}
+
 hm_transport_status_t hm_rdma_engine_acquire(
     hm_rdma_engine_t *engine, uint32_t payload_bytes, hm_rdma_collective_t *out_collective) {
     if (engine == nullptr || out_collective == nullptr) {

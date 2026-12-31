@@ -128,6 +128,64 @@ HM_GROUPED bool valid_span(unsigned e, unsigned begin, unsigned end, unsigned m,
            (e + 1 != experts || end == 6 * m);
 }
 
+// A36 opt-in tile-reuse geometry: one descriptor per <=128 same-expert jobs.
+// "rows" is the rounded tile height in {16, 32, 64, 128} unless a helper says "live".
+#ifdef __HIPCC__
+#define HM_A36_GEOM __host__ __device__ constexpr
+#else
+#define HM_A36_GEOM constexpr
+#endif
+HM_A36_GEOM unsigned a36_round_rows(unsigned live) {
+    return live <= 16 ? 16 : live <= 32 ? 32 : live <= 64 ? 64 : 128;
+}
+HM_A36_GEOM unsigned a36_bn(unsigned rows) { return rows <= 32 ? 128 : 64; }
+HM_A36_GEOM unsigned a36_depth(unsigned rows, unsigned projections) {
+    return rows != 64 && projections == 2 ? 1 : 2;
+}
+HM_A36_GEOM unsigned a36_wave_cols(unsigned rows) { return rows == 16 ? 16 : 32; }
+HM_A36_GEOM unsigned a36_passes(unsigned rows) { return rows == 128 ? 2 : 1; }
+HM_A36_GEOM unsigned a36_units(unsigned rows) { return rows <= 32 ? 1 : 2; }
+HM_A36_GEOM unsigned a36_lds_bytes(unsigned rows, unsigned projections) {
+    return a36_depth(rows, projections) * 68 * (rows + projections * a36_bn(rows)) +
+           (rows == 16 && projections == 2 ? 512u : 0u);
+}
+// Compact weight scales stagger K slots by XOR instead of padding rows.
+HM_A36_GEOM unsigned a36_scale_row(unsigned c, unsigned slot, unsigned depth) {
+    return depth == 2 ? (c ^ (16u * slot)) : c;
+}
+HM_A36_GEOM size_t a36_scale_index(bool eight_bit, unsigned col, unsigned block, unsigned blocks) {
+    return eight_bit ? size_t(col / 32) * blocks + block : size_t(col) * blocks + block;
+}
+HM_A36_GEOM size_t a36_data_index(bool eight_bit, unsigned col, unsigned block, unsigned blocks,
+                                  unsigned half) {
+    size_t i = size_t(col) * blocks + block;
+    return eight_bit ? 2 * i + half : i;
+}
+#undef HM_A36_GEOM
+
+HM_GROUPED unsigned a36_descriptors(unsigned jobs) { return (jobs + 127) / 128; }
+HM_GROUPED unsigned a36_expert_units(unsigned jobs) {
+    unsigned rem = jobs % 128;
+    return 2 * (jobs / 128) + (rem ? (rem <= 32 ? 1u : 2u) : 0u);
+}
+HM_GROUPED unsigned a36_expert_tiles(unsigned expert, unsigned begin, unsigned end,
+                                     ExpertTile *tiles) {
+    unsigned count = 0;
+    for (unsigned pos = begin; pos < end; pos += 128)
+        tiles[count++] = expert_tile(expert, pos, end, 128);
+    return count;
+}
+HM_GROUPED unsigned a36_expert_ends(unsigned expert, unsigned begin, unsigned end, unsigned units,
+                                    unsigned *ends) {
+    unsigned count = 0;
+    for (unsigned pos = begin; pos < end; pos += 128) {
+        ExpertTile tile = expert_tile(expert, pos, end, 128);
+        units += a36_units(a36_round_rows(tile.rows));
+        ends[count++] = units;
+    }
+    return count;
+}
+
 // The routed output replaces the quantized input after the first projection.
 struct GroupedScratch {
     hm_bf16 *out, *mid;

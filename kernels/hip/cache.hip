@@ -92,7 +92,10 @@ hm_status_t run(hm_context c, const hm_bf16 *x, const hm_bf16 *key, hm_bf16 *y, 
 
 hm_status_t hm::launch_attention_prefill(hm_context c, hm_attention p) {
     dim3 grid((p.heads + 31) / 32, p.m);
-    attention_prefill<<<grid, 512, 0, stream(c)>>>(p, c.device_error);
+    if (attention_direct(p))
+        attention_prefill<true><<<grid, 512, 0, stream(c)>>>(p, c.device_error);
+    else
+        attention_prefill<false><<<grid, 512, 0, stream(c)>>>(p, c.device_error);
     return launched();
 }
 

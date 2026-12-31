@@ -192,6 +192,10 @@ typedef struct {
 } hm_moe_grouped;
 size_t hm_moe_grouped_scratch_bytes(uint32_t m, uint32_t k, uint32_t hidden, uint32_t experts);
 hm_status_t hm_moe_grouped_prefill(hm_context, hm_moe_grouped);
+// Opt-in lossless grouped MoE schedule/panel layout: 0 = padded (legacy default),
+// 1 = compact_bk128, 2 = compact_bk64, 3 = a36 tile-reuse (128-job descriptors).
+// All layouts share identical global weight bytes and arithmetic order.
+hm_status_t hm_moe_grouped_prefill_panel(hm_context, hm_moe_grouped, int panel);
 
 // HMU2 keeps the original MXFP4 bytes and losslessly packs their UE8M0
 // scales. Each device matrix has one code per 32 weights. With no exceptions
@@ -230,6 +234,7 @@ hm_status_t hm_moe_persistent_fast_route_u2(hm_context, const float *logits, con
                                             uint32_t cooperative_blocks, int round_bf16);
 hm_status_t hm_moe_decode_dedup_u2(hm_context, hm_moe_dedup_u2);
 hm_status_t hm_moe_grouped_prefill_u2(hm_context, hm_moe_grouped_u2);
+hm_status_t hm_moe_grouped_prefill_u2_panel(hm_context, hm_moe_grouped_u2, int panel);
 
 // x and y [rows,width], weight[width]. eps must be positive and finite.
 hm_status_t hm_rmsnorm_bf16(hm_context, const hm_bf16 *x, const hm_bf16 *weight, hm_bf16 *y,

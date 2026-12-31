@@ -382,9 +382,18 @@ struct Rank {
     }
 
     void run_collective(unsigned bytes, hm_rdma_mode_t mode) {
+        const uint64_t next_seq = hm_rdma_engine_next_seq(&engine);
+        REQUIRE(next_seq == engine.next_seq);
+        void *layout_tx = nullptr, *layout_out = nullptr;
+        uint32_t layout_in = 0, layout_out_bytes = 0;
+        REQUIRE(hm_rdma_engine_slot_layout(&engine, next_seq, bytes, mode, &layout_tx,
+                                           &layout_out, &layout_in, &layout_out_bytes) ==
+                HM_TRANSPORT_OK);
         hm_rdma_collective_t c{};
         REQUIRE(hm_rdma_engine_acquire_ex(&engine, bytes, mode, 0, 0, 0, &c) == HM_TRANSPORT_OK);
-        REQUIRE(c.slot == c.seq % slots && !c.result);
+        REQUIRE(c.seq == next_seq && c.slot == c.seq % slots && !c.result);
+        REQUIRE(layout_tx == c.tx && layout_out == c.result_storage &&
+                layout_in == c.input_bytes && layout_out_bytes == c.output_bytes);
         REQUIRE(c.result_storage == out.data() + c.slot * stride);
         REQUIRE(hm_rdma_collective_result_storage(&engine, &c) == c.result_storage);
         const bool bf_input = mode == HM_RDMA_MODE_ONE_ROUND_BF16 ||
@@ -404,6 +413,7 @@ struct Rank {
             else static_cast<uint16_t *>(c.tx)[i] = hm_rdma_f32_to_bf16_rne(f);
         }
         REQUIRE(hm_rdma_engine_allreduce(&engine, &c) == HM_TRANSPORT_OK);
+        REQUIRE(hm_rdma_engine_next_seq(&engine) == next_seq + 1);
         REQUIRE(c.result == out.data() + c.slot * stride);
         REQUIRE(c.result == c.result_storage);
         REQUIRE(hm_rdma_collective_result_storage(&engine, &c) == c.result);
@@ -1322,10 +1332,54 @@ void test_terminal_status_bad_seq() {
     REQUIRE(hm_rdma_engine_health(&ranks[0].engine) == st);
 }
 
+void test_slot_layout_validation() {
+    hm_rdma_engine_t e{};
+    REQUIRE(hm_rdma_config_default(&e.cfg, 0) == HM_TRANSPORT_OK);
+    e.cfg.slots = 4;
+    e.cfg.max_payload_bytes = 4096;
+    e.slot_stride = 8192;
+    std::vector<uint8_t> tx(4 * 8192, 0), out(4 * 8192, 0);
+    e.tx_pool = tx.data();
+    e.out_pool = out.data();
+    REQUIRE(hm_rdma_engine_next_seq(&e) == 0);
+    void *t = nullptr, *o = nullptr;
+    uint32_t in = 0, out_bytes = 0;
+    REQUIRE(hm_rdma_engine_slot_layout(&e, 0, 1024, HM_RDMA_MODE_PREFILL_RS_BF16_AG,
+                                       &t, &o, &in, &out_bytes) == HM_TRANSPORT_OK);
+    REQUIRE(t == tx.data() && o == out.data() && in == 1024 && out_bytes == 512);
+    REQUIRE(hm_rdma_engine_slot_layout(&e, 1, 1024, HM_RDMA_MODE_PREFILL_BF16_RS_AG,
+                                       &t, &o, &in, &out_bytes) == HM_TRANSPORT_OK);
+    REQUIRE(t == tx.data() + 8192 && o == out.data() + 8192 && in == 512 && out_bytes == 512);
+    REQUIRE(hm_rdma_engine_slot_layout(&e, 5, 260, HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16,
+                                       &t, &o, &in, &out_bytes) == HM_TRANSPORT_OK);
+    REQUIRE(t == tx.data() + 8192 && o == out.data() + 8192 && in == 260 && out_bytes == 130);
+    REQUIRE(hm_rdma_engine_slot_layout(&e, 0, 0, HM_RDMA_MODE_PREFILL_RS_BF16_AG,
+                                       &t, &o, &in, &out_bytes) == HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_slot_layout(&e, 0, 1026, HM_RDMA_MODE_PREFILL_RS_BF16_AG,
+                                       &t, &o, &in, &out_bytes) == HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_slot_layout(&e, 0, 4100, HM_RDMA_MODE_PREFILL_RS_BF16_AG,
+                                       &t, &o, &in, &out_bytes) == HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_slot_layout(&e, 0, 1024, HM_RDMA_MODE_ENGRAM_GATHER,
+                                       &t, &o, &in, &out_bytes) == HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_slot_layout(&e, 0, 1024, 99,
+                                       &t, &o, &in, &out_bytes) == HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_slot_layout(&e, 0, 128, HM_RDMA_MODE_PREFILL_BF16_RS_AG,
+                                       &t, &o, &in, &out_bytes) == HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_slot_layout(nullptr, 0, 1024, HM_RDMA_MODE_PREFILL_RS_BF16_AG,
+                                       &t, &o, &in, &out_bytes) == HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_slot_layout(&e, 0, 1024, HM_RDMA_MODE_PREFILL_RS_BF16_AG,
+                                       nullptr, &o, &in, &out_bytes) == HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_next_seq(nullptr) == UINT64_MAX);
+    e.cfg.slots = 0;
+    REQUIRE(hm_rdma_engine_slot_layout(&e, 0, 1024, HM_RDMA_MODE_PREFILL_RS_BF16_AG,
+                                       &t, &o, &in, &out_bytes) == HM_TRANSPORT_E_INVALID);
+}
+
 }  // namespace
 
 int main() {
     test_bootstrap();
+    test_slot_layout_validation();
     test_ready_retirement();
     test_missing_receiver();
     for (unsigned lanes : {1u, 2u, 4u}) {

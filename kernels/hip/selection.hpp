@@ -30,6 +30,11 @@ inline SelectionGrid selection_grid(unsigned m, unsigned n, unsigned wgps) {
 HM_SELECT unsigned score_width(unsigned n, bool compact) {
     return compact && n > HM_CANDIDATE_KEYS ? unsigned(HM_CANDIDATE_KEYS) : n;
 }
+// Real-silicon gfx1151 calibration: select_local keeps N=131072 M=1 and all
+// N<=40960; the single-CTA 513-block shortlist wins above those bounds.
+HM_SELECT bool shortlist_selection(unsigned m, unsigned n) {
+    return n > 131072u || (n > 40960u && m >= 2u);
+}
 HM_SELECT unsigned position(const unsigned *blocks, unsigned i) {
     if (!blocks) return i;
     unsigned b = blocks[i / 8];

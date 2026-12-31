@@ -234,6 +234,23 @@ const void *hm_rdma_collective_result_storage(
 /* Ring slot index (next_seq % cfg.slots) that the next collective will acquire. */
 uint32_t hm_rdma_engine_peek_slot(const hm_rdma_engine_t *engine);
 
+/* Next sequence number to be acquired/executed. Read only while no collective
+ * is in flight (for example at a pipeline session boundary). */
+uint64_t hm_rdma_engine_next_seq(const hm_rdma_engine_t *engine);
+
+/* Pure layout lookup for the collective at seq: returns the tx/result slot
+ * addresses and wire/output byte sizes acquire_ex would publish, without
+ * reserving the slot or mutating engine state. */
+hm_transport_status_t hm_rdma_engine_slot_layout(
+    const hm_rdma_engine_t *engine,
+    uint64_t seq,
+    uint32_t payload_bytes,
+    uint32_t mode,
+    void **tx,
+    void **result_storage,
+    uint32_t *input_bytes,
+    uint32_t *output_bytes);
+
 /* Pure protocol helpers (also covered by tests). */
 uint32_t hm_rdma_tag_encode(uint8_t op, uint8_t slot, uint8_t chunk, uint16_t seq_low16);
 void hm_rdma_tag_decode(uint32_t tag, uint8_t *op, uint8_t *slot, uint8_t *chunk, uint16_t *seq_low16);

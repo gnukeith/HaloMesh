@@ -1816,9 +1816,490 @@ void grouped_project(auto p, unsigned *err) {
         }
     }
 }
+// A36 opt-in tile-reuse: one descriptor per <=128 same-expert jobs, 80
+// persistent 256-thread workers, compact XOR weight scales in one 16-byte
+// aligned arena. All shapes share the existing grouped_dot arithmetic order.
+constexpr unsigned a36_arena_bytes = 26112;
+constexpr unsigned a36_workers = 4u * HM_TARGET_WGPS;
+
+template <unsigned Rows> struct A36ActPanel {
+    BfTile<Rows> data;
+    float scale[2][Rows / 2];
+};
+template <unsigned BN, bool DepthTwo> struct A36WeightPanel {
+    BfTile<BN> data;
+    float scale[BN];
+    __device__ static unsigned scale_row(unsigned c, unsigned slot) {
+        return a36_scale_row(c, slot, DepthTwo ? 2 : 1);
+    }
+};
+static_assert(sizeof(A36ActPanel<16>) == 68 * 16 && sizeof(A36ActPanel<32>) == 68 * 32 &&
+              sizeof(A36ActPanel<64>) == 68 * 64 && sizeof(A36ActPanel<128>) == 68 * 128);
+static_assert(sizeof(A36WeightPanel<64, false>) == 68 * 64 &&
+              sizeof(A36WeightPanel<64, true>) == 68 * 64 &&
+              sizeof(A36WeightPanel<128, false>) == 68 * 128 &&
+              sizeof(A36WeightPanel<128, true>) == 68 * 128);
+
+template <class T>
+__device__ __forceinline__ const T *a36_uniform_ptr(const T *p) {
+    uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    uint32_t lo = __builtin_amdgcn_readfirstlane(uint32_t(a));
+    uint32_t hi = __builtin_amdgcn_readfirstlane(uint32_t(a >> 32));
+    return reinterpret_cast<const T *>(uintptr_t(lo) | (uintptr_t(hi) << 32));
+}
+__device__ __forceinline__ hm_weights a36_uniform_matrix(hm_weights w) {
+    return {a36_uniform_ptr(w.data), a36_uniform_ptr(w.scales)};
+}
+__device__ __forceinline__ hm_weights_u2 a36_uniform_matrix(hm_weights_u2 w) {
+    hm_scales2 s = w.scales;
+    return {a36_uniform_ptr(w.data),
+            {a36_uniform_ptr(s.codes), static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(s.lut)),
+             a36_uniform_ptr(s.pages), a36_uniform_ptr(s.exceptions), a36_uniform_ptr(s.values)}};
+}
+template <bool Shared>
+__device__ __forceinline__ auto a36_expert(const auto &p, unsigned id) {
+    const auto &w = expert<Shared>(p, id);
+    if constexpr (requires { w.w1.scales.codes; })
+        return hm_expert_u2{a36_uniform_matrix(w.w1), a36_uniform_matrix(w.w3),
+                            a36_uniform_matrix(w.w2)};
+    else
+        return hm_expert{a36_uniform_matrix(w.w1), a36_uniform_matrix(w.w3),
+                         a36_uniform_matrix(w.w2)};
+}
+
+template <bool EightBit>
+__device__ __forceinline__ WeightLoad a36_fetch_weight(const auto &w, unsigned col, unsigned n,
+                                                       unsigned blocks, unsigned block,
+                                                       unsigned half) {
+    if (col >= n || block >= blocks) return {};
+    size_t data = a36_data_index(EightBit, col, block, blocks, half);
+    if constexpr (EightBit) {
+        return {load<uint4>(w.data + 16 * data),
+                w.scales[a36_scale_index(true, col, block, blocks)]};
+    } else if constexpr (requires { w.scales.codes; }) {
+        return {load<uint4>(w.data + 16 * data),
+                w.scales.codes[a36_scale_index(false, col, block, blocks) / 16]};
+    } else {
+        return {load<uint4>(w.data + 16 * data),
+                w.scales[a36_scale_index(false, col, block, blocks)]};
+    }
+}
+template <bool EightBit, unsigned BN, bool DepthTwo>
+__device__ __forceinline__ void a36_stage_weight(A36WeightPanel<BN, DepthTwo> &panel, unsigned c,
+                                                  unsigned half, unsigned slot, WeightLoad v,
+                                                  unsigned *err) {
+    if (v.code == 255) reject(err);
+    if (!half) panel.scale[A36WeightPanel<BN, DepthTwo>::scale_row(c, slot)] = scale(v.code);
+    if constexpr (EightBit) {
+        panel.data.put(c, half, decode_weight<true>(v.data, err));
+    } else {
+        panel.data.put(c, 0, decode_weight<false, true>({v.data.x, v.data.y}, err));
+        panel.data.put(c, 1, decode_weight<false, true>({v.data.z, v.data.w}, err));
+    }
+}
+
+// Validated CSR schedule with one descriptor per consecutive 128 jobs of an
+// expert. Inclusive unit ends reuse s.ids after all ID readers finish.
+__global__ void grouped_schedule_a36(auto p, unsigned *err) {
+    GroupedScratch s(p);
+    unsigned t = threadIdx.x;
+    __shared__ unsigned bad, wave_count[16], unit_wave_count[16];
+    if (!t) bad = 0;
+    for (unsigned j = t; j < 6 * p.m; j += 512) s.ids[j] = UINT32_MAX;
+    __syncthreads();
+    for (unsigned e = t; e <= p.experts; e += 512) {
+        bool valid = e == p.experts ? valid_expert(p.expert[e]) : valid_expert(expert(p, e));
+        if (!valid ||
+            (e < p.experts && !valid_span(e, p.offsets[e], p.offsets[e + 1], p.m, p.experts)))
+            atomicOr(&bad, 1u);
+    }
+    sync_lds();
+    bool active = !bad && t < p.experts;
+    unsigned begin = active ? p.offsets[t] : 0, end = active ? p.offsets[t + 1] : 0;
+    unsigned jobs = end - begin;
+    unsigned number = a36_descriptors(jobs);
+    unsigned units = a36_expert_units(jobs);
+    unsigned incl = scan_wave<false>(number, t % 32);
+    unsigned uincl = scan_wave<false>(units, t % 32);
+    if (t % 32 == 31) {
+        wave_count[t / 32] = incl;
+        unit_wave_count[t / 32] = uincl;
+    }
+    sync_lds();
+    unsigned at = incl - number;
+    unsigned uat = uincl - units;
+    for (unsigned w = 0; w < t / 32; ++w) {
+        at += wave_count[w];
+        uat += unit_wave_count[w];
+    }
+    unsigned emitted = a36_expert_tiles(t, begin, end, s.tiles + at);
+    for (unsigned pos = begin; pos < end; ++pos) {
+        unsigned j = p.jobs[pos];
+        if (j < p.m * 6) atomicExch(s.ids + j, t);
+    }
+    __syncthreads();
+    for (unsigned r = t; r < p.m; r += 512) {
+        unsigned order = expert_order(s.ids + r * 6, p.experts);
+        if (order == UINT32_MAX) atomicOr(&bad, 1u);
+        s.order[r] = order;
+    }
+    __syncthreads();
+    a36_expert_ends(t, begin, end, uat, s.ids + at);
+    if (t == 511) {
+        *s.count = bad ? 0 : at + emitted;
+        if (bad) reject(err, HM_INVALID_ARGUMENT);
+    }
+}
+
+template <bool First, bool Shared, unsigned Rows>
+__device__ __forceinline__ void a36_tile(const auto &p, const GroupedScratch &s, unsigned *err,
+                                         const ExpertTile &tile, unsigned start, unsigned n,
+                                         unsigned blocks, unsigned char *arena) {
+    constexpr unsigned projections = First ? 2 : 1;
+    constexpr unsigned bn = a36_bn(Rows);
+    constexpr unsigned depth = a36_depth(Rows, projections);
+    constexpr unsigned wave_cols = a36_wave_cols(Rows);
+    constexpr unsigned fragments = wave_cols / 16;
+    constexpr unsigned passes = a36_passes(Rows);
+    constexpr unsigned halves = Shared ? 2 : 1;
+    constexpr unsigned entries = bn * depth * halves;
+    constexpr unsigned loads = (entries + 255) / 256;
+    constexpr bool peaks = Rows == 16 && projections == 2;
+    constexpr bool depth_two = depth == 2;
+    constexpr unsigned act_bytes = sizeof(A36ActPanel<Rows>);
+    constexpr unsigned weight_bytes = sizeof(A36WeightPanel<bn, depth_two>);
+    constexpr unsigned slot_bytes = act_bytes + projections * weight_bytes;
+    constexpr unsigned used_bytes = depth * slot_bytes + (peaks ? 512u : 0u);
+    static_assert(act_bytes == 68 * Rows);
+    static_assert(weight_bytes == 68 * bn);
+    static_assert(used_bytes == a36_lds_bytes(Rows, projections));
+    static_assert(used_bytes <= a36_arena_bytes);
+    constexpr unsigned A = bn / wave_cols;
+
+    auto w = a36_expert<Shared>(p, tile.id);
+    unsigned t = threadIdx.x;
+    asm volatile("" : "+v"(t));
+    const unsigned lane = t % 16, half = t / 16 % 2, wave = t / 32;
+    const unsigned staged = 16 * ((tile.rows + 15) / 16);
+    const auto *input = First ? s.out : s.mid;
+    const auto *scales = First ? reinterpret_cast<const float *>(s.out + size_t(p.m) * p.k)
+                               : s.mid_scale;
+    if constexpr (First && Shared)
+        scales += size_t(p.m) * p.k / 32;
+    auto act_panel = [&](unsigned b) -> A36ActPanel<Rows> & {
+        return *reinterpret_cast<A36ActPanel<Rows> *>(arena + b * slot_bytes);
+    };
+    auto weight_panel = [&](unsigned b, unsigned q) -> A36WeightPanel<bn, depth_two> & {
+        return *reinterpret_cast<A36WeightPanel<bn, depth_two> *>(
+            arena + b * slot_bytes + act_bytes + q * weight_bytes);
+    };
+
+    WeightLoad next_w[projections][loads];
+    auto fetch_panel = [&](unsigned z) {
+#pragma unroll
+        for (unsigned q = 0; q < projections; ++q) {
+            auto matrix = q ? w.w3 : (First ? w.w1 : w.w2);
+#pragma unroll
+            for (unsigned li = 0; li < loads; ++li) {
+                next_w[q][li] = {};
+                unsigned i = t + 256u * li;
+                if (i < entries) {
+                    unsigned c = i / (depth * halves);
+                    unsigned rem = i % (depth * halves);
+                    unsigned b = rem / halves;
+                    unsigned h = rem % halves;
+                    unsigned gcol = start + c;
+                    unsigned block = z + b;
+                    if (gcol < n && block < blocks)
+                        next_w[q][li] = a36_fetch_weight<Shared>(matrix, gcol, n, blocks, block, h);
+                }
+            }
+        }
+    };
+    fetch_panel(0);
+
+    Acc result[projections][passes][fragments]{};
+    const unsigned bc = wave_cols * (wave % A);
+    const unsigned col = start + bc;
+    auto consume_pass = [&]<unsigned PSS>(unsigned b) {
+        unsigned base = 16u * (wave / A) + 64u * PSS;
+        if (base >= tile.rows) return;
+        const auto &act = act_panel(b);
+        auto lo = act.data.get(base + lane, 0);
+        auto hi = act.data.get(base + lane, 1);
+        const float *sp = &act.scale[half][base >> 1];
+        float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
+        Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
+#pragma unroll
+        for (unsigned q = 0; q < projections; ++q) {
+            const auto &wp = weight_panel(b, q);
+#pragma unroll
+            for (unsigned j = 0; j < fragments; ++j) {
+                grouped_dot<Shared>(result[q][PSS][j], lo, hi, sx, wp, bc + 16 * j + lane, b);
+                if constexpr (First) __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+    };
+    for (unsigned z = 0; z < blocks; z += depth) {
+        if (z) sync_lds();
+#pragma unroll
+        for (unsigned q = 0; q < projections; ++q) {
+            auto matrix = q ? w.w3 : (First ? w.w1 : w.w2);
+#pragma unroll
+            for (unsigned li = 0; li < loads; ++li) {
+                unsigned i = t + 256u * li;
+                if (i < entries) {
+                    unsigned c = i / (depth * halves);
+                    unsigned rem = i % (depth * halves);
+                    unsigned b = rem / halves;
+                    unsigned h = rem % halves;
+                    unsigned gcol = start + c;
+                    unsigned block = z + b;
+                    if (gcol < n && block < blocks) {
+                        auto v = next_w[q][li];
+                        if constexpr (requires { matrix.scales.codes; })
+                            v.code = unpack_scale2(matrix.scales,
+                                                   a36_scale_index(false, gcol, block, blocks),
+                                                   v.code);
+                        a36_stage_weight<Shared>(weight_panel(b, q), c, h, b, v, err);
+                    }
+                }
+            }
+        }
+        unsigned total_strips = 4u * depth * staged;
+        for (unsigned i = t; i < total_strips; i += 256u) {
+            unsigned row = i / (4u * depth);
+            unsigned rem = i % (4u * depth);
+            unsigned b = rem / 4u;
+            unsigned strip = rem % 4u;
+            Eight v{};
+            float sc = 0.f;
+            if (row < tile.rows && z + b < blocks) {
+                size_t src;
+                if constexpr (First && !Shared)
+                    src = p.jobs[tile.begin + row] / 6;
+                else if constexpr (!First && Shared)
+                    src = size_t(tile.begin + row) + 6 * p.m;
+                else
+                    src = tile.begin + row;
+                size_t gi = src * blocks + z + b;
+                v = load<Eight>(input + gi * 32 + 8 * strip);
+                if (!strip) sc = scales[gi];
+            }
+            act_panel(b).data.put_strip(row, strip, v);
+            if (!strip) act_panel(b).scale[row & 1][row >> 1] = sc;
+        }
+        sync_lds();
+        if (z + depth < blocks) fetch_panel(z + depth);
+        if (col < n) {
+#pragma unroll
+            for (unsigned b = 0; b < depth; ++b) {
+                if (z + b >= blocks) break;
+                consume_pass.template operator()<0>(b);
+                if constexpr (passes == 2) consume_pass.template operator()<1>(b);
+            }
+        }
+    }
+
+    if constexpr (First && Rows == 16) {
+        float *peaks_ptr = reinterpret_cast<float *>(arena + depth * slot_bytes);
+        Acc mid{};
+#pragma unroll
+        for (unsigned d = 0; d < 8; ++d) {
+            unsigned r_local = 2 * d + half;
+            unsigned r = r_local;
+            if (r >= tile.rows || col >= n) continue;
+            unsigned pos = tile.begin + r;
+            float route = Shared ? 1.f : p.routes[p.jobs[pos]];
+            mid[d] = finish_hidden(result[0][0][0][d], result[1][0][0][d], route, err);
+            if (!isfinite(mid[d])) reject(err);
+            float high = maximum<16>(fabsf(mid[d]));
+            if (!lane) peaks_ptr[wave * 16 + r_local] = high;
+        }
+        sync_lds();
+#pragma unroll
+        for (unsigned d = 0; d < 8; ++d) {
+            unsigned r_local = 2 * d + half;
+            unsigned r = r_local;
+            if (r >= tile.rows || col >= n) continue;
+            unsigned pos = tile.begin + r;
+            float peak = fmaxf(peaks_ptr[wave * 16 + r_local],
+                               peaks_ptr[(wave ^ 1) * 16 + r_local]);
+            float sc = activation_scale(fmaxf(peak, 1.e-4f));
+            size_t i = size_t(pos + (Shared ? 6 * p.m : 0)) * p.hidden + col;
+            if (!(wave % 2) && !lane)
+                s.mid_scale[i / 32] = Shared ? sc : mx_group_scale(sc);
+            s.mid[i + lane] = round_e4m3(mid[d] * inverse_activation_scale(sc));
+        }
+    } else if constexpr (First) {
+        auto first_pass = [&]<unsigned PSS>() {
+            unsigned base = 16u * (wave / A) + 64u * PSS;
+            if (base >= tile.rows || col >= n) return;
+#pragma unroll
+            for (unsigned d = 0; d < 8; ++d) {
+                unsigned r = base + 2 * d + half;
+                if (r >= tile.rows) continue;
+                unsigned pos = tile.begin + r;
+                float route = Shared ? 1.f : p.routes[p.jobs[pos]];
+                float lo = finish_hidden(result[0][PSS][0][d], result[1][PSS][0][d], route, err);
+                float hi = finish_hidden(result[0][PSS][1][d], result[1][PSS][1][d], route, err);
+                if (!isfinite(lo) || !isfinite(hi)) reject(err);
+                float peak = maximum<16>(fmaxf(fabsf(lo), fabsf(hi)));
+                float sc = activation_scale(fmaxf(peak, 1.e-4f));
+                size_t i = size_t(pos + (Shared ? 6 * p.m : 0)) * p.hidden + col;
+                if (!lane) s.mid_scale[i / 32] = Shared ? sc : mx_group_scale(sc);
+                s.mid[i + lane] = round_e4m3(lo * inverse_activation_scale(sc));
+                s.mid[i + lane + 16] = round_e4m3(hi * inverse_activation_scale(sc));
+            }
+        };
+        first_pass.template operator()<0>();
+        if constexpr (passes == 2) first_pass.template operator()<1>();
+    } else if constexpr (Shared) {
+        auto shared_pass = [&]<unsigned PSS>() {
+            unsigned base = 16u * (wave / A) + 64u * PSS;
+            if (base >= tile.rows || col >= n) return;
+#pragma unroll
+            for (unsigned d = 0; d < 8; ++d) {
+                unsigned r = base + 2 * d + half;
+                if (r >= tile.rows) continue;
+                unsigned pos = tile.begin + r;
+                unsigned order = s.order[pos];
+                size_t out_base = size_t(pos) * p.k + col + lane;
+#pragma unroll
+                for (unsigned j = 0; j < fragments; ++j) {
+                    if (col + 16 * j + lane >= n) continue;
+                    float sum = 0;
+#pragma unroll
+                    for (unsigned e = 0; e < 6; ++e) {
+                        size_t src_i = size_t(6 * pos + ((order >> (3 * e)) & 7)) * p.k +
+                                       col + 16 * j + lane;
+                        sum += expand(s.out[src_i]);
+                    }
+                    float v = expand(bf16(result[0][PSS][j][d]));
+                    if (!isfinite(v)) reject(err);
+                    store(p.y, HM_FP32, out_base + 16 * j, sum + v, err);
+                }
+            }
+        };
+        shared_pass.template operator()<0>();
+        if constexpr (passes == 2) shared_pass.template operator()<1>();
+    } else {
+        auto routed_pass = [&]<unsigned PSS>() {
+            unsigned base = 16u * (wave / A) + 64u * PSS;
+            if (base >= tile.rows || col >= n) return;
+#pragma unroll
+            for (unsigned d = 0; d < 8; ++d) {
+                unsigned r = base + 2 * d + half;
+                if (r >= tile.rows) continue;
+                unsigned pos = tile.begin + r;
+                size_t row_base = size_t(p.jobs[pos]) * p.k + col + lane;
+#pragma unroll
+                for (unsigned j = 0; j < fragments; ++j)
+                    if (col + 16 * j + lane < n)
+                        store(s.out, HM_BF16, row_base + 16 * j, result[0][PSS][j][d], err);
+            }
+        };
+        routed_pass.template operator()<0>();
+        if constexpr (passes == 2) routed_pass.template operator()<1>();
+    }
+}
+
+template <bool First, bool Shared, bool Large>
+__global__ __launch_bounds__(256) void grouped_project_a36(auto p, unsigned *err) {
+    GroupedScratch s(p);
+    __shared__ __align__(16) unsigned char arena[a36_arena_bytes];
+    unsigned count = *s.count;
+    if (!count) return;
+    unsigned n = First ? p.hidden : p.k;
+    unsigned blocks = (First ? p.k : p.hidden) / 32;
+    unsigned stripes = (n + 127) / 128;
+    unsigned total_units = Shared ? a36_expert_units(p.m) : s.ids[count - 1];
+    unsigned tasks = total_units * stripes;
+    for (unsigned id = blockIdx.x; id < tasks; id += a36_workers) {
+        unsigned unit = id / stripes;
+        ExpertTile tile;
+        unsigned first;
+        if constexpr (Shared) {
+            unsigned i = unit / 2;
+            first = 2 * i;
+            unsigned rows = p.m - 128u * i;
+            tile = {p.experts, 128u * i, rows < 128u ? rows : 128u};
+        } else {
+            unsigned lo = 0, hi = count;
+            while (lo < hi) {
+                unsigned mid = (lo + hi) / 2;
+                if (s.ids[mid] <= unit)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            first = lo ? s.ids[lo - 1] : 0;
+            tile = s.tiles[lo];
+        }
+        tile.id = __builtin_amdgcn_readfirstlane(tile.id);
+        tile.begin = __builtin_amdgcn_readfirstlane(tile.begin);
+        unsigned rows = tile.rows;
+        unsigned R = a36_round_rows(rows);
+        if constexpr (Large) {
+            if (R != 128) continue;
+        } else {
+            if (R == 128) continue;
+        }
+        unsigned bn = a36_bn(R);
+        unsigned x = (id - first * stripes) * bn;
+        if (!rows || x >= n) continue;
+        if constexpr (Large) {
+            a36_tile<First, Shared, 128>(p, s, err, tile, x, n, blocks, arena);
+        } else {
+            if (R == 16)
+                a36_tile<First, Shared, 16>(p, s, err, tile, x, n, blocks, arena);
+            else if (R == 32)
+                a36_tile<First, Shared, 32>(p, s, err, tile, x, n, blocks, arena);
+            else
+                a36_tile<First, Shared, 64>(p, s, err, tile, x, n, blocks, arena);
+        }
+        sync_lds();
+    }
+}
 } // namespace
 
+static hm_status_t launch_grouped_a36(hm_context c, auto p) {
+    size_t bytes = hm_moe_grouped_scratch_bytes(p.m, p.k, p.hidden, p.experts);
+    if (!bytes || p.scratch_bytes < bytes || !valid(c) || !aligned(p.x) || !aligned(p.scratch) ||
+        !aligned(p.expert, alignof(hm_expert)) || !aligned(p.offsets, 4) || !aligned(p.jobs, 4) ||
+        !aligned(p.routes, 4) || !aligned(p.y, 4))
+        return HM_INVALID_ARGUMENT;
+    if constexpr (requires { p.routed; })
+        if (!aligned(p.routed, alignof(hm_expert_u2))) return HM_INVALID_ARGUMENT;
+    grouped_schedule_a36<<<1, 512, 0, stream(c)>>>(p, c.device_error);
+    if (launched() != HM_OK) return HM_HIP_ERROR;
+    grouped_quant<<<(size_t(p.m) * p.k + 255) / 256, 256, 0, stream(c)>>>(p, c.device_error);
+    if (launched() != HM_OK) return HM_HIP_ERROR;
+    auto run = [&]<bool First, bool Shared>() {
+        auto project = [&]<bool Large>() {
+            if constexpr (Shared)
+                grouped_project_a36<First, true, Large><<<a36_workers, 256, 0, stream(c)>>>(
+                    static_cast<hm_moe_grouped>(p), c.device_error);
+            else
+                grouped_project_a36<First, false, Large>
+                    <<<a36_workers, 256, 0, stream(c)>>>(p, c.device_error);
+            return launched();
+        };
+        if (project.template operator()<false>() != HM_OK) return HM_HIP_ERROR;
+        return project.template operator()<true>();
+    };
+    if (run.template operator()<true, false>() != HM_OK ||
+        run.template operator()<true, true>() != HM_OK ||
+        run.template operator()<false, false>() != HM_OK)
+        return HM_HIP_ERROR;
+    return run.template operator()<false, true>();
+}
+
 static hm_status_t launch_grouped(hm_context c, auto p, Panel gate, Panel down) {
+    if (gate == Panel::a36 || down == Panel::a36) {
+        if (gate != Panel::a36 || down != Panel::a36) return HM_INVALID_ARGUMENT;
+        return launch_grouped_a36(c, p);
+    }
     size_t bytes = hm_moe_grouped_scratch_bytes(p.m, p.k, p.hidden, p.experts);
     if (!bytes || p.scratch_bytes < bytes || !valid(c) || !aligned(p.x) || !aligned(p.scratch) ||
         !aligned(p.expert, alignof(hm_expert)) || !aligned(p.offsets, 4) || !aligned(p.jobs, 4) ||
@@ -1847,9 +2328,7 @@ static hm_status_t launch_grouped(hm_context c, auto p, Panel gate, Panel down) 
         };
         auto launch = [&]<unsigned Rows>() {
             auto mode = First ? gate : down;
-            if constexpr (!Shared && requires { p.routed; })
-                project.template operator()<Rows, Panel::padded>();
-            else if (mode == Panel::padded)
+            if (mode == Panel::padded)
                 project.template operator()<Rows, Panel::padded>();
             else if constexpr (Shared)
                 project.template operator()<Rows, Panel::compact_bk128>();
@@ -1881,12 +2360,31 @@ static hm_status_t launch_grouped(hm_context c, auto p, Panel gate, Panel down) 
 hm_status_t hm::bench::grouped(hm_context c, hm_moe_grouped p, Panel gate, Panel down) {
     return launch_grouped(c, p, gate, down);
 }
+hm_status_t hm::bench::grouped_u2(hm_context c, hm_moe_grouped_u2 p, Panel gate, Panel down) {
+    if (!aligned(p.routed, alignof(hm_expert_u2))) return HM_INVALID_ARGUMENT;
+    return launch_grouped(c, U2<hm_moe_grouped>{p.base, p.routed}, gate, down);
+}
 hm_status_t hm_moe_grouped_prefill(hm_context c, hm_moe_grouped p) {
     return launch_grouped(c, p, Panel::padded, Panel::padded);
 }
 hm_status_t hm_moe_grouped_prefill_u2(hm_context c, hm_moe_grouped_u2 p) {
     if (!aligned(p.routed, alignof(hm_expert_u2))) return HM_INVALID_ARGUMENT;
     return launch_grouped(c, U2<hm_moe_grouped>{p.base, p.routed}, Panel::padded, Panel::padded);
+}
+static hm_status_t launch_grouped_panel(hm_context c, auto p, int panel) {
+    if (panel < 0 || panel > 3) return HM_INVALID_ARGUMENT;
+    auto mode = panel == 0 ? Panel::padded
+              : panel == 1 ? Panel::compact_bk128
+              : panel == 2 ? Panel::compact_bk64
+                           : Panel::a36;
+    return launch_grouped(c, p, mode, mode);
+}
+hm_status_t hm_moe_grouped_prefill_panel(hm_context c, hm_moe_grouped p, int panel) {
+    return launch_grouped_panel(c, p, panel);
+}
+hm_status_t hm_moe_grouped_prefill_u2_panel(hm_context c, hm_moe_grouped_u2 p, int panel) {
+    if (!aligned(p.routed, alignof(hm_expert_u2))) return HM_INVALID_ARGUMENT;
+    return launch_grouped_panel(c, U2<hm_moe_grouped>{p.base, p.routed}, panel);
 }
 
 namespace {

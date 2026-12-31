@@ -122,7 +122,7 @@ __global__ __launch_bounds__(256) void attention(hm_attention p, unsigned *err) 
 // Keep the tile in registers through softmax. A full 64 x 512 BF16 tile
 // alone would exhaust LDS. Use a single 16-key WMMA slice at prefill
 // sizes to keep two transpose buffers resident per CU.
-template <unsigned Keys>
+template <unsigned Keys, bool Direct>
 __global__ __launch_bounds__(512) void attention_heads(hm_attention p, unsigned *err) {
     using Acc = float __attribute__((ext_vector_type(8)));
     unsigned r = blockIdx.y, first = 16 * blockIdx.x, t = threadIdx.x;
@@ -181,9 +181,16 @@ __global__ __launch_bounds__(512) void attention_heads(hm_attention p, unsigned 
         BfFragment kv[4]{};
         if (k >= 0) {
 #pragma unroll
-            for (unsigned i = 0; i < 4; ++i)
-                __builtin_memcpy(&kv[i], cache + size_t(k) * 512 + channel + 32 * i + 16 * half,
-                                 sizeof(BfFragment));
+            for (unsigned i = 0; i < 4; ++i) {
+                unsigned c = channel + 32 * i + 16 * half;
+                if constexpr (Direct) {
+                    if (k >= HM_DIRECT_GROUP) {
+                        decode_latent_into(kv[i], direct_latent(p, k), c, err);
+                        continue;
+                    }
+                }
+                __builtin_memcpy(&kv[i], cache + size_t(k) * 512 + c, sizeof(BfFragment));
+            }
         }
         Acc dot{};
         auto product = [&](unsigned i) {
@@ -385,22 +392,38 @@ hm_status_t hm_sparse_mla(hm_context c, hm_attention p) {
         (p.tree &&
          (!aligned(p.tree, 2) || p.tree_start > p.n || p.n - p.tree_start > 16 || p.m > 16)))
         return HM_INVALID_ARGUMENT;
+    bool direct = false;
     if (!p.kv) {
         if (!valid_pages(p.pages) || p.n > HM_CONTEXT_MAX / ratio(p.pages) || p.width > 640 ||
             !aligned(p.gather, 2) || p.gather_bytes < size_t(p.m) * p.width * 512 * sizeof(hm_bf16))
             return HM_INVALID_ARGUMENT;
         gather<<<dim3(p.width, p.m), 256, 0, stream(c)>>>(p, c.device_error);
         if (launched() != HM_OK) return HM_HIP_ERROR;
-    } else if (p.pages.data || p.gather) {
+    } else if (p.pages.data) {
+        // Opt-in direct-feed: shared window rows stay in kv, selected rows are
+        // tagged with (page, row-in-page) and decoded inside the ordered tile.
+        if (p.gather || p.tree || !valid_pages(p.pages) || p.pages.page_count > (1u << 21))
+            return HM_INVALID_ARGUMENT;
+        direct = true;
+    } else if (p.gather) {
         return HM_INVALID_ARGUMENT;
     }
     if (p.m > 16 && p.heads > 16 && p.width >= 256) return launch_attention_prefill(c, p);
     if (unsigned keys = attention_keys(p.m, p.heads)) {
         dim3 grid((p.heads + 15) / 16, p.m);
-        if (keys == 16)
-            attention_heads<16><<<grid, 512, 0, stream(c)>>>(p, c.device_error);
-        else
-            attention_heads<32><<<grid, 512, 0, stream(c)>>>(p, c.device_error);
+        if (keys == 16) {
+            if (direct)
+                attention_heads<16, true><<<grid, 512, 0, stream(c)>>>(p, c.device_error);
+            else
+                attention_heads<16, false><<<grid, 512, 0, stream(c)>>>(p, c.device_error);
+        } else {
+            if (direct)
+                attention_heads<32, true><<<grid, 512, 0, stream(c)>>>(p, c.device_error);
+            else
+                attention_heads<32, false><<<grid, 512, 0, stream(c)>>>(p, c.device_error);
+        }
+    } else if (direct) {
+        return HM_INVALID_ARGUMENT;
     } else
         attention<<<dim3(p.heads, p.m), 256, 0, stream(c)>>>(p, c.device_error);
     return launched();

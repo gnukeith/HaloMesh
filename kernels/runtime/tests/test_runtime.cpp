@@ -1,4 +1,5 @@
 #include "runtime_internal.hpp"
+#include "dist_index.hpp"
 #include "snapshot.hpp"
 #include <sys/stat.h>
 #include "../../tests/oracle.hpp"
@@ -226,6 +227,20 @@ static void test_math() {
     uint32_t rows_pad[24] = {};
     engram_hash_row(0, pad, rows_pad);
     for (int col = 0; col < 24; ++col) CHECK(rows_dead[col] == rows_pad[col]);
+    /* Local 8-column hashing matches the full 24-column result for both layers. */
+    for (int layer_idx = 0; layer_idx < 2; ++layer_idx) {
+        uint32_t cols[8];
+        for (int j = 0; j < 8; ++j) cols[j] = uint32_t((j * 3 + layer_idx) % 24);
+        for (int t = 0; t < 4; ++t) {
+            int64_t in[4] = {int64_t(1 + t), int64_t(2 + t), int64_t(3 + t), int64_t(4 + t)};
+            if (t == 3) in[1] = -1;
+            uint32_t full[24] = {};
+            uint32_t local[8] = {};
+            engram_hash_row(layer_idx, in, full);
+            engram_hash_cols(layer_idx, in, cols, local);
+            for (int j = 0; j < 8; ++j) CHECK(local[j] == full[cols[j]]);
+        }
+    }
     /* Vision grid sizing from image_processor.py. */
     int lh = 0, lw = 0, vh = 0, vw = 0;
     CHECK(plan_image_grid(1920, 1080, &lh, &lw, &vh, &vw) == 968);
@@ -1871,12 +1886,15 @@ static void test_model_table() {
         CHECK(cache.pin.ngram_idx == 1 && cache.pin.layer_idx == 0);
         uint64_t rows = 0;
         for (auto col : kExpectedCols[rank])
-            if (col/8 == 1) rows += hm_engram_bucket_prime(0,col);
+            if (col/8 == 1) { rows = hm_engram_bucket_prime(0,col); break; }
         CHECK(cache.pin.row_count == rows);
         std::printf("cache rank%u tier0=%zu tier1_rows_per_layer=%u tier1=%zu reserve=%zu\n",
                     rank,size_t(rows)*HM_ENGRAM_ROW_SLOT_BYTES,cache.tier1_rows,
                     2*kTier1BytesPerRow*cache.tier1_rows,kEngramReserve);
-        CHECK(cache.tier1_rows == (budget-(256u<<20)-rows*HM_ENGRAM_ROW_SLOT_BYTES)/2/384);
+        CHECK(rows*HM_ENGRAM_ROW_SLOT_BYTES <= (budget-(256u<<20))/2);
+        CHECK(cache.tier1_rows ==
+              std::min<uint64_t>((budget-(256u<<20)-rows*HM_ENGRAM_ROW_SLOT_BYTES)/2/384,
+                                 10000000));
         auto small = engram_policy(e.w,rank,4ull<<30);
         CHECK(!small.pin.row_count && small.tier1_rows == ((4ull<<30)-(256u<<20))/2/384);
         CHECK(!engram_policy(e.w,rank,1u<<20).tier1_rows);
@@ -3290,6 +3308,8 @@ decltype(hm_rdma_engine_exchange_inline) __real_hm_rdma_engine_exchange_inline;
 hm_transport_status_t __real_hm_rdma_exchange_idle_worker(
     hm_rdma_engine_t *, hm_rdma_inline_exchange_t *, uint64_t, uint32_t);
 decltype(hm_rdma_engine_acquire_ex) __real_hm_rdma_engine_acquire_ex;
+decltype(hm_rdma_engine_slot_layout) __real_hm_rdma_engine_slot_layout;
+decltype(hm_rdma_engine_next_seq) __real_hm_rdma_engine_next_seq;
 decltype(hm_rdma_allgather_bytes) __real_hm_rdma_allgather_bytes;
 decltype(hm_rdma_allreduce_signal) __real_hm_rdma_allreduce_signal;
 decltype(hm_rdma_engine_allreduce) __real_hm_rdma_engine_allreduce;
@@ -4682,8 +4702,9 @@ struct LocalReduction {
     std::vector<float> tx;
     std::vector<uint16_t> result;
     unsigned calls = 0, fail_at = UINT32_MAX;
+    unsigned slots = 2;
     bool wrong_signal = false, omit_signal = false;
-    void *mapped[2]{};
+    void *mapped[4]{};
 };
 extern "C" hm_transport_status_t __wrap_hm_rdma_engine_acquire_ex(hm_rdma_engine_t *rdma,
         unsigned bytes, unsigned mode, unsigned rows, unsigned cols, unsigned tail, hm_rdma_collective_t *c) {
@@ -4697,15 +4718,41 @@ extern "C" hm_transport_status_t __wrap_hm_rdma_engine_acquire_ex(hm_rdma_engine
     }
     c->payload_bytes = bytes;
     c->mode = mode;
+    c->seq = local.calls;
     c->input_bytes = fp32 ? bytes : bytes/2;
     c->output_bytes = bytes/2;
     c->input_dtype = fp32 ? HM_RDMA_DTYPE_FP32 : HM_RDMA_DTYPE_BF16;
     c->output_dtype = HM_RDMA_DTYPE_BF16;
-    c->slot = local.calls%2;
+    c->slot = local.calls%local.slots;
     c->tx = local.mapped[c->slot] ? local.mapped[c->slot] : local.tx.data();
     c->result_storage = local.mapped[c->slot] ? static_cast<void *>(static_cast<uint8_t *>(c->tx)+bytes) : local.result.data();
     c->result = c->result_storage;
     return HM_TRANSPORT_OK;
+}
+extern "C" hm_transport_status_t __wrap_hm_rdma_engine_slot_layout(
+        const hm_rdma_engine_t *rdma, uint64_t seq, uint32_t payload, uint32_t mode,
+        void **tx, void **result, uint32_t *input_bytes, uint32_t *output_bytes) {
+    if (real_fabric) return __real_hm_rdma_engine_slot_layout(rdma,seq,payload,mode,tx,result,input_bytes,output_bytes);
+    auto &local = *reinterpret_cast<LocalReduction *>(const_cast<hm_rdma_engine_t *>(rdma));
+    bool fp32 = mode == bf16_mode(payload/4,true);
+    if (!(fp32 || mode == bf16_mode(payload/4,false))) return HM_TRANSPORT_E_INVALID;
+    const unsigned slot = static_cast<unsigned>(seq % local.slots);
+    if (!local.mapped[0]) {
+        local.tx.resize(payload/4);
+        local.result.resize(payload/4);
+    }
+    *tx = local.mapped[slot] ? local.mapped[slot] : local.tx.data();
+    *result = local.mapped[slot]
+                  ? static_cast<void *>(static_cast<uint8_t *>(local.mapped[slot]) + payload)
+                  : static_cast<void *>(local.result.data());
+    *input_bytes = fp32 ? payload : payload/2;
+    *output_bytes = payload/2;
+    return HM_TRANSPORT_OK;
+}
+extern "C" uint64_t __wrap_hm_rdma_engine_next_seq(const hm_rdma_engine_t *rdma) {
+    if (real_fabric) return __real_hm_rdma_engine_next_seq(rdma);
+    auto &local = *reinterpret_cast<LocalReduction *>(const_cast<hm_rdma_engine_t *>(rdma));
+    return local.calls;
 }
 extern "C" hm_transport_status_t __wrap_hm_rdma_allgather_bytes(
         hm_rdma_engine_t *rdma, uint32_t slot, const size_t *offset, const size_t *len,
@@ -4886,6 +4933,376 @@ static void test_pipe_progress() {
     CHECK(pipe.turns.cancel(HM_ENGINE_E_PROTOCOL) == HM_ENGINE_E_HIP);
     e.pipe = nullptr;
     stop_prefill_worker(e);
+}
+
+static void test_pipe_queue_worker() {
+    Engine e;
+    LocalReduction local;
+    e.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&local);
+    e.fabric.connected = true;
+    e.fabric_slots = 2;
+    e.cfg.rank = 0;
+    start_prefill_worker(e);
+    CHECK(pipe_queue_idle(e));
+    CHECK(drain_pipe(e) == HM_ENGINE_OK);
+
+    auto enqueue = [&](PipeSignals &f, uint64_t seq, uint64_t ticket, unsigned input) {
+        f.produced = ticket;
+        f.done = 0;
+        const unsigned payload = 128;
+        const unsigned mode = bf16_mode(payload / 4, false);
+        void *tx = nullptr, *result = nullptr;
+        uint32_t in_bytes = 0, out_bytes = 0;
+        CHECK(hm_rdma_engine_slot_layout(e.fabric.rdma, seq, payload, mode, &tx, &result,
+                                         &in_bytes, &out_bytes) == HM_TRANSPORT_OK);
+        CHECK(input <= in_bytes);
+        PipeQueueJob job{};
+        job.job = {&f, ticket, input, {}};
+        job.seq = seq;
+        job.slot = uint32_t(seq % e.fabric_slots);
+        job.payload = payload;
+        job.mode = mode;
+        job.output = 0;
+        job.tx = tx;
+        job.result = result;
+        {
+            std::lock_guard<std::mutex> lock(e.pipe_queue.mu);
+            CHECK(e.pipe_queue.count < HM_RDMA_MAX_SLOTS);
+            e.pipe_queue.ring[e.pipe_queue.tail] = job;
+            e.pipe_queue.tail = (e.pipe_queue.tail + 1) % HM_RDMA_MAX_SLOTS;
+            ++e.pipe_queue.count;
+            e.pipe_queue.in_flight.fetch_add(1, std::memory_order_release);
+        }
+        e.pipe_queue.cv.notify_one();
+    };
+
+    PipeSignals sig[4]{};
+    local.calls = 0;
+    local.fail_at = UINT32_MAX;
+    for (uint64_t i = 0; i < 4; ++i) enqueue(sig[i], i, 10 + i, 64);
+    CHECK(drain_pipe(e) == HM_ENGINE_OK);
+    CHECK(pipe_queue_idle(e));
+    CHECK(local.calls == 4 && !e.fabric_fatal);
+    for (uint64_t i = 0; i < 4; ++i) CHECK(sig[i].done == 10 + i);
+
+    local.calls = 0;
+    local.fail_at = 1;
+    e.fabric_fatal = false;
+    for (uint64_t i = 0; i < 4; ++i) enqueue(sig[i], i, 20 + i, 64);
+    CHECK(drain_pipe(e) == HM_ENGINE_E_RDMA);
+    CHECK(local.calls == 2 && e.fabric_fatal);
+    CHECK(sig[0].done == 20);
+    for (uint64_t i = 1; i < 4; ++i) CHECK(sig[i].done == HM_RDMA_SIGNAL_ERROR);
+    CHECK(pipe_queue_idle(e));
+    CHECK(drain_pipe(e) == HM_ENGINE_OK);
+
+    local.calls = 0;
+    local.fail_at = UINT32_MAX;
+    e.fabric_fatal = false;
+    enqueue(sig[0], 0, 30, 64);
+    CHECK(drain_pipe(e) == HM_ENGINE_OK);
+    CHECK(local.calls == 1 && sig[0].done == 30 && pipe_queue_idle(e));
+
+    PipeSignals gated{};
+    local.calls = 0;
+    gated.produced = 0;
+    gated.done = 0;
+    {
+        const unsigned payload = 128;
+        const unsigned mode = bf16_mode(payload / 4, false);
+        void *tx = nullptr, *result = nullptr;
+        uint32_t in_bytes = 0, out_bytes = 0;
+        CHECK(hm_rdma_engine_slot_layout(e.fabric.rdma, 0, payload, mode, &tx, &result,
+                                         &in_bytes, &out_bytes) == HM_TRANSPORT_OK);
+        PipeQueueJob job{};
+        job.job = {&gated, 50, 64, {}};
+        job.seq = 0;
+        job.slot = 0;
+        job.payload = payload;
+        job.mode = mode;
+        job.output = 0;
+        job.tx = tx;
+        job.result = result;
+        {
+            std::lock_guard<std::mutex> lock(e.pipe_queue.mu);
+            e.pipe_queue.ring[e.pipe_queue.tail] = job;
+            e.pipe_queue.tail = (e.pipe_queue.tail + 1) % HM_RDMA_MAX_SLOTS;
+            ++e.pipe_queue.count;
+            e.pipe_queue.in_flight.fetch_add(1, std::memory_order_release);
+        }
+        e.pipe_queue.cv.notify_one();
+    }
+    CHECK(!pipe_queue_idle(e));
+    CHECK(local.calls == 0 && gated.done == 0);
+    __atomic_store_n(&gated.produced, 50, __ATOMIC_RELEASE);
+    CHECK(drain_pipe(e) == HM_ENGINE_OK);
+    CHECK(local.calls == 1 && gated.done == 50 && pipe_queue_idle(e));
+
+    PipeSignals cancelled{};
+    cancelled.produced = 0;
+    cancelled.done = 0;
+    local.calls = 0;
+    {
+        const unsigned payload = 128;
+        const unsigned mode = bf16_mode(payload / 4, false);
+        void *tx = nullptr, *result = nullptr;
+        uint32_t in_bytes = 0, out_bytes = 0;
+        CHECK(hm_rdma_engine_slot_layout(e.fabric.rdma, 0, payload, mode, &tx, &result,
+                                         &in_bytes, &out_bytes) == HM_TRANSPORT_OK);
+        PipeQueueJob job{};
+        job.job = {&cancelled, 60, 64, {}};
+        job.seq = 0;
+        job.slot = 0;
+        job.payload = payload;
+        job.mode = mode;
+        job.output = 0;
+        job.tx = tx;
+        job.result = result;
+        {
+            std::lock_guard<std::mutex> lock(e.pipe_queue.mu);
+            e.pipe_queue.ring[e.pipe_queue.tail] = job;
+            e.pipe_queue.tail = (e.pipe_queue.tail + 1) % HM_RDMA_MAX_SLOTS;
+            ++e.pipe_queue.count;
+            e.pipe_queue.in_flight.fetch_add(1, std::memory_order_release);
+        }
+        e.pipe_queue.cv.notify_one();
+    }
+    CHECK(!pipe_queue_idle(e));
+    stop_prefill_worker(e);
+    CHECK(cancelled.done == HM_RDMA_SIGNAL_ERROR);
+    CHECK(pipe_queue_idle(e));
+}
+
+// Host-side emulation of the two GPU stream signal kernels so the real pipe
+// enqueue path runs without a gfx1151 device.
+static bool fake_pipe_signal_ops = false;
+extern "C" bool real_ops_signal_seq(void *stream, uint64_t *flag, uint64_t seq)
+    __asm__("__real__ZN4hmrt3ops10signal_seqEPvPmm");
+extern "C" bool real_ops_wait_flag(void *stream, const uint64_t *flag, uint64_t seq,
+                                   uint32_t *device_error)
+    __asm__("__real__ZN4hmrt3ops9wait_flagEPvPKmmPj");
+extern "C" bool __wrap__ZN4hmrt3ops10signal_seqEPvPmm(void *stream, uint64_t *flag, uint64_t seq) {
+    if (!fake_pipe_signal_ops) return real_ops_signal_seq(stream, flag, seq);
+    __atomic_store_n(flag, seq, __ATOMIC_RELEASE);
+    return true;
+}
+extern "C" bool __wrap__ZN4hmrt3ops9wait_flagEPvPKmmPj(void *stream, const uint64_t *flag,
+                                                      uint64_t seq, uint32_t *device_error) {
+    if (!fake_pipe_signal_ops) return real_ops_wait_flag(stream, flag, seq, device_error);
+    if (!wait_ready(flag, seq) && device_error)
+        __atomic_store_n(device_error, 1u, __ATOMIC_RELEASE);
+    return true;
+}
+
+static void test_dist_index_pipe_queue() {
+    {
+        const char *name = "HALOMESH_DIST_INDEX";
+        const char *saved = std::getenv(name);
+        const std::optional<std::string> keep = saved ? std::optional<std::string>(saved) : std::nullopt;
+        auto check = [&](bool expect_ok, bool expect_on) {
+            auto e = std::make_unique<Engine>();
+            const bool ok = runtime_options(*e);
+            CHECK(ok == expect_ok);
+            if (expect_ok) CHECK(e->dist_index == expect_on);
+        };
+        CHECK(unsetenv(name) == 0);
+        check(true, false);
+        CHECK(setenv(name, "0", 1) == 0);
+        check(true, false);
+        for (auto bad : {"", "2", "-1", "true"}) {
+            CHECK(setenv(name, bad, 1) == 0);
+            check(false, false);
+        }
+        CHECK(setenv(name, "1", 1) == 0);
+        check(true, true);
+        CHECK((keep ? setenv(name, keep->c_str(), 1) : unsetenv(name)) == 0);
+    }
+
+    struct Fixture {
+        Engine a, b;
+        LocalReduction local;
+        PipeState pipe;
+        uint32_t device_error = 0;
+        hipStream_t streams[2]{};
+        void *reduce_src = nullptr, *reduce_dst = nullptr;
+        Fixture() {
+            local.slots = 4;
+            a.cfg.rank = 0;
+            a.cfg.world_size = 3;
+            b.owner = &a;
+            b.cfg = a.cfg;
+            a.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&local);
+            a.fabric.connected = true;
+            b.fabric = a.fabric;
+            a.fabric_slots = 4;
+            a.pipe = b.pipe = &pipe;
+            a.device_error = b.device_error = &device_error;
+            a.dist_index = true;
+            b.dist_index = a.dist_index;
+            CHECK(hipStreamCreateWithFlags(&streams[0], hipStreamNonBlocking) == hipSuccess);
+            CHECK(hipStreamCreateWithFlags(&streams[1], hipStreamNonBlocking) == hipSuccess);
+            a.stream = streams[0];
+            b.stream = streams[1];
+            constexpr unsigned flags = hipHostMallocMapped | hipHostMallocCoherent;
+            CHECK(hipHostMalloc(&a.signals, 2 * sizeof(PipeSignals), flags) == hipSuccess);
+            std::memset(a.signals, 0, 2 * sizeof(PipeSignals));
+            b.signals = a.signals + 1;
+            CHECK(hipHostMalloc(&a.gather_buf, 2 * kGatherBytes, flags) == hipSuccess);
+            std::memset(a.gather_buf, 0, 2 * kGatherBytes);
+            b.gather_buf = a.gather_buf + kGatherBytes;
+            for (auto &p : local.mapped) CHECK(hipHostMalloc(&p, 64u * 1024u, flags) == hipSuccess);
+            CHECK(hipHostMalloc(&reduce_src, size_t(kHidden) * sizeof(float), flags) == hipSuccess);
+            CHECK(hipHostMalloc(&reduce_dst, size_t(kHidden) * sizeof(float), flags) == hipSuccess);
+            start_prefill_worker(a);
+        }
+        ~Fixture() {
+            stop_prefill_worker(a);
+            CHECK(hipHostFree(reduce_src) == hipSuccess);
+            CHECK(hipHostFree(reduce_dst) == hipSuccess);
+            CHECK(hipHostFree(a.gather_buf) == hipSuccess);
+            CHECK(hipHostFree(a.signals) == hipSuccess);
+            for (auto p : local.mapped) CHECK(hipHostFree(p) == hipSuccess);
+            CHECK(hipStreamDestroy(streams[0]) == hipSuccess);
+            CHECK(hipStreamDestroy(streams[1]) == hipSuccess);
+        }
+    };
+
+    auto pack = [](Engine &lane, const dist_idx::ChunkPlan &cp, bool candidates, uint32_t tag) {
+        const uint32_t rows = cp.row_count[0];
+        std::vector<uint32_t> tok(size_t(rows) * kIndexTopK);
+        std::vector<uint32_t> blk(candidates ? size_t(rows) * kCandidateBlocks : 0);
+        for (size_t i = 0; i < tok.size(); ++i) tok[i] = tag + uint32_t(i);
+        for (size_t i = 0; i < blk.size(); ++i) blk[i] = tag + 0x100u + uint32_t(i);
+        auto *frame = reinterpret_cast<uint32_t *>(lane.gather_buf + cp.byte_offsets[0]);
+        CHECK(dist_idx::pack_frame(candidates, 0, rows,
+                                   rows ? tok.data() : nullptr,
+                                   candidates && rows ? blk.data() : nullptr,
+                                   frame, cp.byte_lengths[0] / sizeof(uint32_t)));
+    };
+    auto check_frame = [](const Engine &lane, const dist_idx::ChunkPlan &cp, bool candidates,
+                          uint32_t tag) {
+        const size_t sb = dist_idx::stride_bytes(candidates);
+        for (uint32_t r = 0; r < cp.row_count[0]; ++r) {
+            const uint8_t *row = lane.gather_buf + cp.byte_offsets[0] + size_t(r) * sb;
+            uint32_t status = 0;
+            std::memcpy(&status, row, sizeof(status));
+            CHECK(status == 0);
+            const auto *toks = reinterpret_cast<const uint32_t *>(row + sizeof(uint32_t));
+            for (size_t i = 0; i < kIndexTopK; ++i)
+                CHECK(toks[i] == tag + uint32_t(size_t(r) * kIndexTopK + i));
+            if (candidates) {
+                const auto *blks = toks + kIndexTopK;
+                for (size_t i = 0; i < kCandidateBlocks; ++i)
+                    CHECK(blks[i] == tag + 0x100u + uint32_t(size_t(r) * kCandidateBlocks + i));
+            }
+        }
+        for (unsigned rank = 1; rank < 3; ++rank) {
+            const uint8_t *peer = lane.gather_buf + cp.byte_offsets[rank];
+            for (size_t i = 0; i < cp.byte_lengths[rank]; ++i) CHECK(peer[i] == uint8_t(rank));
+        }
+    };
+
+    fake_pipe_signal_ops = true;
+    {
+        Fixture f;
+        CHECK(pipe_queue_idle(f.a));
+        CHECK(drain_pipe(f.a) == HM_ENGINE_OK);
+        CHECK(f.pipe.next_seq == 0 && !f.pipe.seq_valid);
+        CHECK(hm_rdma_engine_next_seq(f.a.fabric.rdma) == 0);
+
+        constexpr uint32_t kRows = 8192;
+        dist_idx::ChunkPlan half[2]{}, cand[2]{};
+        CHECK(dist_idx::chunk_count(kRows, false, kGatherBytes) == 2);
+        CHECK(dist_idx::build_chunk_plan(kRows, false, 0, kGatherBytes, half[0]));
+        CHECK(dist_idx::build_chunk_plan(kRows, false, 1, kGatherBytes, half[1]));
+        CHECK(dist_idx::chunk_count(1024, true, kGatherBytes) == 2);
+        CHECK(dist_idx::build_chunk_plan(1024, true, 0, kGatherBytes, cand[0]));
+        CHECK(dist_idx::build_chunk_plan(1024, true, 1, kGatherBytes, cand[1]));
+
+        uint64_t expected = 0;
+        uint64_t tickets[2]{};
+        auto gather = [&](Engine &lane, unsigned lane_id, const dist_idx::ChunkPlan &cp,
+                          bool candidates, uint32_t tag) {
+            pack(lane, cp, candidates, tag);
+            CHECK(allgather_index_chunk(lane, cp.byte_offsets, cp.byte_lengths, lane.gather_buf) ==
+                  HM_ENGINE_OK);
+            CHECK(lane.ticket == ++tickets[lane_id]);
+            CHECK(f.pipe.seq_valid);
+            CHECK(f.pipe.last_gather[lane_id].consumed == &lane.signals->consumed);
+            CHECK(f.pipe.last_gather[lane_id].ticket == lane.ticket);
+            CHECK(f.pipe.next_seq == ++expected);
+            CHECK(hm_rdma_engine_next_seq(f.a.fabric.rdma) == expected);
+            CHECK(lane.signals->consumed == lane.ticket);
+            check_frame(lane, cp, candidates, tag);
+        };
+        auto reduce = [&](Engine &lane, unsigned lane_id, uint32_t tag) {
+            auto *src = static_cast<float *>(f.reduce_src);
+            auto *dst = static_cast<uint16_t *>(f.reduce_dst);
+            std::vector<float> values(kHidden);
+            for (unsigned i = 0; i < kHidden; ++i) {
+                values[i] = float(int((i + tag) % 29) - 14) / 8.f;
+                src[i] = values[i];
+            }
+            std::memset(dst, 0, size_t(kHidden) * sizeof(uint16_t));
+            CHECK(allreduce_f32_to_bf16(lane, src, dst, kHidden) == HM_ENGINE_OK);
+            CHECK(lane.ticket == ++tickets[lane_id]);
+            CHECK(f.pipe.next_seq == ++expected);
+            CHECK(hm_rdma_engine_next_seq(f.a.fabric.rdma) == expected);
+            CHECK(hipStreamSynchronize(static_cast<hipStream_t>(lane.stream)) == hipSuccess);
+            for (unsigned i = 0; i < kHidden; ++i) CHECK(dst[i] == f32_to_bf16(values[i]));
+            CHECK(f.device_error == 0);
+        };
+
+        // Interleave both lanes' gathers with reduction jobs across all four
+        // slots; every transfer advances next_seq exactly once.
+        gather(f.a, 0, half[0], false, 0x10000u);
+        gather(f.b, 1, half[1], false, 0x20000u);
+        reduce(f.a, 0, 1);
+        gather(f.b, 1, cand[0], true, 0x30000u);
+        gather(f.a, 0, cand[1], true, 0x40000u);
+        reduce(f.b, 1, 2);
+        reduce(f.a, 0, 3);
+        gather(f.b, 1, half[0], false, 0x50000u);
+        reduce(f.a, 0, 4);
+        gather(f.b, 1, half[1], false, 0x60000u);
+        CHECK(f.pipe.next_seq == expected && expected == 10);
+        CHECK(hm_rdma_engine_next_seq(f.a.fabric.rdma) == expected);
+        CHECK(drain_pipe(f.a) == HM_ENGINE_OK);
+        CHECK(pipe_queue_idle(f.a));
+    }
+
+    // A failed gather must surface HM_ENGINE_E_RDMA, poison the fabric, mark
+    // the done signal as error and keep the pipe/transport sequence aligned.
+    for (uint64_t fault : {0ull, 1ull}) {
+        Fixture f;
+        dist_idx::ChunkPlan cp{};
+        CHECK(dist_idx::build_chunk_plan(1024, true, 0, kGatherBytes, cp));
+        f.local.fail_at = fault;
+        uint64_t expected = 0;
+        if (fault) {
+            pack(f.a, cp, true, 0x70000u);
+            CHECK(allgather_index_chunk(f.a, cp.byte_offsets, cp.byte_lengths, f.a.gather_buf) ==
+                  HM_ENGINE_OK);
+            ++expected;
+        }
+        auto &lane = fault ? f.b : f.a;
+        pack(lane, cp, true, 0x80000u);
+        CHECK(allgather_index_chunk(lane, cp.byte_offsets, cp.byte_lengths, lane.gather_buf) ==
+              HM_ENGINE_E_RDMA);
+        ++expected;
+        CHECK(f.a.fabric_fatal);
+        CHECK(lane.signals->done == HM_RDMA_SIGNAL_ERROR);
+        CHECK(f.pipe.next_seq == expected);
+        CHECK(hm_rdma_engine_next_seq(f.a.fabric.rdma) == expected);
+        CHECK(drain_pipe(f.a) == HM_ENGINE_E_RDMA);
+        CHECK(pipe_queue_idle(f.a));
+        CHECK(drain_pipe(f.a) == HM_ENGINE_OK);
+        auto &probe = fault ? f.a : f.b;
+        CHECK(allgather_index_chunk(probe, cp.byte_offsets, cp.byte_lengths, probe.gather_buf) ==
+              HM_ENGINE_E_RDMA);
+        CHECK(f.pipe.next_seq == expected);
+    }
+    fake_pipe_signal_ops = false;
 }
 
 static void test_cp_progress() {
@@ -6574,6 +6991,29 @@ static void test_shortlist() {
         for (uint32_t i = 0; i < n; ++i)
             CHECK((shortlist_key(logits[order[i]], order[i]) >= keys[k-1]) == (i < k));
     }
+}
+
+static void test_mla_direct_feed_option() {
+    const char *name = "HALOMESH_MLA_DIRECT_FEED";
+    const char *saved = std::getenv(name);
+    const std::optional<std::string> keep = saved ? std::optional<std::string>(saved) : std::nullopt;
+    auto check = [&](bool expect_ok, bool expect_on) {
+        auto e = std::make_unique<Engine>();
+        const bool ok = runtime_options(*e);
+        CHECK(ok == expect_ok);
+        if (expect_ok) CHECK(e->mla_direct_feed == expect_on);
+    };
+    CHECK(unsetenv(name) == 0);
+    check(true, false);
+    CHECK(setenv(name, "0", 1) == 0);
+    check(true, false);
+    for (auto bad : {"", "2", "-1", "true", "0x1", "1 "}) {
+        CHECK(setenv(name, bad, 1) == 0);
+        check(false, false);
+    }
+    CHECK(setenv(name, "1", 1) == 0);
+    check(true, true);
+    CHECK((keep ? setenv(name, keep->c_str(), 1) : unsetenv(name)) == 0);
 }
 
 static void test_tier1_fusions() {
@@ -8313,6 +8753,45 @@ static void test_dspine2_early_stop_and_resolve_compact() {
     }
 }
 
+static void test_engram_policy_budget() {
+    /* Live rotation: every rank owns 2 columns in one family and 3 in each other. */
+    static const uint32_t kCols[2][8] = {
+        {0, 3, 6, 8, 11, 14, 17, 20},
+        {0, 3, 8, 11, 14, 17, 20, 23},
+    };
+    const uint64_t gi = 1ull << 30;
+    for (int t = 0; t < 2; ++t) {
+        ModelWeights w;
+        uint64_t next_start[3] = {0, 0, 0};
+        uint64_t family1_first = 0;
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t col = kCols[t][i];
+            const uint32_t family = col / 8;
+            w.engram_cols[0][i] = col;
+            w.engram_col_starts[0][i] = next_start[family];
+            if (family == 1 && !next_start[1]) family1_first = next_start[1];
+            next_start[family] += hm_engram_bucket_prime(0, col);
+        }
+        const uint64_t budget = t == 0 ? uint64_t(8.5 * gi) : 13 * gi;
+        uint32_t first_family1_col = 0;
+        for (int i = 0; i < 8; ++i)
+            if (kCols[t][i] / 8 == 1) { first_family1_col = kCols[t][i]; break; }
+        const uint64_t pin_rows = hm_engram_bucket_prime(0, first_family1_col);
+        auto pol = engram_policy(w, 0, budget);
+        CHECK(pol.pin.ngram_idx == 1 && pol.pin.layer_idx == 0);
+        CHECK(pol.pin.local_row_start == family1_first);
+        CHECK(pol.pin.row_count == pin_rows);
+        CHECK(pin_rows * HM_ENGRAM_ROW_SLOT_BYTES <= (budget - (256u << 20)) / 2);
+        const uint64_t left = budget - (256u << 20) - pin_rows * HM_ENGRAM_ROW_SLOT_BYTES;
+        const uint64_t tier1 = std::min<uint64_t>(left / 2 / kTier1BytesPerRow, 10000000);
+        CHECK(pol.tier1_rows == tier1);
+        CHECK(pol.tier1_rows >= 1000000);
+        auto none = engram_policy(w, 0, 4 * gi);
+        CHECK(!none.pin.row_count);
+        CHECK(none.tier1_rows == ((4 * gi) - (256u << 20)) / 2 / kTier1BytesPerRow);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 1) {
         if (argc != 2 || std::string_view(argv[1]) != "--fabric-parity" || !gpu_tests() ||
@@ -8419,6 +8898,8 @@ int main(int argc, char **argv) {
     test_switches();
     test_dspark_options();
     test_pipe_progress();
+    test_pipe_queue_worker();
+    test_dist_index_pipe_queue();
     test_cp_progress();
     test_cp_graph();
     test_pipe_transfers();
@@ -8456,9 +8937,11 @@ int main(int argc, char **argv) {
     test_inline_pick_batch();
     test_long_kv_batches();
     test_head_chunks();
+    test_engram_policy_budget();
     test_workspace_layout();
     test_workspace_bounds();
     test_tier1_fusions();
+    test_mla_direct_feed_option();
     test_hc_proj_sinkhorn_m9_16();
     test_fused_dedup_m9_16();
     test_sharded_gpu_spec_sampling();

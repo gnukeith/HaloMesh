@@ -20,6 +20,7 @@ __device__ __forceinline__ unsigned phase_thread() {
 //   - Direct part-0 value staging during QK (eliminates transpose(0) and shrinks first_k by 4 KiB).
 //   - Pre-materialized kv[1] peer before fetch(2) (eliminates vmcnt(0) stall on fetch(2)).
 //   - Batched QK LDS reduction and PV ds_load_b32 bursts (removes serial lgkmcnt(0) stalls).
+template <bool Direct>
 __global__ __launch_bounds__(512, 8) void attention_prefill(hm_attention p, unsigned *err) {
     using Acc = float __attribute__((ext_vector_type(8)));
     constexpr unsigned Packs = 2, Keys = 16, heads = 16 * Packs;
@@ -100,9 +101,16 @@ __global__ __launch_bounds__(512, 8) void attention_prefill(hm_attention p, unsi
         auto fetch = [&](unsigned first_frag) {
             if (k < 0) return;
 #pragma unroll
-            for (unsigned j = first_frag; j < first_frag + 2; ++j)
-                __builtin_memcpy(&kv[j], cache + size_t(k) * 512 + channel + 32 * j + 16 * half,
-                                 sizeof(BfFragment));
+            for (unsigned j = first_frag; j < first_frag + 2; ++j) {
+                unsigned c = channel + 32 * j + 16 * half;
+                if constexpr (Direct) {
+                    if (k >= HM_DIRECT_GROUP) {
+                        decode_latent_into(kv[j], direct_latent(p, k), c, err);
+                        continue;
+                    }
+                }
+                __builtin_memcpy(&kv[j], cache + size_t(k) * 512 + c, sizeof(BfFragment));
+            }
         };
         fetch(0);
         Acc dot[Packs]{};

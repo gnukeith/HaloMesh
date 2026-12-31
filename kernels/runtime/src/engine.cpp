@@ -1,4 +1,5 @@
 #include "runtime_internal.hpp"
+#include "dist_index.hpp"
 #include "snapshot.hpp"
 
 #include <hip/hip_runtime.h>
@@ -322,6 +323,8 @@ void scrub_host_staging(Engine &e, bool dma_safe) {
     scrub_host_vec(e.p_raw_buf, true);
     scrub_host_vec(e.p_raw_batch_buf, true);
     scrub_host_vec(e.gather_stage_buf, true);
+    scrub_host_vec(e.dist_idx_buf, true);
+    if (e.lane_b) scrub_host_vec(e.lane_b->dist_idx_buf, true);
     scrub_host_vec(e.dspine2_pkt_local, true);
     scrub_host_vec(e.dspine2_merged_ids, true);
     scrub_host_vec(e.dspine2_merged_vals, true);
@@ -335,17 +338,22 @@ void scrub_host_staging(Engine &e, bool dma_safe) {
 static bool stop_prefill_worker_bounded(Engine &e,
                                         std::chrono::steady_clock::time_point deadline) {
     auto &w = e.worker;
-    if (!w.thread.joinable()) return true;
+    if (!w.thread.joinable() && !e.pipe_queue.thread.joinable()) return true;
     w.stop_requested.store(true, std::memory_order_release);
     w.state.store(Engine::PrefillWorker::Stop, std::memory_order_release);
     w.state.notify_one();
-    while (!w.exited.load(std::memory_order_acquire)) {
+    request_pipe_queue_stop(e);
+    while ((w.thread.joinable() && !w.exited.load(std::memory_order_acquire)) ||
+           !pipe_queue_exited(e)) {
         if (std::chrono::steady_clock::now() >= deadline) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    w.thread.join();
-    w.state.store(Engine::PrefillWorker::Idle, std::memory_order_release);
-    w.stop_requested.store(false, std::memory_order_release);
+    if (w.thread.joinable()) {
+        w.thread.join();
+        w.state.store(Engine::PrefillWorker::Idle, std::memory_order_release);
+        w.stop_requested.store(false, std::memory_order_release);
+    }
+    join_pipe_queue(e);
     return true;
 }
 
@@ -639,6 +647,7 @@ static void *coherent_alloc(size_t bytes, void *);
 static hm_engine_status_t init_lanes(Engine &e) {
     e.gather_buf = static_cast<uint8_t *>(coherent_alloc(kGatherBytes*(1+unsigned(e.pingpong)),nullptr));
     if (!e.gather_buf) return HM_ENGINE_E_HIP;
+    if (e.dist_index) e.dist_idx_buf.assign(dist_idx::kHostScratchWords, 0u);
     if (!e.pingpong) return HM_ENGINE_OK;
     auto &b = *(e.lane_b = std::make_unique<Engine>());
     b.owner = &e;
@@ -648,8 +657,12 @@ static hm_engine_status_t init_lanes(Engine &e) {
     b.pair_qkv = e.pair_qkv;
     b.kv_unpack_reuse = e.kv_unpack_reuse;
     b.tier1_fusions = e.tier1_fusions;
+    b.dist_index = e.dist_index;
+    b.mla_direct_feed = e.mla_direct_feed;
     b.grouped_min = e.grouped_min;
+    b.moe_panel = e.moe_panel;
     b.gather_buf = e.gather_buf+kGatherBytes;
+    if (b.dist_index) b.dist_idx_buf.assign(dist_idx::kHostScratchWords, 0u);
     b.slot_seq.resize(kMaxSeqSlots);
     hipStream_t stream;
     if (hipStreamCreateWithFlags(&stream,hipStreamNonBlocking) != hipSuccess) return HM_ENGINE_E_HIP;
@@ -945,19 +958,30 @@ EngramPolicy engram_policy(const ModelWeights &w, unsigned rank, uint64_t budget
     EngramPolicy policy;
     if (budget <= kEngramReserve) return policy;
     budget -= kEngramReserve;
-    // Pin a complete, contiguous Layer-1 family, in preference order. Partial
-    // prefixes disproportionately serve a single column and displace Tier-1.
+    // Pin whole contiguous Layer-1 columns of the first fitting family, in
+    // preference order. Cap the pin at half the hot budget so Tier-1 always
+    // keeps enough capacity to hold the repeated-row working set; a full
+    // 2-column family costs ~8.7 GB and starves Tier-1 on 8.5-9 GiB budgets.
+    const uint64_t pin_cap = budget / 2;
     for (unsigned family : {1u,2u,0u}) {
         uint64_t first = 0, rows = 0;
-        bool contiguous = true;
+        unsigned cols = 0;
         for (unsigned i = 0; i < 8; ++i) {
-            unsigned col = w.engram_cols[0][i];
+            const unsigned col = w.engram_cols[0][i];
             if (col/HM_ENGRAM_N_HEADS != family) continue;
-            if (!rows) first = w.engram_col_starts[0][i];
-            if (first+rows != w.engram_col_starts[0][i]) contiguous = false;
-            rows += hm_engram_bucket_prime(0,col);
+            const uint64_t start = w.engram_col_starts[0][i];
+            const uint64_t prime = hm_engram_bucket_prime(0,col);
+            if (!cols) {
+                first = start;
+                rows = prime;
+                cols = 1;
+                continue;
+            }
+            if (first+rows != start || (rows+prime)*HM_ENGRAM_ROW_SLOT_BYTES > pin_cap) break;
+            rows += prime;
+            ++cols;
         }
-        if (!rows || !contiguous || rows > budget/HM_ENGRAM_ROW_SLOT_BYTES) continue;
+        if (!cols || rows*HM_ENGRAM_ROW_SLOT_BYTES > pin_cap) continue;
         policy.pin = {0,rank,family,first,rows};
         budget -= rows*HM_ENGRAM_ROW_SLOT_BYTES;
         break;
@@ -1023,7 +1047,7 @@ bool runtime_options(Engine &e) {
         return r.ec == std::errc{} && r.ptr == end && x >= lo && x <= hi;
     };
     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
-    uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0;
+    uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0, dist_idx_opt = 0, mla_direct = 0;
     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
         !number("HALOMESH_VISION_WMMA_ATTN",e.vision_wmma,0,1) ||
         !number("HALOMESH_VISION_SLICE_LAYERS",e.vision_slice,0,32) ||
@@ -1033,6 +1057,8 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_V16_PAIR_QKV", pair, 0, 1) ||
         !number("HALOMESH_CP_GRAPH", cp, 0, 1) ||
         !number("HALOMESH_TIER1_FUSIONS", tier1, 0, 1) ||
+        !number("HALOMESH_DIST_INDEX", dist_idx_opt, 0, 1) ||
+        !number("HALOMESH_MLA_DIRECT_FEED", mla_direct, 0, 1) ||
         !number("HALOMESH_RDMA_ZEROCOPY", zero, 0, 1) ||
         !number("HALOMESH_GPU_SPIN_SYNC", spin, 0, 1) ||
         !number("HALOMESH_HIP_GRAPHS", graphs, 0, 1) ||
@@ -1040,6 +1066,7 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_PREFILL_PINGPONG", ping, 0, 1) ||
         !number("HALOMESH_PREFILL_PINGPONG_MIN", e.pingpong_min, 1, kMaxRows) ||
         !number("HALOMESH_MOE_GROUPED_MIN_M", e.grouped_min, 17, kMoeGroupedMaxRows) ||
+        !number("HALOMESH_MOE_PANEL", e.moe_panel, 0, 3) ||
         !number("HALOMESH_DSPARK_K", e.dspark_k, 1, kMtpBlock) ||
         !number("HALOMESH_DSPINE2_K", e.dspine2_k, 1, kDspine2Block) ||
         !number("HALOMESH_SPEC_MAX_ACTIVE", e.spec_max_active, 1, kSpecSlots) ||
@@ -1074,6 +1101,8 @@ bool runtime_options(Engine &e) {
     e.pair_qkv = pair;
     e.cp_graph = cp;
     e.tier1_fusions = tier1;
+    e.dist_index = dist_idx_opt;
+    e.mla_direct_feed = mla_direct != 0;
     e.hip_graphs = graphs;
     e.adaptive = adaptive;
     e.gpu_spin_sync = spin;
@@ -1098,10 +1127,12 @@ static uint32_t fabric_readiness_signature(const Engine &e) {
                          unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
                          e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
                          e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
-                         uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), kInlinePicks,
+                         uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), uint32_t(e.dist_index),
+                         kInlinePicks,
                          e.suffix_limit, e.suffix_min, e.dspark_k, e.dspine2_k, dspine2_prob_bits,
                          e.spec_max_active, e.spec_multi_k, e.shortlist,
-                         e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
+                         e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.moe_panel,
+                         e.pingpong_min,
                          kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
                          uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync)})
         signature = (signature ^ opt) * 16777619u;
@@ -1941,7 +1972,8 @@ static hm_engine_status_t purge_rank(Engine &e, uint64_t scope, ScopeOp op) {
     const bool strict = op == ScopeOp::Revoke;
     hm_engine_status_t local_st = HM_ENGINE_OK;
     const bool worker_idle =
-        e.worker.state.load(std::memory_order_acquire) == Engine::PrefillWorker::Idle;
+        e.worker.state.load(std::memory_order_acquire) == Engine::PrefillWorker::Idle &&
+        pipe_queue_idle(e);
     const bool cp_idle = !e.cp_capture();
     const bool can_touch_gpu = !strict || (worker_idle && cp_idle);
     if (!can_touch_gpu)

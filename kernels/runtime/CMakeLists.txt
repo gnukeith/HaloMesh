@@ -123,7 +123,9 @@ target_link_options(test_runtime PRIVATE -Wl,--wrap=hm_rdma_engine_exchange_inli
     -Wl,--wrap=hm_rdma_engine_terminal_status_recv
     -Wl,--wrap=hm_rdma_engine_health -Wl,--wrap=hipStreamSynchronize
     -Wl,--wrap=hm_rdma_engine_acquire_ex -Wl,--wrap=hm_rdma_engine_allreduce
-    -Wl,--wrap=hm_rdma_allreduce_signal -Wl,--wrap=hm_rdma_allgather_bytes)
+    -Wl,--wrap=hm_rdma_allreduce_signal -Wl,--wrap=hm_rdma_allgather_bytes
+    -Wl,--wrap=hm_rdma_engine_slot_layout -Wl,--wrap=hm_rdma_engine_next_seq
+    -Wl,--wrap=_ZN4hmrt3ops10signal_seqEPvPmm -Wl,--wrap=_ZN4hmrt3ops9wait_flagEPvPKmmPj)
 target_link_libraries(test_runtime PRIVATE
     "${HALOMESH_KERNEL_ARCHIVE}" halomesh_transport_pic
     ${AMD_HIP64} ${IBVERBS} OpenSSL::Crypto Threads::Threads dl)
@@ -146,7 +148,7 @@ enable_testing()
 # dispatch, lifecycle, eviction and Pod-13 reviewer tests share one object
 # library so a single cross-build qualifies every vision peer slice.
 foreach(name IN ITEMS test_vision_dpp_v2 test_vision_v1b test_vision_paired
-                      test_vision_fused_independent)
+                      test_vision_fused_independent test_dist_index)
     add_executable(${name} tests/${name}.cpp)
     target_include_directories(${name} PRIVATE "${ROOT}/src")
     target_compile_options(${name} PRIVATE -Wall -Wextra -Werror
@@ -187,6 +189,8 @@ target_link_options(test_vision_dispatch PRIVATE
 vision_runtime_test(vision_pod13_integration tests/test_vision_pod13_integration.cpp)
 target_link_options(vision_pod13_integration PRIVATE
     -Wl,--wrap=hm_rdma_engine_exchange_inline -Wl,--wrap=hm_rdma_broadcast_bytes)
+
+target_include_directories(test_dist_index PRIVATE "${ROOT}/../hip" "${KERNEL_INC}")
 
 add_test(NAME runtime_tests COMMAND test_runtime)
 add_test(NAME vision_exact COMMAND vision_exact)

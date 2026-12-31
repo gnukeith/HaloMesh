@@ -52,9 +52,31 @@ HM_PAGE TilePosition attention_group(unsigned row, unsigned first, unsigned pack
     return {row, first + 16 * pack};
 }
 
+// Opt-in direct-feed: kv rows remain the shared window bank, while selected
+// compressed rows are tagged with (page, row-in-page) and decoded in-tile.
+HM_PAGE bool attention_direct(hm_attention p) { return p.kv && p.pages.data; }
+HM_PAGE const uint8_t *direct_latent(hm_attention p, int k) {
+    unsigned page = unsigned(k & ~HM_DIRECT_GROUP) >> 9;
+    unsigned rp = unsigned(k) & HM_DIRECT_ROW_MASK;
+    return p.pages.data + size_t(page) * HM_KV_PAGE_BYTES + size_t(rp) * HM_LATENT_BYTES;
+}
+
 // n bounds a shared cache index. Only the index list has a per-query stride.
 HM_PAGE int attention_index(hm_attention p, unsigned r, unsigned i) {
     int k = p.indices[size_t(r) * p.width + i];
+    if (attention_direct(p)) {
+        if (k == -1) return -1;
+        if (k >= HM_DIRECT_GROUP) {
+            unsigned page = unsigned(k & ~HM_DIRECT_GROUP) >> 9;
+            unsigned rp = unsigned(k) & HM_DIRECT_ROW_MASK;
+            return page < p.pages.page_count && rp < HM_PAGE_ROWS ? k : -2;
+        }
+        if (k < 0 || k >= int(p.n)) return -2;
+        if (p.tree && unsigned(k) >= p.tree_start &&
+            !(p.tree[r] & (1u << (unsigned(k) - p.tree_start))))
+            return -1;
+        return k;
+    }
     if (k < -1 || k >= int(p.n)) return -2;
     if (k >= 0 && p.tree && unsigned(k) >= p.tree_start &&
         !(p.tree[r] & (1u << (unsigned(k) - p.tree_start))))

@@ -1,4 +1,5 @@
 #include "runtime_internal.hpp"
+#include "dist_index.hpp"
 #include "worker_command.hpp"
 #include <chrono>
 #include <cmath>
@@ -222,6 +223,19 @@ static hm_engine_status_t run(Engine &e, hm_rdma_collective_t &c) {
 }
 
 hm_engine_status_t record_consumed(Engine &e, uint32_t slot) {
+    if (slot == UINT32_MAX && e.pipe) {
+        bool recorded = false;
+        for (unsigned i = 0; i < e.fabric_slots && i < HM_RDMA_MAX_SLOTS; ++i) {
+            if (!e.slot_consumed[i]) continue;
+            if (hipEventRecord(static_cast<hipEvent_t>(e.slot_consumed[i]),
+                               static_cast<hipStream_t>(e.stream)) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+            e.slot_consume_gen[i] = ++e.consume_gen;
+            e.consuming = true;
+            recorded = true;
+        }
+        if (recorded) return HM_ENGINE_OK;
+    }
     const uint32_t s = slot == UINT32_MAX ? e.last_acquired_slot : slot;
     if (s < e.fabric_slots && s < HM_RDMA_MAX_SLOTS && e.slot_consumed[s]) {
         if (hipEventRecord(static_cast<hipEvent_t>(e.slot_consumed[s]),
@@ -243,6 +257,136 @@ static hm_engine_status_t copy_result(Engine &e, const hm_rdma_collective_t &c, 
     if (hipMemcpyAsync(dst, c.result, bytes, e.rdma_zero_copy ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice,
                        static_cast<hipStream_t>(e.stream)) != hipSuccess) return HM_ENGINE_E_HIP;
     return record_consumed(e, c.slot);
+}
+
+static void pipe_fail_pending_locked(Engine &e, hm_engine_status_t status) {
+    auto &q = e.pipe_queue;
+    if (status != HM_ENGINE_OK && q.error == HM_ENGINE_OK) q.error = status;
+    while (q.count > 0) {
+        auto &job = q.ring[q.head];
+        __atomic_store_n(&job.job.signals->done, HM_RDMA_SIGNAL_ERROR, __ATOMIC_RELEASE);
+        q.head = (q.head + 1) % HM_RDMA_MAX_SLOTS;
+        --q.count;
+        q.in_flight.fetch_sub(1, std::memory_order_release);
+    }
+}
+
+static hm_engine_status_t run_pipe_job(Engine &e, const PipeQueueJob &job) {
+    auto &f = *job.job.signals;
+    auto stopped = [&] {
+        return e.worker.stop_requested.load(std::memory_order_acquire) ||
+               e.pipe_queue.stop_requested.load(std::memory_order_acquire);
+    };
+    hm_engine_status_t st = HM_ENGINE_E_HIP;
+    if (!stopped() &&
+        wait_ready(&f.produced, job.job.ticket, &e.fabric_fatal,
+                   &e.pipe_queue.stop_requested) &&
+        !stopped() &&
+        valid_signal(__atomic_load_n(&f.produced, __ATOMIC_ACQUIRE), job.job.ticket)) {
+        if (!job.job.gather.buffer) {
+            hm_rdma_collective_t c{};
+            auto rc = hm_rdma_engine_acquire_ex(e.fabric.rdma, job.payload, job.mode, 0, 0, 0, &c);
+            st = map_t_at(rc, "acquire", job.payload, job.mode);
+            if (st == HM_ENGINE_OK) {
+                auto *result = hm_rdma_collective_result_storage(e.fabric.rdma, &c);
+                if (c.seq != job.seq || c.slot != job.slot || c.tx != job.tx ||
+                    result != job.result || job.job.input > c.input_bytes ||
+                    job.output > c.output_bytes) {
+                    st = HM_ENGINE_E_PROTOCOL;
+                } else {
+                    if (job.job.input < c.input_bytes)
+                        std::memset(static_cast<uint8_t *>(c.tx) + job.job.input, 0,
+                                    c.input_bytes - job.job.input);
+                    rc = hm_rdma_allreduce_signal(e.fabric.rdma, &c, &f.done, job.job.ticket);
+                    st = map_t_at(rc, "allreduce_signal", c.payload_bytes, c.mode);
+                    if (st == HM_ENGINE_OK && result && result == c.result &&
+                        valid_signal(__atomic_load_n(&f.done, __ATOMIC_ACQUIRE),
+                                     job.job.ticket)) {
+                        return st;
+                    }
+                    if (st == HM_ENGINE_OK) st = HM_ENGINE_E_RDMA;
+                }
+            }
+        } else {
+            if (hm_rdma_engine_next_seq(e.fabric.rdma) != job.seq) {
+                st = HM_ENGINE_E_PROTOCOL;
+            } else {
+                const auto &g = job.job.gather;
+                auto rc = hm_rdma_allgather_bytes(
+                    e.fabric.rdma, 0, g.offsets, g.bytes,
+                    g.buffer + g.offsets[e.cfg.rank], g.buffer);
+                st = map_t_at(rc, "allgather", g.bytes[e.cfg.rank], 0);
+            }
+            if (st == HM_ENGINE_OK) {
+                __atomic_store_n(&f.done, job.job.ticket, __ATOMIC_RELEASE);
+                return st;
+            }
+        }
+    } else {
+        auto seen = __atomic_load_n(&f.produced, __ATOMIC_ACQUIRE);
+        std::fprintf(stderr,
+                     "halomesh_runtime: pipe produced wait failed ticket=%llu seen=%llu fatal=%d\n",
+                     static_cast<unsigned long long>(job.job.ticket),
+                     static_cast<unsigned long long>(seen),
+                     int(e.fabric_fatal.load(std::memory_order_acquire)));
+    }
+    if (st != HM_ENGINE_OK) e.fabric_fatal.store(true, std::memory_order_release);
+    __atomic_store_n(&f.done, st == HM_ENGINE_OK ? job.job.ticket : HM_RDMA_SIGNAL_ERROR,
+                     __ATOMIC_RELEASE);
+    return st;
+}
+
+static void pipe_queue_main(Engine &e) {
+    auto &q = e.pipe_queue;
+    struct ExitGuard {
+        Engine::PipeQueue &q;
+        ~ExitGuard() {
+            q.exited.store(true, std::memory_order_release);
+            q.exited.notify_all();
+        }
+    } exited{q};
+    for (;;) {
+        PipeQueueJob job{};
+        {
+            std::unique_lock<std::mutex> lock(q.mu);
+            q.cv.wait(lock, [&] {
+                return q.count > 0 || q.stop_requested.load(std::memory_order_acquire) ||
+                       e.worker.stop_requested.load(std::memory_order_acquire);
+            });
+            if (q.count == 0) {
+                if (q.stop_requested.load(std::memory_order_acquire) ||
+                    e.worker.stop_requested.load(std::memory_order_acquire)) {
+                    break;
+                }
+                continue;
+            }
+            job = q.ring[q.head];
+            q.head = (q.head + 1) % HM_RDMA_MAX_SLOTS;
+            --q.count;
+            q.active = 1;
+        }
+        hm_engine_status_t st = HM_ENGINE_OK;
+        if (q.stop_requested.load(std::memory_order_acquire) ||
+            e.worker.stop_requested.load(std::memory_order_acquire)) {
+            st = HM_ENGINE_E_HIP;
+            __atomic_store_n(&job.job.signals->done, HM_RDMA_SIGNAL_ERROR, __ATOMIC_RELEASE);
+        } else {
+            st = run_pipe_job(e, job);
+        }
+        {
+            std::lock_guard<std::mutex> lock(q.mu);
+            q.active = 0;
+            if (st != HM_ENGINE_OK) pipe_fail_pending_locked(e, st);
+            q.in_flight.fetch_sub(1, std::memory_order_release);
+        }
+        q.cv.notify_all();
+    }
+    {
+        std::lock_guard<std::mutex> lock(q.mu);
+        pipe_fail_pending_locked(e, HM_ENGINE_E_HIP);
+        q.active = 0;
+    }
+    q.cv.notify_all();
 }
 
 void start_prefill_worker(Engine &e) {
@@ -288,42 +432,97 @@ void start_prefill_worker(Engine &e) {
             w.state.notify_one();
         }
     });
+    auto &q = e.pipe_queue;
+    {
+        std::lock_guard<std::mutex> lock(q.mu);
+        q.head = q.tail = q.count = q.active = 0;
+        q.error = HM_ENGINE_OK;
+        q.in_flight.store(0, std::memory_order_release);
+    }
+    q.stop_requested.store(false, std::memory_order_release);
+    q.exited.store(false, std::memory_order_release);
+    q.thread = std::thread([&e] { pipe_queue_main(e); });
+}
+
+bool pipe_queue_idle(const Engine &e) {
+    return e.pipe_queue.in_flight.load(std::memory_order_acquire) == 0;
+}
+
+bool pipe_queue_exited(const Engine &e) {
+    return !e.pipe_queue.thread.joinable() ||
+           e.pipe_queue.exited.load(std::memory_order_acquire);
+}
+
+void request_pipe_queue_stop(Engine &e) {
+    auto &q = e.pipe_queue;
+    if (!q.thread.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lock(q.mu);
+        q.stop_requested.store(true, std::memory_order_release);
+        if (q.count > 0) {
+            e.fabric_fatal.store(true, std::memory_order_release);
+            pipe_fail_pending_locked(e, HM_ENGINE_E_HIP);
+        }
+    }
+    q.cv.notify_all();
+}
+
+void join_pipe_queue(Engine &e) {
+    auto &q = e.pipe_queue;
+    if (q.thread.joinable()) q.thread.join();
+    q.stop_requested.store(false, std::memory_order_release);
+    q.exited.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(q.mu);
+    q.head = q.tail = q.count = q.active = 0;
+    q.error = HM_ENGINE_OK;
+    q.in_flight.store(0, std::memory_order_release);
 }
 
 hm_engine_status_t drain_pipe(Engine &e) {
     auto &w = e.worker;
-    if (w.state.load() == Worker::Idle) return HM_ENGINE_OK;
-    w.state.wait(Worker::Async);
-    if (w.state.load() != Worker::Complete) return HM_ENGINE_E_PROTOCOL;
-    auto status = w.status;
-    w.state.store(Worker::Idle);
-    w.state.notify_one();
+    if (w.state.load(std::memory_order_acquire) != Worker::Idle) {
+        w.state.wait(Worker::Async);
+        if (w.state.load(std::memory_order_acquire) != Worker::Complete)
+            return HM_ENGINE_E_PROTOCOL;
+        auto status = w.status;
+        w.state.store(Worker::Idle, std::memory_order_release);
+        w.state.notify_one();
+        if (status != HM_ENGINE_OK) return status;
+    }
+    auto &q = e.pipe_queue;
+    std::unique_lock<std::mutex> lock(q.mu);
+    q.cv.wait(lock, [&] { return q.count == 0 && q.active == 0; });
+    auto status = q.error;
+    q.error = HM_ENGINE_OK;
     return status;
 }
 
 // The only outstanding descriptor belongs to the RDMA worker. Both streams
 // can queue dependent work immediately after posting their producer signal.
-static hm_engine_status_t post_transfer(Engine &lane, const void *src, void *dst, size_t input,
-        size_t output, unsigned payload, unsigned mode, const RawGather &g = {}) {
+template<class After>
+static hm_engine_status_t post_transfer_impl(Engine &lane, const void *src, void *dst,
+        size_t input, size_t output, unsigned payload, unsigned mode, const RawGather &g,
+        After after) {
     auto &e = lane.owner ? *lane.owner : lane;
     auto &pipe = *lane.pipe;
     auto &w = e.worker;
+    auto &q = e.pipe_queue;
+    const unsigned lane_id = lane.owner != nullptr ? 1u : 0u;
     auto stream = static_cast<hipStream_t>(lane.stream);
-    return pipe.turns.submit(lane.owner != nullptr,[&] {
+    return pipe.turns.submit(lane_id, [&] {
         // A failed transfer can leave an outstanding reader on its slot.
         auto fail = [&](hm_engine_status_t status) {
-            e.fabric_fatal.store(true,std::memory_order_release);
+            e.fabric_fatal.store(true, std::memory_order_release);
             return status;
         };
-        auto st = drain_pipe(e);
-        if (st != HM_ENGINE_OK) return fail(st);
         if (e.fabric_fatal.load(std::memory_order_acquire)) return HM_ENGINE_E_RDMA;
         if (!e.fabric_slots || e.fabric_slots > std::size(pipe.reads) ||
-            !w.thread.joinable() || lane.ticket >= HM_RDMA_SIGNAL_ERROR-1)
+            !w.thread.joinable() || !q.thread.joinable() ||
+            lane.ticket >= HM_RDMA_SIGNAL_ERROR - 1)
             return fail(HM_ENGINE_E_PROTOCOL);
         auto &old = pipe.reads[pipe.cursor++ % e.fabric_slots];
-        if (old.consumed && !wait_ready(old.consumed,old.ticket,&e.fabric_fatal)) {
-            auto seen = __atomic_load_n(old.consumed,__ATOMIC_ACQUIRE);
+        if (old.consumed && !wait_ready(old.consumed, old.ticket, &e.fabric_fatal)) {
+            auto seen = __atomic_load_n(old.consumed, __ATOMIC_ACQUIRE);
             std::fprintf(stderr,
                          "halomesh_runtime: pipe consumed wait failed ticket=%llu seen=%llu fatal=%d\n",
                          static_cast<unsigned long long>(old.ticket),
@@ -331,38 +530,93 @@ static hm_engine_status_t post_transfer(Engine &lane, const void *src, void *dst
                          int(e.fabric_fatal.load(std::memory_order_acquire)));
             return fail(HM_ENGINE_E_HIP);
         }
-        auto &c = w.collective;
-        const void *result = nullptr;
+        if (e.fabric_fatal.load(std::memory_order_acquire)) return HM_ENGINE_E_RDMA;
+        if (g.buffer && pipe.last_gather[lane_id].consumed &&
+            !wait_ready(pipe.last_gather[lane_id].consumed,
+                        pipe.last_gather[lane_id].ticket, &e.fabric_fatal)) {
+            auto seen = __atomic_load_n(pipe.last_gather[lane_id].consumed, __ATOMIC_ACQUIRE);
+            std::fprintf(stderr,
+                         "halomesh_runtime: pipe gather wait failed ticket=%llu seen=%llu fatal=%d\n",
+                         static_cast<unsigned long long>(pipe.last_gather[lane_id].ticket),
+                         static_cast<unsigned long long>(seen),
+                         int(e.fabric_fatal.load(std::memory_order_acquire)));
+            return fail(HM_ENGINE_E_HIP);
+        }
+        if (e.fabric_fatal.load(std::memory_order_acquire)) return HM_ENGINE_E_RDMA;
+        if (!pipe.seq_valid) {
+            pipe.next_seq = hm_rdma_engine_next_seq(e.fabric.rdma);
+            pipe.seq_valid = true;
+        }
+        const uint64_t seq = pipe.next_seq;
+        const uint32_t slot = static_cast<uint32_t>(seq % e.fabric_slots);
         void *tx = nullptr;
+        void *result = nullptr;
+        uint32_t input_bytes = 0, output_bytes = 0;
         if (g.buffer) {
-            tx = g.buffer+g.offsets[e.cfg.rank];
+            if (input != g.bytes[e.cfg.rank]) return fail(HM_ENGINE_E_PROTOCOL);
+            tx = g.buffer + g.offsets[e.cfg.rank];
+            if (!tx) return fail(HM_ENGINE_E_PROTOCOL);
         } else {
-            st = take_slot(e,payload,mode,c);
-            if (st != HM_ENGINE_OK) return fail(st);
-            tx = c.tx;
-            result = hm_rdma_collective_result_storage(e.fabric.rdma,&c);
-            if (!tx || !result || input > c.input_bytes || output > c.output_bytes)
+            auto lst = map_t_at(hm_rdma_engine_slot_layout(
+                                    e.fabric.rdma, seq, payload, mode, &tx, &result,
+                                    &input_bytes, &output_bytes),
+                                "slot_layout", payload, mode);
+            if (lst != HM_ENGINE_OK) return fail(lst);
+            if (!tx || !result || input > input_bytes || output > output_bytes)
                 return fail(HM_ENGINE_E_PROTOCOL);
         }
         const auto ticket = ++lane.ticket;
         auto &f = *lane.signals;
         auto copy = g.buffer || e.rdma_zero_copy ? hipMemcpyDeviceToDevice : hipMemcpyDeviceToHost;
-        if (hipMemcpyAsync(tx,src,input,copy,stream) != hipSuccess ||
-            !ops::signal_seq(lane.stream,&f.produced,ticket)) return fail(HM_ENGINE_E_HIP);
-        // Publish first so every enqueued wait has an owner, even on a HIP error.
-        w.job = {&f,ticket,input,g};
-        w.state.store(Worker::Async);
-        w.state.notify_one();
-        if (!ops::wait_flag(lane.stream,&f.done,ticket,e.device_error)) return fail(HM_ENGINE_E_HIP);
-        old = {};
-        if (result) {
-            copy = e.rdma_zero_copy ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice;
-            if (hipMemcpyAsync(dst,result,output,copy,stream) != hipSuccess ||
-                !ops::signal_seq(lane.stream,&f.consumed,ticket)) return fail(HM_ENGINE_E_HIP);
-            old = {&f.consumed,ticket};
+        if ((src != tx && hipMemcpyAsync(tx, src, input, copy, stream) != hipSuccess) ||
+            !ops::signal_seq(lane.stream, &f.produced, ticket))
+            return fail(HM_ENGINE_E_HIP);
+        PipeQueueJob job{};
+        job.job = {&f, ticket, input, g};
+        job.seq = seq;
+        job.slot = slot;
+        job.payload = payload;
+        job.mode = mode;
+        job.output = output;
+        job.tx = tx;
+        job.result = result;
+        {
+            std::lock_guard<std::mutex> lock(q.mu);
+            if (q.count >= HM_RDMA_MAX_SLOTS ||
+                q.stop_requested.load(std::memory_order_acquire) ||
+                e.fabric_fatal.load(std::memory_order_acquire) || q.error != HM_ENGINE_OK)
+                return fail(HM_ENGINE_E_RDMA);
+            q.ring[q.tail] = job;
+            q.tail = (q.tail + 1) % HM_RDMA_MAX_SLOTS;
+            ++q.count;
+            q.in_flight.fetch_add(1, std::memory_order_release);
         }
+        q.cv.notify_one();
+        ++pipe.next_seq;
+        if (!g.buffer) e.last_acquired_slot = slot;
+        if (!ops::wait_flag(lane.stream, &f.done, ticket, e.device_error))
+            return fail(HM_ENGINE_E_HIP);
+        old = {};
+        if (g.buffer) {
+            if (!after(stream, &f, ticket)) return fail(HM_ENGINE_E_HIP);
+            old = {&f.consumed, ticket};
+            pipe.last_gather[lane_id] = old;
+        } else {
+            copy = e.rdma_zero_copy ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice;
+            if (hipMemcpyAsync(dst, result, output, copy, stream) != hipSuccess ||
+                !ops::signal_seq(lane.stream, &f.consumed, ticket))
+                return fail(HM_ENGINE_E_HIP);
+            old = {&f.consumed, ticket};
+        }
+        if (e.fabric_fatal.load(std::memory_order_acquire)) return HM_ENGINE_E_RDMA;
         return HM_ENGINE_OK;
     });
+}
+
+static hm_engine_status_t post_transfer(Engine &lane, const void *src, void *dst, size_t input,
+        size_t output, unsigned payload, unsigned mode, const RawGather &g = {}) {
+    return post_transfer_impl(lane, src, dst, input, output, payload, mode, g,
+                              [](void *, PipeSignals *, uint64_t) { return true; });
 }
 
 hm_engine_status_t drain_reduction(Engine &e) {
@@ -380,13 +634,17 @@ hm_engine_status_t drain_reduction(Engine &e) {
 
 void stop_prefill_worker(Engine &e) {
     auto &w = e.worker;
-    if (!w.thread.joinable()) return;
-    (void)drain_reduction(e);
+    const bool legacy = w.thread.joinable();
+    if (legacy) (void)drain_reduction(e);
     w.stop_requested.store(true, std::memory_order_release);
     w.state.store(Worker::Stop, std::memory_order_release);
     w.state.notify_one();
-    w.thread.join();
-    w.state.store(Worker::Idle, std::memory_order_release);
+    request_pipe_queue_stop(e);
+    if (legacy) {
+        w.thread.join();
+        w.state.store(Worker::Idle, std::memory_order_release);
+    }
+    join_pipe_queue(e);
     w.stop_requested.store(false, std::memory_order_release);
 }
 
@@ -535,16 +793,23 @@ static hm_engine_status_t gather_columns(Engine &e, const T *local, unsigned row
     if (!e.gather_buf || !local || !full || !g.layout(split,r,rows,cols,offset,total,sizeof(T)))
         return HM_ENGINE_E_LOAD;
     g.buffer = e.gather_buf;
-    hm_engine_status_t st;
     if (e.pipe) {
-        st = post_transfer(e,local,nullptr,g.bytes[r],0,0,0,g);
-    } else {
-        if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
-        if (hipMemcpyAsync(g.buffer+g.offsets[r],local,g.bytes[r],hipMemcpyDeviceToDevice,
-                           static_cast<hipStream_t>(e.stream)) != hipSuccess ||
-            !sync_producer(e,rows*cols)) return HM_ENGINE_E_HIP;
-        st = gather_bytes(e,g);
+        return post_transfer_impl(e, local, nullptr, g.bytes[r], 0, 0, 0, g,
+            [&](void *stream, PipeSignals *f, uint64_t ticket) {
+                for (unsigned i = 0; i < 3; ++i) {
+                    auto *slice = reinterpret_cast<T *>(g.buffer + g.offsets[i]);
+                    unsigned n = g.bytes[i]/(rows*sizeof(T)), off = g.offsets[i]/(rows*sizeof(T));
+                    if constexpr (sizeof(T) == 2) ops::copy_cols_bf16(slice,rows,n,off,total,full);
+                    else ops::copy_cols_f32(slice,rows,n,off,total,full);
+                }
+                return ops::signal_seq(stream, &f->consumed, ticket);
+            });
     }
+    if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
+    if (hipMemcpyAsync(g.buffer+g.offsets[r],local,g.bytes[r],hipMemcpyDeviceToDevice,
+                       static_cast<hipStream_t>(e.stream)) != hipSuccess ||
+        !sync_producer(e,rows*cols)) return HM_ENGINE_E_HIP;
+    auto st = gather_bytes(e,g);
     if (st != HM_ENGINE_OK) return st;
     for (unsigned i = 0; i < 3; ++i) {
         auto *slice = reinterpret_cast<T *>(g.buffer+g.offsets[i]);
@@ -587,6 +852,66 @@ hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_
     auto rc = hm_rdma_allgather_bytes(e.fabric.rdma, 0, offsets, bytes,
                                       out + offsets[e.cfg.rank], out);
     return map_t_at(rc, "allgather_equal", per_rank_bytes, 0);
+}
+
+static_assert(dist_idx::kDefaultWireCapBytes == kGatherBytes);
+static_assert(dist_idx::kDefaultWireCapBytes <= kRdmaMaxPayload);
+static_assert(dist_idx::kMaxContext == HM_CONTEXT_MAX);
+static_assert(dist_idx::kMaxBatchRows == kMaxRows);
+static_assert(dist_idx::kTopTokens == HM_TOP_TOKENS);
+static_assert(dist_idx::kTopBlocks == HM_TOP_BLOCKS);
+static_assert(dist_idx::kDeviceErrInvalidArg == HM_INVALID_ARGUMENT);
+static_assert(dist_idx::kDeviceErrNonfinite == HM_NONFINITE);
+static_assert(HM_OK == 0);
+
+hm_engine_status_t allgather_index_chunk(Engine &lane,
+                                         const size_t offsets[HM_RDMA_WORLD_SIZE],
+                                         const size_t bytes[HM_RDMA_WORLD_SIZE],
+                                         uint8_t *wire_buf) {
+    auto &root = lane.owner ? *lane.owner : lane;
+    if (!wire_buf || !root.fabric.connected || !root.fabric.rdma ||
+        root.cfg.rank >= HM_RDMA_WORLD_SIZE)
+        return HM_ENGINE_E_RDMA;
+    size_t total = 0;
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        if (!bytes[r] || (offsets[r] % sizeof(uint32_t)) || (bytes[r] % sizeof(uint32_t)) ||
+            offsets[r] > kGatherBytes || bytes[r] > kGatherBytes - offsets[r] ||
+            bytes[r] > kGatherBytes - total)
+            return HM_ENGINE_E_PROTOCOL;
+        total += bytes[r];
+    }
+    for (unsigned a = 0; a < HM_RDMA_WORLD_SIZE; ++a)
+        for (unsigned b = a + 1u; b < HM_RDMA_WORLD_SIZE; ++b)
+            if (offsets[a] < offsets[b] + bytes[b] && offsets[b] < offsets[a] + bytes[a])
+                return HM_ENGINE_E_PROTOCOL;
+    RawGather g{};
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        g.offsets[r] = offsets[r];
+        g.bytes[r] = bytes[r];
+    }
+    g.buffer = wire_buf;
+    if (!lane.pipe) {
+        auto st = gather_bytes(root, g);
+        if (st != HM_ENGINE_OK) root.fabric_fatal.store(true, std::memory_order_release);
+        return st;
+    }
+    // The local frame is already packed in place. Queue one PipeQueueJob so
+    // next_seq, slot rotation and last_gather protection stay shared with
+    // every other pipe transfer; wait for the gather before validating.
+    auto st = post_transfer_impl(lane, wire_buf + offsets[root.cfg.rank], nullptr,
+                                 bytes[root.cfg.rank], 0, 0, 0, g,
+        [](void *stream, PipeSignals *f, uint64_t ticket) {
+            return ops::signal_seq(stream, &f->consumed, ticket);
+        });
+    if (st != HM_ENGINE_OK) return st;
+    const uint64_t ticket = lane.ticket;
+    auto &f = *lane.signals;
+    if (!wait_ready(&f.done, ticket, &root.fabric_fatal, &root.worker.stop_requested) ||
+        !valid_signal(__atomic_load_n(&f.done, __ATOMIC_ACQUIRE), ticket)) {
+        root.fabric_fatal.store(true, std::memory_order_release);
+        return HM_ENGINE_E_RDMA;
+    }
+    return HM_ENGINE_OK;
 }
 
 hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0) {
