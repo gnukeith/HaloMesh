@@ -72,8 +72,6 @@ def main() -> int:
             total_bytes += f.stat().st_size
         except OSError:
             pass
-        if f.suffix not in TEXT_SUFFIXES and f.suffix not in {".bin", ".o", ".so", ""}:
-            pass
         h = scan_file(f, not args.allow_tmp, args.max_bytes)
         if h:
             hits.extend(h)

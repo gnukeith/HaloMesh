@@ -919,7 +919,7 @@ class TestRunnerIntegration(unittest.TestCase):
 
     def test_dry_run_and_wrong_arch(self):
         if not self.runner.is_file():
-            self.skipTest("runner binary not built")
+            self.fail("runner binary not built; run build.sh first")
         out = self.tmp / "dry.json"
         r = self.run_runner("--dry-run", "--output", str(out))
         self.assertEqual(r.returncode, 2, r.stderr)
@@ -939,7 +939,7 @@ class TestRunnerIntegration(unittest.TestCase):
 
     def test_tampered_pin_fail_closed(self):
         if not self.runner.is_file():
-            self.skipTest("runner binary not built")
+            self.fail("runner binary not built; run build.sh first")
         pins = self.tmp / "pinned"
         shutil.copytree(ROOT / "pinned", pins)
         with open(pins / "halo28" / "dedup_wide.hip", "ab") as f:
@@ -961,7 +961,7 @@ class TestRunnerIntegration(unittest.TestCase):
         tool = ROOT / "tools" / "verify_device_code.py"
         obj = ROOT / "build" / "dedup_wide.o"
         if not obj.is_file():
-            self.skipTest("dedup_wide.o not built")
+            self.fail("dedup_wide.o not built; run build.sh first")
         a = self.tmp / "a.o"
         b = self.tmp / "b.o"
         shutil.copyfile(obj, a)

@@ -2179,24 +2179,18 @@ def validate(receipt, evidence_dir=None, exit_code=None, expect_status=None):
             if prov["device"].get("status") != "ok":
                 fail("measured_success requires provenance.device.status == ok")
         if isinstance(ver, dict) and geom is not None and isinstance(runner, dict):
-            vok, info = validate_verification(ver, runner, geom, evidence_dir, err, True)
-            if not vok:
-                pass
+            validate_verification(ver, runner, geom, evidence_dir, err, True)
             if isinstance(wit, dict):
-                if not validate_witness(wit, geom, ver, err):
-                    pass
+                validate_witness(wit, geom, ver, err)
             else:
                 fail("grouped_boundary_witness: expected object for measured_success")
         else:
             fail("verification missing for measured_success")
         if isinstance(benches, dict) and isinstance(runner, dict) and geom is not None and isinstance(ver, dict):
-            bok, _ = validate_benchmarks(benches, runner, geom, ver, err, True)
-            if not bok:
-                pass
+            validate_benchmarks(benches, runner, geom, ver, err, True)
         else:
             fail("benchmarks missing for measured_success")
-        if not validate_checks(checks, err, True):
-            pass
+        validate_checks(checks, err, True)
         if "first_mismatch" in receipt:
             fail("measured_success must not carry first_mismatch")
     elif status == "not_run":
@@ -2222,8 +2216,7 @@ def validate(receipt, evidence_dir=None, exit_code=None, expect_status=None):
                         validate_benchmarks(benches, runner, geom, ver, err, False)
                     else:
                         fail("dry_run benchmarks missing")
-                    if not validate_checks(checks, err, False):
-                        pass
+                    validate_checks(checks, err, False)
                     if isinstance(checks, dict) and any(v != "not_run" for v in checks.values()):
                         fail("dry_run checks must all be not_run")
             elif dstat == "wrong_arch_or_rejected":

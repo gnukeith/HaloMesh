@@ -64,7 +64,9 @@ Device-code reference objects used by `logs/verify_device_*.log`:
 | `tools/check_no_cooperative.py` | Asserts the wide object imports no cooperative launch/grid-sync symbols and the frozen source has no cooperative reference (cooperative launch is only the pinned m=1 reference `persistent<false>`). |
 | `tools/privacy_scan.py` | Fail-closed credential + dev-home-path + shared-`/tmp` scan. |
 | `tools/memwatch.py` | Memory admission, live MemAvailable watch with stale/low abort, bounded stop (SIGTERM → grace → SIGKILL), post-run idle/identity check. |
-| `build.sh` | Dev build + full qualification on `fedora` (no GPU required). |
+| `build.sh` | Dev build + full qualification on `fedora` (no GPU required): pins, toolchain capture, compile, fixtures, oracle, validator tests, ISA audits, device-code compare, dry-run/wrong-arch/tamper negative controls, static red-flag scans with 1:1 disposition check, privacy scan. |
+| `provenance.md` | Compiler/toolchain identity, exact versioned build/verification commands with target arch and flags, artifact and tool SHA-256s, dev-host limitation. |
+| `PRIOR_OBJECTIONS.md` | PKT-10 R1 prior runner objections carried verbatim, with how this runner and its qualification pipeline address each. |
 | `pinned/` | Hash-pinned copies of the frozen HALO-28 and guard-04 sources. |
 | `README.md` | This document + Akame runbook. |
 
@@ -75,7 +77,12 @@ mirror): `qualification.log`, `build.log`, `pinned_check.log`,
 `target_kernels_ops.log`, `check_no_cooperative.log`, `verify_device_dedup_wide.log`,
 `verify_device_linear.log`, `dry_run.log`, `schema_check_dry_run.log`,
 `wrong_arch.log`, `schema_check_wrong_arch.log`, `tamper_pin.log`,
-`tamper_verify_pinned.log`, `artifact_hashes.log`, `privacy_scan.log`.
+`tamper_verify_pinned.log`, `artifact_hashes.log`, `privacy_scan.log`,
+`hipcc_version.log`, `gxx_version.log`, `python_version.log`,
+`rocm_version.log`, `toolchain_provenance.log`, and `static_scans/`
+(`perf_redflag_scan.log`, `ml_redflag_scan.log`, `find_litter.log`,
+`disposition.tsv` with one row per hit, `disposition_check.log`,
+`scan_rcs.log`, `dead_vars_check.log`).
 
 ## 3. Dev qualification (fedora, gfx1201 dev GPU)
 
@@ -84,6 +91,9 @@ Expected results (all recorded in `logs/`):
 
 - Pinned check: 18 checks PASS (15 runner pins + 1 oracle pin + 2 reference
   objects when present).
+- Toolchain capture: `hipcc --version`, `g++ --version`, `python3 --version`,
+  `hipconfig --version` recorded in `logs/toolchain_provenance.log` and
+  `provenance.md` (HIP 7.2.53211-9999, clang 22.0.0.rocm, g++ 16.2.1, Python 3.15.2).
 - Clean build: `g++ -Werror` host core, `hipcc --offload-arch=gfx1151 -Wall -Wextra`
   runner and objects, 0 warnings.
 - Host fixtures: `pass=148 fail=0`.
@@ -100,7 +110,13 @@ Expected results (all recorded in `logs/`):
   `wrong_arch:gfx1201`, schema PASS.
 - Tampered-pin negative control: exit 2, no receipt written, `verify_pinned.py`
   exit 1.
-- Privacy scan: PASS (0 hits).
+- Static red-flag scans over the authored runner delta (`src`, `tests`, `tools`,
+  `build.sh`, `README.md`, `provenance.md`, `PRIOR_OBJECTIONS.md`):
+  `perf_redflag_scan.py`, `ml_redflag_scan.py`, and `find_litter.py` logs in
+  `logs/static_scans/`; every logged hit is covered 1:1 by
+  `logs/static_scans/disposition.tsv` (`Justified` / `False positive` / `Fixed`
+  with a one-line reason; `DISPOSITION CHECK PASS` in `disposition_check.log`).
+- Privacy scan: PASS (0 hits, 0 secret bytes).
 
 Exact artifact hashes are in `logs/artifact_hashes.log`; compiled binaries are
 omitted from the shared Drive mirror and pinned by `OMITTED_FILES.sha256`.
