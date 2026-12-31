@@ -1,0 +1,15 @@
+PASS routing: all-tied logits pick lowest IDs 0..5 in slot order
+PASS routing: top-6 with strong lower IDs
+PASS routing: tie at rank 6 picks lowest expert ID (7)
+PASS routing: bias selects expert 9; route weights use raw/total*1.5
+PASS routing: deterministic, six distinct IDs, descending selection order
+PASS routing: non-finite logit or bias rejects
+PASS expert_order: ascending ID slots; rejects duplicate/out-of-range
+PASS schedule: hot experts split into ceil(jobs/64) slabs covering all jobs
+PASS schedule: all jobs reference live rows only (M=1..513)
+PASS schedule: exactly 6M scheduled jobs, zero dummy rows (M=1..513)
+PASS schedule: per-expert lists match routed slots exactly (M=1..513)
+PASS schedule: light/heavy partition matches short_cap (M=1..513)
+PASS invariance: per-row bits identical across M=1..513 (dedup family, live rows)
+PASS boundary: grouped WMMA/rintf arithmetic differs from dedup (64/65 boundary)
+ALL TESTS PASSED
