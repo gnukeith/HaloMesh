@@ -33,7 +33,7 @@ use halomesh_control_plane::session::{
     MAX_SESSION_TTL_SECS, session_ttl,
 };
 use halomesh_control_plane::tokenizer::HfTokenizer;
-use halomesh_control_plane::trace_sink::TraceSink;
+use halomesh_control_plane::trace_sink::{DeliveryTraceSink, TraceSink, now_unix_ms};
 
 const DEFAULT_KV_POOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const LIVE_LOAD_QUEUE_DEPTH: u32 = 16;
@@ -416,6 +416,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+    let delivery_trace_cfg = configured_env("HALOMESH_DELIVERY_TRACE_PATH")?;
     let armor = build_armor()?;
     let audio = build_audio()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -465,6 +466,20 @@ fn main() -> Result<(), Box<dyn Error>> {
                 TraceSink::spawn(&sink_url, sink_token)
                     .map_err(|err| format!("failed to configure trace sink: {err}"))?,
             );
+        }
+        if let Some(path) = delivery_trace_cfg {
+            let run_id = configured_env("HALOMESH_DELIVERY_TRACE_RUN_ID")?
+                .unwrap_or_else(|| format!("halomesh-{}-{}", std::process::id(), now_unix_ms()));
+            let arm = configured_env("HALOMESH_DELIVERY_TRACE_ARM")?;
+            let suffix_state = configured_env("HALOMESH_SUFFIX_STORE_STATE")?
+                .unwrap_or_else(|| "unknown".to_owned());
+            config.delivery_trace = Some(DeliveryTraceSink::spawn(
+                &path,
+                &run_id,
+                arm.as_deref(),
+                &suffix_state,
+            )
+            .map_err(|err| format!("failed to configure delivery trace: {err}"))?);
         }
         let state = AppState {
             keys,
