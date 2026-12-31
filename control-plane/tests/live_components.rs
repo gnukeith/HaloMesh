@@ -4523,3 +4523,77 @@ fn nemo_scheduler_reserves_native_sequence_state_and_disables_prefix_cache() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn nemo_scheduler_s8_reserves_eight_native_sequence_states() {
+    let kv_limit = 8 * NEMO_SEQ_STATE_BYTES;
+    let engine = BatchMockEngine::new(4).with_first_step_delay(Duration::from_millis(300));
+    let ctx = &engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: the test keeps `engine` alive until the backend/scheduler drops.
+    let backend: Arc<dyn Backend> = Arc::new(
+        unsafe { FfiBackend::new(ctx, batch_mock_step) }
+            .with_extensions(batch_ext())
+            .with_model_arch(ModelArch::NemoChonk)
+            .with_prefix_cache(true),
+    );
+    let dir = temp_dir("nemo-s8");
+    let keys =
+        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
+    let created = keys.add_key(Some(7), false, false).expect("key");
+    let auth = keys.verify(&created.raw_key).expect("auth");
+    let budget = Arc::new(Mutex::new(
+        MemoryBudget::new(500_000 + 100_000 + kv_limit, 500_000, 100_000).expect("budget"),
+    ));
+    let scheduler = Arc::new(Scheduler::new(
+        keys,
+        budget.clone(),
+        backend,
+        SchedulerConfig {
+            model_arch: ModelArch::NemoChonk,
+            ..SchedulerConfig::default()
+        },
+    ));
+
+    let mut completions = Vec::new();
+    for _ in 0..8 {
+        let (_sink, rx) =
+            submit_async_request(&scheduler, &auth, 7, vec![1, 2, 3, 4], 4, None, None);
+        completions.push(rx);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while scheduler.running() < 8 {
+        assert!(
+            Instant::now() < deadline,
+            "eight active sequences did not reach the scheduler"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        8 * NEMO_SEQ_STATE_BYTES
+    );
+    let ninth = scheduler.submit_batch(
+        &auth,
+        7,
+        "nemochonk",
+        vec![1, 2, 3, 4],
+        4,
+        false,
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        &StringSink::default(),
+    );
+    assert_eq!(
+        ninth.expect_err("ninth sequence must exceed the S8 budget"),
+        SchedulerError::Budget(BudgetError::Exhausted)
+    );
+    for rx in completions {
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("completion")
+            .expect("result");
+    }
+    assert_eq!(scheduler.running(), 0);
+    assert_eq!(budget.lock().expect("budget").kv_used(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

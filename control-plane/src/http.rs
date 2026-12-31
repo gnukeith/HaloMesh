@@ -1631,6 +1631,7 @@ struct SseState {
     parser: OutputParser,
     meta: ChunkMeta,
     queue: VecDeque<Bytes>,
+    role_pending: bool,
     started: Instant,
     first_token_at: Option<Instant>,
     last_activity: Instant,
@@ -1726,6 +1727,7 @@ impl SseState {
                 .with_model_arch(model_arch),
             meta,
             queue,
+            role_pending: true,
             started,
             first_token_at: None,
             last_activity: Instant::now(),
@@ -1809,9 +1811,15 @@ impl SseState {
 
     fn fail(&mut self, message: &str, kind: &str, code: u16) {
         self.cancel.store(true, Ordering::Release);
+        let keep_role = self.role_pending && !self.ring.has_pending();
         self.ring.discard();
         self.queue.clear();
         self.pending_tool_events.clear();
+        if keep_role {
+            self.role_pending = false;
+            self.queue
+                .push_back(Bytes::from(sse_frame(&role_chunk(&self.meta))));
+        }
         self.queue
             .push_back(Bytes::from(sse_error_frame(message, kind, code)));
         self.finalized = true;
@@ -2112,6 +2120,7 @@ impl SseState {
     }
 
     fn flush_queue(&mut self) -> Bytes {
+        self.role_pending = false;
         if self.queue.len() == 1 {
             return self.queue.pop_front().expect("single queued SSE frame");
         }
