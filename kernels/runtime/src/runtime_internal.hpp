@@ -12,10 +12,15 @@
 #include <array>
 #include <bitset>
 #include <atomic>
+#include <chrono>
+#include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+#include <string.h>
 #include <memory>
+#include <type_traits>
 #include <mutex>
 #include <span>
 #include <string>
@@ -356,12 +361,36 @@ struct SampleParams {
 
 struct Tok;
 
+// Zero full retained vector/string capacity without out-of-size UB.
+template<class T>
+inline void scrub_host_vec(std::vector<T> &v, bool preserve_size = true) {
+    static_assert(std::is_trivially_copyable_v<T> && std::is_default_constructible_v<T>);
+    const size_t saved = v.size();
+    const size_t cap = v.capacity();
+    if (cap > 0) {
+        v.resize(cap);
+        explicit_bzero(v.data(), cap * sizeof(T));
+        v.resize(preserve_size ? saved : 0);
+    }
+}
+inline void scrub_host_string(std::string &s) {
+    const size_t cap = s.capacity();
+    if (cap > 0) {
+        s.resize(cap, '\0');
+        explicit_bzero(s.data(), cap);
+        s.clear();
+    }
+}
+
 struct ImageStore {
     ImageStore() = default;
     ImageStore(const ImageStore &) = default;
     ImageStore(ImageStore &&) noexcept = default;
     ImageStore &operator=(ImageStore &&) noexcept = default;
-    ~ImageStore() { if (!bytes.empty()) explicit_bzero(bytes.data(), bytes.size()); }
+    ~ImageStore() {
+        scrub_host_vec(bytes, false);
+        scrub_host_string(media_type);
+    }
 
     uint64_t scope_hash = 0;
     std::vector<uint8_t> bytes;
@@ -397,6 +426,13 @@ struct TokenHistory {
     uint32_t end = 0, begin = 0;
     uint32_t at(uint32_t pos) const { return tokens[pos % capacity]; }
     void append(uint32_t token, bool index = true);
+    void scrub() {
+        scrub_host_vec(tokens, false);
+        scrub_host_vec(previous, false);
+        scrub_host_vec(latest, false);
+        end = begin = 0;
+        explicit_bzero(&key, sizeof(key));
+    }
 private:
     uint64_t key = 0;
     void grow(uint32_t slot, bool index);
@@ -441,9 +477,27 @@ struct VisionCache {
     // All readers, producers and purges serialize under step_mu.
     std::array<uint32_t,64> pins{};
     uint64_t epoch = 0;
+    uint64_t revoke_seq = 0;
+    std::array<uint64_t,64> revoke_scopes{};
     uint32_t capacity = 32;
     uint64_t clock = 0;
     uint16_t *data = nullptr;
+    void record_revoke(uint64_t scope) {
+        if (!scope) {
+            ++epoch;
+            return;
+        }
+        revoke_scopes[revoke_seq % revoke_scopes.size()] = scope;
+        ++revoke_seq;
+    }
+    bool revoked_since(uint64_t since, uint64_t scope) const {
+        if (revoke_seq == since) return false;
+        if (!scope || revoke_seq < since || revoke_seq - since > revoke_scopes.size())
+            return true;
+        for (uint64_t s = since; s < revoke_seq; ++s)
+            if (revoke_scopes[s % revoke_scopes.size()] == scope) return true;
+        return false;
+    }
     bool enabled(const ImageStore &img) const { return capacity && img.scope_hash; }
     Entry *lookup(uint64_t scope, const PrefixDigest &digest);
     Entry *victim(uint64_t scope);
@@ -802,10 +856,17 @@ inline HeadChunk head_chunk(unsigned row, unsigned total, unsigned width) {
 struct Engine;
 struct SnapshotFiles;
 struct SnapshotStore;
-void purge_prefixes(Engine &e, uint64_t scope);
+enum class ScopeOp : uint8_t { Purge = 0, Revoke = 1 };
+hm_engine_status_t purge_prefixes(Engine &e, uint64_t scope, ScopeOp op = ScopeOp::Purge,
+                                  bool lane_b_synced = true, unsigned live_img_rows = 0,
+                                  bool snapshot_drained = true,
+                                  bool *out_stream_synced = nullptr);
+void scrub_host_staging(Engine &e, bool dma_safe);
 hm_engine_status_t snapshot_start(Engine &, const hm_runtime_fabric_config_t &);
-void snapshot_publish(Engine &);
-void snapshot_retire(Engine &, unsigned id);
+hm_engine_status_t snapshot_publish(Engine &);
+bool snapshot_retire(Engine &, unsigned id);
+hm_engine_status_t snapshot_purge_drain(Engine &e, uint64_t scope);
+bool snapshot_shutdown(Engine &e, bool skip_wait = false);
 
 struct Fabric {
     hm_rdma_engine_t *rdma = nullptr;
@@ -971,16 +1032,116 @@ struct EngramPrefetch {
                              std::span<uint8_t> test_landing = {});
     Job &next();
     void post(uint32_t rows);
+    void request_cancel() {
+        __atomic_store_n(&cancel, 1u, __ATOMIC_RELEASE);
+        for (auto &job : jobs) {
+            for (auto &r : job.ready) {
+                r.fetch_or(INT_MIN, std::memory_order_acq_rel);
+                r.notify_all();
+            }
+        }
+    }
+    bool stop_bounded(std::chrono::steady_clock::time_point deadline, bool dma_safe = true) {
+        request_cancel();
+        if (!worker.joinable()) {
+            scrub_job_ids(0, false);
+            scrub_job_ids(1, false);
+            if (dma_safe) stop();
+            return true;
+        }
+        stop_requested.store(true, std::memory_order_seq_cst);
+        uint32_t idle = 0;
+        if (request.compare_exchange_strong(idle, UINT32_MAX, std::memory_order_seq_cst))
+            request.notify_all();
+        bool done = false;
+        {
+            std::unique_lock<std::mutex> lk(exit_mu);
+            done = exit_cv.wait_until(lk, deadline, [&] {
+                return exited.load(std::memory_order_acquire);
+            });
+        }
+        if (!done) {
+            const uint32_t cur = current.load(std::memory_order_acquire);
+            scrub_job_ids(cur ^ 1u, false);
+            if (dma_safe) scrub_landing_on_exit.store(true, std::memory_order_release);
+            const uint8_t prev = cleanup_state.exchange(kWorkerScrubs, std::memory_order_acq_rel);
+            if (prev == kWorkerExited) {
+                worker.join();
+                request.store(0, std::memory_order_release);
+                scrub_job_ids(current.load(std::memory_order_acquire), false);
+                if (dma_safe) stop();
+                return true;
+            }
+            return false;
+        }
+        worker.join();
+        request.store(0, std::memory_order_release);
+        scrub_job_ids(0, false);
+        scrub_job_ids(1, false);
+        if (dma_safe) stop();
+        return true;
+    }
     void stop();
+    bool has_dma_buffers() const {
+        if (landing) return true;
+        for (const auto &job : jobs)
+            for (const auto &payload : job.payloads)
+                if (!payload.empty()) return true;
+        return false;
+    }
+    bool scrub(bool dma_safe = true) {
+        if (worker.joinable()) {
+            if (auto rows = request.load(std::memory_order_acquire))
+                request.wait(rows);
+        } else if (request.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+        const uintptr_t lbase = reinterpret_cast<uintptr_t>(landing);
+        if (dma_safe && landing) explicit_bzero(landing, kEngramLandingBytes);
+        for (auto &job : jobs) {
+            for (auto &ids : job.ids) scrub_host_vec(ids, true);
+            if (!dma_safe) continue;
+            for (auto &payload : job.payloads) {
+                if (payload.empty()) continue;
+                const uintptr_t pbase = reinterpret_cast<uintptr_t>(payload.data());
+                const bool inside = landing && pbase >= lbase && pbase < lbase + kEngramLandingBytes;
+                if (!inside) explicit_bzero(payload.data(), payload.size());
+            }
+        }
+        return true;
+    }
     ~EngramPrefetch() { stop(); }
 private:
+    enum CleanupState : uint8_t { kMainOwns = 0, kWorkerExited = 1, kWorkerScrubs = 2 };
+    void scrub_job_ids(unsigned slot, bool preserve_size = false) {
+        for (auto &ids : jobs[slot & 1u].ids) scrub_host_vec(ids, preserve_size);
+    }
+    void scrub_payloads_in_place() {
+        const uintptr_t lbase = reinterpret_cast<uintptr_t>(landing);
+        if (landing) explicit_bzero(landing, kEngramLandingBytes);
+        for (auto &job : jobs) {
+            for (auto &payload : job.payloads) {
+                if (payload.empty()) continue;
+                const uintptr_t pbase = reinterpret_cast<uintptr_t>(payload.data());
+                const bool inside = lbase && pbase >= lbase && pbase < lbase + kEngramLandingBytes;
+                if (!inside) explicit_bzero(payload.data(), payload.size());
+            }
+        }
+    }
+
     std::thread worker;
     uint8_t *landing = nullptr;
     uint32_t cancel = 0;
     Job jobs[2];
-    uint32_t current = 0;
+    std::atomic<uint32_t> current{0};
     // One producer (the serialized step), one reader. Zero means idle.
     std::atomic<uint32_t> request{0};
+    std::atomic<bool> stop_requested{false};
+    std::atomic<bool> exited{false};
+    std::atomic<uint8_t> cleanup_state{kMainOwns};
+    std::atomic<bool> scrub_landing_on_exit{false};
+    std::mutex exit_mu;
+    std::condition_variable exit_cv;
 };
 
 inline constexpr unsigned kDecodeRows[] = {1,6,8,12,16};
@@ -1050,7 +1211,8 @@ struct CpProgram {
     hm_engine_status_t replay(Engine &e, unsigned shape, EngramPrefetch::Job &job);
     hm_engine_status_t progress(Engine &e);
 };
-bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort = nullptr);
+bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort = nullptr,
+                const std::atomic<bool> *abort2 = nullptr);
 
 struct AttentionBatch;
 struct Engine {
@@ -1082,6 +1244,8 @@ struct Engine {
         PipeJob job{};
         uint16_t *dest = nullptr;
         hm_engine_status_t status = HM_ENGINE_OK;
+        std::atomic<bool> stop_requested{false};
+        std::atomic<bool> exited{false};
     } worker;
     std::unique_ptr<Engine> lane_b;
     ComputeLane compute_lane;
@@ -1699,7 +1863,7 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
 
 bool runtime_rdma_config(hm_rdma_config_t &rc, uint32_t node_id);
 hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_config_t &cfg);
-void engine_release_fabric(Engine &e);
+bool engine_release_fabric(Engine &e);
 hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_load_shards_out_t *out);
 void release_vision_shard(ModelWeights &w);
 bool replicated_decode(const ModelWeights &w);
@@ -1711,7 +1875,7 @@ struct WorkspaceBytes {
 };
 WorkspaceBytes workspace_layout(Engine &e);
 hm_engine_status_t workspace_init(Engine &e);
-void workspace_free(Engine &e);
+bool workspace_free(Engine &e);
 bool valid_spec_batch(const StepPlan &plan);
 hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, StepPlan &plan);
 hm_engine_status_t step_plan_broadcast(Engine &e, StepPlan &plan, bool is_rank0);

@@ -49,6 +49,10 @@ constexpr uint32_t kSlotFieldMask = 0xffu;
 constexpr uint32_t kChunkFieldMask = 0x3fu;
 constexpr uint32_t kOpFieldMask = 0x3u;
 constexpr uint32_t kCqDepth = 4096;
+// The two parity slots may both be live while a worker confirms revocation.
+constexpr size_t kTerminalOffset = 2u * HM_RDMA_INLINE_MAX_BYTES;
+constexpr size_t kInlineReceiveBytes = kTerminalOffset + HM_RDMA_INLINE_MAX_BYTES;
+static_assert(kInlineReceiveBytes <= 4096);
 constexpr uint32_t kMaxSendWr = 512;
 constexpr uint32_t kMaxUnsignaledWr = HM_RDMA_SIGNAL_STRIDE;
 
@@ -310,7 +314,13 @@ struct ApiBusyGuard {
     hm_rdma_engine_t *engine = nullptr;
     bool locked = false;
     explicit ApiBusyGuard(hm_rdma_engine_t *e) : engine(e) {
-        locked = !engine->api_busy.exchange(true, std::memory_order_acquire);
+        (void)try_lock();
+    }
+    bool try_lock() {
+        if (!locked) {
+            locked = !engine->api_busy.exchange(true, std::memory_order_acquire);
+        }
+        return locked;
     }
     ~ApiBusyGuard() {
         if (locked) {
@@ -375,11 +385,16 @@ void destroy_resources(hm_rdma_engine_t *engine) {
             link.ctx = nullptr;
         }
         release(link.rx_pool);
-        std::free(link.credit_target);
-        std::free(link.credit_src);
-        std::free(link.dummy);
-        std::free(link.inline_rx);
-        std::free(link.inline_rx_tx);
+        auto free_scrub = [](void *p) {
+            if (!p) return;
+            OPENSSL_cleanse(p, 4096);
+            std::free(p);
+        };
+        free_scrub(link.credit_target);
+        free_scrub(link.credit_src);
+        free_scrub(link.dummy);
+        free_scrub(link.inline_rx);
+        free_scrub(link.inline_rx_tx);
         link.credit_target = nullptr;
         link.credit_src = nullptr;
         link.dummy = nullptr;
@@ -389,10 +404,202 @@ void destroy_resources(hm_rdma_engine_t *engine) {
     release(engine->tx_pool);
     release(engine->out_pool);
     if (engine->control_ring) {
+        OPENSSL_cleanse(engine->control_ring,
+                        static_cast<size_t>(HM_RDMA_CONTROL_STEPS) * HM_RDMA_CONTROL_BYTES);
         std::free(engine->control_ring);
         engine->control_ring = nullptr;
     }
 }
+
+namespace {
+
+void scrub_extent(void *ptr, size_t bytes) {
+    if (ptr != nullptr && bytes != 0) OPENSSL_cleanse(ptr, bytes);
+}
+
+void scrub_dirty_pools(hm_rdma_engine_t *engine) {
+    const uint32_t slots = std::min<uint32_t>(engine->cfg.slots, HM_RDMA_MAX_SLOTS);
+    auto scrub_dirty = [&](void *pool, const uint64_t *dirty) {
+        uint8_t *base = static_cast<uint8_t *>(pool);
+        if (!base) return;
+        for (uint32_t s = 0; s < slots; ++s) {
+            const uint64_t len = std::min<uint64_t>(dirty[s], engine->slot_stride);
+            scrub_extent(base + static_cast<uint64_t>(s) * engine->slot_stride,
+                         static_cast<size_t>(len));
+        }
+    };
+    scrub_dirty(engine->tx_pool, engine->tx_dirty);
+    scrub_dirty(engine->out_pool, engine->out_dirty);
+    std::memset(engine->tx_dirty, 0, sizeof(engine->tx_dirty));
+    std::memset(engine->out_dirty, 0, sizeof(engine->out_dirty));
+    for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+        LinkRuntime &link = engine->links[i];
+        scrub_dirty(link.rx_pool, link.rx_dirty);
+        std::memset(link.rx_dirty, 0, sizeof(link.rx_dirty));
+        scrub_extent(link.credit_target, 4096);
+        scrub_extent(link.credit_src, 4096);
+        scrub_extent(link.dummy, 4096);
+        scrub_extent(link.inline_rx_tx, HM_RDMA_INLINE_MAX_BYTES);
+    }
+    scrub_extent(engine->control_ring,
+                 static_cast<size_t>(HM_RDMA_CONTROL_STEPS) * HM_RDMA_CONTROL_BYTES);
+}
+
+void clear_acquired(hm_rdma_engine_t *engine) {
+    engine->acquired_seq = 0;
+    engine->acquired_payload = 0;
+    engine->acquired_wire_bytes = 0;
+    engine->acquired_tx_slot = 0;
+    engine->acquired_slot = 0;
+    engine->acquired_mode = 0;
+    engine->acquired_tile_count = 0;
+    engine->acquired_tail_cols = 0;
+    engine->acquired_rows = 0;
+    engine->acquired_cols = 0;
+    engine->acquired_tx = nullptr;
+    std::memset(&engine->acquired_plan, 0, sizeof(engine->acquired_plan));
+    engine->acquired_input_dtype = 0;
+    engine->acquired_output_dtype = 0;
+    engine->acquired_input_bytes = 0;
+    engine->acquired_output_bytes = 0;
+    std::memset(engine->acquired_stripe_lanes, 0, sizeof(engine->acquired_stripe_lanes));
+}
+
+} // namespace
+
+hm_transport_status_t poll_all_links(hm_rdma_engine_t *engine);
+
+static hm_transport_status_t drain_sends(hm_rdma_engine_t *engine, uint64_t deadline) {
+    uint64_t spins = 0;
+    for (;;) {
+        hm_transport_status_t pst = poll_all_links(engine);
+        if (pst != HM_TRANSPORT_OK) return pst;
+        hm_transport_status_t health = hm_rdma_engine_health(engine);
+        if (health != HM_TRANSPORT_OK) return health;
+        bool pending = false;
+        for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+            const LinkRuntime &link = engine->links[i];
+            for (uint32_t l = 0; l < link.qps; ++l) {
+                if (link.lanes[l].completed_wr_total <
+                    link.lanes[l].posted_wr_total) {
+                    pending = true;
+                }
+            }
+        }
+        if (!pending) return HM_TRANSPORT_OK;
+        if ((spins & 63u) == 0 && now_ns() >= deadline) {
+            return HM_TRANSPORT_E_BUSY;
+        }
+        ++spins;
+        cpu_relax();
+    }
+}
+
+}  // namespace
+
+hm_transport_status_t hm_rdma_engine_scrub_begin(
+    hm_rdma_engine_t *engine, uint32_t ack_bytes) {
+    if (engine == nullptr || ack_bytes == 0 || ack_bytes > HM_RDMA_INLINE_MAX_BYTES) {
+        return HM_TRANSPORT_E_INVALID;
+    }
+    ApiBusyGuard guard(engine);
+    if (!guard.locked) return HM_TRANSPORT_E_BUSY;
+    try {
+        if (engine->scrub_phase != 0) return HM_TRANSPORT_E_RDMA_PROTOCOL;
+        hm_transport_status_t health = hm_rdma_engine_health(engine);
+        if (health != HM_TRANSPORT_OK) return health;
+        // Drain local send completions with the engine's existing collective
+        // deadline. A normal delayed send CQE is waited for, not a false BUSY;
+        // a stuck/missing WR expires as BUSY without latching fatal.
+        const uint64_t deadline = sat_add(now_ns(), engine->cfg.collective_timeout_ns);
+        auto drained = drain_sends(engine, deadline);
+        if (drained != HM_TRANSPORT_OK) return drained;
+        if (engine->in_flight) return HM_TRANSPORT_E_BUSY;
+        const uint64_t next_is = engine->next_inline_seq;
+        const uint32_t next_parity = static_cast<uint32_t>(next_is & 1u);
+        for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+            const LinkRuntime &link = engine->links[i];
+            if (link.rx.early_seq != UINT64_MAX) return HM_TRANSPORT_E_BUSY;
+            for (uint32_t p = 0; p < 2; ++p) {
+                if (!link.inline_state.mailbox_ready[p]) continue;
+                const bool expected_next =
+                    p == next_parity &&
+                    link.inline_state.mailbox_seq[p] == next_is &&
+                    link.inline_state.mailbox_len[p] == ack_bytes;
+                if (!expected_next) return HM_TRANSPORT_E_BUSY;
+            }
+        }
+        // All peers passed the revoke barrier and no payload DMA is live:
+        // scrub payload dirty extents, scratch, inline_tx, the previous mailbox
+        // parity, and the non-ACK tail of the next parity. Preserve only the
+        // prefix [0,ack_bytes) where an early ACK marker may already land.
+        scrub_dirty_pools(engine);
+        const uint32_t prev_parity = static_cast<uint32_t>((next_is + 1u) & 1u);
+        for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+            LinkRuntime &link = engine->links[i];
+            scrub_extent(link.inline_rx +
+                             static_cast<size_t>(prev_parity) * HM_RDMA_INLINE_MAX_BYTES,
+                         HM_RDMA_INLINE_MAX_BYTES);
+            if (ack_bytes < HM_RDMA_INLINE_MAX_BYTES) {
+                scrub_extent(link.inline_rx +
+                                 static_cast<size_t>(next_parity) * HM_RDMA_INLINE_MAX_BYTES +
+                                 ack_bytes,
+                             HM_RDMA_INLINE_MAX_BYTES - ack_bytes);
+            }
+        }
+        clear_acquired(engine);
+        engine->in_flight = false;
+        engine->scrub_ack_bytes = ack_bytes;
+        engine->scrub_ack_seq = next_is;
+        engine->scrub_phase = 1;
+        return HM_TRANSPORT_OK;
+    } catch (...) {
+        return set_fatal(engine, HM_TRANSPORT_E_FATAL);
+    }
+}
+
+hm_transport_status_t hm_rdma_engine_scrub_finish(hm_rdma_engine_t *engine) {
+    if (engine == nullptr) return HM_TRANSPORT_E_INVALID;
+    ApiBusyGuard guard(engine);
+    if (!guard.locked) return HM_TRANSPORT_E_BUSY;
+    try {
+        if (engine->scrub_phase != 1) return HM_TRANSPORT_E_RDMA_PROTOCOL;
+        if (engine->next_inline_seq != engine->scrub_ack_seq + 1u) {
+            return HM_TRANSPORT_E_RDMA_PROTOCOL;
+        }
+        hm_transport_status_t health = hm_rdma_engine_health(engine);
+        if (health != HM_TRANSPORT_OK) return health;
+        if (engine->in_flight) return HM_TRANSPORT_E_BUSY;
+        // Surface a CQ/protocol fault before clearing the ACK record. Poll one
+        // nonblocking batch; early peer round-2 markers land on the other
+        // parity and are accepted without being scrubbed.
+        hm_transport_status_t pst = poll_all_links(engine);
+        if (pst != HM_TRANSPORT_OK) return pst;
+        health = hm_rdma_engine_health(engine);
+        if (health != HM_TRANSPORT_OK) return health;
+        // After a successful all-to-all ACK exchange, the ACK parity has been
+        // consumed and cannot be written again until sequence ack+2, which
+        // requires this rank's ack+1 message (posted only after this function
+        // returns and the revoke barrier completes). The other parity was
+        // already scrubbed in begin (including its stale tail) and may hold an
+        // early peer round-2 marker. Hence this finalize scrubs only the ACK
+        // parity + inline_tx and arms the terminal receive slot.
+        const uint32_t ack_parity = static_cast<uint32_t>(engine->scrub_ack_seq & 1u);
+        for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+            LinkRuntime &link = engine->links[i];
+            scrub_extent(link.inline_rx +
+                             static_cast<size_t>(ack_parity) * HM_RDMA_INLINE_MAX_BYTES,
+                         HM_RDMA_INLINE_MAX_BYTES);
+            scrub_extent(link.inline_rx_tx, HM_RDMA_INLINE_MAX_BYTES);
+        }
+        engine->scrub_phase = 2;
+        return HM_TRANSPORT_OK;
+    } catch (...) {
+        return set_fatal(engine, HM_TRANSPORT_E_FATAL);
+    }
+}
+
+namespace {
 
 hm_transport_status_t validate_link_cfg(const hm_rdma_link_config_t &cfg) {
     if (!has_nul(cfg.dev_name, sizeof(cfg.dev_name)) ||
@@ -719,8 +926,25 @@ hm_transport_status_t process_link_completions(hm_rdma_engine_t *engine, uint32_
         uint16_t seq16 = 0;
         hm_rdma_tag_decode(tag, &op, &slot, &chunk, &seq16);
         if (op == HM_RDMA_TAG_OP_INLINE) {
-            if (lane_index != 0 || slot != 0 || chunk != 0 ||
+            if (lane_index != 0 || wc[i].byte_len == 0 ||
                 wc[i].byte_len > HM_RDMA_INLINE_MAX_BYTES) {
+                return set_fatal(engine, HM_TRANSPORT_E_RDMA_PROTOCOL);
+            }
+            if (slot == 1 && chunk == 0) {
+                const uint64_t seq = engine->scrub_ack_seq + 2u;
+                const auto &in = link.inline_state;
+                // On this RC lane the second vote precedes the status, which
+                // in turn precedes any early heartbeat for the next command.
+                if (engine->cfg.node_id != 0 || engine->scrub_phase != 2 ||
+                    wc[i].byte_len != engine->scrub_ack_bytes || link.terminal_ready ||
+                    seq16 != static_cast<uint16_t>(seq) || in.last_tag_seq < 0 ||
+                    uint64_t(in.last_tag_seq) + 1u != seq) {
+                    return set_fatal(engine, HM_TRANSPORT_E_RDMA_PROTOCOL);
+                }
+                link.terminal_ready = true;
+                continue;
+            }
+            if (slot != 0 || chunk != 0) {
                 return set_fatal(engine, HM_TRANSPORT_E_RDMA_PROTOCOL);
             }
             hm_transport_status_t ist =
@@ -1427,7 +1651,7 @@ bool valid_regions(const BootstrapHello &hello) {
     // Both pools use the same page-aligned stride. No slot includes its padding.
     const uint64_t span = h.slots * h.slot_stride;
     const uint64_t bases[] = {h.rx_base, out.out_base, h.credit_base, h.inline_base};
-    const uint64_t sizes[] = {span, span, kCreditStride, 2 * HM_RDMA_INLINE_MAX_BYTES};
+    const uint64_t sizes[] = {span, span, kCreditStride, kInlineReceiveBytes};
     for (unsigned i = 0; i < 4; ++i) {
         if (!bases[i] || bases[i] % 4096 || bases[i] > (1ULL << 56) - sizes[i]) return false;
         for (unsigned j = 0; j < i; ++j)
@@ -2908,7 +3132,7 @@ static hm_transport_status_t create_engine(
                 link.pd, link.credit_src, kCreditStride, IBV_ACCESS_LOCAL_WRITE);
             link.mr_dummy = ibv_reg_mr(link.pd, link.dummy, 16, IBV_ACCESS_LOCAL_WRITE);
             link.mr_inline_rx = ibv_reg_mr(
-                link.pd, link.inline_rx, 2u * HM_RDMA_INLINE_MAX_BYTES,
+                link.pd, link.inline_rx, kInlineReceiveBytes,
                 IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
             link.mr_inline_tx = ibv_reg_mr(
                 link.pd, link.inline_rx_tx, HM_RDMA_INLINE_MAX_BYTES,
@@ -3274,7 +3498,7 @@ hm_transport_status_t hm_rdma_engine_connect(
                 remote->slot_stride != engine->slot_stride ||
                 remote->credit_stride != kCreditStride ||
                 remote->rx_base > (1ULL << 56) || remote->credit_base > (1ULL << 56) ||
-                remote->inline_base > (1ULL << 56)) {
+                remote->inline_base > (1ULL << 56) - kInlineReceiveBytes) {
                 return set_fatal(engine, HM_TRANSPORT_E_INVALID);
             }
             for (uint32_t l = 0; l < link.qps; ++l) {
@@ -4058,7 +4282,7 @@ hm_transport_status_t hm_rdma_engine_allreduce(
 
 }  // extern "C"
 
-template <bool IdleWorker>
+template <bool IdleWorker, bool ScrubVote = false>
 static hm_transport_status_t exchange_inline(
     hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *exchange, uint64_t timeout_ns,
     uint32_t step_command = 0) {
@@ -4066,8 +4290,22 @@ static hm_transport_status_t exchange_inline(
         exchange->length > HM_RDMA_INLINE_MAX_BYTES) {
         return HM_TRANSPORT_E_INVALID;
     }
+    const uint64_t start = now_ns();
+    const uint64_t deadline = sat_add(start, timeout_ns == 0 ? engine->cfg.collective_timeout_ns
+                                                             : timeout_ns);
     ApiBusyGuard guard(engine);
-    if (!guard.locked) {
+    if constexpr (ScrubVote) {
+        // A failed begin may still need to cast its failure vote. Retry the
+        // API guard only up to this vote's bounded deadline.
+        uint64_t spins = 0;
+        while (!guard.try_lock()) {
+            if ((spins & 63u) == 0 && now_ns() >= deadline) {
+                return HM_TRANSPORT_E_BUSY;
+            }
+            ++spins;
+            cpu_relax();
+        }
+    } else if (!guard.locked) {
         return HM_TRANSPORT_E_INVALID;
     }
     try {
@@ -4075,8 +4313,10 @@ static hm_transport_status_t exchange_inline(
         if (health != HM_TRANSPORT_OK) {
             return health;
         }
-        if (engine->in_flight) {
-            return HM_TRANSPORT_E_INVALID;
+        if constexpr (!ScrubVote) {
+            if (engine->in_flight) {
+                return HM_TRANSPORT_E_INVALID;
+            }
         }
         for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
             if (engine->links[i].actual_inline < exchange->length) {
@@ -4084,9 +4324,6 @@ static hm_transport_status_t exchange_inline(
             }
         }
         uint64_t seq = engine->next_inline_seq;
-        const uint64_t start = now_ns();
-        uint64_t deadline = sat_add(start, timeout_ns == 0 ? engine->cfg.collective_timeout_ns
-                                                          : timeout_ns);
         if constexpr (IdleWorker) {
             if (engine->cfg.node_id == 0 || engine->peer_link[0] >= HM_RDMA_LINKS ||
                 exchange->length < sizeof(step_command))
@@ -4145,10 +4382,90 @@ hm_transport_status_t hm_rdma_engine_exchange_inline(
     return exchange_inline<false>(engine, exchange, timeout_ns);
 }
 
+hm_transport_status_t hm_rdma_engine_scrub_exchange(
+    hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *exchange, uint64_t timeout_ns) {
+    return exchange_inline<false, true>(engine, exchange, timeout_ns);
+}
+
 hm_transport_status_t hm_rdma_exchange_idle_worker(
     hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *exchange, uint64_t timeout_ns,
     uint32_t step_command) {
     return exchange_inline<true>(engine, exchange, timeout_ns, step_command);
+}
+
+static hm_transport_status_t confirm_scrub(
+    hm_rdma_engine_t *engine, const uint8_t *status,
+    uint8_t peer[HM_RDMA_LINKS][HM_RDMA_INLINE_MAX_BYTES], uint32_t length,
+    uint64_t timeout_ns) {
+    if (!engine || !length || length > HM_RDMA_INLINE_MAX_BYTES || !timeout_ns ||
+        engine->cfg.node_id >= HM_RDMA_WORLD_SIZE ||
+        (engine->cfg.node_id == 0 ? !peer : !status))
+        return HM_TRANSPORT_E_INVALID;
+    ApiBusyGuard guard(engine);
+    if (!guard.locked) return HM_TRANSPORT_E_BUSY;
+    try {
+        if (engine->scrub_phase != 2 || engine->in_flight ||
+            engine->scrub_ack_bytes != length ||
+            engine->next_inline_seq != engine->scrub_ack_seq + 2u)
+            return set_fatal(engine, HM_TRANSPORT_E_RDMA_PROTOCOL);
+        const uint64_t deadline = sat_add(now_ns(), timeout_ns);
+        auto drain = [&] {
+            auto st = drain_sends(engine, deadline);
+            return st == HM_TRANSPORT_E_BUSY
+                       ? set_fatal(engine, HM_TRANSPORT_E_RDMA_TIMEOUT) : st;
+        };
+        auto st = drain();
+        if (st != HM_TRANSPORT_OK) return st;
+        if (status) {
+            const unsigned root = engine->peer_link[0];
+            if (root >= HM_RDMA_LINKS) return set_fatal(engine, HM_TRANSPORT_E_RDMA_PROTOCOL);
+            LinkRuntime &link = engine->links[root];
+            if (!link.qps || !link.lanes[0].qp || !link.mr_inline_tx ||
+                !link.inline_rx_tx || link.actual_inline < length)
+                return set_fatal(engine, HM_TRANSPORT_E_RDMA_QP);
+            std::memcpy(link.inline_rx_tx, status, length);
+            st = post_single_wr_to_lane(engine, link, 0, link.inline_rx_tx,
+                link.mr_inline_tx->lkey, length, link.peer.inline_base + kTerminalOffset,
+                link.peer.rkey_inline, HM_RDMA_TAG_OP_INLINE, 1, 0,
+                engine->next_inline_seq, true);
+            if (st != HM_TRANSPORT_OK) return st;
+            st = drain();
+            if (st != HM_TRANSPORT_OK) return st;
+            scrub_extent(link.inline_rx_tx, HM_RDMA_INLINE_MAX_BYTES);
+        } else {
+            st = wait_links(engine, deadline, [&] {
+                for (const auto &link : engine->links)
+                    if (!link.terminal_ready) return false;
+                return true;
+            });
+            if (st != HM_TRANSPORT_OK) return st;
+            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
+                LinkRuntime &link = engine->links[i];
+                uint8_t *slot = link.inline_rx + kTerminalOffset;
+                std::memset(peer[i], 0, HM_RDMA_INLINE_MAX_BYTES);
+                std::memcpy(peer[i], slot, length);
+                scrub_extent(slot, HM_RDMA_INLINE_MAX_BYTES);
+                link.terminal_ready = false;
+            }
+        }
+        engine->scrub_phase = 0;
+        engine->scrub_ack_seq = 0;
+        engine->scrub_ack_bytes = 0;
+        return hm_rdma_engine_health(engine);
+    } catch (...) {
+        return set_fatal(engine, HM_TRANSPORT_E_FATAL);
+    }
+}
+
+hm_transport_status_t hm_rdma_engine_terminal_status_send(
+    hm_rdma_engine_t *engine, const uint8_t *status, uint32_t length, uint64_t timeout_ns) {
+    return confirm_scrub(engine, status, nullptr, length, timeout_ns);
+}
+
+hm_transport_status_t hm_rdma_engine_terminal_status_recv(
+    hm_rdma_engine_t *engine, uint8_t peer[HM_RDMA_LINKS][HM_RDMA_INLINE_MAX_BYTES],
+    uint32_t length, uint64_t timeout_ns) {
+    return confirm_scrub(engine, nullptr, peer, length, timeout_ns);
 }
 
 hm_transport_status_t hm_rdma_engine_control_step(

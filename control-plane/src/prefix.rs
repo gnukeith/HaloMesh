@@ -8,11 +8,26 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use halomesh_core::{REJECT_U64, budget_release, budget_try_reserve};
 use tokio::sync::Notify;
+
+// Local hold ordinals are scoped to a cache. Queue tickets span all caches and
+// legacy callers. Their disjoint domains prevent accidental interchange.
+const QUEUE_BASE: u64 = 1 << 63;
+static NEXT_PURGE_TOKEN: AtomicU64 = AtomicU64::new(QUEUE_BASE);
+
+/// Process-wide monotonic purge attempt token; never reset, never zero.
+pub(crate) fn next_purge_token() -> u64 {
+    // Zero is reserved for a legacy queue request. At exhaustion, poison the
+    // enclosing state instead of reusing a generation for a different attempt.
+    NEXT_PURGE_TOKEN
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("purge generation exhausted")
+}
 
 pub const PAGE_TOKENS: usize = 128;
 pub const PAGE_PAYLOAD_BYTES: u64 = 113_920;
@@ -536,6 +551,13 @@ pub struct PrefixCache {
     user_kv_used: HashMap<u32, u64>,
     warm_pins: HashMap<u32, VecDeque<u64>>,
     pending_purge: HashSet<u32>,
+    purge_holds: HashMap<u32, usize>,
+    purge_tokens: HashMap<u32, HashMap<u64, u64>>,
+    finished_purge: HashMap<u32, u64>,
+    next_gen: HashMap<u32, u64>,
+    ok_gen: HashMap<u32, u64>,
+    failed_gen: HashMap<u32, u64>,
+    last_hold: u64,
     divergence: PrefixDivergenceTracker,
     next_page_slot: u32,
     next_checkpoint_id: u64,
@@ -562,6 +584,13 @@ impl PrefixCache {
             user_kv_used: HashMap::new(),
             warm_pins: HashMap::new(),
             pending_purge: HashSet::new(),
+            purge_holds: HashMap::new(),
+            purge_tokens: HashMap::new(),
+            finished_purge: HashMap::new(),
+            next_gen: HashMap::new(),
+            ok_gen: HashMap::new(),
+            failed_gen: HashMap::new(),
+            last_hold: 0,
             divergence: PrefixDivergenceTracker::default(),
             next_page_slot: 1,
             next_checkpoint_id: 1,
@@ -1139,11 +1168,15 @@ impl PrefixCache {
         // one reader, and every referenced page stays live until eviction.
         let pinned = self.checkpoints.values().find(|cp| cp.owner == owner);
         let pages = self.pages.values().any(|page| page.owner == owner);
-        if halomesh_core::purge_reclaim_complete(
-            u64::from(pinned.is_some()),
-            u64::from(pages),
-            pinned.map_or(0, |cp| u64::from(cp.refcount)),
-        ) {
+        let holds = self.purge_holds.get(&owner).copied().unwrap_or(0);
+        if holds == 0
+            && !self.failed_gen.contains_key(&owner)
+            && halomesh_core::purge_reclaim_complete(
+                u64::from(pinned.is_some()),
+                u64::from(pages),
+                pinned.map_or(0, |cp| u64::from(cp.refcount)),
+            )
+        {
             self.pending_purge.remove(&owner);
         }
         Ok(removed)
@@ -1162,6 +1195,190 @@ impl PrefixCache {
         }
         self.pending_purge.insert(owner);
         self.reclaim_purged_owner(owner)
+    }
+
+    /// Purge local state and take a counted in-flight hold across the engine ack.
+    /// Returns the generation token even when reclaim fails so Drop can abort it.
+    pub(crate) fn begin_purge_user_token(
+        &mut self,
+        owner: u32,
+    ) -> (u64, Result<usize, PrefixError>) {
+        self.divergence.purge_owner(owner);
+        // A previously consumed hold must never identify a new one, even after
+        // pruning the per-owner maps. All callers, including tests, use this path.
+        let Some(token) = self.last_hold.checked_add(1).filter(|&n| n < QUEUE_BASE) else {
+            self.pending_purge.insert(owner);
+            self.failed_gen.insert(owner, u64::MAX);
+            return (0, Err(PrefixError::SlotExhausted));
+        };
+        self.last_hold = token;
+        self.next_gen.insert(owner, token);
+        self.finished_purge.remove(&owner);
+        self.purge_tokens
+            .entry(owner)
+            .or_default()
+            .insert(token, next_purge_token());
+        *self.purge_holds.entry(owner).or_insert(0) += 1;
+        let result = self.purge_user(owner);
+        self.pending_purge.insert(owner);
+        (token, result)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn begin_purge_user(&mut self, owner: u32) -> Result<u64, PrefixError> {
+        let (token, result) = self.begin_purge_user_token(owner);
+        match result {
+            Ok(_) => Ok(token),
+            Err(err) => {
+                self.abort_purge_user(owner, token);
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn queue_ticket(&self, owner: u32, token: u64) -> Option<u64> {
+        self.purge_tokens.get(&owner)?.get(&token).copied()
+    }
+
+    fn has_live_purge_token(&self, owner: u32, token: u64) -> bool {
+        self.purge_tokens
+            .get(&owner)
+            .is_some_and(|tokens| tokens.contains_key(&token))
+    }
+
+    fn release_purge_token(&mut self, owner: u32, token: u64) -> bool {
+        let Some(tokens) = self.purge_tokens.get_mut(&owner) else {
+            return false;
+        };
+        if tokens.remove(&token).is_none() {
+            return false;
+        }
+        if tokens.is_empty() {
+            self.purge_tokens.remove(&owner);
+        }
+        if let Some(count) = self.purge_holds.get_mut(&owner) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.purge_holds.remove(&owner);
+            }
+        }
+        true
+    }
+
+    fn fail_purge_generation(&mut self, owner: u32, token: u64) {
+        // A failure older than an observed success is stale: token priority
+        // wins over completion order (coalescer failure at the same token is
+        // still live and must re-arm).
+        if token < self.ok_gen.get(&owner).copied().unwrap_or(0) {
+            return;
+        }
+        let failed = self.failed_gen.entry(owner).or_insert(0);
+        *failed = (*failed).max(token);
+        self.pending_purge.insert(owner);
+    }
+
+    fn prune_purge_generations(&mut self, owner: u32) {
+        if self.purge_holds.contains_key(&owner) || self.failed_gen.contains_key(&owner) {
+            return;
+        }
+        self.next_gen.remove(&owner);
+        self.ok_gen.remove(&owner);
+        let pinned = self.checkpoints.values().find(|cp| cp.owner == owner);
+        let pages = self.pages.values().any(|page| page.owner == owner);
+        if halomesh_core::purge_reclaim_complete(
+            u64::from(pinned.is_some()),
+            u64::from(pages),
+            pinned.map_or(0, |cp| u64::from(cp.refcount)),
+        ) {
+            self.pending_purge.remove(&owner);
+        }
+    }
+
+    /// Release one in-flight hold after a failed/cancelled admin attempt while
+    /// keeping a sticky generation fence for a later successful retry.
+    pub(crate) fn abort_purge_user(&mut self, owner: u32, token: u64) {
+        if !self.has_live_purge_token(owner, token) {
+            return;
+        }
+        self.release_purge_token(owner, token);
+        self.clear_finished_purge(owner, token);
+        self.fail_purge_generation(owner, token);
+        self.prune_purge_generations(owner);
+    }
+
+    /// Re-arm the held fence without changing hold counts (coalescer failure).
+    pub(crate) fn keep_purge_pending(&mut self, owner: u32, token: u64) {
+        let rollback_token = self.finished_purge.get(&owner).copied() == Some(token);
+        if !self.has_live_purge_token(owner, token) && !rollback_token {
+            return;
+        }
+        self.clear_finished_purge(owner, token);
+        self.fail_purge_generation(owner, token);
+        self.prune_purge_generations(owner);
+    }
+
+    pub(crate) fn clear_finished_purge(&mut self, owner: u32, token: u64) {
+        if self.finished_purge.get(&owner).copied() == Some(token) {
+            self.finished_purge.remove(&owner);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn purge_hold_count(&self, owner: u32) -> usize {
+        self.purge_holds.get(&owner).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn purge_failed_gen(&self, owner: u32) -> Option<u64> {
+        self.failed_gen.get(&owner).copied()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn purge_gen_entries(&self, owner: u32) -> usize {
+        usize::from(self.next_gen.contains_key(&owner))
+            + usize::from(self.ok_gen.contains_key(&owner))
+            + usize::from(self.failed_gen.contains_key(&owner))
+    }
+
+    pub(crate) fn has_purge_failure(&self, owner: u32) -> bool {
+        self.failed_gen.contains_key(&owner)
+    }
+
+    /// True when a newer successful generation already superseded `token`.
+    pub(crate) fn purge_generation_superseded(&self, owner: u32, token: u64) -> bool {
+        token < self.ok_gen.get(&owner).copied().unwrap_or(0)
+    }
+
+    /// Release one hold; the newest observed generation decides the fence,
+    /// but any still-active hold or pinned lease keeps it closed.
+    pub(crate) fn finish_purge_user(
+        &mut self,
+        owner: u32,
+        token: u64,
+    ) -> Result<bool, PrefixError> {
+        if !self.has_live_purge_token(owner, token) {
+            return Ok(self.is_purge_pending(owner));
+        }
+        self.divergence.purge_owner(owner);
+        // Consume the hold only after reclaim succeeds so a failed finish
+        // neither double-releases nor strands overlapping holds.
+        self.reclaim_purged_owner(owner)?;
+        self.release_purge_token(owner, token);
+        let ok = self.ok_gen.entry(owner).or_insert(0);
+        // A stale older finish must not clobber a newer open rollback marker.
+        if token >= *ok || !self.finished_purge.contains_key(&owner) {
+            self.finished_purge.insert(owner, token);
+        }
+        *ok = (*ok).max(token);
+        if self
+            .failed_gen
+            .get(&owner)
+            .is_some_and(|failed| token >= *failed)
+        {
+            self.failed_gen.remove(&owner);
+        }
+        self.prune_purge_generations(owner);
+        Ok(self.is_purge_pending(owner))
     }
 
     pub fn contains_complete(
@@ -1222,6 +1439,7 @@ impl PrefixCache {
 
     pub fn is_purge_pending(&self, owner: u32) -> bool {
         self.pending_purge.contains(&owner)
+            || self.purge_holds.get(&owner).copied().unwrap_or(0) > 0
     }
 
     pub fn observe_prefix_divergence(
@@ -1232,6 +1450,13 @@ impl PrefixCache {
         tokens: &[u32],
         system_tools_page: Option<u32>,
     ) -> PrefixDivergenceStats {
+        if self.is_purge_pending(owner) {
+            return PrefixDivergenceStats {
+                first_diff_page: -1,
+                diverged_before_system_tools: false,
+                hit_ratio_milli: 0,
+            };
+        }
         self.divergence
             .observe(owner, model, tokenizer, tokens, system_tools_page)
     }
@@ -1400,18 +1625,23 @@ impl PrefixCoalescer {
 
     /// Mirror the prefix cache's pending-purge fence on the coalescer so no
     /// new single-flight leader or waiter can be created while purge is open.
-    pub fn set_pending_purge(&self, owner: u32, pending: bool) {
-        if let Ok(mut state) = self.inner.state.lock() {
-            if pending {
-                state.pending_purge.insert(owner);
-            } else {
-                state.pending_purge.remove(&owner);
-            }
+    /// Returns false on poisoned state so callers fail closed (503).
+    pub fn set_pending_purge(&self, owner: u32, pending: bool) -> bool {
+        let Ok(mut state) = self.inner.state.lock() else {
+            return false;
+        };
+        if pending {
+            state.pending_purge.insert(owner);
+        } else {
+            state.pending_purge.remove(&owner);
         }
+        true
     }
 
     pub fn claim(&self, key: CoalesceKey) -> Claim {
-        let mut state = self.inner.state.lock().expect("coalescer lock");
+        let Ok(mut state) = self.inner.state.lock() else {
+            return Claim::Denied;
+        };
         if halomesh_core::purge_fence_blocks(state.pending_purge.contains(&key.owner), false) {
             return Claim::Denied;
         }
@@ -1434,25 +1664,80 @@ impl PrefixCoalescer {
         })
     }
 
-    pub fn purge_user(&self, owner: u32) {
-        if let Ok(mut state) = self.inner.state.lock() {
-            let keys: Vec<CoalesceKey> = state
-                .map
-                .keys()
-                .filter(|key| key.owner == owner)
-                .copied()
-                .collect();
-            for key in keys {
-                if let Some(inflight) = state.map.remove(&key) {
-                    if let Ok(mut inflight_state) = inflight.state.lock() {
-                        inflight_state.cancelled = true;
-                        inflight_state.failed = true;
-                        inflight_state.ready = false;
-                    }
-                    inflight.notify.notify_waiters();
+    fn purge_locked(state: &mut CoalescerState, owner: u32) -> bool {
+        let keys: Vec<CoalesceKey> = state
+            .map
+            .keys()
+            .filter(|key| key.owner == owner)
+            .copied()
+            .collect();
+        let mut ok = true;
+        for key in keys {
+            if let Some(inflight) = state.map.remove(&key) {
+                if let Ok(mut inflight_state) = inflight.state.lock() {
+                    inflight_state.cancelled = true;
+                    inflight_state.failed = true;
+                    inflight_state.ready = false;
+                } else {
+                    ok = false;
                 }
+                inflight.notify.notify_waiters();
             }
         }
+        ok
+    }
+
+    pub fn purge_user(&self, owner: u32) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            let _ = Self::purge_locked(&mut state, owner);
+        }
+    }
+
+    /// Atomically purge in-flight coalescing entries and set the owner fence.
+    /// Returns false on lock poison so HTTP rejects 200.
+    pub(crate) fn purge_and_fence(&self, owner: u32, pending: bool) -> bool {
+        let Ok(mut state) = self.inner.state.lock() else {
+            return false;
+        };
+        let ok = Self::purge_locked(&mut state, owner);
+        if pending || !ok {
+            state.pending_purge.insert(owner);
+        } else {
+            state.pending_purge.remove(&owner);
+        }
+        ok
+    }
+
+    #[cfg(test)]
+    pub(crate) fn poison_inflight_for_test(&self, key: CoalesceKey) -> bool {
+        let inflight = self
+            .inner
+            .state
+            .lock()
+            .ok()
+            .and_then(|state| state.map.get(&key).cloned());
+        let Some(inflight) = inflight else {
+            return false;
+        };
+        let outcome = std::thread::spawn(move || {
+            let _guard = inflight.state.lock().expect("inflight state");
+            panic!("poison inflight state");
+        })
+        .join();
+        debug_assert!(outcome.is_err());
+        true
+    }
+
+    /// Test-only hook: panic while holding the coalescer state lock.
+    #[cfg(test)]
+    pub(crate) fn poison_state_for_test(&self) {
+        let inner = self.inner.clone();
+        let outcome = std::thread::spawn(move || {
+            let _guard = inner.state.lock().expect("coalescer state");
+            panic!("poison coalescer state");
+        })
+        .join();
+        debug_assert!(outcome.is_err());
     }
 }
 
@@ -1505,5 +1790,401 @@ mod tests {
         assert_eq!(b.kv_limit(), 8_500_000);
         b.try_reserve(POOL_ENGRAM, 2_000_000).expect("engram");
         assert_eq!(b.kv_limit(), 6_500_000);
+    }
+
+    #[test]
+    fn purge_and_fence_is_atomic_and_reports_poison() {
+        let coalescer = PrefixCoalescer::new();
+        let key = CoalesceKey {
+            owner: 7,
+            model: 1,
+            tokenizer: [2; 32],
+            prefix_hash: [3; 32],
+        };
+        let _leader = match coalescer.claim(key) {
+            Claim::Leader(guard) => guard,
+            _ => panic!("leader"),
+        };
+        assert!(coalescer.purge_and_fence(7, true));
+        assert!(matches!(coalescer.claim(key), Claim::Denied));
+        assert!(coalescer.purge_and_fence(7, false));
+        assert!(matches!(coalescer.claim(key), Claim::Leader(_)));
+
+        let inner = coalescer.inner.clone();
+        let poisoned = std::thread::spawn(move || {
+            let _guard = inner.state.lock().expect("coalescer state");
+            panic!("poison coalescer");
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(!coalescer.purge_and_fence(7, true));
+        assert!(!coalescer.set_pending_purge(7, true));
+        assert!(matches!(coalescer.claim(key), Claim::Denied));
+    }
+
+    #[test]
+    fn purge_holds_keep_fence_across_lease_drop_and_retry() {
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).expect("budget"),
+        ));
+        let mut cache = PrefixCache::new(budget);
+        let tok = [9u8; 32];
+        cache
+            .insert_checkpoint(7, 1, tok, vec![1, 2, 3])
+            .expect("checkpoint");
+        let hit = cache
+            .acquire_prefix(7, 1, tok, &[1, 2, 3])
+            .expect("lookup")
+            .expect("hit");
+        let t1 = cache.begin_purge_user(7).expect("begin");
+        assert!(cache.is_purge_pending(7));
+        cache
+            .release_checkpoint(7, hit.checkpoint_id)
+            .expect("release");
+        assert!(
+            cache.is_purge_pending(7),
+            "lease drop must not clear in-flight purge fence"
+        );
+        cache.observe_prefix_divergence(7, 1, tok, &[1, 2, 3], None);
+        assert_eq!(cache.divergence_scope_count(), 0, "divergence fenced");
+        assert!(!cache.finish_purge_user(7, t1).expect("finish"));
+        assert!(!cache.is_purge_pending(7));
+
+        // Failed attempt aborts its hold but keeps fence; a single retry releases it.
+        let t2 = cache.begin_purge_user(7).expect("begin");
+        cache.abort_purge_user(7, t2);
+        assert!(cache.is_purge_pending(7));
+        let t3 = cache.begin_purge_user(7).expect("retry begin");
+        assert!(!cache.finish_purge_user(7, t3).expect("retry finish"));
+        assert!(!cache.is_purge_pending(7));
+
+        // Overlapping holds: first finish keeps cache+coalescer fence, last clears.
+        let coalescer = PrefixCoalescer::new();
+        let key = CoalesceKey {
+            owner: 7,
+            model: 1,
+            tokenizer: [2; 32],
+            prefix_hash: [3; 32],
+        };
+        let o1 = cache.begin_purge_user(7).expect("overlap begin 1");
+        let o2 = cache.begin_purge_user(7).expect("overlap begin 2");
+        assert!(coalescer.purge_and_fence(7, true));
+        assert!(cache.finish_purge_user(7, o1).expect("first finish"));
+        assert!(cache.is_purge_pending(7));
+        assert!(coalescer.purge_and_fence(7, true));
+        assert!(matches!(coalescer.claim(key), Claim::Denied));
+        assert!(!cache.finish_purge_user(7, o2).expect("last finish"));
+        assert!(!cache.is_purge_pending(7));
+        assert!(coalescer.purge_and_fence(7, false));
+        assert!(matches!(coalescer.claim(key), Claim::Leader(_)));
+    }
+    #[test]
+    fn failed_finish_does_not_consume_hold_and_abort_retry_clears() {
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).expect("budget"),
+        ));
+        let mut cache = PrefixCache::new(budget);
+        let tok = [9u8; 32];
+        cache
+            .insert_checkpoint(7, 1, tok, vec![1, 2, 3])
+            .expect("checkpoint");
+        let t1 = cache.begin_purge_user(7).expect("begin");
+        // Inject a refcount-zero checkpoint while the hold is active, then
+        // poison budget so finish reclaim fails after decrementing nothing.
+        cache.checkpoints.insert(
+            999,
+            Checkpoint {
+                id: 999,
+                owner: 7,
+                model: 1,
+                tokenizer: tok,
+                token_len: 3,
+                tail_len: 3,
+                tokens: vec![1, 2, 3],
+                pages: Vec::new(),
+                image_fingerprint: [0; 32],
+                refcount: 0,
+                last_used: 1,
+            },
+        );
+        let budget_handle = cache.budget().clone();
+        let poisoned = std::thread::spawn(move || {
+            let _guard = budget_handle.lock().expect("budget");
+            panic!("poison budget");
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(cache.finish_purge_user(7, t1).is_err());
+        assert_eq!(cache.purge_holds.get(&7).copied(), Some(1));
+        assert!(cache.is_purge_pending(7));
+        cache.abort_purge_user(7, t1);
+        assert!(!cache.purge_holds.contains_key(&7));
+        assert!(cache.is_purge_pending(7));
+        assert_eq!(cache.failed_gen.get(&7).copied(), Some(t1));
+        let t2 = cache.begin_purge_user(7).expect("retry begin");
+        assert!(!cache.finish_purge_user(7, t2).expect("retry finish"));
+        assert!(!cache.is_purge_pending(7));
+        assert!(!cache.failed_gen.contains_key(&7));
+    }
+
+    #[test]
+    fn late_lease_and_warm_release_do_not_clear_failed_generation() {
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).expect("budget"),
+        ));
+        let mut cache = PrefixCache::new(budget);
+        let tok = [9u8; 32];
+        cache
+            .insert_checkpoint(7, 1, tok, vec![1, 2, 3])
+            .expect("checkpoint");
+        let hit = cache
+            .acquire_prefix(7, 1, tok, &[1, 2, 3])
+            .expect("lookup")
+            .expect("hit");
+        let t1 = cache.begin_purge_user(7).expect("begin");
+        cache.abort_purge_user(7, t1);
+        assert!(cache.is_purge_pending(7));
+        cache
+            .release_checkpoint(7, hit.checkpoint_id)
+            .expect("release");
+        assert!(
+            cache.is_purge_pending(7),
+            "late lease drop must not clear failed generation fence"
+        );
+        assert_eq!(cache.failed_gen.get(&7).copied(), Some(t1));
+        let retry = cache.begin_purge_user(7).expect("retry begin");
+        assert!(!cache.finish_purge_user(7, retry).expect("retry finish"));
+        assert!(!cache.is_purge_pending(7));
+
+        cache
+            .insert_checkpoint(7, 1, tok, vec![4, 5, 6])
+            .expect("checkpoint 2");
+        let hit = cache
+            .acquire_prefix(7, 1, tok, &[4, 5, 6])
+            .expect("lookup 2")
+            .expect("hit 2");
+        cache.pin_warm(7, hit.checkpoint_id).expect("warm pin");
+        let t3 = cache.begin_purge_user(7).expect("begin warm");
+        cache.abort_purge_user(7, t3);
+        cache
+            .release_checkpoint(7, hit.checkpoint_id)
+            .expect("release lease");
+        cache
+            .release_warm(7, hit.checkpoint_id)
+            .expect("release warm");
+        assert!(
+            cache.is_purge_pending(7),
+            "late warm release must not clear failed generation fence"
+        );
+        let retry2 = cache.begin_purge_user(7).expect("retry2 begin");
+        assert!(!cache.finish_purge_user(7, retry2).expect("retry2 finish"));
+        assert!(!cache.is_purge_pending(7));
+    }
+
+    #[test]
+    fn overlapping_older_success_keeps_newer_failed_generation() {
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).expect("budget"),
+        ));
+        let mut cache = PrefixCache::new(budget);
+        let t1 = cache.begin_purge_user(7).expect("begin 1");
+        let t2 = cache.begin_purge_user(7).expect("begin 2");
+        assert!(t2 > t1);
+        cache.abort_purge_user(7, t2);
+        assert_eq!(cache.failed_gen.get(&7).copied(), Some(t2));
+        assert!(
+            cache.finish_purge_user(7, t1).expect("older finish"),
+            "older successful finish cannot clear newer failure fence"
+        );
+        assert_eq!(cache.purge_hold_count(7), 0);
+        assert_eq!(cache.failed_gen.get(&7).copied(), Some(t2));
+        assert!(cache.is_purge_pending(7));
+        let t3 = cache.begin_purge_user(7).expect("retry begin");
+        assert!(t3 > t2);
+        assert!(!cache.finish_purge_user(7, t3).expect("retry finish"));
+        assert!(!cache.failed_gen.contains_key(&7));
+        assert!(!cache.is_purge_pending(7));
+    }
+
+    #[test]
+    fn inner_inflight_poison_keeps_coalescer_fence_on_finish() {
+        let coalescer = PrefixCoalescer::new();
+        let key = CoalesceKey {
+            owner: 7,
+            model: 1,
+            tokenizer: [2; 32],
+            prefix_hash: [3; 32],
+        };
+        let leader = match coalescer.claim(key) {
+            Claim::Leader(guard) => guard,
+            _ => panic!("leader"),
+        };
+        assert!(coalescer.poison_inflight_for_test(key));
+        assert!(
+            !coalescer.purge_and_fence(7, false),
+            "inflight poison reports failure"
+        );
+        assert!(
+            matches!(coalescer.claim(key), Claim::Denied),
+            "poisoned inflight must keep coalescer pending fence armed"
+        );
+        drop(leader);
+    }
+    #[test]
+    fn stale_older_failure_after_newer_success_opens_and_prunes() {
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).expect("budget"),
+        ));
+        let mut cache = PrefixCache::new(budget);
+        let t1 = cache.begin_purge_user(7).expect("begin 1");
+        let t2 = cache.begin_purge_user(7).expect("begin 2");
+        assert!(t2 > t1);
+        assert!(cache.finish_purge_user(7, t2).expect("newer finish"));
+        assert!(cache.is_purge_pending(7), "older hold still fences");
+        cache.abort_purge_user(7, t1);
+        assert!(
+            !cache.is_purge_pending(7),
+            "stale old abort cannot rearm newer success"
+        );
+        assert_eq!(cache.purge_failed_gen(7), None);
+        assert_eq!(cache.purge_gen_entries(7), 0, "dead generations pruned");
+
+        // Newer failure beats older success; a newer retry clears and prunes.
+        let t3 = cache.begin_purge_user(7).expect("begin 3");
+        let t4 = cache.begin_purge_user(7).expect("begin 4");
+        cache.abort_purge_user(7, t4);
+        assert!(cache.finish_purge_user(7, t3).expect("older success"));
+        assert!(cache.is_purge_pending(7));
+        assert_eq!(cache.purge_failed_gen(7), Some(t4));
+        let t5 = cache.begin_purge_user(7).expect("retry");
+        assert!(t5 > t4);
+        assert!(!cache.finish_purge_user(7, t5).expect("retry finish"));
+        assert!(!cache.is_purge_pending(7));
+        assert_eq!(cache.purge_gen_entries(7), 0);
+
+        // Same-token coalescer rollback still arms failure; next retry clears.
+        let t6 = cache.begin_purge_user(7).expect("begin 6");
+        assert!(!cache.finish_purge_user(7, t6).expect("finish 6"));
+        cache.keep_purge_pending(7, t6);
+        assert!(cache.is_purge_pending(7));
+        assert_eq!(cache.purge_failed_gen(7), Some(t6));
+        let t7 = cache.begin_purge_user(7).expect("retry 7");
+        assert_eq!(t7, t6 + 1);
+        assert!(!cache.finish_purge_user(7, t7).expect("finish 7"));
+        assert!(!cache.is_purge_pending(7));
+        assert_eq!(cache.purge_gen_entries(7), 0);
+
+        // Stale keep after newer success is ignored; completing old hold opens.
+        let t8 = cache.begin_purge_user(7).expect("begin 8");
+        let t9 = cache.begin_purge_user(7).expect("begin 9");
+        assert!(cache.finish_purge_user(7, t9).expect("finish 9"));
+        cache.keep_purge_pending(7, t8);
+        assert!(cache.is_purge_pending(7), "old hold still active");
+        assert_eq!(cache.purge_failed_gen(7), None);
+        cache.abort_purge_user(7, t8);
+        assert!(!cache.is_purge_pending(7));
+        assert_eq!(cache.purge_gen_entries(7), 0);
+    }
+
+    #[test]
+    fn purge_tokens_stay_unique_after_prune() {
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).expect("budget"),
+        ));
+        let mut cache = PrefixCache::new(budget);
+        let (t1, r1) = cache.begin_purge_user_token(11);
+        assert!(r1.is_ok());
+        assert!(t1 > 0);
+        assert!(!cache.finish_purge_user(11, t1).expect("finish"));
+        assert_eq!(cache.purge_gen_entries(11), 0);
+        let (t2, r2) = cache.begin_purge_user_token(11);
+        assert!(r2.is_ok());
+        assert!(t2 > t1, "a generation token must never be reused");
+        assert!(!cache.finish_purge_user(11, t2).expect("finish"));
+        assert_eq!(cache.purge_gen_entries(11), 0);
+        assert_eq!(cache.purge_hold_count(11), 0);
+    }
+
+    #[test]
+    fn consumed_token_replay_cannot_alias_live_hold() {
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).expect("budget"),
+        ));
+        let mut cache = PrefixCache::new(budget);
+        let t1 = cache.begin_purge_user(7).expect("begin 1");
+        let t2 = cache.begin_purge_user(7).expect("begin 2");
+        assert_eq!(cache.purge_hold_count(7), 2);
+        assert!(cache.finish_purge_user(7, t1).expect("finish 1"));
+        assert_eq!(cache.purge_hold_count(7), 1);
+        // Replayed consumed token and forged tokens cannot release the live hold.
+        assert!(cache.finish_purge_user(7, t1).expect("replay finish"));
+        cache.abort_purge_user(7, t1);
+        cache.abort_purge_user(7, u64::MAX);
+        cache.keep_purge_pending(7, u64::MAX);
+        assert_eq!(cache.purge_hold_count(7), 1);
+        assert!(cache.is_purge_pending(7));
+        assert!(!cache.finish_purge_user(7, t2).expect("finish 2"));
+        assert!(!cache.is_purge_pending(7));
+        assert_eq!(cache.purge_hold_count(7), 0);
+        // A stale keep/abort after the newer success is inert.
+        cache.keep_purge_pending(7, t1);
+        cache.abort_purge_user(7, t1);
+        assert!(!cache.is_purge_pending(7));
+        assert_eq!(cache.purge_failed_gen(7), None);
+    }
+
+    #[test]
+    fn begin_purge_user_err_releases_hold_and_forged_finish_is_inert() {
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).expect("budget"),
+        ));
+        let mut cache = PrefixCache::new(budget.clone());
+        let tok = [9u8; 32];
+        cache
+            .insert_checkpoint(7, 1, tok, vec![1, 2, 3])
+            .expect("checkpoint");
+        let poisoned = std::thread::spawn(move || {
+            let _guard = budget.lock().expect("budget");
+            panic!("poison budget");
+        })
+        .join();
+        assert!(poisoned.is_err());
+        assert!(cache.begin_purge_user(7).is_err());
+        assert_eq!(cache.purge_hold_count(7), 0, "Err must release its hold");
+        assert!(cache.is_purge_pending(7));
+        assert_eq!(cache.purge_failed_gen(7), Some(1));
+        assert!(cache.finish_purge_user(7, u64::MAX).expect("forged finish"));
+        assert_eq!(cache.purge_failed_gen(7), Some(1));
+        assert!(cache.is_purge_pending(7));
+        assert_eq!(cache.purge_hold_count(7), 0);
+    }
+
+    #[test]
+    fn purges_keep_local_liveness_and_global_queue_order_across_caches() {
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).unwrap(),
+        ));
+        let mut a = PrefixCache::new(budget.clone());
+        let mut b = PrefixCache::new(budget);
+        let (x, r) = a.begin_purge_user_token(7);
+        assert!(r.is_ok());
+        let t = a.queue_ticket(7, x).expect("ticket");
+        let legacy = next_purge_token();
+        let (y, r) = b.begin_purge_user_token(7);
+        assert!(r.is_ok());
+        let v = b.queue_ticket(7, y).expect("ticket");
+        assert_eq!((x, y), (1, 1));
+        assert!(QUEUE_BASE <= t && t < legacy && legacy < v);
+        assert!(a.finish_purge_user(7, t).unwrap());
+        assert_eq!(a.queue_ticket(7, x), Some(t));
+        assert!(!a.finish_purge_user(7, x).unwrap());
+        assert_eq!(a.queue_ticket(7, x), None);
+        assert_eq!(b.queue_ticket(7, y), Some(v));
+        a.last_hold = QUEUE_BASE - 1;
+        let (id, r) = a.begin_purge_user_token(7);
+        assert_eq!(id, 0);
+        assert!(matches!(r, Err(PrefixError::SlotExhausted)));
+        assert!(a.is_purge_pending(7));
+        assert!(a.has_purge_failure(7));
     }
 }

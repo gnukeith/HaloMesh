@@ -3303,6 +3303,8 @@ struct InlinePeers {
     uint64_t purge = 0;
     hm_transport_status_t (*custom)(void *, hm_rdma_inline_exchange_t *, uint64_t) = nullptr;
     void *custom_ctx = nullptr;
+    void *mock_world = nullptr;
+    unsigned mock_rank = 0;
     unsigned link(unsigned r) const { return unsigned(r > rank ? r-1 : r) ^ reversed; }
     static float score(unsigned r, unsigned i) {
         float v = float(i)-64.25f;
@@ -3317,6 +3319,234 @@ struct InlinePeers {
     }
 };
 
+// Set up before the mock threads start and cleared after both join.
+static const hm_rdma_engine_t *revoke_peers[3]{};
+static bool revoke_mock(const hm_rdma_engine_t *engine) {
+    return engine && (engine == revoke_peers[0] || engine == revoke_peers[1] ||
+                      engine == revoke_peers[2]);
+}
+struct MockRevokeWorld {
+    std::mutex mu;
+    std::condition_variable cv;
+    uint64_t seq = 0;
+    uint64_t gen = 0;
+    uint8_t msg[3][HM_RDMA_INLINE_MAX_BYTES]{};
+    uint32_t msg_len[3]{};
+    bool posted[3]{};
+    unsigned arrived = 0, departed = 0;
+    bool term_sent[3]{};
+    bool term_done[3]{};
+    uint64_t term_seq[3]{};
+    bool worker_exited[3]{};
+    uint8_t term_msg[3][HM_RDMA_INLINE_MAX_BYTES]{};
+    uint32_t term_len[3]{};
+    unsigned term_send_calls[3]{};
+    unsigned term_recv_calls = 0;
+    unsigned scrub_phase[3]{};
+    unsigned scrub_begin_calls[3]{};
+    unsigned scrub_finish_calls[3]{};
+    unsigned scrub_exchange_calls[3]{};
+    hm_transport_status_t health_status[3]{};
+    bool shutdown_workers = false;
+    int fail_phase2_rank = -1;
+    int fail_fence_rank = -1;
+    unsigned fences[3]{};
+    int silence_rank = -1;
+    int malformed_rank = -1;
+    int missing_terminal_completion_rank = -1;
+    int stale_resume_marker_rank = -1;
+    enum Malformed { None, WrongScope, WrongVersion, WrongPhase, BadOk, BadStatus };
+    Malformed malformed = None;
+};
+
+// Only the three synthetic streams in this host test use the mock fence.
+// All other callers (including the opt-in device checks) retain the HIP call.
+extern "C" decltype(hipStreamSynchronize) __real_hipStreamSynchronize;
+extern "C" hipError_t __wrap_hipStreamSynchronize(hipStream_t stream) {
+    if (!revoke_mock(reinterpret_cast<const hm_rdma_engine_t *>(stream)))
+        return __real_hipStreamSynchronize(stream);
+    auto &peers = *reinterpret_cast<const InlinePeers *>(stream);
+    auto &w = *static_cast<MockRevokeWorld *>(peers.mock_world);
+    std::lock_guard lk(w.mu);
+    ++w.fences[peers.mock_rank];
+    return w.fail_fence_rank == int(peers.mock_rank) ? hipErrorInvalidValue : hipSuccess;
+}
+
+static hm_transport_status_t mock_exchange_inline(InlinePeers &peers,
+                                                  hm_rdma_inline_exchange_t *ex,
+                                                  uint64_t timeout) {
+    auto &w = *static_cast<MockRevokeWorld *>(peers.mock_world);
+    const unsigned r = peers.mock_rank;
+    CHECK(ex && ex->length > 0 && ex->length <= HM_RDMA_INLINE_MAX_BYTES && timeout);
+    std::unique_lock lk(w.mu);
+    const bool fault_armed =
+        r == 0 && w.missing_terminal_completion_rank > 0;
+    if (r != 0 && w.shutdown_workers) {
+        std::memset(ex->peer, 0, sizeof(ex->peer));
+        uint32_t cmd = 0x484D5344u;
+        std::memcpy(ex->peer[peers.link(0)], &cmd, sizeof(cmd));
+        return HM_TRANSPORT_OK;
+    }
+    const uint64_t gen = w.gen;
+    w.msg_len[r] = ex->length;
+    std::memset(w.msg[r], 0, sizeof(w.msg[r]));
+    std::memcpy(w.msg[r], ex->local, ex->length);
+    if (w.stale_resume_marker_rank == int(r) && w.term_done[r] &&
+        w.term_seq[r] == w.seq) {
+        const uint32_t stale = 0x484D5354u; /* stale command, not idle heartbeat */
+        std::memcpy(w.msg[r], &stale, sizeof(stale));
+        w.stale_resume_marker_rank = -1;
+    }
+    w.posted[r] = true;
+    ++w.arrived;
+    if (w.arrived == 3) w.cv.notify_all();
+    CHECK(w.cv.wait_for(lk, std::chrono::nanoseconds(timeout), [&] {
+        return (w.arrived == 3 && w.gen == gen) || (r != 0 && w.shutdown_workers) ||
+               (fault_armed && w.worker_exited[w.missing_terminal_completion_rank]);
+    }));
+    const bool fault_now =
+        fault_armed && w.worker_exited[w.missing_terminal_completion_rank];
+    if (w.arrived != 3 && r != 0 && w.shutdown_workers) {
+        if (w.posted[r]) {
+            w.posted[r] = false;
+            --w.arrived;
+        }
+        w.cv.notify_all();
+        std::memset(ex->peer, 0, sizeof(ex->peer));
+        uint32_t cmd = 0x484D5344u;
+        std::memcpy(ex->peer[peers.link(0)], &cmd, sizeof(cmd));
+        return HM_TRANSPORT_OK;
+    }
+    if (w.arrived != 3 && fault_now) {
+        if (w.posted[r]) {
+            w.posted[r] = false;
+            --w.arrived;
+        }
+        w.cv.notify_all();
+        std::memset(ex->peer, 0, sizeof(ex->peer));
+        return HM_TRANSPORT_E_RDMA_TIMEOUT;
+    }
+    for (unsigned p = 0; p < 3; ++p) {
+        if (p == r) continue;
+        unsigned link = peers.link(p);
+        CHECK(link < HM_RDMA_LINKS);
+        std::memset(ex->peer[link], 0, HM_RDMA_INLINE_MAX_BYTES);
+        std::memcpy(ex->peer[link], w.msg[p], w.msg_len[p]);
+    }
+    const bool fail = w.fail_phase2_rank == int(r) && ex->length == 12 &&
+                      ex->local[11] == 2;
+    ++w.departed;
+    if (w.departed == 3) {
+        w.arrived = 0;
+        w.departed = 0;
+        for (int i = 0; i < 3; ++i) w.posted[i] = false;
+        ++w.seq;
+        ++w.gen;
+        w.cv.notify_all();
+    } else {
+        CHECK(w.cv.wait_for(lk, std::chrono::nanoseconds(timeout), [&] { return w.gen != gen; }));
+    }
+    return fail ? HM_TRANSPORT_E_RDMA_TIMEOUT : HM_TRANSPORT_OK;
+}
+
+static hm_transport_status_t mock_scrub_begin(InlinePeers &peers, uint32_t ack_bytes) {
+    auto &w = *static_cast<MockRevokeWorld *>(peers.mock_world);
+    std::lock_guard lk(w.mu);
+    unsigned r = peers.mock_rank;
+    ++w.scrub_begin_calls[r];
+    CHECK(ack_bytes == 12);
+    if (w.scrub_phase[r] != 0 || w.health_status[r] != HM_TRANSPORT_OK)
+        return HM_TRANSPORT_E_RDMA_PROTOCOL;
+    w.scrub_phase[r] = 1;
+    return HM_TRANSPORT_OK;
+}
+
+static hm_transport_status_t mock_scrub_finish(InlinePeers &peers) {
+    auto &w = *static_cast<MockRevokeWorld *>(peers.mock_world);
+    std::lock_guard lk(w.mu);
+    unsigned r = peers.mock_rank;
+    ++w.scrub_finish_calls[r];
+    if (w.scrub_phase[r] != 1 || w.health_status[r] != HM_TRANSPORT_OK)
+        return HM_TRANSPORT_E_RDMA_PROTOCOL;
+    w.scrub_phase[r] = 0;
+    return HM_TRANSPORT_OK;
+}
+
+static hm_transport_status_t mock_scrub_exchange(InlinePeers &peers,
+                                                 hm_rdma_inline_exchange_t *ex,
+                                                 uint64_t timeout) {
+    auto &w = *static_cast<MockRevokeWorld *>(peers.mock_world);
+    {
+        std::lock_guard lk(w.mu);
+        ++w.scrub_exchange_calls[peers.mock_rank];
+    }
+    return mock_exchange_inline(peers, ex, timeout);
+}
+
+static hm_transport_status_t mock_terminal_send(InlinePeers &peers,
+                                                const uint8_t *status,
+                                                uint32_t length, uint64_t timeout) {
+    auto &w = *static_cast<MockRevokeWorld *>(peers.mock_world);
+    const unsigned r = peers.mock_rank;
+    CHECK(r != 0 && status && length == 12 && timeout);
+    std::lock_guard lk(w.mu);
+    if (w.health_status[r] != HM_TRANSPORT_OK) return w.health_status[r];
+    ++w.term_send_calls[r];
+    if (w.silence_rank == int(r)) {
+        w.term_seq[r] = w.seq;
+        w.term_done[r] = true;
+        w.cv.notify_all();
+        return HM_TRANSPORT_OK;
+    }
+    std::memcpy(w.term_msg[r], status, length);
+    w.term_len[r] = length;
+    if (w.malformed_rank == int(r)) {
+        switch (w.malformed) {
+        case MockRevokeWorld::WrongScope: w.term_msg[r][0] ^= 1u; break;
+        case MockRevokeWorld::WrongVersion: w.term_msg[r][9] ^= 1u; break;
+        case MockRevokeWorld::WrongPhase: w.term_msg[r][11] = 1u; break;
+        case MockRevokeWorld::BadOk: w.term_msg[r][8] ^= 1u; break;
+        case MockRevokeWorld::BadStatus: w.term_msg[r][10] = 250u; break;
+        default: break;
+        }
+    }
+    w.term_sent[r] = true;
+    w.term_seq[r] = w.seq;
+    w.term_done[r] = true;
+    w.cv.notify_all();
+    if (w.missing_terminal_completion_rank == int(r)) {
+        w.health_status[r] = HM_TRANSPORT_E_RDMA_TIMEOUT;
+        return HM_TRANSPORT_E_RDMA_TIMEOUT;
+    }
+    return HM_TRANSPORT_OK;
+}
+
+static hm_transport_status_t mock_terminal_recv(
+    InlinePeers &peers, uint8_t peer[HM_RDMA_LINKS][HM_RDMA_INLINE_MAX_BYTES],
+    uint32_t length, uint64_t timeout) {
+    auto &w = *static_cast<MockRevokeWorld *>(peers.mock_world);
+    CHECK(peers.mock_rank == 0 && peer && length == 12 && timeout);
+    std::unique_lock lk(w.mu);
+    ++w.term_recv_calls;
+    if (w.health_status[0] != HM_TRANSPORT_OK) return w.health_status[0];
+    CHECK(w.cv.wait_for(lk, std::chrono::nanoseconds(timeout), [&] {
+        bool a = (w.term_done[1] && w.term_seq[1] == w.seq) ||
+                 w.worker_exited[1] || w.shutdown_workers;
+        bool b = (w.term_done[2] && w.term_seq[2] == w.seq) ||
+                 w.worker_exited[2] || w.shutdown_workers;
+        return a && b;
+    }));
+    if (!w.term_sent[1] || !w.term_sent[2] || w.term_seq[1] != w.seq ||
+        w.term_seq[2] != w.seq)
+        return HM_TRANSPORT_E_RDMA_TIMEOUT;
+    for (unsigned r = 1; r < 3; ++r) {
+        unsigned link = peers.link(r);
+        std::memset(peer[link], 0, HM_RDMA_INLINE_MAX_BYTES);
+        std::memcpy(peer[link], w.term_msg[r], length);
+    }
+    return HM_TRANSPORT_OK;
+}
+
 extern "C" hm_transport_status_t __wrap_hm_rdma_engine_exchange_inline(
     hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *ex, uint64_t timeout);
 
@@ -3324,6 +3554,9 @@ extern "C" hm_transport_status_t __wrap_hm_rdma_exchange_idle_worker(
     hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *ex, uint64_t timeout,
     uint32_t step_cmd) {
     if (real_fabric) return __real_hm_rdma_exchange_idle_worker(engine, ex, timeout, step_cmd);
+    auto &peers = *reinterpret_cast<InlinePeers *>(engine);
+    if (revoke_mock(engine))
+        return mock_exchange_inline(peers, ex, timeout);
     CHECK(step_cmd == 0x484D5354u);
     return __wrap_hm_rdma_engine_exchange_inline(engine, ex, timeout);
 }
@@ -3333,6 +3566,8 @@ extern "C" hm_transport_status_t __wrap_hm_rdma_engine_exchange_inline(
     hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *ex, uint64_t timeout) {
     if (real_fabric) return __real_hm_rdma_engine_exchange_inline(engine,ex,timeout);
     auto &peers = *reinterpret_cast<InlinePeers *>(engine);
+    if (revoke_mock(engine))
+        return mock_exchange_inline(peers, ex, timeout);
     if (peers.custom) return peers.custom(peers.custom_ctx, ex, timeout);
     if (peers.purge) {
         CHECK(ex->length == 12 && timeout);
@@ -3376,6 +3611,71 @@ extern "C" hm_transport_status_t __wrap_hm_rdma_engine_exchange_inline(
         }
     }
     return HM_TRANSPORT_OK;
+}
+
+extern "C" {
+decltype(hm_rdma_engine_scrub_begin) __real_hm_rdma_engine_scrub_begin;
+decltype(hm_rdma_engine_scrub_finish) __real_hm_rdma_engine_scrub_finish;
+decltype(hm_rdma_engine_scrub_exchange) __real_hm_rdma_engine_scrub_exchange;
+decltype(hm_rdma_engine_terminal_status_send) __real_hm_rdma_engine_terminal_status_send;
+decltype(hm_rdma_engine_terminal_status_recv) __real_hm_rdma_engine_terminal_status_recv;
+decltype(hm_rdma_engine_health) __real_hm_rdma_engine_health;
+}
+
+extern "C" hm_transport_status_t __wrap_hm_rdma_engine_scrub_begin(
+    hm_rdma_engine_t *engine, uint32_t ack_bytes) {
+    if (real_fabric) return __real_hm_rdma_engine_scrub_begin(engine, ack_bytes);
+    auto &peers = *reinterpret_cast<InlinePeers *>(engine);
+    if (revoke_mock(engine)) return mock_scrub_begin(peers, ack_bytes);
+    return HM_TRANSPORT_E_INVALID;
+}
+
+extern "C" hm_transport_status_t __wrap_hm_rdma_engine_scrub_finish(
+    hm_rdma_engine_t *engine) {
+    if (real_fabric) return __real_hm_rdma_engine_scrub_finish(engine);
+    auto &peers = *reinterpret_cast<InlinePeers *>(engine);
+    if (revoke_mock(engine)) return mock_scrub_finish(peers);
+    return HM_TRANSPORT_E_INVALID;
+}
+
+extern "C" hm_transport_status_t __wrap_hm_rdma_engine_scrub_exchange(
+    hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *ex, uint64_t timeout) {
+    if (real_fabric) return __real_hm_rdma_engine_scrub_exchange(engine, ex, timeout);
+    auto &peers = *reinterpret_cast<InlinePeers *>(engine);
+    if (revoke_mock(engine))
+        return mock_scrub_exchange(peers, ex, timeout);
+    return HM_TRANSPORT_E_INVALID;
+}
+
+extern "C" hm_transport_status_t __wrap_hm_rdma_engine_terminal_status_send(
+    hm_rdma_engine_t *engine, const uint8_t *status, uint32_t length,
+    uint64_t timeout) {
+    if (real_fabric)
+        return __real_hm_rdma_engine_terminal_status_send(engine, status, length, timeout);
+    auto &peers = *reinterpret_cast<InlinePeers *>(engine);
+    if (revoke_mock(engine))
+        return mock_terminal_send(peers, status, length, timeout);
+    return HM_TRANSPORT_E_INVALID;
+}
+
+extern "C" hm_transport_status_t __wrap_hm_rdma_engine_terminal_status_recv(
+    hm_rdma_engine_t *engine,
+    uint8_t peer[HM_RDMA_LINKS][HM_RDMA_INLINE_MAX_BYTES],
+    uint32_t length, uint64_t timeout) {
+    if (real_fabric)
+        return __real_hm_rdma_engine_terminal_status_recv(engine, peer, length, timeout);
+    auto &peers = *reinterpret_cast<InlinePeers *>(engine);
+    if (revoke_mock(engine))
+        return mock_terminal_recv(peers, peer, length, timeout);
+    return HM_TRANSPORT_E_INVALID;
+}
+
+extern "C" hm_transport_status_t __wrap_hm_rdma_engine_health(
+    const hm_rdma_engine_t *engine) {
+    if (!revoke_mock(engine)) return __real_hm_rdma_engine_health(engine);
+    auto &peers = *reinterpret_cast<const InlinePeers *>(engine);
+    auto &w = *static_cast<const MockRevokeWorld *>(peers.mock_world);
+    return w.health_status[peers.mock_rank];
 }
 
 static void test_inline_pick_batch() {
@@ -5548,6 +5848,242 @@ static void test_rank_purge() {
     }
 }
 
+static void test_revoke_terminal_confirmation() {
+    auto make = [](MockRevokeWorld &w, InlinePeers peers[3],
+                   std::unique_ptr<hm_engine> eng[3], uint64_t scope) {
+        for (unsigned r = 0; r < 3; ++r) {
+            peers[r] = {};
+            revoke_peers[r] = reinterpret_cast<hm_rdma_engine_t *>(&peers[r]);
+            peers[r].mock_world = &w;
+            peers[r].mock_rank = r;
+            peers[r].rank = r;
+            eng[r] = std::make_unique<hm_engine>();
+            auto &e = *eng[r];
+            e.cfg.rank = r;
+            e.stream = &peers[r];
+            e.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&peers[r]);
+            e.fabric.connected = e.fabric_ready = true;
+            for (unsigned q = 0; q < 3; ++q)
+                e.fabric.peer_link[q] = q == r ? -1 : int(peers[r].link(q));
+            e.kv_page_slot_count = 3;
+            init_pages(e);
+            e.prefixes[127].key.scope = scope;
+            e.prefixes[127].token_end = kWindow;
+            e.prefixes[127].pages = {acquire_page(e)};
+        }
+    };
+    auto start_workers = [](MockRevokeWorld &w, std::unique_ptr<hm_engine> eng[3],
+                            hm_engine_status_t wr[3], std::thread workers[2]) {
+        for (unsigned r = 1; r < 3; ++r) {
+            workers[r - 1] = std::thread([&, r] {
+                wr[r] = hm_engine_run_worker_loop(eng[r].get());
+                std::lock_guard lk(w.mu);
+                w.worker_exited[r] = true;
+                w.cv.notify_all();
+            });
+        }
+    };
+    auto stop_workers = [](MockRevokeWorld &w, std::thread workers[2]) {
+        {
+            std::lock_guard lk(w.mu);
+            w.shutdown_workers = true;
+            w.cv.notify_all();
+        }
+        for (unsigned r = 0; r < 2; ++r) workers[r].join();
+        std::fill_n(revoke_peers, 3, nullptr);
+    };
+    auto check_success_term = [](const uint8_t term[12], uint64_t scope) {
+        uint64_t got = 0;
+        std::memcpy(&got, term, 8);
+        CHECK(got == scope && term[8] == 1 && term[9] == 5 && term[10] == 0 &&
+              term[11] == 3);
+    };
+
+    // Success and a subsequent command (second revoke) reuse the shared sequence.
+    // The post-revoke command heartbeat advances it by one and proves both
+    // workers returned to the command loop.
+    {
+        MockRevokeWorld w;
+        InlinePeers peers[3];
+        std::unique_ptr<hm_engine> eng[3];
+        make(w, peers, eng, 0x1111);
+        hm_engine_status_t wr[3] = {HM_ENGINE_OK, HM_ENGINE_OK, HM_ENGINE_OK};
+        std::thread workers[2];
+        start_workers(w, eng, wr, workers);
+        CHECK(hm_engine_revoke_scope(eng[0].get(), 0x1111) == HM_ENGINE_OK);
+        CHECK(!eng[0]->fabric_fatal.load());
+        {
+            std::lock_guard lk(w.mu);
+            CHECK(w.seq == 4 && w.term_recv_calls == 1);
+            CHECK(w.term_send_calls[0] == 0 && w.term_send_calls[1] == 1 &&
+                  w.term_send_calls[2] == 1);
+            CHECK(w.scrub_exchange_calls[0] == 2 && w.scrub_exchange_calls[1] == 2 &&
+                  w.scrub_exchange_calls[2] == 2);
+            CHECK(!w.worker_exited[1] && !w.worker_exited[2]);
+            check_success_term(w.term_msg[1], 0x1111);
+            check_success_term(w.term_msg[2], 0x1111);
+        }
+        CHECK(hm_engine_revoke_scope(eng[0].get(), 0x2222) == HM_ENGINE_OK);
+        CHECK(!eng[0]->fabric_fatal.load());
+        {
+            std::lock_guard lk(w.mu);
+            CHECK(w.seq == 8 && w.term_recv_calls == 2);
+            for (unsigned r = 0; r < 3; ++r) {
+                CHECK(w.fences[r] == 2 && w.scrub_begin_calls[r] == 2 &&
+                      w.scrub_finish_calls[r] == 2);
+                CHECK(eng[r]->kv_free_pages.size() == 3 && eng[r]->prefixes[127].pages.empty());
+            }
+            CHECK(w.term_send_calls[0] == 0 && w.term_send_calls[1] == 2 &&
+                  w.term_send_calls[2] == 2);
+            CHECK(w.scrub_exchange_calls[0] == 4 && w.scrub_exchange_calls[1] == 4 &&
+                  w.scrub_exchange_calls[2] == 4);
+            CHECK(!w.worker_exited[1] && !w.worker_exited[2]);
+            check_success_term(w.term_msg[1], 0x2222);
+            check_success_term(w.term_msg[2], 0x2222);
+        }
+        stop_workers(w, workers);
+        CHECK(wr[1] == HM_ENGINE_OK && wr[2] == HM_ENGINE_OK);
+    }
+
+    // Terminal status is delivered, but the sender completion never retires.
+    // Rank 0 must wait for the fresh command-loop heartbeat and fail closed.
+    for (int fault_rank : {1, 2}) {
+        MockRevokeWorld w;
+        InlinePeers peers[3];
+        std::unique_ptr<hm_engine> eng[3];
+        make(w, peers, eng, 0x7777);
+        w.missing_terminal_completion_rank = fault_rank;
+        hm_engine_status_t wr[3] = {HM_ENGINE_OK, HM_ENGINE_OK, HM_ENGINE_OK};
+        std::thread workers[2];
+        start_workers(w, eng, wr, workers);
+        auto st = hm_engine_revoke_scope(eng[0].get(), 0x7777);
+        auto fatal = eng[0]->fabric_fatal.load();
+        bool delivered = false;
+        {
+            std::lock_guard lk(w.mu);
+            delivered = w.term_recv_calls == 1 && w.term_sent[1] && w.term_sent[2];
+        }
+        stop_workers(w, workers);
+        CHECK(st == HM_ENGINE_E_RDMA && fatal);
+        CHECK(delivered);
+        CHECK(wr[fault_rank] != HM_ENGINE_OK);
+        CHECK(wr[3 - fault_rank] == HM_ENGINE_OK);
+    }
+
+    // A stale/foreign marker in the post-revoke mailbox is not worker re-entry.
+    {
+        MockRevokeWorld w;
+        InlinePeers peers[3];
+        std::unique_ptr<hm_engine> eng[3];
+        make(w, peers, eng, 0x8888);
+        w.stale_resume_marker_rank = 1;
+        hm_engine_status_t wr[3] = {HM_ENGINE_OK, HM_ENGINE_OK, HM_ENGINE_OK};
+        std::thread workers[2];
+        start_workers(w, eng, wr, workers);
+        auto st = hm_engine_revoke_scope(eng[0].get(), 0x8888);
+        auto fatal = eng[0]->fabric_fatal.load();
+        stop_workers(w, workers);
+        CHECK(st == HM_ENGINE_E_PROTOCOL && fatal);
+        CHECK(wr[1] == HM_ENGINE_OK && wr[2] == HM_ENGINE_OK);
+    }
+
+    // A prior successful revoke leaves no stale resume proof for the next one.
+    {
+        MockRevokeWorld w;
+        InlinePeers peers[3];
+        std::unique_ptr<hm_engine> eng[3];
+        make(w, peers, eng, 0x9999);
+        hm_engine_status_t wr[3] = {HM_ENGINE_OK, HM_ENGINE_OK, HM_ENGINE_OK};
+        std::thread workers[2];
+        start_workers(w, eng, wr, workers);
+        CHECK(hm_engine_revoke_scope(eng[0].get(), 0x9999) == HM_ENGINE_OK);
+        {
+            std::lock_guard lk(w.mu);
+            w.missing_terminal_completion_rank = 2;
+        }
+        auto st = hm_engine_revoke_scope(eng[0].get(), 0xaaaa);
+        auto fatal = eng[0]->fabric_fatal.load();
+        stop_workers(w, workers);
+        CHECK(st == HM_ENGINE_E_RDMA && fatal);
+        CHECK(wr[2] != HM_ENGINE_OK);
+        CHECK(wr[1] == HM_ENGINE_OK);
+    }
+
+    // Worker-to-worker failure after phase 2 success was delivered to rank 0:
+    // rank 0 must not accept the revoke as successful.
+    {
+        MockRevokeWorld w;
+        InlinePeers peers[3];
+        std::unique_ptr<hm_engine> eng[3];
+        make(w, peers, eng, 0x3333);
+        w.fail_phase2_rank = 1;
+        hm_engine_status_t wr[3] = {HM_ENGINE_OK, HM_ENGINE_OK, HM_ENGINE_OK};
+        std::thread workers[2];
+        start_workers(w, eng, wr, workers);
+        auto st = hm_engine_revoke_scope(eng[0].get(), 0x3333);
+        auto fatal = eng[0]->fabric_fatal.load();
+        stop_workers(w, workers);
+        CHECK(st != HM_ENGINE_OK && fatal);
+        CHECK(wr[1] != HM_ENGINE_OK && wr[2] == HM_ENGINE_OK);
+        CHECK(w.term_recv_calls == 1);
+    }
+
+    // A failed worker fence must keep its checkpoint pages quarantined.
+    for (int rank : {0, 1, 2}) {
+        MockRevokeWorld w;
+        InlinePeers peers[3];
+        std::unique_ptr<hm_engine> eng[3];
+        make(w, peers, eng, 0x6666);
+        w.fail_fence_rank = rank;
+        hm_engine_status_t wr[3] = {HM_ENGINE_OK, HM_ENGINE_OK, HM_ENGINE_OK};
+        std::thread workers[2];
+        start_workers(w, eng, wr, workers);
+        auto st = hm_engine_revoke_scope(eng[0].get(), 0x6666);
+        stop_workers(w, workers);
+        CHECK(st == HM_ENGINE_E_HIP && eng[0]->fabric_fatal.load());
+        CHECK(wr[1] == HM_ENGINE_E_HIP && wr[2] == HM_ENGINE_E_HIP);
+        CHECK(w.fences[rank] == 1 && w.scrub_begin_calls[rank] == 0 &&
+              w.scrub_finish_calls[rank] == 0 && eng[rank]->kv_free_pages.size() == 2);
+    }
+
+    // Silence and malformed final statuses fail closed on rank 0.
+    for (MockRevokeWorld::Malformed kind : {MockRevokeWorld::WrongScope,
+                                            MockRevokeWorld::WrongVersion,
+                                            MockRevokeWorld::WrongPhase,
+                                            MockRevokeWorld::BadOk,
+                                            MockRevokeWorld::BadStatus}) {
+        MockRevokeWorld w;
+        InlinePeers peers[3];
+        std::unique_ptr<hm_engine> eng[3];
+        make(w, peers, eng, 0x4444);
+        w.malformed_rank = 1;
+        w.malformed = kind;
+        hm_engine_status_t wr[3] = {HM_ENGINE_OK, HM_ENGINE_OK, HM_ENGINE_OK};
+        std::thread workers[2];
+        start_workers(w, eng, wr, workers);
+        auto st = hm_engine_revoke_scope(eng[0].get(), 0x4444);
+        auto fatal = eng[0]->fabric_fatal.load();
+        stop_workers(w, workers);
+        CHECK(st == HM_ENGINE_E_PROTOCOL && fatal);
+        CHECK(wr[1] == HM_ENGINE_OK && wr[2] == HM_ENGINE_OK);
+    }
+    {
+        MockRevokeWorld w;
+        InlinePeers peers[3];
+        std::unique_ptr<hm_engine> eng[3];
+        make(w, peers, eng, 0x5555);
+        w.silence_rank = 1;
+        hm_engine_status_t wr[3] = {HM_ENGINE_OK, HM_ENGINE_OK, HM_ENGINE_OK};
+        std::thread workers[2];
+        start_workers(w, eng, wr, workers);
+        auto st = hm_engine_revoke_scope(eng[0].get(), 0x5555);
+        auto fatal = eng[0]->fabric_fatal.load();
+        stop_workers(w, workers);
+        CHECK(st == HM_ENGINE_E_RDMA && fatal);
+        CHECK(wr[1] == HM_ENGINE_OK && wr[2] == HM_ENGINE_OK);
+    }
+}
+
 static void test_scope_purge() {
     namespace fs = std::filesystem;
     constexpr uint64_t a = 0x1111, b = 0x2222;
@@ -5788,6 +6324,14 @@ static void test_prefix_boundaries() {
     tokens[128]++;
     CHECK(attach(5,7,25000) == HM_ENGINE_OK && diff == 1);
     CHECK(attach(6,7,24960) == HM_ENGINE_OK && diff == 195);
+    // A page-aligned prompt can supply the full prefix on its next extension.
+    CHECK(e.pending_prefix.at(6).target == 24960);
+    CHECK(attach(100,9,4096,0) == HM_ENGINE_OK && matched == 0);
+    CHECK(e.pending_prefix.at(100).target == 4096);
+    CHECK(attach(101,10,4097,0) == HM_ENGINE_OK && matched == 0);
+    CHECK(e.pending_prefix.at(101).target == 4096);
+    CHECK(attach(102,11,4095,0) == HM_ENGINE_OK && matched == 0);
+    CHECK(e.pending_prefix.at(102).target == 3968);
     cuts[0]++;
     CHECK(attach(7,7,25000) == HM_ENGINE_E_INVALID);
     cuts[0] = cuts[1];
@@ -7889,6 +8433,7 @@ int main(int argc, char **argv) {
     test_spec_window_rollback();
     test_snapshot_files();
     test_rank_purge();
+    test_revoke_terminal_confirmation();
     test_scope_purge();
     test_vision_reuse();
     test_vision_attention();

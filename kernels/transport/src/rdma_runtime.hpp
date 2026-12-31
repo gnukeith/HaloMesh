@@ -21,8 +21,8 @@ struct OutputSlots {
 };
 
 // The public V2.1 codec and caller-owned structs retain their original sizes.
-// V2.3 requires participation from every rank in a nonempty byte collective.
-constexpr uint32_t kBootstrapVersion = 0x00020003u;
+// V2.4 registers a third mailbox for directed revocation confirmations.
+constexpr uint32_t kBootstrapVersion = 0x00020004u;
 using BootstrapFrame = std::array<uint8_t, HM_RDMA_HELLO_BYTES + 8 + 4 * HM_RDMA_MAX_SLOTS>;
 struct BootstrapHello {
     hm_rdma_hello_t header{};
@@ -90,6 +90,7 @@ struct LinkRuntime {
     uint32_t actual_inline = 0;
     uint64_t rx_dirty[HM_RDMA_MAX_SLOTS]{};
     hm_rdma_inline_state_t inline_state{};
+    bool terminal_ready = false;
     hm_rdma_rx_state_t rx{};
     PeerRuntime peer{};
 };
@@ -131,6 +132,10 @@ struct hm_rdma_engine {
     hm_rdma_control_state_t control{};
     bool connected = false;
     bool in_flight = false;
+    /* Strict revocation. 0 idle, 1 first vote armed, 2 terminal confirmation armed. */
+    uint8_t scrub_phase = 0;
+    uint32_t scrub_ack_bytes = 0;
+    uint64_t scrub_ack_seq = 0;
     std::atomic<bool> api_busy{false};
     std::atomic<bool> monitor_stop{false};
     std::atomic<int> fatal_status{0};

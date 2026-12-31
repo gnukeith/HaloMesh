@@ -89,7 +89,8 @@ target_compile_options(halomesh_runtime PRIVATE -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off -fvisibility=hidden)
 target_compile_features(halomesh_runtime PRIVATE cxx_std_20)
 set_property(TARGET halomesh_runtime APPEND PROPERTY LINK_DEPENDS "${ROOT}/runtime.map")
-target_link_options(halomesh_runtime PRIVATE -Wl,--exclude-libs,ALL
+# A timed-out writer can finish after the gateway releases its dlopen handle.
+target_link_options(halomesh_runtime PRIVATE -Wl,--exclude-libs,ALL -Wl,-z,nodelete
     "-Wl,--version-script=${ROOT}/runtime.map" -Wl,-z,defs)
 target_link_libraries(halomesh_runtime PRIVATE
     "${HALOMESH_KERNEL_ARCHIVE}"
@@ -116,6 +117,11 @@ target_compile_definitions(test_runtime PRIVATE __HIP_PLATFORM_AMD__
     HM_TEST_TOKEN_MAP_PATH="${ROOT}/../transport/data/engram_token_map.bin")
 target_link_options(test_runtime PRIVATE -Wl,--wrap=hm_rdma_engine_exchange_inline
     -Wl,--wrap=hm_rdma_exchange_idle_worker
+    -Wl,--wrap=hm_rdma_engine_scrub_begin -Wl,--wrap=hm_rdma_engine_scrub_finish
+    -Wl,--wrap=hm_rdma_engine_scrub_exchange
+    -Wl,--wrap=hm_rdma_engine_terminal_status_send
+    -Wl,--wrap=hm_rdma_engine_terminal_status_recv
+    -Wl,--wrap=hm_rdma_engine_health -Wl,--wrap=hipStreamSynchronize
     -Wl,--wrap=hm_rdma_engine_acquire_ex -Wl,--wrap=hm_rdma_engine_allreduce
     -Wl,--wrap=hm_rdma_allreduce_signal -Wl,--wrap=hm_rdma_allgather_bytes)
 target_link_libraries(test_runtime PRIVATE

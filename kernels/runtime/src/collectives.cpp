@@ -61,7 +61,8 @@ static hm_engine_status_t gather_bytes(Engine &e, const RawGather &g) {
     return map_t_at(rc,"allgather",g.bytes[e.cfg.rank],0);
 }
 
-bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort) {
+bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort,
+                const std::atomic<bool> *abort2) {
     using Clock = std::chrono::steady_clock;
     auto deadline = Clock::now()+std::chrono::seconds(30);
     do {
@@ -72,14 +73,18 @@ bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool>
             _mm_pause();
 #endif
         }
-    } while ((!abort || !abort->load(std::memory_order_acquire)) && Clock::now() < deadline);
+    } while ((!abort || !abort->load(std::memory_order_acquire)) &&
+             (!abort2 || !abort2->load(std::memory_order_acquire)) &&
+             Clock::now() < deadline);
     return false;
 }
 
 static hm_engine_status_t run_pipe(Engine &e, PipeJob job, hm_rdma_collective_t &c) {
     auto &f = *job.signals;
     auto st = HM_ENGINE_E_HIP;
-    if (wait_ready(&f.produced,job.ticket,&e.fabric_fatal) &&
+    if (!e.worker.stop_requested.load(std::memory_order_acquire) &&
+        wait_ready(&f.produced,job.ticket,&e.fabric_fatal,&e.worker.stop_requested) &&
+        !e.worker.stop_requested.load(std::memory_order_acquire) &&
         valid_signal(__atomic_load_n(&f.produced,__ATOMIC_ACQUIRE),job.ticket)) {
         if (!job.gather.buffer) {
             if (job.input < c.input_bytes)
@@ -242,9 +247,20 @@ static hm_engine_status_t copy_result(Engine &e, const hm_rdma_collective_t &c, 
 
 void start_prefill_worker(Engine &e) {
     auto &w = e.worker;
+    w.stop_requested.store(false, std::memory_order_release);
+    w.exited.store(false, std::memory_order_release);
+    w.state.store(Worker::Idle, std::memory_order_release);
     w.thread = std::thread([&e, &w] {
+        struct ExitGuard {
+            Worker &worker;
+            ~ExitGuard() {
+                worker.exited.store(true, std::memory_order_release);
+                worker.exited.notify_all();
+            }
+        } exited{w};
         for (;;) {
-            auto state = w.state.load();
+            if (w.stop_requested.load(std::memory_order_acquire)) return;
+            auto state = w.state.load(std::memory_order_acquire);
             if (state == Worker::Stop) return;
             if (state == Worker::Acquire) {
                 w.status = take_slot(e, w.collective.payload_bytes, w.collective.mode, w.collective);
@@ -254,13 +270,21 @@ void start_prefill_worker(Engine &e) {
                 w.status = run_pipe(e,w.job,w.collective);
             } else if (state == Worker::Posted) {
                 // Only wait for this producer. The next microbatch can already be queued.
-                w.status = hipEventSynchronize(static_cast<hipEvent_t>(e.produced)) == hipSuccess
-                               ? run(e, w.collective) : HM_ENGINE_E_HIP;
+                const bool producer_ready =
+                    hipEventSynchronize(static_cast<hipEvent_t>(e.produced)) == hipSuccess;
+                if (w.stop_requested.load(std::memory_order_acquire)) return;
+                w.status = producer_ready ? run(e, w.collective) : HM_ENGINE_E_HIP;
             } else {
                 w.state.wait(state);
                 continue;
             }
-            w.state.store(Worker::Complete);
+            if (w.stop_requested.load(std::memory_order_acquire)) return;
+            if (!w.state.compare_exchange_strong(state, Worker::Complete,
+                                                 std::memory_order_acq_rel)) {
+                if (w.stop_requested.load(std::memory_order_acquire) || state == Worker::Stop)
+                    return;
+                continue;
+            }
             w.state.notify_one();
         }
     });
@@ -358,10 +382,12 @@ void stop_prefill_worker(Engine &e) {
     auto &w = e.worker;
     if (!w.thread.joinable()) return;
     (void)drain_reduction(e);
-    w.state.store(Worker::Stop);
+    w.stop_requested.store(true, std::memory_order_release);
+    w.state.store(Worker::Stop, std::memory_order_release);
     w.state.notify_one();
     w.thread.join();
-    w.state.store(Worker::Idle);
+    w.state.store(Worker::Idle, std::memory_order_release);
+    w.stop_requested.store(false, std::memory_order_release);
 }
 
 hm_engine_status_t OutputReduction::begin(Engine &e, uint32_t count, bool fp32, bool overlap) {

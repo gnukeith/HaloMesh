@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,8 @@ bool g_hold_root_broadcast = false;
 int g_hold_root = -1;
 std::atomic<uint32_t> g_hold_seq{0xffffffffu};
 
+constexpr uint8_t kKindHeartbeat = 0x48;
+
 struct Endpoint {
     std::mutex mutex;
     std::deque<ibv_wc> completions;
@@ -37,7 +40,17 @@ struct Endpoint {
     ibv_qp qp[HM_RDMA_MAX_LANES]{};
     ibv_mr tx{}, dummy{}, out[slots]{}, rx[slots]{};
     ibv_mr credit_src{}, credit_dst{};
-    uint64_t credit_out = 0, credit_in = 0;
+    ibv_mr inline_rx_mr{}, inline_tx_mr{};
+    std::vector<uint8_t> inline_rx_buf;
+    std::vector<uint8_t> inline_tx_buf;
+    std::deque<ibv_wc> gated_status;
+    bool gate_status = false;
+    bool stall_inline_tx = false;
+    std::atomic<unsigned> inline_heartbeats{0};
+    std::vector<uint8_t> credit_src_buf;
+    std::vector<uint8_t> credit_in_buf;
+    std::vector<uint8_t> credit_target_buf;
+    std::vector<uint8_t> dummy_buf;
     uint64_t last_gather[HM_RDMA_MAX_LANES][slots]{};
     Endpoint *remote = nullptr;
     hm_rdma_engine_t *engine = nullptr;
@@ -86,94 +99,152 @@ struct Endpoint {
             uint8_t op, slot, chunk;
             uint16_t seq;
             hm_rdma_tag_decode(ntohl(wr->imm_data), &op, &slot, &chunk, &seq);
-            REQUIRE(slot < slots && seq == uint16_t(ep.engine->next_seq));
-            const bool gather = op == HM_RDMA_TAG_OP_PHASE2;
-            REQUIRE(gather || op == HM_RDMA_TAG_OP_DATA);
-            if (gather && ep.link_index == 0 && ep.first_gather_chunk < 0) {
-                ep.first_gather_chunk = chunk;
-            }
-            const bool ready = !gather && chunk == hm_transport::kReadyChunk &&
-                               wr->wr.rdma.rkey == peer.credit_dst.rkey;
-            auto &dst = ready ? peer.credit_dst : gather ? peer.out[slot] : peer.rx[slot];
             const auto &src = *wr->sg_list;
-            REQUIRE(wr->wr.rdma.rkey == dst.rkey);
-            uint64_t off = wr->wr.rdma.remote_addr - reinterpret_cast<uint64_t>(dst.addr);
-            if (ready) {
-                REQUIRE(qp->qp_num == 1 && off == 0 && src.length == sizeof(peer.credit_in));
-                const auto &link = ep.engine->links[ep.link_index];
-                REQUIRE(bool(wr->send_flags & IBV_SEND_INLINE) == (link.actual_inline >= src.length));
-                REQUIRE(src.lkey == ep.credit_src.lkey);
-                REQUIRE(src.addr == reinterpret_cast<uint64_t>(&ep.credit_out));
-            } else {
-                REQUIRE(src.lkey == (gather ? ep.out[slot].lkey : ep.tx.lkey));
-                REQUIRE(off < max_payload && src.length <= max_payload - off);
-            }
-            if (gather) {
-                ep.last_gather[qp->qp_num - 1][slot] = wr->wr_id;
-                REQUIRE(src.addr == reinterpret_cast<uint64_t>(ep.out[slot].addr) + off);
-                uint64_t bounds[4];
-                REQUIRE(hm_rdma_shard_bounds(ep.engine->acquired_wire_bytes, bounds) == HM_TRANSPORT_OK);
-                const unsigned owner = ep.engine->cfg.node_id;
-                const unsigned d = ep.engine->acquired_mode == HM_RDMA_MODE_PREFILL_RS_BF16_AG ? 2 : 1;
-                REQUIRE(off >= bounds[owner] / d && off + src.length <= bounds[owner + 1] / d);
-            }
-            std::memcpy(reinterpret_cast<void *>(wr->wr.rdma.remote_addr),
-                        reinterpret_cast<const void *>(src.addr), src.length);
             ibv_wc wc{};
-            wc.qp_num = qp->qp_num;
-            wc.opcode = IBV_WC_RECV_RDMA_WITH_IMM;
-            wc.wc_flags = IBV_WC_WITH_IMM;
-            wc.imm_data = wr->imm_data;
-            wc.byte_len = src.length;
-            if (g_reverse_polls && !gather) {
-                if (chunk == 3) {
-                    std::lock_guard<std::mutex> lock(peer.mutex);
-                    for (const auto &held : ep.deferred) {
-                        peer.completions.push_back(held);
-                    }
-                    ep.deferred.clear();
-                    peer.completions.push_back(wc);
+            bool ready = false;
+            if (op == HM_RDMA_TAG_OP_INLINE) {
+                const auto &slink = ep.engine->links[ep.link_index];
+                const auto &plink = peer.engine->links[peer.link_index];
+                REQUIRE((slot == 0 || slot == 1) && chunk == 0);
+                REQUIRE(seq == uint16_t(ep.engine->next_inline_seq & 0xffffu));
+                REQUIRE(src.length > 0 && src.length <= HM_RDMA_INLINE_MAX_BYTES);
+                REQUIRE(bool(wr->send_flags & IBV_SEND_INLINE) ==
+                        (slink.actual_inline >= src.length));
+                REQUIRE(src.lkey == slink.mr_inline_tx->lkey);
+                const uint64_t tx_base =
+                    reinterpret_cast<uint64_t>(slink.inline_rx_tx);
+                REQUIRE(src.addr >= tx_base &&
+                        src.addr + src.length <= tx_base + HM_RDMA_INLINE_MAX_BYTES);
+                REQUIRE(wr->wr.rdma.rkey == plink.mr_inline_rx->rkey);
+                const uint64_t dst_base =
+                    reinterpret_cast<uint64_t>(peer.inline_rx_buf.data());
+                REQUIRE(wr->wr.rdma.remote_addr >= dst_base);
+                const uint64_t off = wr->wr.rdma.remote_addr - dst_base;
+                REQUIRE(off + src.length <= 3u * HM_RDMA_INLINE_MAX_BYTES);
+                const uint64_t parity_off =
+                    uint64_t(seq & 1u) * HM_RDMA_INLINE_MAX_BYTES;
+                if (slot == 0) {
+                    REQUIRE(off == parity_off);
                 } else {
-                    ep.deferred.push_back(wc);
+                    REQUIRE(off == 2u * HM_RDMA_INLINE_MAX_BYTES);
+                }
+                std::memcpy(reinterpret_cast<void *>(wr->wr.rdma.remote_addr),
+                            reinterpret_cast<const void *>(src.addr), src.length);
+                wc.qp_num = qp->qp_num;
+                wc.opcode = IBV_WC_RECV_RDMA_WITH_IMM;
+                wc.wc_flags = IBV_WC_WITH_IMM;
+                wc.imm_data = wr->imm_data;
+                wc.byte_len = src.length;
+                {
+                    std::lock_guard<std::mutex> lock(peer.mutex);
+                    if (peer.gate_status && slot == 1) {
+                        peer.gated_status.push_back(wc);
+                    } else {
+                        if (peer.gate_status && slot == 0) {
+                            for (const auto &g : peer.gated_status) {
+                                peer.completions.push_back(g);
+                            }
+                            peer.gated_status.clear();
+                        }
+                        peer.completions.push_back(wc);
+                        if (slot == 0 && *reinterpret_cast<const uint8_t *>(src.addr) == kKindHeartbeat) {
+                            peer.inline_heartbeats.fetch_add(
+                                1, std::memory_order_release);
+                        }
+                    }
                 }
             } else {
-                const uint32_t held = g_hold_seq.load();
-                bool flush_early =
-                    g_hold_root_broadcast &&
-                    static_cast<int>(peer.engine->cfg.node_id) == g_hold_root &&
-                    seq == static_cast<uint16_t>(held + 1);
-                if (flush_early) {
-                    std::lock_guard<std::mutex> lock(peer.mutex);
-                    peer.early_seq16 = seq;
-                    peer.completions.push_back(wc);
-                    for (const auto &held_wc : peer.deferred) {
-                        peer.completions.push_back(held_wc);
-                    }
-                    peer.deferred.clear();
-                } else {
-                    peer.push(wc);
+                REQUIRE(slot < slots && seq == uint16_t(ep.engine->next_seq));
+                const bool gather = op == HM_RDMA_TAG_OP_PHASE2;
+                REQUIRE(gather || op == HM_RDMA_TAG_OP_DATA);
+                if (gather && ep.link_index == 0 && ep.first_gather_chunk < 0) {
+                    ep.first_gather_chunk = chunk;
                 }
-            }
-            if (wr->send_flags & IBV_SEND_SIGNALED) {
-                wc.opcode = IBV_WC_RDMA_WRITE;
-                wc.wr_id = wr->wr_id;
-                const uint32_t held = g_hold_seq.load();
-                bool hold_tx =
-                    g_hold_root_broadcast &&
-                    static_cast<int>(ep.engine->cfg.node_id) == g_hold_root &&
-                    seq == static_cast<uint16_t>(held);
-                if (ready && ep.delay_ready) {
-                    ep.delayed.push_back(wc);
-                } else if (hold_tx) {
-                    std::lock_guard<std::mutex> lock(ep.mutex);
-                    if (ep.early_seq16 ==
-                        static_cast<uint16_t>(held + 1)) {
-                        ep.completions.push_back(wc);
+                ready = !gather && chunk == hm_transport::kReadyChunk &&
+                        wr->wr.rdma.rkey == peer.credit_dst.rkey;
+                auto &dst = ready ? peer.credit_dst : gather ? peer.out[slot] : peer.rx[slot];
+                REQUIRE(wr->wr.rdma.rkey == dst.rkey);
+                uint64_t off = wr->wr.rdma.remote_addr - reinterpret_cast<uint64_t>(dst.addr);
+                if (ready) {
+                    REQUIRE(qp->qp_num == 1 && off == 0 && src.length == sizeof(uint64_t));
+                    const auto &link = ep.engine->links[ep.link_index];
+                    REQUIRE(bool(wr->send_flags & IBV_SEND_INLINE) == (link.actual_inline >= src.length));
+                    REQUIRE(src.lkey == ep.credit_src.lkey);
+                    REQUIRE(src.addr ==
+                            reinterpret_cast<uint64_t>(ep.credit_src_buf.data()));
+                } else {
+                    REQUIRE(src.lkey == (gather ? ep.out[slot].lkey : ep.tx.lkey));
+                    REQUIRE(off < max_payload && src.length <= max_payload - off);
+                }
+                if (gather) {
+                    ep.last_gather[qp->qp_num - 1][slot] = wr->wr_id;
+                    REQUIRE(src.addr == reinterpret_cast<uint64_t>(ep.out[slot].addr) + off);
+                    uint64_t bounds[4];
+                    REQUIRE(hm_rdma_shard_bounds(ep.engine->acquired_wire_bytes, bounds) == HM_TRANSPORT_OK);
+                    const unsigned owner = ep.engine->cfg.node_id;
+                    const unsigned d = ep.engine->acquired_mode == HM_RDMA_MODE_PREFILL_RS_BF16_AG ? 2 : 1;
+                    REQUIRE(off >= bounds[owner] / d && off + src.length <= bounds[owner + 1] / d);
+                }
+                std::memcpy(reinterpret_cast<void *>(wr->wr.rdma.remote_addr),
+                            reinterpret_cast<const void *>(src.addr), src.length);
+                wc.qp_num = qp->qp_num;
+                wc.opcode = IBV_WC_RECV_RDMA_WITH_IMM;
+                wc.wc_flags = IBV_WC_WITH_IMM;
+                wc.imm_data = wr->imm_data;
+                wc.byte_len = src.length;
+                if (g_reverse_polls && !gather) {
+                    if (chunk == 3) {
+                        std::lock_guard<std::mutex> lock(peer.mutex);
+                        for (const auto &held : ep.deferred) {
+                            peer.completions.push_back(held);
+                        }
+                        ep.deferred.clear();
+                        peer.completions.push_back(wc);
                     } else {
                         ep.deferred.push_back(wc);
                     }
                 } else {
-                    ep.push(wc);
+                    const uint32_t held = g_hold_seq.load();
+                    bool flush_early =
+                        g_hold_root_broadcast &&
+                        static_cast<int>(peer.engine->cfg.node_id) == g_hold_root &&
+                        seq == static_cast<uint16_t>(held + 1);
+                    if (flush_early) {
+                        std::lock_guard<std::mutex> lock(peer.mutex);
+                        peer.early_seq16 = seq;
+                        peer.completions.push_back(wc);
+                        for (const auto &held_wc : peer.deferred) {
+                            peer.completions.push_back(held_wc);
+                        }
+                        peer.deferred.clear();
+                    } else {
+                        peer.push(wc);
+                    }
+                }
+            }
+            if (wr->send_flags & IBV_SEND_SIGNALED) {
+                if (!(op == HM_RDMA_TAG_OP_INLINE && slot == 1 &&
+                      ep.stall_inline_tx)) {
+                    wc.opcode = IBV_WC_RDMA_WRITE;
+                    wc.wr_id = wr->wr_id;
+                    const uint32_t held = g_hold_seq.load();
+                    bool hold_tx =
+                        g_hold_root_broadcast &&
+                        static_cast<int>(ep.engine->cfg.node_id) == g_hold_root &&
+                        seq == static_cast<uint16_t>(held);
+                    if (ready && ep.delay_ready) {
+                        ep.delayed.push_back(wc);
+                    } else if (hold_tx) {
+                        std::lock_guard<std::mutex> lock(ep.mutex);
+                        if (ep.early_seq16 ==
+                            static_cast<uint16_t>(held + 1)) {
+                            ep.completions.push_back(wc);
+                        } else {
+                            ep.deferred.push_back(wc);
+                        }
+                    } else {
+                        ep.push(wc);
+                    }
                 }
             }
         }
@@ -217,9 +288,27 @@ struct Rank {
             link.rx_pool = ep.input.data();
             link.mr_tx = &ep.tx;
             ep.credit_src.lkey = 4000 + id * 10 + i;
+            ep.credit_src_buf.assign(4096, 0);
+            ep.credit_in_buf.assign(4096, 0);
+            ep.credit_target_buf.assign(4096, 0);
+            ep.dummy_buf.assign(4096, 0);
             ep.credit_dst.rkey = 5000 + id * 10 + i;
-            ep.credit_dst.addr = &ep.credit_in;
-            link.credit_src = &ep.credit_out;
+            ep.credit_dst.addr = ep.credit_in_buf.data();
+            ep.inline_rx_buf.assign(3u * HM_RDMA_INLINE_MAX_BYTES, 0xa5);
+            ep.inline_tx_buf.assign(HM_RDMA_INLINE_MAX_BYTES, 0xa5);
+            ep.inline_rx_mr.addr = ep.inline_rx_buf.data();
+            ep.inline_rx_mr.rkey = 6000 + id * 10 + i;
+            ep.inline_tx_mr.addr = ep.inline_tx_buf.data();
+            ep.inline_tx_mr.lkey = 7000 + id * 10 + i;
+            link.inline_rx = ep.inline_rx_buf.data();
+            link.inline_rx_tx = ep.inline_tx_buf.data();
+            link.mr_inline_rx = &ep.inline_rx_mr;
+            link.mr_inline_tx = &ep.inline_tx_mr;
+            hm_rdma_inline_init(&link.inline_state, HM_RDMA_INLINE_MAX_BYTES);
+            link.credit_src =
+                reinterpret_cast<uint64_t *>(ep.credit_src_buf.data());
+            link.credit_target = ep.credit_target_buf.data();
+            link.dummy = ep.dummy_buf.data();
             link.mr_credit_src = &ep.credit_src;
             link.mr_dummy = &ep.dummy;
             link.qps = lanes;
@@ -249,8 +338,11 @@ struct Rank {
             auto &peer = engine.links[i].peer;
             auto &other = *endpoints[i].remote;
             peer.slot_stride = stride;
-            peer.credit_base = reinterpret_cast<uint64_t>(&other.credit_in);
+            peer.credit_base =
+                reinterpret_cast<uint64_t>(other.credit_in_buf.data());
             peer.rkey_credit = other.credit_dst.rkey;
+            peer.inline_base = reinterpret_cast<uint64_t>(other.inline_rx_buf.data());
+            peer.rkey_inline = other.inline_rx_mr.rkey;
             peer.rx_base = reinterpret_cast<uint64_t>(other.input.data());
             peer.output.out_base = reinterpret_cast<uint64_t>(other.out[0].addr);
             for (unsigned s = 0; s < slots; ++s) {
@@ -838,6 +930,8 @@ void test_bootstrap() {
         hm_rdma_hello_t legacy{};
         REQUIRE(hm_rdma_hello_decode(frame.data(), HM_RDMA_HELLO_BYTES, &legacy) == HM_TRANSPORT_E_INVALID);
         auto bad = frame;
+        bad[4] = 3; // No dedicated confirmation slot in V2.3.
+        REQUIRE(!got.decode(bad));
         bad[4] = 2; // V2.2 senders can overrun a silent receiver.
         REQUIRE(!got.decode(bad));
         bad[4] = HM_RDMA_HELLO_VERSION & 255;
@@ -882,6 +976,352 @@ void test_bootstrap() {
     REQUIRE(!hello.encode(frame));
 }
 
+
+constexpr uint32_t kTermLen = 12;
+constexpr uint64_t kAdminTimeoutNs = 300000000;
+constexpr uint64_t kTermRecvTimeoutNs = 500000000;
+constexpr uint8_t kKindVote = 0x56;
+constexpr uint8_t kKindStatus = 0x53;
+
+void fill_revoke_payload(uint8_t *out, uint8_t kind, unsigned rank,
+                         unsigned cycle, uint8_t phase) {
+    for (unsigned i = 0; i < kTermLen; ++i) {
+        out[i] = static_cast<uint8_t>(
+            (kind * 53u + rank * 29u + cycle * 17u + phase * 11u + i * 7u + 3u) &
+            0xffu);
+    }
+    out[0] = kind;
+    out[1] = static_cast<uint8_t>(rank);
+    out[2] = static_cast<uint8_t>(cycle);
+    out[3] = phase;
+}
+
+void add_revoke_rank_support(Rank &rank) {
+    for (auto &link : rank.engine.links) {
+        link.actual_inline = HM_RDMA_INLINE_MAX_BYTES;
+    }
+}
+
+void init_revoke_world(std::unique_ptr<Rank[]> &ranks, uint64_t start_seq,
+                       bool gate_root_status) {
+    ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        ranks[r].init(r, 1u, ranks.get());
+        add_revoke_rank_support(ranks[r]);
+        ranks[r].engine.next_inline_seq = start_seq;
+        if (start_seq > 0) {
+            for (auto &link : ranks[r].engine.links) {
+                link.inline_state.last_tag_seq =
+                    static_cast<int64_t>(start_seq - 1u);
+            }
+        }
+    }
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) ranks[r].connect();
+    if (gate_root_status) {
+        for (auto &ep : ranks[0].endpoints) ep.gate_status = true;
+    }
+}
+
+void check_exchange_peers(Rank &rank, const hm_rdma_inline_exchange_t &ex,
+                          uint8_t kind, unsigned cycle, uint8_t phase) {
+    for (unsigned i = 0; i < HM_RDMA_LINKS; ++i) {
+        const unsigned peer_id = rank.engine.links[i].cfg.peer_id;
+        uint8_t want[kTermLen];
+        fill_revoke_payload(want, kind, peer_id, cycle, phase);
+        REQUIRE(std::memcmp(ex.peer[i], want, kTermLen) == 0);
+        for (unsigned j = kTermLen; j < HM_RDMA_INLINE_MAX_BYTES; ++j) {
+            REQUIRE(ex.peer[i][j] == 0);
+        }
+    }
+}
+
+void scrub_cycle_in_thread(Rank &rank, unsigned r, unsigned cycle) {
+    auto &eng = rank.engine;
+    REQUIRE(hm_rdma_engine_scrub_begin(&eng, kTermLen) == HM_TRANSPORT_OK);
+    hm_rdma_inline_exchange_t vote1{};
+    vote1.length = kTermLen;
+    fill_revoke_payload(vote1.local, kKindVote, r, cycle, 1u);
+    REQUIRE(hm_rdma_engine_scrub_exchange(&eng, &vote1, kAdminTimeoutNs) ==
+            HM_TRANSPORT_OK);
+    check_exchange_peers(rank, vote1, kKindVote, cycle, 1u);
+    REQUIRE(hm_rdma_engine_scrub_finish(&eng) == HM_TRANSPORT_OK);
+    hm_rdma_inline_exchange_t vote2{};
+    vote2.length = kTermLen;
+    fill_revoke_payload(vote2.local, kKindVote, r, cycle, 2u);
+    REQUIRE(hm_rdma_engine_scrub_exchange(&eng, &vote2, kAdminTimeoutNs) ==
+            HM_TRANSPORT_OK);
+    check_exchange_peers(rank, vote2, kKindVote, cycle, 2u);
+}
+
+void complete_scrub_rounds(Rank *ranks, uint64_t start_seq, unsigned cycle = 0) {
+    std::thread workers[HM_RDMA_WORLD_SIZE];
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        workers[r] = std::thread([&, r]() {
+            REQUIRE(ranks[r].engine.next_inline_seq == start_seq);
+            scrub_cycle_in_thread(ranks[r], r, cycle);
+            REQUIRE(ranks[r].engine.next_inline_seq == start_seq + 2u);
+        });
+    }
+    for (auto &w : workers) w.join();
+}
+
+void test_terminal_revoke_success(uint64_t start_seq, unsigned cycles,
+                                  const char *label) {
+    auto ranks = std::unique_ptr<Rank[]>{};
+    init_revoke_world(ranks, start_seq, true);
+    RoundBarrier barrier;
+    std::thread workers[HM_RDMA_WORLD_SIZE];
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        workers[r] = std::thread([&, r]() {
+            auto &eng = ranks[r].engine;
+            uint64_t expected_seq = start_seq;
+            for (unsigned cycle = 0; cycle < cycles; ++cycle) {
+                const int fast = 1 + int(cycle & 1u);
+                const int slow = 3 - fast;
+                if (r == 0) {
+                    for (auto &ep : ranks[0].endpoints) {
+                        ep.inline_heartbeats.store(0, std::memory_order_release);
+                        REQUIRE(ep.gated_status.empty());
+                    }
+                }
+                barrier.wait();
+                REQUIRE(eng.next_inline_seq == expected_seq);
+                scrub_cycle_in_thread(ranks[r], r, cycle);
+                expected_seq += 2u;
+                REQUIRE(eng.next_inline_seq == expected_seq);
+                if (r == 0) {
+                    uint8_t statuses[HM_RDMA_LINKS][HM_RDMA_INLINE_MAX_BYTES];
+                    std::memset(statuses, 0xcc, sizeof(statuses));
+                    REQUIRE(hm_rdma_engine_terminal_status_recv(
+                                &eng, statuses, kTermLen, kTermRecvTimeoutNs) ==
+                            HM_TRANSPORT_OK);
+                    for (unsigned i = 0; i < HM_RDMA_LINKS; ++i) {
+                        const unsigned peer_id = eng.links[i].cfg.peer_id;
+                        uint8_t want[kTermLen];
+                        fill_revoke_payload(want, kKindStatus, peer_id, cycle, 3u);
+                        REQUIRE(std::memcmp(statuses[i], want, kTermLen) == 0);
+                        for (unsigned j = kTermLen;
+                             j < HM_RDMA_INLINE_MAX_BYTES; ++j) {
+                            REQUIRE(statuses[i][j] == 0);
+                        }
+                    }
+                    REQUIRE(std::memcmp(statuses[0], statuses[1], kTermLen) != 0);
+                    hm_rdma_inline_exchange_t hb{};
+                    hb.length = kTermLen;
+                    fill_revoke_payload(hb.local, kKindHeartbeat, 0u, cycle, 0u);
+                    REQUIRE(hm_rdma_engine_exchange_inline(
+                                &eng, &hb, kAdminTimeoutNs) == HM_TRANSPORT_OK);
+                    check_exchange_peers(ranks[0], hb, kKindHeartbeat, cycle, 0u);
+                } else {
+                    if (int(r) == slow) {
+                        const unsigned root_link = ranks[0].engine.peer_link[fast];
+                        REQUIRE(root_link < HM_RDMA_LINKS);
+                        auto &root_ep = ranks[0].endpoints[root_link];
+                        const auto deadline =
+                            std::chrono::steady_clock::now() +
+                            std::chrono::seconds(2);
+                        while (root_ep.inline_heartbeats.load(
+                                   std::memory_order_acquire) == 0) {
+                            REQUIRE(std::chrono::steady_clock::now() < deadline);
+                            std::this_thread::yield();
+                        }
+                    }
+                    uint8_t status[kTermLen];
+                    fill_revoke_payload(status, kKindStatus, r, cycle, 3u);
+                    REQUIRE(hm_rdma_engine_terminal_status_send(
+                                &eng, status, kTermLen, kAdminTimeoutNs) ==
+                            HM_TRANSPORT_OK);
+                    hm_rdma_inline_exchange_t hb{};
+                    hb.length = kTermLen;
+                    fill_revoke_payload(hb.local, kKindHeartbeat, r, cycle, 0u);
+                    REQUIRE(hm_rdma_engine_exchange_inline(
+                                &eng, &hb, kAdminTimeoutNs) == HM_TRANSPORT_OK);
+                    check_exchange_peers(ranks[r], hb, kKindHeartbeat, cycle, 0u);
+                }
+                expected_seq += 1u;
+                REQUIRE(eng.next_inline_seq == expected_seq);
+                barrier.wait();
+            }
+        });
+    }
+    for (auto &w : workers) w.join();
+    std::printf("terminal revoke %s: start=%llu cycles=%u passed\n", label,
+                static_cast<unsigned long long>(start_seq), cycles);
+}
+
+void test_terminal_status_validation() {
+    auto ranks = std::unique_ptr<Rank[]>{};
+    init_revoke_world(ranks, 0, false);
+    uint8_t msg[kTermLen]{};
+    uint8_t out[HM_RDMA_LINKS][HM_RDMA_INLINE_MAX_BYTES]{};
+    auto &initial_root = ranks[0].engine;
+    auto &initial_worker = ranks[1].engine;
+    REQUIRE(hm_rdma_engine_terminal_status_send(nullptr, msg, kTermLen, 1000) ==
+            HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_terminal_status_send(&initial_worker, nullptr, kTermLen, 1000) ==
+            HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_terminal_status_send(&initial_worker, msg, 0, 1000) ==
+            HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_terminal_status_send(
+                &initial_worker, msg, HM_RDMA_INLINE_MAX_BYTES + 1, 1000) ==
+            HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_terminal_status_send(&initial_worker, msg, kTermLen, 0) ==
+            HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_terminal_status_send(&initial_root, msg, kTermLen, 1000) ==
+            HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_terminal_status_recv(nullptr, out, kTermLen, 1000) ==
+            HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_terminal_status_recv(&initial_root, nullptr, kTermLen, 1000) ==
+            HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_terminal_status_recv(&initial_root, out, 0, 1000) ==
+            HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_terminal_status_recv(
+                &initial_root, out, HM_RDMA_INLINE_MAX_BYTES + 1, 1000) ==
+            HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_terminal_status_recv(&initial_root, out, kTermLen, 0) ==
+            HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_terminal_status_recv(&initial_worker, out, kTermLen, 1000) ==
+            HM_TRANSPORT_E_INVALID);
+    REQUIRE(hm_rdma_engine_terminal_status_send(&initial_worker, msg, kTermLen,
+                                                kAdminTimeoutNs) ==
+            HM_TRANSPORT_E_RDMA_PROTOCOL);
+    REQUIRE(hm_rdma_engine_terminal_status_recv(&initial_root, out, kTermLen,
+                                                kAdminTimeoutNs) ==
+            HM_TRANSPORT_E_RDMA_PROTOCOL);
+    REQUIRE(hm_rdma_engine_health(&initial_root) == HM_TRANSPORT_E_RDMA_PROTOCOL);
+    REQUIRE(hm_rdma_engine_health(&initial_worker) == HM_TRANSPORT_E_RDMA_PROTOCOL);
+
+    // The previous pair of calls latched both engines fatal.
+    init_revoke_world(ranks, 0, false);
+    auto &root = ranks[0].engine;
+    auto &w1 = ranks[1].engine;
+    // After scrub_begin + round 1 (phase 1) both calls must still reject.
+    std::thread workers[HM_RDMA_WORLD_SIZE];
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        workers[r] = std::thread([&, r]() {
+            auto &eng = ranks[r].engine;
+            REQUIRE(hm_rdma_engine_scrub_begin(&eng, kTermLen) == HM_TRANSPORT_OK);
+            hm_rdma_inline_exchange_t ex{};
+            ex.length = kTermLen;
+            fill_revoke_payload(ex.local, kKindVote, r, 0, 1u);
+            REQUIRE(hm_rdma_engine_scrub_exchange(&eng, &ex, kAdminTimeoutNs) ==
+                    HM_TRANSPORT_OK);
+        });
+    }
+    for (auto &w : workers) w.join();
+    REQUIRE(hm_rdma_engine_terminal_status_send(&w1, msg, kTermLen,
+                                                kAdminTimeoutNs) ==
+            HM_TRANSPORT_E_RDMA_PROTOCOL);
+    REQUIRE(hm_rdma_engine_terminal_status_recv(&root, out, kTermLen,
+                                                kAdminTimeoutNs) ==
+            HM_TRANSPORT_E_RDMA_PROTOCOL);
+    REQUIRE(hm_rdma_engine_health(&root) == HM_TRANSPORT_E_RDMA_PROTOCOL);
+    REQUIRE(hm_rdma_engine_health(&w1) == HM_TRANSPORT_E_RDMA_PROTOCOL);
+}
+
+void test_terminal_status_silent() {
+    auto ranks = std::unique_ptr<Rank[]>{};
+    init_revoke_world(ranks, 0, false);
+    complete_scrub_rounds(ranks.get(), 0);
+    uint8_t status[kTermLen];
+    fill_revoke_payload(status, kKindStatus, 1u, 0u, 3u);
+    std::thread fast([&]() {
+        REQUIRE(hm_rdma_engine_terminal_status_send(
+                    &ranks[1].engine, status, kTermLen, kAdminTimeoutNs) ==
+                HM_TRANSPORT_OK);
+    });
+    uint8_t out[HM_RDMA_LINKS][HM_RDMA_INLINE_MAX_BYTES]{};
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto st = hm_rdma_engine_terminal_status_recv(
+        &ranks[0].engine, out, kTermLen, 50000000);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+    fast.join();
+    REQUIRE(st == HM_TRANSPORT_E_RDMA_TIMEOUT);
+    REQUIRE(elapsed >= 30 && elapsed < 2000);
+    REQUIRE(hm_rdma_engine_health(&ranks[0].engine) == st);
+}
+
+void test_terminal_status_stalled_send() {
+    auto ranks = std::unique_ptr<Rank[]>{};
+    init_revoke_world(ranks, 0, false);
+    complete_scrub_rounds(ranks.get(), 0);
+    const unsigned root_link = ranks[1].engine.peer_link[0];
+    REQUIRE(root_link < HM_RDMA_LINKS);
+    ranks[1].endpoints[root_link].stall_inline_tx = true;
+    uint8_t status[kTermLen];
+    fill_revoke_payload(status, kKindStatus, 1u, 0u, 3u);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto st = hm_rdma_engine_terminal_status_send(
+        &ranks[1].engine, status, kTermLen, 50000000);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+    REQUIRE(st == HM_TRANSPORT_E_RDMA_TIMEOUT);
+    REQUIRE(elapsed >= 30 && elapsed < 2000);
+    REQUIRE(hm_rdma_engine_health(&ranks[1].engine) == st);
+}
+
+void test_terminal_status_malformed_length() {
+    auto ranks = std::unique_ptr<Rank[]>{};
+    init_revoke_world(ranks, 0, false);
+    complete_scrub_rounds(ranks.get(), 0);
+    uint8_t status[8];
+    std::memcpy(status, "BADLEN!!", sizeof(status));
+    for (unsigned i = 0; i < HM_RDMA_LINKS; ++i) {
+        Endpoint &ep = ranks[0].endpoints[i];
+        std::memcpy(ep.inline_rx_buf.data() + 2u * HM_RDMA_INLINE_MAX_BYTES,
+                    status, sizeof(status));
+        ibv_wc wc{};
+        wc.qp_num = 1;
+        wc.opcode = IBV_WC_RECV_RDMA_WITH_IMM;
+        wc.wc_flags = IBV_WC_WITH_IMM;
+        wc.imm_data =
+            htonl(hm_rdma_tag_encode(HM_RDMA_TAG_OP_INLINE, 1u, 0u, 2u));
+        wc.byte_len = sizeof(status);
+        ep.push(wc);
+    }
+    uint8_t out[HM_RDMA_LINKS][HM_RDMA_INLINE_MAX_BYTES]{};
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto st = hm_rdma_engine_terminal_status_recv(
+        &ranks[0].engine, out, kTermLen, kAdminTimeoutNs);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+    REQUIRE(st == HM_TRANSPORT_E_RDMA_PROTOCOL);
+    REQUIRE(elapsed >= 0 && elapsed < 2000);
+    REQUIRE(hm_rdma_engine_health(&ranks[0].engine) == st);
+}
+
+void test_terminal_status_bad_seq() {
+    auto ranks = std::unique_ptr<Rank[]>{};
+    init_revoke_world(ranks, 0, false);
+    complete_scrub_rounds(ranks.get(), 0);
+    Endpoint &ep = ranks[0].endpoints[0];
+    uint8_t payload[kTermLen];
+    fill_revoke_payload(payload, kKindStatus, 1u, 0u, 3u);
+    std::memcpy(ep.inline_rx_buf.data() + 2u * HM_RDMA_INLINE_MAX_BYTES,
+                payload, kTermLen);
+    ibv_wc wc{};
+    wc.qp_num = 1;
+    wc.opcode = IBV_WC_RECV_RDMA_WITH_IMM;
+    wc.wc_flags = IBV_WC_WITH_IMM;
+    wc.imm_data = htonl(hm_rdma_tag_encode(HM_RDMA_TAG_OP_INLINE, 1u, 0u, 3u));
+    wc.byte_len = kTermLen;
+    ep.push(wc);
+    uint8_t out[HM_RDMA_LINKS][HM_RDMA_INLINE_MAX_BYTES]{};
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto st = hm_rdma_engine_terminal_status_recv(
+        &ranks[0].engine, out, kTermLen, kAdminTimeoutNs);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+    REQUIRE(st == HM_TRANSPORT_E_RDMA_PROTOCOL);
+    REQUIRE(elapsed >= 0 && elapsed < 2000);
+    REQUIRE(hm_rdma_engine_health(&ranks[0].engine) == st);
+}
+
 }  // namespace
 
 int main() {
@@ -924,5 +1364,12 @@ int main() {
     test_broadcast_allreduce_race();
     test_allgather_bytes();
     test_allreduce_signal();
+    test_terminal_status_validation();
+    test_terminal_revoke_success(0, 2, "2-cycle");
+    test_terminal_revoke_success(65534, 2, "tag-wrap 2-cycle");
+    test_terminal_status_silent();
+    test_terminal_status_stalled_send();
+    test_terminal_status_malformed_length();
+    test_terminal_status_bad_seq();
     std::puts("Three-rank collectives passed on 1, 2 and 4 lanes (including out-of-order chunks)");
 }

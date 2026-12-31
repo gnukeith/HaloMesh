@@ -44,7 +44,8 @@ typedef enum hm_transport_status {
     HM_TRANSPORT_E_AUTH = 28,
     HM_TRANSPORT_E_HANDSHAKE = 29,
     HM_TRANSPORT_E_CONFINEMENT = 30,
-    HM_TRANSPORT_E_CANCELLED = 31
+    HM_TRANSPORT_E_CANCELLED = 31,
+    HM_TRANSPORT_E_BUSY = 32
 } hm_transport_status_t;
 
 /* ========================================================================== */
@@ -535,6 +536,47 @@ hm_transport_status_t hm_rdma_engine_control_step(
     hm_rdma_engine_t *engine,
     uint64_t step_id,
     uint32_t *slot_out);
+/* Two-phase strict-revoke admin scrub. Call only after local compute/GPU
+ * streams are fenced and all three ranks have entered the revoke barrier.
+ *
+ * begin(): requires a connected healthy engine, no collective in flight, no
+ * early DATA, no unexpected unread inline mailbox, and all local send WQEs
+ * retired within the engine's collective timeout (delayed healthy sends are
+ * awaited; a stuck WR returns BUSY without latching fatal). Scrubs every dirty
+ * payload extent, credit/dummy/control scratch, inline_tx, the previous inline
+ * mailbox parity, and [ack_bytes,96) of the next parity. Only early peer ACK
+ * prefix [0,ack_bytes) of next_inline_seq is preserved. Clears dirty/acquired
+ * state; preserves MRs/QPs/seqs/mailbox/WR accounting. Returns E_BUSY or the
+ * public health error with payload buffers untouched.
+ *
+ * scrub_exchange(): inline vote exchange for both rounds. Allows voting while
+ * in_flight (a BUSY begin still reports failure) and retries a busy API guard
+ * up to the bounded timeout; otherwise normal inline safety checks hold.
+ *
+ * finish(): requires phase 1, connected healthy engine and the consumed vote
+ * sequence, polls CQ once and rechecks health. Scrubs only the consumed ACK
+ * parity + inline_tx; an early peer round-2 marker on the other parity is
+ * untouched. Arms the directed confirmation after the round-2 exchange. */
+hm_transport_status_t hm_rdma_engine_scrub_begin(
+    hm_rdma_engine_t *engine, uint32_t ack_bytes);
+hm_transport_status_t hm_rdma_engine_scrub_exchange(
+    hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *exchange, uint64_t timeout_ns);
+hm_transport_status_t hm_rdma_engine_scrub_finish(hm_rdma_engine_t *engine);
+/* Final directed confirmation after the all-rank phase: workers post one
+ * bounded status only to rank 0, then drain every posted send completion and
+ * verify health before returning. The status references the next inline
+ * sequence but uses a dedicated receive region and tag. A fast worker may post
+ * its next idle command before the gateway has read either status. The next
+ * command remains unread. Terminal delivery alone does not prove sender drain;
+ * callers requiring sender completion must observe the worker's next
+ * command-loop heartbeat. Require the original vote length and nonzero timeout. */
+hm_transport_status_t hm_rdma_engine_terminal_status_send(
+    hm_rdma_engine_t *engine, const uint8_t *status, uint32_t length, uint64_t timeout_ns);
+hm_transport_status_t hm_rdma_engine_terminal_status_recv(
+    hm_rdma_engine_t *engine,
+    uint8_t peer[HM_RDMA_LINKS][HM_RDMA_INLINE_MAX_BYTES],
+    uint32_t length,
+    uint64_t timeout_ns);
 void hm_rdma_engine_destroy(hm_rdma_engine_t *engine);
 
 /* ========================================================================== */

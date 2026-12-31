@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
+use crate::keys::{AuthContext, KeyStore};
 use crate::prefix::{IMAGE_TOKEN_ID, MAX_IMAGE_ROWS};
 use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, MAX_SUFFIX_K};
 use crate::session::{
@@ -31,9 +32,22 @@ use crate::template::DsmlTemplatePlan;
 /// `seq_try_admit`, `choose_prefill_chunk`, and `MemoryBudget::try_reserve`).
 /// Constructible only inside `crate::scheduler`, preventing safe callers from
 /// invoking `Backend::submit_batch` without passing the verified guards.
+#[derive(Clone)]
+pub(crate) struct DispatchGate {
+    pub(crate) keys: Arc<KeyStore>,
+    pub(crate) auth: AuthContext,
+}
+
+impl std::fmt::Debug for DispatchGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DispatchGate")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DispatchTicket {
     pub(crate) _private: (),
+    pub(crate) gate: Option<DispatchGate>,
 }
 
 pub const HM_ENGINE_ABI_VERSION: u32 = 3;
@@ -479,6 +493,8 @@ pub type HmSetSeqImagesScopedFn = unsafe extern "C" fn(
     n_images: u32,
 ) -> c_int;
 pub type HmPurgeScopeFn = unsafe extern "C" fn(engine: *mut c_void, scope_hash: u64) -> c_int;
+pub type HmRevokeScopeFn = unsafe extern "C" fn(engine: *mut c_void, scope_hash: u64) -> c_int;
+const HM_REVOKE_SCOPE_SYMBOL: &CStr = c"hm_engine_revoke_scope";
 pub type HmSetSeqSamplingFn =
     unsafe extern "C" fn(engine: *mut c_void, params: *const HmRuntimeSampleParams) -> c_int;
 pub type AttachPrefixFn = unsafe extern "C" fn(
@@ -602,8 +618,10 @@ pub struct TokenRing {
     head: AtomicU32,
     tail: AtomicU32,
     waiting: AtomicBool,
+    finished: AtomicBool,
     pub wake: Notify,
     pub done: AtomicBool,
+    pub failed: AtomicBool,
     pub overflow: AtomicBool,
     pub result: Mutex<Option<Result<BatchResult, BackendError>>>,
     created_at: std::time::Instant,
@@ -649,8 +667,10 @@ impl TokenRing {
             head: AtomicU32::new(0),
             tail: AtomicU32::new(0),
             waiting: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             wake: Notify::new(),
             done: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             overflow: AtomicBool::new(false),
             result: Mutex::new(None),
             created_at: std::time::Instant::now(),
@@ -674,10 +694,14 @@ impl TokenRing {
     }
 
     fn push_raw(&self, slot: TokenSlot, text: Option<&str>) -> bool {
-        let text_bytes = text.unwrap_or("").as_bytes();
-        if text_bytes.len() > TOKEN_TEXT_CAP
-            || (self.texts.is_some() && text_bytes.len() > TOKEN_TEXT_CAP)
+        if self.done.load(Ordering::Acquire)
+            || self.failed.load(Ordering::Acquire)
+            || self.overflow.load(Ordering::Acquire)
         {
+            return false;
+        }
+        let text_bytes = text.unwrap_or("").as_bytes();
+        if text_bytes.len() > TOKEN_TEXT_CAP {
             self.overflow.store(true, Ordering::Release);
             return false;
         }
@@ -711,34 +735,56 @@ impl TokenRing {
     }
 
     /// Coalesce producer wakes: only notify when the consumer is parked, and at
-    /// most once until it parks again.
+    /// most once until it parks again. The SeqCst fence pairs with `begin_wait`
+    /// so a concurrent push/overflow/finish and consumer park cannot miss a wake.
     pub fn wake_step(&self) {
-        if self.waiting.swap(false, Ordering::AcqRel) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.waiting.load(Ordering::Acquire) && self.waiting.swap(false, Ordering::AcqRel) {
             self.wake.notify_one();
         }
     }
 
     pub fn begin_wait(&self) {
         self.waiting.store(true, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
 
     pub fn end_wait(&self) {
         self.waiting.store(false, Ordering::Release);
     }
 
+    pub fn has_pending(&self) -> bool {
+        self.head.load(Ordering::Acquire) != self.tail.load(Ordering::Relaxed)
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.overflow.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire)
+    }
+
+    /// Discard all currently buffered unread slots in O(1) without locks.
+    pub fn discard(&self) -> usize {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Relaxed);
+        let dropped = head.wrapping_sub(tail) as usize;
+        if dropped > 0 {
+            self.tail.store(head, Ordering::Release);
+        }
+        dropped
+    }
+
     pub fn push_slot(&self, slot: TokenSlot) -> bool {
         let ok = self.push_raw(slot, None);
-        if ok {
-            self.wake_step();
-        }
+        self.wake_step();
         ok
     }
 
     pub fn push_slot_with_text(&self, slot: TokenSlot, text: &str) -> bool {
         let ok = self.push_raw(slot, Some(text));
-        if ok {
-            self.wake_step();
-        }
+        self.wake_step();
         ok
     }
 
@@ -806,8 +852,24 @@ impl TokenRing {
     }
 
     pub fn finish(&self, result: Result<BatchResult, BackendError>) {
-        if let Ok(mut guard) = self.result.lock() {
-            *guard = Some(result);
+        // First terminal completion wins; ignore duplicate/stale completions.
+        if self.finished.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let is_err = result.is_err();
+        match self.result.lock() {
+            Ok(mut guard) => {
+                *guard = Some(result);
+            }
+            Err(_) => {
+                self.failed.store(true, Ordering::Release);
+                self.done.store(true, Ordering::Release);
+                self.wake_step();
+                return;
+            }
+        }
+        if is_err {
+            self.failed.store(true, Ordering::Release);
         }
         self.done.store(true, Ordering::Release);
         self.wake_step();
@@ -857,6 +919,7 @@ impl TokenSink for RingSink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackendError {
     Unavailable,
+    KeyRevoked,
     Rejected(String),
     TimedOut,
     Cancelled,
@@ -1025,7 +1088,8 @@ pub fn prefix_scope_hash(user_id: u32, model_id: u64, tokenizer_fingerprint: &[u
     let digest = hasher.finalize();
     let mut out = [0u8; 8];
     out.copy_from_slice(&digest[..8]);
-    u64::from_le_bytes(out)
+    let scope = u64::from_le_bytes(out);
+    if scope == 0 { 1 } else { scope }
 }
 
 /// Stable shared-prefix cohort key scoped by tenant/user/model/tokenizer.
@@ -1207,6 +1271,66 @@ pub struct BackendCompletion {
 
 pub type BackendCompletionFn = Box<dyn FnOnce(BackendCompletion) + Send + 'static>;
 
+/// Completion callback that proves the worker published `broken` before an
+/// abandoned job drops its waiter sender during panic-unwind.
+struct GuardedCompletion {
+    func: Option<BackendCompletionFn>,
+    broken: Arc<AtomicBool>,
+}
+
+/// Managed capture for callback waiter/resource: normal take disarms; panic
+/// drop publishes `broken` in Drop::drop before the inner resource drops.
+pub(crate) struct ManagedCompletion<T> {
+    inner: Option<T>,
+    broken: Arc<AtomicBool>,
+}
+
+impl<T> ManagedCompletion<T> {
+    pub(crate) fn new(inner: T, broken: Arc<AtomicBool>) -> Self {
+        Self {
+            inner: Some(inner),
+            broken,
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> Option<T> {
+        self.inner.take()
+    }
+}
+
+impl<T> Drop for ManagedCompletion<T> {
+    fn drop(&mut self) {
+        // Panic unwind => fail closed before inner waiter/sender drops.
+        // Ordinary pre-admission rejection/drop => just release inner quietly.
+        if self.inner.is_some() && std::thread::panicking() {
+            self.broken.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl GuardedCompletion {
+    fn new(func: BackendCompletionFn, broken: Arc<AtomicBool>) -> Self {
+        Self {
+            func: Some(func),
+            broken,
+        }
+    }
+
+    fn complete(mut self, outcome: BackendCompletion) {
+        if let Some(func) = self.func.take() {
+            func(outcome);
+        }
+    }
+}
+
+impl Drop for GuardedCompletion {
+    fn drop(&mut self) {
+        if self.func.is_some() {
+            self.broken.store(true, Ordering::Release);
+        }
+    }
+}
+
 pub trait Backend: Send + Sync {
     fn submit_batch(
         &self,
@@ -1249,6 +1373,20 @@ pub trait Backend: Send + Sync {
         true
     }
 
+    /// Signal queued/blocked backend operations (such as admin purges) to wake
+    /// and fail closed during process shutdown before runtime drain.
+    fn begin_shutdown(&self) {}
+
+    /// Optional completion condvar signaled strictly *after* `Drop::drop`
+    /// finishes running `hm_engine_destroy`.
+    fn drop_signal(&self) -> Option<Arc<(Mutex<bool>, Condvar)>> {
+        None
+    }
+
+    fn completion_broken(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
     fn supports_prefix_cache(&self) -> bool {
         true
     }
@@ -1279,6 +1417,26 @@ pub trait Backend: Send + Sync {
     fn purge_sessions(&self, _user_id: u32) -> usize {
         0
     }
+
+    /// Checked purge result. Backends that can fail a rank-0 scope purge
+    /// override this so callers cannot confuse failure with an empty purge.
+    fn try_purge_sessions(
+        &self,
+        user_id: u32,
+        _canonical_scope: u64,
+    ) -> Result<usize, BackendError> {
+        Ok(self.purge_sessions(user_id))
+    }
+
+    /// Admin purge carrying the cache generation token for out-of-order acks.
+    fn try_purge_sessions_for(
+        &self,
+        user_id: u32,
+        canonical_scope: u64,
+        _token: u64,
+    ) -> Result<usize, BackendError> {
+        self.try_purge_sessions(user_id, canonical_scope)
+    }
 }
 
 struct Job {
@@ -1287,12 +1445,21 @@ struct Job {
     lease: Option<Arc<AdmissionLease>>,
     prefix_tokens: usize,
     total: usize,
-    completion: Option<BackendCompletionFn>,
+    gate: Option<DispatchGate>,
+    completion: Option<GuardedCompletion>,
+}
+
+impl Job {
+    fn authorized(&self) -> bool {
+        self.gate
+            .as_ref()
+            .is_none_or(|gate| gate.keys.dispatch_gate(&gate.auth, self.request.user_id))
+    }
 }
 
 fn complete_job(mut job: Job, result: Result<BatchResult, BackendError>, parked: bool) {
     if let Some(completion) = job.completion.take() {
-        completion(BackendCompletion { result, parked });
+        completion.complete(BackendCompletion { result, parked });
     }
 }
 
@@ -1305,14 +1472,79 @@ fn fail_jobs(jobs: Vec<Job>, err: BackendError) {
 enum QueueControl {
     PurgeUser {
         user_id: u32,
-        ack: std::sync::mpsc::Sender<usize>,
+        canonical_scope: u64,
+        strict: bool,
+        token: u64,
+        ack: std::sync::mpsc::Sender<Result<usize, (usize, BackendError)>>,
     },
+}
+
+static LIVE_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_live_event_seq() -> Option<u64> {
+    LIVE_EVENT_SEQ
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .ok()
 }
 
 struct QueueState {
     pending: VecDeque<Job>,
-    controls: VecDeque<QueueControl>,
+    controls: VecDeque<(QueueControl, u64)>,
+    blocked_users: HashMap<u32, usize>,
+    next_gen: HashMap<u32, u64>,
+    ok_gen: HashMap<u32, u64>,
+    fail_gen: HashMap<u32, u64>,
     closed: bool,
+}
+
+impl QueueState {
+    fn blocked(&self, user_id: u32) -> bool {
+        self.blocked_users.get(&user_id).copied().unwrap_or(0) > 0
+            || self.fail_gen.get(&user_id).copied().unwrap_or(0)
+                > self.ok_gen.get(&user_id).copied().unwrap_or(0)
+    }
+
+    fn assign_token(&mut self, user_id: u32, token: u64) -> u64 {
+        let next = self.next_gen.entry(user_id).or_insert(0);
+        if token == 0 {
+            let assigned = crate::prefix::next_purge_token();
+            *next = (*next).max(assigned);
+            assigned
+        } else {
+            *next = (*next).max(token);
+            token
+        }
+    }
+
+    fn finish_purge(&mut self, user_id: u32, token: u64, ok: bool) {
+        if self.closed {
+            self.blocked_users.remove(&user_id);
+            self.next_gen.remove(&user_id);
+            self.ok_gen.remove(&user_id);
+            self.fail_gen.remove(&user_id);
+            return;
+        }
+        if ok {
+            let slot = self.ok_gen.entry(user_id).or_insert(0);
+            *slot = (*slot).max(token);
+        } else {
+            let slot = self.fail_gen.entry(user_id).or_insert(0);
+            *slot = (*slot).max(token);
+        }
+        if let Some(count) = self.blocked_users.get_mut(&user_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.blocked_users.remove(&user_id);
+            }
+        }
+        let fail = self.fail_gen.get(&user_id).copied().unwrap_or(0);
+        let ok = self.ok_gen.get(&user_id).copied().unwrap_or(0);
+        if !self.blocked_users.contains_key(&user_id) && fail <= ok {
+            self.next_gen.remove(&user_id);
+            self.ok_gen.remove(&user_id);
+            self.fail_gen.remove(&user_id);
+        }
+    }
 }
 
 /// Pending work queue plus shutdown/closed state shared with `FfiBackend`.
@@ -1327,6 +1559,10 @@ impl JobQueue {
             state: Mutex::new(QueueState {
                 pending: VecDeque::new(),
                 controls: VecDeque::new(),
+                blocked_users: HashMap::new(),
+                next_gen: HashMap::new(),
+                ok_gen: HashMap::new(),
+                fail_gen: HashMap::new(),
                 closed: false,
             }),
             cv: Condvar::new(),
@@ -1339,24 +1575,60 @@ impl JobQueue {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn push(&self, job: Job) -> Result<(), Job> {
+    fn push(&self, job: Job) -> Result<(), (Job, BackendError)> {
         let mut state = self.lock();
         if state.closed {
-            return Err(job);
+            return Err((job, BackendError::Unavailable));
+        }
+        if !job.authorized() {
+            return Err((job, BackendError::KeyRevoked));
+        }
+        if state.blocked(job.request.user_id) {
+            return Err((job, BackendError::Unavailable));
         }
         state.pending.push_back(job);
         self.cv.notify_one();
         Ok(())
     }
 
-    fn push_control(&self, control: QueueControl) -> Result<(), QueueControl> {
+    fn push_control(&self, mut control: QueueControl) -> Result<(), QueueControl> {
         let mut state = self.lock();
         if state.closed {
             return Err(control);
         }
-        state.controls.push_back(control);
+        let Some(seq) = next_live_event_seq() else {
+            return Err(control);
+        };
+        let QueueControl::PurgeUser { user_id, token, .. } = &mut control;
+        *token = state.assign_token(*user_id, *token);
+        *state.blocked_users.entry(*user_id).or_insert(0) += 1;
+        state.controls.push_back((control, seq));
         self.cv.notify_one();
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn is_blocked(&self, user_id: u32) -> bool {
+        self.lock().blocked(user_id)
+    }
+
+    fn remove_user_jobs(&self, user_id: u32) -> Vec<Job> {
+        let mut state = self.lock();
+        let mut removed = Vec::new();
+        let mut kept = VecDeque::new();
+        while let Some(job) = state.pending.pop_front() {
+            if job.request.user_id == user_id {
+                removed.push(job);
+            } else {
+                kept.push_back(job);
+            }
+        }
+        state.pending = kept;
+        removed
+    }
+
+    fn finish_purge(&self, user_id: u32, token: u64, ok: bool) {
+        self.lock().finish_purge(user_id, token, ok);
     }
 
     fn pop_matching<F>(&self, mut allow: F) -> Option<Job>
@@ -1382,17 +1654,24 @@ impl JobQueue {
             .any(|job| job.request.cancel.load(Ordering::Acquire) || allow(job))
     }
 
-    fn pop_control(&self) -> Option<QueueControl> {
-        self.lock().controls.pop_front()
+    fn pop_control(&self) -> Option<(QueueControl, u64)> {
+        let mut state = self.lock();
+        state.controls.pop_front()
     }
 
     fn take_all(&self) -> Vec<Job> {
         let mut state = self.lock();
         let jobs: Vec<Job> = state.pending.drain(..).collect();
-        for control in state.controls.drain(..) {
+        while let Some((control, _)) = state.controls.pop_front() {
             match control {
-                QueueControl::PurgeUser { ack, .. } => {
-                    let _ = ack.send(0);
+                QueueControl::PurgeUser {
+                    user_id,
+                    token,
+                    ack,
+                    ..
+                } => {
+                    state.finish_purge(user_id, token, false);
+                    let _ = ack.send(Err((0, BackendError::Unavailable)));
                 }
             }
         }
@@ -1419,13 +1698,17 @@ impl JobQueue {
         let mut state = self.lock();
         state.closed = true;
         let jobs: Vec<Job> = state.pending.drain(..).collect();
-        for control in state.controls.drain(..) {
+        while let Some((control, _)) = state.controls.pop_front() {
             match control {
                 QueueControl::PurgeUser { ack, .. } => {
-                    let _ = ack.send(0);
+                    let _ = ack.send(Err((0, BackendError::Unavailable)));
                 }
             }
         }
+        state.blocked_users.clear();
+        state.next_gen.clear();
+        state.ok_gen.clear();
+        state.fail_gen.clear();
         self.cv.notify_all();
         jobs
     }
@@ -1474,9 +1757,11 @@ struct SeqTrack {
     emitted_base: u64,
     next_index: u64,
     count: u64,
+    max_tokens: u64,
     step_count: u64,
     last_token_id: u32,
     last_flags: u32,
+    final_seq: u64,
     sink_rejected: bool,
     emitted_tokens: Vec<u32>,
 }
@@ -1509,9 +1794,11 @@ impl BatchSinkCtx {
                 track.emitted_base = seq.emitted_base;
                 track.next_index = seq.next_index;
                 track.count = seq.count;
+                track.max_tokens = u64::from(seq.max_tokens);
                 track.step_count = 0;
                 track.last_token_id = 0;
                 track.last_flags = 0;
+                track.final_seq = 0;
                 track.sink_rejected = false;
                 track.emitted_tokens.clear();
             } else {
@@ -1521,9 +1808,11 @@ impl BatchSinkCtx {
                     emitted_base: seq.emitted_base,
                     next_index: seq.next_index,
                     count: seq.count,
+                    max_tokens: u64::from(seq.max_tokens),
                     step_count: 0,
                     last_token_id: 0,
                     last_flags: 0,
+                    final_seq: 0,
                     sink_rejected: false,
                     emitted_tokens: Vec::new(),
                 });
@@ -1606,6 +1895,12 @@ unsafe extern "C" fn batch_token_callback(ctx: *mut c_void, event: *const HmToke
         track.step_count += 1;
         track.last_token_id = event.token_id;
         track.last_flags = event.flags;
+        if event.flags & HM_TOKEN_FLAG_FINAL != 0 || track.count >= track.max_tokens {
+            let Some(seq) = next_live_event_seq() else {
+                return -1;
+            };
+            track.final_seq = seq;
+        }
         track.emitted_tokens.push(event.token_id);
     } else {
         // Closed sink or backpressure is terminal for this sequence only; keep
@@ -1654,6 +1949,8 @@ pub struct FfiBackend {
     speculator: Mutex<Option<Arc<Mutex<SuffixSpeculator>>>>,
     session_max_parked: usize,
     session_ttl: Duration,
+    purge_timeout: Duration,
+    shutdown_done: Arc<(Mutex<bool>, Condvar)>,
 }
 
 // SAFETY: `FfiBackend::new` requires the caller to uphold that `ctx` and
@@ -1665,6 +1962,17 @@ unsafe impl Sync for FfiBackend {}
 
 impl Drop for FfiBackend {
     fn drop(&mut self) {
+        struct NotifyOnDrop<'a>(&'a (Mutex<bool>, Condvar));
+        impl Drop for NotifyOnDrop<'_> {
+            fn drop(&mut self) {
+                let (mu, cv) = self.0;
+                let mut done = mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                *done = true;
+                cv.notify_all();
+            }
+        }
+        let _notify = NotifyOnDrop(self.shutdown_done.as_ref());
+
         self.queue.shutdown();
         let handle = self
             .worker
@@ -1672,6 +1980,12 @@ impl Drop for FfiBackend {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
         if let Some(handle) = handle {
+            if std::thread::current().id() == handle.thread().id() {
+                eprintln!(
+                    "halomesh-control-plane: FfiBackend dropped on worker thread; skipping self-join and destroy"
+                );
+                return;
+            }
             let _ = handle.join();
         }
         if let Some(destroy) = self.destroy
@@ -1717,6 +2031,8 @@ impl FfiBackend {
             speculator: Mutex::new(None),
             session_max_parked: DEFAULT_MAX_PARKED_SESSIONS,
             session_ttl: session_ttl(crate::session::DEFAULT_SESSION_TTL_SECS),
+            purge_timeout: Duration::from_secs(30),
+            shutdown_done: Arc::new((Mutex::new(false), Condvar::new())),
         }
     }
 
@@ -1749,6 +2065,12 @@ impl FfiBackend {
     /// Register the optional rank-zero tenant scope purge symbol (called on key revocation).
     pub fn with_purge_scope(mut self, purge_scope: HmPurgeScopeFn) -> Self {
         self.purge_scope = Some(purge_scope);
+        self
+    }
+
+    /// Register the mandatory admin revoke-scope callback (cancels + scrubs all ranks).
+    pub fn with_revoke_scope(mut self, revoke_scope: HmRevokeScopeFn) -> Self {
+        self.purge_scope = Some(revoke_scope);
         self
     }
 
@@ -1821,6 +2143,12 @@ impl FfiBackend {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_purge_timeout(mut self, timeout: Duration) -> Self {
+        self.purge_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
     pub fn with_fabric_gate(mut self, gate: Arc<FabricGate>) -> Self {
         self.fabric_gate = gate;
         self
@@ -1887,7 +2215,7 @@ impl FfiBackend {
 
     fn submit_async_inner(
         &self,
-        _ticket: DispatchTicket,
+        ticket: DispatchTicket,
         request: Arc<BatchRequest>,
         sink: Arc<dyn TokenSink>,
         lease: Option<Arc<AdmissionLease>>,
@@ -1927,11 +2255,12 @@ impl FfiBackend {
             lease,
             prefix_tokens,
             total,
-            completion: Some(completion),
+            gate: ticket.gate,
+            completion: Some(GuardedCompletion::new(completion, self.broken.clone())),
         };
-        self.queue.push(job).map_err(|job| {
-            complete_job(job, Err(BackendError::Unavailable), false);
-            BackendError::Unavailable
+        self.queue.push(job).map_err(|(job, err)| {
+            complete_job(job, Err(err.clone()), false);
+            err
         })
     }
 }
@@ -1997,6 +2326,7 @@ struct ActiveSeq {
     count: u64,
     touched_engine: bool,
     terminal: Option<Result<BatchResult, BackendError>>,
+    terminal_seq: u64,
     session_key: Option<SessionKey>,
     park_on_finish: bool,
     session_hasher: Option<SessionHasher>,
@@ -2061,7 +2391,7 @@ impl ActiveSeq {
 struct PendingCancel {
     seq_id: u32,
     pos: u32,
-    completion: Option<BackendCompletionFn>,
+    completion: Option<GuardedCompletion>,
     result: Result<BatchResult, BackendError>,
 }
 
@@ -2071,7 +2401,7 @@ impl PendingCancel {
             completion, result, ..
         } = self;
         if let Some(completion) = completion {
-            completion(BackendCompletion {
+            completion.complete(BackendCompletion {
                 result,
                 parked: false,
             });
@@ -2087,7 +2417,7 @@ impl PendingCancel {
             Err(existing) => Err(existing),
         };
         if let Some(completion) = completion {
-            completion(BackendCompletion {
+            completion.complete(BackendCompletion {
                 result,
                 parked: false,
             });
@@ -2162,6 +2492,22 @@ fn mixed_chunk_for_budget(budget: LatencyBudget, ema: &EmaState, remaining: usiz
         remaining
     } else {
         chunk
+    }
+}
+
+struct WorkerPanicGuard {
+    armed: bool,
+    broken: Arc<AtomicBool>,
+    queue: Arc<JobQueue>,
+}
+
+impl Drop for WorkerPanicGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.broken.store(true, Ordering::Release);
+            let jobs = self.queue.close_and_drain();
+            fail_jobs(jobs, BackendError::Unavailable);
+        }
     }
 }
 
@@ -2553,18 +2899,30 @@ impl EngineWorker {
         }
     }
 
-    fn execute_cancels(&mut self, pending: &mut Vec<PendingCancel>) {
+    fn execute_cancels(&mut self, pending: &mut Vec<PendingCancel>) -> Option<BackendError> {
         let mut remaining = std::mem::take(pending);
+        let mut first_error = None;
         while !remaining.is_empty() {
+            if self.broken.load(Ordering::Acquire) {
+                let err = BackendError::Unavailable;
+                for item in remaining.drain(..) {
+                    item.fail(&err);
+                }
+                return first_error.or(Some(err));
+            }
             let take = remaining.len().min(HM_STEP_MAX_SLOTS);
             let chunk: Vec<PendingCancel> = remaining.drain(..take).collect();
             let step_id = match self.peek_step_id() {
                 Ok(step_id) => step_id,
                 Err(err) => {
+                    self.broken.store(true, Ordering::Release);
                     for item in chunk {
                         item.fail(&err);
                     }
-                    continue;
+                    for item in remaining.drain(..) {
+                        item.fail(&err);
+                    }
+                    return Some(err);
                 }
             };
             self.batch.reset(step_id, chunk.len(), 0);
@@ -2595,21 +2953,24 @@ impl EngineWorker {
                     }
                 }
                 Err(status) => {
+                    self.broken.store(true, Ordering::Release);
                     let err = BackendError::Rejected(format!(
                         "cancel_step failed with status {status} step_id {step_id}"
                     ));
+                    if first_error.is_none() {
+                        first_error = Some(err.clone());
+                    }
                     for item in chunk {
                         item.fail(&err);
                     }
-                    if self.broken.load(Ordering::Acquire) {
-                        for item in remaining.drain(..) {
-                            item.fail(&err);
-                        }
-                        return;
+                    for item in remaining.drain(..) {
+                        item.fail(&err);
                     }
+                    return first_error;
                 }
             }
         }
+        first_error
     }
 
     /// Append pending cancel slots to the current step batch while leaving room
@@ -2638,6 +2999,7 @@ impl EngineWorker {
 
     fn fail_staged_cancels(&mut self, err: &BackendError) {
         for item in self.staged_cancels.drain(..) {
+            self.orphan_cancels.push((item.seq_id, item.pos));
             item.fail(err);
         }
     }
@@ -2768,6 +3130,10 @@ impl EngineWorker {
             else {
                 break;
             };
+            if !job.authorized() {
+                Self::complete(job, Err(BackendError::KeyRevoked));
+                continue;
+            }
             let request = job.request.clone();
             let cancel = request.cancel.clone();
             if cancel.load(Ordering::Acquire) {
@@ -2810,10 +3176,10 @@ impl EngineWorker {
                 }
             };
             if request.scope_hash != 0 {
-                let scopes = self.user_scopes.entry(request.user_id).or_default();
-                if scopes.len() < 64 {
-                    scopes.insert(request.scope_hash);
-                }
+                self.user_scopes
+                    .entry(request.user_id)
+                    .or_default()
+                    .insert(request.scope_hash);
             }
             let mut touched_engine = resumed;
             if !resumed
@@ -3003,6 +3369,7 @@ impl EngineWorker {
                 count: 0,
                 touched_engine,
                 terminal: None,
+                terminal_seq: 0,
                 session_key,
                 park_on_finish,
                 session_hasher,
@@ -3021,7 +3388,7 @@ impl EngineWorker {
                 .map(|seq| (seq.seq_id, seq.last_pos))
                 .collect();
             if !cancels.is_empty() {
-                self.send_cancel_only(&cancels);
+                let _ = self.send_cancel_only(&cancels);
             }
         }
         for seq in seqs {
@@ -3029,14 +3396,12 @@ impl EngineWorker {
         }
     }
 
-    fn send_cancel_only(&mut self, cancels: &[(u32, u32)]) {
+    fn send_cancel_only(&mut self, cancels: &[(u32, u32)]) -> Result<(), BackendError> {
         for chunk in cancels.chunks(HM_STEP_MAX_SLOTS) {
             if self.broken.load(Ordering::Acquire) {
-                return;
+                return Err(BackendError::Unavailable);
             }
-            let Ok(step_id) = self.peek_step_id() else {
-                return;
-            };
+            let step_id = self.peek_step_id()?;
             self.batch.reset(step_id, chunk.len(), 0);
             for (index, &(seq_id, pos)) in chunk.iter().enumerate() {
                 let slot = &mut self.batch.batch.slots[index];
@@ -3046,7 +3411,7 @@ impl EngineWorker {
                 slot.kind = HM_STEP_KIND_CANCEL;
             }
             self.batch.batch.n_slots = chunk.len() as u32;
-            let _ = Self::call_engine_step(
+            Self::call_engine_step(
                 &self.engine,
                 self.engine_health,
                 &self.batch.batch,
@@ -3057,12 +3422,18 @@ impl EngineWorker {
                 StepTiming::None,
                 discard_token_callback,
                 std::ptr::null_mut(),
-            );
+            )
+            .map_err(|status| {
+                self.broken.store(true, Ordering::Release);
+                BackendError::Rejected(format!("cancel step failed with status {status}"))
+            })?;
         }
+        Ok(())
     }
 
     fn apply_track(seq: &mut ActiveSeq, track: &SeqTrack, is_decode: bool) {
         seq.touched_engine = true;
+        seq.terminal_seq = 0;
         if track.sink_rejected {
             seq.terminal = Some(Err(BackendError::Rejected(
                 "token sink rejected output".to_owned(),
@@ -3086,8 +3457,10 @@ impl EngineWorker {
                 }
             }
             if last_flags & HM_TOKEN_FLAG_FINAL != 0 {
+                seq.terminal_seq = track.final_seq;
                 seq.terminal = Some(Ok(seq.finish_result(FinishReason::Stop)));
             } else if seq.count >= u64::from(seq.max_tokens) {
+                seq.terminal_seq = track.final_seq;
                 seq.terminal = Some(Ok(seq.finish_result(FinishReason::Length)));
             }
         } else if is_decode {
@@ -3553,6 +3926,70 @@ impl EngineWorker {
         self.commit_slot_emitted(&mut active[chosen], 0);
     }
 
+    fn drain_queued_user(&mut self, user_id: u32, scopes: &mut HashSet<u64>) -> usize {
+        let jobs = self.queue.remove_user_jobs(user_id);
+        let count = jobs.len();
+        for job in jobs {
+            if job.request.scope_hash != 0 {
+                scopes.insert(job.request.scope_hash);
+            }
+            Self::complete(job, Err(BackendError::Cancelled));
+        }
+        count
+    }
+
+    fn purge_parked_user_scopes(&mut self, user_id: u32, scopes: &mut HashSet<u64>) -> usize {
+        for (key, entry) in &self.parked {
+            if key.user_id == user_id && entry.scope_hash != 0 {
+                scopes.insert(entry.scope_hash);
+            }
+        }
+        self.purge_parked_user(user_id)
+    }
+
+    fn cancel_active_user(
+        &mut self,
+        active: &mut Vec<ActiveSeq>,
+        pending_cancels: &mut Vec<PendingCancel>,
+        user_id: u32,
+        control_seq: u64,
+        scopes: &mut HashSet<u64>,
+    ) -> usize {
+        let mut kept = Vec::with_capacity(active.len());
+        let mut canceled = 0usize;
+        for mut seq in active.drain(..) {
+            if seq.job.request.user_id != user_id {
+                kept.push(seq);
+                continue;
+            }
+            canceled += 1;
+            if seq.job.request.scope_hash != 0 {
+                scopes.insert(seq.job.request.scope_hash);
+            }
+            let terminal_result = seq.terminal.take();
+            let result = match terminal_result {
+                Some(Ok(outcome)) if seq.terminal_seq != 0 && seq.terminal_seq < control_seq => {
+                    Ok(outcome)
+                }
+                _ => Err(BackendError::Cancelled),
+            };
+            if seq.touched_engine {
+                let completion = seq.job.completion.take();
+                pending_cancels.push(PendingCancel {
+                    seq_id: seq.seq_id,
+                    pos: seq.last_pos,
+                    completion,
+                    result,
+                });
+                drop(seq.job);
+            } else {
+                Self::complete(seq.job, result);
+            }
+        }
+        *active = kept;
+        canceled
+    }
+
     fn run(mut self) {
         if self.text_mode {
             let applied = match self.ext.set_text_mode {
@@ -3571,43 +4008,138 @@ impl EngineWorker {
         }
         let mut active: Vec<ActiveSeq> = Vec::new();
         let mut pending_cancels: Vec<PendingCancel> = Vec::new();
+        // Declared after active/pending so panic unwinding closes the queue
+        // and publishes broken BEFORE active completion senders drop.
+        let mut panic_guard = WorkerPanicGuard {
+            armed: true,
+            broken: self.broken.clone(),
+            queue: self.queue.clone(),
+        };
         let mut prefill_cursor: u32 = 1;
         let mut prefer_prefill = false;
         loop {
-            while let Some(control) = self.queue.pop_control() {
+            while let Some((control, control_seq)) = self.queue.pop_control() {
                 match control {
-                    QueueControl::PurgeUser { user_id, ack } => {
-                        let removed = self.purge_parked_user(user_id);
-                        if let Some(scopes) = self.user_scopes.remove(&user_id)
-                            && let Some(purge_scope) = self.purge_scope
-                            && !self.broken.load(Ordering::Acquire)
+                    QueueControl::PurgeUser {
+                        user_id,
+                        canonical_scope,
+                        strict,
+                        token,
+                        ack,
+                    } => {
+                        let mut scopes = self.user_scopes.remove(&user_id).unwrap_or_default();
+                        if canonical_scope != 0 {
+                            scopes.insert(canonical_scope);
+                        }
+                        let mut purge_error: Option<BackendError> = None;
+                        let mut fail_closed = false;
+                        let was_broken = self.broken.load(Ordering::Acquire);
+                        let mut removed = self.purge_parked_user_scopes(user_id, &mut scopes);
+                        removed += self.drain_queued_user(user_id, &mut scopes);
+                        removed += self.cancel_active_user(
+                            &mut active,
+                            &mut pending_cancels,
+                            user_id,
+                            control_seq,
+                            &mut scopes,
+                        );
+                        if !pending_cancels.is_empty()
+                            && let Some(err) = self.execute_cancels(&mut pending_cancels)
                         {
-                            for scope_hash in scopes {
-                                if scope_hash == 0 {
-                                    continue;
-                                }
-                                // SAFETY: `self.engine.ctx` is owned by this worker thread.
-                                let status = unsafe { purge_scope(self.engine.ctx, scope_hash) };
-                                if status != 0 && status_is_fatal(status) {
-                                    self.broken.store(true, Ordering::Release);
-                                    break;
-                                }
+                            if purge_error.is_none() {
+                                purge_error = Some(err);
                             }
+                            fail_closed = true;
                         }
                         let cancels = std::mem::take(&mut self.orphan_cancels);
-                        if !cancels.is_empty() {
-                            self.send_cancel_only(&cancels);
+                        if !cancels.is_empty()
+                            && let Err(err) = self.send_cancel_only(&cancels)
+                        {
+                            self.orphan_cancels.extend(cancels);
+                            if purge_error.is_none() {
+                                purge_error = Some(err);
+                            }
+                            fail_closed = true;
                         }
-                        let _ = ack.send(removed);
+                        removed += self.drain_queued_user(user_id, &mut scopes);
+                        if let Some(speculator) = &self.speculator
+                            && let Ok(mut guard) = speculator.lock()
+                        {
+                            guard.purge_user(user_id);
+                        }
+                        let cancel_ok = purge_error.is_none();
+                        let has_scopes = scopes.iter().any(|&scope_hash| scope_hash != 0);
+                        if was_broken {
+                            if purge_error.is_none() {
+                                purge_error = Some(BackendError::Unavailable);
+                            }
+                            fail_closed = true;
+                        } else if cancel_ok && has_scopes {
+                            if let Some(purge_scope) = self.purge_scope {
+                                let mut failed_status = None;
+                                for scope_hash in &scopes {
+                                    if *scope_hash == 0 {
+                                        continue;
+                                    }
+                                    // SAFETY: `self.engine.ctx` is owned by this worker thread.
+                                    let status =
+                                        unsafe { purge_scope(self.engine.ctx, *scope_hash) };
+                                    if status != 0 {
+                                        if failed_status.is_none() {
+                                            failed_status = Some(status);
+                                        }
+                                        fail_closed = true;
+                                    }
+                                }
+                                if let Some(status) = failed_status {
+                                    purge_error = Some(BackendError::Rejected(format!(
+                                        "hm_engine_revoke_scope failed with status {status}"
+                                    )));
+                                }
+                            } else if strict {
+                                purge_error = Some(BackendError::Rejected(
+                                    "hm_engine_revoke_scope unavailable for live user scope"
+                                        .to_owned(),
+                                ));
+                                fail_closed = true;
+                            }
+                        } else if !cancel_ok {
+                            fail_closed = true;
+                        }
+                        let late = self.drain_queued_user(user_id, &mut scopes);
+                        if late > 0 {
+                            fail_closed = true;
+                            if purge_error.is_none() {
+                                purge_error = Some(BackendError::Unavailable);
+                            }
+                        }
+                        if (fail_closed || purge_error.is_some())
+                            && scopes.iter().any(|&scope_hash| scope_hash != 0)
+                        {
+                            self.user_scopes.insert(user_id, scopes);
+                        }
+                        if fail_closed {
+                            self.broken.store(true, Ordering::Release);
+                        }
+                        let ok = purge_error.is_none();
+                        self.queue.finish_purge(user_id, token, ok);
+                        let _ = ack.send(match purge_error {
+                            Some(err) => Err((removed, err)),
+                            None => Ok(removed),
+                        });
                     }
                 }
             }
             if !self.orphan_cancels.is_empty() {
                 let cancels = std::mem::take(&mut self.orphan_cancels);
-                self.send_cancel_only(&cancels);
+                if self.send_cancel_only(&cancels).is_err() {
+                    self.orphan_cancels.extend(cancels);
+                    self.broken.store(true, Ordering::Release);
+                }
             }
             self.expire_parked();
             if self.queue.is_closed() {
+                panic_guard.armed = false;
                 self.fail_everything(&mut active, &mut pending_cancels, BackendError::Unavailable);
                 for job in self.queue.take_all() {
                     Self::complete(job, Err(BackendError::Unavailable));
@@ -3636,7 +4168,9 @@ impl EngineWorker {
             }
             if active.is_empty() {
                 if !pending_cancels.is_empty() {
-                    self.execute_cancels(&mut pending_cancels);
+                    if self.execute_cancels(&mut pending_cancels).is_some() {
+                        self.broken.store(true, Ordering::Release);
+                    }
                     continue;
                 }
                 let timeout = if self.parked.is_empty() {
@@ -3672,6 +4206,61 @@ impl EngineWorker {
     }
 }
 
+impl FfiBackend {
+    fn purge_sessions_ack(
+        &self,
+        user_id: u32,
+        canonical_scope: u64,
+        strict: bool,
+        token: u64,
+    ) -> Result<usize, (usize, BackendError)> {
+        let started = match self.worker.lock() {
+            Ok(guard) => guard.is_some(),
+            Err(_) => {
+                self.broken.store(true, Ordering::Release);
+                return Err((
+                    0,
+                    BackendError::Rejected("engine worker lock poisoned".to_owned()),
+                ));
+            }
+        };
+        if !started {
+            if canonical_scope == 0 {
+                return Ok(0);
+            }
+            if let Err(err) = self.start_worker() {
+                self.broken.store(true, Ordering::Release);
+                return Err((0, err));
+            }
+        }
+        let (ack, rx) = std::sync::mpsc::channel();
+        if self
+            .queue
+            .push_control(QueueControl::PurgeUser {
+                user_id,
+                canonical_scope,
+                strict,
+                token,
+                ack,
+            })
+            .is_err()
+        {
+            self.broken.store(true, Ordering::Release);
+            return Err((0, BackendError::Unavailable));
+        }
+        // Wait up to 30 s for one in-flight long prefill step to drain and
+        // confirm rank-0 scope purge; if the worker never acknowledges, fail
+        // closed so subsequent requests cannot reuse unpurged cached state.
+        match rx.recv_timeout(self.purge_timeout) {
+            Ok(result) => result,
+            Err(_) => {
+                self.broken.store(true, Ordering::Release);
+                Err((0, BackendError::Unavailable))
+            }
+        }
+    }
+}
+
 impl Backend for FfiBackend {
     fn is_available(&self) -> bool {
         if self.broken.load(Ordering::Acquire) {
@@ -3687,6 +4276,14 @@ impl Backend for FfiBackend {
             }
         }
         true
+    }
+
+    fn begin_shutdown(&self) {
+        self.queue.shutdown();
+    }
+
+    fn drop_signal(&self) -> Option<Arc<(Mutex<bool>, Condvar)>> {
+        Some(Arc::clone(&self.shutdown_done))
     }
 
     fn supports_prefix_cache(&self) -> bool {
@@ -3716,34 +4313,32 @@ impl Backend for FfiBackend {
         Some(self.fabric_gate.clone())
     }
 
+    fn completion_broken(&self) -> Option<Arc<AtomicBool>> {
+        Some(self.broken.clone())
+    }
+
     fn purge_sessions(&self, user_id: u32) -> usize {
-        let started = self
-            .worker
-            .lock()
-            .map(|guard| guard.is_some())
-            .unwrap_or(false);
-        if !started {
-            return 0;
+        match self.purge_sessions_ack(user_id, 0, false, 0) {
+            Ok(removed) | Err((removed, _)) => removed,
         }
-        let (ack, rx) = std::sync::mpsc::channel();
-        if self
-            .queue
-            .push_control(QueueControl::PurgeUser { user_id, ack })
-            .is_err()
-        {
-            self.broken.store(true, Ordering::Release);
-            return 0;
-        }
-        // Wait up to 30 s for one in-flight long prefill step to drain and
-        // confirm rank-0 scope purge; if the worker never acknowledges, fail
-        // closed so subsequent requests cannot reuse unpurged cached state.
-        match rx.recv_timeout(Duration::from_secs(30)) {
-            Ok(removed) => removed,
-            Err(_) => {
-                self.broken.store(true, Ordering::Release);
-                0
-            }
-        }
+    }
+
+    fn try_purge_sessions(
+        &self,
+        user_id: u32,
+        canonical_scope: u64,
+    ) -> Result<usize, BackendError> {
+        self.try_purge_sessions_for(user_id, canonical_scope, 0)
+    }
+
+    fn try_purge_sessions_for(
+        &self,
+        user_id: u32,
+        canonical_scope: u64,
+        token: u64,
+    ) -> Result<usize, BackendError> {
+        self.purge_sessions_ack(user_id, canonical_scope, true, token)
+            .map_err(|(_, err)| err)
     }
 
     fn submit_batch(
@@ -3806,6 +4401,14 @@ impl Backend for UnavailableBackend {
 
     fn is_available(&self) -> bool {
         false
+    }
+
+    fn try_purge_sessions(
+        &self,
+        _user_id: u32,
+        _canonical_scope: u64,
+    ) -> Result<usize, BackendError> {
+        Err(BackendError::Unavailable)
     }
 }
 
@@ -3983,6 +4586,10 @@ pub struct LiveRuntimeBackend {
     _lib: DlLibrary,
 }
 
+fn load_revoke_scope_symbol(lib: &DlLibrary) -> Result<HmRevokeScopeFn, String> {
+    lib.required_symbol(HM_REVOKE_SCOPE_SYMBOL)
+}
+
 impl LiveRuntimeBackend {
     pub fn open(config: &LiveRuntimeConfig) -> Result<Self, String> {
         let lib = DlLibrary::open(&config.lib_path)?;
@@ -4004,7 +4611,7 @@ impl LiveRuntimeBackend {
             lib.optional_symbol(c"hm_engine_attach_prefix_ex")?;
         let set_seq_images_scoped: Option<HmSetSeqImagesScopedFn> =
             lib.optional_symbol(c"hm_engine_set_seq_images_scoped")?;
-        let purge_scope: Option<HmPurgeScopeFn> = lib.optional_symbol(c"hm_engine_purge_scope")?;
+        let revoke_scope = load_revoke_scope_symbol(&lib)?;
         let engine_health: Option<HmEngineHealthFn> = lib.optional_symbol(c"hm_engine_health")?;
         let prefix_cache_enabled = ext.attach_prefix.is_some() || attach_prefix_ex.is_some();
         let token_id_mode = ext.set_text_mode.is_some();
@@ -4169,9 +4776,7 @@ impl LiveRuntimeBackend {
         if let Some(set_seq_images_scoped) = set_seq_images_scoped {
             inner = inner.with_set_seq_images_scoped(set_seq_images_scoped);
         }
-        if let Some(purge_scope) = purge_scope {
-            inner = inner.with_purge_scope(purge_scope);
-        }
+        inner = inner.with_revoke_scope(revoke_scope);
         if let Some(engine_health) = engine_health {
             inner = inner.with_engine_health(engine_health);
         }
@@ -4182,6 +4787,14 @@ impl LiveRuntimeBackend {
 impl Backend for LiveRuntimeBackend {
     fn is_available(&self) -> bool {
         self.inner.is_available()
+    }
+
+    fn begin_shutdown(&self) {
+        self.inner.begin_shutdown();
+    }
+
+    fn drop_signal(&self) -> Option<Arc<(Mutex<bool>, Condvar)>> {
+        self.inner.drop_signal()
     }
 
     fn supports_prefix_cache(&self) -> bool {
@@ -4208,8 +4821,30 @@ impl Backend for LiveRuntimeBackend {
         self.inner.fabric_gate()
     }
 
+    fn completion_broken(&self) -> Option<Arc<AtomicBool>> {
+        self.inner.completion_broken()
+    }
+
     fn purge_sessions(&self, user_id: u32) -> usize {
         self.inner.purge_sessions(user_id)
+    }
+
+    fn try_purge_sessions(
+        &self,
+        user_id: u32,
+        canonical_scope: u64,
+    ) -> Result<usize, BackendError> {
+        self.inner.try_purge_sessions(user_id, canonical_scope)
+    }
+
+    fn try_purge_sessions_for(
+        &self,
+        user_id: u32,
+        canonical_scope: u64,
+        token: u64,
+    ) -> Result<usize, BackendError> {
+        self.inner
+            .try_purge_sessions_for(user_id, canonical_scope, token)
     }
 
     fn submit_batch(
@@ -5148,8 +5783,7 @@ mod tests {
             user_data: *mut c_void,
         ) -> c_int {
             let batch = unsafe { &*batch };
-            for idx in 0..batch.n_slots as usize {
-                let slot = &batch.slots[idx];
+            for (idx, slot) in batch.slots[..batch.n_slots as usize].iter().enumerate() {
                 if slot.kind == HM_STEP_KIND_CANCEL {
                     continue;
                 }
@@ -5218,7 +5852,10 @@ mod tests {
             .with_set_seq_images_scoped(mock_set_images_scoped)
             .with_purge_scope(mock_purge_scope);
 
-        let ticket = DispatchTicket { _private: () };
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
         let image = ImageRecord {
             digest: [9u8; 32],
             media_type: "image/png".to_owned(),
@@ -5289,7 +5926,10 @@ mod tests {
 
         let backend = unsafe { FfiBackend::new(std::ptr::null_mut(), mock_hip_fail) };
         assert!(backend.is_available());
-        let ticket = DispatchTicket { _private: () };
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
         let req = BatchRequest {
             user_id: 1,
             scope_hash: 1,
@@ -5404,6 +6044,2165 @@ mod tests {
             r_last,
             "consumer drain lag or Armor latency must not shift ring last_emit_at"
         );
+    }
+
+    #[test]
+    fn purge_sessions_distinguishes_ack_from_scope_error_and_fires_cancels() {
+        struct PurgeState {
+            purge_status: c_int,
+            cancel_status: c_int,
+            purging: bool,
+            purged_scopes: Vec<u64>,
+            cancels: Vec<u32>,
+            cancels_after_purge: Vec<u32>,
+        }
+
+        unsafe extern "C" fn mock_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut PurgeState) };
+            let batch = unsafe { &*batch };
+            for (idx, slot) in batch.slots[..batch.n_slots as usize].iter().enumerate() {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    state.cancels.push(slot.seq_id);
+                    if state.purging {
+                        state.cancels_after_purge.push(slot.seq_id);
+                    }
+                    if state.cancel_status != 0 {
+                        return state.cancel_status;
+                    }
+                    continue;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 7,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: idx as u32,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+
+        unsafe extern "C" fn mock_purge_scope(ctx: *mut c_void, scope_hash: u64) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut PurgeState) };
+            state.purging = true;
+            state.purged_scopes.push(scope_hash);
+            state.purge_status
+        }
+
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+
+        let make_request = |user_id: u32, scope_hash: u64, park: bool| BatchRequest {
+            user_id,
+            scope_hash,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![10, 20, 30],
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: park.then(|| SessionRequest {
+                key: SessionKey::new(user_id, 1, [0; 32], [3; 16]),
+                park_on_finish: true,
+            }),
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
+
+        let mut ok_state = Box::new(PurgeState {
+            purge_status: 0,
+            cancel_status: 0,
+            purging: false,
+            purged_scopes: Vec::new(),
+            cancels: Vec::new(),
+            cancels_after_purge: Vec::new(),
+        });
+        let ok_ctx = (&mut *ok_state as *mut PurgeState).cast::<c_void>();
+        let ok_backend =
+            unsafe { FfiBackend::new(ok_ctx, mock_step) }.with_purge_scope(mock_purge_scope);
+        ok_backend
+            .submit_batch(&ticket, &make_request(11, 0xAAAA, false), &NoopSink)
+            .expect("prefill");
+        assert_eq!(ok_backend.try_purge_sessions(11, 0xAAAA).expect("ack"), 0);
+        assert!(ok_backend.is_available());
+        drop(ok_backend);
+        assert_eq!(ok_state.purged_scopes, vec![0xAAAA]);
+        assert_eq!(
+            ok_state.cancels,
+            vec![1],
+            "nonparked success requires exactly one completion cleanup cancel"
+        );
+        assert!(
+            ok_state.cancels_after_purge.is_empty(),
+            "successful purge now adds zero cancels"
+        );
+
+        let mut err_state = Box::new(PurgeState {
+            // kernels/include/halomesh_engine.h: HM_ENGINE_E_LOAD = 5;
+            // engine.cpp purge_rank returns it when scrub/prefix/snapshot fails.
+            purge_status: 5,
+            cancel_status: 0,
+            purging: false,
+            purged_scopes: Vec::new(),
+            cancels: Vec::new(),
+            cancels_after_purge: Vec::new(),
+        });
+        let err_ctx = (&mut *err_state as *mut PurgeState).cast::<c_void>();
+        let err_backend =
+            unsafe { FfiBackend::new(err_ctx, mock_step) }.with_purge_scope(mock_purge_scope);
+        err_backend
+            .submit_batch(&ticket, &make_request(22, 0xBBBB, true), &NoopSink)
+            .expect("parked prefill");
+        let err = err_backend
+            .try_purge_sessions(22, 0xBBBB)
+            .expect_err("scope failure must not ack success");
+        assert!(matches!(err, BackendError::Rejected(_)));
+        assert!(
+            !err_backend.is_available(),
+            "failed scope purge must mark the backend unavailable"
+        );
+        assert_eq!(
+            err_backend.purge_sessions(22),
+            0,
+            "legacy count remains zero on failure; checked API carries the error"
+        );
+        drop(err_backend);
+        assert_eq!(err_state.purged_scopes, vec![0xBBBB]);
+        assert_eq!(
+            err_state.cancels,
+            vec![1],
+            "parked failure emits one purge-cleanup cancel"
+        );
+        assert!(
+            err_state.cancels_after_purge.is_empty(),
+            "parked cancel must complete before native scope purge"
+        );
+
+        let mut cold_state = Box::new(PurgeState {
+            purge_status: 4, // HM_ENGINE_E_RDMA
+            cancel_status: 0,
+            purging: false,
+            purged_scopes: Vec::new(),
+            cancels: Vec::new(),
+            cancels_after_purge: Vec::new(),
+        });
+        let cold_ctx = (&mut *cold_state as *mut PurgeState).cast::<c_void>();
+        let cold_backend =
+            unsafe { FfiBackend::new(cold_ctx, mock_step) }.with_purge_scope(mock_purge_scope);
+        let cold_err = cold_backend
+            .try_purge_sessions(55, 0xEEEE)
+            .expect_err("cold worker purge failure must not ack Ok(0)");
+        assert!(matches!(cold_err, BackendError::Rejected(_)));
+        assert!(!cold_backend.is_available());
+        drop(cold_backend);
+        assert_eq!(
+            cold_state.purged_scopes,
+            vec![0xEEEE],
+            "cold revoke must start worker and purge canonical scope"
+        );
+
+        let mut cancel_state = Box::new(PurgeState {
+            purge_status: 0,
+            cancel_status: 5, // non-fatal step status still fails the purge ack
+            purging: false,
+            purged_scopes: Vec::new(),
+            cancels: Vec::new(),
+            cancels_after_purge: Vec::new(),
+        });
+        let cancel_ctx = (&mut *cancel_state as *mut PurgeState).cast::<c_void>();
+        let cancel_backend =
+            unsafe { FfiBackend::new(cancel_ctx, mock_step) }.with_purge_scope(mock_purge_scope);
+        cancel_backend
+            .submit_batch(&ticket, &make_request(33, 0xDDDD, true), &NoopSink)
+            .expect("parked prefill");
+        let cancel_err = cancel_backend
+            .try_purge_sessions(33, 0)
+            .expect_err("parked-cancel failure must fail the purge ack");
+        assert!(
+            matches!(&cancel_err, BackendError::Rejected(msg) if msg.contains("cancel step failed")),
+            "unexpected cancel error: {cancel_err:?}"
+        );
+        assert!(
+            !cancel_backend.is_available(),
+            "parked-cancel failure must fail closed"
+        );
+        drop(cancel_backend);
+        assert!(
+            cancel_state.purged_scopes.is_empty(),
+            "native purge must wait for successful cancel step"
+        );
+        assert_eq!(cancel_state.cancels, vec![1]);
+    }
+
+    #[test]
+    fn purge_sessions_missing_callback_zero_scope_and_legacy_stub() {
+        struct StubState {
+            cancels: Vec<u32>,
+        }
+
+        unsafe extern "C" fn mock_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut StubState) };
+            let batch = unsafe { &*batch };
+            for (idx, slot) in batch.slots[..batch.n_slots as usize].iter().enumerate() {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    state.cancels.push(slot.seq_id);
+                    continue;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 7,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: idx as u32,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+
+        let make_request = |user_id: u32, scope_hash: u64| BatchRequest {
+            user_id,
+            scope_hash,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![10, 20, 30],
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
+        let mut state = Box::new(StubState {
+            cancels: Vec::new(),
+        });
+        let ctx = (&mut *state as *mut StubState).cast::<c_void>();
+        // Live worker but no purge callback configured.
+        let backend = unsafe { FfiBackend::new(ctx, mock_step) };
+
+        // 1. Live request with a non-zero scope: missing callback is a negative ack.
+        backend
+            .submit_batch(&ticket, &make_request(44, 0xCCCC), &NoopSink)
+            .expect("prefill");
+        let err = backend
+            .try_purge_sessions(44, 0)
+            .expect_err("live scope without purge callback must not ack success");
+        assert!(
+            matches!(&err, BackendError::Rejected(msg) if msg.contains("hm_engine_revoke_scope")),
+            "unexpected missing-callback error: {err:?}"
+        );
+        assert!(
+            backend.try_purge_sessions(44, 0).is_err(),
+            "retained user scope must still fail a canonical-0 retry"
+        );
+        assert!(
+            !backend.is_available(),
+            "missing purge callback must fail closed"
+        );
+        assert_eq!(
+            backend.purge_sessions(44),
+            0,
+            "legacy count still surfaces checked error via 0 removed"
+        );
+
+        // 2. Separate healthy worker with no registered scope: nothing to purge.
+        let mut zero_state = Box::new(StubState {
+            cancels: Vec::new(),
+        });
+        let zero_ctx = (&mut *zero_state as *mut StubState).cast::<c_void>();
+        let zero_backend = unsafe { FfiBackend::new(zero_ctx, mock_step) };
+        zero_backend
+            .submit_batch(&ticket, &make_request(33, 0), &NoopSink)
+            .expect("scope-zero prefill");
+        assert_eq!(zero_backend.try_purge_sessions(33, 0), Ok(0));
+        drop(zero_backend);
+        drop(backend);
+        assert!(!state.cancels.is_empty());
+        assert!(!zero_state.cancels.is_empty());
+
+        // 3. Cold legacy Ffi canonical-0: no worker spawn, Ok(0).
+        let fresh = unsafe { FfiBackend::new(std::ptr::null_mut(), mock_step) };
+        assert_eq!(fresh.try_purge_sessions(7, 0), Ok(0));
+        assert_eq!(fresh.purge_sessions(7), 0);
+        assert!(
+            fresh.worker.lock().expect("worker").is_none(),
+            "cold canonical-0 legacy purge must not spawn worker"
+        );
+
+        // 4. Legacy Backend implementation using only purge_sessions count:
+        // default checked method wraps the old count unchanged.
+        struct LegacyNonLiveStub;
+        impl Backend for LegacyNonLiveStub {
+            fn submit_batch(
+                &self,
+                _ticket: &DispatchTicket,
+                _request: &BatchRequest,
+                _sink: &dyn TokenSink,
+            ) -> Result<BatchResult, BackendError> {
+                Err(BackendError::Unavailable)
+            }
+
+            fn purge_sessions(&self, _user_id: u32) -> usize {
+                3
+            }
+        }
+        assert_eq!(LegacyNonLiveStub.try_purge_sessions(9, 0x9999), Ok(3));
+        assert_eq!(
+            UnavailableBackend.try_purge_sessions(9, 0x9999),
+            Err(BackendError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn purge_cancels_active_and_queued_before_native_scope() {
+        struct Gate {
+            entered: Mutex<bool>,
+            entered_cv: Condvar,
+            release: Mutex<bool>,
+            release_cv: Condvar,
+        }
+        struct State {
+            gate: Arc<Gate>,
+            events: Vec<String>,
+            waited: bool,
+        }
+        unsafe extern "C" fn mock_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut State) };
+            let batch = unsafe { &*batch };
+            let mut noncancel = false;
+            for slot in &batch.slots[..batch.n_slots as usize] {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    state.events.push(format!("cancel:{}", slot.seq_id));
+                } else {
+                    noncancel = true;
+                    state.events.push(format!("step:{}", slot.seq_id));
+                }
+            }
+            if noncancel && !state.waited {
+                state.waited = true;
+                *state.gate.entered.lock().expect("entered") = true;
+                state.gate.entered_cv.notify_all();
+                let mut release = state.gate.release.lock().expect("release");
+                while !*release {
+                    release = state.gate.release_cv.wait(release).expect("wait");
+                }
+            }
+            for (idx, slot) in batch.slots[..batch.n_slots as usize].iter().enumerate() {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    continue;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 7,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: idx as u32,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+        unsafe extern "C" fn mock_purge_scope(ctx: *mut c_void, scope_hash: u64) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut State) };
+            state.events.push(format!("purge:{scope_hash:x}"));
+            0
+        }
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        let make_request = |user_id: u32, scope_hash: u64| BatchRequest {
+            user_id,
+            scope_hash,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![10, 20, 30],
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        let gate = Arc::new(Gate {
+            entered: Mutex::new(false),
+            entered_cv: Condvar::new(),
+            release: Mutex::new(false),
+            release_cv: Condvar::new(),
+        });
+        let mut state = Box::new(State {
+            gate: gate.clone(),
+            events: Vec::new(),
+            waited: false,
+        });
+        let ctx = (&mut *state as *mut State).cast::<c_void>();
+        let backend =
+            Arc::new(unsafe { FfiBackend::new(ctx, mock_step) }.with_purge_scope(mock_purge_scope));
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        backend
+            .clone()
+            .submit_async(
+                ticket.clone(),
+                Arc::new(make_request(70, 0x1111)),
+                Arc::new(NoopSink),
+                None,
+                Box::new(move |out| {
+                    let _ = tx1.send(out.result);
+                }),
+            )
+            .expect("job1");
+        {
+            let mut entered = gate.entered.lock().expect("entered");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !*entered {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "first step must start");
+                let (guard, timeout) = gate
+                    .entered_cv
+                    .wait_timeout(entered, rem)
+                    .expect("entered wait");
+                entered = guard;
+                assert!(
+                    !timeout.timed_out() || *entered,
+                    "first step must start before timeout"
+                );
+            }
+        }
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        backend
+            .clone()
+            .submit_async(
+                ticket,
+                Arc::new(make_request(70, 0x2222)),
+                Arc::new(NoopSink),
+                None,
+                Box::new(move |out| {
+                    let _ = tx2.send(out.result);
+                }),
+            )
+            .expect("queued job2");
+        let purge_backend = backend.clone();
+        let purge_thread = std::thread::spawn(move || purge_backend.try_purge_sessions(70, 0x3333));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !backend.queue.is_blocked(70) {
+            assert!(
+                Instant::now() < deadline,
+                "purge control must be enqueued while step blocks"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        *gate.release.lock().expect("release") = true;
+        gate.release_cv.notify_all();
+        let purge_result = purge_thread.join().expect("purge join");
+        assert_eq!(purge_result, Ok(2), "active + queued both removed");
+        assert!(matches!(
+            rx1.recv_timeout(Duration::from_secs(5))
+                .expect("job1 result"),
+            Err(BackendError::Cancelled)
+        ));
+        assert!(matches!(
+            rx2.recv_timeout(Duration::from_secs(5))
+                .expect("job2 result"),
+            Err(BackendError::Cancelled)
+        ));
+        drop(backend);
+        assert_eq!(state.events[0], "step:1");
+        assert!(!state.events.iter().any(|e| e == "step:2"));
+        let cancel_idx = state
+            .events
+            .iter()
+            .position(|e| e == "cancel:1")
+            .expect("active seq cancel step");
+        let purge_idx = state
+            .events
+            .iter()
+            .position(|e| e.starts_with("purge:"))
+            .expect("native purge");
+        assert!(cancel_idx < purge_idx, "cancel must precede native purge");
+        let purged: HashSet<u64> = state
+            .events
+            .iter()
+            .filter_map(|e| e.strip_prefix("purge:"))
+            .filter_map(|hex| u64::from_str_radix(hex, 16).ok())
+            .collect();
+        assert_eq!(purged, HashSet::from([0x1111, 0x2222, 0x3333]));
+    }
+
+    #[test]
+    fn purge_covers_all_scopes_without_64_cap() {
+        struct ScopesState {
+            purged: Vec<u64>,
+        }
+        unsafe extern "C" fn mock_step(
+            _ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let batch = unsafe { &*batch };
+            for (idx, slot) in batch.slots[..batch.n_slots as usize].iter().enumerate() {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    continue;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 7,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: idx as u32,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+        unsafe extern "C" fn mock_purge(ctx: *mut c_void, scope_hash: u64) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut ScopesState) };
+            state.purged.push(scope_hash);
+            0
+        }
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        let make_request = |scope_hash: u64| BatchRequest {
+            user_id: 71,
+            scope_hash,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![10, 20, 30],
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        let mut state = Box::new(ScopesState { purged: Vec::new() });
+        let ctx = (&mut *state as *mut ScopesState).cast::<c_void>();
+        let backend = unsafe { FfiBackend::new(ctx, mock_step) }.with_purge_scope(mock_purge);
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
+        for scope in 1u64..=65 {
+            backend
+                .submit_batch(&ticket, &make_request(scope), &NoopSink)
+                .expect("prefill");
+        }
+        assert_eq!(backend.try_purge_sessions(71, 0xF00D).expect("purge"), 0);
+        drop(backend);
+        let mut got = state.purged.clone();
+        got.sort_unstable();
+        let mut want: Vec<u64> = (1..=65).collect();
+        want.push(0xF00D);
+        want.sort_unstable();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn purge_timeout_and_nonzero_status_sweep_fail_closed() {
+        struct SweepState {
+            status: c_int,
+            delay_ms: u64,
+            purged: Vec<u64>,
+        }
+        unsafe extern "C" fn mock_step(
+            _ctx: *mut c_void,
+            _batch: *const HmStepBatch,
+            _cb: HmTokenCb,
+            _user_data: *mut c_void,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn mock_purge(ctx: *mut c_void, scope_hash: u64) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut SweepState) };
+            state.purged.push(scope_hash);
+            let delay = state.delay_ms;
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            state.status
+        }
+        let mut timeout_state = Box::new(SweepState {
+            status: 0,
+            delay_ms: 80,
+            purged: Vec::new(),
+        });
+        let timeout_ctx = (&mut *timeout_state as *mut SweepState).cast::<c_void>();
+        let timeout_backend = unsafe { FfiBackend::new(timeout_ctx, mock_step) }
+            .with_purge_scope(mock_purge)
+            .with_purge_timeout(Duration::from_millis(20));
+        assert_eq!(
+            timeout_backend.try_purge_sessions(77, 0xABCD),
+            Err(BackendError::Unavailable)
+        );
+        assert!(!timeout_backend.is_available());
+        drop(timeout_backend);
+        assert_eq!(timeout_state.purged, vec![0xABCD]);
+
+        let statuses: [c_int; 7] = [1, 2, 4, 5, 9, 10, -4];
+        for status in statuses {
+            let mut state = Box::new(SweepState {
+                status,
+                delay_ms: 0,
+                purged: Vec::new(),
+            });
+            let ctx = (&mut *state as *mut SweepState).cast::<c_void>();
+            let backend = unsafe { FfiBackend::new(ctx, mock_step) }.with_purge_scope(mock_purge);
+            let result = backend.try_purge_sessions(78, 0x1234);
+            assert!(result.is_err(), "status {status} must not ack Ok");
+            assert!(!backend.is_available(), "status {status} must fail closed");
+            drop(backend);
+            assert_eq!(state.purged, vec![0x1234]);
+        }
+    }
+    #[test]
+    fn queue_block_counts_overlap_and_retry_unblocks() {
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        let make_job = |user_id: u32, scope_hash: u64| Job {
+            request: Arc::new(BatchRequest {
+                user_id,
+                scope_hash,
+                model: "test".to_owned(),
+                model_id: 1,
+                tokenizer_hash: [0u8; 32],
+                input_tokens: vec![1, 2, 3],
+                max_tokens: 4,
+                sampling: SamplingParams::default(),
+                armor_enabled: false,
+                prefix: None,
+                seed: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                prefill_chunk: 64,
+                images: Vec::new(),
+                session: None,
+                template: None,
+                prefix_boundaries: Vec::new(),
+                system_tools_page: None,
+            }),
+            sink: Arc::new(NoopSink),
+            lease: None,
+            prefix_tokens: 0,
+            total: 3,
+            gate: None,
+            completion: None,
+        };
+        let q = JobQueue::new();
+        let (tx1, _rx1) = std::sync::mpsc::channel();
+        let (tx2, _rx2) = std::sync::mpsc::channel();
+        let ctrl = |tx, token| QueueControl::PurgeUser {
+            user_id: 70,
+            canonical_scope: 1,
+            strict: true,
+            token,
+            ack: tx,
+        };
+        assert!(q.push_control(ctrl(tx1, 1)).is_ok(), "ctrl1");
+        assert!(q.push_control(ctrl(tx2, 2)).is_ok(), "ctrl2");
+        assert!(q.is_blocked(70));
+        assert!(q.push(make_job(70, 1)).is_err());
+        q.finish_purge(70, 1, true);
+        assert!(
+            q.is_blocked(70),
+            "overlap count keeps block after first ack"
+        );
+        assert!(q.push(make_job(70, 1)).is_err());
+        q.finish_purge(70, 2, true);
+        assert!(!q.is_blocked(70));
+        assert!(q.push(make_job(70, 1)).is_ok(), "both purges done");
+        {
+            let st = q.lock();
+            assert!(!st.ok_gen.contains_key(&70) && !st.fail_gen.contains_key(&70));
+            assert!(!st.next_gen.contains_key(&70));
+        }
+
+        let (tx3, _rx3) = std::sync::mpsc::channel();
+        assert!(q.push_control(ctrl(tx3, 3)).is_ok(), "ctrl3");
+        q.finish_purge(70, 3, false);
+        assert!(q.is_blocked(70), "failure keeps permanent fence");
+        assert!(q.push(make_job(70, 1)).is_err());
+        let (tx4, _rx4) = std::sync::mpsc::channel();
+        assert!(q.push_control(ctrl(tx4, 4)).is_ok(), "ctrl4");
+        q.finish_purge(70, 4, true);
+        assert!(!q.is_blocked(70), "successful retry clears permanent fence");
+        assert!(q.push(make_job(70, 1)).is_ok(), "retry recovered");
+    }
+
+    #[test]
+    fn queue_token_priority_out_of_order_and_prune() {
+        let make_control = |token: u64| {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            QueueControl::PurgeUser {
+                user_id: 71,
+                canonical_scope: 1,
+                strict: true,
+                token,
+                ack: tx,
+            }
+        };
+        let q = JobQueue::new();
+        // Old failure arrives after new success: token priority must stay open.
+        assert!(q.push_control(make_control(1)).is_ok());
+        assert!(q.push_control(make_control(2)).is_ok());
+        q.finish_purge(71, 2, true);
+        assert!(q.is_blocked(71), "active count still fences");
+        q.finish_purge(71, 1, false);
+        assert!(
+            !q.is_blocked(71),
+            "stale old failure cannot re-block newer success"
+        );
+        {
+            let st = q.lock();
+            assert!(!st.blocked_users.contains_key(&71));
+            assert!(!st.next_gen.contains_key(&71));
+            assert!(!st.ok_gen.contains_key(&71));
+            assert!(!st.fail_gen.contains_key(&71));
+        }
+        // Newer failure wins over older success; superseding retry prunes.
+        assert!(q.push_control(make_control(3)).is_ok());
+        assert!(q.push_control(make_control(4)).is_ok());
+        q.finish_purge(71, 3, true);
+        q.finish_purge(71, 4, false);
+        assert!(q.is_blocked(71));
+        assert_eq!(q.lock().fail_gen.get(&71).copied(), Some(4));
+        assert!(q.push_control(make_control(5)).is_ok());
+        q.finish_purge(71, 5, true);
+        assert!(!q.is_blocked(71));
+        assert!(!q.lock().fail_gen.contains_key(&71));
+        // Legacy token=0 gets monotonic queue tokens; drain cleans count/maps.
+        let q2 = JobQueue::new();
+        assert!(q2.push_control(make_control(0)).is_ok());
+        let _ = q2.take_all();
+        assert!(q2.is_blocked(71), "aborted purge fails closed");
+        let q3 = JobQueue::new();
+        assert!(q3.push_control(make_control(0)).is_ok());
+        let _ = q3.close_and_drain();
+        {
+            let st = q3.lock();
+            assert!(st.closed);
+            assert!(
+                st.blocked_users.is_empty()
+                    && st.next_gen.is_empty()
+                    && st.ok_gen.is_empty()
+                    && st.fail_gen.is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn queue_gate_rechecks_revoked_key() {
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "hm-ffi-gate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let keys = Arc::new(
+            KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"),
+        );
+        let key = keys.add_key(Some(86), false, false).expect("key");
+        let auth = keys.verify(&key.raw_key).expect("auth");
+        let gate = DispatchGate {
+            keys: keys.clone(),
+            auth,
+        };
+        let make_job = |gate: DispatchGate| Job {
+            request: Arc::new(BatchRequest {
+                user_id: 86,
+                scope_hash: 11,
+                model: "test".to_owned(),
+                model_id: 1,
+                tokenizer_hash: [0u8; 32],
+                input_tokens: vec![1, 2, 3],
+                max_tokens: 4,
+                sampling: SamplingParams::default(),
+                armor_enabled: false,
+                prefix: None,
+                seed: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                prefill_chunk: 64,
+                images: Vec::new(),
+                session: None,
+                template: None,
+                prefix_boundaries: Vec::new(),
+                system_tools_page: None,
+            }),
+            sink: Arc::new(NoopSink),
+            lease: None,
+            prefix_tokens: 0,
+            total: 3,
+            gate: Some(gate),
+            completion: None,
+        };
+        let q = JobQueue::new();
+        let job = make_job(gate.clone());
+        assert!(job.authorized());
+        assert!(q.push(job).is_ok(), "valid key queued");
+        keys.revoke(key.info.id).expect("revoke");
+        let queued = q.pop_matching(|_| true).expect("queued job");
+        assert!(
+            !queued.authorized(),
+            "admit recheck rejects revoked queued job"
+        );
+        let rejected = make_job(gate);
+        assert!(
+            matches!(q.push(rejected), Err((_, BackendError::KeyRevoked))),
+            "post-revoke push rejected under queue lock as revoked"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_cancel_failure_requeues_orphan_before_purge() {
+        struct Gate {
+            entered: Mutex<bool>,
+            entered_cv: Condvar,
+            release: Mutex<bool>,
+            release_cv: Condvar,
+        }
+        struct State {
+            gate: Arc<Gate>,
+            calls: usize,
+            events: Vec<String>,
+            live: HashSet<u32>,
+            purged: Vec<u64>,
+        }
+        unsafe extern "C" fn mock_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut State) };
+            let batch = unsafe { &*batch };
+            let call = state.calls;
+            state.calls += 1;
+            if call == 0 {
+                *state.gate.entered.lock().expect("entered") = true;
+                state.gate.entered_cv.notify_all();
+                let mut release = state.gate.release.lock().expect("release");
+                while !*release {
+                    release = state.gate.release_cv.wait(release).expect("wait");
+                }
+            }
+            if call == 2 {
+                state.events.push("staged_fail".to_owned());
+                return 6; // HM_ENGINE_E_CAPACITY before broadcast/execute
+            }
+            for slot in &batch.slots[..batch.n_slots as usize] {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    state.events.push(format!("cancel:{}", slot.seq_id));
+                    state.live.remove(&slot.seq_id);
+                } else {
+                    state.events.push(format!("step:{}", slot.seq_id));
+                    state.live.insert(slot.seq_id);
+                }
+            }
+            if call == 1 {
+                let slot = &batch.slots[0];
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 7,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: 0,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+        unsafe extern "C" fn mock_purge(ctx: *mut c_void, scope_hash: u64) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut State) };
+            state.purged.push(scope_hash);
+            0
+        }
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        let make_req = |user_id: u32, scope_hash: u64| BatchRequest {
+            user_id,
+            scope_hash,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![10, 20, 30],
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        let gate = Arc::new(Gate {
+            entered: Mutex::new(false),
+            entered_cv: Condvar::new(),
+            release: Mutex::new(false),
+            release_cv: Condvar::new(),
+        });
+        let mut state = Box::new(State {
+            gate: gate.clone(),
+            calls: 0,
+            events: Vec::new(),
+            live: HashSet::new(),
+            purged: Vec::new(),
+        });
+        let ctx = (&mut *state as *mut State).cast::<c_void>();
+        let backend =
+            Arc::new(unsafe { FfiBackend::new(ctx, mock_step) }.with_purge_scope(mock_purge));
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        backend
+            .clone()
+            .submit_async(
+                ticket.clone(),
+                Arc::new(make_req(80, 0xA1)),
+                Arc::new(NoopSink),
+                None,
+                Box::new(move |out| {
+                    let _ = tx1.send(out.result);
+                }),
+            )
+            .expect("job1");
+        {
+            let mut entered = gate.entered.lock().expect("entered");
+            while !*entered {
+                entered = gate.entered_cv.wait(entered).expect("entered wait");
+            }
+        }
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        backend
+            .clone()
+            .submit_async(
+                ticket,
+                Arc::new(make_req(81, 0xB2)),
+                Arc::new(NoopSink),
+                None,
+                Box::new(move |out| {
+                    let _ = tx2.send(out.result);
+                }),
+            )
+            .expect("job2");
+        *gate.release.lock().expect("release") = true;
+        gate.release_cv.notify_all();
+        let _ = rx2
+            .recv_timeout(Duration::from_secs(5))
+            .expect("job2 result");
+        let _ = rx1
+            .recv_timeout(Duration::from_secs(5))
+            .expect("job1 result");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.events.iter().any(|e| e == "cancel:1") {
+            assert!(Instant::now() < deadline, "orphan cancel must run");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let result = backend.try_purge_sessions(80, 0xC3);
+        assert!(result.is_ok(), "purge after requeued cancel: {result:?}");
+        drop(backend);
+        assert!(!state.live.contains(&1), "seq1 cancelled before purge");
+        assert!(state.purged.contains(&0xC3));
+    }
+
+    #[test]
+    fn idle_cancel_nonfatal_marks_broken_without_purge_ffi() {
+        struct State {
+            steps: usize,
+            purges: usize,
+            cancel_status: c_int,
+        }
+        unsafe extern "C" fn mock_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut State) };
+            state.steps += 1;
+            let batch = unsafe { &*batch };
+            for slot in &batch.slots[..batch.n_slots as usize] {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    return state.cancel_status;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 7,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: 0,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+        unsafe extern "C" fn mock_purge(ctx: *mut c_void, _scope_hash: u64) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut State) };
+            state.purges += 1;
+            0
+        }
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        let statuses: [c_int; 7] = [1, 2, 4, 5, 9, 10, -4];
+        for cancel_status in statuses {
+            let mut state = Box::new(State {
+                steps: 0,
+                purges: 0,
+                cancel_status,
+            });
+            let ctx = (&mut *state as *mut State).cast::<c_void>();
+            let backend = unsafe { FfiBackend::new(ctx, mock_step) }.with_purge_scope(mock_purge);
+            let ticket = DispatchTicket {
+                _private: (),
+                gate: None,
+            };
+            let req = BatchRequest {
+                user_id: 82,
+                scope_hash: 0xD4,
+                model: "test".to_owned(),
+                model_id: 1,
+                tokenizer_hash: [0u8; 32],
+                input_tokens: vec![1, 2, 3],
+                max_tokens: 4,
+                sampling: SamplingParams::default(),
+                armor_enabled: false,
+                prefix: None,
+                seed: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                prefill_chunk: 64,
+                images: Vec::new(),
+                session: None,
+                template: None,
+                prefix_boundaries: Vec::new(),
+                system_tools_page: None,
+            };
+            let err = backend
+                .submit_batch(&ticket, &req, &NoopSink)
+                .expect_err("cancel failure must fail completion");
+            assert!(matches!(err, BackendError::Rejected(_)));
+            assert!(
+                !backend.is_available(),
+                "cancel {cancel_status} breaks backend"
+            );
+            assert!(backend.try_purge_sessions(82, 0xD4).is_err());
+            drop(backend);
+            assert_eq!(state.purges, 0, "broken backend must not call purge FFI");
+            assert!(state.steps >= 2, "cancel step attempted then stopped");
+        }
+    }
+
+    #[test]
+    fn broken_engine_purge_cancels_without_ffi_step() {
+        struct Gate {
+            entered: Mutex<bool>,
+            entered_cv: Condvar,
+            release: Mutex<bool>,
+            release_cv: Condvar,
+        }
+        struct State {
+            gate: Arc<Gate>,
+            steps: usize,
+            purges: usize,
+            waited: bool,
+        }
+        unsafe extern "C" fn mock_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            _cb: HmTokenCb,
+            _user_data: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut State) };
+            state.steps += 1;
+            let _ = unsafe { &*batch };
+            if !state.waited {
+                state.waited = true;
+                *state.gate.entered.lock().expect("entered") = true;
+                state.gate.entered_cv.notify_all();
+                let mut release = state.gate.release.lock().expect("release");
+                while !*release {
+                    release = state.gate.release_cv.wait(release).expect("wait");
+                }
+            }
+            0
+        }
+        unsafe extern "C" fn mock_purge(ctx: *mut c_void, _scope_hash: u64) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut State) };
+            state.purges += 1;
+            0
+        }
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        let gate = Arc::new(Gate {
+            entered: Mutex::new(false),
+            entered_cv: Condvar::new(),
+            release: Mutex::new(false),
+            release_cv: Condvar::new(),
+        });
+        let mut state = Box::new(State {
+            gate: gate.clone(),
+            steps: 0,
+            purges: 0,
+            waited: false,
+        });
+        let ctx = (&mut *state as *mut State).cast::<c_void>();
+        let backend =
+            Arc::new(unsafe { FfiBackend::new(ctx, mock_step) }.with_purge_scope(mock_purge));
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
+        let req = BatchRequest {
+            user_id: 83,
+            scope_hash: 0xE5,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![1, 2, 3],
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        backend
+            .clone()
+            .submit_async(
+                ticket,
+                Arc::new(req),
+                Arc::new(NoopSink),
+                None,
+                Box::new(|_| {}),
+            )
+            .expect("job");
+        {
+            let mut entered = gate.entered.lock().expect("entered");
+            while !*entered {
+                entered = gate.entered_cv.wait(entered).expect("entered wait");
+            }
+        }
+        backend.broken.store(true, Ordering::Release);
+        let purge_backend = backend.clone();
+        let purge_thread = std::thread::spawn(move || purge_backend.try_purge_sessions(83, 0xE5));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !backend.queue.is_blocked(83) {
+            assert!(Instant::now() < deadline, "purge control enqueued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        *gate.release.lock().expect("release") = true;
+        gate.release_cv.notify_all();
+        let result = purge_thread.join().expect("purge join");
+        assert!(result.is_err(), "broken engine purge must fail closed");
+        drop(backend);
+        assert_eq!(state.steps, 1, "no cancel/send FFI step on broken state");
+        assert_eq!(state.purges, 0, "no purge FFI on broken state");
+    }
+    #[test]
+    fn missing_mandatory_revoke_scope_export_fails_closed() {
+        let lib = DlLibrary::open("libc.so.6").expect("libc handle");
+        let err = load_revoke_scope_symbol(&lib).expect_err("missing revoke symbol");
+        assert!(
+            err.contains("hm_engine_revoke_scope"),
+            "error must name mandatory admin symbol: {err}"
+        );
+    }
+
+    #[test]
+    fn revoke_scope_binding_uses_new_callback_and_preserves_signed_status() {
+        struct RevokeState {
+            status: c_int,
+            scopes: Vec<u64>,
+        }
+        unsafe extern "C" fn mock_step(
+            _ctx: *mut c_void,
+            _batch: *const HmStepBatch,
+            _cb: HmTokenCb,
+            _user_data: *mut c_void,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn mock_revoke_scope(ctx: *mut c_void, scope_hash: u64) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut RevokeState) };
+            state.scopes.push(scope_hash);
+            state.status
+        }
+        let mut ok_state = Box::new(RevokeState {
+            status: 0,
+            scopes: Vec::new(),
+        });
+        let ok_ctx = (&mut *ok_state as *mut RevokeState).cast::<c_void>();
+        let ok_backend =
+            unsafe { FfiBackend::new(ok_ctx, mock_step) }.with_revoke_scope(mock_revoke_scope);
+        assert_eq!(ok_backend.try_purge_sessions(90, 0xFEED).expect("ack"), 0);
+        assert!(ok_backend.is_available());
+        drop(ok_backend);
+        assert_eq!(ok_state.scopes, vec![0xFEED]);
+
+        let mut err_state = Box::new(RevokeState {
+            status: -4,
+            scopes: Vec::new(),
+        });
+        let err_ctx = (&mut *err_state as *mut RevokeState).cast::<c_void>();
+        let err_backend =
+            unsafe { FfiBackend::new(err_ctx, mock_step) }.with_revoke_scope(mock_revoke_scope);
+        let err = err_backend
+            .try_purge_sessions(91, 0xBEEF)
+            .expect_err("signed error status rejects ack");
+        assert!(
+            matches!(&err, BackendError::Rejected(msg) if msg.contains("hm_engine_revoke_scope failed with status -4")),
+            "unexpected signed status error: {err:?}"
+        );
+        assert!(!err_backend.is_available());
+        drop(err_backend);
+        assert_eq!(err_state.scopes, vec![0xBEEF]);
+    }
+    #[test]
+    fn abandoned_completion_marks_broken_before_waiter_disconnect() {
+        let broken = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<Result<BatchResult, BackendError>>();
+        let completion = GuardedCompletion::new(
+            Box::new(move |out| {
+                let _ = tx.send(out.result);
+            }),
+            broken.clone(),
+        );
+        drop(completion);
+        assert!(
+            broken.load(Ordering::Acquire),
+            "guard must publish broken before closure/sender drop"
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+    #[test]
+    fn worker_panic_marks_broken_before_handoff_32x() {
+        struct PState {
+            calls: usize,
+        }
+        unsafe extern "C" fn mock_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut PState) };
+            state.calls += 1;
+            let batch = unsafe { &*batch };
+            let slot = &batch.slots[0];
+            let ev = HmTokenEvent {
+                seq_id: slot.seq_id,
+                token_id: 7,
+                index: 0,
+                flags: HM_TOKEN_FLAG_FINAL,
+                step_id: batch.step_id,
+                text: std::ptr::null(),
+                text_len: 0,
+                slot_index: 0,
+            };
+            let _ = unsafe { cb(user_data, &ev) };
+            0
+        }
+        unsafe extern "C" fn mock_revoke(_ctx: *mut c_void, _scope: u64) -> c_int {
+            0
+        }
+        struct PanicSink;
+        impl TokenSink for PanicSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+            fn flush(&self) {
+                panic!("flush panic");
+            }
+        }
+        for _ in 0..32 {
+            let mut state = Box::new(PState { calls: 0 });
+            let ctx = (&mut *state as *mut PState).cast::<c_void>();
+            let backend = unsafe { FfiBackend::new(ctx, mock_step) }.with_revoke_scope(mock_revoke);
+            let ticket = DispatchTicket {
+                _private: (),
+                gate: None,
+            };
+            let req = BatchRequest {
+                user_id: 88,
+                scope_hash: 1,
+                model: "test".to_owned(),
+                model_id: 1,
+                tokenizer_hash: [0u8; 32],
+                input_tokens: vec![1, 2, 3],
+                max_tokens: 4,
+                sampling: SamplingParams::default(),
+                armor_enabled: false,
+                prefix: None,
+                seed: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                prefill_chunk: 64,
+                images: Vec::new(),
+                session: None,
+                template: None,
+                prefix_boundaries: Vec::new(),
+                system_tools_page: None,
+            };
+            let err = backend
+                .submit_batch(&ticket, &req, &PanicSink)
+                .expect_err("panic fails request");
+            assert!(matches!(err, BackendError::Unavailable));
+            assert!(
+                !backend.is_available(),
+                "broken must be visible before handoff"
+            );
+            assert!(backend.try_purge_sessions(88, 0xAA).is_err());
+        }
+    }
+    #[test]
+    fn callback_panic_publishes_broken_before_waiter_capture_drop() {
+        struct DropProbe {
+            tx: Option<std::sync::mpsc::Sender<()>>,
+            broken: Arc<AtomicBool>,
+            seen: Arc<Mutex<Option<bool>>>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                let b = self.broken.load(Ordering::Acquire);
+                *self.seen.lock().expect("seen") = Some(b);
+                assert!(b, "broken must publish before waiter sender drops");
+                let _ = self.tx.take();
+            }
+        }
+        let broken = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let seen = Arc::new(Mutex::new(None));
+        let probe = DropProbe {
+            tx: Some(tx),
+            broken: broken.clone(),
+            seen: seen.clone(),
+        };
+        let managed_probe = ManagedCompletion::new(probe, broken.clone());
+        let completion = GuardedCompletion::new(
+            Box::new(move |_out| {
+                let _keep = managed_probe;
+                panic!("synthetic completion callback panic");
+            }),
+            broken.clone(),
+        );
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            completion.complete(BackendCompletion {
+                result: Err(BackendError::Unavailable),
+                parked: false,
+            });
+        }));
+        assert!(result.is_err(), "callback panic propagates");
+        assert!(broken.load(Ordering::Acquire));
+        assert_eq!(*seen.lock().expect("seen"), Some(true));
+    }
+
+    #[test]
+    fn queue_reject_callback_panic_publishes_broken_before_capture_drop() {
+        unsafe extern "C" fn mock_step(
+            _ctx: *mut c_void,
+            _batch: *const HmStepBatch,
+            _cb: HmTokenCb,
+            _user_data: *mut c_void,
+        ) -> c_int {
+            0
+        }
+        unsafe extern "C" fn mock_revoke(_ctx: *mut c_void, _scope: u64) -> c_int {
+            0
+        }
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        struct DropProbe {
+            tx: Option<std::sync::mpsc::Sender<()>>,
+            broken: Arc<AtomicBool>,
+            seen: Arc<Mutex<Option<bool>>>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                let b = self.broken.load(Ordering::Acquire);
+                *self.seen.lock().expect("seen") = Some(b);
+                assert!(b, "queue-reject panic publishes broken first");
+                let _ = self.tx.take();
+            }
+        }
+        let backend = Arc::new(
+            unsafe { FfiBackend::new(std::ptr::null_mut(), mock_step) }
+                .with_revoke_scope(mock_revoke),
+        );
+        backend.queue.lock().closed = true;
+        let broken = backend.broken.clone();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let seen = Arc::new(Mutex::new(None));
+        let probe = DropProbe {
+            tx: Some(tx),
+            broken: broken.clone(),
+            seen: seen.clone(),
+        };
+        let managed_probe = ManagedCompletion::new(probe, broken.clone());
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
+        let req = Arc::new(BatchRequest {
+            user_id: 77,
+            scope_hash: 1,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![1, 2, 3],
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        });
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = backend.clone().submit_async(
+                ticket,
+                req,
+                Arc::new(NoopSink),
+                None,
+                Box::new(move |_out| {
+                    let _keep = managed_probe;
+                    panic!("synthetic queue-reject callback panic");
+                }),
+            );
+        }));
+        assert!(result.is_err(), "callback panic propagates on reject");
+        assert!(broken.load(Ordering::Acquire));
+        assert_eq!(*seen.lock().expect("seen"), Some(true));
+    }
+
+    #[test]
+    fn completion_wrapper_preserves_unrelated_tenant_results() {
+        unsafe extern "C" fn mock_step(
+            _ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let batch = unsafe { &*batch };
+            for slot in &batch.slots[..batch.n_slots as usize] {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    continue;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 7,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: 0,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+        unsafe extern "C" fn mock_revoke(_ctx: *mut c_void, _scope: u64) -> c_int {
+            0
+        }
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        let backend = Arc::new(
+            unsafe { FfiBackend::new(std::ptr::null_mut(), mock_step) }
+                .with_revoke_scope(mock_revoke),
+        );
+        let make_req = |user_id: u32, scope: u64| {
+            Arc::new(BatchRequest {
+                user_id,
+                scope_hash: scope,
+                model: "test".to_owned(),
+                model_id: 1,
+                tokenizer_hash: [0u8; 32],
+                input_tokens: vec![1, 2, 3],
+                max_tokens: 4,
+                sampling: SamplingParams::default(),
+                armor_enabled: false,
+                prefix: None,
+                seed: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                prefill_chunk: 64,
+                images: Vec::new(),
+                session: None,
+                template: None,
+                prefix_boundaries: Vec::new(),
+                system_tools_page: None,
+            })
+        };
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        backend
+            .clone()
+            .submit_async(
+                ticket.clone(),
+                make_req(31, 0x31),
+                Arc::new(NoopSink),
+                None,
+                Box::new(move |out| {
+                    let _ = tx_a.send(out.result);
+                }),
+            )
+            .expect("tenant A submit");
+        backend
+            .clone()
+            .submit_async(
+                ticket,
+                make_req(32, 0x32),
+                Arc::new(NoopSink),
+                None,
+                Box::new(move |out| {
+                    let _ = tx_b.send(out.result);
+                }),
+            )
+            .expect("tenant B submit");
+        assert!(
+            rx_a.recv_timeout(Duration::from_secs(5))
+                .expect("A")
+                .is_ok()
+        );
+        assert!(
+            rx_b.recv_timeout(Duration::from_secs(5))
+                .expect("B")
+                .is_ok()
+        );
+        assert!(backend.is_available(), "normal completion not broken");
+        assert!(backend.try_purge_sessions(31, 0x31).is_ok());
+        assert!(
+            backend.is_available(),
+            "unrelated completion/purge keeps healthy"
+        );
+    }
+    #[test]
+    fn rejected_scheduler_submit_does_not_poison_and_unrelated_succeeds() {
+        unsafe extern "C" fn mock_step(
+            _ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let batch = unsafe { &*batch };
+            for slot in &batch.slots[..batch.n_slots as usize] {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    continue;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 7,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: 0,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+        unsafe extern "C" fn mock_revoke(_ctx: *mut c_void, _scope: u64) -> c_int {
+            0
+        }
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "hm-sched-reject-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let keys = Arc::new(
+            KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"),
+        );
+        let created = keys.add_key(Some(41), false, false).expect("key");
+        let auth = keys.verify(&created.raw_key).expect("auth");
+        let backend = Arc::new(
+            unsafe { FfiBackend::new(std::ptr::null_mut(), mock_step) }
+                .with_revoke_scope(mock_revoke),
+        );
+        let broken = backend.completion_broken().expect("broken flag");
+        let budget = Arc::new(Mutex::new(
+            crate::prefix::MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000)
+                .expect("budget"),
+        ));
+        let scheduler = crate::scheduler::Scheduler::new(
+            keys.clone(),
+            budget,
+            backend.clone(),
+            crate::scheduler::SchedulerConfig::default(),
+        );
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut managed = ManagedCompletion::new(tx, broken.clone());
+        let on_complete: crate::scheduler::SchedulerCompletion = Box::new(move |res| {
+            if let Some(tx) = managed.take() {
+                let _ = tx.send(res);
+            }
+        });
+        let rejected = scheduler.submit_async_with_prefix_hints(
+            &auth,
+            41,
+            "test-model",
+            Vec::new(),
+            4,
+            SamplingParams::default(),
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Vec::new(),
+            None,
+            None,
+            Vec::new(),
+            None,
+            Arc::new(NoopSink),
+            on_complete,
+        );
+        assert_eq!(rejected, Err(crate::scheduler::SchedulerError::Invalid));
+        assert!(
+            !broken.load(Ordering::Acquire),
+            "normal scheduler reject drop must not poison fabric"
+        );
+        assert!(scheduler.backend_available());
+
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let mut managed2 = ManagedCompletion::new(tx2, broken.clone());
+        let on_complete2: crate::scheduler::SchedulerCompletion = Box::new(move |res| {
+            if let Some(tx) = managed2.take() {
+                let _ = tx.send(res);
+            }
+        });
+        scheduler
+            .submit_async_with_prefix_hints(
+                &auth,
+                41,
+                "test-model",
+                vec![1, 2, 3],
+                4,
+                SamplingParams::default(),
+                false,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Vec::new(),
+                None,
+                None,
+                Vec::new(),
+                None,
+                Arc::new(NoopSink),
+                on_complete2,
+            )
+            .expect("healthy unrelated submit");
+        assert!(
+            rx2.recv_timeout(Duration::from_secs(5))
+                .expect("completion")
+                .is_ok()
+        );
+        assert!(!broken.load(Ordering::Acquire));
+        assert!(scheduler.backend_available());
+        drop(scheduler);
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_submit_batch_early_error_does_not_poison_then_valid_succeeds() {
+        unsafe extern "C" fn mock_step(
+            _ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let batch = unsafe { &*batch };
+            for slot in &batch.slots[..batch.n_slots as usize] {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    continue;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 7,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: 0,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+        unsafe extern "C" fn mock_revoke(_ctx: *mut c_void, _scope: u64) -> c_int {
+            0
+        }
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        let backend = unsafe { FfiBackend::new(std::ptr::null_mut(), mock_step) }
+            .with_revoke_scope(mock_revoke);
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
+        let bad = BatchRequest {
+            user_id: 42,
+            scope_hash: 1,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: Vec::new(),
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        assert!(backend.submit_batch(&ticket, &bad, &NoopSink).is_err());
+        assert!(
+            backend.is_available(),
+            "early submit_batch error must not poison backend"
+        );
+        let mut good = bad;
+        good.input_tokens = vec![1, 2, 3];
+        assert!(backend.submit_batch(&ticket, &good, &NoopSink).is_ok());
+        assert!(backend.is_available());
+    }
+
+    #[test]
+    fn queue_legacy_zero_token_shares_global_generator_with_cache() {
+        let budget = Arc::new(Mutex::new(
+            crate::prefix::MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000)
+                .expect("budget"),
+        ));
+        let mut cache = crate::prefix::PrefixCache::new(budget);
+        let (cache_token, result) = cache.begin_purge_user_token(70);
+        assert!(result.is_ok());
+        let q = JobQueue::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        assert!(
+            q.push_control(QueueControl::PurgeUser {
+                user_id: 70,
+                canonical_scope: 1,
+                strict: true,
+                token: 0,
+                ack: tx,
+            })
+            .is_ok()
+        );
+        let (control, _seq) = q.pop_control().expect("control");
+        let legacy_token = match control {
+            QueueControl::PurgeUser { token, .. } => token,
+        };
+        assert!(legacy_token > 0);
+        assert_ne!(
+            legacy_token, cache_token,
+            "legacy zero token must not collide with cache generation"
+        );
+        q.finish_purge(70, legacy_token, true);
+        assert!(!q.is_blocked(70));
+        let (next_token, result) = cache.begin_purge_user_token(70);
+        assert!(result.is_ok());
+        assert!(next_token > cache_token);
+        assert_ne!(next_token, legacy_token);
+    }
+
+    #[test]
+    fn queue_late_failure_after_prune_clears_on_retry() {
+        let make_control = |token: u64| {
+            let (tx, _rx) = std::sync::mpsc::channel();
+            QueueControl::PurgeUser {
+                user_id: 72,
+                canonical_scope: 1,
+                strict: true,
+                token,
+                ack: tx,
+            }
+        };
+        let q = JobQueue::new();
+        assert!(q.push_control(make_control(2)).is_ok());
+        q.finish_purge(72, 2, true);
+        assert!(!q.is_blocked(72));
+        assert!(!q.lock().next_gen.contains_key(&72));
+        assert!(q.push_control(make_control(1)).is_ok());
+        q.finish_purge(72, 1, false);
+        assert!(q.is_blocked(72), "late old failure must fail closed");
+        assert!(q.push_control(make_control(1)).is_ok());
+        q.finish_purge(72, 1, true);
+        assert!(!q.is_blocked(72), "retry must clear the queue fence");
+        assert!(!q.lock().fail_gen.contains_key(&72));
+        assert!(!q.lock().ok_gen.contains_key(&72));
+        assert!(!q.lock().next_gen.contains_key(&72));
+    }
+
+    #[test]
+    fn queue_blocked_valid_job_maps_to_unavailable() {
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        let q = JobQueue::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        assert!(
+            q.push_control(QueueControl::PurgeUser {
+                user_id: 86,
+                canonical_scope: 1,
+                strict: true,
+                token: 1,
+                ack: tx,
+            })
+            .is_ok()
+        );
+        let job = Job {
+            request: Arc::new(BatchRequest {
+                user_id: 86,
+                scope_hash: 1,
+                model: "test".to_owned(),
+                model_id: 1,
+                tokenizer_hash: [0u8; 32],
+                input_tokens: vec![1, 2, 3],
+                max_tokens: 4,
+                sampling: SamplingParams::default(),
+                armor_enabled: false,
+                prefix: None,
+                seed: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                prefill_chunk: 64,
+                images: Vec::new(),
+                session: None,
+                template: None,
+                prefix_boundaries: Vec::new(),
+                system_tools_page: None,
+            }),
+            sink: Arc::new(NoopSink),
+            lease: None,
+            prefix_tokens: 0,
+            total: 3,
+            gate: None,
+            completion: None,
+        };
+        assert!(
+            matches!(q.push(job), Err((_, BackendError::Unavailable))),
+            "blocked valid job must be 503 not 401"
+        );
+        q.finish_purge(86, 1, true);
+    }
+
+    #[test]
+    fn purge_preserves_terminal_ok_emitted_before_control_enqueue() {
+        struct Gate {
+            state: Mutex<(bool, bool)>,
+            cv: Condvar,
+        }
+        struct State {
+            gate: Arc<Gate>,
+            waited: bool,
+            events: Vec<String>,
+        }
+        unsafe extern "C" fn mock_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut State) };
+            let batch = unsafe { &*batch };
+            let mut noncancel = false;
+            for (idx, slot) in batch.slots[..batch.n_slots as usize].iter().enumerate() {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    state.events.push(format!("cancel:{}", slot.seq_id));
+                    continue;
+                }
+                noncancel = true;
+                state.events.push(format!("step:{}", slot.seq_id));
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 7,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: idx as u32,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            if noncancel && !state.waited {
+                state.waited = true;
+                let mut gate = state.gate.state.lock().expect("gate");
+                gate.0 = true;
+                state.gate.cv.notify_all();
+                while !gate.1 {
+                    gate = state.gate.cv.wait(gate).expect("gate wait");
+                }
+            }
+            0
+        }
+        unsafe extern "C" fn mock_purge(ctx: *mut c_void, scope_hash: u64) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut State) };
+            state.events.push(format!("purge:{scope_hash:x}"));
+            0
+        }
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+        let gate = Arc::new(Gate {
+            state: Mutex::new((false, false)),
+            cv: Condvar::new(),
+        });
+        let mut state = Box::new(State {
+            gate: gate.clone(),
+            waited: false,
+            events: Vec::new(),
+        });
+        let ctx = (&mut *state as *mut State).cast::<c_void>();
+        let backend =
+            Arc::new(unsafe { FfiBackend::new(ctx, mock_step) }.with_purge_scope(mock_purge));
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
+        let req = BatchRequest {
+            user_id: 80,
+            scope_hash: 0x55,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![10, 20, 30],
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        backend
+            .clone()
+            .submit_async(
+                ticket,
+                Arc::new(req),
+                Arc::new(NoopSink),
+                None,
+                Box::new(move |out| {
+                    let _ = tx1.send(out.result);
+                }),
+            )
+            .expect("job");
+        {
+            let mut gate_state = gate.state.lock().expect("gate");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !gate_state.0 {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "final callback must run");
+                let (next, timeout) = gate
+                    .cv
+                    .wait_timeout(gate_state, remaining)
+                    .expect("gate wait");
+                gate_state = next;
+                assert!(
+                    !timeout.timed_out() || gate_state.0,
+                    "final callback wait timed out"
+                );
+            }
+        }
+        let purge_backend = backend.clone();
+        let purge_thread = std::thread::spawn(move || purge_backend.try_purge_sessions(80, 0x55));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !backend.queue.is_blocked(80) {
+            assert!(
+                Instant::now() < deadline,
+                "purge control must enqueue after final token"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        {
+            let mut gate_state = gate.state.lock().expect("gate");
+            gate_state.1 = true;
+            gate.cv.notify_all();
+        }
+        let request_result = rx1
+            .recv_timeout(Duration::from_secs(5))
+            .expect("completion")
+            .expect("terminal request must not be cancelled");
+        assert_eq!(request_result.finish_reason, FinishReason::Stop);
+        let purge_result = purge_thread.join().expect("purge join");
+        assert_eq!(purge_result, Ok(1));
+        drop(backend);
+        assert!(state.events.iter().any(|event| event == "cancel:1"));
+        assert!(state.events.iter().any(|event| event.starts_with("purge:")));
     }
 
     #[test]
@@ -5553,7 +8352,10 @@ mod tests {
             data: vec![1, 2, 3],
             detail: None,
         };
-        let ticket = DispatchTicket { _private: () };
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
         for (backend, images, expected) in [
             (
                 unsafe { FfiBackend::new(HM_STEP_KIND_PREFILL as usize as *mut c_void, mock_step) },

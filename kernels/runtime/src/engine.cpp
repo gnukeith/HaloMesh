@@ -24,6 +24,10 @@ static constexpr uint32_t kCmdStep = 0x484D5354u;
 static constexpr uint32_t kCmdVisionSlice = 0x484D5653u;
 static constexpr uint32_t kCmdVisionCancel = 0x484D5643u;
 static constexpr uint32_t kCmdPurge = 0x484D5055u;
+static constexpr uint32_t kCmdRevoke = 0x484D5256u;
+static constexpr uint32_t kRevokeVersion = 5u;
+static constexpr uint32_t kRevokeAckBytes = 12u;
+static constexpr uint32_t kRevokeFinalPhase = 3u;
 static constexpr uint32_t kCmdShutdown = 0x484D5344u;
 static constexpr uint64_t kCmdTimeoutNs = 5000000000ULL; /* 5 s liveness timeout */
 
@@ -53,6 +57,28 @@ static hm_engine_status_t exchange_cmd(Engine &e, uint32_t cmd, uint32_t arg1, u
     if (out_arg1) *out_arg1 = rw[1];
     if (out_arg2) *out_arg2 = rw[2];
     return HM_ENGINE_OK;
+}
+
+// Rank zero proof that both workers completed terminal revocation and returned
+// to the idle command loop. A worker posts this heartbeat only after its
+// terminal status send drained every posted completion, purge_rank rechecked
+// health, and run_worker looped back to exchange_cmd. The fresh inline
+// sequence and exact heartbeat payload reject stale or unrelated mailboxes.
+static hm_engine_status_t confirm_workers_resumed(Engine &e) {
+    hm_rdma_inline_exchange_t ex{};
+    const uint32_t heartbeat[3] = {kCmdHeartbeat, 0, 0};
+    ex.length = sizeof(heartbeat);
+    std::memcpy(ex.local, heartbeat, sizeof(heartbeat));
+    auto st = exchange_inline(e, ex, kCmdTimeoutNs);
+    if (st == HM_ENGINE_OK) {
+        for (const auto &peer : ex.peer)
+            if (std::memcmp(peer, heartbeat, sizeof(heartbeat))) {
+                st = HM_ENGINE_E_PROTOCOL;
+                break;
+            }
+    }
+    explicit_bzero(&ex, sizeof(ex));
+    return st;
 }
 
 // Weights are gathered on rank zero. Workers agree on the layer boundary
@@ -121,36 +147,101 @@ void report_cleanup(int status) {
                      hipGetErrorString(static_cast<hipError_t>(status)));
 }
 
+static void wipe_images_vec(std::vector<ImageStore> &images) {
+    for (auto &img : images) {
+        scrub_host_vec(img.bytes, false);
+        scrub_host_string(img.media_type);
+    }
+    images.clear();
+}
+
+static void wipe_seq_state(SeqState &s) {
+    scrub_host_vec(s.pages, false);
+    explicit_bzero(s.eng_hist, sizeof(s.eng_hist));
+    explicit_bzero(&s.rng, sizeof(s.rng));
+    explicit_bzero(&s.sp, sizeof(s.sp));
+    explicit_bzero(&s.offer, sizeof(s.offer));
+    explicit_bzero(&s.prefix, sizeof(s.prefix));
+    explicit_bzero(&s.cuts, sizeof(s.cuts));
+    explicit_bzero(&s.captures, sizeof(s.captures));
+    s.history.scrub();
+    wipe_images_vec(s.images);
+    scrub_host_vec(s.pending_image_order, false);
+    explicit_bzero(s.pending_drafts, sizeof(s.pending_drafts));
+    s.pending_draft_count = 0;
+    scrub_host_vec(s.pending_q_probs, false);
+    explicit_bzero(s.pending_q_sharded_rows, sizeof(s.pending_q_sharded_rows));
+    scrub_host_vec(s.pending_q_sparse, false);
+    scrub_host_string(s.pending_utf8);
+}
+
 // Scope zero is teardown. Scrub the entire allocation, including unused slot
 // tails and uninstalled rows left by interrupted copies, before freeing it.
-static hipError_t scrub_vision(Engine &e, uint64_t scope, bool keep_cache = false) {
+static hipError_t scrub_vision(Engine &e, uint64_t scope, bool keep_cache = false,
+                               bool strict_revoke = false, bool preserve_stage = false,
+                               unsigned live_img_rows = 0, bool lane_b_synced = true) {
     auto stream = static_cast<hipStream_t>(e.stream);
     auto &cache = e.vision_cache;
-    e.vision_stage = {};
-    if (!keep_cache) ++cache.epoch;
+    if (!preserve_stage) e.vision_stage = {};
+    if (!keep_cache) {
+        if (strict_revoke) cache.record_revoke(scope);
+        else ++cache.epoch;
+    }
     hipError_t result = hipSuccess;
     bool queued = false;
     auto zero = [&](void *ptr, size_t bytes) {
         if (!ptr || !bytes) return;
         queued = true;
         auto st = hipMemsetAsync(ptr, 0, bytes, stream);
-        if (st != hipSuccess) result = st;
+        if (st != hipSuccess && result == hipSuccess) result = st;
     };
-    for (unsigned i = 0; !keep_cache && i < cache.capacity; ++i) {
-        auto &entry = cache.entries[i];
-        if (scope && entry.scope_hash != scope) continue;
-        if (cache.data) zero(cache.rows(&entry), kVisionSlotBytes);
-        entry = {};
+    if (!keep_cache && cache.capacity > cache.entries.size()) {
+        if (result == hipSuccess) result = hipErrorInvalidValue;
+    } else {
+        for (unsigned i = 0; !keep_cache && i < cache.capacity; ++i) {
+            auto &entry = cache.entries[i];
+            const bool free_slot = !entry.used || !entry.scope_hash;
+            if (scope && entry.scope_hash != scope) {
+                if (!strict_revoke || !free_slot) {
+                    if (strict_revoke && !free_slot &&
+                        (entry.h <= 0 || entry.w <= 0 ||
+                         uint64_t(entry.h) * uint64_t(entry.w) > 1024)) {
+                        if (result == hipSuccess) result = hipErrorInvalidValue;
+                    }
+                    continue;
+                }
+            }
+            if (scope && cache.pins[i] != 0) {
+                if (result == hipSuccess) result = hipErrorInvalidValue;
+                continue;
+            }
+            if (cache.data) zero(cache.rows(&entry), kVisionSlotBytes);
+            entry = {};
+        }
     }
-    zero(e.vision_scratch, e.vision_scratch_bytes);
-    zero(e.img_embed, size_t(kMaxRows)*kHidden*sizeof(uint16_t));
-    if (queued || e.vision_upload || e.gather_buf) {
+    if (!preserve_stage || live_img_rows > 0)
+        zero(e.vision_scratch, e.vision_scratch_bytes);
+    if (!preserve_stage || live_img_rows == 0) {
+        zero(e.img_embed, size_t(kMaxRows)*kHidden*sizeof(uint16_t));
+    } else if (e.img_embed && live_img_rows < kMaxRows &&
+               !(e.ws && e.ws_bytes)) {
+        // Workspace-owned img_embed tail is part of the single Step-6 span.
+        zero(e.img_embed + size_t(live_img_rows)*kHidden,
+             size_t(kMaxRows - live_img_rows)*kHidden*sizeof(uint16_t));
+    }
+    const bool has_lane_b_gather = e.lane_b && e.lane_b->gather_buf;
+    if (queued || e.vision_upload || e.gather_buf || (has_lane_b_gather && lane_b_synced)) {
+        if (!strict_revoke && has_lane_b_gather && e.lane_b->stream) {
+            auto bst = hipStreamSynchronize(static_cast<hipStream_t>(e.lane_b->stream));
+            if (bst != hipSuccess) return bst;
+        }
         auto st = hipStreamSynchronize(stream);
         // A failed fence cannot prove that DMA has stopped reading the host buffers.
         if (st != hipSuccess) return st;
     }
     if (e.vision_upload) explicit_bzero(e.vision_upload, kVisionUploadBytes);
     if (e.gather_buf) explicit_bzero(e.gather_buf, kGatherBytes);
+    if (has_lane_b_gather && lane_b_synced) explicit_bzero(e.lane_b->gather_buf, kGatherBytes);
     return result;
 }
 
@@ -180,11 +271,104 @@ static void poison_fatal_signals(Engine &e) {
     }
 }
 
-void workspace_free(Engine &e) {
-    e.snapshots.reset();
-    e.snapshot_files.reset();
+static void wipe_engine_host_maps(Engine &e) {
+    for (auto &[id, imgs] : e.pending_images) wipe_images_vec(imgs);
+    e.pending_images.clear();
+    for (auto &[id, sp] : e.pending_sp) explicit_bzero(&sp, sizeof(sp));
+    e.pending_sp.clear();
+    for (auto &[id, sd] : e.seeds) scrub_host_vec(sd.tokens, false);
+    e.seeds.clear();
+    for (auto &[id, pr] : e.pending_prefix) explicit_bzero(&pr, sizeof(pr));
+    e.pending_prefix.clear();
+    for (auto &b : e.baselines) {
+        scrub_host_vec(b.pages, false);
+        b = {};
+    }
+    for (auto &cp : e.prefixes) {
+        scrub_host_vec(cp.tail, false);
+        scrub_host_vec(cp.pages, false);
+        cp = {};
+    }
+    for (auto &ring : e.token_ring) scrub_host_vec(ring, false);
+}
+
+static bool stream_quiescent(void *stream) {
+    return !stream || hipStreamQuery(static_cast<hipStream_t>(stream)) == hipSuccess;
+}
+
+void scrub_host_staging(Engine &e, bool dma_safe) {
+    for (auto &ring : e.token_ring) scrub_host_vec(ring, false);
+    scrub_host_vec(e.plan_words_buf, true);
+    scrub_host_vec(e.emitted_buf, true);
+    scrub_host_vec(e.p_probs_buf, true);
+    scrub_host_vec(e.residual_buf, true);
+    scrub_host_vec(e.dspine2_pkt_all, true);
+    scrub_host_vec(e.dspine2_rank_ids, true);
+    scrub_host_vec(e.dspine2_rank_vals, true);
+    scrub_host_vec(e.plan.rows, false);
+    scrub_host_vec(e.plan.slots, false);
+    explicit_bzero(e.plan.spec_drafts, sizeof(e.plan.spec_drafts));
+    e.plan.clear();
+    if (!dma_safe) return;
+    constexpr size_t stage_bytes = size_t(kMaxRows) * kTopK * sizeof(uint32_t);
+    if (e.host_gate_ids) explicit_bzero(e.host_gate_ids, stage_bytes);
+    if (e.host_gate_routes) explicit_bzero(e.host_gate_routes, stage_bytes);
+    if (e.host_job_rows) explicit_bzero(e.host_job_rows, stage_bytes);
+    if (e.host_job_routes) explicit_bzero(e.host_job_routes, stage_bytes);
+    if (e.attention_batches)
+        explicit_bzero(e.attention_batches, size_t(2) * kLayers * sizeof(AttentionBatch));
+    if (e.arg_host_buf)
+        explicit_bzero(e.arg_host_buf, size_t(kMaxRows) * 2 * sizeof(uint32_t));
+    scrub_host_vec(e.p_raw_buf, true);
+    scrub_host_vec(e.p_raw_batch_buf, true);
+    scrub_host_vec(e.gather_stage_buf, true);
+    scrub_host_vec(e.dspine2_pkt_local, true);
+    scrub_host_vec(e.dspine2_merged_ids, true);
+    scrub_host_vec(e.dspine2_merged_vals, true);
+    scrub_host_vec(e.dspine2_step_ids, true);
+    scrub_host_vec(e.dspine2_step_scores, true);
+}
+
+// Teardown must not block forever on a held GPU producer event or transport
+// call. Signal cancellation through the worker state machine, then wait for
+// its exit marker without detaching it; a still-live thread keeps Engine alive.
+static bool stop_prefill_worker_bounded(Engine &e,
+                                        std::chrono::steady_clock::time_point deadline) {
+    auto &w = e.worker;
+    if (!w.thread.joinable()) return true;
+    w.stop_requested.store(true, std::memory_order_release);
+    w.state.store(Engine::PrefillWorker::Stop, std::memory_order_release);
+    w.state.notify_one();
+    while (!w.exited.load(std::memory_order_acquire)) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    w.thread.join();
+    w.state.store(Engine::PrefillWorker::Idle, std::memory_order_release);
+    w.stop_requested.store(false, std::memory_order_release);
+    return true;
+}
+
+static void drop_sequences(Engine &e) {
+    if (e.seqs.empty()) return;
+    std::vector<SeqState *> all;
+    for (auto &kv : e.seqs) all.push_back(kv.second);
+    e.seqs.clear();
+    for (SeqState *s : all) {
+        if (s) {
+            wipe_seq_state(*s);
+            delete s;
+        }
+    }
+}
+
+bool workspace_free(Engine &e) {
+    // Always poison signals and cancel EngramPrefetch before waiting on workers
+    // so CpProgram::progress cannot circular-wait even when !fabric_fatal.
+    poison_fatal_signals(e);
+    e.prefetch.request_cancel();
+    bool wedged = false;
     if (e.fabric_fatal.load(std::memory_order_acquire)) {
-        poison_fatal_signals(e);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         const bool a_idle = wait_stream_quiesce(e.stream, deadline);
         const bool b_idle = !e.lane_b || wait_stream_quiesce(e.lane_b->stream, deadline);
@@ -197,44 +381,144 @@ void workspace_free(Engine &e) {
                          "(lane_a=%d lane_b=%d); skipping blocking teardown\n",
                          int(a_idle), int(b_idle));
             std::fflush(stderr);
-            e.compute_lane.stop();
-            if (e.worker.thread.joinable()) {
-                auto ws = e.worker.state.load(std::memory_order_acquire);
-                if (ws == Engine::PrefillWorker::Idle || ws == Engine::PrefillWorker::Complete) {
-                    e.worker.state.store(Engine::PrefillWorker::Stop, std::memory_order_release);
-                    e.worker.state.notify_one();
-                    e.worker.thread.join();
-                    e.worker.state.store(Engine::PrefillWorker::Idle, std::memory_order_release);
-                } else {
-                    e.worker.thread.detach();
-                }
-            }
-            e.prefetch.stop();
-            return;
+            wedged = true;
         }
     }
+    const bool snap_idle = snapshot_shutdown(e, wedged);
+    e.snapshots.reset();
+    e.snapshot_files.reset();
+    if (wedged || !snap_idle) {
+        if (!wedged) {
+            std::fprintf(stderr,
+                         "halomesh_runtime: snapshot stream did not quiesce; "
+                         "skipping blocking teardown\n");
+            std::fflush(stderr);
+        }
+        e.compute_lane.stop();
+        const bool worker_stopped = stop_prefill_worker_bounded(
+            e, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+        const bool dma_safe = stream_quiescent(e.stream) &&
+                              (!e.lane_b || stream_quiescent(e.lane_b->stream));
+        const bool prefetch_stopped = e.prefetch.stop_bounded(
+            std::chrono::steady_clock::now() + std::chrono::seconds(2),
+            worker_stopped && dma_safe);
+        drop_sequences(e);
+        wipe_engine_host_maps(e);
+        scrub_host_staging(e, dma_safe);
+        if (!worker_stopped || !prefetch_stopped) {
+            std::fprintf(stderr,
+                         "halomesh_runtime: %s did not stop; "
+                         "retaining runtime allocation\n",
+                         !worker_stopped ? "prefill worker" : "engram prefetch worker");
+            std::fflush(stderr);
+            return false;
+        }
+        return dma_safe;
+    }
     e.compute_lane.stop();
-    stop_prefill_worker(e);
-    if (e.stream) report_cleanup(hipStreamSynchronize(static_cast<hipStream_t>(e.stream)));
+    if (!stop_prefill_worker_bounded(e, std::chrono::steady_clock::now() +
+                                           std::chrono::seconds(2))) {
+        std::fprintf(stderr,
+                     "halomesh_runtime: prefill worker did not stop; "
+                     "retaining runtime allocation\n");
+        std::fflush(stderr);
+        const bool dma_safe = stream_quiescent(e.stream) &&
+                              (!e.lane_b || stream_quiescent(e.lane_b->stream));
+        (void)e.prefetch.stop_bounded(
+            std::chrono::steady_clock::now() + std::chrono::seconds(2), false);
+        drop_sequences(e);
+        wipe_engine_host_maps(e);
+        scrub_host_staging(e, dma_safe);
+        return false;
+    }
+    const auto fence_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    const bool a_idle = wait_stream_quiesce(e.stream, fence_deadline);
+    const bool b_idle = !e.lane_b || wait_stream_quiesce(e.lane_b->stream, fence_deadline);
+    if (!a_idle || !b_idle) {
+        std::fprintf(stderr,
+                     "halomesh_runtime: GPU stream did not quiesce during teardown; "
+                     "retaining runtime allocation\n");
+        std::fflush(stderr);
+        (void)e.prefetch.stop_bounded(
+            std::chrono::steady_clock::now() + std::chrono::seconds(2), false);
+        drop_sequences(e);
+        wipe_engine_host_maps(e);
+        scrub_host_staging(e, false);
+        return false;
+    }
+    bool streams_synced = true;
+    if (e.stream)
+        streams_synced = hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) == hipSuccess;
     if (e.lane_b && e.lane_b->stream) {
         auto stream = static_cast<hipStream_t>(e.lane_b->stream);
-        report_cleanup(hipStreamSynchronize(stream));
-        report_cleanup(hipStreamDestroy(stream));
+        if (hipStreamSynchronize(stream) != hipSuccess) streams_synced = false;
     }
+    if (!streams_synced) {
+        std::fprintf(stderr,
+                     "halomesh_runtime: GPU stream fence failed during teardown; "
+                     "retaining runtime allocation\n");
+        std::fflush(stderr);
+        (void)e.prefetch.stop_bounded(
+            std::chrono::steady_clock::now() + std::chrono::seconds(2), false);
+        drop_sequences(e);
+        wipe_engine_host_maps(e);
+        scrub_host_staging(e, false);
+        return false;
+    }
+    if (!e.prefetch.stop_bounded(
+            std::chrono::steady_clock::now() + std::chrono::seconds(2), true)) {
+        std::fprintf(stderr,
+                     "halomesh_runtime: engram prefetch worker did not stop; "
+                     "retaining runtime allocation\n");
+        std::fflush(stderr);
+        drop_sequences(e);
+        wipe_engine_host_maps(e);
+        scrub_host_staging(e, true);
+        return false;
+    }
+    scrub_host_staging(e, true);
+    // Do not release any allocation if even one wipe or its fence fails.
+    // A failed enqueue must not suppress independent wipes on the same stream.
+    bool cleared = true;
+    auto check = [&](hipError_t st) {
+        if (st != hipSuccess) {
+            report_cleanup(st);
+            cleared = false;
+        }
+    };
+    auto stream = static_cast<hipStream_t>(e.stream);
+    if (!stream && (e.ws || e.kv_pages || e.img_embed || e.vision_scratch ||
+                    e.vision_cache.data || e.vision_upload || e.gather_buf || e.lane_b)) {
+        check(hipErrorInvalidValue);
+    } else {
+        // scrub_vision owns both gather halves. Keep lane_b alive until the last fence.
+        if ((e.vision_scratch && !e.vision_scratch_bytes) ||
+            (e.vision_cache.data && !e.vision_cache.capacity))
+            check(hipErrorInvalidValue);
+        check(scrub_vision(e, 0));
+        if (e.ws)
+            check(e.ws_bytes ? hipMemsetAsync(e.ws, 0, e.ws_bytes, stream)
+                             : hipErrorInvalidValue);
+        if (e.kv_pages) {
+            const size_t pages = e.kv_page_slot_count;
+            if (!pages || pages > HM_KV_PAGE_SLOTS)
+                check(hipErrorInvalidValue);
+            else
+                check(hipMemsetAsync(e.kv_pages, 0, (pages + unsigned(e.hip_graphs)) *
+                                     HM_KV_PAGE_BYTES, stream));
+        }
+        if (stream) check(hipStreamSynchronize(stream));
+    }
+    if (!cleared) {
+        drop_sequences(e);
+        wipe_engine_host_maps(e);
+        return false;
+    }
+    if (e.lane_b && e.lane_b->stream)
+        report_cleanup(hipStreamDestroy(static_cast<hipStream_t>(e.lane_b->stream)));
     e.lane_b.reset();
-    const auto scrub = scrub_vision(e, 0);
-    report_cleanup(scrub);
-    // A failed wipe must not return tenant data to a reusable device pool.
-    if (scrub != hipSuccess) {
-        if (e.img_embed) e.ws = nullptr;
-        e.vision_cache.data = nullptr;
-        e.vision_scratch = nullptr;
-        e.vision_upload = nullptr;
-        e.gather_buf = nullptr;
-    }
     e.img_embed = nullptr;
     e.vision_scratch_bytes = 0;
-    e.pending_images.clear();
     auto drop_event = [](void *&event) {
         if (event) report_cleanup(hipEventDestroy(static_cast<hipEvent_t>(event)));
         event = nullptr;
@@ -242,9 +526,12 @@ void workspace_free(Engine &e) {
     for (auto &event : e.cache_evt) drop_event(event);
     drop_event(e.split_start);
     drop_event(e.split_done);
-    if (e.signals) { report_cleanup(hipHostFree(e.signals)); e.signals = nullptr; }
+    if (e.signals) {
+        explicit_bzero(e.signals, 4096);
+        report_cleanup(hipHostFree(e.signals));
+        e.signals = nullptr;
+    }
     if (e.gather_buf) { report_cleanup(hipHostFree(e.gather_buf)); e.gather_buf = nullptr; }
-    e.prefetch.stop();
     e.cp.reset();
     for (auto &graph : e.graphs) graph.reset();
     e.graphs.clear();
@@ -263,26 +550,23 @@ void workspace_free(Engine &e) {
     e.consume_gen = e.retired_consume_gen = 0;
     e.last_acquired_slot = UINT32_MAX;
     e.consuming = false;
-    if (!e.seqs.empty()) {
-        std::vector<SeqState *> all;
-        for (auto &kv : e.seqs) all.push_back(kv.second);
-        e.seqs.clear();
-        for (SeqState *s : all) delete s;
-    }
+    drop_sequences(e);
     if (e.experts_u2_dev) { report_cleanup(hipFree(e.experts_u2_dev)); e.experts_u2_dev = nullptr; }
     if (e.experts_dev) { report_cleanup(hipFree(e.experts_dev)); e.experts_dev = nullptr; }
     if (e.ws) { report_cleanup(hipFree(e.ws)); e.ws = nullptr; }
     e.ws_bytes = 0;
     e.dfly_global_kv = nullptr;
     e.prefix_storage = nullptr;
-    e.pending_prefix.clear();
-    e.baselines = {};
-    for (auto &cp : e.prefixes) cp = {};
+    wipe_engine_host_maps(e);
     if (e.host_gate_ids) { report_cleanup(hipHostFree(e.host_gate_ids)); e.host_gate_ids = nullptr; }
     if (e.host_gate_routes) { report_cleanup(hipHostFree(e.host_gate_routes)); e.host_gate_routes = nullptr; }
     if (e.host_job_rows) { report_cleanup(hipHostFree(e.host_job_rows)); e.host_job_rows = nullptr; }
     if (e.host_job_routes) { report_cleanup(hipHostFree(e.host_job_routes)); e.host_job_routes = nullptr; }
-    if (e.gpu_sync_flag) { report_cleanup(hipHostFree(e.gpu_sync_flag)); e.gpu_sync_flag = nullptr; }
+    if (e.gpu_sync_flag) {
+        explicit_bzero(e.gpu_sync_flag, 4096);
+        report_cleanup(hipHostFree(e.gpu_sync_flag));
+        e.gpu_sync_flag = nullptr;
+    }
     if (e.attention_batches) { report_cleanup(hipHostFree(e.attention_batches)); e.attention_batches = nullptr; }
     if (e.arg_host_buf) { report_cleanup(hipHostFree(e.arg_host_buf)); e.arg_host_buf = nullptr; }
     if (e.kv_pages) { report_cleanup(hipFree(e.kv_pages)); e.kv_pages = nullptr; }
@@ -347,6 +631,7 @@ void workspace_free(Engine &e) {
     w.layers.clear();
     w.tensors.clear();
     w.vision_blocks.clear();
+    return true;
 }
 
 static void *coherent_alloc(size_t bytes, void *);
@@ -560,6 +845,24 @@ SeqState *seq_lookup(Engine &e, uint32_t seq_id, bool create) {
     if (hipMemcpyAsync(e.comp_state + size_t(slot) * 3 * 4 * kKVDim, kCompInit.data(),
               kCompInit.size() * sizeof(float), hipMemcpyHostToDevice, stream) != hipSuccess)
         return nullptr;
+    /* Async-zero per-slot rings/draft state on arrival so recycled slots never
+     * expose prior-tenant rows under YOCO late-layer skips or non-spec runs. */
+    if ((e.window_ring &&
+         hipMemsetAsync(e.window_ring + size_t(slot) * kSpecSnapWinBytes, 0,
+                        kSpecSnapWinBytes, stream) != hipSuccess) ||
+        (e.mtp_ring &&
+         hipMemsetAsync(e.mtp_ring + size_t(slot) * kPrefixMtpBytes, 0,
+                        kPrefixMtpBytes, stream) != hipSuccess) ||
+        (e.dfly_window &&
+         hipMemsetAsync(e.dfly_window + size_t(slot) * 3 * kWindow * kKVDim, 0,
+                        kDflyWindowBytes, stream) != hipSuccess) ||
+        (e.dfly_hidden &&
+         hipMemsetAsync(e.dfly_hidden + size_t(slot) * kHidden, 0,
+                        size_t(kHidden) * sizeof(uint16_t), stream) != hipSuccess) ||
+        (e.dfly_picks &&
+         hipMemsetAsync(e.dfly_picks + size_t(slot) * 3 * kIndexTopK, 0,
+                        size_t(3) * kIndexTopK * sizeof(int32_t), stream) != hipSuccess))
+        return nullptr;
     auto pi = e.pending_images.find(seq_id);
     if (pi != e.pending_images.end()) {
         s->images = std::move(pi->second);
@@ -585,6 +888,7 @@ void seq_reset(Engine &e, SeqState &s) {
         e.slot_seq[s.slot] = nullptr;
     auto it = e.seqs.find(s.seq_id);
     if (it != e.seqs.end() && it->second == &s) e.seqs.erase(it);
+    wipe_seq_state(s);
     delete &s;
 }
 
@@ -779,6 +1083,31 @@ bool runtime_options(Engine &e) {
     return true;
 }
 
+static uint32_t fabric_preflight_mode(const Engine &e) {
+    return uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
+           (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2) |
+           (8u << 16); /* Stage-3 rev 8: versioned kCmdRevoke terminal confirmation protocol */
+}
+
+static uint32_t fabric_readiness_signature(const Engine &e) {
+    uint32_t dspine2_prob_bits = 0;
+    std::memcpy(&dspine2_prob_bits, &e.dspine2_min_cum_prob, sizeof(dspine2_prob_bits));
+    uint32_t signature = uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1);
+    for (uint32_t opt : {kPlanMagic, kCmdPurge, kCmdRevoke, kRevokeVersion,
+                         kCmdVisionSlice, kCmdVisionCancel,
+                         unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
+                         e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
+                         e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
+                         uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), kInlinePicks,
+                         e.suffix_limit, e.suffix_min, e.dspark_k, e.dspine2_k, dspine2_prob_bits,
+                         e.spec_max_active, e.spec_multi_k, e.shortlist,
+                         e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
+                         kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
+                         uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync)})
+        signature = (signature ^ opt) * 16777619u;
+    return signature;
+}
+
 static void *coherent_alloc(size_t bytes, void *) {
     return coherent_pool(bytes, [](size_t n) -> void * {
         void *p = nullptr;
@@ -892,10 +1221,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     /* Verify drafter/vision topology agrees across all 3 ranks before drafter-specific collectives. */
     {
         hm_rdma_inline_exchange_t ex{};
-        const uint32_t mode_bits =
-            uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
-            (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2) |
-            (6u << 16); /* Stage-3 rev 6: lossless confidence early-stop + deferred plan compaction */
+        const uint32_t mode_bits = fabric_preflight_mode(e);
         uint32_t pre[2] = {kCmdReady, mode_bits};
         ex.length = sizeof(pre);
         std::memcpy(ex.local, pre, sizeof(pre));
@@ -943,18 +1269,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     /* Startup readiness barrier: verify all 3 ranks completed setup with matching QPs and geometry. */
     {
         hm_rdma_inline_exchange_t ex{};
-        uint32_t dspine2_prob_bits = 0;
-        std::memcpy(&dspine2_prob_bits, &e.dspine2_min_cum_prob, sizeof(dspine2_prob_bits));
-        uint32_t signature = uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1);
-        for (uint32_t opt : {kPlanMagic, kCmdPurge, kCmdVisionSlice, kCmdVisionCancel,
-                             unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
-                             e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
-                             e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
-                             uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.dspine2_k, dspine2_prob_bits, e.spec_max_active, e.spec_multi_k, e.shortlist,
-                             e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
-                             kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
-                             uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync)})
-            signature = (signature ^ opt) * 16777619u;
+        const uint32_t signature = fabric_readiness_signature(e);
         uint32_t hdr[5] = {kCmdReady, cfg.qps_per_peer, signature};
         for (unsigned li = 0; li < 2; ++li)
             for (auto col : e.w.engram_cols[li]) hdr[3+li] |= 1u<<col;
@@ -1006,7 +1321,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     return HM_ENGINE_OK;
 }
 
-void engine_release_fabric(Engine &e) {
+bool engine_release_fabric(Engine &e) {
     if (e.hb_started) {
         e.hb_stop.store(true, std::memory_order_release);
         if (e.hb_thread.joinable()) e.hb_thread.join();
@@ -1016,15 +1331,17 @@ void engine_release_fabric(Engine &e) {
         std::lock_guard<std::mutex> lk(e.fabric_mu);
         (void)exchange_cmd(e, kCmdShutdown, 0, 0, nullptr, nullptr, nullptr);
     }
-    workspace_free(e);
-    // If workspace_free bailed out on a wedged GPU stream with a detached worker
-    // still referencing RDMA state, leave RDMA cleanup to OS process exit.
-    if (e.fabric.rdma && (!e.fabric_fatal.load(std::memory_order_acquire) || !e.ws)) {
+    if (!workspace_free(e)) {
+        // Retain the engine and fabric through process exit after unsafe teardown.
+        return false;
+    }
+    if (e.fabric.rdma) {
         hm_rdma_engine_destroy(e.fabric.rdma);
         e.fabric.rdma = nullptr;
     }
     e.fabric.connected = false;
     e.fabric_ready = false;
+    return true;
 }
 
 /* ---------------------------- plan serialization ------------------------ */
@@ -1331,9 +1648,22 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
                 }
                 if (st != HM_ENGINE_OK) return st;
             }
-            e.pending_images.erase(slot.seq_id);
-            e.pending_sp.erase(slot.seq_id);
-            e.seeds.erase(slot.seq_id);
+            if (auto pi = e.pending_images.find(slot.seq_id); pi != e.pending_images.end()) {
+                wipe_images_vec(pi->second);
+                e.pending_images.erase(pi);
+            }
+            if (auto ps = e.pending_sp.find(slot.seq_id); ps != e.pending_sp.end()) {
+                explicit_bzero(&ps->second, sizeof(ps->second));
+                e.pending_sp.erase(ps);
+            }
+            if (auto sd = e.seeds.find(slot.seq_id); sd != e.seeds.end()) {
+                scrub_host_vec(sd->second.tokens, false);
+                e.seeds.erase(sd);
+            }
+            if (auto pp = e.pending_prefix.find(slot.seq_id); pp != e.pending_prefix.end()) {
+                explicit_bzero(&pp->second, sizeof(pp->second));
+                e.pending_prefix.erase(pp);
+            }
             plan.slots.push_back(meta);
             continue;
         }
@@ -1566,6 +1896,7 @@ hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb
         return st;
     }
     st = execute_and_clear_images(e, plan, cb, ctx);
+    if (st == HM_ENGINE_OK) st = snapshot_publish(e);
     if (st != HM_ENGINE_OK) {
         std::fprintf(stderr, "halomesh_runtime: forward_execute failed: %d step=%llu hip_last=%d\n",
                      int(st), static_cast<unsigned long long>(batch.step_id),
@@ -1573,47 +1904,328 @@ hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb
         e.fabric_fatal = true;
         return st;
     }
-    snapshot_publish(e);
     e.last_step_id = batch.step_id;
     return HM_ENGINE_OK;
 }
 
+static hm_engine_status_t exchange_scrub_vote(Engine &e, hm_rdma_inline_exchange_t &ex) {
+    if (!e.fabric.rdma || !e.fabric.connected) return HM_ENGINE_E_RDMA;
+    // Admin barrier uses the existing 5 s command liveness timeout, not the
+    // 30 s payload collective timeout, so one silent rank cannot stall peers
+    // for 30 s. A busy-in_flight rank still posts its failure status.
+    const hm_transport_status_t tst =
+        hm_rdma_engine_scrub_exchange(e.fabric.rdma, &ex, kCmdTimeoutNs);
+    if (tst != HM_TRANSPORT_OK) return HM_ENGINE_E_RDMA;
+    return HM_ENGINE_OK;
+}
+
+static hm_engine_status_t merge_purge_status(hm_engine_status_t cur, hm_engine_status_t next) {
+    if (next == HM_ENGINE_OK) return cur;
+    auto rank = [](hm_engine_status_t st) -> int {
+        switch (st) {
+        case HM_ENGINE_OK: return 0;
+        case HM_ENGINE_E_PROTOCOL: return 1;
+        case HM_ENGINE_E_INVALID: return 2;
+        case HM_ENGINE_E_LOAD: return 3;
+        case HM_ENGINE_E_HIP: return 4;
+        case HM_ENGINE_E_RDMA: return 5;
+        default: return 3;
+        }
+    };
+    return rank(next) > rank(cur) ? next : cur;
+}
+
 // Run between steps, in the same slot order on every rank. Even an I/O
 // failure participates in the acknowledgement so a peer cannot serve stale data.
-static hm_engine_status_t purge_rank(Engine &e, uint64_t scope) {
-    bool ok = scrub_vision(e, scope) == hipSuccess;
+static hm_engine_status_t purge_rank(Engine &e, uint64_t scope, ScopeOp op) {
+    const bool strict = op == ScopeOp::Revoke;
+    hm_engine_status_t local_st = HM_ENGINE_OK;
+    const bool worker_idle =
+        e.worker.state.load(std::memory_order_acquire) == Engine::PrefillWorker::Idle;
+    const bool cp_idle = !e.cp_capture();
+    const bool can_touch_gpu = !strict || (worker_idle && cp_idle);
+    if (!can_touch_gpu)
+        local_st = merge_purge_status(local_st, HM_ENGINE_E_PROTOCOL);
+    bool lane_b_synced = true;
+    if (can_touch_gpu && e.lane_b && e.lane_b->stream) {
+        if (hipStreamSynchronize(static_cast<hipStream_t>(e.lane_b->stream)) != hipSuccess) {
+            lane_b_synced = false;
+            local_st = merge_purge_status(local_st, HM_ENGINE_E_HIP);
+        }
+    }
+    bool snapshot_drained = true;
+    try {
+        const hm_engine_status_t snst = snapshot_purge_drain(e, scope);
+        if (snst != HM_ENGINE_OK) snapshot_drained = false;
+        local_st = merge_purge_status(local_st, snst);
+    } catch (...) {
+        snapshot_drained = false;
+        local_st = merge_purge_status(local_st, HM_ENGINE_E_LOAD);
+    }
+    bool preserve_vision_stage = false;
+    unsigned live_img_rows = 0;
+    if (strict && e.vision_stage.cursor != 0) {
+        const uint32_t sid = e.vision_stage.seq_id;
+        const std::vector<ImageStore> *stage_imgs = nullptr;
+        bool stage_owner_ok = true;
+        if (auto sit = e.seqs.find(sid); sit != e.seqs.end()) {
+            if (!sit->second || sit->second->prefix.scope == scope) stage_owner_ok = false;
+            else stage_imgs = &sit->second->images;
+        } else if (auto pit = e.pending_images.find(sid); pit != e.pending_images.end()) {
+            stage_imgs = &pit->second;
+        }
+        bool all_unrelated = stage_owner_ok && stage_imgs != nullptr && !stage_imgs->empty();
+        if (all_unrelated) {
+            for (const auto &img : *stage_imgs) {
+                if (!img.scope_hash || img.scope_hash == scope) {
+                    all_unrelated = false;
+                    break;
+                }
+            }
+        }
+        if (all_unrelated && e.vision_stage.next <= kVisionLayers) {
+            if (e.vision_stage.next == kVisionLayers) {
+                if (e.vision_stage.h > 0 && e.vision_stage.w > 0 &&
+                    uint64_t(e.vision_stage.h) * uint64_t(e.vision_stage.w) <= 1024u) {
+                    preserve_vision_stage = true;
+                    live_img_rows = unsigned(e.vision_stage.h * e.vision_stage.w);
+                } else {
+                    local_st = merge_purge_status(local_st, HM_ENGINE_E_PROTOCOL);
+                }
+            } else {
+                preserve_vision_stage = true;
+            }
+        } else {
+            local_st = merge_purge_status(local_st, HM_ENGINE_E_PROTOCOL);
+        }
+    }
+    if (can_touch_gpu && snapshot_drained) {
+        auto vst = scrub_vision(e, scope, false, strict, preserve_vision_stage,
+                                live_img_rows, lane_b_synced);
+        if (vst != hipSuccess) {
+            local_st = merge_purge_status(
+                local_st, vst == hipErrorInvalidValue ? HM_ENGINE_E_PROTOCOL : HM_ENGINE_E_HIP);
+        }
+    } else {
+        // Active prefill or unquiesced snapshot DMA: invalidate scope without
+        // queueing GPU memsets against live buffers.
+        e.vision_cache.record_revoke(scope);
+        if (!preserve_vision_stage) e.vision_stage = {};
+    }
     auto matches = [&](const auto &images) {
-        return !images.empty() && images.front().scope_hash == scope;
+        return std::any_of(images.begin(), images.end(),
+                           [&](const ImageStore &img) { return img.scope_hash == scope; });
+    };
+    auto clear_side_maps = [&](uint32_t seq_id) {
+        auto sit = e.seeds.find(seq_id);
+        if (sit != e.seeds.end()) {
+            scrub_host_vec(sit->second.tokens, false);
+            e.seeds.erase(sit);
+        }
+        if (auto pit = e.pending_sp.find(seq_id); pit != e.pending_sp.end()) {
+            explicit_bzero(&pit->second, sizeof(pit->second));
+            e.pending_sp.erase(pit);
+        }
     };
     for (auto it = e.pending_images.begin(); it != e.pending_images.end();) {
         if (matches(it->second)) {
+            if (strict) local_st = merge_purge_status(local_st, HM_ENGINE_E_PROTOCOL);
+            clear_side_maps(it->first);
+            wipe_images_vec(it->second);
             it = e.pending_images.erase(it);
         } else {
             ++it;
         }
     }
     for (auto &[id,seq] : e.seqs) {
+        if (!seq) {
+            local_st = merge_purge_status(local_st, HM_ENGINE_E_PROTOCOL);
+            continue;
+        }
         if (!matches(seq->images)) continue;
-        seq->images.clear();
+        // Purge allows live multimodal invalidation; Revoke requires
+        // cancel-before-revoke and fails closed without corrupting live pages.
+        if (strict) local_st = merge_purge_status(local_st, HM_ENGINE_E_PROTOCOL);
+        wipe_images_vec(seq->images);
         seq->next_image = 0;
     }
-    try { purge_prefixes(e,scope); }
-    catch (...) { ok = false; }
+    bool main_stream_synced = false;
     try {
-        if (e.snapshot_files && !e.snapshot_files->purge(scope)) ok = false;
-    } catch (...) { ok = false; }
-    if (e.fabric.connected && !e.fabric_fatal) {
-        hm_rdma_inline_exchange_t ex{};
-        ex.length = 12;
-        std::memcpy(ex.local,&scope,sizeof(scope));
-        ex.local[8] = ok;
-        auto st = exchange_inline(e,ex,30000000000ULL);
-        if (st != HM_ENGINE_OK) return st;
-        for (auto &peer : ex.peer)
-            if (std::memcmp(peer,ex.local,ex.length)) return HM_ENGINE_E_PROTOCOL;
+        local_st = merge_purge_status(
+            local_st,
+            purge_prefixes(e, scope, op, lane_b_synced, live_img_rows, snapshot_drained,
+                           &main_stream_synced));
+    } catch (...) {
+        local_st = merge_purge_status(local_st, HM_ENGINE_E_LOAD);
     }
-    if (e.fabric_fatal) return HM_ENGINE_E_RDMA;
-    return ok ? HM_ENGINE_OK : HM_ENGINE_E_LOAD;
+    try {
+        if (e.snapshot_files && !e.snapshot_files->purge(scope))
+            local_st = merge_purge_status(local_st, HM_ENGINE_E_LOAD);
+    } catch (...) {
+        local_st = merge_purge_status(local_st, HM_ENGINE_E_LOAD);
+    }
+    if (!strict) {
+        const bool ok = local_st == HM_ENGINE_OK;
+        if (e.fabric.connected && !e.fabric_fatal) {
+            hm_rdma_inline_exchange_t ex{};
+            ex.length = 12;
+            std::memcpy(ex.local, &scope, sizeof(scope));
+            ex.local[8] = uint8_t(ok);
+            auto st = exchange_inline(e, ex, 30000000000ULL);
+            bool match = true;
+            if (st == HM_ENGINE_OK) {
+                for (auto &peer : ex.peer)
+                    if (std::memcmp(peer, ex.local, ex.length)) match = false;
+            }
+            explicit_bzero(&ex, sizeof(ex));
+            if (st != HM_ENGINE_OK) return st;
+            if (!match) return HM_ENGINE_E_PROTOCOL;
+        }
+        const bool need_fabric = e.cfg.world_size > 1;
+        if (e.fabric_fatal || (need_fabric && (!e.fabric.connected || !e.fabric_ready))) {
+            if (need_fabric) e.fabric_fatal = true;
+            return HM_ENGINE_E_RDMA;
+        }
+        if (ok) return HM_ENGINE_OK;
+        return local_st == HM_ENGINE_E_PROTOCOL ? HM_ENGINE_E_PROTOCOL : HM_ENGINE_E_LOAD;
+    }
+
+    // Strict transport scrub + bounded terminal confirmation:
+    //   1) Both GPU streams fenced -> hm_rdma_engine_scrub_begin(rdma, 12) clears
+    //      dirty pools, scratch, inline_tx, and the previous inline parity while
+    //      preserving early peer Round-1 votes in the next parity.
+    //   2) Round 1 (phase=1): all-to-all barrier (12 B) after scrub_begin.
+    //   3) hm_rdma_engine_scrub_finish(rdma) clears the consumed Round-1 parity +
+    //      inline_tx while any early peer Round-2 ACK writes only the other parity.
+    //   4) Round 2 (phase=2): all-rank ACK (12 B) AFTER actual clearing.
+    //   5) Each worker sends one directed final status (phase=3) only to Rank 0.
+    //      The send drains every posted completion and rechecks health before it
+    //      returns; Rank 0 receives both statuses with a bounded timeout and
+    //      accepts only if both are present and valid. Missing/malformed/silent
+    //      workers fail closed.
+    //   6) Rank 0 performs one bounded idle heartbeat exchange at the next inline
+    //      sequence. A worker can post that heartbeat only after its terminal
+    //      status send drained and purge_rank returned to the command loop, so a
+    //      missing sender completion or stale mailbox marker fails closed.
+    auto map_tr_err = [](hm_transport_status_t st) {
+        return (st == HM_TRANSPORT_E_BUSY || st == HM_TRANSPORT_E_RDMA_PROTOCOL)
+                   ? HM_ENGINE_E_PROTOCOL
+                   : HM_ENGINE_E_RDMA;
+    };
+    bool transport_begun = false;
+    if (!can_touch_gpu || !lane_b_synced || !main_stream_synced) {
+        local_st = merge_purge_status(
+            local_st, !can_touch_gpu ? HM_ENGINE_E_PROTOCOL : HM_ENGINE_E_HIP);
+    } else if (!e.fabric.connected || !e.fabric.rdma || e.fabric_fatal) {
+        local_st = merge_purge_status(local_st, HM_ENGINE_E_RDMA);
+    } else {
+        const hm_transport_status_t bst =
+            hm_rdma_engine_scrub_begin(e.fabric.rdma, kRevokeAckBytes);
+        if (bst == HM_TRANSPORT_OK) transport_begun = true;
+        else local_st = merge_purge_status(local_st, map_tr_err(bst));
+    }
+
+    if (e.fabric.connected && !e.fabric_fatal) {
+        auto merge_vote = [&](hm_rdma_inline_exchange_t &ex) {
+            if (ex.local[8] != uint8_t(ex.local[10] == uint8_t(HM_ENGINE_OK)))
+                local_st = merge_purge_status(local_st, HM_ENGINE_E_PROTOCOL);
+            for (auto &peer : ex.peer) {
+                if (std::memcmp(peer, ex.local, 8) ||
+                    peer[9] != ex.local[9] || peer[11] != ex.local[11] ||
+                    peer[8] != uint8_t(peer[10] == uint8_t(HM_ENGINE_OK))) {
+                    local_st = merge_purge_status(local_st, HM_ENGINE_E_PROTOCOL);
+                    continue;
+                }
+                const auto pst = hm_engine_status_t(peer[10]);
+                if (pst != HM_ENGINE_OK && pst != HM_ENGINE_E_PROTOCOL &&
+                    pst != HM_ENGINE_E_INVALID && pst != HM_ENGINE_E_LOAD &&
+                    pst != HM_ENGINE_E_HIP && pst != HM_ENGINE_E_RDMA)
+                    local_st = merge_purge_status(local_st, HM_ENGINE_E_PROTOCOL);
+                else
+                    local_st = merge_purge_status(local_st, pst);
+            }
+        };
+        hm_rdma_inline_exchange_t ex1{};
+        ex1.length = kRevokeAckBytes;
+        std::memcpy(ex1.local, &scope, sizeof(scope));
+        ex1.local[8] = uint8_t(local_st == HM_ENGINE_OK);
+        ex1.local[9] = uint8_t(kRevokeVersion);
+        ex1.local[10] = uint8_t(local_st);
+        ex1.local[11] = 1u;
+        auto st1 = exchange_scrub_vote(e, ex1);
+        if (st1 == HM_ENGINE_OK) merge_vote(ex1);
+        explicit_bzero(&ex1, sizeof(ex1));
+        if (st1 != HM_ENGINE_OK) {
+            e.fabric_fatal = true;
+            return st1;
+        }
+        if (transport_begun) {
+            const hm_transport_status_t fst = hm_rdma_engine_scrub_finish(e.fabric.rdma);
+            if (fst != HM_TRANSPORT_OK)
+                local_st = merge_purge_status(local_st, map_tr_err(fst));
+            else if (hm_rdma_engine_health(e.fabric.rdma) != HM_TRANSPORT_OK)
+                local_st = merge_purge_status(local_st, HM_ENGINE_E_RDMA);
+        }
+        hm_rdma_inline_exchange_t ex2{};
+        ex2.length = kRevokeAckBytes;
+        std::memcpy(ex2.local, &scope, sizeof(scope));
+        ex2.local[8] = uint8_t(local_st == HM_ENGINE_OK);
+        ex2.local[9] = uint8_t(kRevokeVersion);
+        ex2.local[10] = uint8_t(local_st);
+        ex2.local[11] = 2u;
+        auto st2 = exchange_scrub_vote(e, ex2);
+        if (st2 == HM_ENGINE_OK) merge_vote(ex2);
+        explicit_bzero(&ex2, sizeof(ex2));
+        if (st2 != HM_ENGINE_OK) {
+            e.fabric_fatal = true;
+            return st2;
+        }
+        // Directed terminal confirmation after the all-rank phase. Workers only
+        // talk to Rank 0 here, so a later worker-to-worker failure cannot be
+        // accepted as success by the gateway. No rolling round is introduced.
+        hm_rdma_inline_exchange_t fin{};
+        fin.length = kRevokeAckBytes;
+        std::memcpy(fin.local, &scope, sizeof(scope));
+        fin.local[8] = uint8_t(local_st == HM_ENGINE_OK);
+        fin.local[9] = uint8_t(kRevokeVersion);
+        fin.local[10] = uint8_t(local_st);
+        fin.local[11] = uint8_t(kRevokeFinalPhase);
+        if (e.cfg.rank == 0) {
+            const hm_transport_status_t rst = hm_rdma_engine_terminal_status_recv(
+                e.fabric.rdma, fin.peer, kRevokeAckBytes, kCmdTimeoutNs);
+            if (rst != HM_TRANSPORT_OK) {
+                local_st = merge_purge_status(local_st, map_tr_err(rst));
+                explicit_bzero(&fin, sizeof(fin));
+                e.fabric_fatal = true;
+                return local_st == HM_ENGINE_OK ? HM_ENGINE_E_RDMA : local_st;
+            }
+            merge_vote(fin);
+            if (local_st == HM_ENGINE_OK) {
+                const hm_engine_status_t wst = confirm_workers_resumed(e);
+                if (wst != HM_ENGINE_OK)
+                    local_st = merge_purge_status(local_st, wst);
+            }
+        } else {
+            const hm_transport_status_t sst = hm_rdma_engine_terminal_status_send(
+                e.fabric.rdma, fin.local, kRevokeAckBytes, kCmdTimeoutNs);
+            if (sst != HM_TRANSPORT_OK) {
+                local_st = merge_purge_status(local_st, map_tr_err(sst));
+                explicit_bzero(&fin, sizeof(fin));
+                e.fabric_fatal = true;
+                return local_st == HM_ENGINE_OK ? HM_ENGINE_E_RDMA : local_st;
+            }
+        }
+        explicit_bzero(&fin, sizeof(fin));
+    }
+    if (e.fabric.rdma && hm_rdma_engine_health(e.fabric.rdma) != HM_TRANSPORT_OK)
+        local_st = merge_purge_status(local_st, HM_ENGINE_E_RDMA);
+    if (e.fabric_fatal || !e.fabric.connected || !e.fabric_ready) {
+        e.fabric_fatal = true;
+        return HM_ENGINE_E_RDMA;
+    }
+    if (local_st == HM_ENGINE_OK) return HM_ENGINE_OK;
+    e.fabric_fatal = true;
+    return local_st;
 }
 
 hm_engine_status_t run_worker(Engine &e) {
@@ -1635,11 +2247,11 @@ hm_engine_status_t run_worker(Engine &e) {
             next_layer = cancel || next_layer+1 == kVisionLayers ? 0 : next_layer+1;
             continue;
         }
-        if (cmd == kCmdPurge) {
-            next_layer = 0;
+        if (cmd == kCmdPurge || cmd == kCmdRevoke) {
+            if (cmd == kCmdPurge) next_layer = 0;
             uint64_t scope = word_count | (uint64_t(step_lo)<<32);
             if (!scope) return HM_ENGINE_E_PROTOCOL;
-            st = purge_rank(e,scope);
+            st = purge_rank(e, scope, cmd == kCmdRevoke ? ScopeOp::Revoke : ScopeOp::Purge);
             if (st != HM_ENGINE_OK) return st;
             continue;
         }
@@ -1667,6 +2279,7 @@ hm_engine_status_t run_worker(Engine &e) {
         ops::set_ctx(e.stream, e.device_error);
         clear_device_error(e);
         st = execute_and_clear_images(e, plan, nullptr, nullptr);
+        if (st == HM_ENGINE_OK) st = snapshot_publish(e);
         if (st != HM_ENGINE_OK) {
             std::fprintf(stderr,
                          "halomesh_runtime: worker forward_execute failed: %d step=%llu hip_last=%d\n",
@@ -1675,7 +2288,6 @@ hm_engine_status_t run_worker(Engine &e) {
             e.fabric_fatal.store(true, std::memory_order_release);
             return st;
         }
-        snapshot_publish(e);
         e.last_step_id = plan.step_id;
     }
 }
@@ -1722,7 +2334,7 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_create(const hm_engine_co
 extern "C" HM_RUNTIME_API void hm_engine_destroy(hm_engine_t *eng) {
     if (!eng) return;
     try {
-        engine_release_fabric(static_cast<Engine &>(*eng));
+        if (!engine_release_fabric(static_cast<Engine &>(*eng))) return;
         tokenizer_free(static_cast<Engine &>(*eng));
         delete static_cast<hm_engine *>(eng);
     } catch (...) {
@@ -1759,6 +2371,7 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_step_batch(hm_engine_t *e
         if (validate_engine(eng) != HM_ENGINE_OK || !batch) return HM_ENGINE_E_INVALID;
         return run_step(*eng, *batch, cb, cb_ctx);
     } catch (...) {
+        if (eng) eng->fabric_fatal.store(true, std::memory_order_release);
         return HM_ENGINE_E_CAPACITY;
     }
 }
@@ -1902,21 +2515,41 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_vision_slice(
     }
 }
 
-extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_purge_scope(hm_engine_t *eng, uint64_t scope) {
+static hm_engine_status_t dispatch_scope_op(hm_engine_t *eng, uint64_t scope, ScopeOp op) {
     if (!eng || eng->cfg.rank || !scope) return HM_ENGINE_E_INVALID;
+    const bool strict = op == ScopeOp::Revoke;
     try {
         std::lock_guard step(eng->step_mu);
         std::lock_guard fabric(eng->fabric_mu);
-        if (eng->fabric.connected && !eng->fabric_fatal) {
-            auto st = exchange_cmd(*eng,kCmdPurge,uint32_t(scope),uint32_t(scope>>32),nullptr,nullptr,nullptr);
-            if (st != HM_ENGINE_OK) eng->fabric_fatal = true;
+        const bool need_fabric = strict || eng->cfg.world_size > 1;
+        if (need_fabric && (!eng->fabric.connected || !eng->fabric_ready)) {
+            eng->fabric_fatal = true;
+            (void)purge_rank(*eng, scope, op);
+            return HM_ENGINE_E_RDMA;
         }
-        auto st = purge_rank(*eng,scope);
-        if (eng->fabric.connected && st != HM_ENGINE_OK) eng->fabric_fatal = true;
+        hm_engine_status_t cmd_st = HM_ENGINE_OK;
+        if (eng->fabric.connected && !eng->fabric_fatal) {
+            const uint32_t cmd = strict ? kCmdRevoke : kCmdPurge;
+            cmd_st = exchange_cmd(*eng, cmd, uint32_t(scope), uint32_t(scope >> 32),
+                                  nullptr, nullptr, nullptr);
+            if (cmd_st != HM_ENGINE_OK) eng->fabric_fatal = true;
+        }
+        auto st = purge_rank(*eng, scope, op);
+        if (cmd_st != HM_ENGINE_OK) return cmd_st;
+        if ((eng->fabric.connected || need_fabric) && st != HM_ENGINE_OK) eng->fabric_fatal = true;
         return st;
     } catch (...) {
+        if (eng->fabric.connected || strict || eng->cfg.world_size > 1) eng->fabric_fatal = true;
         return HM_ENGINE_E_PROTOCOL;
     }
+}
+
+extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_purge_scope(hm_engine_t *eng, uint64_t scope) {
+    return dispatch_scope_op(eng, scope, ScopeOp::Purge);
+}
+
+extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_revoke_scope(hm_engine_t *eng, uint64_t scope) {
+    return dispatch_scope_op(eng, scope, ScopeOp::Revoke);
 }
 
 extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_images_scoped(
@@ -1926,11 +2559,12 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_images_scoped(
         if (validate_engine(eng) != HM_ENGINE_OK) return HM_ENGINE_E_INVALID;
         if (n_images && !images) return HM_ENGINE_E_INVALID;
         if (n_images > 32) return HM_ENGINE_E_CAPACITY;
-        // Copy outside step_mu, but never install across a completed purge.
-        uint64_t epoch;
+        // Copy outside step_mu, but never install across a completed purge/revoke.
+        uint64_t epoch, revoke_seq;
         {
             std::lock_guard lock(eng->step_mu);
             epoch = eng->vision_cache.epoch;
+            revoke_seq = eng->vision_cache.revoke_seq;
         }
         std::vector<ImageStore> store;
         store.reserve(n_images);
@@ -1950,7 +2584,9 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_images_scoped(
             return a.image_index < b.image_index;
         });
         std::lock_guard<std::mutex> lk(eng->step_mu);
-        if (eng->vision_cache.epoch != epoch || eng->pending_prefix.contains(seq_id) ||
+        if (eng->vision_cache.epoch != epoch ||
+            eng->vision_cache.revoked_since(revoke_seq, scope_hash) ||
+            eng->pending_prefix.contains(seq_id) ||
             (eng->vision_stage.cursor && eng->vision_stage.seq_id == seq_id))
             return HM_ENGINE_E_INVALID;
         auto it = eng->seqs.find(seq_id);
@@ -2004,8 +2640,12 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_seed_drafts(
         if (count && !eng->suffix_limit) return HM_ENGINE_OK;
         std::lock_guard<std::mutex> lock(eng->step_mu);
         if (!count) {
-            eng->seeds.erase(seq_id);
+            if (auto sit = eng->seeds.find(seq_id); sit != eng->seeds.end()) {
+                scrub_host_vec(sit->second.tokens, false);
+                eng->seeds.erase(sit);
+            }
             if (auto *s = seq_lookup(*eng,seq_id,false); s && s->external_source) {
+                explicit_bzero(s->pending_drafts, sizeof(s->pending_drafts));
                 s->external_source = s->pending_draft_count = 0;
                 s->pending_q_deterministic = s->suffix_hit = false;
             }
@@ -2024,7 +2664,7 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_set_text_mode(
         if (!eng || eng->cfg.rank || mode > 1) return HM_ENGINE_E_INVALID;
         std::lock_guard<std::mutex> lock(eng->step_mu);
         if (eng->omit_text != bool(mode)) {
-            for (auto &[id,s] : eng->seqs) s->pending_utf8.clear();
+            for (auto &[id,s] : eng->seqs) scrub_host_string(s->pending_utf8);
             eng->omit_text = mode;
         }
         return HM_ENGINE_OK;

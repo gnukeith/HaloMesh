@@ -808,6 +808,10 @@ impl Scheduler {
         self.backend.is_available()
     }
 
+    pub(crate) fn completion_broken(&self) -> Option<Arc<AtomicBool>> {
+        self.backend.completion_broken()
+    }
+
     pub fn supports_prefix_cache(&self) -> bool {
         self.backend.supports_prefix_cache()
     }
@@ -828,17 +832,42 @@ impl Scheduler {
         self.fabric_gate.as_ref()
     }
 
+    pub fn fabric_gate_arc(&self) -> Arc<FabricGate> {
+        self.fabric_gate.clone()
+    }
+
     pub fn speculator(&self) -> &Mutex<SuffixSpeculator> {
         self.speculator.as_ref()
     }
 
     /// Purge every speculation store and parked session owned by `user_id`.
     pub fn purge_user(&self, user_id: u32) -> usize {
-        let removed = match self.speculator.lock() {
+        let removed = self.purge_speculation_user(user_id);
+        removed.saturating_add(self.backend.purge_sessions(user_id))
+    }
+
+    /// Checked purge: speculation cleanup always runs, then an engine purge
+    /// failure propagates instead of masquerading as a zero removed count.
+    pub fn try_purge_user(
+        &self,
+        user_id: u32,
+        canonical_scope: u64,
+        token: u64,
+    ) -> Result<usize, BackendError> {
+        let before = self.purge_speculation_user(user_id);
+        let engine = self
+            .backend
+            .try_purge_sessions_for(user_id, canonical_scope, token);
+        let after = self.purge_speculation_user(user_id);
+        let engine_removed = engine?;
+        Ok(before.saturating_add(after).saturating_add(engine_removed))
+    }
+
+    fn purge_speculation_user(&self, user_id: u32) -> usize {
+        match self.speculator.lock() {
             Ok(mut speculator) => speculator.purge_user(user_id),
             Err(poisoned) => poisoned.into_inner().purge_user(user_id),
-        };
-        removed.saturating_add(self.backend.purge_sessions(user_id))
+        }
     }
 
     pub fn plan_ragged_batch(&self, work: &[PendingUserWork]) -> Vec<PlanEntry> {
@@ -1149,7 +1178,13 @@ impl Scheduler {
             if self.keys.epoch() != epoch || !self.keys.dispatch_gate(auth, seq_owner) {
                 return Err(SchedulerError::KeyRevoked);
             }
-            DispatchTicket { _private: () }
+            DispatchTicket {
+                _private: (),
+                gate: Some(crate::ffi::DispatchGate {
+                    keys: self.keys.clone(),
+                    auth: auth.clone(),
+                }),
+            }
         };
         let completion_lease = lease.clone();
         let driver: BackendCompletionFn = Box::new(move |outcome: BackendCompletion| {

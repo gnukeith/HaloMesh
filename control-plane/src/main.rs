@@ -3,7 +3,8 @@
 use std::env;
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 unsafe extern "C" {
     fn _exit(status: std::ffi::c_int) -> !;
@@ -369,8 +370,7 @@ fn build_audio() -> Result<Arc<dyn AudioBackend>, Box<dyn Error>> {
     .map_err(|err| format!("failed to attach live NPU audio worker: {err}").into())
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     // Secure default: bind loopback unless the operator explicitly selects an interface.
     let bind = env::var("HALOMESH_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let keys_db = env::var("HALOMESH_KEYS_DB").unwrap_or_else(|_| "keys.db".to_owned());
@@ -411,11 +411,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let coalescer = Arc::new(PrefixCoalescer::new());
     // A configured live component must attach cleanly; never fall back to a
     // placeholder when its library, shards, fabric, model, or NPU is missing.
-    let backend = build_backend(&tokenizer_path)?;
-    let monitor_backend = backend.is_available();
-    let watch_backend = backend.clone();
+    let trace_sink_cfg = if let Some(sink_url) = configured_env("HALOMESH_TRACE_SINK_URL")? {
+        Some((sink_url, configured_env("HALOMESH_TRACE_SINK_TOKEN")?))
+    } else {
+        None
+    };
     let armor = build_armor()?;
     let audio = build_audio()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let backend = build_backend(&tokenizer_path)?;
+    let monitor_backend = backend.is_available();
+    let backend_owner = Arc::clone(&backend);
+    let backend_drop_done = backend_owner.drop_signal();
+    let backend_weak: Weak<dyn Backend> = Arc::downgrade(&backend);
+    let watch_backend: Weak<dyn Backend> = Arc::downgrade(&backend);
+    let armor_owner = Arc::clone(&armor);
+    let audio_owner = Arc::clone(&audio);
     let scheduler = Arc::new(Scheduler::new(
         keys.clone(),
         budget,
@@ -431,7 +444,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let metrics = Arc::new(Metrics::new());
     let mut config = AppConfig::default();
     if let Some(secs) = backend_timeout_secs {
-        let timeout = std::time::Duration::from_secs(secs);
+        let timeout = Duration::from_secs(secs);
         config.backend_timeout = timeout;
         config.stream_idle_timeout = config.stream_idle_timeout.max(timeout);
     }
@@ -439,75 +452,160 @@ async fn main() -> Result<(), Box<dyn Error>> {
     config.max_tokens_limit = config.max_tokens_limit.min(max_context_tokens as u32);
     config.served_model = served_model;
     config.vision_enabled = vision_enabled;
-    if let Some(sink_url) = configured_env("HALOMESH_TRACE_SINK_URL")? {
-        let sink_token = configured_env("HALOMESH_TRACE_SINK_TOKEN")?;
-        config.trace_sink = Some(
-            TraceSink::spawn(&sink_url, sink_token)
-                .map_err(|err| format!("failed to configure trace sink: {err}"))?,
-        );
+    #[cfg(feature = "private-completion-receipt")]
+    {
+        config.receipt_sink = halomesh_control_plane::receipt::ReceiptSink::from_env()?;
     }
-    let state = AppState {
-        keys,
-        cache,
-        coalescer,
-        scheduler,
-        armor,
-        audio,
-        metrics,
-        tokenizer,
-        config,
-    };
-    let app = build_router(state);
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
-    let listener = listener.tap_io(|stream| {
-        stream
-            .set_nodelay(true)
-            .expect("TCP_NODELAY is required for the streaming gateway");
-    });
+
     let fatal_exit = Arc::new(AtomicBool::new(false));
     let fatal_exit_shutdown = fatal_exit.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let ctrl_c = async {
-                let _ = tokio::signal::ctrl_c().await;
-            };
-            if monitor_backend {
-                let fatal_watch = async {
-                    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
-                    loop {
-                        ticker.tick().await;
-                        if !watch_backend.is_available() {
-                            eprintln!(
-                                "halomesh-control-plane: backend entered fatal state; exiting for supervisor restart"
-                            );
-                            fatal_exit_shutdown.store(true, Ordering::Release);
-                            // Bound full shutdown + teardown so a wedged client or HIP/RDMA
-                            // driver cannot block systemd Restart=on-failure recovery.
-                            std::thread::spawn(|| {
-                                std::thread::sleep(std::time::Duration::from_secs(5));
+    let serve_result: Result<(), Box<dyn Error>> = rt.block_on(async move {
+        if let Some((sink_url, sink_token)) = trace_sink_cfg {
+            config.trace_sink = Some(
+                TraceSink::spawn(&sink_url, sink_token)
+                    .map_err(|err| format!("failed to configure trace sink: {err}"))?,
+            );
+        }
+        let state = AppState {
+            keys,
+            cache,
+            coalescer,
+            scheduler,
+            armor,
+            audio,
+            metrics,
+            tokenizer,
+            config,
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind(&bind).await?;
+        let listener = listener.tap_io(|stream| {
+            stream
+                .set_nodelay(true)
+                .expect("TCP_NODELAY is required for the streaming gateway");
+        });
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let stop_signal = async {
+                    #[cfg(unix)]
+                    {
+                        let mut sigterm = match tokio::signal::unix::signal(
+                            tokio::signal::unix::SignalKind::terminate(),
+                        ) {
+                            Ok(sig) => Some(sig),
+                            Err(err) => {
                                 eprintln!(
-                                    "halomesh-control-plane: shutdown timed out after fatal backend fault; forcing exit"
+                                    "halomesh-control-plane: failed to register SIGTERM handler: {err}"
                                 );
-                                // SAFETY: immediate process termination after bounded teardown grace.
-                                unsafe { _exit(1) };
-                            });
-                            // Allow in-flight HTTP 503 responses to flush before closing listener.
-                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                            break;
+                                None
+                            }
+                        };
+                        let term = async {
+                            if let Some(ref mut s) = sigterm {
+                                let _ = s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        };
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            () = term => {}
                         }
                     }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
                 };
-                tokio::select! {
-                    () = ctrl_c => {}
-                    () = fatal_watch => {}
+                if monitor_backend {
+                    let fatal_watch = async {
+                        let mut ticker = tokio::time::interval(Duration::from_millis(500));
+                        loop {
+                            ticker.tick().await;
+                            match watch_backend.upgrade() {
+                                Some(active) if !active.is_available() => {
+                                    drop(active);
+                                    eprintln!(
+                                        "halomesh-control-plane: backend entered fatal state; exiting for supervisor restart"
+                                    );
+                                    fatal_exit_shutdown.store(true, Ordering::Release);
+                                    // Bound full shutdown + teardown (above 250 ms flush + 2 s
+                                    // runtime drain + 6 s C++ teardown sum) so a wedged client or
+                                    // HIP/RDMA driver cannot block systemd recovery.
+                                    std::thread::spawn(|| {
+                                        std::thread::sleep(Duration::from_secs(12));
+                                        eprintln!(
+                                            "halomesh-control-plane: shutdown timed out after fatal backend fault; forcing exit"
+                                        );
+                                        // SAFETY: immediate process termination after bounded teardown grace.
+                                        unsafe { _exit(1) };
+                                    });
+                                    // Allow in-flight HTTP 503 responses to flush before closing listener.
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                    break;
+                                }
+                                None => break,
+                                _ => {}
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        () = stop_signal => {}
+                        () = fatal_watch => {}
+                    }
+                } else {
+                    stop_signal.await;
                 }
-            } else {
-                ctrl_c.await;
+            })
+            .await?;
+        Ok(())
+    });
+
+    // Wake any queued/blocked backend calls (such as admin purges) before
+    // draining Tokio connection and blocking tasks past axum's drop boundary.
+    backend_owner.begin_shutdown();
+    rt.shutdown_timeout(Duration::from_secs(2));
+    drop(backend_owner);
+    drop(armor_owner);
+    drop(audio_owner);
+    if let Some(done_signal) = backend_drop_done {
+        let (mu, cv) = done_signal.as_ref();
+        let guard = mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (guard, timeout) = cv
+            .wait_timeout_while(guard, Duration::from_secs(7), |finished| !*finished)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if timeout.timed_out() && !*guard {
+            eprintln!(
+                "halomesh-control-plane: backend teardown still in progress at exit (strong_count={})",
+                backend_weak.strong_count()
+            );
+        }
+    } else {
+        for _ in 0..200 {
+            if backend_weak.strong_count() == 0 {
+                break;
             }
-        })
-        .await?;
-    if fatal_exit.load(Ordering::Acquire) {
-        std::process::exit(1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if backend_weak.strong_count() > 0 {
+            eprintln!(
+                "halomesh-control-plane: backend handle still referenced at exit (strong_count={})",
+                backend_weak.strong_count()
+            );
+        }
     }
-    Ok(())
+
+    let exit_code = match serve_result {
+        Ok(()) => i32::from(fatal_exit.load(Ordering::Acquire)),
+        Err(err) => {
+            eprintln!("halomesh-control-plane: server error: {err}");
+            1
+        }
+    };
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    // SAFETY: Tokio runtime has drained and Backend::drop (hm_engine_destroy)
+    // has completed (or reached its bounded timeout); bypass libc atexit so
+    // detached background threads cannot race OpenSSL/ROCr finalizers.
+    unsafe { _exit(exit_code) };
 }

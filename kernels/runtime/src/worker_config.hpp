@@ -87,7 +87,8 @@ inline int run_configured_rank(hm_engine_status_t (*run)(hm_engine_t *)) {
                      int(st), lout.error_stage, lout.error_file,
                      static_cast<unsigned long long>(lout.error_tensor_id));
         hm_engine_destroy(eng);
-        return 1;
+        std::fflush(nullptr);
+        _exit(1);
     }
     hm_runtime_fabric_config_t fc{};
     fc.abi_version = HM_RUNTIME_ABI_VERSION;
@@ -98,7 +99,8 @@ inline int run_configured_rank(hm_engine_status_t (*run)(hm_engine_t *)) {
     if (key.empty()) {
         std::fprintf(stderr, "halomesh_worker: HALOMESH_KEY required\n");
         hm_engine_destroy(eng);
-        return 2;
+        std::fflush(nullptr);
+        _exit(2);
     }
     fc.key_path = key.c_str();
     std::string l0 = env_str("HALOMESH_LINK0"), l1 = env_str("HALOMESH_LINK1");
@@ -107,7 +109,8 @@ inline int run_configured_rank(hm_engine_status_t (*run)(hm_engine_t *)) {
     if (!parse_link(l0, &fc.links[0], &peer0, ls0) || !parse_link(l1, &fc.links[1], &peer1, ls1)) {
         std::fprintf(stderr, "halomesh_worker: invalid HALOMESH_LINK0/1 format\n");
         hm_engine_destroy(eng);
-        return 2;
+        std::fflush(nullptr);
+        _exit(2);
     }
     std::string e1 = env_str("HALOMESH_ENGRAM1"), e14 = env_str("HALOMESH_ENGRAM14");
     std::string tmap = env_str("HALOMESH_TOKEN_MAP");
@@ -119,7 +122,8 @@ inline int run_configured_rank(hm_engine_status_t (*run)(hm_engine_t *)) {
     if (st != HM_ENGINE_OK) {
         std::fprintf(stderr, "hm_engine_connect_fabric failed: %d\n", int(st));
         hm_engine_destroy(eng);
-        return 1;
+        std::fflush(nullptr);
+        _exit(1);
     }
     st = run(eng);
     if (st != HM_ENGINE_OK) {
@@ -127,11 +131,8 @@ inline int run_configured_rank(hm_engine_status_t (*run)(hm_engine_t *)) {
         std::fflush(stderr);
     }
     hm_engine_destroy(eng);
-    if (st != HM_ENGINE_OK) {
-        // Bypass ROCm/HSA static destructors on fatal exit so a wedged GPU queue
-        // cannot block process termination and systemd Restart=on-failure.
-        std::fflush(nullptr);
-        _exit(1);
-    }
-    return 0;
+    // Bypass OpenSSL/ROCm static destructors after bounded teardown so any
+    // detached snapshot writer or retained worker cannot race process exit.
+    std::fflush(nullptr);
+    _exit(st == HM_ENGINE_OK ? 0 : 1);
 }
