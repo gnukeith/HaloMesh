@@ -1232,7 +1232,9 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
 }
 
 hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
-                                 unsigned active, uint64_t step) {
+                                 unsigned active, uint64_t step,
+                                 bool *stream_drained, bool *device_work) {
+    if (device_work) *device_work = false;
     if (requests.size() > kSpecSlots || active > kSpecSlots) return HM_ENGINE_E_CAPACITY;
     if (e.draft_mode == ledger::DraftMode::LearnedDspine2Only && !e.w.dspine2)
         return HM_ENGINE_E_INVALID;
@@ -1245,7 +1247,7 @@ hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> reques
     auto st = plan_drafts(e, requests, active, batch, e.suffix_limit ? step : 0);
     if (st != HM_ENGINE_OK || !batch.size) return st;
     if (!draft_learned_enabled(e)) return HM_ENGINE_E_PROTOCOL;
-    return run_drafts(e, batch, step);
+    return run_drafts_ex(e, batch, step, stream_drained, device_work);
 }
 
 // Resolve the surviving offers on all ranks after the normal plan broadcast,
@@ -1369,12 +1371,18 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
     return HM_ENGINE_OK;
 }
 
-hm_engine_status_t run_drafts(Engine &e, const DraftBatch &batch, uint64_t step) {
-    hm_engine_status_t st;
+hm_engine_status_t run_drafts_ex(Engine &e, const DraftBatch &batch, uint64_t step,
+                                 bool *stream_drained, bool *device_work) {
+    if (device_work) *device_work = false;
     if (!draft_learned_enabled(e)) return HM_ENGINE_E_PROTOCOL;
     if (e.draft_mode == ledger::DraftMode::LearnedDspine2Only && !e.w.dspine2)
         return HM_ENGINE_E_INVALID;
+    if (!batch.size) return HM_ENGINE_OK;
+    if (device_work) *device_work = true;
+    hm_engine_status_t st;
     if (e.w.dspine2) {
+        bool drained = false;
+        bool any = false;
         for (bool greedy : {true, false}) {
             Dspine2Batch group;
             for (unsigned i = 0; i < batch.size; ++i) {
@@ -1388,16 +1396,23 @@ hm_engine_status_t run_drafts(Engine &e, const DraftBatch &batch, uint64_t step)
                                prev ? seq.dfly_prev_topk : nullptr))
                     return HM_ENGINE_E_PROTOCOL;
                 if (group.size == kDspine2Slots) {
-                    st = dspine2_draft_batch(e, group, greedy, step);
+                    bool d = false;
+                    st = dspine2_draft_batch(e, group, greedy, step, &d);
                     if (st != HM_ENGINE_OK) return st;
+                    drained = any ? (drained && d) : d;
+                    any = true;
                     group = {};
                 }
             }
             if (group.size) {
-                st = dspine2_draft_batch(e, group, greedy, step);
+                bool d = false;
+                st = dspine2_draft_batch(e, group, greedy, step, &d);
                 if (st != HM_ENGINE_OK) return st;
+                drained = any ? (drained && d) : d;
+                any = true;
             }
         }
+        if (stream_drained) *stream_drained = any && drained;
         return HM_ENGINE_OK;
     }
     if (!e.w.dfly) {
@@ -1413,6 +1428,7 @@ hm_engine_status_t run_drafts(Engine &e, const DraftBatch &batch, uint64_t step)
             st = dspark_draft_batch(e,group,step);
             if (st != HM_ENGINE_OK) return st;
         }
+        if (stream_drained) *stream_drained = false;
         return HM_ENGINE_OK;
     }
     for (bool greedy : {true,false}) {
@@ -1437,7 +1453,12 @@ hm_engine_status_t run_drafts(Engine &e, const DraftBatch &batch, uint64_t step)
             if (st != HM_ENGINE_OK) return st;
         }
     }
+    if (stream_drained) *stream_drained = false;
     return HM_ENGINE_OK;
+}
+
+hm_engine_status_t run_drafts(Engine &e, const DraftBatch &batch, uint64_t step) {
+    return run_drafts_ex(e, batch, step, nullptr, nullptr);
 }
 
 } // namespace hmrt

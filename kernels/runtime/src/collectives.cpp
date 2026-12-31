@@ -989,9 +989,9 @@ void clear_device_error(Engine &e) {
     }
 }
 
-hm_engine_status_t check_device_error(Engine &e) {
+hm_engine_status_t check_device_error(Engine &e, bool stream_synced) {
     if (!e.device_error) return HM_ENGINE_OK;
-    if (hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) != hipSuccess)
+    if (!stream_synced && hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) != hipSuccess)
         return HM_ENGINE_E_HIP;
     uint32_t err = 0;
     if (e.device_error_mapped && e.device_error_host) {

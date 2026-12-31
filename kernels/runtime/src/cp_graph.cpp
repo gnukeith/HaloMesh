@@ -155,6 +155,10 @@ hm_engine_status_t CpProgram::progress(Engine &e) {
     return HM_ENGINE_OK;
 }
 
+void CpProgram::reset_graphs() {
+    for (auto &graph : graphs) graph.reset();
+}
+
 hm_engine_status_t CpProgram::replay(Engine &e, unsigned shape, EngramPrefetch::Job &job) {
     using Worker = Engine::PrefillWorker;
     auto &w = e.worker;

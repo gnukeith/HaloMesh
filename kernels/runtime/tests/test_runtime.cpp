@@ -4215,6 +4215,92 @@ static void test_decode_graphs() {
     CHECK(decode_shape(1,UINT32_MAX) < 0);
 }
 
+static void test_wave4_graph_and_sync_contracts() {
+    for (unsigned rows : {1u,6u,8u,12u,16u}) {
+        const int shape = decode_graph_shape(true, rows, 0, 1, 0, 0, rows > 1, false, false, true);
+        CHECK(shape == decode_shape(rows, 0));
+        CHECK(decode_graph_shape(true, rows, kIndexTopK - rows, 1, 0, 0, rows > 1, false, false,
+                                 true) == shape);
+        CHECK(decode_graph_shape(true, rows, kIndexTopK - rows + 1, 1, 0, 0, rows > 1, false,
+                                 false, true) < 0);
+        CHECK(decode_graph_shape(false, rows, 0, 1, 0, 0, rows > 1, false, false, true) < 0);
+        CHECK(decode_graph_shape(true, rows, 0, 2, 0, 0, rows > 1, false, false, true) < 0);
+        CHECK(decode_graph_shape(true, rows, 0, 1, 1, 0, rows > 1, false, false, true) < 0);
+        CHECK(decode_graph_shape(true, rows, 0, 1, 0, 1, rows > 1, false, false, true) < 0);
+        CHECK(decode_graph_shape(true, rows, 0, 1, 0, 0, !(rows > 1), false, false, true) < 0);
+        CHECK(decode_graph_shape(true, rows, 0, 1, 0, 0, rows > 1, true, false, true) < 0);
+        CHECK(decode_graph_shape(true, rows, 0, 1, 0, 0, rows > 1, false, true, true) < 0);
+        CHECK(decode_graph_shape(true, rows, 0, 1, 0, 0, rows > 1, false, false, false) < 0);
+    }
+    for (unsigned rows : {0u,2u,3u,4u,5u,7u,9u,10u,11u,13u,14u,15u,17u,32u})
+        CHECK(decode_graph_shape(true, rows, 0, 1, 0, 0, rows > 1, false, false, true) < 0);
+    CHECK(decode_graph_shape(true, 1, kIndexTopK - 1, 1, 0, 0, false, false, false, true) == 0);
+
+    {
+        const char *old_cp = std::getenv("HALOMESH_CP_GRAPH");
+        const char *old_t1 = std::getenv("HALOMESH_TIER1_FUSIONS");
+        const std::optional<std::string> saved_cp =
+            old_cp ? std::optional<std::string>(old_cp) : std::nullopt;
+        const std::optional<std::string> saved_t1 =
+            old_t1 ? std::optional<std::string>(old_t1) : std::nullopt;
+        CHECK(unsetenv("HALOMESH_TIER1_FUSIONS") == 0);
+        Engine e;
+        CHECK(unsetenv("HALOMESH_CP_GRAPH") == 0);
+        CHECK(runtime_options(e) && !e.cp_graph && !e.cp_graph_explicit);
+        CHECK(setenv("HALOMESH_CP_GRAPH", "0", 1) == 0);
+        CHECK(runtime_options(e) && !e.cp_graph && e.cp_graph_explicit);
+        CHECK(setenv("HALOMESH_CP_GRAPH", "1", 1) == 0);
+        CHECK(runtime_options(e) && e.cp_graph && e.cp_graph_explicit);
+        CHECK(setenv("HALOMESH_CP_GRAPH", "2", 1) == 0);
+        CHECK(!runtime_options(e));
+        CHECK((saved_cp ? setenv("HALOMESH_CP_GRAPH", saved_cp->c_str(), 1)
+                        : unsetenv("HALOMESH_CP_GRAPH")) == 0);
+        CHECK((saved_t1 ? setenv("HALOMESH_TIER1_FUSIONS", saved_t1->c_str(), 1)
+                        : unsetenv("HALOMESH_TIER1_FUSIONS")) == 0);
+    }
+
+    {
+        Engine e;
+        uint32_t err = 0;
+        e.device_error = &err;
+        e.device_error_host = &err;
+        e.device_error_mapped = true;
+        CHECK(check_device_error(e, true) == HM_ENGINE_OK);
+        err = 1;
+        CHECK(check_device_error(e, true) == HM_ENGINE_E_HIP);
+        err = 0;
+        e.device_error = nullptr;
+        CHECK(check_device_error(e, true) == HM_ENGINE_OK);
+        CHECK(check_device_error(e) == HM_ENGINE_OK);
+    }
+
+    {
+        Engine e;
+        e.graphs.resize(2);
+        e.graphs[0].tx = reinterpret_cast<void *>(uintptr_t(0x1000));
+        e.graphs[1].tx = reinterpret_cast<void *>(uintptr_t(0x2000));
+        e.warmed[0] = e.warmed[4] = true;
+        e.cp = std::make_unique<CpProgram>();
+        e.cp->graphs[2].tx = reinterpret_cast<void *>(uintptr_t(0x3000));
+        invalidate_decode_graphs(e);
+        CHECK(!e.graphs[0].tx && !e.graphs[1].tx);
+        CHECK(!e.warmed[0] && !e.warmed[4]);
+        CHECK(!e.cp->graphs[2].tx);
+    }
+
+    {
+        Engine e;
+        DraftBatch empty{};
+        bool drained = true, work = true;
+        CHECK(run_drafts_ex(e, empty, 1, &drained, &work) == HM_ENGINE_OK);
+        CHECK(!work && drained);
+        std::span<const DraftRequest> none;
+        work = true;
+        CHECK(propose_batch(e, none, 0, 1, &drained, &work) == HM_ENGINE_OK);
+        CHECK(!work && drained);
+    }
+}
+
 static void test_device_draft_batch(const DraftBatch &input) {
     if (!gpu_tests()) return;
     DsparkBatch batch;
@@ -8803,6 +8889,7 @@ int main(int argc, char **argv) {
     test_batched_spec();
     test_mixed_batch();
     test_decode_graphs();
+    test_wave4_graph_and_sync_contracts();
     test_device_graphs();
     test_dfly_groups();
     test_draft_batch();

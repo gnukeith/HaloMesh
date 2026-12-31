@@ -930,7 +930,7 @@ hm_engine_status_t dspine2_init_caches(Engine &e) {
     if (auto st = agree_init_status(chunk_st); st != HM_ENGINE_OK) return st;
 
     if (hipStreamSynchronize(stream) != hipSuccess) return HM_ENGINE_E_HIP;
-    return check_device_error(e);
+    return check_device_error(e, true);
 }
 
 hm_engine_status_t dspine2_save_predecessor(Engine &e, SeqState &s, uint32_t first, uint32_t count) {
@@ -1070,7 +1070,8 @@ hm_engine_status_t dspine2_save_predecessor(Engine &e, SeqState &s, uint32_t fir
 }
 
 hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, bool greedy,
-                                       uint64_t step) {
+                                       uint64_t step, bool *stream_drained) {
+    if (stream_drained) *stream_drained = false;
     if (!e.w.dspine2 || !batch.size || batch.size > kDspine2Slots) return HM_ENGINE_E_INVALID;
     const auto &d = *e.w.dspine2;
     if (!d.tail_gu_e_cache || !d.tail_gu_h || !d.core_head_bal || !d.core_embed_rep)
@@ -1430,7 +1431,10 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
         }
     }
 
-    if (eff_max_count <= 1u || !active_mask) return HM_ENGINE_OK;
+    if (eff_max_count <= 1u || !active_mask) {
+        if (stream_drained) *stream_drained = (max_count <= 1u) && !e.pipe;
+        return HM_ENGINE_OK;
+    }
 
     const size_t tail_id_count = size_t(eff_max_count - 1u) * bs * k_cand;
     if (e.dspine2_step_ids.size() < tail_id_count) e.dspine2_step_ids.resize(tail_id_count);
@@ -1543,6 +1547,7 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
         }
         active_mask = agreed.active_mask;
     }
+    if (stream_drained) *stream_drained = !e.pipe;
     return HM_ENGINE_OK;
 }
 
