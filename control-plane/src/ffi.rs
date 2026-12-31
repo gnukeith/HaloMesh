@@ -20,13 +20,18 @@ use tokio::sync::Notify;
 
 use crate::keys::{AuthContext, KeyStore};
 use crate::prefix::{IMAGE_TOKEN_ID, MAX_IMAGE_ROWS};
-use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, MAX_SUFFIX_K};
+use crate::scheduler::{
+    AdmissionLease, BlockingSink, CommittedFairness, DEFAULT_COMMITTED_FLOOR_TOKENS,
+    DEFAULT_FAIRNESS_LEAD_CAP, DEFAULT_MAX_COMMIT_GAP_NS, FabricGate, MAX_FAIRNESS_LEAD_CAP,
+    MAX_SUFFIX_K,
+};
 use crate::session::{
     DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_state_hash,
     session_ttl,
 };
 use crate::speculation::{SpecScope, SuffixSpeculator};
 use crate::template::DsmlTemplatePlan;
+use crate::trace_sink::{RequestTimeline, monotonic_now_ns};
 
 /// Proof that a batch passed `Scheduler` admission (`halomesh_core::dispatch_gate`,
 /// `seq_try_admit`, `choose_prefill_chunk`, and `MemoryBudget::try_reserve`).
@@ -892,6 +897,7 @@ pub struct ImageRecord {
 pub struct RingSink {
     pub ring: Arc<TokenRing>,
     pub seq_id: u32,
+    pub timeline: Option<Arc<RequestTimeline>>,
 }
 
 impl TokenSink for RingSink {
@@ -905,6 +911,9 @@ impl TokenSink for RingSink {
         if !self.ring.push_raw(slot, Some(text)) {
             self.ring.wake_step();
             return false;
+        }
+        if let Some(timeline) = &self.timeline {
+            timeline.record_token(token_id, index, monotonic_now_ns());
         }
         // Coalesced: notifies only when the SSE consumer is parked.
         self.ring.wake_step();
@@ -1197,6 +1206,7 @@ pub struct BatchRequest {
     pub template: Option<Arc<DsmlTemplatePlan>>,
     pub prefix_boundaries: Vec<u32>,
     pub system_tools_page: Option<u32>,
+    pub timeline: Option<Arc<RequestTimeline>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1221,6 +1231,7 @@ pub struct StringSink {
     pub tokens: AtomicU64,
     pub first_emit_at: Mutex<Option<std::time::Instant>>,
     pub last_emit_at: Mutex<Option<std::time::Instant>>,
+    pub timeline: Option<Arc<RequestTimeline>>,
 }
 
 impl Default for StringSink {
@@ -1231,12 +1242,13 @@ impl Default for StringSink {
             tokens: AtomicU64::new(0),
             first_emit_at: Mutex::new(None),
             last_emit_at: Mutex::new(None),
+            timeline: None,
         }
     }
 }
 
 impl TokenSink for StringSink {
-    fn emit(&self, token_id: u32, text: &str, _index: u32, _flags: u32) -> bool {
+    fn emit(&self, token_id: u32, text: &str, index: u32, _flags: u32) -> bool {
         if let Ok(mut ids) = self.token_ids.lock() {
             ids.push(token_id);
         } else {
@@ -1255,6 +1267,9 @@ impl TokenSink for StringSink {
         }
         if let Ok(mut last) = self.last_emit_at.lock() {
             *last = Some(now);
+        }
+        if let Some(timeline) = &self.timeline {
+            timeline.record_token(token_id, index, monotonic_now_ns());
         }
         if !text.is_empty() {
             self.tokens.fetch_add(1, Ordering::Relaxed);
@@ -1408,6 +1423,8 @@ pub trait Backend: Send + Sync {
     }
 
     fn attach_speculator(&self, _speculator: Arc<Mutex<SuffixSpeculator>>) {}
+
+    fn attach_fairness_lead_cap(&self, _cap: u32) {}
 
     fn fabric_gate(&self) -> Option<Arc<FabricGate>> {
         None
@@ -1947,6 +1964,7 @@ pub struct FfiBackend {
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     fabric_gate: Arc<FabricGate>,
     speculator: Mutex<Option<Arc<Mutex<SuffixSpeculator>>>>,
+    fairness_lead_cap: AtomicU32,
     session_max_parked: usize,
     session_ttl: Duration,
     purge_timeout: Duration,
@@ -2029,6 +2047,7 @@ impl FfiBackend {
             worker: Mutex::new(None),
             fabric_gate: Arc::new(FabricGate::new()),
             speculator: Mutex::new(None),
+            fairness_lead_cap: AtomicU32::new(DEFAULT_FAIRNESS_LEAD_CAP),
             session_max_parked: DEFAULT_MAX_PARKED_SESSIONS,
             session_ttl: session_ttl(crate::session::DEFAULT_SESSION_TTL_SECS),
             purge_timeout: Duration::from_secs(30),
@@ -2092,6 +2111,11 @@ impl FfiBackend {
 
     pub fn with_spec_enabled(mut self, spec_enabled: bool) -> Self {
         self.spec_enabled = spec_enabled;
+        self
+    }
+
+    pub fn with_fairness_lead_cap(mut self, cap: u32) -> Self {
+        self.fairness_lead_cap = AtomicU32::new(cap.clamp(1, MAX_FAIRNESS_LEAD_CAP));
         self
     }
 
@@ -2189,6 +2213,7 @@ impl FfiBackend {
             queue: self.queue.clone(),
             fabric_gate: self.fabric_gate.clone(),
             speculator,
+            fairness_lead_cap: self.fairness_lead_cap.load(Ordering::Acquire),
             session_max_parked: self.session_max_parked,
             session_ttl: self.session_ttl,
         };
@@ -2295,6 +2320,7 @@ struct WorkerConfig {
     queue: Arc<JobQueue>,
     fabric_gate: Arc<FabricGate>,
     speculator: Option<Arc<Mutex<SuffixSpeculator>>>,
+    fairness_lead_cap: u32,
     session_max_parked: usize,
     session_ttl: Duration,
 }
@@ -2530,6 +2556,7 @@ struct EngineWorker {
     queue: Arc<JobQueue>,
     fabric_gate: Arc<FabricGate>,
     speculator: Option<Arc<Mutex<SuffixSpeculator>>>,
+    fairness_lead_cap: u32,
     session_max_parked: usize,
     session_ttl: Duration,
     next_step_id: u64,
@@ -2543,6 +2570,7 @@ struct EngineWorker {
     parked: HashMap<SessionKey, ParkedSeq>,
     user_scopes: HashMap<u32, HashSet<u64>>,
     orphan_cancels: Vec<(u32, u32)>,
+    fairness: CommittedFairness,
 }
 
 impl EngineWorker {
@@ -2566,6 +2594,7 @@ impl EngineWorker {
             queue: config.queue,
             fabric_gate: config.fabric_gate,
             speculator: config.speculator,
+            fairness_lead_cap: config.fairness_lead_cap.clamp(1, MAX_FAIRNESS_LEAD_CAP),
             session_max_parked: config.session_max_parked.max(1),
             session_ttl: config.session_ttl.max(Duration::from_millis(1)),
             next_step_id: 1,
@@ -2579,6 +2608,10 @@ impl EngineWorker {
             parked: HashMap::new(),
             user_scopes: HashMap::new(),
             orphan_cancels: Vec::new(),
+            fairness: CommittedFairness::new(
+                DEFAULT_COMMITTED_FLOOR_TOKENS,
+                DEFAULT_MAX_COMMIT_GAP_NS,
+            ),
         }
     }
 
@@ -3015,6 +3048,7 @@ impl EngineWorker {
             return;
         }
         let emitted = std::mem::take(&mut track.emitted_tokens);
+        let emitted_len = u32::try_from(emitted.len()).unwrap_or(u32::MAX);
         seq.note_emitted(&emitted, self.speculator.is_some());
         if let Some(speculator) = &self.speculator
             && let Ok(mut guard) = speculator.lock()
@@ -3025,19 +3059,97 @@ impl EngineWorker {
             track.emitted_tokens = emitted;
             track.emitted_tokens.clear();
         }
+        self.fairness
+            .record_committed(seq.job.request.user_id, emitted_len, monotonic_now_ns());
     }
 
-    fn seed_drafts_for(&mut self, seq: &ActiveSeq, active_decodes: usize) {
+    fn decoder_fairness_allowances(
+        fairness: &mut CommittedFairness,
+        active: &[ActiveSeq],
+        decode_indices: &[usize],
+        now_ns: u64,
+        lead_cap: u32,
+    ) -> HashMap<usize, u32> {
+        let active_users: Vec<u32> = active.iter().map(|seq| seq.job.request.user_id).collect();
+        let mut decoder_users: Vec<u32> = decode_indices
+            .iter()
+            .map(|&index| active[index].job.request.user_id)
+            .collect();
+        decoder_users.sort_unstable();
+        decoder_users.dedup();
+        let mut slot_counts: HashMap<u32, u32> = HashMap::new();
+        for &index in decode_indices {
+            let user = active[index].job.request.user_id;
+            *slot_counts.entry(user).or_insert(0) += 1;
+        }
+        fairness.observe(&active_users, &decoder_users, now_ns);
+        // External verification allowance is budgeted once per owner and
+        // split across that owner's decode sequences so the owner's combined
+        // offer never exceeds the lead-capped owner allowance.
+        let mut owner_allowance: HashMap<u32, u32> = HashMap::with_capacity(decoder_users.len());
+        for &user in &decoder_users {
+            let allowance = fairness.verify_allowance(
+                &decoder_users,
+                user,
+                MAX_SUFFIX_K,
+                lead_cap,
+                now_ns,
+                &slot_counts,
+            );
+            owner_allowance.insert(user, allowance);
+        }
+        let mut allowances: HashMap<usize, u32> = HashMap::with_capacity(decode_indices.len());
+        let mut assigned: HashMap<u32, u32> = HashMap::new();
+        for &index in decode_indices {
+            let user = active[index].job.request.user_id;
+            let total = owner_allowance.get(&user).copied().unwrap_or(0);
+            let slots = slot_counts.get(&user).copied().unwrap_or(1).max(1);
+            let ordinal = assigned.entry(user).or_insert(0);
+            let share = total / slots + u32::from(*ordinal < total % slots);
+            *ordinal += 1;
+            allowances.insert(index, share);
+        }
+        allowances
+    }
+
+    fn seed_drafts_for(&mut self, seq: &ActiveSeq, active_decodes: usize, draft_allowance: u32) {
+        if !self.spec_enabled {
+            return;
+        }
+        let Some(speculator) = self.speculator.clone() else {
+            return;
+        };
         let Some(seed) = self.ext.seed_drafts else {
             return;
         };
-        let Some(speculator) = &self.speculator else {
+        if draft_allowance == 0 {
+            // Mandatory-only: clear any external seed so the gateway does not
+            // add speculative rows for a non-urgent owner while a peer waits.
+            // SAFETY: `hm_engine_seed_drafts` (declared in
+            // kernels/runtime/include/halomesh_runtime.h:132-137, implemented in
+            // kernels/runtime/src/engine.cpp:2631-2660) is an optional rank-zero
+            // symbol on this engine handle. With `count == 0` the implementation
+            // short-circuits token/source validation (accepting tokens == NULL
+            // and source == 0), skips the draft-cap and suffix-limit checks,
+            // erases any unconsumed seed and pending draft state for `seq_id`
+            // under `step_mu`, and returns HM_ENGINE_OK (0). The handle and
+            // `seq_id` belong to this single engine worker thread, and this
+            // branch is reached only when spec_enabled is true with an active
+            // speculator attached.
+            let status = unsafe { seed(self.engine.ctx, seq.seq_id, std::ptr::null(), 0, 0) };
+            if status != 0 && status_is_fatal(status) {
+                self.broken.store(true, Ordering::Release);
+            }
             return;
-        };
+        }
         let Ok(guard) = speculator.lock() else {
             return;
         };
-        let mut max_k = guard.config().max_spec.clamp(1, MAX_SUFFIX_K as usize);
+        let mut max_k = guard
+            .config()
+            .max_spec
+            .clamp(1, MAX_SUFFIX_K as usize)
+            .min(draft_allowance as usize);
         let mut drafts: Vec<u32>;
         let source;
         if let Some(template) = &seq.template
@@ -3072,8 +3184,10 @@ impl EngineWorker {
         if count == 0 {
             return;
         }
-        // SAFETY: `drafts` lives for the synchronous call and the engine handle
-        // is owned by this worker thread.
+        // SAFETY: `drafts` lives for the synchronous call, `count <= MAX_SUFFIX_K`
+        // and `source` is one of HM_DRAFT_SOURCE_SUFFIX/TEMPLATE; the engine
+        // handle and `seq_id` are owned by this single worker thread and the
+        // runtime rejects seeds only when the suffix limit is disabled.
         let status = unsafe { seed(self.engine.ctx, seq.seq_id, drafts.as_ptr(), count, source) };
         if status != 0 && status_is_fatal(status) {
             self.broken.store(true, Ordering::Release);
@@ -3242,6 +3356,9 @@ impl EngineWorker {
                 && (self.ext.attach_prefix.is_some() || self.attach_prefix_ex.is_some())
             {
                 let mut matched = 0u32;
+                if let Some(timeline) = &request.timeline {
+                    timeline.mark_phase("prefix_attach_start_ns");
+                }
                 if let Ok(token_count) = u32::try_from(input_len) {
                     let status = if let Some(attach_ex) = self.attach_prefix_ex {
                         let mut first_diff_page = 0u32;
@@ -3299,6 +3416,9 @@ impl EngineWorker {
                             matched = 0;
                         }
                     }
+                }
+                if let Some(timeline) = &request.timeline {
+                    timeline.mark_phase("prefix_attach_end_ns");
                 }
                 prefix_tokens = matched as usize;
                 total = input_len - prefix_tokens;
@@ -3491,9 +3611,18 @@ impl EngineWorker {
         self.decode_indices
             .sort_by_key(|&index| (active[index].cohort, index));
         let n_decodes = self.decode_indices.len();
+        let now_ns = monotonic_now_ns();
+        let allowances = Self::decoder_fairness_allowances(
+            &mut self.fairness,
+            active,
+            &self.decode_indices,
+            now_ns,
+            self.fairness_lead_cap,
+        );
         for slot_index in 0..n_decodes {
             let seq_index = self.decode_indices[slot_index];
-            self.seed_drafts_for(&active[seq_index], n_decodes);
+            let allowance = allowances.get(&seq_index).copied().unwrap_or(0);
+            self.seed_drafts_for(&active[seq_index], n_decodes, allowance);
         }
         let step_id = match self.peek_step_id() {
             Ok(step_id) => step_id,
@@ -3520,6 +3649,11 @@ impl EngineWorker {
             slot.token_count = 1;
             slot.kind = HM_STEP_KIND_DECODE;
             slot.flags = HM_STEP_FLAG_EMIT;
+        }
+        for &seq_index in &self.decode_indices {
+            if let Some(timeline) = &active[seq_index].job.request.timeline {
+                timeline.mark_first_scheduled_now();
+            }
         }
         self.pack_staged_cancels(pending_cancels);
         self.sink_ctx.prepare(
@@ -3618,9 +3752,18 @@ impl EngineWorker {
         self.decode_indices
             .sort_by_key(|&index| (active[index].cohort, index));
         let n_decodes = self.decode_indices.len();
+        let now_ns = monotonic_now_ns();
+        let allowances = Self::decoder_fairness_allowances(
+            &mut self.fairness,
+            active,
+            &self.decode_indices,
+            now_ns,
+            self.fairness_lead_cap,
+        );
         for slot_index in 0..n_decodes {
             let seq_index = self.decode_indices[slot_index];
-            self.seed_drafts_for(&active[seq_index], n_decodes);
+            let allowance = allowances.get(&seq_index).copied().unwrap_or(0);
+            self.seed_drafts_for(&active[seq_index], n_decodes, allowance);
         }
         let seq_id = active[chosen].seq_id;
         *cursor = seq_id.wrapping_add(1).max(1);
@@ -3717,6 +3860,14 @@ impl EngineWorker {
         self.batch.batch.token_ring_slot = HM_PREFILL_RING_SLOT;
         self.batch.batch.token_ring_offset = 0;
         self.batch.batch.token_ring_count = ring_count;
+        if let Some(timeline) = &active[chosen].job.request.timeline {
+            timeline.mark_first_scheduled_now();
+        }
+        for &seq_index in &self.decode_indices {
+            if let Some(timeline) = &active[seq_index].job.request.timeline {
+                timeline.mark_first_scheduled_now();
+            }
+        }
         self.pack_staged_cancels(pending_cancels);
         self.sink_ctx.prepare(
             step_id,
@@ -3887,6 +4038,9 @@ impl EngineWorker {
             let tail = &request.input_tokens[prefix_tokens..];
             self.batch.batch.n_inline_tokens = chunk as u32;
             self.batch.batch.inline_tokens[..chunk].copy_from_slice(&tail[offset..offset + chunk]);
+        }
+        if let Some(timeline) = &active[chosen].job.request.timeline {
+            timeline.mark_first_scheduled_now();
         }
         if !can_yoco {
             self.pack_staged_cancels(pending_cancels);
@@ -4307,6 +4461,11 @@ impl Backend for FfiBackend {
         if let Ok(mut guard) = self.speculator.lock() {
             *guard = Some(speculator);
         }
+    }
+
+    fn attach_fairness_lead_cap(&self, cap: u32) {
+        self.fairness_lead_cap
+            .store(cap.clamp(1, MAX_FAIRNESS_LEAD_CAP), Ordering::Release);
     }
 
     fn fabric_gate(&self) -> Option<Arc<FabricGate>> {
@@ -4815,6 +4974,10 @@ impl Backend for LiveRuntimeBackend {
 
     fn attach_speculator(&self, speculator: Arc<Mutex<SuffixSpeculator>>) {
         self.inner.attach_speculator(speculator);
+    }
+
+    fn attach_fairness_lead_cap(&self, cap: u32) {
+        self.inner.attach_fairness_lead_cap(cap);
     }
 
     fn fabric_gate(&self) -> Option<Arc<FabricGate>> {
@@ -5620,6 +5783,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn token_sinks_record_producer_token_timestamps_on_timeline() {
+        let timeline = RequestTimeline::new(None, "sink-ring", 1, None);
+        let ring = TokenRing::new();
+        let ring_sink = RingSink {
+            ring: ring.clone(),
+            seq_id: 1,
+            timeline: Some(timeline.clone()),
+        };
+        assert!(ring_sink.emit(7, "", 0, 0));
+        assert!(timeline.first_token_ns() > 0);
+        let string_timeline = RequestTimeline::new(None, "sink-string", 1, None);
+        let string_sink = StringSink {
+            timeline: Some(string_timeline.clone()),
+            ..StringSink::default()
+        };
+        assert!(string_sink.emit(9, "x", 0, 0));
+        assert!(string_timeline.first_token_ns() > 0);
+    }
+
+    #[test]
     fn latency_budget_clamps_and_defaults_to_abi_safe_values() {
         let default = LatencyBudget::default();
         assert_eq!(default.step_budget_ms, DEFAULT_STEP_BUDGET_MS);
@@ -5863,6 +6046,7 @@ mod tests {
             detail: None,
         };
         let req_a = BatchRequest {
+            timeline: None,
             user_id: 11,
             scope_hash: 0xAAAA_1111_2222_3333,
             model: "test".to_owned(),
@@ -5931,6 +6115,7 @@ mod tests {
             gate: None,
         };
         let req = BatchRequest {
+            timeline: None,
             user_id: 1,
             scope_hash: 1,
             model: "test".to_owned(),
@@ -6106,6 +6291,7 @@ mod tests {
         }
 
         let make_request = |user_id: u32, scope_hash: u64, park: bool| BatchRequest {
+            timeline: None,
             user_id,
             scope_hash,
             model: "test".to_owned(),
@@ -6300,6 +6486,7 @@ mod tests {
         }
 
         let make_request = |user_id: u32, scope_hash: u64| BatchRequest {
+            timeline: None,
             user_id,
             scope_hash,
             model: "test".to_owned(),
@@ -6472,6 +6659,7 @@ mod tests {
             }
         }
         let make_request = |user_id: u32, scope_hash: u64| BatchRequest {
+            timeline: None,
             user_id,
             scope_hash,
             model: "test".to_owned(),
@@ -6641,6 +6829,7 @@ mod tests {
             }
         }
         let make_request = |scope_hash: u64| BatchRequest {
+            timeline: None,
             user_id: 71,
             scope_hash,
             model: "test".to_owned(),
@@ -6749,6 +6938,7 @@ mod tests {
         }
         let make_job = |user_id: u32, scope_hash: u64| Job {
             request: Arc::new(BatchRequest {
+                timeline: None,
                 user_id,
                 scope_hash,
                 model: "test".to_owned(),
@@ -6905,6 +7095,7 @@ mod tests {
         };
         let make_job = |gate: DispatchGate| Job {
             request: Arc::new(BatchRequest {
+                timeline: None,
                 user_id: 86,
                 scope_hash: 11,
                 model: "test".to_owned(),
@@ -7023,6 +7214,7 @@ mod tests {
             }
         }
         let make_req = |user_id: u32, scope_hash: u64| BatchRequest {
+            timeline: None,
             user_id,
             scope_hash,
             model: "test".to_owned(),
@@ -7173,6 +7365,7 @@ mod tests {
                 gate: None,
             };
             let req = BatchRequest {
+                timeline: None,
                 user_id: 82,
                 scope_hash: 0xD4,
                 model: "test".to_owned(),
@@ -7272,6 +7465,7 @@ mod tests {
             gate: None,
         };
         let req = BatchRequest {
+            timeline: None,
             user_id: 83,
             scope_hash: 0xE5,
             model: "test".to_owned(),
@@ -7451,6 +7645,7 @@ mod tests {
                 gate: None,
             };
             let req = BatchRequest {
+                timeline: None,
                 user_id: 88,
                 scope_hash: 1,
                 model: "test".to_owned(),
@@ -7574,6 +7769,7 @@ mod tests {
             gate: None,
         };
         let req = Arc::new(BatchRequest {
+            timeline: None,
             user_id: 77,
             scope_hash: 1,
             model: "test".to_owned(),
@@ -7652,6 +7848,7 @@ mod tests {
         );
         let make_req = |user_id: u32, scope: u64| {
             Arc::new(BatchRequest {
+                timeline: None,
                 user_id,
                 scope_hash: scope,
                 model: "test".to_owned(),
@@ -7807,6 +8004,7 @@ mod tests {
             None,
             Vec::new(),
             None,
+            None,
             Arc::new(NoopSink),
             on_complete,
         );
@@ -7840,6 +8038,7 @@ mod tests {
                 None,
                 None,
                 Vec::new(),
+                None,
                 None,
                 Arc::new(NoopSink),
                 on_complete2,
@@ -7900,6 +8099,7 @@ mod tests {
             gate: None,
         };
         let bad = BatchRequest {
+            timeline: None,
             user_id: 42,
             scope_hash: 1,
             model: "test".to_owned(),
@@ -8018,6 +8218,7 @@ mod tests {
         );
         let job = Job {
             request: Arc::new(BatchRequest {
+                timeline: None,
                 user_id: 86,
                 scope_hash: 1,
                 model: "test".to_owned(),
@@ -8129,6 +8330,7 @@ mod tests {
             gate: None,
         };
         let req = BatchRequest {
+            timeline: None,
             user_id: 80,
             scope_hash: 0x55,
             model: "test".to_owned(),
@@ -8375,6 +8577,7 @@ mod tests {
             ),
         ] {
             let req = BatchRequest {
+                timeline: None,
                 user_id: 1,
                 scope_hash: 1,
                 model: "test".to_owned(),
@@ -8400,5 +8603,337 @@ mod tests {
             };
             assert_eq!(classify_rejection(&msg), expected);
         }
+    }
+
+    #[test]
+    fn live_prefix_attach_marks_timeline_phases() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct AttachState {
+            calls: AtomicUsize,
+        }
+
+        unsafe extern "C" fn mock_step(
+            _ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let batch = unsafe { &*batch };
+            for (idx, slot) in batch.slots[..batch.n_slots as usize].iter().enumerate() {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    continue;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 7,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: idx as u32,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+
+        unsafe extern "C" fn mock_attach_ex(
+            ctx: *mut c_void,
+            _seq_id: u32,
+            _scope_hash: u64,
+            _tokens: *const u32,
+            _token_count: u32,
+            _boundaries: *const u32,
+            _boundary_count: u32,
+            out_matched_tokens: *mut u32,
+            out_first_diff_page: *mut u32,
+            out_system_tools_page: *mut u32,
+        ) -> c_int {
+            let state = unsafe { &*(ctx as *const AttachState) };
+            state.calls.fetch_add(1, Ordering::Relaxed);
+            unsafe {
+                *out_matched_tokens = 0;
+                *out_first_diff_page = 0;
+                *out_system_tools_page = 0;
+            }
+            0
+        }
+
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+
+        let state = Box::new(AttachState {
+            calls: AtomicUsize::new(0),
+        });
+        let ctx = &*state as *const AttachState as *mut c_void;
+        let backend =
+            unsafe { FfiBackend::new(ctx, mock_step) }.with_attach_prefix_ex(mock_attach_ex);
+        let timeline = RequestTimeline::new(None, "attach-hook", 1, None);
+        let req = BatchRequest {
+            user_id: 11,
+            scope_hash: 0xAAAA_1111_2222_3333,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![7u32; HM_LIVE_PREFIX_MIN_TOKENS + 4],
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 512,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+            timeline: Some(timeline.clone()),
+        };
+        let ticket = DispatchTicket {
+            _private: (),
+            gate: None,
+        };
+        let result = backend.submit_batch(&ticket, &req, &NoopSink);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(state.calls.load(Ordering::Relaxed), 1);
+        let start = timeline
+            .phase_ns("prefix_attach_start_ns")
+            .expect("prefix_attach_start_ns");
+        let end = timeline
+            .phase_ns("prefix_attach_end_ns")
+            .expect("prefix_attach_end_ns");
+        assert!(start <= end);
+        drop(backend);
+    }
+
+    #[derive(Default)]
+    struct SeedProbe {
+        calls: Mutex<Vec<(u32, bool, u32, u32)>>,
+        status: std::sync::atomic::AtomicI32,
+    }
+
+    unsafe extern "C" fn probe_seed(
+        ctx: *mut c_void,
+        seq_id: u32,
+        tokens: *const u32,
+        count: u32,
+        source: u32,
+    ) -> c_int {
+        // SAFETY: `ctx` is a live `SeedProbe` kept alive by the test.
+        let probe = unsafe { &*(ctx as *const SeedProbe) };
+        probe
+            .calls
+            .lock()
+            .expect("calls")
+            .push((seq_id, tokens.is_null(), count, source));
+        probe.status.load(Ordering::Relaxed)
+    }
+
+    unsafe extern "C" fn probe_step(
+        _ctx: *mut c_void,
+        _batch: *const HmStepBatch,
+        _cb: HmTokenCb,
+        _cb_ctx: *mut c_void,
+    ) -> i32 {
+        0
+    }
+
+    fn probe_worker(
+        probe: &SeedProbe,
+        spec_enabled: bool,
+        speculator: Option<Arc<Mutex<SuffixSpeculator>>>,
+    ) -> EngineWorker {
+        EngineWorker::new(WorkerConfig {
+            engine: EngineHandle {
+                ctx: probe as *const SeedProbe as *mut c_void,
+                step_batch: probe_step,
+            },
+            ext: FfiExtensions {
+                seed_drafts: Some(probe_seed),
+                ..FfiExtensions::default()
+            },
+            attach_prefix_ex: None,
+            set_seq_images_scoped: None,
+            purge_scope: None,
+            engine_health: None,
+            eos_token_id: 0,
+            spec_enabled,
+            prefix_cache_enabled: false,
+            mixed_batch_enabled: false,
+            max_batch_seqs: 16,
+            latency_budget: LatencyBudget::default(),
+            solo_prefill_chunk: DEFAULT_SOLO_PREFILL_CHUNK,
+            text_mode: false,
+            broken: Arc::new(AtomicBool::new(false)),
+            queue: JobQueue::new(),
+            fabric_gate: Arc::new(FabricGate::new()),
+            speculator,
+            fairness_lead_cap: DEFAULT_FAIRNESS_LEAD_CAP,
+            session_max_parked: DEFAULT_MAX_PARKED_SESSIONS,
+            session_ttl: Duration::from_secs(60),
+        })
+    }
+
+    fn probe_seq(user_id: u32, seq_id: u32) -> ActiveSeq {
+        let request = Arc::new(BatchRequest {
+            user_id,
+            scope_hash: 1,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![1, 2, 3],
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: Vec::new(),
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+            timeline: None,
+        });
+        ActiveSeq {
+            job: Job {
+                request,
+                sink: Arc::new(RingSink {
+                    ring: TokenRing::new(),
+                    seq_id,
+                    timeline: None,
+                }),
+                lease: None,
+                prefix_tokens: 0,
+                total: 3,
+                gate: None,
+                completion: None,
+            },
+            seq_id,
+            scope: SpecScope {
+                user_id,
+                model_id: 1,
+                tokenizer_hash: [0u8; 32],
+            },
+            cohort: 1,
+            emitted_base: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefix_tokens: 0,
+            total: 3,
+            gen_start: 3,
+            input_len: 3,
+            max_tokens: 4,
+            prefill_offset: 0,
+            prefill_done: true,
+            prefill_mixed: false,
+            prefill_yoco: false,
+            resumed: false,
+            last_token_id: 1,
+            last_pos: 2,
+            next_index: 0,
+            count: 0,
+            touched_engine: false,
+            terminal: None,
+            terminal_seq: 0,
+            session_key: None,
+            park_on_finish: false,
+            session_hasher: None,
+            tail: Vec::new(),
+            template: None,
+        }
+    }
+
+    #[test]
+    fn seed_drafts_zero_allowance_clears_only_when_drafting_enabled() {
+        let probe = SeedProbe::default();
+        let speculator = Arc::new(Mutex::new(SuffixSpeculator::new(
+            crate::speculation::SpecConfig::default(),
+        )));
+        let mut worker = probe_worker(&probe, true, Some(speculator));
+        let seq = probe_seq(7, 42);
+        worker.seed_drafts_for(&seq, 2, 0);
+        assert_eq!(
+            probe.calls.lock().expect("calls").as_slice(),
+            &[(42, true, 0, 0)],
+            "drafting-on zero allowance must issue one NULL/0/0 seed clear"
+        );
+        assert!(!worker.broken.load(Ordering::Acquire));
+        worker.seed_drafts_for(&seq, 2, 5);
+        assert_eq!(
+            probe.calls.lock().expect("calls").len(),
+            1,
+            "no suffix match emits no further seed call"
+        );
+    }
+
+    #[test]
+    fn seed_drafts_zero_allowance_never_calls_ffi_when_drafting_off() {
+        let probe = SeedProbe::default();
+        let speculator = Arc::new(Mutex::new(SuffixSpeculator::new(
+            crate::speculation::SpecConfig::default(),
+        )));
+        let mut worker = probe_worker(&probe, false, Some(speculator));
+        let seq = probe_seq(7, 42);
+        worker.seed_drafts_for(&seq, 2, 0);
+        worker.seed_drafts_for(&seq, 2, 5);
+        assert!(
+            probe.calls.lock().expect("calls").is_empty(),
+            "drafting-off worker must never cross the seed FFI boundary"
+        );
+
+        let probe = SeedProbe::default();
+        let mut worker = probe_worker(&probe, true, None);
+        worker.seed_drafts_for(&seq, 2, 0);
+        assert!(
+            probe.calls.lock().expect("calls").is_empty(),
+            "missing speculator must never issue a seed clear"
+        );
+    }
+
+    #[test]
+    fn decoder_fairness_budgets_external_allowance_once_per_owner() {
+        let mut fairness =
+            CommittedFairness::new(DEFAULT_COMMITTED_FLOOR_TOKENS, DEFAULT_MAX_COMMIT_GAP_NS);
+        let t0 = 10_000_000_000u64;
+        fairness.record_committed(1, 100, t0);
+        fairness.record_committed(2, 98, t0);
+        let active = vec![probe_seq(1, 1), probe_seq(1, 2), probe_seq(2, 3)];
+        let allowances = EngineWorker::decoder_fairness_allowances(
+            &mut fairness,
+            &active,
+            &[0, 1, 2],
+            t0 + 1_000,
+            DEFAULT_FAIRNESS_LEAD_CAP,
+        );
+        assert_eq!(allowances[&0] + allowances[&1], 2);
+        assert_eq!(allowances[&0], 1);
+        assert_eq!(allowances[&1], 1);
+        assert_eq!(allowances[&2], DEFAULT_FAIRNESS_LEAD_CAP);
+
+        let wider = EngineWorker::decoder_fairness_allowances(
+            &mut fairness,
+            &active,
+            &[0, 1, 2],
+            t0 + 2_000,
+            8,
+        );
+        assert_eq!(wider[&0] + wider[&1], 5);
+        assert_eq!(wider[&0], 3);
+        assert_eq!(wider[&1], 2);
+        assert_eq!(wider[&2], 8);
+
+        let backend =
+            unsafe { FfiBackend::new(std::ptr::null_mut(), probe_step) }.with_fairness_lead_cap(9);
+        assert_eq!(backend.fairness_lead_cap.load(Ordering::Acquire), 9);
+        backend.attach_fairness_lead_cap(3);
+        assert_eq!(backend.fairness_lead_cap.load(Ordering::Acquire), 3);
     }
 }

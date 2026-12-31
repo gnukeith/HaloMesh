@@ -557,6 +557,11 @@ pub struct PrefixCache {
     next_gen: HashMap<u32, u64>,
     ok_gen: HashMap<u32, u64>,
     failed_gen: HashMap<u32, u64>,
+    /// Persistent per-owner purge generation, incremented on every purge
+    /// begin and successful purge acknowledgment. Never pruned with the
+    /// transient hold maps so queued publications can be fenced even after
+    /// generation cleanup.
+    purge_epoch: HashMap<u32, u64>,
     last_hold: u64,
     divergence: PrefixDivergenceTracker,
     next_page_slot: u32,
@@ -590,6 +595,7 @@ impl PrefixCache {
             next_gen: HashMap::new(),
             ok_gen: HashMap::new(),
             failed_gen: HashMap::new(),
+            purge_epoch: HashMap::new(),
             last_hold: 0,
             divergence: PrefixDivergenceTracker::default(),
             next_page_slot: 1,
@@ -744,6 +750,27 @@ impl PrefixCache {
         }
         let full_blocks = tokens.len() / PAGE_TOKENS;
         let tail_len = tokens.len() % PAGE_TOKENS;
+        // Fast fail before the page-identity preflight: even a fully reused
+        // checkpoint charges CHECKPOINT_BYTES, so if that minimum cannot be
+        // admitted no larger exact delta can fit either.
+        {
+            let guard = self
+                .budget
+                .lock()
+                .map_err(|_| PrefixError::Budget(BudgetError::BrokenInvariant))?;
+            let global_kv_used = guard.kv_used();
+            let kv_limit = guard.kv_limit();
+            drop(guard);
+            if !halomesh_core::kv_quota_admit(
+                self.user_used(owner),
+                self.user_quota,
+                global_kv_used,
+                kv_limit,
+                CHECKPOINT_BYTES,
+            ) {
+                return Err(PrefixError::QuotaExceeded);
+            }
+        }
         let block_image_digests = page_image_digests(&tokens, image_digests);
 
         // Preflight every page identity in parent order. Once a page misses,
@@ -1204,6 +1231,8 @@ impl PrefixCache {
         owner: u32,
     ) -> (u64, Result<usize, PrefixError>) {
         self.divergence.purge_owner(owner);
+        let epoch = self.purge_epoch.entry(owner).or_insert(0);
+        *epoch = epoch.saturating_add(1);
         // A previously consumed hold must never identify a new one, even after
         // pruning the per-owner maps. All callers, including tests, use this path.
         let Some(token) = self.last_hold.checked_add(1).filter(|&n| n < QUEUE_BASE) else {
@@ -1364,6 +1393,8 @@ impl PrefixCache {
         // neither double-releases nor strands overlapping holds.
         self.reclaim_purged_owner(owner)?;
         self.release_purge_token(owner, token);
+        let epoch = self.purge_epoch.entry(owner).or_insert(0);
+        *epoch = epoch.saturating_add(1);
         let ok = self.ok_gen.entry(owner).or_insert(0);
         // A stale older finish must not clobber a newer open rollback marker.
         if token >= *ok || !self.finished_purge.contains_key(&owner) {
@@ -1440,6 +1471,13 @@ impl PrefixCache {
     pub fn is_purge_pending(&self, owner: u32) -> bool {
         self.pending_purge.contains(&owner)
             || self.purge_holds.get(&owner).copied().unwrap_or(0) > 0
+    }
+
+    /// Monotonic per-owner purge generation. Captured when a publication is
+    /// enqueued and re-checked under the cache lock before insertion so a job
+    /// accepted before a purge can never repopulate a purged owner.
+    pub fn owner_purge_epoch(&self, owner: u32) -> u64 {
+        self.purge_epoch.get(&owner).copied().unwrap_or(0)
     }
 
     pub fn observe_prefix_divergence(
@@ -2186,5 +2224,37 @@ mod tests {
         assert!(matches!(r, Err(PrefixError::SlotExhausted)));
         assert!(a.is_purge_pending(7));
         assert!(a.has_purge_failure(7));
+    }
+
+    #[test]
+    fn quota_rejection_precedes_page_preflight_but_reuse_still_succeeds() {
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).expect("budget"),
+        ));
+        let tokens: Vec<u32> = (1..=4 * PAGE_TOKENS as u32).collect();
+        let mut cache = PrefixCache::with_user_quota(budget, CHECKPOINT_BYTES - 1);
+        assert_eq!(
+            cache.insert_checkpoint(7, 1, [9u8; 32], tokens.clone()),
+            Err(PrefixError::QuotaExceeded)
+        );
+        assert!(cache.pages.is_empty());
+        assert!(cache.checkpoints.is_empty());
+        assert!(cache.trees.is_empty());
+        assert_eq!(cache.next_page_slot, 1);
+
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).expect("budget"),
+        ));
+        let mut cache = PrefixCache::new(budget);
+        let id = cache
+            .insert_checkpoint(7, 1, [9u8; 32], tokens.clone())
+            .expect("admitted checkpoint");
+        cache.set_user_quota(0);
+        assert_eq!(
+            cache
+                .insert_checkpoint(7, 1, [9u8; 32], tokens)
+                .expect("existing exact checkpoint reuse"),
+            id
+        );
     }
 }

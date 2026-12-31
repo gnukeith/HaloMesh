@@ -4380,3 +4380,106 @@ fn ffi_multichunk_cold_prefill_stays_full_chunk_without_decodes() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ffi_seed_drafts_drafting_off_concurrent_owners_zero_ffi_calls() {
+    let engine = BatchMockEngine::new(200).with_step_delay(Duration::from_millis(2));
+    // SAFETY: the mock outlives the worker and all callbacks.
+    let backend = unsafe {
+        FfiBackend::new(&engine as *const _ as *mut c_void, batch_mock_step)
+            .with_extensions(batch_ext_with_seed_drafts())
+            .with_spec_enabled(false)
+    };
+    let (dir, auths, scheduler) = scheduler_with_budget(
+        Arc::new(backend),
+        &[7, 8],
+        512 * 1024 * 1024,
+        SchedulerConfig::default(),
+    );
+    assert!(!scheduler.supports_seed_drafts());
+
+    let (_, rx_a) =
+        submit_async_request(&scheduler, &auths[0], 7, vec![9, 9, 9, 9], 60, None, None);
+    engine.wait_for_steps(10);
+    let (_, rx_b) = submit_async_request(&scheduler, &auths[1], 8, vec![9, 9, 9, 9], 3, None, None);
+    let result_a = rx_a
+        .recv_timeout(Duration::from_secs(10))
+        .expect("owner A completion")
+        .expect("owner A result");
+    let result_b = rx_b
+        .recv_timeout(Duration::from_secs(10))
+        .expect("owner B completion")
+        .expect("owner B result");
+    assert_eq!(result_a.output_tokens, 60);
+    assert_eq!(result_b.output_tokens, 3);
+    assert!(
+        engine.seeds().is_empty(),
+        "drafting-off concurrent owners must issue zero seed FFI calls: {:?}",
+        engine.seeds()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ffi_seed_drafts_honors_configured_fairness_lead_cap() {
+    let engine = BatchMockEngine::new(100).with_first_step_delay(Duration::from_millis(100));
+    let backend = batch_backend_with(&engine, batch_ext_with_seed_drafts(), false, Some(16), None);
+    let config = SchedulerConfig {
+        suffix_max_k: 8,
+        fairness_lead_cap: 3,
+        ..SchedulerConfig::default()
+    };
+    let (dir, auths, scheduler) =
+        scheduler_with_budget(backend, &[7, 8], 512 * 1024 * 1024, config);
+    let scope_for = |user_id: u32| SpecScope {
+        user_id,
+        model_id: model_scope_id("halomesh-model"),
+        tokenizer_hash: scheduler.config().tokenizer_fingerprint,
+    };
+    // Mock seq 1 emits 1000,1001,... and seq 2 emits 2000,2001,...; keep each
+    // owner's history matching those emitted tokens so the suffix query stays
+    // live across decode steps.
+    let history_for = |base: u32, tail: u32| {
+        let mut history = vec![9, 9, 9, 9, 9, 9];
+        history.extend(base..base + 4);
+        history.extend(tail..tail + 12);
+        history
+    };
+    {
+        let mut speculator = scheduler.speculator().lock().expect("speculator");
+        speculator.commit_tokens(scope_for(7), &history_for(1000, 6000));
+        speculator.commit_tokens(scope_for(8), &history_for(2000, 7000));
+    }
+    let prompt = vec![9, 9, 9, 9, 9, 9];
+    let (_, rx_a) = submit_async_request(&scheduler, &auths[0], 7, prompt.clone(), 4, None, None);
+    let (_, rx_b) = submit_async_request(&scheduler, &auths[1], 8, prompt, 4, None, None);
+    rx_a.recv_timeout(Duration::from_secs(5))
+        .expect("owner A completion")
+        .expect("owner A result");
+    rx_b.recv_timeout(Duration::from_secs(5))
+        .expect("owner B completion")
+        .expect("owner B result");
+    let seeds = engine.seeds();
+    assert!(
+        seeds
+            .iter()
+            .any(|seed| seed.seq_id == 1 && seed.tokens.len() == 2),
+        "configured lead cap 3 must bound owner A's shared-step seed to 2: {seeds:?}"
+    );
+    assert!(
+        seeds
+            .iter()
+            .any(|seed| seed.seq_id == 2 && seed.tokens.len() == 3),
+        "configured lead cap 3 must bound owner B's shared-step seed to 3: {seeds:?}"
+    );
+    assert!(
+        !seeds
+            .iter()
+            .any(|seed| seed.tokens.len() == 4 || seed.tokens.len() == 5),
+        "default hardcoded cap 5 must not appear once lead cap is configured to 3: {seeds:?}"
+    );
+    for seed in &seeds {
+        assert_eq!(seed.source, HM_DRAFT_SOURCE_SUFFIX);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

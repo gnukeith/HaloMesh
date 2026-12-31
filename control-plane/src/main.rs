@@ -33,7 +33,7 @@ use halomesh_control_plane::session::{
     MAX_SESSION_TTL_SECS, session_ttl,
 };
 use halomesh_control_plane::tokenizer::HfTokenizer;
-use halomesh_control_plane::trace_sink::TraceSink;
+use halomesh_control_plane::trace_sink::{DeliveryTraceSink, TraceSink, now_unix_ms};
 
 const DEFAULT_KV_POOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const LIVE_LOAD_QUEUE_DEPTH: u32 = 16;
@@ -408,6 +408,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         budget.clone(),
         quota,
     )));
+    let publisher = halomesh_control_plane::checkpoint_publish::CheckpointPublisher::new(
+        cache.clone(),
+        keys.clone(),
+        halomesh_control_plane::checkpoint_publish::DEFAULT_PUBLISH_QUEUE_CAPACITY,
+    )?;
     let coalescer = Arc::new(PrefixCoalescer::new());
     // A configured live component must attach cleanly; never fall back to a
     // placeholder when its library, shards, fabric, model, or NPU is missing.
@@ -416,6 +421,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+    let delivery_trace_cfg = configured_env("HALOMESH_DELIVERY_TRACE_PATH")?;
     let armor = build_armor()?;
     let audio = build_audio()?;
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -457,6 +463,39 @@ fn main() -> Result<(), Box<dyn Error>> {
         config.receipt_sink = halomesh_control_plane::receipt::ReceiptSink::from_env()?;
     }
 
+    let delivery_trace_sink: Option<Arc<DeliveryTraceSink>> = if let Some(path) = delivery_trace_cfg
+    {
+        let run_id = configured_env("HALOMESH_DELIVERY_TRACE_RUN_ID")?
+            .unwrap_or_else(|| format!("halomesh-{}-{}", std::process::id(), now_unix_ms()));
+        let arm = configured_env("HALOMESH_DELIVERY_TRACE_ARM")?;
+        let suffix_state =
+            configured_env("HALOMESH_SUFFIX_STORE_STATE")?.unwrap_or_else(|| "unknown".to_owned());
+        let raw_token_ids = parse_bool_env("HALOMESH_DELIVERY_TRACE_RAW_IDS")?.unwrap_or(false);
+        let expected_streams = parse_optional_u64_env("HALOMESH_DELIVERY_TRACE_EXPECTED_STREAMS")?
+            .map(|value| {
+                u32::try_from(value).map_err(|_| {
+                    "HALOMESH_DELIVERY_TRACE_EXPECTED_STREAMS exceeds u32 range".to_owned()
+                })
+            })
+            .transpose()?;
+        Some(
+            DeliveryTraceSink::spawn(
+                &path,
+                &run_id,
+                arm.as_deref(),
+                &suffix_state,
+                raw_token_ids,
+                expected_streams,
+            )
+            .map_err(|err| format!("failed to configure delivery trace: {err}"))?,
+        )
+    } else {
+        None
+    };
+    config.delivery_trace = delivery_trace_sink;
+    let delivery_trace_handle = config.delivery_trace.clone();
+    let delivery_trace_for_fatal = config.delivery_trace.clone();
+
     let fatal_exit = Arc::new(AtomicBool::new(false));
     let fatal_exit_shutdown = fatal_exit.clone();
     let serve_result: Result<(), Box<dyn Error>> = rt.block_on(async move {
@@ -469,6 +508,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let state = AppState {
             keys,
             cache,
+            publisher,
             coalescer,
             scheduler,
             armor,
@@ -532,11 +572,15 @@ fn main() -> Result<(), Box<dyn Error>> {
                                     // Bound full shutdown + teardown (above 250 ms flush + 2 s
                                     // runtime drain + 6 s C++ teardown sum) so a wedged client or
                                     // HIP/RDMA driver cannot block systemd recovery.
-                                    std::thread::spawn(|| {
+                                    let trace_for_exit = delivery_trace_for_fatal.clone();
+                                    std::thread::spawn(move || {
                                         std::thread::sleep(Duration::from_secs(12));
                                         eprintln!(
                                             "halomesh-control-plane: shutdown timed out after fatal backend fault; forcing exit"
                                         );
+                                        if let Some(trace) = &trace_for_exit {
+                                            trace.shutdown();
+                                        }
                                         // SAFETY: immediate process termination after bounded teardown grace.
                                         unsafe { _exit(1) };
                                     });
@@ -593,6 +637,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                 backend_weak.strong_count()
             );
         }
+    }
+
+    if let Some(trace) = &delivery_trace_handle {
+        trace.shutdown();
     }
 
     let exit_code = match serve_result {

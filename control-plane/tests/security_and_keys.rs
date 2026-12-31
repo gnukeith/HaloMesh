@@ -246,6 +246,7 @@ fn ffi_abi_v3_layout_and_streaming_callback() {
     let sink = RingSink {
         ring: ring.clone(),
         seq_id: 1,
+        timeline: None,
     };
     assert!(halomesh_control_plane::ffi::TokenSink::emit(
         &sink, 4, "abc", 0, 0
