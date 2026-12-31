@@ -1142,7 +1142,7 @@ bool runtime_options(Engine &e) {
     return true;
 }
 
-static uint32_t fabric_preflight_mode(const Engine &e) {
+uint32_t fabric_preflight_mode(const Engine &e) {
     return uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
            (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2) |
            (uint32_t(e.cp_graph) << 3) |
@@ -1150,7 +1150,7 @@ static uint32_t fabric_preflight_mode(const Engine &e) {
            (8u << 16); /* Stage-3 rev 8: versioned kCmdRevoke terminal confirmation protocol */
 }
 
-static uint32_t fabric_readiness_signature(const Engine &e) {
+uint32_t fabric_readiness_signature(const Engine &e) {
     uint32_t dspine2_prob_bits = 0;
     std::memcpy(&dspine2_prob_bits, &e.dspine2_min_cum_prob, sizeof(dspine2_prob_bits));
     uint32_t signature = uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1);

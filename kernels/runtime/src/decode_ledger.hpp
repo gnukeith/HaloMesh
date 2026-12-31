@@ -685,9 +685,9 @@ struct StepLedger {
     std::string state_hash_after = "unobserved";
     bool timing_measured = false;
     double t_step_ms = 0.0;
-    double t_plan_ms = 0.0, t_target_ms = 0.0, t_head_ms = 0.0, t_verify_ms = 0.0,
-           t_rollback_ms = 0.0, t_commit_ms = 0.0, t_draft_ms = 0.0, t_finish_ms = 0.0,
-           t_other_ms = 0.0;
+    double t_plan_ms = 0.0, t_resolve_ms = 0.0, t_target_ms = 0.0, t_head_ms = 0.0,
+           t_shared_verify_ms = 0.0, t_verify_ms = 0.0, t_rollback_ms = 0.0,
+           t_commit_ms = 0.0, t_draft_ms = 0.0, t_finish_ms = 0.0, t_other_ms = 0.0;
     uint32_t cr = 0;
     KernelPath path;
 };
@@ -697,22 +697,25 @@ struct StepLedger {
 // per-record slot phases so t_step_ms is never double-counted across slots.
 struct StepTiming {
     bool measured = false;
-    double step_ms = 0.0, plan_ms = 0.0, target_ms = 0.0, head_ms = 0.0,
-           draft_ms = 0.0, finish_ms = 0.0;
+    double step_ms = 0.0, plan_ms = 0.0, resolve_ms = 0.0, target_ms = 0.0, head_ms = 0.0,
+           shared_verify_ms = 0.0, draft_ms = 0.0, finish_ms = 0.0;
     double slot_verify_ms = 0.0, slot_rollback_ms = 0.0, slot_commit_ms = 0.0;
 };
 
 inline void finalize_timings(const StepTiming &t, std::vector<StepLedger> &records) {
     if (!t.measured || records.empty()) return;
-    const double attributed = t.plan_ms + t.target_ms + t.head_ms + t.draft_ms + t.finish_ms +
+    const double attributed = t.plan_ms + t.resolve_ms + t.target_ms + t.head_ms +
+                              t.shared_verify_ms + t.draft_ms + t.finish_ms +
                               t.slot_verify_ms + t.slot_rollback_ms + t.slot_commit_ms;
     const double other = t.step_ms > attributed ? t.step_ms - attributed : 0.0;
     for (auto &r : records) {
         r.timing_measured = true;
         r.t_step_ms = t.step_ms;
         r.t_plan_ms = t.plan_ms;
+        r.t_resolve_ms = t.resolve_ms;
         r.t_target_ms = t.target_ms;
         r.t_head_ms = t.head_ms;
+        r.t_shared_verify_ms = t.shared_verify_ms;
         r.t_draft_ms = t.draft_ms;
         r.t_finish_ms = t.finish_ms;
         r.t_other_ms = other;
@@ -809,6 +812,10 @@ inline std::string format_step_jsonl(const StepLedger &r) {
          std::string(r.timing_measured ? "host_wall_only_no_gpu_timestamps" : "unmeasured") + "\"";
     s += ",\"timing_scope\":\"" +
          std::string(r.timing_measured ? "step_shared+slot_phases" : "unmeasured") + "\"";
+    s += ",\"timing_window\":\"" +
+         std::string(r.timing_measured ? "forward_execute" : "unmeasured") + "\"";
+    s += ",\"timing_excludes\":\"" +
+         std::string(r.timing_measured ? "step_plan_build,broadcast,snapshot_publish" : "unmeasured") + "\"";
     auto ms = [&](const char *name, double v) {
         char buf[48];
         std::snprintf(buf, sizeof(buf), "%.4f", v);
@@ -819,8 +826,10 @@ inline std::string format_step_jsonl(const StepLedger &r) {
     };
     ms("t_step_ms", r.t_step_ms);
     ms("t_plan_ms", r.t_plan_ms);
+    ms("t_resolve_ms", r.t_resolve_ms);
     ms("t_target_ms", r.t_target_ms);
     ms("t_head_ms", r.t_head_ms);
+    ms("t_shared_verify_ms", r.t_shared_verify_ms);
     ms("t_verify_ms", r.t_verify_ms);
     ms("t_rollback_ms", r.t_rollback_ms);
     ms("t_commit_ms", r.t_commit_ms);

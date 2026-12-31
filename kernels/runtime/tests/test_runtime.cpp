@@ -7712,6 +7712,66 @@ static void test_wave4_selector_and_reset() {
     }
 }
 
+static void test_wave4_all_rank_preflight_readiness() {
+    struct Arm {
+        ledger::DraftMode mode;
+        uint32_t sources;
+        uint32_t suffix_k;
+    };
+    const Arm arms[] = {
+        {ledger::DraftMode::Legacy, 7u, 128u},
+        {ledger::DraftMode::Legacy, 7u, 64u},
+        {ledger::DraftMode::Off, 0u, 0u},
+        {ledger::DraftMode::SuffixOnly, ledger::kSuffixSourceTemplate, 32u},
+        {ledger::DraftMode::SuffixOnly, ledger::kSuffixSourceTemplate, 64u},
+        {ledger::DraftMode::SuffixOnly,
+         ledger::kSuffixSourceStore | ledger::kSuffixSourceNgram, 32u},
+        {ledger::DraftMode::LearnedDspine2Only, 0u, 0u},
+        {ledger::DraftMode::Hybrid, ledger::kSuffixSourceTemplate, 32u},
+        {ledger::DraftMode::Hybrid, ledger::kSuffixSourceTemplate, 64u},
+        {ledger::DraftMode::Hybrid,
+         ledger::kSuffixSourceStore | ledger::kSuffixSourceNgram, 32u},
+    };
+    const char *saved_env = std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR");
+    const bool had_env = saved_env != nullptr;
+    const std::string saved_value = had_env ? saved_env : "";
+    unsetenv("HALOMESH_PREFIX_SNAPSHOT_DIR");
+    uint32_t preflight[std::size(arms)][3]{};
+    uint32_t readiness[std::size(arms)][3]{};
+    for (size_t i = 0; i < std::size(arms); ++i) {
+        for (int rank = 0; rank < 3; ++rank) {
+            hm_engine e;
+            e.cfg.rank = uint32_t(rank);
+            e.draft_mode = arms[i].mode;
+            e.draft_suffix_sources = arms[i].sources;
+            e.suffix_limit = arms[i].suffix_k;
+            preflight[i][rank] = fabric_preflight_mode(e);
+            readiness[i][rank] = fabric_readiness_signature(e);
+        }
+        CHECK(preflight[i][0] == preflight[i][1] && preflight[i][0] == preflight[i][2]);
+        CHECK(readiness[i][0] == readiness[i][1] && readiness[i][0] == readiness[i][2]);
+        CHECK(((preflight[i][0] >> 8) & 0xfu) == uint32_t(arms[i].mode));
+        CHECK(((preflight[i][0] >> 12) & 7u) == (arms[i].sources & 7u));
+        CHECK((preflight[i][0] & 0xfu) == 0u);
+        CHECK(((preflight[i][0] >> 16) & 0xfu) == 8u);
+    }
+    for (size_t i = 0; i < std::size(arms); ++i) {
+        for (size_t j = i + 1; j < std::size(arms); ++j) {
+            const bool same_mode_sources =
+                arms[i].mode == arms[j].mode && arms[i].sources == arms[j].sources;
+            if (same_mode_sources) {
+                CHECK(arms[i].suffix_k != arms[j].suffix_k);
+                CHECK(preflight[i][0] == preflight[j][0]);
+                CHECK(readiness[i][0] != readiness[j][0]);
+            } else {
+                CHECK(preflight[i][0] != preflight[j][0]);
+                CHECK(readiness[i][0] != readiness[j][0]);
+            }
+        }
+    }
+    if (had_env) setenv("HALOMESH_PREFIX_SNAPSHOT_DIR", saved_value.c_str(), 1);
+}
+
 static void test_disabled_suffix_history() {
     hm_engine e;
     e.suffix_limit = 0;
@@ -9120,6 +9180,7 @@ int main(int argc, char **argv) {
     }
     test_late_seeds();
     test_wave4_selector_and_reset();
+    test_wave4_all_rank_preflight_readiness();
     test_health_and_abort();
     test_dspark_head_rows();
     test_disabled_suffix_history();

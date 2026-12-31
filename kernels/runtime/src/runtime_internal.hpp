@@ -2031,6 +2031,8 @@ hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> reques
                                  unsigned active, uint64_t step,
                                  bool *stream_drained = nullptr, bool *device_work = nullptr);
 uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, uint32_t minimum);
+uint32_t fabric_preflight_mode(const Engine &e);
+uint32_t fabric_readiness_signature(const Engine &e);
 hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb_t cb, void *ctx);
 hm_engine_status_t run_worker(Engine &e);
 void seq_reset(Engine &e, SeqState &s);
