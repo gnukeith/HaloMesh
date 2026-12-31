@@ -337,16 +337,57 @@ pub struct PlanEntry {
     pub free_decode_ride_along: u32,
 }
 
+/// Step budget used to age pending prefills and to advance the virtual clock
+/// when callers use `plan` instead of `plan_at`.
+pub const DRR_STEP_BUDGET_NS: u64 = 250_000_000;
+/// Trailing window over which committed decode tokens are summed per owner.
+pub const DRR_COMMITTED_WINDOW_NS: u64 = 10_000_000_000;
+/// Policy default: an active decoder that committed fewer than this many
+/// tokens in the trailing window is urgent. Configurable, not an admission
+/// rule.
+pub const DEFAULT_COMMITTED_FLOOR_TOKENS: u64 = 400;
+/// Policy default: an active decoder with no commit for this long is urgent
+/// (two step budgets).
+pub const DEFAULT_MAX_COMMIT_GAP_NS: u64 = 2 * DRR_STEP_BUDGET_NS;
+/// A waiting prefill earns one eighth of `chunk_cap` of protected reserve per
+/// step budget waited.
+pub const PREFILL_AGING_GROWTH_DIVISOR: u32 = 8;
+
 /// Multi-user deficit round-robin prefill planner with global decode-first
 /// reservation, per-slot verify caps, deficit carry, and a rotating cursor.
+///
+/// Anti-starvation policy (defaults configurable, never admission rules):
+/// - Committed-token fairness: each decode-active owner carries a trailing
+///   10 s committed-token window. An owner is urgent while its window is
+///   below `floor_tokens` or its gap since the last commit exceeds
+///   `max_gap_ns`. While any decoder is urgent, non-urgent owners receive
+///   mandatory rows only, and urgent owners are served first.
+/// - Lead cap: speculative verify rows are bounded against the minimum
+///   projected committed total across decode-active owners.
+/// - Prefill aging: pending prefills protect a growing share of the batch
+///   from decode/verify (capped at half the batch); the longest-waiting
+///   owner is served first and peers cannot consume its protected rows.
 pub struct DrrPlanner {
     order: VecDeque<u32>,
     /// Cumulative DRR credit carried across calls (positive = owed service).
     credit: HashMap<u32, i64>,
-    /// Cumulative planned decode rows per user (service floor tracking).
-    service: HashMap<u32, u64>,
+    /// Cumulative committed decode tokens per owner (lead-cap floor).
+    committed_total: HashMap<u32, u64>,
+    /// Trailing committed-token window `(at_ns, tokens)` per owner.
+    commits: HashMap<u32, VecDeque<(u64, u32)>>,
+    /// Most recent committed-token timestamp per owner.
+    last_commit_ns: HashMap<u32, u64>,
+    /// Time each owner most recently became decode-active.
+    decode_since: HashMap<u32, u64>,
+    /// Time each owner most recently started waiting for prefill.
+    prefill_since: HashMap<u32, u64>,
     quantum: u32,
     lead_cap: u32,
+    floor_tokens: u64,
+    max_gap_ns: u64,
+    window_ns: u64,
+    step_budget_ns: u64,
+    virtual_now_ns: u64,
     cursor: usize,
 }
 
@@ -356,12 +397,30 @@ impl DrrPlanner {
     }
 
     pub fn with_lead_cap(quantum: u32, lead_cap: u32) -> Self {
+        Self::with_policy(
+            quantum,
+            lead_cap,
+            DEFAULT_COMMITTED_FLOOR_TOKENS,
+            DEFAULT_MAX_COMMIT_GAP_NS,
+        )
+    }
+
+    pub fn with_policy(quantum: u32, lead_cap: u32, floor_tokens: u64, max_gap_ns: u64) -> Self {
         Self {
             order: VecDeque::new(),
             credit: HashMap::new(),
-            service: HashMap::new(),
+            committed_total: HashMap::new(),
+            commits: HashMap::new(),
+            last_commit_ns: HashMap::new(),
+            decode_since: HashMap::new(),
+            prefill_since: HashMap::new(),
             quantum: quantum.max(1),
             lead_cap,
+            floor_tokens,
+            max_gap_ns,
+            window_ns: DRR_COMMITTED_WINDOW_NS,
+            step_budget_ns: DRR_STEP_BUDGET_NS,
+            virtual_now_ns: 0,
             cursor: 0,
         }
     }
@@ -372,6 +431,84 @@ impl DrrPlanner {
 
     pub fn lead_cap(&self) -> u32 {
         self.lead_cap
+    }
+
+    pub fn committed_floor_tokens(&self) -> u64 {
+        self.floor_tokens
+    }
+
+    pub fn max_gap_ns(&self) -> u64 {
+        self.max_gap_ns
+    }
+
+    pub fn committed_total(&self, user_id: u32) -> u64 {
+        self.committed_total.get(&user_id).copied().unwrap_or(0)
+    }
+
+    /// Record `tokens` committed for `user_id` at monotonic timestamp `at_ns`.
+    pub fn record_committed(&mut self, user_id: u32, tokens: u32, at_ns: u64) {
+        if tokens == 0 {
+            return;
+        }
+        let window = self.commits.entry(user_id).or_default();
+        window.push_back((at_ns, tokens));
+        let horizon = at_ns.saturating_sub(self.window_ns);
+        while let Some(&(at, _)) = window.front() {
+            if at <= horizon {
+                window.pop_front();
+            } else {
+                break;
+            }
+        }
+        let total = self.committed_total.entry(user_id).or_insert(0);
+        *total = total.saturating_add(u64::from(tokens));
+        let last = self.last_commit_ns.entry(user_id).or_insert(0);
+        *last = (*last).max(at_ns);
+    }
+
+    /// Committed tokens for `user_id` inside the trailing window ending at
+    /// `now_ns` (half-open: `(now_ns - window_ns, now_ns]`).
+    pub fn committed_window_tokens(&mut self, user_id: u32, now_ns: u64) -> u64 {
+        self.prune_window(user_id, now_ns)
+    }
+
+    fn prune_window(&mut self, user_id: u32, now_ns: u64) -> u64 {
+        let horizon = now_ns.saturating_sub(self.window_ns);
+        let Some(window) = self.commits.get_mut(&user_id) else {
+            return 0;
+        };
+        while let Some(&(at_ns, _)) = window.front() {
+            if at_ns <= horizon {
+                window.pop_front();
+            } else {
+                break;
+            }
+        }
+        window
+            .iter()
+            .filter(|(at_ns, _)| *at_ns <= now_ns)
+            .map(|(_, tokens)| u64::from(*tokens))
+            .sum()
+    }
+
+    fn urgent_for(&mut self, user_id: u32, now_ns: u64) -> bool {
+        let window = self.prune_window(user_id, now_ns);
+        if window < self.floor_tokens {
+            return true;
+        }
+        let decode_since = self.decode_since.get(&user_id).copied().unwrap_or(now_ns);
+        let last_commit = self.last_commit_ns.get(&user_id).copied().unwrap_or(0);
+        let since = decode_since.max(last_commit);
+        now_ns.saturating_sub(since) > self.max_gap_ns
+    }
+
+    /// True while `user_id` is decode-active and urgent under the committed
+    /// floor or max-gap policy.
+    pub fn is_urgent(&mut self, user_id: u32, now_ns: u64) -> bool {
+        if !self.decode_since.contains_key(&user_id) {
+            return false;
+        }
+        self.urgent_for(user_id, now_ns)
     }
 
     fn rotated_order(&self, users: &[u32]) -> Vec<u32> {
@@ -387,12 +524,97 @@ impl DrrPlanner {
         out
     }
 
+    /// Per-owner protected prefill rows. Each pending prefill keeps a base
+    /// floor of one row and earns `chunk_cap / 8` extra rows per step budget
+    /// waited, capped at half the batch. The aggregate floor is capped at
+    /// half the batch and normalized so the base floors survive first.
+    fn aging_reserves(
+        &self,
+        order: &[u32],
+        pending: &HashMap<u32, u32>,
+        chunk_cap: u32,
+        max_batch_tokens: u32,
+        now_ns: u64,
+    ) -> (HashMap<u32, u32>, u32) {
+        let mut base: HashMap<u32, u32> = HashMap::new();
+        let mut aged: HashMap<u32, u32> = HashMap::new();
+        let mut total_raw: u64 = 0;
+        let mut total_aged: u64 = 0;
+        let mut base_total: u32 = 0;
+        for &user in order {
+            let pending_tokens = pending.get(&user).copied().unwrap_or(0);
+            let base_rows = if pending_tokens > 0 && chunk_cap > 0 {
+                1u32.min(chunk_cap).min(pending_tokens)
+            } else {
+                0
+            };
+            base.insert(user, base_rows);
+            base_total = base_total.saturating_add(base_rows);
+            let mut aged_rows = 0u32;
+            if base_rows > 0 {
+                let since = self.prefill_since.get(&user).copied().unwrap_or(now_ns);
+                let waited_ns = now_ns.saturating_sub(since);
+                let steps = if self.step_budget_ns == 0 {
+                    0
+                } else {
+                    waited_ns / self.step_budget_ns
+                };
+                let growth = u64::from(chunk_cap / PREFILL_AGING_GROWTH_DIVISOR);
+                let owner_cap = u64::from(chunk_cap.min(pending_tokens).min(max_batch_tokens / 2));
+                let raw = 1u64.saturating_add(steps.saturating_mul(growth));
+                aged_rows = raw.min(owner_cap).saturating_sub(u64::from(base_rows)) as u32;
+            }
+            aged.insert(user, aged_rows);
+            total_raw = total_raw.saturating_add(u64::from(base_rows) + u64::from(aged_rows));
+            total_aged = total_aged.saturating_add(u64::from(aged_rows));
+        }
+        let total_raw_u32 = total_raw.min(u64::from(u32::MAX)) as u32;
+        let reserve_floor = halomesh_core::prefill_reserve_floor(
+            max_batch_tokens,
+            total_raw_u32,
+            max_batch_tokens / 2,
+        );
+        let mut reserve: HashMap<u32, u32> = HashMap::new();
+        if reserve_floor <= base_total {
+            let divisor = u64::from(base_total.max(1));
+            for &user in order {
+                let base_rows = base[&user];
+                let scaled = (u64::from(base_rows) * u64::from(reserve_floor) / divisor) as u32;
+                reserve.insert(user, scaled.min(base_rows));
+            }
+        } else {
+            let extra_budget = u64::from(reserve_floor - base_total);
+            for &user in order {
+                let extra = if total_aged == 0 {
+                    0
+                } else {
+                    (u64::from(aged[&user]) * extra_budget / total_aged) as u32
+                };
+                reserve.insert(user, base[&user].saturating_add(extra.min(aged[&user])));
+            }
+        }
+        (reserve, reserve_floor)
+    }
+
     pub fn plan(
         &mut self,
         work: &[PendingUserWork],
         max_batch_tokens: u32,
         chunk_cap: u32,
         spec_max_k: u32,
+    ) -> Vec<PlanEntry> {
+        self.virtual_now_ns = self.virtual_now_ns.saturating_add(self.step_budget_ns);
+        let now_ns = self.virtual_now_ns;
+        self.plan_at(work, max_batch_tokens, chunk_cap, spec_max_k, now_ns)
+    }
+
+    pub fn plan_at(
+        &mut self,
+        work: &[PendingUserWork],
+        max_batch_tokens: u32,
+        chunk_cap: u32,
+        spec_max_k: u32,
+        now_ns: u64,
     ) -> Vec<PlanEntry> {
         #[derive(Default)]
         struct Agg {
@@ -420,26 +642,50 @@ impl DrrPlanner {
         let active: HashSet<u32> = aggregated.keys().copied().collect();
         self.order.retain(|user| active.contains(user));
         self.credit.retain(|user, _| active.contains(user));
-        self.service.retain(|user, _| active.contains(user));
+        self.committed_total.retain(|user, _| active.contains(user));
+        self.commits.retain(|user, _| active.contains(user));
+        self.last_commit_ns.retain(|user, _| active.contains(user));
+        self.decode_since.retain(|user, _| active.contains(user));
+        self.prefill_since.retain(|user, _| active.contains(user));
         let decode_active: HashSet<u32> = aggregated
             .iter()
             .filter(|(_, agg)| agg.decodes > 0)
             .map(|(&user, _)| user)
             .collect();
-        let floor_service = self
-            .service
-            .iter()
-            .filter(|(user, _)| decode_active.contains(user))
-            .map(|(_, service)| *service)
-            .min()
-            .unwrap_or(0);
-        for &user in self.order.iter() {
+        let order: Vec<u32> = self.order.iter().copied().collect();
+        for &user in &order {
             if decode_active.contains(&user) {
-                self.service.entry(user).or_insert(floor_service);
+                self.decode_since.entry(user).or_insert(now_ns);
+            } else {
+                self.decode_since.remove(&user);
+            }
+            if aggregated[&user].pending > 0 {
+                self.prefill_since.entry(user).or_insert(now_ns);
+            } else {
+                self.prefill_since.remove(&user);
             }
         }
-        let order: Vec<u32> = self.order.iter().copied().collect();
         let rotating = self.rotated_order(&order);
+        let mut urgent: HashSet<u32> = HashSet::new();
+        for &user in &decode_active {
+            if self.urgent_for(user, now_ns) {
+                urgent.insert(user);
+            }
+        }
+        let any_urgent = !urgent.is_empty();
+        let mut priority: Vec<u32> = Vec::with_capacity(rotating.len());
+        priority.extend(
+            rotating
+                .iter()
+                .copied()
+                .filter(|user| urgent.contains(user)),
+        );
+        priority.extend(
+            rotating
+                .iter()
+                .copied()
+                .filter(|user| !urgent.contains(user)),
+        );
 
         let mut entries: HashMap<u32, PlanEntry> = order
             .iter()
@@ -456,19 +702,15 @@ impl DrrPlanner {
                 )
             })
             .collect();
+        let mut pending: HashMap<u32, u32> = aggregated
+            .iter()
+            .map(|(&user, agg)| (user, agg.pending))
+            .collect();
+        let (reserve, reserve_floor) =
+            self.aging_reserves(&order, &pending, chunk_cap, max_batch_tokens, now_ns);
 
-        // Reserve a guaranteed prefill floor before decode/verify can consume
-        // the whole step. With max_batch_tokens >= 2 any pending prefill gets
-        // at least one row per step (rotating across pending users).
-        let pending_prefill_users =
-            aggregated.values().filter(|agg| agg.pending > 0).count() as u32;
-        let reserve_floor = halomesh_core::prefill_reserve_floor(
-            max_batch_tokens,
-            pending_prefill_users,
-            max_batch_tokens / 2,
-        );
-
-        // 1. Reserve mandatory decode rows globally first, fairly if over cap.
+        // 1. Reserve mandatory decode rows globally first, fairly if over cap
+        //    and urgent-first.
         let mut decode_left: HashMap<u32, u32> = aggregated
             .iter()
             .map(|(&user, agg)| (user, agg.decodes))
@@ -477,7 +719,7 @@ impl DrrPlanner {
         let mut mandatory_rounds = 0u32;
         while rows_left > 0 && mandatory_rounds <= max_batch_tokens {
             let mut progressed = false;
-            for &user in &rotating {
+            for &user in &priority {
                 if rows_left == 0 {
                     break;
                 }
@@ -497,13 +739,14 @@ impl DrrPlanner {
         }
 
         // 2. Distribute remaining rows to speculative verify per sequence,
-        //    capped by ABI width (`<= 8` verify tokens per slot), budget, and
-        //    the bounded token-lead fairness cap across ready decoders.
+        //    capped by ABI width (`<= 8` verify tokens per slot), budget, the
+        //    committed-token lead cap, and urgent-first ordering. While any
+        //    decoder is urgent, non-urgent owners get mandatory rows only.
         let verify_cap = spec_max_k.min(MAX_VERIFY_TOKENS_PER_SLOT);
         let projected_after_mandatory: HashMap<u32, u64> = decode_active
             .iter()
             .map(|user| {
-                let base = self.service.get(user).copied().unwrap_or(0);
+                let base = self.committed_total.get(user).copied().unwrap_or(0);
                 let mandatory = u64::from(entries[user].decode_rows);
                 (*user, base.saturating_add(mandatory))
             })
@@ -524,14 +767,20 @@ impl DrrPlanner {
             let k = adaptive_k_star(acceptance, verify_cap);
             let base = entries[&user].decode_rows;
             let desired = base.saturating_mul(k);
-            let capped = if decode_active.contains(&user) && self.lead_cap > 0 {
-                let projected = projected_after_mandatory.get(&user).copied().unwrap_or(0);
-                halomesh_core::fairness_lead_allow(
-                    projected,
-                    floor_projected,
-                    u64::from(self.lead_cap),
-                    desired,
-                )
+            let capped = if decode_active.contains(&user) {
+                if any_urgent && !urgent.contains(&user) {
+                    0
+                } else if self.lead_cap > 0 {
+                    let projected = projected_after_mandatory.get(&user).copied().unwrap_or(0);
+                    halomesh_core::fairness_lead_allow(
+                        projected,
+                        floor_projected,
+                        u64::from(self.lead_cap),
+                        desired,
+                    )
+                } else {
+                    desired
+                }
             } else {
                 desired
             };
@@ -543,7 +792,7 @@ impl DrrPlanner {
         let mut verify_batch_left = MAX_VERIFY_TOKENS_PER_BATCH;
         while rows_left > 0 && verify_batch_left > 0 {
             let mut progressed = false;
-            for &user in &rotating {
+            for &user in &priority {
                 if rows_left == 0 || verify_batch_left == 0 {
                     break;
                 }
@@ -573,32 +822,42 @@ impl DrrPlanner {
                 entry.k_star.min(granted.div_ceil(base))
             };
         }
-        for &user in &order {
-            if decode_active.contains(&user) {
-                let granted = u64::from(entries[&user].decode_rows);
-                let slot = self.service.entry(user).or_insert(0);
-                *slot = slot.saturating_add(granted);
-            }
-        }
 
-        // 3. DRR prefill distribution with true deficit carry and a rotating
-        //    cursor. Each user gets at most `chunk_cap` tokens in one call.
-        //    Decode/verify rows only spent the non-reserved portion, so the
-        //    reserved prefill floor plus any unused room is available here.
+        // 3. DRR prefill distribution with true deficit carry, a rotating
+        //    cursor, and aged-first service. Each user gets at most
+        //    `chunk_cap` tokens in one call. Grants are limited so they never
+        //    consume rows protected for other pending prefills' reserve.
         let decode_rows_total: u32 = entries.values().map(|entry| entry.decode_rows).sum();
         let mut rows_left = max_batch_tokens.saturating_sub(decode_rows_total);
-        let mut pending: HashMap<u32, u32> = aggregated
-            .iter()
-            .map(|(&user, agg)| (user, agg.pending))
-            .collect();
         let mut cap_left: HashMap<u32, u32> =
             pending.keys().map(|&user| (user, chunk_cap)).collect();
+        let mut granted_prefill: HashMap<u32, u32> =
+            pending.keys().map(|&user| (user, 0)).collect();
+        let mut unmet_total: u64 = reserve.values().map(|&rows| u64::from(rows)).sum();
+        let rotating_pos: HashMap<u32, usize> = rotating
+            .iter()
+            .enumerate()
+            .map(|(index, &user)| (user, index))
+            .collect();
+        let mut prefill_order: Vec<u32> = order
+            .iter()
+            .copied()
+            .filter(|user| pending.get(user).copied().unwrap_or(0) > 0)
+            .collect();
+        prefill_order.sort_by_key(|user| {
+            let since = self.prefill_since.get(user).copied().unwrap_or(now_ns);
+            let waited = now_ns.saturating_sub(since);
+            (
+                std::cmp::Reverse(waited),
+                rotating_pos.get(user).copied().unwrap_or(usize::MAX),
+            )
+        });
         let quantum = i64::from(self.quantum);
         let mut guard = 0usize;
         while rows_left > 0 && guard < 1_000_000 {
             guard += 1;
             let mut progressed = false;
-            for &user in &rotating {
+            for &user in &prefill_order {
                 if rows_left == 0 {
                     break;
                 }
@@ -612,7 +871,17 @@ impl DrrPlanner {
                 }
                 let credit = self.credit.entry(user).or_insert(0);
                 *credit = credit.saturating_add(quantum);
-                let grant = (*credit).min(quantum).min(i64::from(cap));
+                let reserved = reserve.get(&user).copied().unwrap_or(0);
+                let granted_here = granted_prefill.get(&user).copied().unwrap_or(0);
+                let unmet_here = reserved.saturating_sub(granted_here);
+                let others_unmet = unmet_total
+                    .saturating_sub(u64::from(unmet_here))
+                    .min(u64::from(rows_left)) as u32;
+                let limit = rows_left.saturating_sub(others_unmet);
+                let grant = (*credit)
+                    .min(quantum)
+                    .min(i64::from(cap))
+                    .min(i64::from(limit));
                 let grant = grant.max(0) as u32;
                 let grant = grant.min(rows_left);
                 if grant == 0 {
@@ -621,6 +890,11 @@ impl DrrPlanner {
                 *credit -= i64::from(grant);
                 *pending.get_mut(&user).expect("pending") -= grant;
                 *cap_left.get_mut(&user).expect("cap") -= grant;
+                let granted_after = granted_here + grant;
+                *granted_prefill.get_mut(&user).expect("granted") = granted_after;
+                let met_before = granted_here.min(reserved);
+                let met_after = granted_after.min(reserved);
+                unmet_total = unmet_total.saturating_sub(u64::from(met_after - met_before));
                 rows_left -= grant;
                 let entry = entries.get_mut(&user).expect("entry");
                 entry.prefill_tokens = entry.prefill_tokens.saturating_add(grant);
