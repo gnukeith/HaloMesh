@@ -4236,6 +4236,48 @@ static void test_wave4_graph_and_sync_contracts() {
         CHECK(decode_graph_shape(true, rows, 0, 1, 0, 0, rows > 1, false, false, true) < 0);
     CHECK(decode_graph_shape(true, 1, kIndexTopK - 1, 1, 0, 0, false, false, false, true) == 0);
 
+    // Host control-flow proof: cold eager warmup -> capture+replay -> steady replay,
+    // tx-mismatch recapture, and invalidation back to cold.
+    {
+        bool warmed = false, graph_exists = false;
+        auto step = [&](bool tx_matches) {
+            auto decision = decode_graph_decision(warmed, graph_exists, tx_matches);
+            if (decision == DecodeGraphDecision::EagerWarmup) warmed = true;
+            else if (decision == DecodeGraphDecision::Capture ||
+                     decision == DecodeGraphDecision::Recapture) graph_exists = true;
+            return decision;
+        };
+        CHECK(step(true) == DecodeGraphDecision::EagerWarmup);
+        CHECK(step(true) == DecodeGraphDecision::Capture);
+        CHECK(step(true) == DecodeGraphDecision::Replay);
+        CHECK(step(false) == DecodeGraphDecision::Recapture);
+        CHECK(step(true) == DecodeGraphDecision::Replay);
+        warmed = false;
+        graph_exists = false;
+        CHECK(step(true) == DecodeGraphDecision::EagerWarmup);
+        CHECK(step(true) == DecodeGraphDecision::Capture);
+        CHECK(step(true) == DecodeGraphDecision::Replay);
+    }
+
+    // Host control-flow proof for the non-emitting prefill sync boundary:
+    // a full check followed by mtp_seed/capture_prefix enqueue must require
+    // another full check in finish (proposal with no batch does no work).
+    {
+        StreamSyncState s;
+        CHECK(!s.drained && !s.checked && s.needs_full_check());
+        s.synced_checked();
+        CHECK(!s.needs_full_check() && !s.needs_synced_check());
+        s.enqueued();
+        CHECK(s.needs_full_check());
+        s.device_work(false);
+        CHECK(s.needs_full_check());
+        s.synced_checked();
+        s.device_work(true);
+        CHECK(s.drained && !s.checked && s.needs_synced_check());
+        s.mark_checked();
+        CHECK(s.drained && s.checked);
+    }
+
     {
         const char *old_cp = std::getenv("HALOMESH_CP_GRAPH");
         const char *old_t1 = std::getenv("HALOMESH_TIER1_FUSIONS");

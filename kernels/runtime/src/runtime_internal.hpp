@@ -1161,6 +1161,28 @@ inline int decode_graph_shape(bool hip_graphs, unsigned rows, unsigned p0, unsig
         return -1;
     return decode_shape(rows, p0);
 }
+// Actual decode-graph launch decision. Capture and recapture both replay once
+// the graph is instantiated; only an unwarmed shape runs eager.
+enum class DecodeGraphDecision : uint8_t { EagerWarmup, Capture, Recapture, Replay };
+inline DecodeGraphDecision decode_graph_decision(bool warmed, bool graph_exists,
+                                                 bool tx_matches) {
+    if (!warmed) return DecodeGraphDecision::EagerWarmup;
+    if (!graph_exists) return DecodeGraphDecision::Capture;
+    if (!tx_matches) return DecodeGraphDecision::Recapture;
+    return DecodeGraphDecision::Replay;
+}
+// Host-visible stream drain/error-check state used by forward_execute. Any
+// post-check enqueue must invalidate both flags so finish cannot skip a wait.
+struct StreamSyncState {
+    bool drained = false;
+    bool checked = false;
+    void synced_checked() { drained = true; checked = true; }
+    void enqueued() { drained = false; checked = false; }
+    void device_work(bool work) { if (work) checked = false; }
+    bool needs_full_check() const { return !drained; }
+    bool needs_synced_check() const { return drained && !checked; }
+    void mark_checked() { checked = true; }
+};
 inline unsigned decode_width(unsigned cr) { return kWindow + (cr ? kIndexTopK/cr : 0); }
 
 // One serialized stream owns the descriptor. Slot pointers and pair parity
