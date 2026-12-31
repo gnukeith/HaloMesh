@@ -799,6 +799,17 @@ hm_engine_status_t init_gpu_sync(Engine &e) {
     return HM_ENGINE_OK;
 }
 
+bool runtime_rdma_config(hm_rdma_config_t &rc, uint32_t node_id) {
+    if (hm_rdma_config_default(&rc, node_id) != HM_TRANSPORT_OK ||
+        !rc.slots || rc.slots > HM_RDMA_MAX_SLOTS) return false;
+    // Two attention transfers followed by two feed-forward transfers repeat
+    // in a full dual-lane layer. Reuse like-sized slots to avoid tail clears.
+    static_assert(HM_RDMA_MAX_SLOTS >= 4);
+    rc.slots = 4;
+    rc.max_payload_bytes = uint32_t(kRdmaMaxPayload);
+    return true;
+}
+
 hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_config_t &cfg) {
     if (cfg.abi_version != HM_RUNTIME_ABI_VERSION || cfg.node_id >= 3 ||
         cfg.node_id != e.cfg.rank ||
@@ -812,8 +823,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     if (!runtime_options(e)) return HM_ENGINE_E_INVALID;
     if (init_gpu_sync(e) != HM_ENGINE_OK) return HM_ENGINE_E_HIP;
     hm_rdma_config_t rc{};
-    if (hm_rdma_config_default(&rc, cfg.node_id) != HM_TRANSPORT_OK) return HM_ENGINE_E_RDMA;
-    if (!rc.slots || rc.slots > HM_RDMA_MAX_SLOTS) return HM_ENGINE_E_RDMA;
+    if (!runtime_rdma_config(rc, cfg.node_id)) return HM_ENGINE_E_RDMA;
     e.fabric_slots = rc.slots;
     for (unsigned i = 0; i < rc.slots; ++i) {
         if (!e.slot_consumed[i]) {
@@ -835,7 +845,6 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     } else if (e.hip_graphs) {
         e.graphs.resize(std::size(kDecodeRows)*2*kLayers*rc.slots);
     }
-    rc.max_payload_bytes = uint32_t(kRdmaMaxPayload);
     rc.qps_per_peer = cfg.qps_per_peer;
     rc.collective_timeout_ns = 1000000000ULL; /* max allowed by hm_rdma_engine_create (1 s) */
     std::snprintf(rc.key_path, sizeof(rc.key_path), "%s", cfg.key_path);

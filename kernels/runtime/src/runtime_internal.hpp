@@ -1697,6 +1697,7 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
                                       uint32_t base, const uint16_t **direct,
                                       OutputReduction *reserved, ProjectionSlice slice = {}, bool second = false);
 
+bool runtime_rdma_config(hm_rdma_config_t &rc, uint32_t node_id);
 hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_config_t &cfg);
 void engine_release_fabric(Engine &e);
 hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_load_shards_out_t *out);

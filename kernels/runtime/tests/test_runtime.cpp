@@ -1673,9 +1673,13 @@ static void test_resident_sizes(const IndexFile &idx, Engine &primary) {
     size_t common = aligned(idx.section_sizes[0])+aligned(idx.section_sizes[2]);
     size_t dspark = common+aligned(idx.section_sizes[1])+aligned(side[0]+side[1]+side[2]);
     size_t dfly = common+aligned(draft.section_sizes[3])+aligned(side[0]+side[2])+aligned(side[3]);
-    size_t pools = 4*HM_RDMA_RING_DEPTH*kRdmaMaxPayload;
+    size_t default_pools = 4*HM_RDMA_RING_DEPTH*kRdmaMaxPayload;
     size_t control = HM_RDMA_LINKS*5*4096+HM_RDMA_CONTROL_STEPS*HM_RDMA_CONTROL_BYTES;
-    CHECK(dspark > common && dfly > common && pools == 2560ull*1024*1024);
+    CHECK(dspark > common && dfly > common && default_pools == 2560ull*1024*1024);
+    hm_rdma_config_t rc{};
+    CHECK(runtime_rdma_config(rc, idx.rank));
+    size_t pools = (2u + rc.link_count) * size_t(rc.slots) * rc.max_payload_bytes;
+    CHECK(pools == 1280ull*1024*1024);
 
     // Match load_shards' MTP replacement with the real ZIP3 drafter, binding
     // all four directories without allocating a second copy of target data.
@@ -3524,6 +3528,31 @@ static void test_head_chunks() {
             CHECK(written == n && (n <= 256 || chunks > 1));
         }
     }
+}
+
+static void test_runtime_rdma_config() {
+    hm_rdma_config_t rc{};
+    for (unsigned rank = 0; rank < HM_RDMA_WORLD_SIZE; ++rank) {
+        CHECK(runtime_rdma_config(rc, rank));
+        CHECK(rc.node_id == rank && rc.slots == 4 && rc.max_payload_bytes == kRdmaMaxPayload);
+        CHECK(rc.link_count == 2 && rc.inline_bytes == 96);
+        // Exercise every slot on both sides of the 16-bit tag wrap.
+        hm_rdma_rx_state_t rx{};
+        hm_rdma_rx_init(&rx, rc.slots);
+        rx.last_tag_seq = 65531;
+        const unsigned peer = (rank + 1) % HM_RDMA_WORLD_SIZE;
+        for (uint64_t seq = 65532; seq <= 65540; ++seq) {
+            CHECK(!hm_rdma_ring_slot_reusable(seq, rc.slots, seq - rc.slots));
+            CHECK(hm_rdma_ring_slot_reusable(seq, rc.slots, seq - rc.slots + 1));
+            hm_rdma_rx_begin_params_t p{seq, HM_RDMA_MODE_ONE_ROUND_FP32, 64, 1,
+                                        rank, peer, 1, 0, 0, nullptr};
+            CHECK(hm_rdma_rx_begin(&rx, &p) == HM_TRANSPORT_OK);
+            auto tag = hm_rdma_tag_encode(HM_RDMA_TAG_OP_DATA, seq % rc.slots, 0, uint16_t(seq));
+            CHECK(hm_rdma_rx_accept(&rx, 0, tag, 64, rank, peer) == HM_TRANSPORT_OK);
+            CHECK(rx.slot[seq % rc.slots].data_done);
+        }
+    }
+    CHECK(!runtime_rdma_config(rc, HM_RDMA_WORLD_SIZE));
 }
 
 static void test_workspace_layout() {
@@ -7751,6 +7780,7 @@ int main(int argc, char **argv) {
         return run_fabric_parity();
     }
     CHECK(kRdmaMaxPayload == 80u * 1024 * 1024);
+    test_runtime_rdma_config();
     CHECK(bf16_mode(4096*kHidden, true) == HM_RDMA_MODE_PREFILL_RS_BF16_AG);
     CHECK(bf16_mode(4096*kHidden, false) == HM_RDMA_MODE_PREFILL_BF16_RS_AG);
     test_coherent_pool();
