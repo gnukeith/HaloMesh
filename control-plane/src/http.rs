@@ -19,6 +19,7 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::checkpoint_publish::{CheckpointPublisher, PublishJob};
 use crate::ffi::{
     ARMOR_FAIL_NONE, ArmorCall, ArmorCancel, ArmorError, ArmorGuard, ArmorJob, ArmorVerdict,
     AudioBackend, AudioError, BackendError, FinishReason, ManagedCompletion, PrefixAttach,
@@ -35,8 +36,8 @@ use crate::session::{SESSION_HEADER, SessionKey, SessionRequest, parse_session_i
 use crate::template::DsmlTemplatePlan;
 use crate::tokenizer::{HfTokenizer, IncrementalDetokenizer};
 use crate::trace_sink::{
-    TracePayload, TraceSampling, TraceSink, TraceToolCall, now_unix_ms,
-    prompt_preview_from_messages,
+    DeliveryTraceSink, RequestTimeline, TracePayload, TraceSampling, TraceSink, TraceToolCall,
+    monotonic_now_ns, monotonic_ns_at, now_unix_ms, prompt_preview_from_messages,
 };
 use crate::wire::{
     ArmorAuthority, ArmorAuthorityError, ChatRequest, ChunkMeta, OutputEvent, OutputParser,
@@ -62,6 +63,7 @@ pub struct AppConfig {
     pub vision_enabled: bool,
     pub served_model: String,
     pub trace_sink: Option<Arc<TraceSink>>,
+    pub delivery_trace: Option<Arc<DeliveryTraceSink>>,
     #[cfg(feature = "private-completion-receipt")]
     pub receipt_sink: Option<Arc<crate::receipt::ReceiptSink>>,
 }
@@ -82,6 +84,7 @@ impl Default for AppConfig {
             vision_enabled: false,
             served_model: "halomesh-model".to_owned(),
             trace_sink: None,
+            delivery_trace: None,
             #[cfg(feature = "private-completion-receipt")]
             receipt_sink: None,
         }
@@ -91,11 +94,47 @@ impl Default for AppConfig {
 struct TraceCapture {
     sink: Arc<TraceSink>,
     request_id: String,
+    timeline: Arc<RequestTimeline>,
     prompt_token_ids: Vec<u32>,
     messages: Value,
     tools: Value,
     has_tools_declared: bool,
     sampling: TraceSampling,
+}
+
+struct PendingTraceEmit {
+    capture: TraceCapture,
+    model: String,
+    user_id: u32,
+    stream: bool,
+    finish_reason: &'static str,
+    prompt_tokens: u64,
+    cached_tokens: u64,
+    completion_tokens: u64,
+    reasoning_tokens: u64,
+    ttft_ms: u64,
+    tps_x1000: u64,
+    completion_token_ids: Vec<u32>,
+    parsed: ParsedOutput,
+}
+
+impl PendingTraceEmit {
+    fn emit(self) {
+        self.capture.emit(
+            self.model,
+            self.user_id,
+            self.stream,
+            self.finish_reason,
+            self.prompt_tokens,
+            self.cached_tokens,
+            self.completion_tokens,
+            self.reasoning_tokens,
+            self.ttft_ms,
+            self.tps_x1000,
+            self.completion_token_ids,
+            &self.parsed,
+        );
+    }
 }
 
 impl TraceCapture {
@@ -125,6 +164,8 @@ impl TraceCapture {
                 arguments: tc.arguments.clone(),
             })
             .collect();
+        let snapshot = self.timeline.snapshot();
+        let extras = self.timeline.extras();
         self.sink.try_emit(TracePayload {
             request_id: self.request_id,
             ts_ms: now_unix_ms(),
@@ -137,6 +178,16 @@ impl TraceCapture {
             completion_tokens,
             reasoning_tokens,
             ttft_ms,
+            arrival_ns: snapshot.arrival_ns,
+            enqueued_ns: snapshot.enqueued_ns,
+            first_scheduled_ns: snapshot.first_scheduled_ns,
+            first_token_ns: snapshot.first_token_ns,
+            done_ns: snapshot.done_ns,
+            eof_ns: snapshot.eof_ns,
+            queue_wait_ns: snapshot.queue_wait_ns,
+            queued_ttft_ns: snapshot.queued_ttft_ns,
+            prefill_wait_ns: snapshot.prefill_wait_ns,
+            extras,
             decode_tok_s: (tps_x1000 as f64) / 1000.0,
             has_tools_declared: self.has_tools_declared,
             prompt_token_ids: self.prompt_token_ids,
@@ -156,6 +207,7 @@ impl TraceCapture {
 pub struct AppState {
     pub keys: Arc<KeyStore>,
     pub cache: Arc<Mutex<PrefixCache>>,
+    pub publisher: Arc<CheckpointPublisher>,
     pub coalescer: Arc<PrefixCoalescer>,
     pub scheduler: Arc<Scheduler>,
     pub armor: Arc<dyn ArmorGuard>,
@@ -551,47 +603,6 @@ fn acquire_hit(
     }
 }
 
-struct PublishCtx {
-    cache: Arc<Mutex<PrefixCache>>,
-    keys: Arc<KeyStore>,
-}
-
-fn publish_checkpoint(
-    ctx: &PublishCtx,
-    auth: &AuthContext,
-    owner: u32,
-    model_id: u64,
-    tok_hash: [u8; 32],
-    tokens: &[u32],
-    image_digests: &[[u8; 32]],
-) {
-    let Ok(mut cache) = ctx.cache.lock() else {
-        return;
-    };
-    // Check under the cache lock so a completed revoke cannot race an
-    // earlier authorization check and repopulate the purged cache.
-    if !ctx.keys.dispatch_gate(auth, owner) {
-        return;
-    }
-    for attempt in 0..=8 {
-        match cache.insert_checkpoint_with_images(
-            owner,
-            model_id,
-            tok_hash,
-            tokens.to_vec(),
-            image_digests,
-        ) {
-            Ok(_) => return,
-            Err(PrefixError::QuotaExceeded) | Err(PrefixError::Budget(_)) => {
-                if attempt == 8 || cache.evict_lru_for(owner).ok().flatten().is_none() {
-                    return;
-                }
-            }
-            Err(_) => return,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct RejectionContext {
     image_count: usize,
@@ -676,6 +687,7 @@ async fn run_armor(
     fabric_gate: Arc<FabricGate>,
     job: ArmorJob,
     timeout: Duration,
+    timeline: Option<Arc<RequestTimeline>>,
 ) -> Result<ArmorVerdict, ArmorError> {
     let cancel = Arc::new(ArmorCancel::new());
     let deadline = Instant::now() + timeout;
@@ -688,22 +700,42 @@ async fn run_armor(
     let task_gate = fabric_gate.clone();
     let mut handle = tokio::task::spawn_blocking(move || -> Result<ArmorVerdict, ArmorError> {
         // Exact native token-budget preflight runs before FabricGate.
-        armor.preflight_tool_calls(&job, &task_cancel)?;
+        if let Some(timeline) = &timeline {
+            timeline.mark_phase("armor_preflight_start_ns");
+        }
+        let preflight = armor.preflight_tool_calls(&job, &task_cancel);
+        if let Some(timeline) = &timeline {
+            timeline.mark_phase("armor_preflight_end_ns");
+        }
+        preflight?;
         if task_cancel.is_cancelled() {
             return Err(ArmorError::Cancelled);
         }
         if Instant::now() >= deadline {
             return Err(ArmorError::TimedOut);
         }
-        let Some(_burst) = task_gate.acquire_burst_until(deadline, || task_cancel.is_cancelled())
-        else {
+        if let Some(timeline) = &timeline {
+            timeline.mark_phase("fabric_gate_start_ns");
+        }
+        let burst = task_gate.acquire_burst_until(deadline, || task_cancel.is_cancelled());
+        if let Some(timeline) = &timeline {
+            timeline.mark_phase("fabric_gate_end_ns");
+        }
+        let Some(_burst) = burst else {
             return Err(if task_cancel.is_cancelled() {
                 ArmorError::Cancelled
             } else {
                 ArmorError::TimedOut
             });
         };
-        armor.inspect_tool_calls_cancellable(&job, deadline, &task_cancel)
+        if let Some(timeline) = &timeline {
+            timeline.mark_phase("armor_inspect_start_ns");
+        }
+        let inspected = armor.inspect_tool_calls_cancellable(&job, deadline, &task_cancel);
+        if let Some(timeline) = &timeline {
+            timeline.mark_phase("armor_inspect_end_ns");
+        }
+        inspected
     });
     match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), &mut handle).await {
         Ok(joined) => {
@@ -789,6 +821,7 @@ impl ArmorGateFailure {
 
 /// Single fail-closed Tool Armor gate shared by streaming and non-streaming
 /// paths. Any error maps to a non-zero code and never allows a tool call.
+#[allow(clippy::too_many_arguments)]
 async fn armor_gate(
     armor: Arc<dyn ArmorGuard>,
     fabric_gate: Arc<FabricGate>,
@@ -797,6 +830,7 @@ async fn armor_gate(
     authority: &Result<ArmorAuthority, ArmorAuthorityError>,
     calls: &[ParsedToolCall],
     timeout: Duration,
+    timeline: Option<&Arc<RequestTimeline>>,
 ) -> Result<(), ArmorGateFailure> {
     let has_calls = !calls.is_empty();
     let inspection = if armor_decision == 2 && has_calls {
@@ -807,6 +841,7 @@ async fn armor_gate(
                     fabric_gate,
                     armor_job(user_id, authority.as_str(), calls),
                     timeout,
+                    timeline.cloned(),
                 )
                 .await
             }
@@ -825,7 +860,24 @@ async fn armor_gate(
         Ok(ArmorVerdict::SoftDeny(_)) => (1, ARMOR_FAIL_NONE),
         Err(error) => (1, error.code()),
     };
-    match halomesh_core::armor_final_decision(armor_decision, has_calls, verdict, failure) {
+    let decision = halomesh_core::armor_final_decision(armor_decision, has_calls, verdict, failure);
+    if let Some(timeline) = timeline {
+        timeline.mark_phase("armor_verdict_ns");
+        let label = if decision == 1 {
+            "allow"
+        } else {
+            match &inspection {
+                Err(ArmorError::Unavailable) => "unavailable",
+                Err(ArmorError::TimedOut) | Err(ArmorError::Cancelled) => "timed_out",
+                Err(ArmorError::OverTokenBudget(_)) => "over_token_budget",
+                Err(ArmorError::AmbiguousHistory(_)) => "ambiguous_history",
+                Err(ArmorError::Failed(_)) => "failed",
+                Ok(_) => "deny",
+            }
+        };
+        timeline.mark_phase_value("armor_verdict", serde_json::json!(label));
+    }
+    match decision {
         1 => Ok(()),
         2 => Err(match inspection {
             Err(ArmorError::Unavailable) => ArmorGateFailure::Unavailable,
@@ -1092,6 +1144,12 @@ async fn chat_completions_inner(
     #[cfg(not(feature = "private-completion-receipt"))]
     let _ = receipt_slot;
     let started = Instant::now();
+    let timeline = RequestTimeline::new(
+        state.config.delivery_trace.clone(),
+        completion_id(),
+        monotonic_now_ns(),
+        None,
+    );
     let headers = req.headers().clone();
     // Security: authenticate before reading or parsing any body bytes.
     let auth = authenticate(&headers, &state)?;
@@ -1118,7 +1176,8 @@ async fn chat_completions_inner(
     }
     let armor_enforced = armor_decision == 2;
 
-    let plan = build_prompt(&state.tokenizer, &request, thinking).map_err(ApiError::bad_request)?;
+    let mut plan =
+        build_prompt(&state.tokenizer, &request, thinking).map_err(ApiError::bad_request)?;
     #[cfg(feature = "private-completion-receipt")]
     if let (Some(sink), Some(seed)) = (state.config.receipt_sink.as_ref(), request.seed) {
         *receipt_slot = Some(sink.start(seed, &plan.tokens));
@@ -1136,7 +1195,8 @@ async fn chat_completions_inner(
         let has_tools_declared = tools.as_array().is_some_and(|a| !a.is_empty());
         TraceCapture {
             sink: sink.clone(),
-            request_id: completion_id(),
+            request_id: timeline.stream_id().to_owned(),
+            timeline: timeline.clone(),
             prompt_token_ids: plan.tokens.clone(),
             messages,
             tools,
@@ -1171,6 +1231,7 @@ async fn chat_completions_inner(
         ));
     }
     let prompt_tokens = prompt_len as u64;
+    timeline.set_prompt_tokens(prompt_tokens);
     let model_id = model_key(&state.config.served_model);
     let tok_hash = state.tokenizer.hash();
     let divergence = {
@@ -1200,6 +1261,7 @@ async fn chat_completions_inner(
 
     let use_prefix_cache = state.scheduler.supports_prefix_cache();
     let live_prefix_cache = state.scheduler.backend_uses_live_prefix_cache();
+    timeline.mark_phase("prefix_verify_start_ns");
     let outcome = if use_prefix_cache && !live_prefix_cache {
         acquire_or_coalesce(
             &state,
@@ -1239,6 +1301,7 @@ async fn chat_completions_inner(
             leader: None,
         }
     };
+    timeline.mark_phase("prefix_verify_end_ns");
     let prefix_lease = outcome.lease;
     let prefix_attach = outcome.attach;
     let leader_guard = outcome.leader;
@@ -1265,14 +1328,15 @@ async fn chat_completions_inner(
         stream: request.stream,
     };
     if !request.stream {
-        let sink = Arc::new(StringSink::default());
-        let publish_ctx = PublishCtx {
-            cache: state.cache.clone(),
-            keys: state.keys.clone(),
-        };
+        let sink = Arc::new(StringSink {
+            timeline: Some(timeline.clone()),
+            ..StringSink::default()
+        });
+        let publisher = state.publisher.clone();
         let auth_task = auth.clone();
-        let tokens_for_task = plan.tokens.clone();
-        let image_digests = plan.image_hashes.clone();
+        let tokens_for_task = std::mem::take(&mut plan.tokens);
+        let scheduler_tokens = tokens_for_task.clone();
+        let image_digests = std::mem::take(&mut plan.image_hashes);
         let leader = leader_guard;
         let lease = prefix_lease;
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1281,19 +1345,22 @@ async fn chat_completions_inner(
             .completion_broken()
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let mut tx = Some(tx);
+        let timeline_task = timeline.clone();
         let on_complete: SchedulerCompletion = Box::new(move |result| {
             let mut panic_guard = ManagedCompletion::new((), broken);
+            timeline_task.mark_done_now();
             let success = result.is_ok();
             if success && use_prefix_cache {
-                publish_checkpoint(
-                    &publish_ctx,
-                    &auth_task,
-                    target_user,
+                timeline_task.mark_phase("checkpoint_publish_start_ns");
+                publisher.try_publish(PublishJob {
+                    auth: auth_task,
+                    owner: target_user,
                     model_id,
                     tok_hash,
-                    &tokens_for_task,
-                    &image_digests,
-                );
+                    tokens: tokens_for_task,
+                    image_digests,
+                });
+                timeline_task.mark_phase("checkpoint_publish_end_ns");
             }
             drop(lease);
             if let Some(leader) = leader {
@@ -1304,13 +1371,14 @@ async fn chat_completions_inner(
             }
             let _ = panic_guard.take();
         });
+        timeline.mark_enqueued_now();
         state
             .scheduler
             .submit_async_with_prefix_hints(
                 &auth,
                 target_user,
                 &state.config.served_model,
-                plan.tokens.clone(),
+                scheduler_tokens,
                 max_tokens,
                 sampling,
                 armor_enforced,
@@ -1322,6 +1390,7 @@ async fn chat_completions_inner(
                 template_plan,
                 plan.prefix_boundaries.clone(),
                 plan.system_tools_page,
+                Some(timeline.clone()),
                 sink.clone(),
                 on_complete,
             )
@@ -1366,6 +1435,7 @@ async fn chat_completions_inner(
         } else {
             text
         };
+        timeline.mark_phase("finalize_start_ns");
         let mut parser =
             OutputParser::new_for_prompt(plan.thinking_enabled, plan.prompt_opens_think);
         parser
@@ -1385,9 +1455,11 @@ async fn chat_completions_inner(
             &plan.armor_authority,
             &parsed.tool_calls,
             state.config.armor_gate_timeout,
+            Some(&timeline),
         )
         .await
         .map_err(ArmorGateFailure::api_error)?;
+        timeline.mark_phase("tool_events_emit_ns");
         let cached_tokens = if live_prefix_cache {
             // The engine owns the KV pages; its hit count is ground truth even
             // when the software checkpoint matched more or less.
@@ -1405,6 +1477,9 @@ async fn chat_completions_inner(
             .map(|first| first.saturating_duration_since(started).as_millis().max(1) as u64)
             .unwrap_or(elapsed_ms);
         let output_tokens = result.output_tokens.max(1);
+        if let Some(first) = first_emit {
+            timeline.mark_first_token(monotonic_ns_at(first));
+        }
         let tps_x1000 = output_tokens
             .saturating_mul(1_000_000)
             .checked_div(elapsed_ms)
@@ -1423,13 +1498,19 @@ async fn chat_completions_inner(
             cache_hit_tokens: cached_tokens,
             armor_opt_out: opt_out,
         });
+        let finish_reason = finish_reason_for(&parsed, &result);
+        if timeline.snapshot().done_ns == 0 {
+            timeline.mark_done_now();
+        }
+        let eof_ns = monotonic_now_ns();
+        timeline.mark_phase_at("first_visible_ns", eof_ns);
+        timeline.finish_stream(output_tokens, finish_reason, eof_ns);
         if let Some(capture) = trace_capture {
             let completion_ids = sink
                 .token_ids
                 .lock()
                 .map(|guard| guard.clone())
                 .unwrap_or_default();
-            let finish_reason = finish_reason_for(&parsed, &result);
             capture.emit(
                 request.model.clone(),
                 auth.user_id,
@@ -1447,7 +1528,6 @@ async fn chat_completions_inner(
         }
         #[cfg(feature = "private-completion-receipt")]
         if let Some(mut receipt) = receipt_slot.take() {
-            let finish_reason = finish_reason_for(&parsed, &result);
             if let Ok(ids) = sink.token_ids.lock() {
                 for &token_id in ids.iter() {
                     receipt.push_token(token_id);
@@ -1491,13 +1571,11 @@ async fn chat_completions_inner(
         } else {
             TokenRing::new()
         };
-        let publish_ctx = PublishCtx {
-            cache: state.cache.clone(),
-            keys: state.keys.clone(),
-        };
+        let publisher = state.publisher.clone();
         let auth_task = auth.clone();
-        let tokens_for_task = plan.tokens.clone();
-        let image_digests = plan.image_hashes.clone();
+        let tokens_for_task = std::mem::take(&mut plan.tokens);
+        let scheduler_tokens = tokens_for_task.clone();
+        let image_digests = std::mem::take(&mut plan.image_hashes);
         let leader = leader_guard;
         let lease = prefix_lease;
         let ring_for_task = ring.clone();
@@ -1507,19 +1585,22 @@ async fn chat_completions_inner(
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let mut ring_guard =
             StreamCallbackGuard::finish_only(broken.clone(), ring_for_task.clone());
+        let timeline_task = timeline.clone();
         let on_complete: SchedulerCompletion = Box::new(move |result| {
             let mut callback_panic_guard = StreamCallbackGuard::new(broken, ring_for_task.clone());
+            timeline_task.mark_done_now();
             let success = result.is_ok();
             if success && use_prefix_cache {
-                publish_checkpoint(
-                    &publish_ctx,
-                    &auth_task,
-                    target_user,
+                timeline_task.mark_phase("checkpoint_publish_start_ns");
+                publisher.try_publish(PublishJob {
+                    auth: auth_task,
+                    owner: target_user,
                     model_id,
                     tok_hash,
-                    &tokens_for_task,
-                    &image_digests,
-                );
+                    tokens: tokens_for_task,
+                    image_digests,
+                });
+                timeline_task.mark_phase("checkpoint_publish_end_ns");
             }
             drop(lease);
             if let Some(leader) = leader {
@@ -1534,13 +1615,14 @@ async fn chat_completions_inner(
             callback_panic_guard.take();
             ring_guard.take();
         });
+        timeline.mark_enqueued_now();
         state
             .scheduler
             .submit_async_with_prefix_hints(
                 &auth,
                 target_user,
                 &state.config.served_model,
-                plan.tokens.clone(),
+                scheduler_tokens,
                 max_tokens,
                 sampling,
                 armor_enforced,
@@ -1552,9 +1634,11 @@ async fn chat_completions_inner(
                 template_plan,
                 plan.prefix_boundaries.clone(),
                 plan.system_tools_page,
+                Some(timeline.clone()),
                 Arc::new(RingSink {
                     ring: ring.clone(),
                     seq_id: 1,
+                    timeline: Some(timeline.clone()),
                 }),
                 on_complete,
             )
@@ -1592,6 +1676,7 @@ async fn chat_completions_inner(
             state.config.stream_keepalive,
             use_engine_text,
             trace_capture,
+            timeline.clone(),
             receipt_slot.take(),
         );
         let byte_stream = stream::unfold(sse, |mut sse| async move {
@@ -1628,6 +1713,7 @@ struct SseState {
     parser: OutputParser,
     meta: ChunkMeta,
     queue: VecDeque<Bytes>,
+    role_pending: bool,
     started: Instant,
     first_token_at: Option<Instant>,
     last_activity: Instant,
@@ -1653,6 +1739,9 @@ struct SseState {
     idle_timeout: Duration,
     keepalive: Duration,
     trace_capture: Option<TraceCapture>,
+    timeline: Arc<RequestTimeline>,
+    pending_trace: Option<PendingTraceEmit>,
+    stream_finish: Option<(u64, String)>,
     completion_token_ids: Vec<u32>,
     #[cfg(feature = "private-completion-receipt")]
     receipt: Option<crate::receipt::RequestReceipt>,
@@ -1660,6 +1749,7 @@ struct SseState {
 
 impl Drop for SseState {
     fn drop(&mut self) {
+        self.finish_eof();
         self.cancel.store(true, Ordering::Release);
         #[cfg(feature = "private-completion-receipt")]
         if let Some(receipt) = self.receipt.take() {
@@ -1702,6 +1792,7 @@ impl SseState {
         keepalive: Duration,
         use_engine_text: bool,
         trace_capture: Option<TraceCapture>,
+        timeline: Arc<RequestTimeline>,
         receipt: RequestReceiptSlot,
     ) -> Self {
         let mut queue = VecDeque::new();
@@ -1721,6 +1812,7 @@ impl SseState {
             parser: OutputParser::new_for_prompt(thinking, prompt_opens_think),
             meta,
             queue,
+            role_pending: true,
             started,
             first_token_at: None,
             last_activity: Instant::now(),
@@ -1746,6 +1838,9 @@ impl SseState {
             idle_timeout,
             keepalive,
             trace_capture,
+            timeline,
+            pending_trace: None,
+            stream_finish: None,
             completion_token_ids: Vec::new(),
             #[cfg(feature = "private-completion-receipt")]
             receipt,
@@ -1760,6 +1855,7 @@ impl SseState {
         if self.first_token_at.is_none() {
             self.first_token_at = Some(Instant::now());
         }
+        self.timeline.mark_phase("first_visible_ns");
     }
 
     fn emit_tool_event(&mut self, event: &OutputEvent) {
@@ -1804,11 +1900,20 @@ impl SseState {
 
     fn fail(&mut self, message: &str, kind: &str, code: u16) {
         self.cancel.store(true, Ordering::Release);
+        let keep_role = self.role_pending && !self.ring.has_pending();
+        self.role_pending = false;
         self.ring.discard();
         self.queue.clear();
         self.pending_tool_events.clear();
+        if keep_role {
+            self.queue
+                .push_back(Bytes::from(sse_frame(&role_chunk(&self.meta))));
+        }
         self.queue
             .push_back(Bytes::from(sse_error_frame(message, kind, code)));
+        self.stream_finish
+            .get_or_insert_with(|| (0, "error".to_owned()));
+        self.pending_trace = None;
         self.finalized = true;
         #[cfg(feature = "private-completion-receipt")]
         if let Some(receipt) = self.receipt.take() {
@@ -1950,6 +2055,7 @@ impl SseState {
         if self.finalized || self.abort_if_failed() {
             return;
         }
+        self.timeline.mark_phase("finalize_start_ns");
         self.drain_ready();
         if self.finalized || self.abort_if_failed() {
             return;
@@ -2016,6 +2122,7 @@ impl SseState {
             &armor_authority,
             &tool_calls,
             self.armor_gate_timeout,
+            Some(&self.timeline),
         )
         .await
         {
@@ -2030,6 +2137,7 @@ impl SseState {
         for event in pending {
             self.emit_tool_event(&event);
         }
+        self.timeline.mark_phase("tool_events_emit_ns");
         let finish_reason = finish_reason_for(&parsed, &result);
         self.push_json(finish_chunk(&self.meta, finish_reason));
         let output_tokens = result.output_tokens.max(1);
@@ -2051,6 +2159,11 @@ impl SseState {
             ));
         }
         self.queue.push_back(Bytes::from("data: [DONE]\n\n"));
+        if let Some(first) = self.ring.first_emit_at() {
+            self.timeline.mark_first_token(monotonic_ns_at(first));
+        } else if let Some(first) = self.first_token_at {
+            self.timeline.mark_first_token(monotonic_ns_at(first));
+        }
         let elapsed_ms = self.started.elapsed().as_millis().max(1) as u64;
         let first_emit = self.ring.first_emit_at().or(self.first_token_at);
         let last_emit = self.ring.last_emit_at();
@@ -2077,22 +2190,24 @@ impl SseState {
             cache_hit_tokens: cached_tokens,
             armor_opt_out: self.armor_opt_out,
         });
+        self.stream_finish = Some((output_tokens, finish_reason.to_owned()));
         if let Some(capture) = self.trace_capture.take() {
             let completion_ids = std::mem::take(&mut self.completion_token_ids);
-            capture.emit(
-                self.model.clone(),
-                self.metric_user,
-                true,
+            self.pending_trace = Some(PendingTraceEmit {
+                capture,
+                model: self.model.clone(),
+                user_id: self.metric_user,
+                stream: true,
                 finish_reason,
-                self.prompt_tokens,
+                prompt_tokens: self.prompt_tokens,
                 cached_tokens,
-                output_tokens,
+                completion_tokens: output_tokens,
                 reasoning_tokens,
                 ttft_ms,
                 tps_x1000,
-                completion_ids,
-                &parsed,
-            );
+                completion_token_ids: completion_ids,
+                parsed,
+            });
         }
         #[cfg(feature = "private-completion-receipt")]
         if let Some(receipt) = self.receipt.take() {
@@ -2106,7 +2221,22 @@ impl SseState {
         self.finalized = true;
     }
 
+    fn finish_eof(&mut self) {
+        let (tokens, reason) = self
+            .stream_finish
+            .clone()
+            .unwrap_or_else(|| (0, "incomplete".to_owned()));
+        if self.timeline.stream_started() || self.pending_trace.is_some() {
+            self.timeline
+                .finish_stream(tokens, &reason, monotonic_now_ns());
+        }
+        if let Some(pending) = self.pending_trace.take() {
+            pending.emit();
+        }
+    }
+
     fn flush_queue(&mut self) -> Bytes {
+        self.role_pending = false;
         if self.queue.len() == 1 {
             return self.queue.pop_front().expect("single queued SSE frame");
         }
@@ -2126,6 +2256,7 @@ impl SseState {
                 return Some(Ok(self.flush_queue()));
             }
             if self.finalized {
+                self.finish_eof();
                 return None;
             }
             self.drain_ready();
@@ -2887,6 +3018,12 @@ mod tests {
         let state = AppState {
             keys: keys.clone(),
             cache: cache.clone(),
+            publisher: crate::checkpoint_publish::CheckpointPublisher::new(
+                cache.clone(),
+                keys.clone(),
+                64,
+            )
+            .expect("publisher"),
             coalescer: Arc::new(PrefixCoalescer::new()),
             scheduler,
             armor: Arc::new(crate::ffi::UnavailableArmor),
@@ -3507,9 +3644,13 @@ mod tests {
             Arc::new(crate::ffi::UnavailableBackend),
             crate::scheduler::SchedulerConfig::default(),
         ));
+        let publisher =
+            crate::checkpoint_publish::CheckpointPublisher::new(cache.clone(), keys.clone(), 64)
+                .expect("publisher");
         let state = AppState {
             keys,
             cache,
+            publisher,
             coalescer,
             scheduler,
             armor: Arc::new(crate::ffi::UnavailableArmor),
@@ -3829,9 +3970,13 @@ mod tests {
                 ..crate::scheduler::SchedulerConfig::default()
             },
         ));
+        let publisher =
+            crate::checkpoint_publish::CheckpointPublisher::new(cache.clone(), keys.clone(), 64)
+                .expect("publisher");
         let state = AppState {
             keys,
             cache,
+            publisher,
             coalescer: Arc::new(PrefixCoalescer::new()),
             scheduler,
             armor: Arc::new(crate::ffi::UnavailableArmor),
@@ -4017,6 +4162,7 @@ mod tests {
             keepalive,
             use_engine_text,
             None,
+            RequestTimeline::new(None, "chatcmpl-test", monotonic_now_ns(), None),
             None,
         );
         (dir, sse)
@@ -4188,6 +4334,7 @@ mod tests {
         let sink = RingSink {
             ring: ring.clone(),
             seq_id: 1,
+            timeline: None,
         };
         for i in 0..crate::ffi::TOKEN_RING_CAP as u32 {
             assert!(crate::ffi::TokenSink::emit(&sink, i, "T", i, 0));
@@ -4566,9 +4713,13 @@ mod tests {
             served_model: "halomesh-test".to_owned(),
             ..AppConfig::default()
         };
+        let publisher =
+            crate::checkpoint_publish::CheckpointPublisher::new(cache.clone(), keys.clone(), 64)
+                .expect("publisher");
         let state = AppState {
             keys,
             cache,
+            publisher,
             coalescer,
             scheduler,
             armor: Arc::new(crate::ffi::UnavailableArmor),

@@ -744,6 +744,27 @@ impl PrefixCache {
         }
         let full_blocks = tokens.len() / PAGE_TOKENS;
         let tail_len = tokens.len() % PAGE_TOKENS;
+        // Fast fail before the page-identity preflight: even a fully reused
+        // checkpoint charges CHECKPOINT_BYTES, so if that minimum cannot be
+        // admitted no larger exact delta can fit either.
+        {
+            let guard = self
+                .budget
+                .lock()
+                .map_err(|_| PrefixError::Budget(BudgetError::BrokenInvariant))?;
+            let global_kv_used = guard.kv_used();
+            let kv_limit = guard.kv_limit();
+            drop(guard);
+            if !halomesh_core::kv_quota_admit(
+                self.user_used(owner),
+                self.user_quota,
+                global_kv_used,
+                kv_limit,
+                CHECKPOINT_BYTES,
+            ) {
+                return Err(PrefixError::QuotaExceeded);
+            }
+        }
         let block_image_digests = page_image_digests(&tokens, image_digests);
 
         // Preflight every page identity in parent order. Once a page misses,
@@ -2186,5 +2207,37 @@ mod tests {
         assert!(matches!(r, Err(PrefixError::SlotExhausted)));
         assert!(a.is_purge_pending(7));
         assert!(a.has_purge_failure(7));
+    }
+
+    #[test]
+    fn quota_rejection_precedes_page_preflight_but_reuse_still_succeeds() {
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).expect("budget"),
+        ));
+        let tokens: Vec<u32> = (1..=4 * PAGE_TOKENS as u32).collect();
+        let mut cache = PrefixCache::with_user_quota(budget, CHECKPOINT_BYTES - 1);
+        assert_eq!(
+            cache.insert_checkpoint(7, 1, [9u8; 32], tokens.clone()),
+            Err(PrefixError::QuotaExceeded)
+        );
+        assert!(cache.pages.is_empty());
+        assert!(cache.checkpoints.is_empty());
+        assert!(cache.trees.is_empty());
+        assert_eq!(cache.next_page_slot, 1);
+
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).expect("budget"),
+        ));
+        let mut cache = PrefixCache::new(budget);
+        let id = cache
+            .insert_checkpoint(7, 1, [9u8; 32], tokens.clone())
+            .expect("admitted checkpoint");
+        cache.set_user_quota(0);
+        assert_eq!(
+            cache
+                .insert_checkpoint(7, 1, [9u8; 32], tokens)
+                .expect("existing exact checkpoint reuse"),
+            id
+        );
     }
 }

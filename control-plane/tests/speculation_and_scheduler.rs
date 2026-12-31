@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use halomesh_control_plane::scheduler::{DrrPlanner, FabricGate, PendingUserWork, adaptive_k_star};
+use halomesh_control_plane::scheduler::{
+    CommittedFairness, DRR_COMMITTED_WINDOW_NS, DRR_STEP_BUDGET_NS, DrrPlanner, FabricGate,
+    PREFILL_AGING_GROWTH_DIVISOR, PendingUserWork, adaptive_k_star,
+};
 use halomesh_control_plane::speculation::{
     DraftNode, EcoSpecConfig, SpecConfig, SpecScope, SuffixSpeculator, eco_spec_select,
 };
@@ -401,10 +404,15 @@ fn drr_lead_cap_bounds_k512_coder_against_six_peers() {
     let mut planner = DrrPlanner::with_lead_cap(256, 5);
     assert_eq!(planner.lead_cap(), 5);
     let mut totals: HashMap<u32, u64> = HashMap::new();
-    for _ in 0..100 {
-        let plan = planner.plan(&work, 4096, 512, 512);
+    for step in 1..=100u64 {
+        let now_ns = step * DRR_STEP_BUDGET_NS;
+        let plan = planner.plan_at(&work, 4096, 512, 512, now_ns);
         for entry in plan {
             *totals.entry(entry.user_id).or_insert(0) += u64::from(entry.decode_rows);
+            // Each planned decode row models one committed token; the lead
+            // cap bounds the committed-token total against the least-served
+            // peer.
+            planner.record_committed(entry.user_id, entry.decode_rows, now_ns);
         }
     }
     let coder = totals[&1];
@@ -483,6 +491,229 @@ fn drr_enforces_per_call_chunk_cap_for_million_token_prompt() {
         plan[0].prefill_tokens, 2048,
         "per-call chunk cap must bound one plan"
     );
+}
+
+fn decode_work(user_id: u32, active_decodes: u32, acceptance_permille: u32) -> PendingUserWork {
+    PendingUserWork {
+        user_id,
+        pending_prefill_tokens: 0,
+        active_decodes,
+        acceptance_permille,
+        coalesced_tool_prefill: false,
+    }
+}
+
+fn prefill_work(user_id: u32, pending_prefill_tokens: u32) -> PendingUserWork {
+    PendingUserWork {
+        user_id,
+        pending_prefill_tokens,
+        active_decodes: 0,
+        acceptance_permille: 0,
+        coalesced_tool_prefill: false,
+    }
+}
+
+#[test]
+fn drr_committed_floor_and_rolling_window_mark_owner_urgent() {
+    let work = vec![decode_work(1, 1, 0)];
+    let mut planner = DrrPlanner::with_policy(256, 5, 400, u64::MAX);
+    assert_eq!(planner.committed_floor_tokens(), 400);
+    assert_eq!(planner.max_gap_ns(), u64::MAX);
+    let t0 = 1_000_000_000u64;
+    planner.plan_at(&work, 64, 512, 0, t0);
+    assert!(
+        planner.is_urgent(1, t0),
+        "empty committed window is below the floor"
+    );
+    planner.record_committed(1, 399, t0 + 100);
+    assert!(planner.is_urgent(1, t0 + 200), "399 < floor 400");
+    planner.record_committed(1, 1, t0 + 300);
+    assert_eq!(planner.committed_window_tokens(1, t0 + 400), 400);
+    assert!(
+        !planner.is_urgent(1, t0 + 400),
+        "window at the floor is not urgent"
+    );
+    assert_eq!(planner.committed_total(1), 400);
+    let window = DRR_COMMITTED_WINDOW_NS;
+    assert_eq!(planner.committed_window_tokens(1, t0 + window), 400);
+    assert_eq!(
+        planner.committed_window_tokens(1, t0 + window + 100),
+        1,
+        "half-open window drops the commit at now - window"
+    );
+    assert_eq!(planner.committed_window_tokens(1, t0 + window + 300), 0);
+    assert!(
+        planner.is_urgent(1, t0 + window + 300),
+        "window below the floor is urgent again"
+    );
+}
+
+#[test]
+fn drr_max_gap_marks_owner_urgent_despite_window_tokens() {
+    let work = vec![decode_work(1, 1, 0), decode_work(2, 1, 0)];
+    let mut planner = DrrPlanner::with_policy(256, 5, 400, 500_000_000);
+    let t0 = 10_000_000_000u64;
+    planner.plan_at(&work, 64, 512, 0, t0);
+    planner.record_committed(1, 400, t0 + 100);
+    planner.record_committed(2, 400, t0 + 100);
+    assert!(
+        !planner.is_urgent(1, t0 + 200),
+        "owner at floor with a recent commit is not urgent"
+    );
+    assert_eq!(planner.committed_window_tokens(1, t0 + 500_000_101), 400);
+    assert!(
+        planner.is_urgent(1, t0 + 500_000_101),
+        "max-gap is urgent even while the rolling window is at the floor"
+    );
+    planner.record_committed(2, 1, t0 + 500_000_000);
+    assert!(
+        !planner.is_urgent(2, t0 + 500_000_001),
+        "fresh commit clears the max-gap urgency"
+    );
+}
+
+#[test]
+fn drr_urgent_owner_gets_verify_and_mandatory_before_non_urgent_peers() {
+    let work = vec![decode_work(1, 1, 1000), decode_work(2, 1, 1000)];
+    let mut planner = DrrPlanner::with_policy(256, 5, 400, 500_000_000);
+    let t0 = 10_000_000_000u64;
+    planner.plan_at(&work, 64, 512, 16, t0);
+    planner.record_committed(2, 400, t0 + 100);
+    assert!(
+        planner.is_urgent(1, t0 + 200),
+        "owner with an empty committed window is urgent"
+    );
+    assert!(
+        !planner.is_urgent(2, t0 + 200),
+        "owner at the floor with a fresh commit is not urgent"
+    );
+    let plan = planner.plan_at(&work, 64, 512, 16, t0 + 200);
+    let urgent = plan.iter().find(|entry| entry.user_id == 1).expect("u1");
+    let steady = plan.iter().find(|entry| entry.user_id == 2).expect("u2");
+    assert!(urgent.k_star > 0, "urgent decoder keeps verify rows");
+    assert!(urgent.decode_rows > 1);
+    assert_eq!(
+        steady.decode_rows, 1,
+        "non-urgent decoder is capped to mandatory rows while a peer is urgent"
+    );
+    assert_eq!(steady.k_star, 0);
+
+    // Scarcity: after the cursor advances to user 2, the single mandatory row
+    // still goes to the urgent owner.
+    let mut planner = DrrPlanner::with_policy(256, 5, 400, 500_000_000);
+    planner.plan_at(&work, 64, 512, 0, t0);
+    planner.record_committed(2, 400, t0 + 100);
+    let plan = planner.plan_at(&work, 1, 512, 0, t0 + 200);
+    let urgent = plan.iter().find(|entry| entry.user_id == 1).expect("u1");
+    let steady = plan.iter().find(|entry| entry.user_id == 2).expect("u2");
+    assert_eq!(
+        urgent.decode_rows, 1,
+        "urgent owner wins the scarce mandatory row"
+    );
+    assert_eq!(steady.decode_rows, 0);
+}
+
+#[test]
+fn drr_prefill_aging_reserve_grows_with_wait_and_protects_from_decode() {
+    let mut work: Vec<PendingUserWork> =
+        (1..=64).map(|user_id| decode_work(user_id, 1, 0)).collect();
+    work.push(prefill_work(900, 10_000));
+    let mut planner = DrrPlanner::with_policy(256, 5, 0, u64::MAX);
+    let fresh = planner.plan_at(&work, 64, 512, 0, 0);
+    let fresh_prefill = fresh
+        .iter()
+        .find(|entry| entry.user_id == 900)
+        .expect("prefill");
+    assert_eq!(fresh_prefill.prefill_tokens, 1, "base reserve is one row");
+    let fresh_decode: u32 = fresh.iter().map(|entry| entry.decode_rows).sum();
+    assert_eq!(fresh_decode, 63, "decode keeps the rest of the batch");
+
+    let aged = planner.plan_at(&work, 64, 512, 0, DRR_STEP_BUDGET_NS);
+    let aged_prefill = aged
+        .iter()
+        .find(|entry| entry.user_id == 900)
+        .expect("prefill");
+    assert_eq!(
+        aged_prefill.prefill_tokens, 32,
+        "reserve grows by chunk_cap/{PREFILL_AGING_GROWTH_DIVISOR} per step and caps at half batch"
+    );
+    let aged_decode: u32 = aged.iter().map(|entry| entry.decode_rows).sum();
+    assert_eq!(
+        aged_decode, 32,
+        "protected prefill rows are unavailable to decode"
+    );
+
+    let capped = planner.plan_at(&work, 64, 512, 0, 3 * DRR_STEP_BUDGET_NS);
+    let capped_prefill = capped
+        .iter()
+        .find(|entry| entry.user_id == 900)
+        .expect("prefill");
+    assert_eq!(
+        capped_prefill.prefill_tokens, 32,
+        "aging reserve stays capped at half the batch"
+    );
+    let capped_decode: u32 = capped.iter().map(|entry| entry.decode_rows).sum();
+    assert_eq!(capped_decode, 32);
+}
+
+#[test]
+fn drr_aged_prefill_is_served_first_and_reserve_rows_cannot_be_stolen() {
+    let t0 = 1_000_000_000u64;
+    let mut planner = DrrPlanner::with_policy(256, 5, 0, u64::MAX);
+    let first = vec![prefill_work(1, 10_000), prefill_work(2, 0)];
+    planner.plan_at(&first, 64, 512, 0, t0);
+    let both = vec![prefill_work(1, 10_000), prefill_work(2, 10_000)];
+    let plan = planner.plan_at(&both, 64, 512, 0, t0 + 1_000_000_000);
+    let aged = plan.iter().find(|entry| entry.user_id == 1).expect("aged");
+    let fresh = plan.iter().find(|entry| entry.user_id == 2).expect("fresh");
+    assert_eq!(aged.prefill_tokens, 63, "aged owner is served first");
+    assert_eq!(fresh.prefill_tokens, 1, "fresh owner keeps its base row");
+
+    let mut work: Vec<PendingUserWork> =
+        (1..=60).map(|user_id| decode_work(user_id, 1, 0)).collect();
+    work.push(prefill_work(900, 10_000));
+    work.push(prefill_work(901, 10_000));
+    let mut planner = DrrPlanner::with_policy(256, 5, 0, u64::MAX);
+    let plan = planner.plan_at(&work, 64, 512, 0, 0);
+    let first = plan.iter().find(|entry| entry.user_id == 900).expect("p1");
+    let second = plan.iter().find(|entry| entry.user_id == 901).expect("p2");
+    assert_eq!(first.prefill_tokens, 3);
+    assert_eq!(
+        second.prefill_tokens, 1,
+        "reserved row for the second pending prefill is preserved"
+    );
+    let decode: u32 = plan.iter().map(|entry| entry.decode_rows).sum();
+    assert_eq!(decode, 60);
+}
+
+#[test]
+fn committed_fairness_urgent_owners_and_verify_allowance() {
+    let mut fairness = CommittedFairness::new(400, 500_000_000);
+    let t0 = 10_000_000_000u64;
+    fairness.observe(&[1, 2], &[1, 2], t0);
+    assert_eq!(fairness.verify_allowance(&[1, 2], 1, 8, 5, t0), 5);
+    fairness.record_committed(2, 400, t0 + 100);
+    assert!(fairness.is_urgent(1, t0 + 200));
+    assert!(!fairness.is_urgent(2, t0 + 200));
+    assert_eq!(
+        fairness.verify_allowance(&[1, 2], 1, 8, 5, t0 + 200),
+        5,
+        "urgent owner keeps verify rows"
+    );
+    assert_eq!(
+        fairness.verify_allowance(&[1, 2], 2, 8, 5, t0 + 200),
+        0,
+        "non-urgent owner is mandatory-only while a peer is urgent"
+    );
+    fairness.record_committed(1, 400, t0 + 300);
+    assert!(fairness.urgent_owners(&[1, 2], t0 + 400).is_empty());
+    fairness.record_committed(2, 400, t0 + 350);
+    assert_eq!(
+        fairness.verify_allowance(&[1, 2], 2, 8, 5, t0 + 400),
+        0,
+        "committed-token lead cap bounds the heavy owner"
+    );
+    assert_eq!(fairness.verify_allowance(&[1, 2], 1, 8, 5, t0 + 400), 5);
 }
 
 #[test]
