@@ -1151,6 +1151,16 @@ inline int decode_shape(unsigned rows, unsigned pos) {
             if (rows == kDecodeRows[i]) return int(i);
     return -1;
 }
+// Solo decode graph replay is arithmetic-safe only for the five captured
+// shapes at p0+rows<=512 with a single decode slot and no captures/replay.
+inline int decode_graph_shape(bool hip_graphs, unsigned rows, unsigned p0, unsigned slots,
+                              unsigned slot_kind, unsigned n_image_rows, bool spec_verify,
+                              bool has_captures, bool spec_replay, bool replicated) {
+    if (!hip_graphs || slots != 1 || slot_kind || n_image_rows ||
+        spec_verify != (rows > 1) || has_captures || spec_replay || !replicated)
+        return -1;
+    return decode_shape(rows, p0);
+}
 inline unsigned decode_width(unsigned cr) { return kWindow + (cr ? kIndexTopK/cr : 0); }
 
 // One serialized stream owns the descriptor. Slot pointers and pair parity
@@ -1205,6 +1215,7 @@ struct CpProgram {
     CpProgram();
     ~CpProgram();
     hm_engine_status_t init();
+    void reset_graphs();
     hm_engine_status_t reduce(Engine &e, const void *input, uint16_t *output, unsigned count, bool fp32);
     hm_engine_status_t wait_engram(Engine &e, int layer, const uint64_t **guard);
     bool wait_node(void *stream, unsigned index, bool acquire);
@@ -1448,6 +1459,7 @@ struct Engine {
     uint32_t shortlist = 4096, grouped_min = 65;
     uint32_t pingpong_min = 256;
     bool yoco_skip = true, pair_qkv = true, cp_graph = false, tier1_fusions = false;
+    bool cp_graph_explicit = false;
     bool pingpong = true, rdma_zero_copy = true;
     std::unique_ptr<CpProgram> cp;
     bool cp_capture() const { return cp && cp->capturing; }
@@ -1874,6 +1886,7 @@ struct WorkspaceBytes {
     size_t total() const { return device_total()+staging; }
 };
 WorkspaceBytes workspace_layout(Engine &e);
+void invalidate_decode_graphs(Engine &e);
 hm_engine_status_t workspace_init(Engine &e);
 bool workspace_free(Engine &e);
 bool valid_spec_batch(const StepPlan &plan);
@@ -1942,10 +1955,13 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
                                unsigned active, DraftBatch &batch, uint64_t defer_step = 0);
 using DraftRunner = hm_engine_status_t(Engine &, const DraftBatch &, uint64_t);
 DraftRunner run_drafts;
+hm_engine_status_t run_drafts_ex(Engine &e, const DraftBatch &batch, uint64_t step,
+                                 bool *stream_drained = nullptr, bool *device_work = nullptr);
 DsparkBatch dspark_backbone(const Engine &e, const DsparkBatch &head, unsigned *indices);
 hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run = run_drafts);
 hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool greedy, uint64_t step);
-hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, bool greedy, uint64_t step);
+hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, bool greedy,
+                                        uint64_t step, bool *stream_drained = nullptr);
 hm_engine_status_t dspine2_select_token(Engine &e, SeqState &seq, const uint32_t *cand_ids,
                                         const float *cand_scores, uint32_t k_cand, bool greedy,
                                         uint64_t step_id, uint32_t depth,
@@ -1966,7 +1982,8 @@ void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32
                         uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals,
                         bool ordered = true);
 hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
-                                 unsigned active, uint64_t step);
+                                 unsigned active, uint64_t step,
+                                 bool *stream_drained = nullptr, bool *device_work = nullptr);
 uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, uint32_t minimum);
 hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb_t cb, void *ctx);
 hm_engine_status_t run_worker(Engine &e);
@@ -2502,7 +2519,7 @@ hm_engine_status_t cyclic_verify_exchange(Engine &e, uint32_t r0, uint32_t g, ui
 }
 hm_engine_status_t exchange_idle_worker(Engine &e, hm_rdma_inline_exchange_t &ex,
                                         uint64_t timeout_ns, uint32_t step_cmd);
-hm_engine_status_t check_device_error(Engine &e);
+hm_engine_status_t check_device_error(Engine &e, bool stream_synced = false);
 void clear_device_error(Engine &e);
 
 double mono_ns();

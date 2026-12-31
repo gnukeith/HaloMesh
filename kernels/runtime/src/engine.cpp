@@ -675,7 +675,14 @@ static hm_engine_status_t init_lanes(Engine &e) {
     });
 }
 
+void invalidate_decode_graphs(Engine &e) {
+    for (auto &graph : e.graphs) graph.reset();
+    std::fill_n(e.warmed, std::size(kDecodeRows), false);
+    if (e.cp) e.cp->reset_graphs();
+}
+
 hm_engine_status_t workspace_init(Engine &e) {
+    invalidate_decode_graphs(e);
     hipStream_t stream = nullptr;
     if (hipStreamCreateWithFlags(&stream,hipStreamNonBlocking) != hipSuccess) return HM_ENGINE_E_HIP;
     e.stream = stream;
@@ -1022,6 +1029,7 @@ bool runtime_options(Engine &e) {
         auto r = std::from_chars(v, end, x);
         return r.ec == std::errc{} && r.ptr == end && x >= lo && x <= hi;
     };
+    const bool cp_explicit = std::getenv("HALOMESH_CP_GRAPH") != nullptr;
     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
     uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0;
     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
@@ -1073,6 +1081,7 @@ bool runtime_options(Engine &e) {
     e.yoco_skip = yoco;
     e.pair_qkv = pair;
     e.cp_graph = cp;
+    e.cp_graph_explicit = cp_explicit;
     e.tier1_fusions = tier1;
     e.hip_graphs = graphs;
     e.adaptive = adaptive;
@@ -1086,6 +1095,7 @@ bool runtime_options(Engine &e) {
 static uint32_t fabric_preflight_mode(const Engine &e) {
     return uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
            (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2) |
+           (uint32_t(e.cp_graph) << 3) |
            (8u << 16); /* Stage-3 rev 8: versioned kCmdRevoke terminal confirmation protocol */
 }
 
@@ -1165,14 +1175,19 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     }
     e.consume_gen = e.retired_consume_gen = 0;
     e.last_acquired_slot = UINT32_MAX;
-    if (e.cp_graph) {
-        if (!e.hip_graphs || !e.rdma_zero_copy || rc.slots < 2 || !replicated_decode(e.w))
-            return HM_ENGINE_E_INVALID;
+    const bool cp_eligible = e.hip_graphs && e.rdma_zero_copy && rc.slots >= 2 &&
+                             !e.tier1_fusions && replicated_decode(e.w);
+    if (e.cp_graph || (!e.cp_graph_explicit && cp_eligible)) {
+        if (!cp_eligible) return HM_ENGINE_E_INVALID;
+        e.cp_graph = true;
         e.cp = std::make_unique<CpProgram>();
         auto status = e.cp->init();
         if (status != HM_ENGINE_OK) return status;
     } else if (e.hip_graphs) {
+        e.cp_graph = false;
         e.graphs.resize(std::size(kDecodeRows)*2*kLayers*rc.slots);
+    } else {
+        e.cp_graph = false;
     }
     rc.qps_per_peer = cfg.qps_per_peer;
     rc.collective_timeout_ns = 1000000000ULL; /* max allowed by hm_rdma_engine_create (1 s) */

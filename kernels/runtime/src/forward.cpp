@@ -503,6 +503,8 @@ hm_engine_status_t sample_row(Engine &e, const float *local_logits, uint32_t n_l
     auto &full = e.p_raw_buf;
     hm_engine_status_t st = gather_full_logits(e, local_logits, n_local, col_off, full.data());
     if (st != HM_ENGINE_OK) return st;
+    st = check_device_error(e, true);
+    if (st != HM_ENGINE_OK) return st;
     auto rng = filtered_rng(sp.seed,step_id,seq_id,emit_index);
     uint32_t tok = sample_logits(full.data(), kVocab, sp.temperature, sp.top_k, sp.top_p, rng);
     st = agree_token(e,tok);
@@ -1398,13 +1400,13 @@ bool replicated_decode(const ModelWeights &w) {
 }
 
 static int graph_shape(const Engine &e, unsigned rows, std::span<const Run> runs) {
-    if (!e.hip_graphs || runs.size() != 1 || e.plan.slots.size() != 1 ||
-        e.plan.slots.front().kind || e.plan.n_image_rows || e.plan.spec_verify != (rows > 1) ||
-        e.slot_seq[runs.front().seqslot]->captures.size) return -1;
-    int shape = decode_shape(rows,runs.front().p0);
-    if (shape < 0) return -1;
-    if (!replicated_decode(e.w)) return -1;
-    return shape;
+    if (!e.hip_graphs || runs.size() != 1 || e.plan.slots.size() != 1) return -1;
+    const auto *seq = e.slot_seq[runs.front().seqslot];
+    if (!seq) return -1;
+    const auto &sm = e.plan.slots.front();
+    return decode_graph_shape(true, rows, runs.front().p0, 1, sm.kind, e.plan.n_image_rows,
+                              e.plan.spec_verify, seq->captures.size != 0,
+                              e.plan.spec_replay, replicated_decode(e.w));
 }
 
 struct TargetBatch {
@@ -1532,15 +1534,20 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
                 if (!e.warmed[shape]) {
                     st = launch(&reduction);
                 } else {
+                    if (graph.exec && graph.tx != slot.tx) {
+                        graph.reset();
+                        if (hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) != hipSuccess)
+                            return HM_ENGINE_E_HIP;
+                    }
                     if (!graph.exec) {
                         graph.tx = slot.tx;
                         st = graph.begin(e.stream);
                         if (st != HM_ENGINE_OK) return st;
                         st = graph.end(e.stream,launch(&reduction));
                         if (st != HM_ENGINE_OK) return st;
+                    } else {
+                        st = graph.replay(e.stream);
                     }
-                    if (graph.tx != slot.tx) return HM_ENGINE_E_PROTOCOL;
-                    st = graph.replay(e.stream);
                 }
             }
             if (st != HM_ENGINE_OK) return st;
@@ -1968,6 +1975,8 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
             !sync_producer(e, g_cnt))
             return HM_ENGINE_E_HIP;
+        st = check_device_error(e, true);
+        if (st != HM_ENGINE_OK) return st;
         const auto *h_max = reinterpret_cast<const float *>(h_out);
         const auto *h_sum = h_max + g_cnt;
         const auto *h_dl = h_sum + g_cnt;
@@ -2091,6 +2100,8 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
             !sync_producer(e, r_cnt))
             return HM_ENGINE_E_HIP;
+        st = check_device_error(e, true);
+        if (st != HM_ENGINE_OK) return st;
 
         float r_sums[kMaxShardedRuns][3];
         st = exchange_residual_sums(e, reinterpret_cast<const float *>(h_out), r_cnt, r_sums);
@@ -2145,8 +2156,13 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
                                    hipMemcpyDeviceToHost, stream) != hipSuccess ||
                     !sync_producer(e, owned_count))
                     return HM_ENGINE_E_HIP;
+                st = check_device_error(e, true);
+                if (st != HM_ENGINE_OK) return st;
                 const auto *rtok = reinterpret_cast<const uint32_t *>(h_out);
-                for (uint32_t m = 0; m < owned_count; ++m) local_toks[owned_pos[m]] = rtok[m];
+                for (uint32_t m = 0; m < owned_count; ++m) {
+                    if (rtok[m] >= kVocab) return HM_ENGINE_E_HIP;
+                    local_toks[owned_pos[m]] = rtok[m];
+                }
             }
             uint32_t out_toks[kMaxShardedRuns]{};
             st = exchange_sharded_samples(e, owners, local_toks, nullptr, false, n_gpu, out_toks,
@@ -2164,9 +2180,13 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
             if (st != HM_ENGINE_OK) return st;
             st = gather_full_logits(e, pl, e.w.head_rows, e.w.head_off, e.p_raw_buf.data());
             if (st != HM_ENGINE_OK) return st;
+            st = check_device_error(e, true);
+            if (st != HM_ENGINE_OK) return st;
             build_distribution(e.p_raw_buf.data(), kVocab, rt.p_temp, 0u, 1.f, e.p_probs_buf);
             st = gather_full_logits(e, e.spec_q_logits + size_t(rt.slab_row) * kSpecQMaxHeadRows,
                                     e.w.head_rows, e.w.head_off, e.p_raw_buf.data());
+            if (st != HM_ENGINE_OK) return st;
+            st = check_device_error(e, true);
             if (st != HM_ENGINE_OK) return st;
             std::vector<double> q_probs;
             build_distribution(e.p_raw_buf.data(), kVocab, rt.q_temp, 0u, 1.f, q_probs);
@@ -2232,8 +2252,13 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
                                hipMemcpyDeviceToHost, stream) != hipSuccess ||
                 !sync_producer(e, owned_count))
                 return HM_ENGINE_E_HIP;
+            st = check_device_error(e, true);
+            if (st != HM_ENGINE_OK) return st;
             const auto *rtok = reinterpret_cast<const uint32_t *>(h_out);
-            for (uint32_t m = 0; m < owned_count; ++m) local_toks[owned_pos[m]] = rtok[m];
+            for (uint32_t m = 0; m < owned_count; ++m) {
+                if (rtok[m] >= kVocab) return HM_ENGINE_E_HIP;
+                local_toks[owned_pos[m]] = rtok[m];
+            }
         }
         uint32_t out_toks[kMaxShardedRuns]{};
         st = exchange_sharded_samples(e, owners, local_toks, nullptr, false, b_cnt, out_toks,
@@ -2405,6 +2430,10 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         }
     }
     if (rows == 0) return HM_ENGINE_OK;
+    HeadRows head;
+    if (!head.build(plan)) return HM_ENGINE_E_PROTOCOL;
+    bool stream_drained = false;
+    bool error_checked = false;
     /* Device row metadata */
     std::array<uint32_t,kMaxRows> pos, tok, erow;
     std::array<uint8_t,kMaxRows> kind, valid;
@@ -2474,8 +2503,12 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             }
         }
     }
-    st = check_device_error(e);
-    if (st != HM_ENGINE_OK) return st;
+    if (!head.greedy || head.size == 0) {
+        st = check_device_error(e);
+        if (st != HM_ENGINE_OK) return st;
+        stream_drained = true;
+        error_checked = true;
+    }
     bool spec_any = false;
     for (const auto &sm : plan.slots)
         if (sm.kind != 3 && (sm.sp.flags & 1u)) spec_any = true;
@@ -2523,22 +2556,46 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     unsigned pending = 0, prefill_ready = 0;
     auto finish = [&]() {
         const unsigned next_active = std::min(kSpecSlots, decodes + prefill_ready);
-        auto status = propose_batch(e, {requests,pending}, next_active, plan.step_id);
+        bool device_work = false;
+        auto status = propose_batch(e, {requests,pending}, next_active, plan.step_id,
+                                    &stream_drained, &device_work);
         if (status != HM_ENGINE_OK) return status;
-        status = check_device_error(e);
-        return status != HM_ENGINE_OK ? status : sink.status;
+        if (device_work) error_checked = false;
+        if (!stream_drained) {
+            status = check_device_error(e);
+            if (status != HM_ENGINE_OK) return status;
+            stream_drained = true;
+            error_checked = true;
+        } else if (!error_checked) {
+            status = check_device_error(e, true);
+            if (status != HM_ENGINE_OK) return status;
+            error_checked = true;
+        }
+        return sink.status;
     };
-    HeadRows head;
-    if (!head.build(plan)) return HM_ENGINE_E_PROTOCOL;
     uint32_t picks[kMaxRows];
     HeadProjection projection{e,head};
     st = projection.prepare(picks,multi || !plan.spec_verify);
     if (st != HM_ENGINE_OK) return st;
+    if (head.greedy && head.size) {
+        stream_drained = true;
+        error_checked = true;
+    } else if (head.size &&
+               head.source[head.size-1] - head.source[0] + 1 != head.size) {
+        stream_drained = false;
+        error_checked = false;
+    }
     if (plan.spec_verify) {
         if (!multi && head.size != rows) return HM_ENGINE_E_PROTOCOL;
         ShardedVerifyResult sharded_results[HM_STEP_MAX_SLOTS]{};
         st = verify_sharded_unfiltered_batch(e, plan, runs, head, projection, sharded_results);
         if (st != HM_ENGINE_OK) return st;
+        bool sharded_ran = false;
+        for (const auto &sr : sharded_results) sharded_ran |= sr.handled;
+        if (sharded_ran) {
+            stream_drained = true;
+            error_checked = true;
+        }
         for (const auto &run : runs) {
             auto &snap = snapshots[run.slot_index];
             auto *s = e.slot_seq[run.seqslot];
@@ -2569,6 +2626,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                 else {
                     st = projection.sample(first,*s,s->emitted,&token);
                     if (st != HM_ENGINE_OK) return st;
+                    stream_drained = true;
+                    error_checked = true;
                 }
                 emitted_tokens.push_back(token);
             } else if (greedy && multi) {
@@ -2584,6 +2643,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                         return projection.sample(first+r,*s,s->emitted+r,token);
                     });
                 if (st != HM_ENGINE_OK) return st;
+                stream_drained = true;
+                error_checked = true;
             } else if (sharded_results[run.slot_index].handled) {
                 const auto &sr = sharded_results[run.slot_index];
                 emitted_tokens.assign(sr.tokens, sr.tokens + sr.count);
@@ -2596,6 +2657,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                         if (slab >= kSpecQSlabRows || !e.spec_q_logits) return HM_ENGINE_E_PROTOCOL;
                         st = gather_full_logits(e, e.spec_q_logits + size_t(slab) * kSpecQMaxHeadRows,
                                                 e.w.head_rows, e.w.head_off, e.p_raw_buf.data());
+                        if (st != HM_ENGINE_OK) return st;
+                        st = check_device_error(e, true);
                         if (st != HM_ENGINE_OK) return st;
                         build_distribution(e.p_raw_buf.data(), kVocab, s->pending_q_temp, 0u, 1.f,
                                            e.p_probs_buf);
@@ -2694,12 +2757,16 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                                                             e.w.head_off, first_j,
                                                             HM_RDMA_WORLD_SIZE, batch.data());
                         if (st != HM_ENGINE_OK) return st;
+                        st = check_device_error(e, true);
+                        if (st != HM_ENGINE_OK) return st;
                         st = cyclic_verify_exchange(e, r0, g, count, remaining, sp.eos_token_id,
                                                     verify_one_row, emitted_tokens, stop);
                         if (st != HM_ENGINE_OK) return st;
                     } else {
                         st = gather_full_logits_batch(e, logits, g, e.w.head_rows, e.w.head_off,
                                                       batch.data());
+                        if (st != HM_ENGINE_OK) return st;
+                        st = check_device_error(e, true);
                         if (st != HM_ENGINE_OK) return st;
                         for (uint32_t j = 0; j < g; ++j) {
                             const uint32_t r = r0 + j;
@@ -2724,6 +2791,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                     }
                     r0 += g;
                 }
+                stream_drained = true;
+                error_checked = true;
             }
             uint32_t valid_rows = prefill ? count : spec_valid_rows(count, uint32_t(emitted_tokens.size()));
             auto stream0 = static_cast<hipStream_t>(e.stream);
@@ -2755,14 +2824,20 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                                       valid_rows, e.engram_token_map);
                 else
                     std::memcpy(s->eng_hist, snap.hist, sizeof(snap.hist));
+                stream_drained = false;
+                error_checked = false;
             }
             if (!prefill && e.w.has_ext_draft()) {
                 st = e.w.dspine2 ? dspine2_save_predecessor(e, *s, run.row0, valid_rows)
                                  : save_predecessor(e, *s, run.row0, valid_rows);
                 if (st != HM_ENGINE_OK) return st;
+                stream_drained = false;
+                error_checked = false;
             } else if (!multi && !e.w.has_ext_draft() && spec_any) {
                 st = mtp_seed(e, valid_rows, row_seqslot, run.row0);
                 if (st != HM_ENGINE_OK) return st;
+                stream_drained = false;
+                error_checked = false;
             }
             if (!prefill) s->observe(count,valid_rows);
             s->processed += valid_rows;
@@ -2786,6 +2861,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         if (multi && !e.w.has_ext_draft() && spec_any) {
             st = mtp_seed(e,rows,row_seqslot,0,true);
             if (st != HM_ENGINE_OK) return st;
+            stream_drained = false;
+            error_checked = false;
         }
         // Drafting reuses x_norm and logits. Consume every target row first.
         return finish();
@@ -2806,12 +2883,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         else {
             st = projection.sample(index,*s,s->emitted,&token);
             if (st != HM_ENGINE_OK) return st;
-        }
-        // The batched greedy readback already checked the stream error word
-        // before any callback. Only sampled rows may have queued more work.
-        if (!spec_greedy(sp)) {
-            st = check_device_error(e);
-            if (st != HM_ENGINE_OK) return st;
+            stream_drained = true;
+            error_checked = true;
         }
         sink.emit(*s,plan.rows[r].slot_index,token);
         const auto &meta = plan.slots[plan.rows[r].slot_index];
@@ -2856,6 +2929,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                 }
             }
         }
+        stream_drained = false;
+        error_checked = false;
     }
     return finish();
 }
