@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -22,6 +23,88 @@ static inline hm_context sctx(Engine &e) {
 }
 
 bool spec_greedy(const SampleParams &sp) { return !(sp.temperature > 0.f); }
+
+bool draft_learned_enabled(const Engine &e) {
+    return ledger::draft_mode_allows_learned(e.draft_mode);
+}
+
+bool draft_suffix_enabled(const Engine &e) {
+    return ledger::draft_mode_allows_suffix(e.draft_mode) && e.suffix_limit != 0;
+}
+
+bool draft_verify_allowed(const Engine &e, const SeqState &s) {
+    if (!(s.sp.flags & 1u)) return false;
+    switch (e.draft_mode) {
+    case ledger::DraftMode::Off: return false;
+    case ledger::DraftMode::SuffixOnly: return draft_suffix_enabled(e);
+    case ledger::DraftMode::LearnedDspine2Only: return bool(e.w.dspine2);
+    default: return true;
+    }
+}
+
+void reset_draft_state(Engine &e, SeqState &s, bool scrub_history) {
+    spec_q_release(e, s);
+    explicit_bzero(s.pending_drafts, sizeof(s.pending_drafts));
+    s.pending_draft_count = 0;
+    scrub_host_vec(s.pending_q_probs, false);
+    s.pending_q_deterministic = false;
+    scrub_host_vec(s.pending_q_sparse, false);
+    s.suffix_hit = false;
+    s.external_source = 0;
+    s.draft_origin = 0;
+    explicit_bzero(&s.offer, sizeof(s.offer));
+    s.ema_accept = 3.f;
+    s.reject_streak = 0;
+    s.backoff_steps = 0;
+    s.dfly_prev_valid = false;
+    s.dfly_prev_pos = 0;
+    if (scrub_history) s.history.scrub();
+}
+
+void ledger_emit(Engine &e, const ledger::StepLedger &rec) {
+    if (!e.ledger.enabled || !e.ledger.file) return;
+    std::string line = ledger::format_step_jsonl(rec);
+    line.push_back('\n');
+    (void)std::fwrite(line.data(), 1, line.size(), e.ledger.file);
+    (void)std::fflush(e.ledger.file);
+    ++e.ledger.records;
+}
+
+std::string host_state_digest(const SeqState &s) {
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) {
+            h ^= (v >> (i * 8)) & 0xffu;
+            h *= 1099511628211ULL;
+        }
+    };
+    mix(s.seq_id);
+    mix(s.processed);
+    mix(s.emitted);
+    mix(uint64_t(s.finished));
+    mix(uint64_t(s.suffix_hit));
+    mix(s.external_source);
+    mix(s.draft_origin);
+    mix(s.pending_draft_count);
+    mix(s.offer.step);
+    mix(s.offer.count);
+    mix(uint64_t(s.dfly_prev_valid));
+    mix(s.dfly_prev_pos);
+    uint32_t ema_bits = 0;
+    std::memcpy(&ema_bits, &s.ema_accept, sizeof(ema_bits));
+    mix(ema_bits);
+    mix(s.reject_streak);
+    mix(s.backoff_steps);
+    mix(s.history.begin);
+    mix(s.history.end);
+    const uint32_t n = std::min<uint32_t>(32u, s.history.end - s.history.begin);
+    for (uint32_t i = 0; i < n; ++i) mix(s.history.at(s.history.end - n + i));
+    mix(s.pages.size());
+    for (uint32_t p : s.pages) mix(p);
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(buf);
+}
 
 void spec_q_release(Engine &e, SeqState &s) {
     for (uint32_t j = 0; j < kMaxDraftBlock; ++j) {
@@ -998,12 +1081,19 @@ uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, ui
 }
 
 bool apply_external_seed(Engine &e, SeqState &s, unsigned limit) {
-    if (!limit) return false;
+    if (!limit || !draft_suffix_enabled(e)) return false;
     auto it = e.seeds.find(s.seq_id);
     if (it == e.seeds.end()) return false;
     auto &seed = it->second;
+    if (!ledger::draft_seed_source_allowed(e.draft_mode, e.draft_suffix_sources, seed.source)) {
+        ++e.policy_violations;
+        scrub_host_vec(seed.tokens, false);
+        e.seeds.erase(it);
+        return false;
+    }
     s.offer = {};
     s.external_source = seed.source;
+    s.draft_origin = ledger::origin_from_wire_source(seed.source);
     s.pending_draft_count = std::min(limit,unsigned(seed.tokens.size()));
     std::copy_n(seed.tokens.data(),s.pending_draft_count,s.pending_drafts);
     s.pending_q_probs.clear();
@@ -1057,6 +1147,16 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
                                unsigned active, DraftBatch &batch, uint64_t defer_step) {
     batch = {};
     if (requests.size() > kSpecSlots || active > kSpecSlots) return HM_ENGINE_E_CAPACITY;
+    if (e.draft_mode == ledger::DraftMode::Off) {
+        for (auto [s, anchor] : requests) {
+            if (!s || s->slot < 0 || s->slot >= kMaxSeqSlots || anchor >= kVocab)
+                return HM_ENGINE_E_PROTOCOL;
+            reset_draft_state(e, *s, false);
+        }
+        return HM_ENGINE_OK;
+    }
+    if (e.draft_mode == ledger::DraftMode::LearnedDspine2Only && !e.w.dspine2)
+        return HM_ENGINE_E_INVALID;
     std::bitset<kMaxSeqSlots> seen;
     for (auto [s,anchor] : requests) {
         if (!s || s->slot < 0 || s->slot >= kMaxSeqSlots || anchor >= kVocab ||
@@ -1071,40 +1171,52 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
         s->pending_q_probs.clear();
         spec_q_release(e, *s);
         s->pending_q_deterministic = s->suffix_hit = false;
-        if (s->finished || !(s->sp.flags & 1u) || s->processed >= HM_CONTEXT_MAX-1) continue;
+        s->draft_origin = 0;
+        if (s->finished || !draft_verify_allowed(e,*s) || s->processed >= HM_CONTEXT_MAX-1) continue;
         unsigned remaining = HM_CONTEXT_MAX-s->processed-1;
         if (s->sp.max_tokens) {
             if (s->emitted >= s->sp.max_tokens) continue;
             remaining = std::min(remaining,s->sp.max_tokens-s->emitted-1);
         }
         if (!remaining) continue;
-        if (e.suffix_limit) {
+        if (draft_suffix_enabled(e)) {
             // Workers skip the same slots. The next plan carries the seed IDs.
             if ((e.cfg.rank && s->external_source) ||
                 apply_external_seed(e,*s,std::min(e.suffix_limit,remaining))) continue;
-            auto n = ngram_draft(s->history,s->pending_drafts,e.suffix_limit,e.suffix_min);
+            unsigned n = 0;
+            if (e.draft_suffix_sources & ledger::kSuffixSourceNgram)
+                n = ngram_draft(s->history,s->pending_drafts,e.suffix_limit,e.suffix_min);
             // Long suffixes always win. Short exact matches (4-5 drafts, e.g.
             // when HALOMESH_SUFFIX_MAX_K is small) only replace DSpark when
             // its learned expectation (ema_accept - 1) cannot cover them.
             if (n >= 6 || (n >= 4 && s->ema_accept < float(n))) {
                 s->pending_q_deterministic = s->suffix_hit = true;
+                s->draft_origin = ledger::kOriginNgram;
                 unsigned cap = s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k);
                 s->pending_draft_count = std::min({n,remaining,cap});
                 quotas[i] = DraftQuota(*s,s->pending_draft_count,e.adaptive);
                 continue;
             }
         }
+        if (!draft_learned_enabled(e)) continue;
+        const bool learned_only = e.draft_mode == ledger::DraftMode::LearnedDspine2Only;
+        if (learned_only && !e.w.dspine2) return HM_ENGINE_E_INVALID;
+        unsigned model_k = learned_only ? e.dspine2_k
+                           : (e.w.dfly ? kDflyRows-1 : (e.w.dspine2 ? e.dspine2_k : e.dspark_k));
         unsigned k = std::min({remaining,s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k),
-                               e.w.dfly ? kDflyRows-1 : (e.w.dspine2 ? e.dspine2_k : e.dspark_k)});
-        if (!k || (e.w.dfly && s->processed+kDflyRows > HM_CONTEXT_MAX) ||
+                               model_k});
+        if (!k || (e.w.dfly && !learned_only && s->processed+kDflyRows > HM_CONTEXT_MAX) ||
             (e.w.dspine2 && s->processed+kDspine2Rows > HM_CONTEXT_MAX)) continue;
+        s->draft_origin = ledger::kOriginLearned;
         quotas[i] = DraftQuota(*s,k,e.adaptive);
     }
     // Bound trained proposals before either the dense Q allocation or the
     // backbone. Keep cheap suffix matches intact for a changed next batch.
     // External seeds stay rank-local until the verification plan is broadcast.
     allocate_drafts({quotas,requests.size()},kSpecBatchRows-std::max(active,unsigned(requests.size())));
-    if (!defer_step) {
+    const bool allow_defer = (e.draft_mode == ledger::DraftMode::Legacy ||
+                              e.draft_mode == ledger::DraftMode::Hybrid) && defer_step;
+    if (!allow_defer) {
         pack_drafts(requests, quotas, batch, bool(e.w.dspine2));
         return HM_ENGINE_OK;
     }
@@ -1113,6 +1225,7 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
         unsigned k = quotas[i].granted;
         if (!k || s->suffix_hit) continue;
         s->offer = {defer_step, anchor, k, s->sp};
+        s->draft_origin = ledger::kOriginLearned;
         std::fill_n(s->pending_drafts, k, 0u); // Canonical empty rows on the wire.
     }
     return HM_ENGINE_OK;
@@ -1121,6 +1234,8 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
 hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
                                  unsigned active, uint64_t step) {
     if (requests.size() > kSpecSlots || active > kSpecSlots) return HM_ENGINE_E_CAPACITY;
+    if (e.draft_mode == ledger::DraftMode::LearnedDspine2Only && !e.w.dspine2)
+        return HM_ENGINE_E_INVALID;
     for (const auto &request : requests) {
         auto *s = request.seq;
         if (!s || unsigned(s->slot) >= e.slot_seq.size() || e.slot_seq[s->slot] != s)
@@ -1129,6 +1244,7 @@ hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> reques
     DraftBatch batch;
     auto st = plan_drafts(e, requests, active, batch, e.suffix_limit ? step : 0);
     if (st != HM_ENGINE_OK || !batch.size) return st;
+    if (!draft_learned_enabled(e)) return HM_ENGINE_E_PROTOCOL;
     return run_drafts(e, batch, step);
 }
 
@@ -1136,6 +1252,12 @@ hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> reques
 // before any target row, KV snapshot or callback can see an empty token.
 hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
     if (plan.slots.size() > HM_STEP_MAX_SLOTS) return HM_ENGINE_E_PROTOCOL;
+    if (e.draft_mode == ledger::DraftMode::Off) {
+        for (const auto &slot : plan.slots)
+            if (slot.deferred || (!slot.kind && slot.token_count > 1))
+                return HM_ENGINE_E_PROTOCOL;
+        return HM_ENGINE_OK;
+    }
     struct Work { SeqState *seq; unsigned base; } pending[kSpecSlots];
     uint32_t slot_new_count[HM_STEP_MAX_SLOTS] = {};
     unsigned n = 0, base = 0;
@@ -1165,6 +1287,9 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
     }
     if (base != plan.rows.size()) return HM_ENGINE_E_PROTOCOL;
     if (!n) return HM_ENGINE_OK;
+    if (!draft_learned_enabled(e)) return HM_ENGINE_E_PROTOCOL;
+    if (e.draft_mode == ledger::DraftMode::LearnedDspine2Only && !e.w.dspine2)
+        return HM_ENGINE_E_INVALID;
 
     // Delayed sequences keep their original proposal RNG step. Gather each
     // step once even when the new plan interleaves owners from several steps.
@@ -1215,6 +1340,8 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
             slot_new_count[slot_idx] = actual_tokens;
             if (actual_tokens < slot.token_count) any_shortened = true;
             slot.deferred = false;
+            slot.draft_origin = ledger::kOriginLearned;
+            s.draft_origin = ledger::kOriginLearned;
             s.offer = {};
         }
         begin += size;
@@ -1244,6 +1371,9 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
 
 hm_engine_status_t run_drafts(Engine &e, const DraftBatch &batch, uint64_t step) {
     hm_engine_status_t st;
+    if (!draft_learned_enabled(e)) return HM_ENGINE_E_PROTOCOL;
+    if (e.draft_mode == ledger::DraftMode::LearnedDspine2Only && !e.w.dspine2)
+        return HM_ENGINE_E_INVALID;
     if (e.w.dspine2) {
         for (bool greedy : {true, false}) {
             Dspine2Batch group;

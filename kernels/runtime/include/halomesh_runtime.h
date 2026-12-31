@@ -135,6 +135,10 @@ HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_sampling(
 HM_RUNTIME_API hm_engine_status_t hm_engine_seed_drafts(
     hm_engine_t *eng, uint32_t seq_id, const uint32_t *tokens, uint32_t count,
     uint32_t source);
+/* Optional, rank zero. Reset draft/suffix/offer/history state for seq_id at a run
+ * boundary and pin the reset into the next step plan for all ranks. */
+HM_RUNTIME_API hm_engine_status_t hm_engine_reset_draft_state(
+    hm_engine_t *eng, uint32_t seq_id);
 /* Optional, rank zero. mode == 0: engine detokenizes UTF-8 into event.text (default);
  * mode == 1: engine omits event.text (NULL, len 0) for API-side detokenization. */
 HM_RUNTIME_API hm_engine_status_t hm_engine_set_text_mode(

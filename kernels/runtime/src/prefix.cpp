@@ -772,13 +772,16 @@ hm_engine_status_t restore_prefix(Engine &e, SeqState &s, const SlotMeta &slot) 
         !copy(e.comp_state + size_t(s.slot)*3*4*kKVDim, kSpecSnapWinBytes, kSpecSnapCompBytes))
         return HM_ENGINE_E_HIP;
     if (e.w.has_ext_draft()) {
-        if (!copy(s.dfly_prev_x_norm, kPrefixDraftOffset, kHidden*2) ||
-            !copy(s.dfly_prev_topk, kPrefixDraftOffset+kHidden*2, 3*kIndexTopK*4) ||
-            !copy(e.dfly_window + size_t(s.slot)*3*kWindow*kKVDim, kPrefixDflyWindow, kDflyWindowBytes))
-            return HM_ENGINE_E_HIP;
-        s.dfly_prev_pos = s.processed-1;
-        s.dfly_prev_valid = true;
-    } else if (!copy(e.mtp_ring + size_t(s.slot)*kPrefixMtpBytes, kPrefixDraftOffset, kPrefixMtpBytes)) {
+        if (draft_learned_enabled(e)) {
+            if (!copy(s.dfly_prev_x_norm, kPrefixDraftOffset, kHidden*2) ||
+                !copy(s.dfly_prev_topk, kPrefixDraftOffset+kHidden*2, 3*kIndexTopK*4) ||
+                !copy(e.dfly_window + size_t(s.slot)*3*kWindow*kKVDim, kPrefixDflyWindow, kDflyWindowBytes))
+                return HM_ENGINE_E_HIP;
+            s.dfly_prev_pos = s.processed-1;
+            s.dfly_prev_valid = true;
+        }
+    } else if (draft_learned_enabled(e) &&
+               !copy(e.mtp_ring + size_t(s.slot)*kPrefixMtpBytes, kPrefixDraftOffset, kPrefixMtpBytes)) {
         return HM_ENGINE_E_HIP;
     }
     return HM_ENGINE_OK;
@@ -787,9 +790,10 @@ hm_engine_status_t restore_prefix(Engine &e, SeqState &s, const SlotMeta &slot) 
 // The window, compression pairs, draft indices and Engram history are captured
 // where they are produced. Only the final normalized hidden row is still needed.
 hm_engine_status_t capture_prefix(Engine &e, SeqState &s, uint32_t id, uint32_t row) {
-    if (e.w.dfly && hipMemcpyAsync(e.prefix_data(id)+kPrefixDraftOffset,
-                                  e.x_norm + size_t(row)*kHidden, kHidden*2,
-                                  hipMemcpyDeviceToDevice, static_cast<hipStream_t>(e.stream)) != hipSuccess)
+    if (draft_learned_enabled(e) && e.w.dfly &&
+        hipMemcpyAsync(e.prefix_data(id)+kPrefixDraftOffset,
+                       e.x_norm + size_t(row)*kHidden, kHidden*2,
+                       hipMemcpyDeviceToDevice, static_cast<hipStream_t>(e.stream)) != hipSuccess)
         return HM_ENGINE_E_HIP;
     pin_prefix(e, s, id);
     if (e.snapshots) e.captured[id/64] |= uint64_t(1) << (id%64);

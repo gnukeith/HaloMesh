@@ -135,6 +135,12 @@ add_custom_command(TARGET test_runtime POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E create_symlink "$<TARGET_FILE_NAME:test_runtime>"
             "$<TARGET_FILE_DIR:test_runtime>/test_runtime")
 
+add_executable(test_decode_ledger tests/test_decode_ledger.cpp)
+target_include_directories(test_decode_ledger PRIVATE "${ROOT}/src")
+target_compile_options(test_decode_ledger PRIVATE -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off)
+target_compile_features(test_decode_ledger PRIVATE cxx_std_20)
+
 add_executable(vision_exact tests/vision_exact.cpp)
 target_include_directories(vision_exact PRIVATE "${ROOT}/src")
 target_compile_options(vision_exact PRIVATE -Wall -Wextra -Werror
@@ -189,6 +195,7 @@ target_link_options(vision_pod13_integration PRIVATE
     -Wl,--wrap=hm_rdma_engine_exchange_inline -Wl,--wrap=hm_rdma_broadcast_bytes)
 
 add_test(NAME runtime_tests COMMAND test_runtime)
+add_test(NAME decode_ledger COMMAND test_decode_ledger)
 add_test(NAME vision_exact COMMAND vision_exact)
 
 if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_CURRENT_BINARY_DIR AND

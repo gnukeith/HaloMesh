@@ -1477,7 +1477,7 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
         const uint16_t *result = nullptr;
         auto **direct = &result;
         auto launch = [&](OutputReduction *reserved) -> hm_engine_status_t {
-            if (!ffn) {
+            if (!ffn && draft_learned_enabled(e)) {
                 if (w.dspine2 && (layer == 21 || layer >= 37)) {
                     unsigned aux_slot = layer == 21 ? 0u : unsigned(layer - 36);
                     ops::hc_mean(cur, n, e.main_hidden + size_t(base) * kDspine2AuxLayers * kHidden,
@@ -1668,6 +1668,8 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
     const bool dual = split_prefill(e,rows);
     const auto parts = prompt_partition(e.plan,runs,rows,dual);
     int shape = graph_shape(e,rows,runs);
+    e.last_graph_shape = shape;
+    e.last_replay_path = shape < 0 ? 0 : (e.cp_graph ? 2 : 1);
     if (shape >= 0) {
         const auto &run = runs.front();
         auto &seq = *e.slot_seq[run.seqslot];
@@ -1868,6 +1870,7 @@ struct ShardedVerifyResult {
     bool handled = false;
     uint32_t count = 0;
     uint32_t tokens[kMaxDraftBlock + 1]{};
+    uint8_t accepted[kMaxDraftBlock + 1]{};
 };
 
 static hm_engine_status_t verify_sharded_unfiltered_batch(
@@ -2029,6 +2032,7 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
                         : 0.0;
                 const double u = vrng.uniform01();
                 if (u * dq.q_d < p_d) {
+                    out.accepted[out.count] = 1;
                     out.tokens[out.count++] = d;
                     if (sp.eos_token_id != 0 && d == sp.eos_token_id) break;
                     continue;
@@ -2154,6 +2158,7 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
             if (st != HM_ENGINE_OK) return st;
             for (uint32_t gi = 0; gi < n_gpu; ++gi) {
                 auto &out = results[res_tasks[gpu_idx[gi]].slot_index];
+                out.accepted[out.count] = 0;
                 out.tokens[out.count++] = out_toks[gi];
             }
         }
@@ -2192,6 +2197,7 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
                 }
             }
             auto &out = results[rt.slot_index];
+            out.accepted[out.count] = 0;
             out.tokens[out.count++] = found ? picked : last;
         }
         r0 = r1;
@@ -2241,6 +2247,7 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
         if (st != HM_ENGINE_OK) return st;
         for (uint32_t i = 0; i < b_cnt; ++i) {
             auto &out = results[bonus_tasks[b0 + i].slot_index];
+            out.accepted[out.count] = 0;
             out.tokens[out.count++] = out_toks[i];
         }
         b0 = b1;
@@ -2272,6 +2279,63 @@ void TokenSink::emit(SeqState &s, unsigned slot, uint32_t token) {
     ++s.emitted;
     s.history.append(token, engine.suffix_limit != 0);
     if (eos) s.finished = true;
+}
+
+static ledger::KernelPath ledger_static_path(Engine &e, const StepPlan &plan, uint32_t rows,
+                                             uint32_t p0, uint32_t slot_kind, bool spec_verify) {
+    ledger::ModeSelectors m;
+    m.suffix_limit = e.suffix_limit;
+    m.suffix_min = e.suffix_min;
+    m.dspine2_k = e.dspine2_k;
+    m.dspine2_min_cum_prob = e.dspine2_min_cum_prob;
+    m.spec_max_active = e.spec_max_active;
+    m.spec_multi_k = e.spec_multi_k;
+    m.grouped_min = e.grouped_min;
+    m.adaptive = e.adaptive;
+    m.hip_graphs = e.hip_graphs;
+    m.cp_graph = e.cp_graph;
+    m.tier1_fusions = e.tier1_fusions;
+    m.pair_qkv = e.pair_qkv;
+    m.yoco_skip = e.yoco_skip;
+    m.kv_unpack_reuse = e.kv_unpack_reuse;
+    m.gpu_spin_sync = e.gpu_spin_sync;
+    m.rdma_zerocopy = e.rdma_zero_copy;
+    const auto &w = e.weights();
+    ledger::StepInputs in;
+    in.rows = rows;
+    in.original = rows;
+    in.p0 = p0;
+    in.heads = uint32_t(kHeads);
+    in.cr = 1;
+    in.fp8_dense = !w.layers.empty() && (w.layers[0].wq_a_fp8 || w.layers[0].wq_b_fp8);
+    in.fp8_wo_a = !w.layers.empty() && w.layers[0].wo_a_fp8;
+    in.u2_experts = !w.layers.empty() && !w.layers[0].experts_u2.empty();
+    in.n_image_rows = plan.n_image_rows != 0;
+    in.slots = uint32_t(plan.slots.size());
+    in.slot_kind = slot_kind;
+    in.spec_verify = spec_verify;
+    in.has_captures = false;
+    in.wo_a_n = 1024;
+    return ledger::classify(in, m);
+}
+
+static ledger::StepLedger ledger_record_base(Engine &e, const StepPlan &plan, const SlotMeta &sm,
+                                             uint32_t slot_index, uint32_t p0,
+                                             uint32_t rows_for_path, bool spec_verify) {
+    ledger::StepLedger rec;
+    rec.step_id = plan.step_id;
+    rec.seq_id = sm.seq_id;
+    rec.slot_index = slot_index;
+    rec.kind = sm.kind;
+    rec.route_observed = true;
+    rec.wire_draft_source = sm.draft_source;
+    rec.graph_id = e.last_graph_shape;
+    rec.replay_path = e.last_replay_path == 2 ? "cp_graph"
+                     : e.last_replay_path == 1 ? "decode_graph" : "eager";
+    rec.routing_fingerprint = "unobserved";
+    rec.cr = 1;
+    rec.path = ledger_static_path(e, plan, rows_for_path, p0, sm.kind, spec_verify);
+    return rec;
 }
 
 hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb_t cb,
@@ -2306,6 +2370,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         }
         SeqState *s = seq_lookup(e, sm.seq_id, true);
         if (!s) return HM_ENGINE_E_CAPACITY;
+        if (sm.draft_reset || (sm.kind == 1 && !s->processed))
+            reset_draft_state(e, *s, sm.kind == 1 && !s->processed);
         s->offer = {};
         if (sm.prefix.target || sm.prefix.id != kNoPrefix) {
             auto status = restore_prefix(e, *s, sm);
@@ -2318,6 +2384,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         s->sp = sm.sp;
         s->has_sample = true;
         s->external_source = sm.kind == 1 ? sm.draft_source : 0;
+        s->draft_origin = sm.kind == 1 ? 0 : sm.draft_origin;
         if (plan.spec_verify) {
             s->pending_q_deterministic = sm.draft_source != 0;
             if (sm.draft_source != 0) spec_q_release(e, *s);
@@ -2461,8 +2528,9 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     if (yoco.active())
         first_seq.pruned_target = runs.front().p0+rows < plan.slots[0].total_prompt_tokens ?
                                   plan.slots[0].total_prompt_tokens : 0;
-    const bool dspine2_pre_save = bool(e.w.dspine2) && plan.spec_verify;
-    if (e.w.dfly || dspine2_pre_save) {
+    const bool learned_drafts = draft_learned_enabled(e);
+    const bool dspine2_pre_save = learned_drafts && bool(e.w.dspine2) && plan.spec_verify;
+    if (learned_drafts && (e.w.dfly || dspine2_pre_save)) {
         for (const auto &run : runs) {
             if (plan.spec_verify && !plan.slots[run.slot_index].kind) continue;
             for (auto frame : yoco.spans(kLayers-1,run.row0,run.count)) {
@@ -2479,7 +2547,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     bool spec_any = false;
     for (const auto &sm : plan.slots)
         if (sm.kind != 3 && (sm.sp.flags & 1u)) spec_any = true;
-    if (!plan.spec_verify && !e.w.has_ext_draft() && (spec_any || cache_prefill) && rows > 0) {
+    if (learned_drafts && !plan.spec_verify && !e.w.has_ext_draft() &&
+        (spec_any || cache_prefill) && rows > 0) {
         for (auto span : yoco.seeds(rows)) {
             // An unaligned chunk can round a seed block into dead rows.
             // Preserve the original GEMM shape without reading stale taps.
@@ -2492,14 +2561,14 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             if (st != HM_ENGINE_OK) return st;
         }
     }
-    if (plan.spec_verify && !e.w.has_ext_draft() && (spec_any || cache_prefill)) {
+    if (learned_drafts && plan.spec_verify && !e.w.has_ext_draft() && (spec_any || cache_prefill)) {
         for (const auto &run : runs) {
             if (plan.slots[run.slot_index].kind != 1) continue;
             st = mtp_seed(e, run.count, row_seqslot, run.row0);
             if (st != HM_ENGINE_OK) return st;
         }
     }
-    const bool defer_dspine2_capture = bool(e.w.dspine2) && !dspine2_pre_save;
+    const bool defer_dspine2_capture = learned_drafts && bool(e.w.dspine2) && !dspine2_pre_save;
     if (cache_prefill && !defer_dspine2_capture) {
         for (const auto &run : runs) {
             auto &seq = *e.slot_seq[run.seqslot];
@@ -2544,6 +2613,10 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             auto *s = e.slot_seq[run.seqslot];
             const bool prefill = plan.slots[run.slot_index].kind == 1;
             const auto count = run.count;
+            const bool ledger_on = e.ledger.enabled;
+            std::string hash_before;
+            std::vector<uint8_t> emitted_accept;
+            if (ledger_on) hash_before = host_state_digest(*s);
             if (prefill && !(plan.slots[run.slot_index].flags & 1u)) {
                 s->processed += count;
                 continue;
@@ -2587,6 +2660,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             } else if (sharded_results[run.slot_index].handled) {
                 const auto &sr = sharded_results[run.slot_index];
                 emitted_tokens.assign(sr.tokens, sr.tokens + sr.count);
+                if (ledger_on) emitted_accept.assign(sr.accepted, sr.accepted + sr.count);
             } else {
                 if (s->pending_q_sharded && s->pending_q_probs.size() < size_t(count - 1) * kVocab) {
                     s->pending_q_probs.clear();
@@ -2695,7 +2769,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                                                             HM_RDMA_WORLD_SIZE, batch.data());
                         if (st != HM_ENGINE_OK) return st;
                         st = cyclic_verify_exchange(e, r0, g, count, remaining, sp.eos_token_id,
-                                                    verify_one_row, emitted_tokens, stop);
+                                                    verify_one_row, emitted_tokens, stop,
+                                                    ledger_on ? &emitted_accept : nullptr);
                         if (st != HM_ENGINE_OK) return st;
                     } else {
                         st = gather_full_logits_batch(e, logits, g, e.w.head_rows, e.w.head_off,
@@ -2709,6 +2784,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                             st = verify_one_row(j, tok, acc);
                             if (st != HM_ENGINE_OK) return st;
                             emitted_tokens.push_back(tok);
+                            if (ledger_on) emitted_accept.push_back(acc ? 1u : 0u);
                             if (r + 1 < count) {
                                 if (acc) {
                                     if (sp.eos_token_id != 0 && tok == sp.eos_token_id) {
@@ -2756,11 +2832,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                 else
                     std::memcpy(s->eng_hist, snap.hist, sizeof(snap.hist));
             }
-            if (!prefill && e.w.has_ext_draft()) {
+            if (!prefill && learned_drafts && e.w.has_ext_draft()) {
                 st = e.w.dspine2 ? dspine2_save_predecessor(e, *s, run.row0, valid_rows)
                                  : save_predecessor(e, *s, run.row0, valid_rows);
                 if (st != HM_ENGINE_OK) return st;
-            } else if (!multi && !e.w.has_ext_draft() && spec_any) {
+            } else if (learned_drafts && !multi && !e.w.has_ext_draft() && spec_any) {
                 st = mtp_seed(e, valid_rows, row_seqslot, run.row0);
                 if (st != HM_ENGINE_OK) return st;
             }
@@ -2774,6 +2850,47 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             s->pending_q_probs.clear();
             spec_q_release(e, *s);
             s->pending_q_deterministic = false;
+            if (ledger_on) {
+                const auto &pm = plan.slots[run.slot_index];
+                ledger::StepLedger rec = ledger_record_base(
+                    e, plan, pm, run.slot_index, run.p0, count, !prefill && plan.spec_verify);
+                uint32_t origin = prefill ? 0u : (pm.draft_origin & ledger::kOriginMask);
+                if (prefill || count <= 1) origin = 0;
+                rec.draft_source = ledger::origin_label(true, origin);
+                rec.suffix_store_hits = origin == ledger::kOriginSuffixStore ? 1u : 0u;
+                rec.native_sources_raw = ledger::origin_sources_raw(origin);
+                rec.wire_draft_source = pm.draft_source;
+                if (prefill) {
+                    rec.verify_count = 1;
+                    rec.verify_row_count = 1;
+                    rec.valid_rows = 1;
+                    rec.draft_accepted = 0;
+                    rec.draft_rejected = 0;
+                    rec.correction = 0;
+                    rec.bonus = 1;
+                    rec.emitted = 1;
+                } else {
+                    const auto acc = ledger::account_verify(
+                        count, emitted_tokens.data(), uint32_t(emitted_tokens.size()), drafts,
+                        emitted_accept.empty() ? nullptr : emitted_accept.data(),
+                        uint32_t(emitted_accept.size()), sp.eos_token_id);
+                    rec.verify_count = count;
+                    rec.verify_row_count = count;
+                    rec.valid_rows = acc.valid_rows;
+                    rec.draft_accepted = acc.draft_accepted;
+                    rec.draft_rejected = acc.draft_rejected;
+                    rec.correction = acc.correction;
+                    rec.bonus = acc.bonus;
+                    rec.emitted = acc.emitted;
+                }
+                rec.rejected_count = rec.verify_row_count - rec.valid_rows;
+                rec.rollback = rec.rejected_count > 0;
+                rec.journal_restore_count =
+                    rec.rollback ? ledger::journal_restore_count(rec.rejected_count) : 0u;
+                rec.state_hash_before = hash_before;
+                rec.state_hash_after = host_state_digest(*s);
+                ledger_emit(e, rec);
+            }
             if (!prefill) {
                 if (pending >= kSpecSlots || emitted_tokens.empty()) return HM_ENGINE_E_PROTOCOL;
                 requests[pending++] = {s,emitted_tokens.back()};
@@ -2783,7 +2900,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                 ++prefill_ready;
             }
         }
-        if (multi && !e.w.has_ext_draft() && spec_any) {
+        if (learned_drafts && multi && !e.w.has_ext_draft() && spec_any) {
             st = mtp_seed(e,rows,row_seqslot,0,true);
             if (st != HM_ENGINE_OK) return st;
         }
@@ -2795,6 +2912,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             return sm.kind == 1 || sm.kind == 3 ||
                    (!sm.kind && sm.token_count == 1 && (e.adaptive || (sm.sp.flags & 1u)));
         });
+    std::vector<ledger::StepLedger> pending_ledger;
     for (uint32_t r = 0; r < rows; ++r) {
         if (!(plan.rows[r].flags & 2u)) continue;
         SeqState *s = e.slot_seq[row_seqslot[r]];
@@ -2813,8 +2931,37 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             st = check_device_error(e);
             if (st != HM_ENGINE_OK) return st;
         }
-        sink.emit(*s,plan.rows[r].slot_index,token);
         const auto &meta = plan.slots[plan.rows[r].slot_index];
+        std::string hash_before;
+        if (e.ledger.enabled) hash_before = host_state_digest(*s);
+        sink.emit(*s,plan.rows[r].slot_index,token);
+        if (e.ledger.enabled) {
+            uint32_t run_rows = 1, run_p0 = plan.rows[r].abs_pos;
+            for (const auto &run : runs)
+                if (run.slot_index == plan.rows[r].slot_index) {
+                    run_rows = run.count;
+                    run_p0 = run.p0;
+                    break;
+                }
+            ledger::StepLedger rec = ledger_record_base(
+                e, plan, meta, plan.rows[r].slot_index, run_p0, run_rows, false);
+            rec.draft_source = "none";
+            rec.suffix_store_hits = 0;
+            rec.native_sources_raw = "";
+            rec.verify_count = 1;
+            rec.verify_row_count = 1;
+            rec.valid_rows = 1;
+            rec.draft_accepted = 0;
+            rec.draft_rejected = 0;
+            rec.correction = 0;
+            rec.bonus = 1;
+            rec.emitted = 1;
+            rec.rejected_count = 0;
+            rec.rollback = false;
+            rec.journal_restore_count = 0;
+            rec.state_hash_before = hash_before;
+            pending_ledger.push_back(std::move(rec));
+        }
         if (!meta.kind) s->observe(1, 1);
         if (!plan.spec_replay && batch_draft && (sp.flags & 1u) && !s->finished &&
             (meta.kind == 0 || meta.kind == 1)) {
@@ -2828,7 +2975,12 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         }
     }
     for (const auto &run : runs) e.slot_seq[run.seqslot]->processed += run.count;
-    if (e.w.dspine2 && !dspine2_pre_save) {
+    for (auto &rec : pending_ledger) {
+        if (auto *s = seq_lookup(e, uint32_t(rec.seq_id), false))
+            rec.state_hash_after = host_state_digest(*s);
+        ledger_emit(e, rec);
+    }
+    if (defer_dspine2_capture) {
         // Keep aux_hidden_fusion + Hybrid Own-SWA completely off the Token-0 TTFT path,
         // including for prefix-cached prefills.
         for (const auto &run : runs) {

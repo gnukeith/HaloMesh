@@ -10,6 +10,7 @@
         hm_engine_health;
         hm_engine_load_shards;
         hm_engine_purge_scope;
+        hm_engine_reset_draft_state;
         hm_engine_revoke_scope;
         hm_engine_run_worker_loop;
         hm_engine_seed_drafts;

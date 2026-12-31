@@ -17,7 +17,7 @@
 
 namespace hmrt {
 
-static constexpr uint32_t kPlanMagic = 0x484D5035u;
+static constexpr uint32_t kPlanMagic = 0x484D5036u;
 static constexpr uint32_t kCmdReady = 0x484D5244u;
 static constexpr uint32_t kCmdHeartbeat = 0x484D4842u;
 static constexpr uint32_t kCmdStep = 0x484D5354u;
@@ -171,7 +171,20 @@ static void wipe_seq_state(SeqState &s) {
     s.pending_draft_count = 0;
     scrub_host_vec(s.pending_q_probs, false);
     explicit_bzero(s.pending_q_sharded_rows, sizeof(s.pending_q_sharded_rows));
+    s.pending_q_sharded_count = 0;
+    s.pending_q_sharded = false;
+    s.pending_q_deterministic = false;
+    s.pending_q_temp = 0.f;
     scrub_host_vec(s.pending_q_sparse, false);
+    s.suffix_hit = false;
+    s.external_source = 0;
+    s.draft_origin = 0;
+    s.ema_accept = 3.f;
+    s.reject_streak = 0;
+    s.backoff_steps = 0;
+    s.dfly_prev_valid = false;
+    s.dfly_prev_pos = 0;
+    s.finished = false;
     scrub_host_string(s.pending_utf8);
 }
 
@@ -649,6 +662,9 @@ static hm_engine_status_t init_lanes(Engine &e) {
     b.kv_unpack_reuse = e.kv_unpack_reuse;
     b.tier1_fusions = e.tier1_fusions;
     b.grouped_min = e.grouped_min;
+    b.draft_mode = e.draft_mode;
+    b.draft_suffix_sources = e.draft_suffix_sources;
+    b.suffix_limit = e.suffix_limit;
     b.gather_buf = e.gather_buf+kGatherBytes;
     b.slot_seq.resize(kMaxSeqSlots);
     hipStream_t stream;
@@ -1022,6 +1038,11 @@ bool runtime_options(Engine &e) {
         auto r = std::from_chars(v, end, x);
         return r.ec == std::errc{} && r.ptr == end && x >= lo && x <= hi;
     };
+    const auto policy = ledger::derive_draft_policy(std::getenv("HALOMESH_DRAFT_MODE"),
+                                                    std::getenv("HALOMESH_DRAFT_SUFFIX_SOURCES"));
+    if (!policy.valid) return false;
+    e.draft_mode = policy.mode;
+    e.draft_suffix_sources = policy.suffix_sources;
     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
     uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0;
     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
@@ -1080,12 +1101,40 @@ bool runtime_options(Engine &e) {
     e.rdma_zero_copy = zero;
     e.pingpong = ping;
     if (full) e.shortlist = 0;
+    if (e.draft_mode == ledger::DraftMode::Off ||
+        e.draft_mode == ledger::DraftMode::LearnedDspine2Only) {
+        e.suffix_limit = 0;
+    } else if (e.draft_mode == ledger::DraftMode::SuffixOnly && !e.suffix_limit) {
+        return false;
+    }
+    const char *ledger_env = std::getenv("HALOMESH_DECODE_LEDGER");
+    if (!ledger_env || !*ledger_env || std::strcmp(ledger_env, "0") == 0) {
+        if (e.ledger.file) {
+            std::fclose(e.ledger.file);
+            e.ledger.file = nullptr;
+        }
+        e.ledger.enabled = false;
+        e.ledger.path.clear();
+    } else {
+        if (!e.ledger.file || e.ledger.path != ledger_env) {
+            if (e.ledger.file) {
+                std::fclose(e.ledger.file);
+                e.ledger.file = nullptr;
+            }
+            FILE *f = std::fopen(ledger_env, "a");
+            if (!f) return false;
+            e.ledger.file = f;
+            e.ledger.path = ledger_env;
+        }
+        e.ledger.enabled = true;
+    }
     return true;
 }
 
 static uint32_t fabric_preflight_mode(const Engine &e) {
     return uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
            (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2) |
+           (uint32_t(e.draft_mode) << 8) | ((e.draft_suffix_sources & 7u) << 12) |
            (8u << 16); /* Stage-3 rev 8: versioned kCmdRevoke terminal confirmation protocol */
 }
 
@@ -1103,7 +1152,8 @@ static uint32_t fabric_readiness_signature(const Engine &e) {
                          e.spec_max_active, e.spec_multi_k, e.shortlist,
                          e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
                          kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
-                         uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync)})
+                         uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync),
+                         uint32_t(e.draft_mode), e.draft_suffix_sources & 7u})
         signature = (signature ^ opt) * 16777619u;
     return signature;
 }
@@ -1150,6 +1200,10 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     if (!e.load_done) return HM_ENGINE_E_LOAD;
     if (e.fabric_ready) return HM_ENGINE_E_INVALID;
     if (!runtime_options(e)) return HM_ENGINE_E_INVALID;
+    if (e.draft_mode == ledger::DraftMode::LearnedDspine2Only && !e.w.dspine2)
+        return HM_ENGINE_E_INVALID;
+    if (e.draft_mode == ledger::DraftMode::SuffixOnly && !e.suffix_limit)
+        return HM_ENGINE_E_INVALID;
     if (init_gpu_sync(e) != HM_ENGINE_OK) return HM_ENGINE_E_HIP;
     hm_rdma_config_t rc{};
     if (!runtime_rdma_config(rc, cfg.node_id)) return HM_ENGINE_E_RDMA;
@@ -1331,6 +1385,11 @@ bool engine_release_fabric(Engine &e) {
         std::lock_guard<std::mutex> lk(e.fabric_mu);
         (void)exchange_cmd(e, kCmdShutdown, 0, 0, nullptr, nullptr, nullptr);
     }
+    if (e.ledger.file) {
+        std::fclose(e.ledger.file);
+        e.ledger.file = nullptr;
+    }
+    e.ledger.enabled = false;
     if (!workspace_free(e)) {
         // Retain the engine and fabric through process exit after unsafe teardown.
         return false;
@@ -1378,7 +1437,8 @@ hm_engine_status_t plan_build_words(const StepPlan &plan, std::vector<uint32_t> 
         push32(words, sm.seq_id);
         push32(words, sm.pos);
         push32(words, sm.token_count);
-        push32(words, uint32_t(sm.kind) | (uint32_t(sm.flags) << 8) | (uint32_t(sm.deferred) << 16));
+        push32(words, uint32_t(sm.kind) | (uint32_t(sm.flags) << 8) | (uint32_t(sm.deferred) << 16) |
+                          (uint32_t(sm.draft_reset) << 17) | ((sm.draft_origin & 0x1Fu) << 18));
         float t = sm.sp.temperature, tp = sm.sp.top_p;
         uint32_t tb, tpb;
         std::memcpy(&tb, &t, 4);
@@ -1484,7 +1544,9 @@ void plan_parse_words(const std::vector<uint32_t> &words, StepPlan &plan) {
         sm.kind = uint8_t(kf & 0xff);
         sm.flags = uint8_t(kf >> 8);
         sm.deferred = (kf & (1u << 16)) != 0;
-        if ((kf >> 17) || (sm.deferred && (!plan.spec_verify || sm.kind || sm.token_count < 2 ||
+        sm.draft_reset = (kf & (1u << 17)) != 0;
+        sm.draft_origin = (kf >> 18) & 0x1Fu;
+        if ((kf >> 23) || (sm.deferred && (!plan.spec_verify || sm.kind || sm.token_count < 2 ||
                                            sm.token_count > kMaxDraftBlock+1))) {
             plan.clear();
             return;
@@ -1557,7 +1619,7 @@ static hm_engine_status_t batch_draft_counts(Engine &e, const hm_step_batch_t &b
         if (!s) return HM_ENGINE_OK;
         // Adaptive batches can share a target pass with plain, anchor-only
         // requests. The nonadaptive control keeps its all-or-nothing policy.
-        bool enabled = s->sp.flags & 1u;
+        bool enabled = draft_verify_allowed(e, *s);
         if (!enabled && !e.adaptive) return HM_ENGINE_OK;
         auto count = enabled ? std::min(s->available_drafts(),
                                         s->draft_cap(active,e.adaptive,e.spec_max_active,e.spec_multi_k)) : 0u;
@@ -1614,9 +1676,70 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
         auto &slot = batch.slots[i];
         if (slot.total_prompt_tokens > HM_CONTEXT_MAX ||
             (slot.late_flags & ~HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS)) return HM_ENGINE_E_PROTOCOL;
-        if (slot.kind || !e.suffix_limit) continue;
-        if (auto *s = seq_lookup(e,slot.seq_id,false); s && (s->sp.flags & 1u))
-            apply_external_seed(e,*s,e.suffix_limit);
+        if (slot.kind) continue;
+        auto *s = seq_lookup(e, slot.seq_id, false);
+        if (!s) continue;
+        // Strict modes sanitize state that cannot legitimately be pending before
+        // reading it; each clear is a defense-in-depth policy violation.
+        if (e.draft_mode == ledger::DraftMode::Off) {
+            if (s->offer.count || s->pending_draft_count || s->suffix_hit || s->external_source ||
+                s->draft_origin || s->pending_q_deterministic || s->pending_q_sharded ||
+                s->pending_q_sharded_count || s->pending_q_temp != 0.f ||
+                s->dfly_prev_valid || s->dfly_prev_pos || !s->pending_q_sparse.empty()) {
+                reset_draft_state(e, *s, false);
+                ++e.policy_violations;
+            }
+            if (auto sit = e.seeds.find(slot.seq_id); sit != e.seeds.end()) {
+                scrub_host_vec(sit->second.tokens, false);
+                e.seeds.erase(sit);
+                ++e.policy_violations;
+            }
+            continue;
+        }
+        if (e.draft_mode == ledger::DraftMode::SuffixOnly) {
+            const bool suffix_ok = s->suffix_hit &&
+                !(s->draft_origin & (ledger::kOriginLearned | ledger::kOriginPool)) &&
+                ((s->draft_origin & ledger::kOriginNgram) ||
+                 ledger::draft_seed_source_allowed(e.draft_mode, e.draft_suffix_sources,
+                                                   s->external_source));
+            if (s->offer.count || s->pending_q_sharded || s->pending_q_sharded_count ||
+                s->pending_q_temp != 0.f || s->dfly_prev_valid || s->dfly_prev_pos ||
+                !s->pending_q_sparse.empty() ||
+                (s->draft_origin & (ledger::kOriginLearned | ledger::kOriginPool)) ||
+                (s->pending_draft_count && !suffix_ok) ||
+                (s->pending_q_deterministic && !suffix_ok) ||
+                (s->external_source && !suffix_ok)) {
+                reset_draft_state(e, *s, false);
+                ++e.policy_violations;
+            }
+            if (auto sit = e.seeds.find(slot.seq_id); sit != e.seeds.end()) {
+                if (!ledger::draft_seed_source_allowed(e.draft_mode, e.draft_suffix_sources,
+                                                       sit->second.source)) {
+                    scrub_host_vec(sit->second.tokens, false);
+                    e.seeds.erase(sit);
+                    ++e.policy_violations;
+                }
+            }
+            if (e.suffix_limit && (s->sp.flags & 1u))
+                apply_external_seed(e, *s, e.suffix_limit);
+            continue;
+        }
+        if (e.draft_mode == ledger::DraftMode::LearnedDspine2Only) {
+            if (auto sit = e.seeds.find(slot.seq_id); sit != e.seeds.end()) {
+                scrub_host_vec(sit->second.tokens, false);
+                e.seeds.erase(sit);
+                ++e.policy_violations;
+            }
+            if (s->suffix_hit || s->external_source ||
+                (s->draft_origin & (ledger::kOriginTemplate | ledger::kOriginSuffixStore |
+                                    ledger::kOriginNgram | ledger::kOriginPool))) {
+                reset_draft_state(e, *s, false);
+                ++e.policy_violations;
+            }
+            continue;
+        }
+        if (e.suffix_limit && (s->sp.flags & 1u))
+            apply_external_seed(e, *s, e.suffix_limit);
     }
     auto spec_status = batch_draft_counts(e, batch, counts, batch_verify);
     if (spec_status != HM_ENGINE_OK) return spec_status;
@@ -1634,8 +1757,17 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
         meta.flags = slot.flags;
         meta.total_prompt_tokens = slot.total_prompt_tokens;
         meta.late_flags = slot.late_flags;
-        if (auto it = e.seeds.find(slot.seq_id); e.suffix_limit && it != e.seeds.end())
-            meta.draft_source = it->second.source;
+        if (auto rit = e.draft_resets.find(slot.seq_id); rit != e.draft_resets.end()) {
+            meta.draft_reset = rit->second;
+            e.draft_resets.erase(rit);
+        }
+        if (auto it = e.seeds.find(slot.seq_id); e.suffix_limit && it != e.seeds.end()) {
+            if (ledger::draft_seed_source_allowed(e.draft_mode, e.draft_suffix_sources,
+                                                  it->second.source)) {
+                meta.draft_source = it->second.source;
+                meta.draft_origin = ledger::origin_from_wire_source(it->second.source);
+            }
+        }
         if (slot.kind == 3) {
             meta.pos = slot.pos;
             auto &stage = e.vision_stage;
@@ -1720,11 +1852,24 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
                                  s->emitted, s->sp.max_tokens).rows;
             if (!count) return HM_ENGINE_E_CAPACITY;
             plan.spec_verify = 1;
-            if (count == 1)
-                plan.slots[slot_index].draft_source = 0;
-            else if (s->suffix_hit && !meta.draft_source)
-                plan.slots[slot_index].draft_source = HM_DRAFT_SOURCE_SUFFIX;
-            plan.slots[slot_index].deferred = count > 1 && s->offer.count && !meta.draft_source;
+            auto &pm = plan.slots[slot_index];
+            if (count == 1) {
+                pm.draft_source = 0;
+                pm.draft_origin = 0;
+            } else if (pm.draft_source == 0 && s->suffix_hit) {
+                pm.draft_source = HM_DRAFT_SOURCE_SUFFIX;
+                pm.draft_origin = s->draft_origin ? s->draft_origin : ledger::kOriginNgram;
+            } else if (pm.draft_source != 0 && pm.draft_origin == 0) {
+                pm.draft_origin = ledger::origin_from_wire_source(pm.draft_source);
+            } else if (pm.draft_source == 0 && !s->suffix_hit) {
+                if (!draft_learned_enabled(e)) return HM_ENGINE_E_PROTOCOL;
+                pm.draft_origin = ledger::kOriginLearned;
+            }
+            pm.deferred = count > 1 && s->offer.count && !pm.draft_source;
+            if (pm.deferred) {
+                if (!draft_learned_enabled(e)) return HM_ENGINE_E_PROTOCOL;
+                pm.draft_origin = ledger::kOriginLearned;
+            }
             std::copy_n(s->pending_drafts, count-1, plan.spec_drafts+plan.rows.size());
             uint32_t tok0 = tokens[slot.token_offset];
             for (uint32_t k = 0; k < count; ++k) {
@@ -1741,7 +1886,10 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
             plan.slots[slot_index].token_count = count;
             continue;
         }
-        if (!slot.kind) plan.slots[slot_index].draft_source = 0;
+        if (!slot.kind) {
+            plan.slots[slot_index].draft_source = 0;
+            plan.slots[slot_index].draft_origin = 0;
+        }
         bool emit = (slot.flags & 1u) != 0;
         uint32_t row_start = uint32_t(plan.rows.size());
         if (replay) {
@@ -2637,7 +2785,13 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_seed_drafts(
         if (count > kSpecMaxDrafts) return HM_ENGINE_E_CAPACITY;
         for (unsigned i = 0; i < count; ++i)
             if (tokens[i] >= kVocab) return HM_ENGINE_E_INVALID;
-        if (count && !eng->suffix_limit) return HM_ENGINE_OK;
+        if (count && !eng->suffix_limit) {
+            if (eng->draft_mode == ledger::DraftMode::Legacy) return HM_ENGINE_OK;
+            return HM_ENGINE_E_INVALID;
+        }
+        if (count && !ledger::draft_seed_source_allowed(eng->draft_mode, eng->draft_suffix_sources,
+                                                        source))
+            return HM_ENGINE_E_INVALID;
         std::lock_guard<std::mutex> lock(eng->step_mu);
         if (!count) {
             if (auto sit = eng->seeds.find(seq_id); sit != eng->seeds.end()) {
@@ -2654,6 +2808,22 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_seed_drafts(
                 return HM_ENGINE_E_CAPACITY;
             eng->seeds.insert_or_assign(seq_id,Engine::Seed{source,{tokens,tokens+count}});
         }
+        return HM_ENGINE_OK;
+    } catch (...) { return HM_ENGINE_E_CAPACITY; }
+}
+
+extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_reset_draft_state(
+    hm_engine_t *eng, uint32_t seq_id) {
+    try {
+        if (!eng || eng->cfg.rank) return HM_ENGINE_E_INVALID;
+        std::lock_guard<std::mutex> lk(eng->step_mu);
+        if (auto sit = eng->seeds.find(seq_id); sit != eng->seeds.end()) {
+            scrub_host_vec(sit->second.tokens, false);
+            eng->seeds.erase(sit);
+        }
+        if (auto *s = seq_lookup(*eng, seq_id, false))
+            reset_draft_state(*eng, *s, !s->processed);
+        eng->draft_resets[seq_id] = true;
         return HM_ENGINE_OK;
     } catch (...) { return HM_ENGINE_E_CAPACITY; }
 }

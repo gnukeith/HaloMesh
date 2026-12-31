@@ -6,6 +6,7 @@
 #include "halomesh_hmidx.h"
 #include "halomesh_transport.h"
 #include "pipeline.hpp"
+#include "decode_ledger.hpp"
 #include "../../hip/packed.hpp"
 
 #include <algorithm>
@@ -623,6 +624,7 @@ struct SeqState {
         return std::min(limit, std::max(2u, unsigned(ema_accept * 2.f)));
     }
     uint32_t external_source = 0;
+    uint32_t draft_origin = 0; /* internal ledger origin bits, distinct from wire source */
     // An offer reserves verification width, but has no token IDs or q yet.
     struct Offer {
         uint64_t step;
@@ -787,6 +789,8 @@ struct SlotMeta {
     SampleParams sp;
     uint32_t total_prompt_tokens = 0, late_flags = 0, draft_source = 0, prefix_start = 0;
     bool deferred = false;
+    uint32_t draft_origin = 0;
+    bool draft_reset = false;
 };
 struct StepPlan {
     uint64_t step_id = 0;
@@ -1441,6 +1445,18 @@ struct Engine {
     uint32_t seq_slot_count = 0;
     uint64_t kv_generation = 0;
     uint32_t suffix_limit = 128, suffix_min = 4;
+    ledger::DraftMode draft_mode = ledger::DraftMode::Legacy;
+    uint32_t draft_suffix_sources = ledger::kSuffixSourcesAll;
+    uint64_t policy_violations = 0;
+    std::unordered_map<uint32_t, bool> draft_resets;
+    struct LedgerRuntime {
+        bool enabled = false;
+        FILE *file = nullptr;
+        uint64_t records = 0;
+        std::string path;
+    } ledger;
+    int last_graph_shape = -1;
+    uint8_t last_replay_path = 0; /* 0 eager, 1 decode graph, 2 cp graph */
     uint32_t dspark_k = kMtpBlock;
     uint32_t dspine2_k = kDspine2Block;
     float dspine2_min_cum_prob = 0.30f;
@@ -1877,6 +1893,12 @@ WorkspaceBytes workspace_layout(Engine &e);
 hm_engine_status_t workspace_init(Engine &e);
 bool workspace_free(Engine &e);
 bool valid_spec_batch(const StepPlan &plan);
+void reset_draft_state(Engine &e, SeqState &s, bool scrub_history = false);
+bool draft_learned_enabled(const Engine &e);
+bool draft_suffix_enabled(const Engine &e);
+bool draft_verify_allowed(const Engine &e, const SeqState &s);
+void ledger_emit(Engine &e, const ledger::StepLedger &rec);
+std::string host_state_digest(const SeqState &s);
 hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, StepPlan &plan);
 hm_engine_status_t step_plan_broadcast(Engine &e, StepPlan &plan, bool is_rank0);
 hm_engine_status_t plan_build_words(const StepPlan &plan, std::vector<uint32_t> &words);
@@ -2443,7 +2465,8 @@ template <class VerifyFn>
 hm_engine_status_t cyclic_verify_exchange(Engine &e, uint32_t r0, uint32_t g, uint32_t count,
                                           uint32_t remaining, uint32_t eos_token_id,
                                           VerifyFn &&verify_one_row,
-                                          std::vector<uint32_t> &emitted_tokens, bool &stop) {
+                                          std::vector<uint32_t> &emitted_tokens, bool &stop,
+                                          std::vector<uint8_t> *accept_flags = nullptr) {
     struct RowDecision {
         uint32_t tok;
         uint32_t flags; // bit 0: accepted, bit 1: error
@@ -2486,6 +2509,7 @@ hm_engine_status_t cyclic_verify_exchange(Engine &e, uint32_t r0, uint32_t g, ui
         }
         if ((dec.flags & 2u) || dec.tok >= uint32_t(kVocab)) return HM_ENGINE_E_PROTOCOL;
         emitted_tokens.push_back(dec.tok);
+        if (accept_flags) accept_flags->push_back((dec.flags & 1u) ? 1u : 0u);
         if (r + 1 < count) {
             if (dec.flags & 1u) {
                 if (eos_token_id != 0 && dec.tok == eos_token_id) {
