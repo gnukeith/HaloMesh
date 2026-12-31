@@ -466,7 +466,16 @@ class TestDivergencePairing(unittest.TestCase):
             self.assertFalse(r1["sides"]["A"]["steps_instrumented"])
             self.assertIsNone(r1["sides"]["A"]["steps"])
             self.assertIn("steps_instrumented", r1["comparison"]["missing_evidence"])
+            self.assertIn("verify_row_count", r1["comparison"]["missing_evidence"])
+            self.assertIn("kernel_path", r1["comparison"]["missing_evidence"])
             self.assertEqual(r1["extras"]["row_index_0_based"], {"A": 0, "B": 1})
+            self.assertEqual(r1["workload"]["prompt_token_count"], 3)
+            self.assertEqual(r1["controls"]["draft_state_reset"]["suffix_store"], "not_reset")
+            self.assertEqual(r1["controls"]["draft_state_reset"]["template_history"], "not_reset")
+            self.assertEqual(r1["controls"]["cache_state"]["prefix_cache"], "cold")
+            self.assertEqual(r1["sides"]["A"]["prompt_tokens_consumed"], 3)
+            self.assertFalse(r1["sides"]["A"]["truncated_input"])
+            self.assertIsNone(r1["sides"]["A"]["answer_key_match"])
 
             # Length mismatch: first divergent index = min length, shorter truncated.
             r2 = by_prompt[(4, 5)]
@@ -584,6 +593,8 @@ class TestDivergencePairing(unittest.TestCase):
             rec = json.loads((out_dir / "B-smoke-00.json").read_text())
             self.assertEqual(rec["controls"]["suffix_store"]["state"], "pinned")
             self.assertTrue(rec["controls"]["suffix_store"]["pinned"])
+            self.assertEqual(rec["controls"]["draft_state_reset"]["template_history"], "pinned")
+            self.assertEqual(rec["controls"]["draft_state_reset"]["suffix_store"], "not_reset")
             self.assertEqual(rec["comparison"]["first_divergent_index"], 2)
 
 

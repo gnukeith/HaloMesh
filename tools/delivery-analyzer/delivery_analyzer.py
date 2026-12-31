@@ -1117,7 +1117,18 @@ def build_divergence_record(
             parity_verdict = "established"
         else:
             parity_verdict = "failed"
-    missing_evidence.extend(["steps_instrumented", "routing_fingerprint", "logit_trace", "state_hash"])
+    missing_evidence.extend(
+        [
+            "steps_instrumented",
+            "routing_fingerprint",
+            "logit_trace",
+            "state_hash",
+            "verify_row_count",
+            "kernel_path",
+            "draft_source",
+            "suffix_store_hits",
+        ]
+    )
 
     def side(row: Mapping[str, Any], idx: int, arm: str, label: str, tokens: Any, stop: str, committed: Any,
              truncated: bool, artifact: tuple[str, str]) -> dict[str, Any]:
@@ -1142,6 +1153,9 @@ def build_divergence_record(
             "text": text,
             "stop_reason": stop,
             "tokens_committed": committed,
+            "prompt_tokens_consumed": row.get("prompt_tokens"),
+            "truncated_input": False if isinstance(row.get("prompt_tokens"), int) and row.get("prompt_tokens") == len(prompt_ids) else None,
+            "answer_key_match": None,
             "truncated": truncated,
             "reasoning_only": reasoning_only,
             "first_visible_ms": row.get("ttft_ms"),
@@ -1162,6 +1176,9 @@ def build_divergence_record(
             "kind": ("prose" if case and case.startswith("prose") else ("edit" if case and case.startswith("edit") else workload_kind)),
             "prompt_sha256": _prompt_sha256(prompt_ids),
             "prompt_token_ids": list(prompt_ids),
+            "prompt_token_count": len(prompt_ids),
+            "prompt_token_ids_file": None,
+            "prompt_token_ids_file_sha256": None,
             "max_new_tokens": max_new_tokens,
             "answer_key_id": None,
             "answer_key_sha256": None,
@@ -1192,6 +1209,21 @@ def build_divergence_record(
                 "state": suffix_store_state,
                 "pinned": suffix_store_state == "pinned",
                 "note": SUFFIX_STORE_NOTE,
+            },
+            "draft_state_reset": {
+                "suffix_store": "cleared" if suffix_store_state == "cleared" else "not_reset",
+                "template_history": "reset" if suffix_store_state == "cleared" else (
+                    "pinned" if suffix_store_state == "pinned" else "not_reset"
+                ),
+                "scope_key": None,
+                "note": "derived from recorded suffix_store_state; campaign did not log per-scope reset",
+            },
+            "cache_state": {
+                "prefix_cache": "cold"
+                if (row_a.get("cached_tokens", 0) == 0 and row_b.get("cached_tokens", 0) == 0)
+                else "warm_prefix_hit",
+                "warm_prefix_tokens": max(int(row_a.get("cached_tokens") or 0), int(row_b.get("cached_tokens") or 0)),
+                "cold_evidence": "cached_tokens==0 in trace rows (prefix cache only; does not imply equal suffix store)",
             },
         },
         "sides": {

@@ -145,6 +145,14 @@ python3 delivery_analyzer.py pair \
   there is no per-step row/kernel/routing instrumentation; `routing` is only
   used with aligned row sets and recorded evidence. Track-specific fields
   (delivery summaries, row indices, case, pairing method) live in `extras`.
+* Schema revisions 03:31Z–03:45Z fields that map from fw1-trace rows are
+  populated: `workload.prompt_token_count`, `controls.draft_state_reset`
+  (derived from the recorded suffix-store state), `controls.cache_state`
+  (prefix cache cold/warm from `cached_tokens`), and per-side
+  `prompt_tokens_consumed` / `truncated_input` / `answer_key_match`.
+  Per-step fields (`verify_row_count`, `verify_count`, `rejected_count`,
+  `journal_restore_count`, `kernel_path`, `draft_source`, `suffix_store_hits`)
+  stay null with `steps: null` and are named in `comparison.missing_evidence`.
 * `controls.suffix_store` and `controls.mode_selectors.suffix_store_state`
   record whether the shared suffix store was pinned.
 
