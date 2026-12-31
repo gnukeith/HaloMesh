@@ -554,11 +554,7 @@ impl DrrPlanner {
             if base_rows > 0 {
                 let since = self.prefill_since.get(&user).copied().unwrap_or(now_ns);
                 let waited_ns = now_ns.saturating_sub(since);
-                let steps = if self.step_budget_ns == 0 {
-                    0
-                } else {
-                    waited_ns / self.step_budget_ns
-                };
+                let steps = waited_ns.checked_div(self.step_budget_ns).unwrap_or(0);
                 let growth = u64::from(chunk_cap / PREFILL_AGING_GROWTH_DIVISOR);
                 let owner_cap = u64::from(chunk_cap.min(pending_tokens).min(max_batch_tokens / 2));
                 let raw = 1u64.saturating_add(steps.saturating_mul(growth));
@@ -585,11 +581,9 @@ impl DrrPlanner {
         } else {
             let extra_budget = u64::from(reserve_floor - base_total);
             for &user in order {
-                let extra = if total_aged == 0 {
-                    0
-                } else {
-                    (u64::from(aged[&user]) * extra_budget / total_aged) as u32
-                };
+                let extra = (u64::from(aged[&user]) * extra_budget)
+                    .checked_div(total_aged)
+                    .unwrap_or(0) as u32;
                 reserve.insert(user, base[&user].saturating_add(extra.min(aged[&user])));
             }
         }

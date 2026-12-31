@@ -860,6 +860,7 @@ impl ArmorGateFailure {
 
 /// Single fail-closed Tool Armor gate shared by streaming and non-streaming
 /// paths. Any error maps to a non-zero code and never allows a tool call.
+#[allow(clippy::too_many_arguments)]
 async fn armor_gate(
     armor: Arc<dyn ArmorGuard>,
     fabric_gate: Arc<FabricGate>,
