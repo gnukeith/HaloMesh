@@ -485,6 +485,12 @@ static void test_selector_parse_and_derive() {
     CHECK(draft_seed_source_allowed(DraftMode::Hybrid, 7, 1));
     CHECK(draft_seed_source_allowed(DraftMode::Hybrid, 7, 2));
     CHECK(!draft_seed_source_allowed(DraftMode::Hybrid, 7, 3));
+    CHECK(!draft_seed_source_allowed(DraftMode::Hybrid, kSuffixSourceNgram, 1));
+    CHECK(!draft_seed_source_allowed(DraftMode::Hybrid, kSuffixSourceNgram, 2));
+    CHECK(draft_seed_source_allowed(DraftMode::Hybrid, kSuffixSourceTemplate, 2));
+    CHECK(!draft_seed_source_allowed(DraftMode::Hybrid, kSuffixSourceTemplate, 1));
+    CHECK(draft_seed_source_allowed(DraftMode::Hybrid, kSuffixSourceStore, 1));
+    CHECK(!draft_seed_source_allowed(DraftMode::Hybrid, kSuffixSourceStore, 2));
     CHECK(!draft_seed_source_allowed(DraftMode::Off, 7, 1));
     CHECK(!draft_seed_source_allowed(DraftMode::LearnedDspine2Only, 7, 1));
     CHECK(!draft_seed_source_allowed(DraftMode::LearnedDspine2Only, 7, 2));
@@ -504,6 +510,21 @@ static void test_selector_parse_and_derive() {
     CHECK(origin_sources_raw(kOriginSuffixStore) == "HM_DRAFT_SOURCE_SUFFIX=1");
     CHECK(origin_sources_raw(kOriginTemplate) == "HM_DRAFT_SOURCE_TEMPLATE=2");
     CHECK(origin_sources_raw(kOriginPool) == "HM_DRAFT_SOURCE_POOL=3");
+    CHECK(draft_origin_allowed(DraftMode::Legacy, 7, kOriginPool));
+    CHECK(!draft_origin_allowed(DraftMode::Off, 7, kOriginTemplate));
+    CHECK(draft_origin_allowed(DraftMode::LearnedDspine2Only, 0, kOriginLearned));
+    CHECK(!draft_origin_allowed(DraftMode::LearnedDspine2Only, 0, kOriginNgram));
+    CHECK(draft_origin_allowed(DraftMode::SuffixOnly, kSuffixSourceTemplate, kOriginTemplate));
+    CHECK(!draft_origin_allowed(DraftMode::SuffixOnly, kSuffixSourceTemplate, kOriginSuffixStore));
+    CHECK(!draft_origin_allowed(DraftMode::SuffixOnly, kSuffixSourceTemplate, kOriginNgram));
+    CHECK(!draft_origin_allowed(DraftMode::SuffixOnly, 7, kOriginLearned));
+    CHECK(!draft_origin_allowed(DraftMode::SuffixOnly, 7, kOriginPool));
+    CHECK(draft_origin_allowed(DraftMode::Hybrid, kSuffixSourceTemplate, kOriginTemplate));
+    CHECK(draft_origin_allowed(DraftMode::Hybrid, kSuffixSourceTemplate, kOriginLearned));
+    CHECK(!draft_origin_allowed(DraftMode::Hybrid, kSuffixSourceTemplate, kOriginSuffixStore));
+    CHECK(!draft_origin_allowed(DraftMode::Hybrid, kSuffixSourceTemplate, kOriginNgram));
+    CHECK(!draft_origin_allowed(DraftMode::Hybrid, 7, kOriginPool));
+    CHECK(draft_origin_allowed(DraftMode::Hybrid, 7, kOriginNgram));
 }
 
 static StepLedger ledger_case(uint8_t kind, uint32_t V, uint32_t valid, uint32_t accepted,
@@ -603,9 +624,90 @@ static void test_step_ledger_accounting() {
     CHECK(line.find("\"accounting_valid\":true") != std::string::npos);
     CHECK(line.find("\"kernel_path_observed\":false") != std::string::npos);
     CHECK(line.find("\"timing_measured\":false") != std::string::npos);
+    CHECK(line.find("\"timing_clock\":\"none\"") != std::string::npos);
+    CHECK(line.find("\"timing_boundary\":\"unmeasured\"") != std::string::npos);
+    r.timing_measured = true;
+    r.t_step_ms = 12.5;
+    r.t_plan_ms = 1.25;
+    r.t_target_ms = 3.5;
+    r.t_head_ms = 1.0;
+    r.t_verify_ms = 2.0;
+    r.t_rollback_ms = 0.5;
+    r.t_commit_ms = 1.25;
+    r.t_draft_ms = 1.5;
+    r.t_finish_ms = 0.75;
+    r.t_other_ms = 0.75;
+    line = format_step_jsonl(r);
+    CHECK(line.find("\"timing_measured\":true") != std::string::npos);
+    CHECK(line.find("\"timing_clock\":\"host_steady_clock\"") != std::string::npos);
+    CHECK(line.find("\"timing_boundary\":\"host_wall_only_no_gpu_timestamps\"") !=
+          std::string::npos);
+    CHECK(line.find("\"timing_scope\":\"step_shared+slot_phases\"") != std::string::npos);
+    CHECK(line.find("\"t_step_ms\":12.5000") != std::string::npos);
+    CHECK(line.find("\"t_plan_ms\":1.2500") != std::string::npos);
+    CHECK(line.find("\"t_target_ms\":3.5000") != std::string::npos);
+    CHECK(line.find("\"t_head_ms\":1.0000") != std::string::npos);
+    CHECK(line.find("\"t_verify_ms\":2.0000") != std::string::npos);
+    CHECK(line.find("\"t_rollback_ms\":0.5000") != std::string::npos);
+    CHECK(line.find("\"t_commit_ms\":1.2500") != std::string::npos);
+    CHECK(line.find("\"t_draft_ms\":1.5000") != std::string::npos);
+    CHECK(line.find("\"t_finish_ms\":0.7500") != std::string::npos);
+    CHECK(line.find("\"t_other_ms\":0.7500") != std::string::npos);
     r.valid_rows = 4;
     line = format_step_jsonl(r);
     CHECK(line.find("\"accounting_valid\":false") != std::string::npos);
+}
+
+static void test_graph_path_and_timing() {
+    CHECK(std::strcmp(replay_path_name(kReplayEager), "eager") == 0);
+    CHECK(std::strcmp(replay_path_name(kReplayEagerWarmup), "eager_warmup") == 0);
+    CHECK(std::strcmp(replay_path_name(kReplayDecodeGraphCapture), "decode_graph_capture") == 0);
+    CHECK(std::strcmp(replay_path_name(kReplayDecodeGraphReplay), "decode_graph_replay") == 0);
+    CHECK(std::strcmp(replay_path_name(kReplayCpGraphCapture), "cp_graph_capture") == 0);
+    CHECK(std::strcmp(replay_path_name(kReplayCpGraphReplay), "cp_graph_replay") == 0);
+    GraphPathState g;
+    CHECK(g.step(0, false) == kReplayEagerWarmup && g.graph_id == -1);
+    CHECK(g.step(0, false) == kReplayDecodeGraphCapture && g.graph_id == 0);
+    CHECK(g.step(0, false) == kReplayDecodeGraphReplay && g.graph_id == 0);
+    g.invalidate();
+    CHECK(g.step(0, false) == kReplayEagerWarmup && g.graph_id == -1);
+    CHECK(g.step(0, false) == kReplayDecodeGraphCapture && g.graph_id == 0);
+    CHECK(g.step(0, false) == kReplayDecodeGraphReplay && g.graph_id == 0);
+    GraphPathState cp;
+    CHECK(cp.step(2, true) == kReplayCpGraphCapture && cp.graph_id == 2);
+    CHECK(cp.step(2, true) == kReplayCpGraphReplay && cp.graph_id == 2);
+    cp.invalidate();
+    CHECK(cp.step(2, true) == kReplayCpGraphCapture && cp.graph_id == 2);
+    CHECK(cp.step(-1, true) == kReplayEager && cp.graph_id == -1);
+
+    StepTiming t;
+    t.measured = true;
+    t.step_ms = 10.0;
+    t.plan_ms = 1.0;
+    t.target_ms = 2.0;
+    t.head_ms = 1.0;
+    t.draft_ms = 1.0;
+    t.finish_ms = 1.0;
+    t.slot_verify_ms = 2.0;
+    t.slot_rollback_ms = 1.0;
+    t.slot_commit_ms = 1.0;
+    std::vector<StepLedger> recs(2);
+    recs[0].t_verify_ms = 1.5;
+    recs[0].t_rollback_ms = 1.0;
+    recs[0].t_commit_ms = 0.5;
+    recs[1].t_verify_ms = 0.5;
+    recs[1].t_commit_ms = 0.5;
+    finalize_timings(t, recs);
+    CHECK(recs[0].timing_measured && recs[1].timing_measured);
+    CHECK(recs[0].t_step_ms == 10.0 && recs[1].t_step_ms == 10.0);
+    CHECK(recs[0].t_plan_ms == 1.0 && recs[1].t_target_ms == 2.0);
+    CHECK(recs[0].t_draft_ms == 1.0 && recs[1].t_finish_ms == 1.0);
+    CHECK(recs[0].t_verify_ms == 1.5 && recs[1].t_verify_ms == 0.5);
+    CHECK(recs[0].t_other_ms == 0.0 && recs[1].t_other_ms == 0.0);
+    StepTiming un;
+    std::vector<StepLedger> none(1);
+    finalize_timings(un, none);
+    CHECK(!none[0].timing_measured && none[0].t_step_ms == 0.0);
 }
 
 static void test_account_verify_classifier() {
@@ -675,6 +777,7 @@ int main() {
     test_selector_parse_and_derive();
     test_step_ledger_accounting();
     test_account_verify_classifier();
+    test_graph_path_and_timing();
     if (failures) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;

@@ -1531,16 +1531,29 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
                 auto &graph = e.graphs[slot.slot*stride + (shape*kLayers+layer)*2 + ffn];
                 if (!e.warmed[shape]) {
                     st = launch(&reduction);
+                    if (st == HM_ENGINE_OK) {
+                        e.last_replay_path = ledger::kReplayEagerWarmup;
+                        e.last_graph_shape = -1;
+                    }
                 } else {
+                    bool captured = false;
                     if (!graph.exec) {
                         graph.tx = slot.tx;
                         st = graph.begin(e.stream);
                         if (st != HM_ENGINE_OK) return st;
                         st = graph.end(e.stream,launch(&reduction));
                         if (st != HM_ENGINE_OK) return st;
+                        captured = true;
                     }
                     if (graph.tx != slot.tx) return HM_ENGINE_E_PROTOCOL;
                     st = graph.replay(e.stream);
+                    if (st == HM_ENGINE_OK) {
+                        if (captured || e.last_replay_path == ledger::kReplayDecodeGraphCapture)
+                            e.last_replay_path = ledger::kReplayDecodeGraphCapture;
+                        else
+                            e.last_replay_path = ledger::kReplayDecodeGraphReplay;
+                        e.last_graph_shape = shape;
+                    }
                 }
             }
             if (st != HM_ENGINE_OK) return st;
@@ -1668,8 +1681,8 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
     const bool dual = split_prefill(e,rows);
     const auto parts = prompt_partition(e.plan,runs,rows,dual);
     int shape = graph_shape(e,rows,runs);
-    e.last_graph_shape = shape;
-    e.last_replay_path = shape < 0 ? 0 : (e.cp_graph ? 2 : 1);
+    e.last_graph_shape = -1;
+    e.last_replay_path = ledger::kReplayEager;
     if (shape >= 0) {
         const auto &run = runs.front();
         auto &seq = *e.slot_seq[run.seqslot];
@@ -1699,7 +1712,8 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
         if (!e.cp) return HM_ENGINE_E_PROTOCOL;
         auto &cp = *e.cp;
         auto &graph = cp.graphs[shape];
-        if (!graph.exec) {
+        const bool captured = !graph.exec;
+        if (captured) {
             auto status = graph.begin(e.stream);
             if (status != HM_ENGINE_OK) return status;
             cp.rows = rows;
@@ -1712,7 +1726,13 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
             status = graph.end(e.stream,status);
             if (status != HM_ENGINE_OK) return status;
         }
-        return cp.replay(e,shape,prefetch);
+        auto status = cp.replay(e,shape,prefetch);
+        if (status == HM_ENGINE_OK) {
+            e.last_replay_path = captured ? ledger::kReplayCpGraphCapture
+                                          : ledger::kReplayCpGraphReplay;
+            e.last_graph_shape = shape;
+        }
+        return status;
     }
     auto status = embed_rows(e,rows);
     if (status != HM_ENGINE_OK) return status;
@@ -2330,8 +2350,7 @@ static ledger::StepLedger ledger_record_base(Engine &e, const StepPlan &plan, co
     rec.route_observed = true;
     rec.wire_draft_source = sm.draft_source;
     rec.graph_id = e.last_graph_shape;
-    rec.replay_path = e.last_replay_path == 2 ? "cp_graph"
-                     : e.last_replay_path == 1 ? "decode_graph" : "eager";
+    rec.replay_path = ledger::replay_path_name(e.last_replay_path);
     rec.routing_fingerprint = "unobserved";
     rec.cr = 1;
     rec.path = ledger_static_path(e, plan, rows_for_path, p0, sm.kind, spec_verify);
@@ -2344,6 +2363,18 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     if (!e.load_done || !e.fabric_ready) return HM_ENGINE_E_RDMA;
     if (&input != &e.plan) e.plan = input;
     auto &plan = e.plan;
+    const bool ledger_on = e.ledger.enabled && e.ledger.file != nullptr;
+    using LedgerClock = std::chrono::steady_clock;
+    LedgerClock::time_point ledger_start{}, ledger_plan_end{}, ledger_target_start{},
+        ledger_target_end{}, ledger_head_start{}, ledger_head_end{};
+    ledger::StepTiming step_timing;
+    step_timing.measured = ledger_on;
+    double defer_capture_ms = 0.0;
+    std::vector<ledger::StepLedger> pending_ledger;
+    auto ledger_ms = [](LedgerClock::time_point a, LedgerClock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+    if (ledger_on) ledger_start = LedgerClock::now();
     uint32_t rows = uint32_t(plan.rows.size());
     if (rows > uint32_t(kMaxRows)) return HM_ENGINE_E_CAPACITY;
     const bool multi = plan.spec_verify && plan.slots.size() > 1;
@@ -2523,8 +2554,18 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     hm_engine_status_t st;
     auto &first_seq = *e.slot_seq[runs.front().seqslot];
     const YocoPlan yoco(plan,runs.front().p0,first_seq.prefix_end,e.yoco_skip,first_seq.cuts);
+    if (ledger_on) {
+        ledger_plan_end = LedgerClock::now();
+        step_timing.plan_ms = ledger_ms(ledger_start, ledger_plan_end);
+        ledger_target_start = ledger_plan_end;
+    }
     st = target_layers(e,rows,runs,eng_prefetch,yoco);
     if (st != HM_ENGINE_OK) return st;
+    if (ledger_on) {
+        ledger_target_end = LedgerClock::now();
+        step_timing.target_ms = ledger_ms(ledger_target_start, ledger_target_end);
+        ledger_head_start = ledger_target_end;
+    }
     if (yoco.active())
         first_seq.pruned_target = runs.front().p0+rows < plan.slots[0].total_prompt_tokens ?
                                   plan.slots[0].total_prompt_tokens : 0;
@@ -2592,9 +2633,16 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     unsigned pending = 0, prefill_ready = 0;
     auto finish = [&]() {
         const unsigned next_active = std::min(kSpecSlots, decodes + prefill_ready);
+        LedgerClock::time_point proposal_start{}, proposal_end{};
+        if (ledger_on) proposal_start = LedgerClock::now();
         auto status = propose_batch(e, {requests,pending}, next_active, plan.step_id);
+        if (ledger_on) {
+            proposal_end = LedgerClock::now();
+            step_timing.draft_ms = ledger_ms(proposal_start, proposal_end);
+        }
         if (status != HM_ENGINE_OK) return status;
         status = check_device_error(e);
+        if (ledger_on) step_timing.finish_ms = ledger_ms(proposal_end, LedgerClock::now()) + defer_capture_ms;
         return status != HM_ENGINE_OK ? status : sink.status;
     };
     HeadRows head;
@@ -2603,6 +2651,10 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     HeadProjection projection{e,head};
     st = projection.prepare(picks,multi || !plan.spec_verify);
     if (st != HM_ENGINE_OK) return st;
+    if (ledger_on) {
+        ledger_head_end = LedgerClock::now();
+        step_timing.head_ms = ledger_ms(ledger_head_start, ledger_head_end);
+    }
     if (plan.spec_verify) {
         if (!multi && head.size != rows) return HM_ENGINE_E_PROTOCOL;
         ShardedVerifyResult sharded_results[HM_STEP_MAX_SLOTS]{};
@@ -2613,7 +2665,6 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             auto *s = e.slot_seq[run.seqslot];
             const bool prefill = plan.slots[run.slot_index].kind == 1;
             const auto count = run.count;
-            const bool ledger_on = e.ledger.enabled;
             std::string hash_before;
             std::vector<uint8_t> emitted_accept;
             if (ledger_on) hash_before = host_state_digest(*s);
@@ -2621,6 +2672,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                 s->processed += count;
                 continue;
             }
+            LedgerClock::time_point slot_verify_start{}, slot_rollback_start{}, slot_commit_start{};
+            if (ledger_on) slot_verify_start = LedgerClock::now();
             const auto *drafts = plan.spec_drafts + run.row0;
             const SampleParams &sp = s->sp;
             auto &emitted_tokens = e.emitted_buf;
@@ -2801,8 +2854,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                     r0 += g;
                 }
             }
+            const double slot_verify_ms =
+                ledger_on ? ledger_ms(slot_verify_start, LedgerClock::now()) : 0.0;
             uint32_t valid_rows = prefill ? count : spec_valid_rows(count, uint32_t(emitted_tokens.size()));
             auto stream0 = static_cast<hipStream_t>(e.stream);
+            if (ledger_on) slot_rollback_start = LedgerClock::now();
             if (valid_rows < count) {
                 const uint32_t p0 = run.p0;
                 /* Transactional rollback: restore only state past valid_rows. */
@@ -2832,6 +2888,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                 else
                     std::memcpy(s->eng_hist, snap.hist, sizeof(snap.hist));
             }
+            const double slot_rollback_ms =
+                (ledger_on && valid_rows < count)
+                    ? ledger_ms(slot_rollback_start, LedgerClock::now())
+                    : 0.0;
+            if (ledger_on) slot_commit_start = LedgerClock::now();
             if (!prefill && learned_drafts && e.w.has_ext_draft()) {
                 st = e.w.dspine2 ? dspine2_save_predecessor(e, *s, run.row0, valid_rows)
                                  : save_predecessor(e, *s, run.row0, valid_rows);
@@ -2850,6 +2911,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             s->pending_q_probs.clear();
             spec_q_release(e, *s);
             s->pending_q_deterministic = false;
+            const double slot_commit_ms =
+                ledger_on ? ledger_ms(slot_commit_start, LedgerClock::now()) : 0.0;
             if (ledger_on) {
                 const auto &pm = plan.slots[run.slot_index];
                 ledger::StepLedger rec = ledger_record_base(
@@ -2889,7 +2952,13 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                     rec.rollback ? ledger::journal_restore_count(rec.rejected_count) : 0u;
                 rec.state_hash_before = hash_before;
                 rec.state_hash_after = host_state_digest(*s);
-                ledger_emit(e, rec);
+                rec.t_verify_ms = slot_verify_ms;
+                rec.t_rollback_ms = slot_rollback_ms;
+                rec.t_commit_ms = slot_commit_ms;
+                step_timing.slot_verify_ms += slot_verify_ms;
+                step_timing.slot_rollback_ms += slot_rollback_ms;
+                step_timing.slot_commit_ms += slot_commit_ms;
+                pending_ledger.push_back(std::move(rec));
             }
             if (!prefill) {
                 if (pending >= kSpecSlots || emitted_tokens.empty()) return HM_ENGINE_E_PROTOCOL;
@@ -2905,20 +2974,28 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             if (st != HM_ENGINE_OK) return st;
         }
         // Drafting reuses x_norm and logits. Consume every target row first.
-        return finish();
+        st = finish();
+        if (st != HM_ENGINE_OK) return st;
+        if (ledger_on) {
+            step_timing.step_ms = ledger_ms(ledger_start, LedgerClock::now());
+            ledger::finalize_timings(step_timing, pending_ledger);
+            for (auto &rec : pending_ledger) ledger_emit(e, rec);
+        }
+        return HM_ENGINE_OK;
     }
     const bool batch_draft = decodes <= kSpecSlots &&
         std::all_of(plan.slots.begin(), plan.slots.end(), [&](const SlotMeta &sm) {
             return sm.kind == 1 || sm.kind == 3 ||
                    (!sm.kind && sm.token_count == 1 && (e.adaptive || (sm.sp.flags & 1u)));
         });
-    std::vector<ledger::StepLedger> pending_ledger;
     for (uint32_t r = 0; r < rows; ++r) {
         if (!(plan.rows[r].flags & 2u)) continue;
         SeqState *s = e.slot_seq[row_seqslot[r]];
         if (!s) return HM_ENGINE_E_PROTOCOL;
         const SampleParams &sp = s->sp;
         unsigned index = head.offset[plan.rows[r].slot_index];
+        LedgerClock::time_point slot_verify_start{}, slot_commit_start{};
+        if (ledger_on) slot_verify_start = LedgerClock::now();
         uint32_t token = 0;
         if (spec_greedy(sp)) token = picks[index];
         else {
@@ -2931,11 +3008,17 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             st = check_device_error(e);
             if (st != HM_ENGINE_OK) return st;
         }
+        const double slot_verify_ms =
+            ledger_on ? ledger_ms(slot_verify_start, LedgerClock::now()) : 0.0;
         const auto &meta = plan.slots[plan.rows[r].slot_index];
         std::string hash_before;
-        if (e.ledger.enabled) hash_before = host_state_digest(*s);
+        if (ledger_on) hash_before = host_state_digest(*s);
+        if (ledger_on) slot_commit_start = LedgerClock::now();
         sink.emit(*s,plan.rows[r].slot_index,token);
-        if (e.ledger.enabled) {
+        if (!meta.kind) s->observe(1, 1);
+        const double slot_commit_ms =
+            ledger_on ? ledger_ms(slot_commit_start, LedgerClock::now()) : 0.0;
+        if (ledger_on) {
             uint32_t run_rows = 1, run_p0 = plan.rows[r].abs_pos;
             for (const auto &run : runs)
                 if (run.slot_index == plan.rows[r].slot_index) {
@@ -2960,9 +3043,12 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             rec.rollback = false;
             rec.journal_restore_count = 0;
             rec.state_hash_before = hash_before;
+            rec.t_verify_ms = slot_verify_ms;
+            rec.t_commit_ms = slot_commit_ms;
+            step_timing.slot_verify_ms += slot_verify_ms;
+            step_timing.slot_commit_ms += slot_commit_ms;
             pending_ledger.push_back(std::move(rec));
         }
-        if (!meta.kind) s->observe(1, 1);
         if (!plan.spec_replay && batch_draft && (sp.flags & 1u) && !s->finished &&
             (meta.kind == 0 || meta.kind == 1)) {
             if (meta.kind == 0) {
@@ -2978,8 +3064,9 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     for (auto &rec : pending_ledger) {
         if (auto *s = seq_lookup(e, uint32_t(rec.seq_id), false))
             rec.state_hash_after = host_state_digest(*s);
-        ledger_emit(e, rec);
     }
+    LedgerClock::time_point defer_start{};
+    if (ledger_on && defer_dspine2_capture) defer_start = LedgerClock::now();
     if (defer_dspine2_capture) {
         // Keep aux_hidden_fusion + Hybrid Own-SWA completely off the Token-0 TTFT path,
         // including for prefix-cached prefills.
@@ -3009,7 +3096,16 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             }
         }
     }
-    return finish();
+    if (ledger_on && defer_dspine2_capture)
+        defer_capture_ms = ledger_ms(defer_start, LedgerClock::now());
+    st = finish();
+    if (st != HM_ENGINE_OK) return st;
+    if (ledger_on) {
+        step_timing.step_ms = ledger_ms(ledger_start, LedgerClock::now());
+        ledger::finalize_timings(step_timing, pending_ledger);
+        for (auto &rec : pending_ledger) ledger_emit(e, rec);
+    }
+    return HM_ENGINE_OK;
 }
 
 } // namespace hmrt

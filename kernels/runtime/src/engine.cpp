@@ -1104,7 +1104,8 @@ bool runtime_options(Engine &e) {
     if (e.draft_mode == ledger::DraftMode::Off ||
         e.draft_mode == ledger::DraftMode::LearnedDspine2Only) {
         e.suffix_limit = 0;
-    } else if (e.draft_mode == ledger::DraftMode::SuffixOnly && !e.suffix_limit) {
+    } else if ((e.draft_mode == ledger::DraftMode::SuffixOnly ||
+                e.draft_mode == ledger::DraftMode::Hybrid) && !e.suffix_limit) {
         return false;
     }
     const char *ledger_env = std::getenv("HALOMESH_DECODE_LEDGER");
@@ -1125,6 +1126,7 @@ bool runtime_options(Engine &e) {
             if (!f) return false;
             e.ledger.file = f;
             e.ledger.path = ledger_env;
+            e.ledger.write_failed = false;
         }
         e.ledger.enabled = true;
     }
@@ -1202,7 +1204,8 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     if (!runtime_options(e)) return HM_ENGINE_E_INVALID;
     if (e.draft_mode == ledger::DraftMode::LearnedDspine2Only && !e.w.dspine2)
         return HM_ENGINE_E_INVALID;
-    if (e.draft_mode == ledger::DraftMode::SuffixOnly && !e.suffix_limit)
+    if ((e.draft_mode == ledger::DraftMode::SuffixOnly ||
+         e.draft_mode == ledger::DraftMode::Hybrid) && !e.suffix_limit)
         return HM_ENGINE_E_INVALID;
     if (init_gpu_sync(e) != HM_ENGINE_OK) return HM_ENGINE_E_HIP;
     hm_rdma_config_t rc{};
@@ -1696,19 +1699,33 @@ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, Step
             }
             continue;
         }
-        if (e.draft_mode == ledger::DraftMode::SuffixOnly) {
-            const bool suffix_ok = s->suffix_hit &&
-                !(s->draft_origin & (ledger::kOriginLearned | ledger::kOriginPool)) &&
-                ((s->draft_origin & ledger::kOriginNgram) ||
-                 ledger::draft_seed_source_allowed(e.draft_mode, e.draft_suffix_sources,
-                                                   s->external_source));
-            if (s->offer.count || s->pending_q_sharded || s->pending_q_sharded_count ||
-                s->pending_q_temp != 0.f || s->dfly_prev_valid || s->dfly_prev_pos ||
-                !s->pending_q_sparse.empty() ||
-                (s->draft_origin & (ledger::kOriginLearned | ledger::kOriginPool)) ||
-                (s->pending_draft_count && !suffix_ok) ||
-                (s->pending_q_deterministic && !suffix_ok) ||
-                (s->external_source && !suffix_ok)) {
+        if (e.draft_mode == ledger::DraftMode::SuffixOnly ||
+            e.draft_mode == ledger::DraftMode::Hybrid) {
+            const bool hybrid = e.draft_mode == ledger::DraftMode::Hybrid;
+            const bool origin_ok = ledger::draft_origin_allowed(
+                e.draft_mode, e.draft_suffix_sources, s->draft_origin);
+            const bool external_ok = !s->external_source ||
+                ledger::draft_seed_source_allowed(e.draft_mode, e.draft_suffix_sources,
+                                                  s->external_source);
+            const bool suffix_origin =
+                (s->draft_origin & (ledger::kOriginTemplate | ledger::kOriginSuffixStore |
+                                    ledger::kOriginNgram)) != 0;
+            const bool suffix_ok = s->suffix_hit && suffix_origin && origin_ok && external_ok;
+            bool stale = (s->draft_origin && !origin_ok) ||
+                         (s->external_source && !external_ok) ||
+                         (s->suffix_hit && !suffix_ok);
+            if (!hybrid) {
+                stale = stale || s->offer.count || s->pending_q_sharded ||
+                        s->pending_q_sharded_count || s->pending_q_temp != 0.f ||
+                        s->dfly_prev_valid || s->dfly_prev_pos ||
+                        !s->pending_q_sparse.empty() ||
+                        (s->pending_draft_count && !suffix_ok) ||
+                        (s->pending_q_deterministic && !suffix_ok);
+            } else {
+                stale = stale || (suffix_origin && s->pending_draft_count && !suffix_ok) ||
+                        (suffix_origin && s->pending_q_deterministic && !suffix_ok);
+            }
+            if (stale) {
                 reset_draft_state(e, *s, false);
                 ++e.policy_violations;
             }

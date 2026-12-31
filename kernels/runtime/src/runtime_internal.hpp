@@ -1451,8 +1451,10 @@ struct Engine {
     std::unordered_map<uint32_t, bool> draft_resets;
     struct LedgerRuntime {
         bool enabled = false;
+        bool write_failed = false;
         FILE *file = nullptr;
         uint64_t records = 0;
+        uint64_t write_errors = 0;
         std::string path;
     } ledger;
     int last_graph_shape = -1;

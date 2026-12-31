@@ -62,11 +62,19 @@ void reset_draft_state(Engine &e, SeqState &s, bool scrub_history) {
 }
 
 void ledger_emit(Engine &e, const ledger::StepLedger &rec) {
-    if (!e.ledger.enabled || !e.ledger.file) return;
+    if (!e.ledger.enabled || !e.ledger.file || e.ledger.write_failed) return;
     std::string line = ledger::format_step_jsonl(rec);
     line.push_back('\n');
-    (void)std::fwrite(line.data(), 1, line.size(), e.ledger.file);
-    (void)std::fflush(e.ledger.file);
+    const size_t wrote = std::fwrite(line.data(), 1, line.size(), e.ledger.file);
+    const int flushed = std::fflush(e.ledger.file);
+    if (wrote != line.size() || flushed != 0) {
+        ++e.ledger.write_errors;
+        e.ledger.write_failed = true;
+        std::fclose(e.ledger.file);
+        e.ledger.file = nullptr;
+        e.ledger.enabled = false;
+        return;
+    }
     ++e.ledger.records;
 }
 
