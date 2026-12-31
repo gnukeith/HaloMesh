@@ -626,11 +626,15 @@ static void test_step_ledger_accounting() {
     CHECK(line.find("\"timing_measured\":false") != std::string::npos);
     CHECK(line.find("\"timing_clock\":\"none\"") != std::string::npos);
     CHECK(line.find("\"timing_boundary\":\"unmeasured\"") != std::string::npos);
+    CHECK(line.find("\"timing_window\":\"unmeasured\"") != std::string::npos);
+    CHECK(line.find("\"timing_excludes\":\"unmeasured\"") != std::string::npos);
     r.timing_measured = true;
     r.t_step_ms = 12.5;
     r.t_plan_ms = 1.25;
+    r.t_resolve_ms = 2.25;
     r.t_target_ms = 3.5;
     r.t_head_ms = 1.0;
+    r.t_shared_verify_ms = 1.75;
     r.t_verify_ms = 2.0;
     r.t_rollback_ms = 0.5;
     r.t_commit_ms = 1.25;
@@ -643,10 +647,15 @@ static void test_step_ledger_accounting() {
     CHECK(line.find("\"timing_boundary\":\"host_wall_only_no_gpu_timestamps\"") !=
           std::string::npos);
     CHECK(line.find("\"timing_scope\":\"step_shared+slot_phases\"") != std::string::npos);
+    CHECK(line.find("\"timing_window\":\"forward_execute\"") != std::string::npos);
+    CHECK(line.find("\"timing_excludes\":\"step_plan_build,broadcast,snapshot_publish\"") !=
+          std::string::npos);
     CHECK(line.find("\"t_step_ms\":12.5000") != std::string::npos);
     CHECK(line.find("\"t_plan_ms\":1.2500") != std::string::npos);
+    CHECK(line.find("\"t_resolve_ms\":2.2500") != std::string::npos);
     CHECK(line.find("\"t_target_ms\":3.5000") != std::string::npos);
     CHECK(line.find("\"t_head_ms\":1.0000") != std::string::npos);
+    CHECK(line.find("\"t_shared_verify_ms\":1.7500") != std::string::npos);
     CHECK(line.find("\"t_verify_ms\":2.0000") != std::string::npos);
     CHECK(line.find("\"t_rollback_ms\":0.5000") != std::string::npos);
     CHECK(line.find("\"t_commit_ms\":1.2500") != std::string::npos);
@@ -682,32 +691,55 @@ static void test_graph_path_and_timing() {
 
     StepTiming t;
     t.measured = true;
-    t.step_ms = 10.0;
+    t.step_ms = 20.0;
     t.plan_ms = 1.0;
+    t.resolve_ms = 2.0;
     t.target_ms = 2.0;
     t.head_ms = 1.0;
-    t.draft_ms = 1.0;
-    t.finish_ms = 1.0;
-    t.slot_verify_ms = 2.0;
+    t.shared_verify_ms = 3.0;
+    t.draft_ms = 1.5;
+    t.finish_ms = 1.5;
+    t.slot_verify_ms = 4.0;
     t.slot_rollback_ms = 1.0;
-    t.slot_commit_ms = 1.0;
+    t.slot_commit_ms = 2.0;
     std::vector<StepLedger> recs(2);
-    recs[0].t_verify_ms = 1.5;
+    recs[0].t_verify_ms = 2.5;
     recs[0].t_rollback_ms = 1.0;
-    recs[0].t_commit_ms = 0.5;
-    recs[1].t_verify_ms = 0.5;
-    recs[1].t_commit_ms = 0.5;
+    recs[0].t_commit_ms = 1.25;
+    recs[1].t_verify_ms = 1.5;
+    recs[1].t_rollback_ms = 0.0;
+    recs[1].t_commit_ms = 0.75;
     finalize_timings(t, recs);
+    const double attributed = t.plan_ms + t.resolve_ms + t.target_ms + t.head_ms +
+                              t.shared_verify_ms + t.draft_ms + t.finish_ms +
+                              t.slot_verify_ms + t.slot_rollback_ms + t.slot_commit_ms;
+    CHECK(attributed == 19.0);
     CHECK(recs[0].timing_measured && recs[1].timing_measured);
-    CHECK(recs[0].t_step_ms == 10.0 && recs[1].t_step_ms == 10.0);
-    CHECK(recs[0].t_plan_ms == 1.0 && recs[1].t_target_ms == 2.0);
-    CHECK(recs[0].t_draft_ms == 1.0 && recs[1].t_finish_ms == 1.0);
-    CHECK(recs[0].t_verify_ms == 1.5 && recs[1].t_verify_ms == 0.5);
-    CHECK(recs[0].t_other_ms == 0.0 && recs[1].t_other_ms == 0.0);
+    CHECK(recs[0].t_step_ms == 20.0 && recs[1].t_step_ms == 20.0);
+    CHECK(recs[0].t_plan_ms == 1.0 && recs[1].t_plan_ms == 1.0);
+    CHECK(recs[0].t_resolve_ms == 2.0 && recs[1].t_resolve_ms == 2.0);
+    CHECK(recs[0].t_target_ms == 2.0 && recs[1].t_target_ms == 2.0);
+    CHECK(recs[0].t_head_ms == 1.0 && recs[1].t_head_ms == 1.0);
+    CHECK(recs[0].t_shared_verify_ms == 3.0 && recs[1].t_shared_verify_ms == 3.0);
+    CHECK(recs[0].t_draft_ms == 1.5 && recs[1].t_finish_ms == 1.5);
+    CHECK(recs[0].t_verify_ms == 2.5 && recs[1].t_verify_ms == 1.5);
+    CHECK(recs[0].t_rollback_ms == 1.0 && recs[1].t_rollback_ms == 0.0);
+    CHECK(recs[0].t_commit_ms == 1.25 && recs[1].t_commit_ms == 0.75);
+    CHECK(recs[0].t_other_ms == 1.0 && recs[1].t_other_ms == 1.0);
+    CHECK(recs[0].t_step_ms == attributed + recs[0].t_other_ms);
+    CHECK(recs[1].t_step_ms == attributed + recs[1].t_other_ms);
+    StepTiming over;
+    over.measured = true;
+    over.step_ms = 1.0;
+    over.resolve_ms = 2.0;
+    std::vector<StepLedger> over_recs(1);
+    finalize_timings(over, over_recs);
+    CHECK(over_recs[0].t_other_ms == 0.0 && over_recs[0].t_resolve_ms == 2.0);
     StepTiming un;
     std::vector<StepLedger> none(1);
     finalize_timings(un, none);
-    CHECK(!none[0].timing_measured && none[0].t_step_ms == 0.0);
+    CHECK(!none[0].timing_measured && none[0].t_step_ms == 0.0 &&
+          none[0].t_resolve_ms == 0.0 && none[0].t_shared_verify_ms == 0.0);
 }
 
 static void test_account_verify_classifier() {

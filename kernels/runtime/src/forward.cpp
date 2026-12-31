@@ -2385,8 +2385,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             if (plan.rows[i].token_id != plan.spec_drafts[i - 1]) return HM_ENGINE_E_PROTOCOL;
     }
     if (plan.spec_verify && e.suffix_limit) {
+        LedgerClock::time_point resolve_start{};
+        if (ledger_on) resolve_start = LedgerClock::now();
         auto st = resolve_drafts(e, plan);
         if (st != HM_ENGINE_OK) return st;
+        if (ledger_on) step_timing.resolve_ms = ledger_ms(resolve_start, LedgerClock::now());
         rows = uint32_t(plan.rows.size());
         if (!rows || rows > uint32_t(kMaxRows)) return HM_ENGINE_E_PROTOCOL;
     }
@@ -2556,7 +2559,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     const YocoPlan yoco(plan,runs.front().p0,first_seq.prefix_end,e.yoco_skip,first_seq.cuts);
     if (ledger_on) {
         ledger_plan_end = LedgerClock::now();
-        step_timing.plan_ms = ledger_ms(ledger_start, ledger_plan_end);
+        step_timing.plan_ms = ledger_ms(ledger_start, ledger_plan_end) - step_timing.resolve_ms;
+        if (step_timing.plan_ms < 0.0) step_timing.plan_ms = 0.0;
         ledger_target_start = ledger_plan_end;
     }
     st = target_layers(e,rows,runs,eng_prefetch,yoco);
@@ -2658,8 +2662,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     if (plan.spec_verify) {
         if (!multi && head.size != rows) return HM_ENGINE_E_PROTOCOL;
         ShardedVerifyResult sharded_results[HM_STEP_MAX_SLOTS]{};
+        LedgerClock::time_point shared_verify_start{};
+        if (ledger_on) shared_verify_start = LedgerClock::now();
         st = verify_sharded_unfiltered_batch(e, plan, runs, head, projection, sharded_results);
         if (st != HM_ENGINE_OK) return st;
+        if (ledger_on) step_timing.shared_verify_ms = ledger_ms(shared_verify_start, LedgerClock::now());
         for (const auto &run : runs) {
             auto &snap = snapshots[run.slot_index];
             auto *s = e.slot_seq[run.seqslot];
