@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Emit UTF-8 code point range tables used by the pre-tokenizer."""
+"""Emit UTF-8 code point range tables used by the DeepSeek pre-tokenizer."""
 import sys
 import unicodedata
 

@@ -10,6 +10,8 @@ pub mod http;
 pub mod keys;
 pub mod metrics;
 pub mod prefix;
+#[cfg(feature = "private-completion-receipt")]
+pub mod receipt;
 pub mod scheduler;
 pub mod session;
 pub mod speculation;

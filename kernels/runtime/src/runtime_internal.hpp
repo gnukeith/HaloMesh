@@ -7,15 +7,21 @@
 #include "halomesh_transport.h"
 #include "pipeline.hpp"
 #include "../../hip/packed.hpp"
+#include "nemo_gguf.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bitset>
 #include <atomic>
+#include <chrono>
+#include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
+#include <string.h>
 #include <memory>
+#include <type_traits>
 #include <mutex>
 #include <span>
 #include <string>
@@ -25,7 +31,7 @@
 
 namespace hmrt {
 
-/* Fixed model geometry shared by the reference Python
+/* Fixed DeepSeek-V4.1-Flash-1214 geometry shared by the reference Python
  * implementation and ops/shard_model.py. */
 constexpr int kHidden = 5120;
 constexpr int kVocab = 129280;
@@ -61,7 +67,26 @@ constexpr int kMtpLayers = 3;
 constexpr int kMtpExperts = 128;
 constexpr int kMtpTopK = 3;
 constexpr int kMtpBlock = 5;
-constexpr unsigned kParallelDraftRows = 6;
+constexpr unsigned kDflyRows = 6;
+constexpr int kDspine2Block = 8;
+constexpr unsigned kDspine2Rows = 8;
+constexpr uint32_t kDspine2AuxLayers = 4;
+constexpr uint32_t kDspine2AuxRank = 1024;
+constexpr uint32_t kDspine2CtxRank = 512;
+constexpr uint32_t kDspine2CoreK = 8192;
+constexpr uint32_t kDspine2TopM = 16;
+constexpr uint32_t kDspine2TransRank = 512;
+constexpr uint32_t kDspine2SpineDim = 512;
+constexpr uint32_t kDspine2SpineHeads = 8;
+constexpr uint32_t kDspine2TailInter = 5120;
+constexpr uint32_t kDspine2SparseTopK = 768;
+constexpr uint32_t kDspine2Pass1TopK = 1024;
+constexpr uint32_t kDspine2MaskToken = 128799;
+constexpr uint32_t kDspine2Slots = 16;
+constexpr uint32_t kDspine2ContextWidth = kWindow + kDspine2SparseTopK + kDspine2Block;
+constexpr float kDspine2BridgeEps = 1e-6f;
+constexpr uint32_t kMaxDraftBlock = 8;
+constexpr uint32_t kHmidxSections = 5;
 constexpr uint32_t kNoiseToken = 128799;
 constexpr uint32_t kImageToken = 129264;
 constexpr uint32_t kBosId = 0, kEosId = 1, kPadId = 2;
@@ -77,8 +102,8 @@ constexpr float kDraftBackoffEma = 1.25f;
 constexpr unsigned kDraftBackoffRejects = 3;
 constexpr uint16_t kDraftProbeSteps = 4;
 constexpr uint32_t kSpecCompMaxRows = kSpecBatchRows;
-constexpr uint32_t kAuxDraftSlots = 64;
-constexpr uint32_t kParallelDraftSlots = 16;
+constexpr uint32_t kDsparkSlots = 64;
+constexpr uint32_t kDflySlots = 16;
 constexpr uint32_t kSpecQMaxHeadRows = 43104;
 constexpr uint32_t kSpecQSlabRows = 64;
 constexpr size_t kSpecQLogitsBytes = size_t(kSpecQSlabRows) * kSpecQMaxHeadRows * sizeof(float);
@@ -213,7 +238,7 @@ constexpr uint32_t kPlanSlotWords = 27;
 constexpr uint32_t kMaxPlanWords = kPlanHeaderWords + kPlanSlotWords*HM_STEP_MAX_SLOTS + 7*kMaxRows;
 constexpr unsigned kHeadChunkRows = 256;
 constexpr size_t kIndexLogitsBytes = 128u << 20;
-static_assert(size_t(kAuxDraftSlots)*kMtpBlock*43104*4 <= kIndexLogitsBytes);
+static_assert(size_t(kDsparkSlots)*kMtpBlock*43104*4 <= kIndexLogitsBytes);
 constexpr size_t kIndexScratchBytes = 36u << 20;
 static_assert(kIndexScratchBytes <= kTmpBf16Bytes);
 // Pack the live page-table prefix of each row, not an 8192-entry table
@@ -247,7 +272,7 @@ inline float *spec_comp_save_gate(uint8_t *snap, uint32_t cidx) {
     return base + size_t(cidx) * kSpecCompMaxRows * kKVDim;
 }
 
-enum class DType : uint8_t { BF16 = 0, F32 = 1, F8 = 2, I8 = 3, E8M0 = 4, OTHER = 5 };
+enum class DType : uint8_t { BF16 = 0, F32 = 1, F8 = 2, I8 = 3, E8M0 = 4, I64 = 5, OTHER = 6 };
 
 struct TensorRef {
     const uint8_t *ptr = nullptr;
@@ -336,13 +361,40 @@ struct SampleParams {
 };
 
 struct Tok;
+struct NemoSeq;
+struct NemoModel;
+struct NemoScratch;
+
+// Zero full retained vector/string capacity without out-of-size UB.
+template<class T>
+inline void scrub_host_vec(std::vector<T> &v, bool preserve_size = true) {
+    static_assert(std::is_trivially_copyable_v<T> && std::is_default_constructible_v<T>);
+    const size_t saved = v.size();
+    const size_t cap = v.capacity();
+    if (cap > 0) {
+        v.resize(cap);
+        explicit_bzero(v.data(), cap * sizeof(T));
+        v.resize(preserve_size ? saved : 0);
+    }
+}
+inline void scrub_host_string(std::string &s) {
+    const size_t cap = s.capacity();
+    if (cap > 0) {
+        s.resize(cap, '\0');
+        explicit_bzero(s.data(), cap);
+        s.clear();
+    }
+}
 
 struct ImageStore {
     ImageStore() = default;
     ImageStore(const ImageStore &) = default;
     ImageStore(ImageStore &&) noexcept = default;
     ImageStore &operator=(ImageStore &&) noexcept = default;
-    ~ImageStore() { if (!bytes.empty()) explicit_bzero(bytes.data(), bytes.size()); }
+    ~ImageStore() {
+        scrub_host_vec(bytes, false);
+        scrub_host_string(media_type);
+    }
 
     uint64_t scope_hash = 0;
     std::vector<uint8_t> bytes;
@@ -378,6 +430,13 @@ struct TokenHistory {
     uint32_t end = 0, begin = 0;
     uint32_t at(uint32_t pos) const { return tokens[pos % capacity]; }
     void append(uint32_t token, bool index = true);
+    void scrub() {
+        scrub_host_vec(tokens, false);
+        scrub_host_vec(previous, false);
+        scrub_host_vec(latest, false);
+        end = begin = 0;
+        explicit_bzero(&key, sizeof(key));
+    }
 private:
     uint64_t key = 0;
     void grow(uint32_t slot, bool index);
@@ -391,11 +450,11 @@ struct Capture { uint32_t end, id; };
 constexpr uint32_t kNoPrefix = kPrefixSlots;
 constexpr size_t kPrefixDraftOffset = kSpecSnapWinBytes+kSpecSnapCompBytes;
 constexpr size_t kPrefixMtpBytes = size_t(kMtpStages)*kWindow*kKVDim*2;
-constexpr size_t kParallelDraftWindowBytes = size_t(3)*kWindow*kKVDim*sizeof(uint16_t);
-constexpr size_t kPrefixParallelDraftWindow = kPrefixDraftOffset + kHidden*2 + 3*kIndexTopK*4;
-constexpr size_t kPrefixParallelDraftBytes = kPrefixParallelDraftWindow - kPrefixDraftOffset + kParallelDraftWindowBytes;
-constexpr size_t prefix_bytes(bool parallel_draft) {
-    return kPrefixDraftOffset + (parallel_draft ? kPrefixParallelDraftBytes : kPrefixMtpBytes);
+constexpr size_t kDflyWindowBytes = size_t(3)*kWindow*kKVDim*sizeof(uint16_t);
+constexpr size_t kPrefixDflyWindow = kPrefixDraftOffset + kHidden*2 + 3*kIndexTopK*4;
+constexpr size_t kPrefixDflyBytes = kPrefixDflyWindow - kPrefixDraftOffset + kDflyWindowBytes;
+constexpr size_t prefix_bytes(bool dfly) {
+    return kPrefixDraftOffset + (dfly ? kPrefixDflyBytes : kPrefixMtpBytes);
 }
 using PrefixDigest = std::array<uint8_t, 32>;
 constexpr unsigned kVisionChunk = 2048;
@@ -422,9 +481,27 @@ struct VisionCache {
     // All readers, producers and purges serialize under step_mu.
     std::array<uint32_t,64> pins{};
     uint64_t epoch = 0;
+    uint64_t revoke_seq = 0;
+    std::array<uint64_t,64> revoke_scopes{};
     uint32_t capacity = 32;
     uint64_t clock = 0;
     uint16_t *data = nullptr;
+    void record_revoke(uint64_t scope) {
+        if (!scope) {
+            ++epoch;
+            return;
+        }
+        revoke_scopes[revoke_seq % revoke_scopes.size()] = scope;
+        ++revoke_seq;
+    }
+    bool revoked_since(uint64_t since, uint64_t scope) const {
+        if (revoke_seq == since) return false;
+        if (!scope || revoke_seq < since || revoke_seq - since > revoke_scopes.size())
+            return true;
+        for (uint64_t s = since; s < revoke_seq; ++s)
+            if (revoke_scopes[s % revoke_scopes.size()] == scope) return true;
+        return false;
+    }
     bool enabled(const ImageStore &img) const { return capacity && img.scope_hash; }
     Entry *lookup(uint64_t scope, const PrefixDigest &digest);
     Entry *victim(uint64_t scope);
@@ -496,10 +573,10 @@ struct SeqState {
     bool finished = false;
     uint32_t gen_index = 0;
     uint32_t gen_tokens = 0;
-    uint16_t *parallel_draft_prev_x_norm = nullptr;
-    int32_t *parallel_draft_prev_topk = nullptr;
-    uint32_t parallel_draft_prev_pos = 0;
-    bool parallel_draft_prev_valid = false;
+    uint16_t *dfly_prev_x_norm = nullptr;
+    int32_t *dfly_prev_topk = nullptr;
+    uint32_t dfly_prev_pos = 0;
+    bool dfly_prev_valid = false;
     float ema_accept = 3.f;
     bool suffix_hit = false;
     uint16_t reject_streak = 0;
@@ -536,7 +613,7 @@ struct SeqState {
         if (!adaptive || active <= 1) return kSpecMaxDrafts;
         if (suffix_hit) return active <= max_active ? kSpecMaxDrafts : 16u;
         if (active > max_active) return 0u;
-        unsigned limit = std::min(unsigned(kMtpBlock), multi_k);
+        unsigned limit = std::min(unsigned(kMaxDraftBlock), multi_k);
         if (!limit) return 0u;
         if (backed_off()) {
             // Probe with one draft every kDraftProbeSteps so a stream that
@@ -570,9 +647,16 @@ struct SeqState {
     bool pending_q_sharded = false;
     float pending_q_temp = 0.f;
     uint32_t pending_q_sharded_count = 0;
-    ShardedQDraft pending_q_sharded_rows[kMtpBlock]{};
+    ShardedQDraft pending_q_sharded_rows[kMaxDraftBlock]{};
+    struct SparseQRow {
+        uint32_t count = 0;
+        uint32_t ids[kDspine2Pass1TopK]{};
+        double probs[kDspine2Pass1TopK]{};
+    };
+    std::vector<SparseQRow> pending_q_sparse;
     uint32_t sharded_q_count() const { return pending_q_sharded ? pending_q_sharded_count : 0u; }
     std::string pending_utf8;
+    NemoSeq *nemo = nullptr;
 };
 
 struct DraftRequest {
@@ -608,13 +692,13 @@ template<unsigned N> struct DraftGroup {
     unsigned size = 0, rows = 0, width = 0;
 };
 using DraftBatch = DraftGroup<kSpecSlots>;
-using AuxDraftBatch = DraftGroup<kAuxDraftSlots>;
-static_assert(sizeof(AuxDraftBatch)+256 <= 4096);
+using DsparkBatch = DraftGroup<kDsparkSlots>;
+static_assert(sizeof(DsparkBatch)+256 <= 4096);
 
 // Depths 0 and 1 are always live. One byte per remaining depth
 // identifies the prefix of the sorted batch that needs correction.
 struct CorrectionRows {
-    static_assert(kParallelDraftRows == 6 && kParallelDraftSlots < 256);
+    static_assert(kDflyRows == 6 && kDflySlots < 256);
     uint32_t live = UINT32_MAX;
 #if defined(__HIP__)
     __attribute__((host, device))
@@ -626,16 +710,16 @@ struct CorrectionRows {
 
 // Sort by decreasing depth once. The live sequences at every correction
 // depth form a prefix. Backbone rows remain six contiguous rows per slot.
-struct ParallelDraftBatch {
+struct DflyBatch {
     struct Slot {
         unsigned count, anchor, slot, pos;
         const uint16_t *previous;
         const int32_t *picks;
-    } slots[kParallelDraftSlots]{};
+    } slots[kDflySlots]{};
     unsigned size = 0, noise_rows = 0;
-    unsigned rows() const { return size*kParallelDraftRows; }
+    unsigned rows() const { return size*kDflyRows; }
     bool add(const DraftBatch::Slot &s, const uint16_t *previous, const int32_t *picks) {
-        if (size == kParallelDraftSlots || !s.count || s.count >= kParallelDraftRows) return false;
+        if (size == kDflySlots || !s.count || s.count >= kDflyRows) return false;
         unsigned i = size++;
         while (i && slots[i-1].count < s.count) {
             slots[i] = slots[i-1];
@@ -651,24 +735,42 @@ struct ParallelDraftBatch {
         return n;
     }
     CorrectionRows correction_rows() const {
-        if (size && slots[size-1].count == kParallelDraftRows-1) return {};
+        if (size && slots[size-1].count == kDflyRows-1) return {};
         CorrectionRows out{0};
-        for (unsigned j = 2; j < kParallelDraftRows; ++j)
+        for (unsigned j = 2; j < kDflyRows; ++j)
             out.live |= live(j) << (8*(j-2));
         return out;
     }
     unsigned noise_row(unsigned index) const {
-        for (unsigned j = 1; j < kParallelDraftRows; ++j) {
+        for (unsigned j = 1; j < kDflyRows; ++j) {
             auto n = live(j);
-            if (index < n) return index*kParallelDraftRows+j;
+            if (index < n) return index*kDflyRows+j;
             index -= n;
         }
         return UINT32_MAX;
     }
 };
-static_assert(sizeof(ParallelDraftBatch)+256 <= 4096);
-constexpr size_t parallel_draft_partial_bytes(unsigned sequences, unsigned width) {
-    return size_t(sequences)*kParallelDraftRows*width*32*4*sizeof(float);
+static_assert(sizeof(DflyBatch)+256 <= 4096);
+struct Dspine2Batch {
+    struct Slot {
+        unsigned count, anchor, slot, pos;
+        const uint16_t *previous;
+        const int32_t *picks;
+    } slots[kDspine2Slots]{};
+    unsigned size = 0;
+    unsigned rows() const { return size * kDspine2Rows; }
+    bool add(const DraftBatch::Slot &s, const uint16_t *previous, const int32_t *picks) {
+        if (size == kDspine2Slots || !s.count || s.count > kDspine2Block) return false;
+        slots[size++] = {s.count, s.anchor, s.slot, s.pos, previous, picks};
+        return true;
+    }
+};
+static_assert(sizeof(Dspine2Batch)+256 <= 4096);
+struct Dspine2PrevToks {
+    uint32_t tok[kDspine2Slots]{};
+};
+constexpr size_t dfly_partial_bytes(unsigned sequences, unsigned width) {
+    return size_t(sequences)*kDflyRows*width*32*4*sizeof(float);
 }
 struct RowPlan {
     uint32_t seq_id = 0;
@@ -759,10 +861,17 @@ inline HeadChunk head_chunk(unsigned row, unsigned total, unsigned width) {
 struct Engine;
 struct SnapshotFiles;
 struct SnapshotStore;
-void purge_prefixes(Engine &e, uint64_t scope);
+enum class ScopeOp : uint8_t { Purge = 0, Revoke = 1 };
+hm_engine_status_t purge_prefixes(Engine &e, uint64_t scope, ScopeOp op = ScopeOp::Purge,
+                                  bool lane_b_synced = true, unsigned live_img_rows = 0,
+                                  bool snapshot_drained = true,
+                                  bool *out_stream_synced = nullptr);
+void scrub_host_staging(Engine &e, bool dma_safe);
 hm_engine_status_t snapshot_start(Engine &, const hm_runtime_fabric_config_t &);
-void snapshot_publish(Engine &);
-void snapshot_retire(Engine &, unsigned id);
+hm_engine_status_t snapshot_publish(Engine &);
+bool snapshot_retire(Engine &, unsigned id);
+hm_engine_status_t snapshot_purge_drain(Engine &e, uint64_t scope);
+bool snapshot_shutdown(Engine &e, bool skip_wait = false);
 
 struct Fabric {
     hm_rdma_engine_t *rdma = nullptr;
@@ -773,6 +882,7 @@ struct Fabric {
 
 struct ModelWeights {
     bool loaded = false;
+    std::unique_ptr<NemoModel> nemo;
     bool vision_full = false;
     uint64_t vision_full_bytes = 0;
     /* device-accessible base of shards (host registered mapped arena) */
@@ -843,19 +953,52 @@ struct ModelWeights {
         TensorRef engram_wkv, engram_wkv_scale, engram_q, engram_k;
     };
     std::vector<LayerW> layers;
-    struct ParallelDraftW {
+    struct DflyW {
         TensorRef enorm, hnorm, gate, eh_proj, final_norm;
         LayerW layers[3], correction;
         TensorRef hidden_norm, embed_norm, gate_proj, up_proj, down_proj;
         TensorRef block_gate, block_sink, rel_bias, gate_bias;
     };
-    std::unique_ptr<ParallelDraftW> parallel_draft;
+    struct Dspine2W {
+        TensorRef aux_norms[kDspine2AuxLayers], aux_l40_norm;
+        TensorRef aux_down, aux_gate, aux_gate_bias, aux_up;
+        LayerW layers[3];
+        TensorRef swa_in_norm[3], swa_wkv[3], swa_kv_norm[3], swa_gate[3];
+        TensorRef enorm, hnorm, gate, eh_proj;
+        TensorRef slot_embed;
+        TensorRef ctx_enorm, ctx_hnorm, ctx_down, ctx_up[kDspine2Block - 1];
+        TensorRef final_norm;
+        TensorRef core_ids;
+        TensorRef raw_inv_temp, read_res_scales, write_scales, tail_scales, rec_gate_biases;
+        TensorRef emb_norms[2], read_norms[2], state_norms[2];
+        TensorRef read_down[2], read_gate[2], read_up[2], write_projs[2];
+        TensorRef spine_pfx_q, spine_pfx_k, spine_pfx_v;
+        TensorRef tail_h_norm, tail_embed_norm;
+        TensorRef tail_gate_proj, tail_up_proj, tail_down_proj;
+        /* Load-time precomputed lossless fast-path tables (allocated on device/host). */
+        uint16_t *tail_gu_e_cache = nullptr;  /* [kVocab, 2 * tail_gate_proj.rows] bf16 */
+        uint16_t *tail_gu_h = nullptr;        /* [2 * tail_gate_proj.rows, kHidden] bf16 */
+        uint16_t *core_head_bal = nullptr;    /* [core_local_rows, kHidden] bf16 */
+        uint32_t core_local_rows = 0;
+        uint32_t core_local_off = 0;
+        uint16_t *core_embed_rep = nullptr;   /* [kDspine2CoreK, kHidden] bf16 */
+        std::array<uint16_t, kVocab> core_tok_to_idx{}; /* [kVocab] -> Core index (0xffff if absent) */
+        uint16_t mask_core_idx = 0xffffu;     /* Core index of kDspine2MaskToken if present */
+        float *fp32_controls_dev = nullptr;   /* resolved rec_gate sigmoid [kDspine2SpineDim] */
+        float ctrl_read_res[2] = {0.25f, 0.25f};
+        float ctrl_beta[2] = {2.0f, 2.0f};
+        float ctrl_write_scale[2] = {0.1f, 0.1f};
+        float ctrl_tail_scale1 = 0.1f;
+    };
+    std::unique_ptr<DflyW> dfly;
+    std::unique_ptr<Dspine2W> dspine2;
+    bool has_ext_draft() const { return bool(dfly) || bool(dspine2); }
     struct Arena {
         uint8_t *host = nullptr, *dev = nullptr;
         size_t bytes = 0;
         bool host_malloc = false, registered = false;
         void release();
-    } parallel_draft_arena, parallel_draft_side, vision_arena;
+    } dfly_arena, dfly_side, vision_arena;
     TensorRef embed, head, norm, markov_embed, markov_head, mtp_main_proj, mtp_main_proj_scale,
         mtp_main_norm, mtp_norm, confidence_proj;
     uint32_t head_rows = 0, head_off = 0;
@@ -895,16 +1038,116 @@ struct EngramPrefetch {
                              std::span<uint8_t> test_landing = {});
     Job &next();
     void post(uint32_t rows);
+    void request_cancel() {
+        __atomic_store_n(&cancel, 1u, __ATOMIC_RELEASE);
+        for (auto &job : jobs) {
+            for (auto &r : job.ready) {
+                r.fetch_or(INT_MIN, std::memory_order_acq_rel);
+                r.notify_all();
+            }
+        }
+    }
+    bool stop_bounded(std::chrono::steady_clock::time_point deadline, bool dma_safe = true) {
+        request_cancel();
+        if (!worker.joinable()) {
+            scrub_job_ids(0, false);
+            scrub_job_ids(1, false);
+            if (dma_safe) stop();
+            return true;
+        }
+        stop_requested.store(true, std::memory_order_seq_cst);
+        uint32_t idle = 0;
+        if (request.compare_exchange_strong(idle, UINT32_MAX, std::memory_order_seq_cst))
+            request.notify_all();
+        bool done = false;
+        {
+            std::unique_lock<std::mutex> lk(exit_mu);
+            done = exit_cv.wait_until(lk, deadline, [&] {
+                return exited.load(std::memory_order_acquire);
+            });
+        }
+        if (!done) {
+            const uint32_t cur = current.load(std::memory_order_acquire);
+            scrub_job_ids(cur ^ 1u, false);
+            if (dma_safe) scrub_landing_on_exit.store(true, std::memory_order_release);
+            const uint8_t prev = cleanup_state.exchange(kWorkerScrubs, std::memory_order_acq_rel);
+            if (prev == kWorkerExited) {
+                worker.join();
+                request.store(0, std::memory_order_release);
+                scrub_job_ids(current.load(std::memory_order_acquire), false);
+                if (dma_safe) stop();
+                return true;
+            }
+            return false;
+        }
+        worker.join();
+        request.store(0, std::memory_order_release);
+        scrub_job_ids(0, false);
+        scrub_job_ids(1, false);
+        if (dma_safe) stop();
+        return true;
+    }
     void stop();
+    bool has_dma_buffers() const {
+        if (landing) return true;
+        for (const auto &job : jobs)
+            for (const auto &payload : job.payloads)
+                if (!payload.empty()) return true;
+        return false;
+    }
+    bool scrub(bool dma_safe = true) {
+        if (worker.joinable()) {
+            if (auto rows = request.load(std::memory_order_acquire))
+                request.wait(rows);
+        } else if (request.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+        const uintptr_t lbase = reinterpret_cast<uintptr_t>(landing);
+        if (dma_safe && landing) explicit_bzero(landing, kEngramLandingBytes);
+        for (auto &job : jobs) {
+            for (auto &ids : job.ids) scrub_host_vec(ids, true);
+            if (!dma_safe) continue;
+            for (auto &payload : job.payloads) {
+                if (payload.empty()) continue;
+                const uintptr_t pbase = reinterpret_cast<uintptr_t>(payload.data());
+                const bool inside = landing && pbase >= lbase && pbase < lbase + kEngramLandingBytes;
+                if (!inside) explicit_bzero(payload.data(), payload.size());
+            }
+        }
+        return true;
+    }
     ~EngramPrefetch() { stop(); }
 private:
+    enum CleanupState : uint8_t { kMainOwns = 0, kWorkerExited = 1, kWorkerScrubs = 2 };
+    void scrub_job_ids(unsigned slot, bool preserve_size = false) {
+        for (auto &ids : jobs[slot & 1u].ids) scrub_host_vec(ids, preserve_size);
+    }
+    void scrub_payloads_in_place() {
+        const uintptr_t lbase = reinterpret_cast<uintptr_t>(landing);
+        if (landing) explicit_bzero(landing, kEngramLandingBytes);
+        for (auto &job : jobs) {
+            for (auto &payload : job.payloads) {
+                if (payload.empty()) continue;
+                const uintptr_t pbase = reinterpret_cast<uintptr_t>(payload.data());
+                const bool inside = lbase && pbase >= lbase && pbase < lbase + kEngramLandingBytes;
+                if (!inside) explicit_bzero(payload.data(), payload.size());
+            }
+        }
+    }
+
     std::thread worker;
     uint8_t *landing = nullptr;
     uint32_t cancel = 0;
     Job jobs[2];
-    uint32_t current = 0;
+    std::atomic<uint32_t> current{0};
     // One producer (the serialized step), one reader. Zero means idle.
     std::atomic<uint32_t> request{0};
+    std::atomic<bool> stop_requested{false};
+    std::atomic<bool> exited{false};
+    std::atomic<uint8_t> cleanup_state{kMainOwns};
+    std::atomic<bool> scrub_landing_on_exit{false};
+    std::mutex exit_mu;
+    std::condition_variable exit_cv;
 };
 
 inline constexpr unsigned kDecodeRows[] = {1,6,8,12,16};
@@ -974,7 +1217,8 @@ struct CpProgram {
     hm_engine_status_t replay(Engine &e, unsigned shape, EngramPrefetch::Job &job);
     hm_engine_status_t progress(Engine &e);
 };
-bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort = nullptr);
+bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort = nullptr,
+                const std::atomic<bool> *abort2 = nullptr);
 
 struct AttentionBatch;
 struct Engine {
@@ -993,6 +1237,10 @@ struct Engine {
     uint64_t engram_hot_bytes = 0;
     Fabric fabric;
     void *consumed = nullptr, *produced = nullptr;
+    void *slot_consumed[HM_RDMA_MAX_SLOTS]{};
+    uint64_t slot_consume_gen[HM_RDMA_MAX_SLOTS]{};
+    uint64_t consume_gen = 0, retired_consume_gen = 0;
+    uint32_t last_acquired_slot = UINT32_MAX;
     bool consuming = false;
     struct PrefillWorker {
         enum State { Idle, Acquire, Posted, Async, Graph, Complete, Stop };
@@ -1002,6 +1250,8 @@ struct Engine {
         PipeJob job{};
         uint16_t *dest = nullptr;
         hm_engine_status_t status = HM_ENGINE_OK;
+        std::atomic<bool> stop_requested{false};
+        std::atomic<bool> exited{false};
     } worker;
     std::unique_ptr<Engine> lane_b;
     ComputeLane compute_lane;
@@ -1018,6 +1268,8 @@ struct Engine {
     bool fabric_ready = false;
     std::atomic<bool> fabric_fatal{false};
     bool load_done = false;
+    uint64_t memory_budget_bytes = 0; /* configured usable budget; 0 = unset */
+    uint64_t rdma_host_bytes = 0;     /* explicit RDMA tx/rx/control request */
     std::mutex step_mu;
     std::mutex fabric_mu;
     std::atomic<bool> hb_stop{false};
@@ -1029,8 +1281,8 @@ struct Engine {
 
     /* KV paged pool */
     uint8_t *kv_pages = nullptr;
-    uint16_t *parallel_draft_global_kv = nullptr;
-    uint32_t parallel_draft_kv_page_cap = 2048;
+    uint16_t *dfly_global_kv = nullptr;
+    uint32_t dfly_kv_page_cap = 2048;
     uint32_t kv_page_slot_count = 0;
     std::vector<uint32_t> kv_free_pages, kv_page_refcount;
     std::array<PrefixCheckpoint, kPrefixSlots> prefixes;
@@ -1046,7 +1298,7 @@ struct Engine {
     unsigned baseline_next = 0;
     uint32_t divergence(uint64_t scope, std::span<const uint32_t> tokens);
     uint8_t *prefix_storage = nullptr;
-    uint8_t *prefix_data(uint32_t id) { return prefix_storage + id*prefix_bytes(bool(weights().parallel_draft)); }
+    uint8_t *prefix_data(uint32_t id) { return prefix_storage + id*prefix_bytes(weights().has_ext_draft()); }
 
     /* sequence slots */
     std::unordered_map<uint32_t, SeqState *> seqs;
@@ -1087,6 +1339,10 @@ struct Engine {
     std::vector<float> p_raw_batch_buf;
     std::vector<float> gather_stage_buf;
     std::vector<double> p_probs_buf, residual_buf;
+    /* Pre-allocated host scratch for zero-alloc DSpine2 Top-K & tail exchanges. */
+    std::vector<uint8_t> dspine2_pkt_local, dspine2_pkt_all;
+    std::vector<uint32_t> dspine2_rank_ids, dspine2_merged_ids, dspine2_step_ids;
+    std::vector<float> dspine2_rank_vals, dspine2_merged_vals, dspine2_step_scores;
     uint16_t *h_bf16_b = nullptr;
     uint16_t *kv_full = nullptr;
     uint16_t *qr_full = nullptr;
@@ -1134,7 +1390,7 @@ struct Engine {
     uint16_t *img_embed = nullptr; /* broadcast aligner output [1024*5120] */
     uint8_t *packed_qkv = nullptr; /* window packed [kMaxRows*528] */
     uint8_t *window_tmp = nullptr; /* packed temp window [ (kMaxRows+128)*528 ] */
-    uint16_t *attn_kv = nullptr;   /* target KV union or AuxDraft window + drafts per slot */
+    uint16_t *attn_kv = nullptr;   /* target KV union or DSpark window + drafts per slot */
     uint32_t kv_unpack_reuse = 1;
     UnpackedRows unpacked, serial_second;
     int32_t *attn_idx = nullptr;   /* [kAttnBatchWidth] */
@@ -1154,9 +1410,17 @@ struct Engine {
     uint8_t *spec_snap = nullptr;
     float *spec_q_logits = nullptr; /* [kSpecQSlabRows][kSpecQMaxHeadRows] FP32 local shard q */
     uint64_t spec_q_slab_mask = 0;
-    int32_t *parallel_draft_topk_save = nullptr, *parallel_draft_picks = nullptr;
-    uint16_t *parallel_draft_hidden = nullptr;
-    uint16_t *parallel_draft_window = nullptr, *parallel_draft_staged = nullptr;
+    int32_t *dfly_topk_save = nullptr, *dfly_picks = nullptr;
+    uint16_t *dfly_hidden = nullptr;
+    uint16_t *dfly_window = nullptr, *dfly_staged = nullptr;
+    /* DSpine2 per-step scratch buffers (allocated only when w.dspine2 is loaded). */
+    float *dspine2_u_state = nullptr;      /* [kDspine2Slots * kDspine2Block * kDspine2SpineDim] */
+    uint32_t *dspine2_cand_ids = nullptr;  /* [kDspine2Slots * kDspine2Block * kDspine2Pass1TopK] */
+    float *dspine2_cand_vals = nullptr;    /* [kDspine2Slots * kDspine2Block * kDspine2Pass1TopK] */
+    uint16_t *dspine2_tail_gh = nullptr;   /* [kDspine2Slots * (kDspine2Block - 1) * local_inter] */
+    uint16_t *dspine2_tail_uh = nullptr;   /* [kDspine2Slots * (kDspine2Block - 1) * local_inter] */
+    float *dspine2_tail_rms = nullptr;     /* [kDspine2Slots * (kDspine2Block - 1)] */
+    uint16_t *dspine2_swa_tmp = nullptr;   /* [3 * kWindow * kKVDim] for Hybrid SWA projection */
     PrefixDigest manifest{}, index_digest{}, draft_digest{};
     VisionCache vision_cache;
     VisionStage vision_stage;
@@ -1185,7 +1449,9 @@ struct Engine {
     uint32_t seq_slot_count = 0;
     uint64_t kv_generation = 0;
     uint32_t suffix_limit = 128, suffix_min = 4;
-    uint32_t aux_draft_k = kMtpBlock;
+    uint32_t dspark_k = kMtpBlock;
+    uint32_t dspine2_k = kDspine2Block;
+    float dspine2_min_cum_prob = 0.30f;
     uint32_t spec_max_active = 3, spec_multi_k = 2;
     uint32_t shortlist = 4096, grouped_min = 65;
     uint32_t pingpong_min = 256;
@@ -1223,9 +1489,9 @@ struct IndexFile {
     uint32_t rank = 0;
     uint32_t digest_alg = HM_HMIDX_DIGEST_SHA256;
     std::vector<IndexTensor> tensors;
-    uint64_t section_sizes[4] = {0, 0, 0, 0};
-    uint8_t section_sha[4][32] = {};
-    bool section_has_sha[4] = {false, false, false, false};
+    uint64_t section_sizes[kHmidxSections] = {0, 0, 0, 0, 0};
+    uint8_t section_sha[kHmidxSections][32] = {};
+    bool section_has_sha[kHmidxSections] = {false, false, false, false, false};
 };
 hm_engine_status_t parse_index_file(const char *path, uint32_t rank, IndexFile *out);
 hm_engine_status_t build_model_table(Engine &e);
@@ -1233,18 +1499,22 @@ using EngramSizes = std::array<uint64_t,2>;
 bool resolve_engram_files(ModelWeights &w, const EngramSizes &bytes);
 bool bind_engram_layout(ModelWeights &w, const IndexFile &idx, unsigned rank);
 bool routed_u2(const IndexTensor &t);
-size_t tensor_side_bytes(const IndexTensor &t);
+using LayerU2Table = std::array<std::array<bool, kLayers>, kHmidxSections>;
+LayerU2Table compute_layer_u2_ok(std::span<const IndexTensor> tensors);
+bool layer_allows_u2(const LayerU2Table &ok, const IndexTensor &t);
+size_t tensor_side_bytes(const IndexTensor &t, bool allow_u2 = true);
 struct TensorSide {
     uint8_t *host;
     const uint8_t *device;
     size_t remaining;
     bool bind(const IndexTensor &t, const uint8_t *src, const uint8_t *dev,
-              std::vector<uint8_t> &raw, TensorRef &tr);
+              std::vector<uint8_t> &raw, TensorRef &tr, bool allow_u2 = true);
 };
 bool scales2_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t logical,
                   hm_scales2 &view);
 bool zip3_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t logical, hm_zip3 &view);
-bool bind_parallel_draft(ModelWeights &w, uint32_t rank);
+bool bind_dfly(ModelWeights &w, uint32_t rank);
+bool bind_dspine2(ModelWeights &w, uint32_t rank);
 uint8_t storage_unpack(uint32_t storage, const uint8_t *src, uint64_t stored, uint64_t logical,
                        std::vector<uint8_t> &out);
 void blake3_digest(const uint8_t *data, size_t n, uint8_t out[32]);
@@ -1272,7 +1542,7 @@ int spec_q_alloc_row(Engine &e);
 enum class SpecVerifyMode { Greedy, OneHot, Lossless, Missing };
 SpecVerifyMode spec_verify_mode(const SampleParams &sp, bool pending_deterministic,
                                 size_t q_probs_size, uint32_t rows,
-                                uint32_t q_sharded_count = 0);
+                                uint32_t q_sharded_count = 0, uint32_t q_sparse_count = 0);
 // A one-hot proposal d needs just one draw y from the target. It accepts
 // with probability p(d). Conditioned on rejection, y has law p with d removed.
 template<class Sample>
@@ -1329,7 +1599,8 @@ bool sync_producer(Engine &e, unsigned count);
 void start_prefill_worker(Engine &e);
 void stop_prefill_worker(Engine &e);
 hm_engine_status_t drain_reduction(Engine &e);
-hm_engine_status_t record_consumed(Engine &e);
+hm_engine_status_t record_consumed(Engine &e, uint32_t slot = UINT32_MAX);
+hm_engine_status_t retire_all_consumed(Engine &e);
 static_assert(kWindow == HM_PAGE_TOKENS);
 // The first rejected write to each ring position displaced its last accepted
 // value. Later wraps are irrelevant. Rows are addressed in step order.
@@ -1598,9 +1869,25 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
                                       uint32_t base, const uint16_t **direct,
                                       OutputReduction *reserved, ProjectionSlice slice = {}, bool second = false);
 
+bool runtime_rdma_config(hm_rdma_config_t &rc, uint32_t node_id);
+
+// Explicit host allocation request inside hm_rdma_engine_create_with_alloc:
+// tx/out/two rx pools, control ring, and two links' five 4 KiB buffers.
+inline uint64_t rdma_host_allocation_bytes(const hm_rdma_config_t &cfg) {
+    const uint64_t payload = uint64_t(cfg.max_payload_bytes);
+    const uint64_t stride = (payload + 4095u) & ~uint64_t(4095u);
+    const uint64_t pool = stride * uint64_t(cfg.slots);
+    return 4u * pool + uint64_t(HM_RDMA_CONTROL_STEPS) * HM_RDMA_CONTROL_BYTES +
+           uint64_t(HM_RDMA_LINKS) * 5u * 4096u;
+}
 hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_config_t &cfg);
-void engine_release_fabric(Engine &e);
+bool engine_release_fabric(Engine &e);
 hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_load_shards_out_t *out);
+inline bool has_legacy_shard_fields(const hm_load_shards_req_t &req) {
+    return req.text_path || req.mtp_path || req.vision_path ||
+           req.expected_bytes[0] || req.expected_bytes[1] || req.expected_bytes[2] ||
+           req.text_role || req.mtp_role || req.vision_role;
+}
 void release_vision_shard(ModelWeights &w);
 bool replicated_decode(const ModelWeights &w);
 struct WorkspaceBytes {
@@ -1611,7 +1898,7 @@ struct WorkspaceBytes {
 };
 WorkspaceBytes workspace_layout(Engine &e);
 hm_engine_status_t workspace_init(Engine &e);
-void workspace_free(Engine &e);
+bool workspace_free(Engine &e);
 bool valid_spec_batch(const StepPlan &plan);
 hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, StepPlan &plan);
 hm_engine_status_t step_plan_broadcast(Engine &e, StepPlan &plan, bool is_rank0);
@@ -1628,12 +1915,14 @@ hm_engine_status_t linear_bf16_to_bf16(Engine &e, const uint16_t *x, const Tenso
                                        unsigned original = 0);
 hm_engine_status_t linear_bf16_to_f32(Engine &e, const uint16_t *x, const TensorRef &w,
                                       uint32_t rows, float *out, unsigned original = 0);
+hm_engine_status_t linear_bf16_to_f32_cached(Engine &e, const uint16_t *x, const TensorRef &w,
+                                             uint32_t rows, float *out);
 hm_engine_status_t apply_wo_a(Engine &e, const ModelWeights::LayerW &L, uint32_t rows,
                               const uint16_t *x_bf16, uint16_t *y_bf16, bool preserve_rows = false,
                               ProjectionSlice slice = {});
 constexpr uint32_t kPickBytes = sizeof(float)+sizeof(uint16_t);
 constexpr uint32_t kInlinePicks = HM_RDMA_INLINE_MAX_BYTES/kPickBytes;
-static_assert(kInlinePicks >= kParallelDraftSlots && (kVocab/32+2)/3*32 <= UINT16_MAX);
+static_assert(kInlinePicks >= kDflySlots && (kVocab/32+2)/3*32 <= UINT16_MAX);
 hm_engine_status_t agree_token(Engine &e, uint32_t token);
 hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint32_t *tokens,
                                      uint32_t count, uint32_t *chosen);
@@ -1664,6 +1953,8 @@ hm_engine_status_t exchange_residual_sums(Engine &e, const float *local_sums, ui
                                           float (*out_sums)[3]);
 hm_engine_status_t readback_pick(Engine &e, uint32_t *chosen);
 hm_engine_status_t save_predecessor(Engine &e, SeqState &seq, uint32_t first, uint32_t count);
+hm_engine_status_t dspine2_init_caches(Engine &e);
+hm_engine_status_t dspine2_save_predecessor(Engine &e, SeqState &seq, uint32_t first, uint32_t count);
 hm_engine_status_t greedy_verify_picks(Engine &e, const StepPlan &plan, uint32_t remaining,
                                        uint32_t eos);
 hm_engine_status_t mtp_seed(Engine &e, uint32_t rows, std::span<const int> row_seqslot,
@@ -1674,38 +1965,59 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
                                unsigned active, DraftBatch &batch, uint64_t defer_step = 0);
 using DraftRunner = hm_engine_status_t(Engine &, const DraftBatch &, uint64_t);
 DraftRunner run_drafts;
-AuxDraftBatch aux_draft_backbone(const Engine &e, const AuxDraftBatch &head, unsigned *indices);
+DsparkBatch dspark_backbone(const Engine &e, const DsparkBatch &head, unsigned *indices);
 hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run = run_drafts);
-hm_engine_status_t parallel_draft_draft_batch(Engine &e, const ParallelDraftBatch &batch, bool greedy, uint64_t step);
+hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool greedy, uint64_t step);
+hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, bool greedy, uint64_t step);
+hm_engine_status_t dspine2_select_token(Engine &e, SeqState &seq, const uint32_t *cand_ids,
+                                        const float *cand_scores, uint32_t k_cand, bool greedy,
+                                        uint64_t step_id, uint32_t depth,
+                                        SeqState::SparseQRow *out_sparse, uint32_t *out_tok,
+                                        double *out_prob = nullptr);
+hm_engine_status_t dspine2_pass1_prefix_lengths(Engine &e, const Dspine2Batch &batch,
+                                                const uint32_t *merged_ids,
+                                                const float *merged_vals, uint32_t k_cand,
+                                                double min_cum_prob, uint8_t *out_k);
+void dspine2_update_greedy_active(uint32_t bs, const Dspine2Batch &batch, uint32_t j,
+                                  const double *step_probs, double min_cum_prob, double *cum_prob,
+                                  uint32_t &active_mask);
+hm_engine_status_t dspine2_agree_error_and_payload(Engine &e, hm_engine_status_t local_st,
+                                                   const void *local_payload,
+                                                   uint32_t payload_bytes, void *owner_payload,
+                                                   uint32_t owner_rank = 0u);
+void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32_t rows,
+                        uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals,
+                        bool ordered = true);
 hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
                                  unsigned active, uint64_t step);
 uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, uint32_t minimum);
 hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb_t cb, void *ctx);
 hm_engine_status_t run_worker(Engine &e);
-void seq_reset(Engine &e, SeqState &s);
-SeqState *seq_lookup(Engine &e, uint32_t seq_id, bool create);
+hm_engine_status_t seq_reset(Engine &e, SeqState &s);
+SeqState *seq_lookup(Engine &e, uint32_t seq_id, bool create,
+                     hm_engine_status_t *out_status = nullptr);
 
 /* Device glue kernel wrappers (runtime_ops.hip). All buffers are device pointers. */
 namespace ops {
 void set_ctx(void *stream, uint32_t *device_error);
-void parallel_draft_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t rows,
+void dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t rows,
                CorrectionRows limits = {});
-void parallel_draft_prepare(Engine &e, const ParallelDraftBatch &batch);
-void parallel_draft_anchors(Engine &e, const ParallelDraftBatch &batch);
-void parallel_draft_fuse(Engine &e, const ParallelDraftBatch &batch, const uint16_t *projection);
-void parallel_draft_combine(Engine &e, const uint16_t *result, unsigned live, unsigned slot);
+void dfly_prepare(Engine &e, const DflyBatch &batch);
+void dfly_anchors(Engine &e, const DflyBatch &batch);
+void dfly_fuse(Engine &e, const DflyBatch &batch, const uint16_t *projection);
+void dfly_combine(Engine &e, const uint16_t *result, unsigned live, unsigned slot);
 hm_engine_status_t dense_rows(const TensorRef &w, const uint16_t *x, unsigned rows, void *out,
                               hm_dtype_t dtype, const unsigned *ids = nullptr, unsigned count = 0);
 template<class T>
 #if defined(__HIP__)
 __attribute__((host, device))
 #endif
-inline T *parallel_draft_global_row(T *pool, uint32_t cap, uint32_t page, uint32_t pos) {
+inline T *dfly_global_row(T *pool, uint32_t cap, uint32_t page, uint32_t pos) {
     return page < cap ? pool + (size_t(page)*kWindow + pos%kWindow)*kKVDim : nullptr;
 }
-void parallel_draft_global_kv_store(Engine &e, uint32_t slot, uint32_t rows, bool decode = false);
-void parallel_draft_context(Engine &e, const SeqState &s, uint32_t stage, uint32_t pos);
-void parallel_draft_context(Engine &e, const ParallelDraftBatch &batch, unsigned stage);
+void dfly_global_kv_store(Engine &e, uint32_t slot, uint32_t rows, bool decode = false);
+void dfly_context(Engine &e, const SeqState &s, uint32_t stage, uint32_t pos);
+void dfly_context(Engine &e, const DflyBatch &batch, unsigned stage);
 // HMZ3 escape prefixes are indexed in the original, unsliced matrix.
 #if defined(__HIP__)
 __attribute__((host, device))
@@ -1719,13 +2031,71 @@ inline hm::ZipStrip correction_weights(const uint16_t *raw, hm_zip3 packed, unsi
     return v;
 }
 // A negative slot starts the live hidden projections. A nonnegative slot completes one embedding.
-hm_engine_status_t parallel_draft_project(Engine &e, const uint16_t *input, int slot,
+hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot,
                                 unsigned live = 1, unsigned sequences = 1,
                                 CorrectionRows limits = {});
-void parallel_draft_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos, unsigned sequences = 1);
-void parallel_draft_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gate,
+void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos, unsigned sequences = 1);
+void dfly_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gate,
                      unsigned live = 1, unsigned sequences = 1);
-void parallel_draft_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids, unsigned rows = 5);
+void dfly_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids, unsigned rows = 5);
+/* DSpine2 device kernels (runtime_ops.hip). */
+void dspine2_union_l32_l36(const int32_t *l36, const int32_t *l32, int32_t *out, uint32_t count = 1);
+void dspine2_aux_norm_cat(const uint16_t *aux, const uint16_t *w0, const uint16_t *w1,
+                          const uint16_t *w2, const uint16_t *w3, uint16_t *out, uint32_t rows);
+void dspine2_silu_sigmoid_mul(const uint16_t *a_in, const uint16_t *g_in, const uint16_t *g_bias,
+                              uint16_t *out, uint32_t rows, uint32_t cols);
+void dspine2_swa_residual_scatter(uint16_t *ring, const uint8_t *target_win_ring,
+                                  const uint16_t *swa_kv, const uint16_t *swa_kv_norm,
+                                  const uint16_t *swa_gate, const uint32_t *positions, uint32_t rows);
+void dspine2_prepare(Engine &e, const Dspine2Batch &batch);
+void dspine2_embed_from_core(const uint16_t *core_embed_rep, Dspine2PrevToks anchor_core_idx,
+                             uint32_t mask_core_idx, uint32_t bs, uint16_t *x_blocks,
+                             uint16_t *anchor_embeds);
+void dspine2_scatter_bf16_rows(const uint16_t *src_chunk, const uint32_t *src_dst_pairs,
+                               uint32_t count, uint16_t *dst_table);
+void dspine2_entry_norm_cat(const Dspine2Batch &batch, const uint16_t *x_blocks,
+                            const uint16_t *mtp_enorm, const uint16_t *mtp_hnorm,
+                            const uint16_t *ctx_enorm, const uint16_t *ctx_hnorm,
+                            uint16_t *mtp_eh_out, uint16_t *ctx_eh_out, float *raw_slot0_rms);
+void dspine2_entry_finish(const Dspine2Batch &batch, uint16_t *x_blocks,
+                          const uint16_t *mtp_delta, const uint16_t *mtp_gate,
+                          const uint16_t *slot_embed, const uint16_t *ctx_deltas,
+                          const float *raw_slot0_rms, uint16_t *hc_out);
+void dspine2_context(Engine &e, const Dspine2Batch &batch, unsigned stage);
+void dspine2_attention(Engine &e, const ModelWeights::LayerW &l, const Dspine2Batch &batch);
+void dspine2_hc_collapse(const uint16_t *streams, const float *hc24, uint16_t *out, uint32_t rows);
+void dspine2_silu_mul_unclipped(const uint16_t *gate, const uint16_t *up, uint16_t *out,
+                                uint32_t rows, uint32_t cols);
+void dspine2_silu_bf16(const uint16_t *in, uint16_t *out, size_t n);
+void dspine2_spine_res_add(const uint16_t *hn_s, const uint16_t *up_out, float res_scale,
+                           uint16_t *h_q, uint32_t rows);
+void dspine2_topk_local(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
+                        uint32_t k, uint32_t *ids_out, float *vals_out);
+void dspine2_spine_soft_embed(const uint32_t *top16_core_idx, const float *top16_vals,
+                              const uint16_t *core_embed_rep, const uint16_t *anchor_embeds,
+                              float beta, const uint16_t *emb_norm_w, uint16_t *en_out,
+                              uint32_t bs);
+void dspine2_spine_alibi_recur(const uint16_t *q, const uint16_t *k, const uint16_t *v,
+                               float *u_state, const float *rec_gate_sig, uint32_t bs,
+                               uint32_t hop, uint16_t *u_write_bf16);
+void dspine2_spine_write_lift(uint16_t *streams, const uint16_t *h_pre, const float *hc24,
+                              const uint16_t *w_out, float write_scale, uint32_t bs);
+void dspine2_tail_hoist_norm(const uint16_t *h_base, const uint16_t *tail_h_norm_w,
+                             uint16_t *hn_out, float *rms_base_out, uint32_t bs);
+void dspine2_tail_step_act(const uint16_t *tail_gu_e_cache, Dspine2PrevToks prev_tokens,
+                           const uint16_t *gh_all, const uint16_t *uh_all, uint32_t slot,
+                           uint32_t local_inter, uint16_t *act_out, uint32_t bs);
+void dspine2_tail_rms_align(const uint16_t *h_base, const uint16_t *down_out,
+                            float tail_scale1, const float *rms_all, uint32_t slot,
+                            uint16_t *h_corr_out, uint32_t bs);
+void dspine2_gather_head_rows(const TensorRef &w, const uint32_t *global_ids, uint32_t count,
+                              uint32_t row_off, uint16_t *out);
+void dspine2_unzip_cols(const TensorRef &w, uint32_t col_start, uint32_t cols_out, uint16_t *out);
+void dspine2_interleave_gu(const uint16_t *g_in, const uint16_t *u_in, uint16_t *dst,
+                           uint32_t rows, uint32_t inter);
+hm_engine_status_t dspine2_cand_score_shard(const TensorRef &head, const uint16_t *h_corr,
+                                            const uint32_t *cand_ids, uint32_t bs, uint32_t k_cand,
+                                            uint32_t head_off, uint32_t head_rows, float *scores_out);
 void embed_gather(const TensorRef &weight, uint32_t rows, const uint32_t *tokens,
                   uint16_t *out, uint32_t out_cols, uint32_t token = 0);
 void pack_group_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t src_stride,
@@ -1745,11 +2115,11 @@ hm_engine_status_t hc_proj_sinkhorn(const uint16_t *x, const float *fn, uint32_t
                                     float *sinkhorn_out, float *partial, uint32_t *counters);
 hm_engine_status_t pack_window_fused(uint16_t *kv_full, const uint16_t *kv_norm,
                                      const uint32_t *positions, uint32_t rows, int layer,
-                                     uint8_t *packed_out, uint16_t *parallel_draft_dst = nullptr);
+                                     uint8_t *packed_out, uint16_t *dfly_dst = nullptr);
 hm_engine_status_t qnorm_and_pack_window(uint16_t *qr_full, const uint16_t *q_norm,
                                          uint16_t *kv_full, const uint16_t *kv_norm,
                                          const uint32_t *positions, uint32_t rows, int layer,
-                                         uint8_t *packed_out, uint16_t *parallel_draft_dst = nullptr,
+                                         uint8_t *packed_out, uint16_t *dfly_dst = nullptr,
                                          bool write_unpacked = false);
 hm_engine_status_t head_gemv_local_argmax(const TensorRef &w, const uint16_t *x, uint32_t rows,
                                           uint32_t col_off, uint32_t *tokens, float *vals,
@@ -1776,11 +2146,11 @@ hm_engine_status_t hc_pre_rmsnorm(const uint16_t *x, const float *pre, uint32_t 
 #if defined(__HIP__)
 __attribute__((host, device))
 #endif
-inline uint16_t parallel_draft_norm_value(uint16_t x, float inv, uint16_t weight) {
+inline uint16_t dfly_norm_value(uint16_t x, float inv, uint16_t weight) {
     return hm::bf16(hm::expand(weight) * hm::expand(hm::bf16(hm::expand(x) * inv)));
 }
-void parallel_draft_pre_norm(const uint16_t *x, const float *pre, const uint16_t *weight, uint16_t *out,
-                   unsigned rows = kParallelDraftRows);
+void dfly_pre_norm(const uint16_t *x, const float *pre, const uint16_t *weight, uint16_t *out,
+                   unsigned rows = kDflyRows);
 void hc_post(const uint16_t *x, const uint16_t *resid, const float *out24, uint32_t rows,
              uint16_t *y);
 void rope_apply_heads(uint16_t *x, const uint32_t *positions, uint32_t rows, uint32_t heads,
@@ -1862,7 +2232,7 @@ void spec_comp_save(float *save_kv, float *save_gate, const float *kv_cur, const
 void unpack_fp8_rows(const uint8_t *src, uint16_t *dst, uint32_t rows);
 void compress_multi(Engine &e, const AttentionBatch *batch, unsigned compressor, const uint16_t *norm);
 void multi_tables(Engine &e, const AttentionBatch *batch, unsigned first, unsigned count,
-                  unsigned stride, bool groups, bool store_parallel_draft = false);
+                  unsigned stride, bool groups, bool store_dfly = false);
 void multi_picks(Engine &e, const AttentionBatch *batch, unsigned stage, unsigned base);
 void attention_kv_build_multi(Engine &e, const AttentionBatch &batch, unsigned layer,
                               unsigned source, unsigned cr, unsigned base, bool reuse = false);
@@ -1900,13 +2270,13 @@ struct Tier1LaunchCuts {
     uint32_t f4 = 0;
     uint32_t f5 = 0;
     uint32_t f6 = 0;
-    uint32_t parallel_draft_d2d_copies = 0;
+    uint32_t dfly_d2d_copies = 0;
     constexpr uint32_t kernel_cuts() const { return f1a + f1b + f2_f3 + f4 + f5 + f6; }
-    constexpr uint32_t total_cuts() const { return kernel_cuts() + parallel_draft_d2d_copies; }
+    constexpr uint32_t total_cuts() const { return kernel_cuts() + dfly_d2d_copies; }
 };
 inline Tier1LaunchCuts tier1_eligible_launch_cuts(
     uint32_t rows, bool multi_seq, bool u2_shards, bool pair_qkv, bool kv_unpack_reuse,
-    bool all_greedy, bool has_parallel_draft = true, bool eager_non_graph = true,
+    bool all_greedy, bool has_dfly = true, bool eager_non_graph = true,
     bool has_image_rows = false, bool replicated_dense = true) {
     Tier1LaunchCuts c{};
     if (!rows) return c;
@@ -1920,7 +2290,7 @@ inline Tier1LaunchCuts tier1_eligible_launch_cuts(
     // F2+F3: paired Q-norm + KV-norm + RoPE + FP8 window quant (or KV-only when unpaired).
     const bool paired = pair_qkv && rows <= 16u && replicated_dense;
     c.f2_f3 = uint32_t(kLayers) * (paired ? 3u : 2u);
-    if (has_parallel_draft) c.parallel_draft_d2d_copies = 3u;
+    if (has_dfly) c.dfly_d2d_copies = 3u;
     // F4: eager non-graph KV prep / direct build / multi-seq window fusion.
     if (eager_non_graph) {
         if (!multi_seq && rows == 1u) {
@@ -1997,8 +2367,8 @@ void logits_residual_sum(const float *p_logits, const float *q_logits,
 void logits_sample_residual(const float *p_logits, const float *q_logits,
                             const ResidualRowParams *params, uint32_t count, uint32_t n_local,
                             uint32_t q_stride, uint32_t col_off, uint32_t *out_tokens);
-void draft_metadata(Engine &e, const AuxDraftBatch &batch);
-void draft_context(Engine &e, const AuxDraftBatch &batch, unsigned stage);
+void draft_metadata(Engine &e, const DsparkBatch &batch);
+void draft_context(Engine &e, const DsparkBatch &batch, unsigned stage);
 void head_add_markov(const float *main_logits, const float *markov_bias, uint32_t rows,
                      uint32_t n_local, const uint32_t *indices, float *out);
 void image_merge(uint16_t *emb, const uint8_t *kinds, const uint32_t *embed_rows,
@@ -2031,6 +2401,7 @@ void bias_gelu_bf16(const float *x, const uint16_t *bias, uint16_t *y, uint32_t 
 /* Host helpers shared across modules. */
 hm_engine_status_t tokenizer_load(Engine &e, const char *path);
 void tokenizer_free(Engine &e);
+size_t tokenizer_resident_bytes(const Engine &e);
 hm_engine_status_t tokenizer_encode(Engine &e, const hm_tokenize_req_t &req, hm_tokenize_out_t *out);
 std::string tokenizer_decode(const Tok &tok, uint32_t token_id, bool *special);
 std::string tokenizer_decode_id(const Engine &e, uint32_t token_id, bool *special);
@@ -2048,6 +2419,14 @@ hm_engine_status_t vision_forward(Engine &e, int n_llm_h, int n_llm_w, int n_vit
 
 /* Fabric collectives over RDMA. */
 hm_engine_status_t allreduce_f32(Engine &e, float *dev, uint32_t count);
+struct F32HostReduction {
+    hm_rdma_collective_t slot{};
+    uint32_t count = 0;
+    uint32_t pad = 0;
+    hm_engine_status_t begin(Engine &e, uint32_t n);
+    float *dest(float *fallback) const { return slot.tx ? static_cast<float *>(slot.tx) : fallback; }
+    hm_engine_status_t finish(Engine &e, float *fallback, float *host_out);
+};
 hm_engine_status_t allreduce_f32_to_bf16(Engine &e, const float *dev, uint16_t *out_bf16,
                                          uint32_t count);
 hm_engine_status_t allreduce_bf16_inplace(Engine &e, uint16_t *dev, uint32_t count,
@@ -2060,6 +2439,8 @@ hm_engine_status_t allgather_columns(Engine &e, const float *local, uint32_t row
 hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t local_rows,
                                       uint32_t cols, uint32_t row_off, uint32_t total_rows,
                                       float *full);
+hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_t per_rank_bytes,
+                                         void *dst_3x);
 hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0);
 hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count);
 hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
@@ -2068,12 +2449,95 @@ hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_
  * transpose the rank-major wire layout into n_rows row-major kVocab rows. */
 hm_engine_status_t gather_full_logits_batch(Engine &e, const float *local_dev, uint32_t n_rows,
                                             uint32_t n_local, uint32_t col_off, float *host_full);
+hm_engine_status_t gather_full_logits_batch_owned(Engine &e, const float *local_dev,
+                                                  uint32_t n_rows, uint32_t n_local,
+                                                  uint32_t col_off, uint32_t owner_rank,
+                                                  uint32_t world, float *host_full);
 hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uint64_t timeout_ns);
+
+inline bool use_cyclic_spec_verify(const Engine &e, uint32_t g) {
+    const unsigned me = e.cfg.rank;
+    return g >= 1u && g <= 12u && e.fabric.connected && e.fabric.rdma &&
+           me < HM_RDMA_WORLD_SIZE &&
+           unsigned(e.fabric.peer_link[(me + 1) % 3]) < HM_RDMA_LINKS &&
+           unsigned(e.fabric.peer_link[(me + 2) % 3]) < HM_RDMA_LINKS &&
+           e.fabric.peer_link[(me + 1) % 3] != e.fabric.peer_link[(me + 2) % 3];
+}
+
+template <class VerifyFn>
+hm_engine_status_t cyclic_verify_exchange(Engine &e, uint32_t r0, uint32_t g, uint32_t count,
+                                          uint32_t remaining, uint32_t eos_token_id,
+                                          VerifyFn &&verify_one_row,
+                                          std::vector<uint32_t> &emitted_tokens, bool &stop) {
+    struct RowDecision {
+        uint32_t tok;
+        uint32_t flags; // bit 0: accepted, bit 1: error
+    };
+    static_assert(sizeof(RowDecision) == 8);
+    const unsigned me = e.cfg.rank;
+    const uint32_t max_owned = (g + 2u) / 3u;
+    const uint32_t first_j = (me + 3u - (r0 % 3u)) % 3u;
+    RowDecision local_dec[4]{};
+    for (uint32_t j = first_j; j < g; j += 3u) {
+        uint32_t tok = 0;
+        bool acc = false;
+        auto rst = verify_one_row(j, tok, acc);
+        const uint32_t idx = j / 3u;
+        if (rst != HM_ENGINE_OK || tok >= uint32_t(kVocab)) {
+            local_dec[idx] = {0u, 2u};
+        } else {
+            local_dec[idx] = {tok, acc ? 1u : 0u};
+        }
+    }
+    hm_rdma_inline_exchange_t ex{};
+    ex.length = max_owned * uint32_t(sizeof(RowDecision));
+    std::memcpy(ex.local, local_dec, ex.length);
+    auto st = exchange_inline(e, ex, 0);
+    if (st != HM_ENGINE_OK) return st;
+    for (uint32_t j = 0; j < g; ++j) {
+        const uint32_t r = r0 + j;
+        if (emitted_tokens.size() >= remaining) {
+            stop = true;
+            break;
+        }
+        const unsigned owner = r % 3u;
+        const uint32_t idx = j / 3u;
+        RowDecision dec{};
+        if (owner == me) {
+            dec = local_dec[idx];
+        } else {
+            const int link = e.fabric.peer_link[owner];
+            std::memcpy(&dec, ex.peer[link] + idx * sizeof(RowDecision), sizeof(RowDecision));
+        }
+        if ((dec.flags & 2u) || dec.tok >= uint32_t(kVocab)) return HM_ENGINE_E_PROTOCOL;
+        emitted_tokens.push_back(dec.tok);
+        if (r + 1 < count) {
+            if (dec.flags & 1u) {
+                if (eos_token_id != 0 && dec.tok == eos_token_id) {
+                    stop = true;
+                    break;
+                }
+                continue;
+            }
+            stop = true;
+            break;
+        }
+    }
+    return HM_ENGINE_OK;
+}
 hm_engine_status_t exchange_idle_worker(Engine &e, hm_rdma_inline_exchange_t &ex,
                                         uint64_t timeout_ns, uint32_t step_cmd);
 hm_engine_status_t check_device_error(Engine &e);
 void clear_device_error(Engine &e);
 
+#include "nemo.hpp"
+
+inline uint32_t model_vocab(const Engine &e) {
+    return e.w.nemo ? uint32_t(nemo::kV) : uint32_t(kVocab);
+}
+inline bool is_legacy_image_token(const Engine &e, uint32_t token) {
+    return !e.w.nemo && token == kImageToken;
+}
 double mono_ns();
 
 } // namespace hmrt

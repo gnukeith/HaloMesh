@@ -20,15 +20,23 @@ use crate::ffi::{
 };
 use crate::keys::{AuthContext, KeyStore};
 use crate::prefix::{
-    ACTIVE_WINDOW_RING_BYTES, BudgetError, COMPRESSOR_STATE_BYTES, MemoryBudget, POOL_ENGRAM,
-    POOL_KV,
+    ACTIVE_WINDOW_RING_BYTES, BudgetError, COMPRESSOR_STATE_BYTES, MAX_IMAGE_ROWS, MemoryBudget,
+    NEMO_SEQ_STATE_BYTES, POOL_ENGRAM, POOL_KV,
 };
 use crate::session::SessionRequest;
 use crate::speculation::{SpecConfig, SuffixSpeculator};
 use crate::template::DsmlTemplatePlan;
+use crate::tokenizer::ModelArch;
 
 /// Per-active-sequence resident state (sliding-window ring + compressor state).
 pub const ACTIVE_SEQ_STATE_BYTES: u64 = ACTIVE_WINDOW_RING_BYTES + COMPRESSOR_STATE_BYTES;
+/// Native per-active-sequence state charged to the KV pool for `model_arch`.
+pub const fn active_seq_state_bytes(model_arch: ModelArch) -> u64 {
+    match model_arch {
+        ModelArch::DeepSeekV4 => ACTIVE_SEQ_STATE_BYTES,
+        ModelArch::NemoChonk => NEMO_SEQ_STATE_BYTES,
+    }
+}
 pub const DRR_QUANTUM_TOKENS: u32 = 256;
 /// ABI `hm_step_slot_t::token_count` for verify slots is at most 8.
 pub const MAX_VERIFY_TOKENS_PER_SLOT: u32 = 8;
@@ -52,6 +60,7 @@ pub struct SchedulerConfig {
     pub tokenizer_fingerprint: [u8; 32],
     pub suffix_max_k: u32,
     pub fairness_lead_cap: u32,
+    pub model_arch: ModelArch,
 }
 
 impl Default for SchedulerConfig {
@@ -64,6 +73,7 @@ impl Default for SchedulerConfig {
             tokenizer_fingerprint: [0; 32],
             suffix_max_k: DEFAULT_SUFFIX_MAX_K,
             fairness_lead_cap: DEFAULT_FAIRNESS_LEAD_CAP,
+            model_arch: ModelArch::DeepSeekV4,
         }
     }
 }
@@ -394,9 +404,6 @@ impl DrrPlanner {
         chunk_cap: u32,
         spec_max_k: u32,
     ) -> Vec<PlanEntry> {
-        if let [item] = work {
-            return self.plan_single(item, max_batch_tokens, chunk_cap, spec_max_k);
-        }
         #[derive(Default)]
         struct Agg {
             pending: u32,
@@ -649,124 +656,6 @@ impl DrrPlanner {
             .map(|user| entries.remove(&user).expect("entry"))
             .collect()
     }
-
-    /// Exact single-item form of [`Self::plan`]. With one user the mandatory
-    /// and verify round-robin loops reduce to closed forms, so process the
-    /// common one-user submission without map allocations or per-row rounds.
-    fn plan_single(
-        &mut self,
-        item: &PendingUserWork,
-        max_batch_tokens: u32,
-        chunk_cap: u32,
-        spec_max_k: u32,
-    ) -> Vec<PlanEntry> {
-        let user = item.user_id;
-        if !self.order.contains(&user) {
-            self.order.push_back(user);
-            self.credit.insert(user, 0);
-        }
-        self.order.retain(|&active| active == user);
-        self.credit.retain(|&active, _| active == user);
-        self.service.retain(|&active, _| active == user);
-
-        let decodes = item.active_decodes;
-        let decode_active = decodes > 0;
-        if decode_active {
-            self.service.entry(user).or_insert(0);
-        }
-
-        let pending_prefill_users = u32::from(item.pending_prefill_tokens > 0);
-        let reserve_floor = halomesh_core::prefill_reserve_floor(
-            max_batch_tokens,
-            pending_prefill_users,
-            max_batch_tokens / 2,
-        );
-
-        let rows_after_reserve = max_batch_tokens.saturating_sub(reserve_floor);
-        let mandatory = decodes.min(rows_after_reserve);
-        let verify_rows_left = rows_after_reserve - mandatory;
-
-        let verify_cap = spec_max_k.min(MAX_VERIFY_TOKENS_PER_SLOT);
-        let acceptance = item.acceptance_permille.min(1000);
-        let k = adaptive_k_star(acceptance, verify_cap);
-        let desired = mandatory.saturating_mul(k);
-        let capped = if decode_active && self.lead_cap > 0 {
-            let projected = self
-                .service
-                .get(&user)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(u64::from(mandatory));
-            halomesh_core::fairness_lead_allow(
-                projected,
-                projected,
-                u64::from(self.lead_cap),
-                desired,
-            )
-        } else {
-            desired
-        };
-        let granted = capped
-            .min(verify_rows_left)
-            .min(MAX_VERIFY_TOKENS_PER_BATCH);
-        let decode_rows = mandatory + granted;
-        let k_star = if mandatory == 0 || granted == 0 {
-            0
-        } else {
-            k.min(granted.div_ceil(mandatory))
-        };
-        if decode_active {
-            let slot = self.service.entry(user).or_insert(0);
-            *slot = slot.saturating_add(u64::from(decode_rows));
-        }
-
-        let quantum = i64::from(self.quantum);
-        let mut rows_left = max_batch_tokens.saturating_sub(decode_rows);
-        let mut pending = item.pending_prefill_tokens;
-        let mut cap_left = chunk_cap;
-        let mut prefill_tokens = 0u32;
-        let mut guard = 0usize;
-        while rows_left > 0 && guard < 1_000_000 {
-            guard += 1;
-            let mut progressed = false;
-            if pending != 0 {
-                let cap = cap_left.min(pending);
-                if cap != 0 {
-                    let credit = self.credit.entry(user).or_insert(0);
-                    *credit = credit.saturating_add(quantum);
-                    let grant = (*credit).min(quantum).min(i64::from(cap));
-                    let grant = grant.max(0) as u32;
-                    let grant = grant.min(rows_left);
-                    if grant != 0 {
-                        *credit -= i64::from(grant);
-                        pending -= grant;
-                        cap_left -= grant;
-                        rows_left -= grant;
-                        prefill_tokens = prefill_tokens.saturating_add(grant);
-                        progressed = true;
-                    }
-                }
-            }
-            if !progressed {
-                break;
-            }
-        }
-        debug_assert!(prefill_tokens <= chunk_cap);
-        let free_decode_ride_along = if prefill_tokens > 0 && item.coalesced_tool_prefill {
-            decodes
-        } else {
-            0
-        };
-
-        self.cursor = 0;
-        vec![PlanEntry {
-            user_id: user,
-            decode_rows,
-            k_star,
-            prefill_tokens,
-            free_decode_ride_along,
-        }]
-    }
 }
 
 /// Shared admission reservation released when a request completes, fails, or
@@ -929,8 +818,13 @@ impl Scheduler {
         self.backend.is_available()
     }
 
+    pub(crate) fn completion_broken(&self) -> Option<Arc<AtomicBool>> {
+        self.backend.completion_broken()
+    }
+
     pub fn supports_prefix_cache(&self) -> bool {
-        self.backend.supports_prefix_cache()
+        // The software checkpoint layout only represents DeepSeek state.
+        self.config.model_arch == ModelArch::DeepSeekV4 && self.backend.supports_prefix_cache()
     }
 
     pub fn supports_seed_drafts(&self) -> bool {
@@ -938,7 +832,7 @@ impl Scheduler {
     }
 
     pub fn backend_uses_live_prefix_cache(&self) -> bool {
-        self.backend.uses_live_prefix_cache()
+        self.supports_prefix_cache() && self.backend.uses_live_prefix_cache()
     }
 
     pub fn backend_emits_text(&self) -> bool {
@@ -949,17 +843,42 @@ impl Scheduler {
         self.fabric_gate.as_ref()
     }
 
+    pub fn fabric_gate_arc(&self) -> Arc<FabricGate> {
+        self.fabric_gate.clone()
+    }
+
     pub fn speculator(&self) -> &Mutex<SuffixSpeculator> {
         self.speculator.as_ref()
     }
 
     /// Purge every speculation store and parked session owned by `user_id`.
     pub fn purge_user(&self, user_id: u32) -> usize {
-        let removed = match self.speculator.lock() {
+        let removed = self.purge_speculation_user(user_id);
+        removed.saturating_add(self.backend.purge_sessions(user_id))
+    }
+
+    /// Checked purge: speculation cleanup always runs, then an engine purge
+    /// failure propagates instead of masquerading as a zero removed count.
+    pub fn try_purge_user(
+        &self,
+        user_id: u32,
+        canonical_scope: u64,
+        token: u64,
+    ) -> Result<usize, BackendError> {
+        let before = self.purge_speculation_user(user_id);
+        let engine = self
+            .backend
+            .try_purge_sessions_for(user_id, canonical_scope, token);
+        let after = self.purge_speculation_user(user_id);
+        let engine_removed = engine?;
+        Ok(before.saturating_add(after).saturating_add(engine_removed))
+    }
+
+    fn purge_speculation_user(&self, user_id: u32) -> usize {
+        match self.speculator.lock() {
             Ok(mut speculator) => speculator.purge_user(user_id),
             Err(poisoned) => poisoned.into_inner().purge_user(user_id),
-        };
-        removed.saturating_add(self.backend.purge_sessions(user_id))
+        }
     }
 
     pub fn plan_ragged_batch(&self, work: &[PendingUserWork]) -> Vec<PlanEntry> {
@@ -1191,7 +1110,12 @@ impl Scheduler {
         if input_tokens.is_empty() || max_tokens == 0 {
             return Err(SchedulerError::Invalid);
         }
-        let image_extra = images.len().saturating_mul(1024);
+        if self.config.model_arch == ModelArch::NemoChonk
+            && (!images.is_empty() || template.is_some())
+        {
+            return Err(SchedulerError::Invalid);
+        }
+        let image_extra = images.len().saturating_mul(MAX_IMAGE_ROWS);
         let total_tokens = input_tokens
             .len()
             .checked_add(image_extra)
@@ -1237,7 +1161,7 @@ impl Scheduler {
             return Err(SchedulerError::Capacity);
         }
         lease
-            .reserve_kv(ACTIVE_SEQ_STATE_BYTES)
+            .reserve_kv(active_seq_state_bytes(self.config.model_arch))
             .map_err(SchedulerError::Budget)?;
         let model_id = crate::ffi::model_scope_id(model);
         let scope_hash =
@@ -1270,7 +1194,13 @@ impl Scheduler {
             if self.keys.epoch() != epoch || !self.keys.dispatch_gate(auth, seq_owner) {
                 return Err(SchedulerError::KeyRevoked);
             }
-            DispatchTicket { _private: () }
+            DispatchTicket {
+                _private: (),
+                gate: Some(crate::ffi::DispatchGate {
+                    keys: self.keys.clone(),
+                    auth: auth.clone(),
+                }),
+            }
         };
         let completion_lease = lease.clone();
         let driver: BackendCompletionFn = Box::new(move |outcome: BackendCompletion| {
@@ -1290,279 +1220,18 @@ impl Scheduler {
 mod tests {
     use super::*;
 
-    struct TestRng(u64);
-
-    impl TestRng {
-        fn next(&mut self) -> u64 {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            x
-        }
-
-        fn pick<T: Copy>(&mut self, values: &[T]) -> T {
-            values[(self.next() % values.len() as u64) as usize]
-        }
-
-        fn below(&mut self, n: u64) -> u64 {
-            self.next() % n
-        }
-    }
-
-    fn shadowed_work(item: &PendingUserWork) -> [PendingUserWork; 2] {
-        [
-            item.clone(),
-            PendingUserWork {
-                user_id: item.user_id,
-                pending_prefill_tokens: 0,
-                active_decodes: 0,
-                acceptance_permille: item.acceptance_permille,
-                coalesced_tool_prefill: false,
-            },
-        ]
-    }
-
-    fn assert_same_planner_state(left: &DrrPlanner, right: &DrrPlanner) {
-        assert_eq!(left.order, right.order);
-        assert_eq!(left.credit, right.credit);
-        assert_eq!(left.service, right.service);
-        assert_eq!(left.cursor, right.cursor);
-        assert_eq!(left.quantum, right.quantum);
-        assert_eq!(left.lead_cap, right.lead_cap);
-    }
-
     #[test]
-    fn drr_single_item_plan_matches_general_round_robin_oracle() {
-        let users = [1u32, 2, 7, 99];
-        for (quantum, lead_cap, full_range) in [
-            (1u32, 0u32, false),
-            (3, 1, false),
-            (256, 5, true),
-            (1_000, 512, true),
-        ] {
-            let budgets: &[u32] = if full_range {
-                &[0, 1, 2, 3, 8, 16, 64, 384, 4096, 8192]
-            } else {
-                &[0, 1, 2, 3, 8, 16, 64]
-            };
-            let chunks: &[u32] = if full_range {
-                &[0, 1, 3, 64, 256, 512, 2048, u32::MAX]
-            } else {
-                &[0, 1, 3, 7, 64, u32::MAX]
-            };
-            let specs = [0u32, 1, 8, 16, 512, u32::MAX];
-            let pendings: &[u32] = if full_range {
-                &[0, 1, 7, 256, 300, 512, 8192, 1_000_000, u32::MAX]
-            } else {
-                &[0, 1, 5, 17, 64, u32::MAX]
-            };
-            let decodes: &[u32] = if full_range {
-                &[0, 1, 4, 64, 256, 1_000, u32::MAX]
-            } else {
-                &[0, 1, 3, 16, u32::MAX]
-            };
-            for seed in [
-                0x1234_5678_9abc_def1u64,
-                0x9e37_79b9_7f4a_7c15,
-                0xdead_beef_cafe_f00d,
-            ] {
-                let mut fast = DrrPlanner::with_lead_cap(quantum, lead_cap);
-                let mut oracle = DrrPlanner::with_lead_cap(quantum, lead_cap);
-                let mut rng = TestRng(seed);
-                let steps = if full_range { 300 } else { 150 };
-                for step in 0..steps {
-                    let max_batch_tokens = rng.pick(budgets);
-                    let chunk_cap = rng.pick(chunks);
-                    let spec_max_k = rng.pick(&specs);
-                    if rng.below(3) != 0 {
-                        let item = PendingUserWork {
-                            user_id: rng.pick(&users),
-                            pending_prefill_tokens: rng.pick(pendings),
-                            active_decodes: rng.pick(decodes),
-                            acceptance_permille: rng.pick(&[
-                                0,
-                                1,
-                                200,
-                                500,
-                                999,
-                                1000,
-                                1001,
-                                u32::MAX,
-                            ]),
-                            coalesced_tool_prefill: rng.below(2) == 0,
-                        };
-                        let shadow = shadowed_work(&item);
-                        let planned = fast.plan(&[item], max_batch_tokens, chunk_cap, spec_max_k);
-                        let expected =
-                            oracle.plan(&shadow, max_batch_tokens, chunk_cap, spec_max_k);
-                        assert_eq!(
-                            planned, expected,
-                            "seed {seed:#x} step {step} quantum {quantum} lead {lead_cap}"
-                        );
-                    } else {
-                        let count = 1 + rng.below(4) as usize;
-                        let work: Vec<_> = (0..count)
-                            .map(|_| PendingUserWork {
-                                user_id: rng.pick(&users),
-                                pending_prefill_tokens: rng.pick(&[0, 1, 17, 512, 4096, u32::MAX]),
-                                active_decodes: rng.pick(&[0, 1, 3, 16, u32::MAX]),
-                                acceptance_permille: rng.pick(&[0, 100, 500, 1000, 1001]),
-                                coalesced_tool_prefill: rng.below(2) == 0,
-                            })
-                            .collect();
-                        let planned = fast.plan(&work, max_batch_tokens, chunk_cap, spec_max_k);
-                        let expected = oracle.plan(&work, max_batch_tokens, chunk_cap, spec_max_k);
-                        assert_eq!(
-                            planned, expected,
-                            "seed {seed:#x} step {step} quantum {quantum} lead {lead_cap}"
-                        );
-                    }
-                    assert_same_planner_state(&fast, &oracle);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn drr_single_item_matches_oracle_with_saturating_counters() {
-        let mut fast = DrrPlanner::new(256);
-        let mut oracle = DrrPlanner::new(256);
-        for planner in [&mut fast, &mut oracle] {
-            planner.order.push_back(1);
-            planner.credit.insert(1, i64::MAX - 10);
-            planner.service.insert(1, u64::MAX - 10);
-        }
-
-        let huge = PendingUserWork {
-            user_id: 1,
-            pending_prefill_tokens: u32::MAX,
-            active_decodes: u32::MAX,
-            acceptance_permille: u32::MAX,
-            coalesced_tool_prefill: true,
-        };
-        let shadow = shadowed_work(&huge);
-        let planned = fast.plan(&[huge], 64, 512, 16);
-        let expected = oracle.plan(&shadow, 64, 512, 16);
-        assert_eq!(planned, expected);
-        assert_same_planner_state(&fast, &oracle);
+    fn active_seq_state_bytes_preserves_spellbreak_and_tracks_nemo() {
         assert_eq!(
-            planned,
-            [PlanEntry {
-                user_id: 1,
-                decode_rows: 63,
-                k_star: 0,
-                prefill_tokens: 1,
-                free_decode_ride_along: u32::MAX,
-            }]
+            active_seq_state_bytes(ModelArch::DeepSeekV4),
+            ACTIVE_SEQ_STATE_BYTES
         );
-        assert_eq!(fast.service.get(&1), Some(&u64::MAX));
-        assert_eq!(fast.credit.get(&1), Some(&(i64::MAX - 1)));
-
-        let pending = PendingUserWork {
-            user_id: 1,
-            pending_prefill_tokens: 17,
-            active_decodes: 0,
-            acceptance_permille: 0,
-            coalesced_tool_prefill: false,
-        };
-        let shadow = shadowed_work(&pending);
-        let planned = fast.plan(&[pending], 64, 512, 16);
-        let expected = oracle.plan(&shadow, 64, 512, 16);
-        assert_eq!(planned, expected);
-        assert_same_planner_state(&fast, &oracle);
         assert_eq!(
-            planned,
-            [PlanEntry {
-                user_id: 1,
-                decode_rows: 0,
-                k_star: 0,
-                prefill_tokens: 17,
-                free_decode_ride_along: 0,
-            }]
+            active_seq_state_bytes(ModelArch::NemoChonk),
+            NEMO_SEQ_STATE_BYTES
         );
-        assert_eq!(fast.service.get(&1), Some(&u64::MAX));
-        assert_eq!(fast.credit.get(&1), Some(&(i64::MAX - 17)));
-    }
-
-    #[test]
-    fn drr_single_item_prunes_fair_state_and_future_multiuser_matches() {
-        let mut fast = DrrPlanner::with_lead_cap(256, 5);
-        let mut oracle = DrrPlanner::with_lead_cap(256, 5);
-        let work = vec![
-            PendingUserWork {
-                user_id: 1,
-                pending_prefill_tokens: 700,
-                active_decodes: 2,
-                acceptance_permille: 500,
-                coalesced_tool_prefill: true,
-            },
-            PendingUserWork {
-                user_id: 2,
-                pending_prefill_tokens: 50,
-                active_decodes: 1,
-                acceptance_permille: 1000,
-                coalesced_tool_prefill: false,
-            },
-            PendingUserWork {
-                user_id: 3,
-                pending_prefill_tokens: 0,
-                active_decodes: 0,
-                acceptance_permille: 0,
-                coalesced_tool_prefill: true,
-            },
-        ];
-        assert_eq!(
-            fast.plan(&work, 384, 128, 8),
-            oracle.plan(&work, 384, 128, 8)
-        );
-        assert_same_planner_state(&fast, &oracle);
-
-        let item = PendingUserWork {
-            user_id: 2,
-            pending_prefill_tokens: 300,
-            active_decodes: 5,
-            acceptance_permille: 900,
-            coalesced_tool_prefill: true,
-        };
-        let shadow = shadowed_work(&item);
-        assert_eq!(
-            fast.plan(&[item], 512, 128, 8),
-            oracle.plan(&shadow, 512, 128, 8)
-        );
-        assert_same_planner_state(&fast, &oracle);
-        assert_eq!(fast.order, VecDeque::from([2]));
-        assert_eq!(fast.credit.len(), 1);
-        assert_eq!(fast.service.len(), 1);
-        assert_eq!(fast.cursor, 0);
-
-        // Single-item state pruning leaves the planner equivalent to a fresh
-        // planner once the same multi-user work returns.
-        let next = vec![
-            PendingUserWork {
-                user_id: 4,
-                pending_prefill_tokens: 400,
-                active_decodes: 1,
-                acceptance_permille: 1000,
-                coalesced_tool_prefill: true,
-            },
-            PendingUserWork {
-                user_id: 5,
-                pending_prefill_tokens: 400,
-                active_decodes: 1,
-                acceptance_permille: 1000,
-                coalesced_tool_prefill: true,
-            },
-        ];
-        let mut fresh = DrrPlanner::with_lead_cap(256, 5);
-        let planned = fast.plan(&next, 1024, 512, 8);
-        assert_eq!(planned, fresh.plan(&next, 1024, 512, 8));
-        assert_eq!(
-            fast.plan(&next, 1024, 512, 8),
-            fresh.plan(&next, 1024, 512, 8)
-        );
-        assert_same_planner_state(&fast, &fresh);
+        assert_eq!(NEMO_SEQ_STATE_BYTES, 118_407_168);
+        const { assert!(NEMO_SEQ_STATE_BYTES > ACTIVE_SEQ_STATE_BYTES) };
     }
 
     #[test]

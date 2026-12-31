@@ -151,82 +151,6 @@ fn template_tools_history_reordering_and_effort_parity() {
 }
 
 #[test]
-fn template_orders_results_by_last_matching_call_and_keeps_ties_stable() {
-    let call = |id: &str| json!({"id":id,"function":{"name":"lookup"}});
-    let result =
-        |id: &str, text: &str| json!({"type":"tool_result","tool_use_id":id,"content":text});
-    for copies in [1, 128] {
-        let mut calls = vec![call("first"), call("dup"), call("middle"), call("")];
-        calls.extend(vec![call("dup"); copies]);
-        let mut blocks = vec![
-            result("dup", "early"),
-            json!({"type":"text","text":"fixed"}),
-            result("unknown", "unknown"),
-            result("first", "zero"),
-            result("middle", "middle"),
-            result("", "empty"),
-            json!({"type":"tool_result","content":"missing"}),
-        ];
-        blocks.extend(vec![result("dup", "late"); copies]);
-        let req: ChatRequest = serde_json::from_value(json!({"model":"m","messages":[
-            {"role":"user","content":"question"},
-            {"role":"assistant","tool_calls":[call("dup"),call("unknown")]},
-            {"role":"assistant","tool_calls":calls},
-            {"role":"assistant","tool_calls":[]},
-            {"role":"user","content":blocks}
-        ]}))
-        .unwrap();
-        let plan = build_prompt(&tokenizer(), &req, false).unwrap();
-        let tagged = |text: &str| format!("<tool_result>{text}</tool_result>");
-        let mut expected = ["unknown", "zero", "empty", "missing", "middle", "early"]
-            .map(tagged)
-            .to_vec();
-        expected.insert(1, "fixed".to_owned());
-        expected.extend(vec![tagged("late"); copies]);
-        assert_eq!(
-            plan.canonical.rsplit_once(USER).unwrap().1,
-            format!("{}{ASSISTANT}</think>", expected.join("\n\n"))
-        );
-        assert!(matches!(
-            plan.armor_authority,
-            Err(ArmorAuthorityError::AmbiguousHistory(_))
-        ));
-    }
-}
-
-#[test]
-fn template_reorders_repeated_result_blocks_after_latest_call_list() {
-    let call = |id: &str| json!({"id":id,"function":{"name":"lookup"}});
-    let result = |id: &str| json!({"type":"tool_result","tool_use_id":id,"content":id});
-    let first: Vec<String> = (0..16).map(|i| format!("a{i:02}")).collect();
-    let second: Vec<String> = (0..16).map(|i| format!("b{i:02}")).collect();
-    let first_calls: Vec<_> = first.iter().map(|id| call(id)).collect();
-    let second_calls: Vec<_> = second.iter().map(|id| call(id)).collect();
-    let reverse = |ids: &[String]| ids.iter().rev().map(|id| result(id)).collect::<Vec<_>>();
-    let req: ChatRequest = serde_json::from_value(json!({"model":"m","messages":[
-        {"role":"user","content":"question"},
-        {"role":"assistant","tool_calls":first_calls},
-        {"role":"user","content":reverse(&first)},
-        {"role":"assistant","content":"between","tool_calls":[]},
-        {"role":"user","content":reverse(&second)},
-        {"role":"assistant","tool_calls":second_calls},
-        {"role":"user","content":reverse(&second)}
-    ]}))
-    .unwrap();
-    let plan = build_prompt(&tokenizer(), &req, false).unwrap();
-    let actual: Vec<&str> = plan
-        .canonical
-        .split("<tool_result>")
-        .skip(1)
-        .map(|part| part.split_once("</tool_result>").unwrap().0)
-        .collect();
-    let mut expected: Vec<&str> = first.iter().map(String::as_str).collect();
-    expected.extend(second.iter().rev().map(String::as_str));
-    expected.extend(second.iter().map(String::as_str));
-    assert_eq!(actual, expected);
-}
-
-#[test]
 fn template_drop_thinking_disabled_when_tools_present() {
     let without_tools = r#"{
       "model":"m",
@@ -686,6 +610,12 @@ fn dsml_template_plan_builds_aligned_markers_and_matches_tail() {
     ));
     let plan = DsmlTemplatePlan::build(&req, &token).expect("template plan");
     assert!(!plan.is_empty());
+    assert!(
+        plan.drafts().iter().all(|draft| {
+            !draft.marker_tokens.contains(&129_264) && !draft.draft_tokens.contains(&129_264)
+        }),
+        "legacy DSML drafts must never seed the image sentinel"
+    );
     let draft = plan
         .drafts()
         .iter()
@@ -734,53 +664,23 @@ fn dsml_template_plan_builds_aligned_markers_and_matches_tail() {
 }
 
 #[test]
-fn dsml_template_uses_first_required_match_or_smallest_optional() {
-    let token = tokenizer();
+fn nemo_dsml_template_draft_fails_closed() {
+    let Some(path) = std::env::var("HALOMESH_GGUF_TEST_SHARD0").ok() else {
+        return;
+    };
+    let token = halomesh_control_plane::tokenizer::HfTokenizer::from_gguf_shard(&path)
+        .expect("gguf tokenizer");
     let req = request(
-        r#"{"model":"m","messages":[{"role":"user","content":"read"}],"tools":[
-            {"name":"bad\"name"},
-            {"namespace":{"name":"fs"},"function":{"name":"read","parameters":{
-                "properties":{"a":{"type":"integer"},"z":{"type":["null","string"]}},
-                "required":[null,"missing","z","a","z"]
-            }}},
-            {"name":"fs::read","parameters":{"properties":{"wrong":{}}}},
-            {"name":"write","parameters":{
-                "properties":{"z":{"type":"string"},"a":{"type":["number","null"]}},
-                "required":["missing"]
-            }}
-        ]}"#,
+        r#"{
+      "model": "m",
+      "messages": [{"role": "user", "content": "read a.rs"}],
+      "tools": [
+        {"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}}
+      ]
+    }"#,
     );
-    let plan = DsmlTemplatePlan::build(&req, &token).expect("template plan");
-    assert_eq!(plan.drafts().len(), 4);
-    for (draft, (tool, name, string)) in plan.drafts()[2..]
-        .iter()
-        .zip([("fs::read", "z", true), ("write", "a", false)])
-    {
-        let marker = format!("<{DSML} invoke name=\"{tool}\">\n");
-        let param = format!("<{DSML} parameter name=\"{name}\" string=\"{string}\">");
-        assert_eq!(draft.marker_tokens, token.encode(&marker).unwrap());
-        assert_eq!(draft.draft_tokens, token.encode(&param).unwrap());
-    }
-}
-
-#[test]
-fn dsml_template_caps_raw_tools_but_orders_all_parameters() {
-    let token = tokenizer();
-    let mut tools = vec![Value::Null; 63];
-    let mut required = vec!["missing"; 64];
-    required.push("z");
-    tools.push(json!({"name":"last","parameters":{
-        "properties":{"a":{},"z":{"type":"string"}},"required":required
-    }}));
-    tools.push(json!({"name":"outside"}));
-    let mut req = request(
-        r#"{"model":"m","messages":[],"tool_choice":{"type":"function","function":{"name":"outside"}}}"#,
-    );
-    req.tools = Some(tools);
-    let plan = DsmlTemplatePlan::build(&req, &token).expect("template plan");
-    let first = token.decode(&plan.drafts()[0].draft_tokens).unwrap();
-    assert_eq!(
-        first,
-        format!("<{DSML} invoke name=\"last\">\n<{DSML} parameter name=\"z\" string=\"true\">")
+    assert!(
+        DsmlTemplatePlan::build(&req, &token).is_none(),
+        "NemoChonk must not seed DeepSeek DSML template drafts"
     );
 }

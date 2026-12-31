@@ -23,14 +23,18 @@ use halomesh_control_plane::ffi::{
 };
 use halomesh_control_plane::http::{AppConfig, build_router};
 use halomesh_control_plane::keys::{AuthContext, KeyStore};
-use halomesh_control_plane::prefix::MemoryBudget;
+use halomesh_control_plane::prefix::{
+    BudgetError, IMAGE_TOKEN_ID, MemoryBudget, NEMO_SEQ_STATE_BYTES,
+};
 use halomesh_control_plane::scheduler::{
-    DEFAULT_MAX_SEQS, DEFAULT_SUFFIX_MAX_K, MAX_SUFFIX_K, MAX_VERIFY_TOKENS_PER_BATCH, Scheduler,
-    SchedulerConfig, SchedulerError,
+    ACTIVE_SEQ_STATE_BYTES, DEFAULT_MAX_SEQS, DEFAULT_SUFFIX_MAX_K, MAX_SUFFIX_K,
+    MAX_VERIFY_TOKENS_PER_BATCH, Scheduler, SchedulerConfig, SchedulerError,
+    active_seq_state_bytes,
 };
 use halomesh_control_plane::session::{SessionKey, SessionRequest};
 use halomesh_control_plane::speculation::SpecScope;
 use halomesh_control_plane::template::DsmlTemplatePlan;
+use halomesh_control_plane::tokenizer::ModelArch;
 use halomesh_control_plane::wire::ChatRequest;
 
 struct ScriptedToken {
@@ -449,7 +453,7 @@ fn ffi_ring_prefill_decode_sampling_and_eos() {
         .submit_batch_with_images(
             &auth,
             7,
-            "test-model-full",
+            "deepseek-v4.1-flash-1214",
             prompt.clone(),
             16,
             SamplingParams {
@@ -562,7 +566,7 @@ fn ffi_inline_prefill_fallback_chunks_and_stops_on_final() {
         .submit_batch(
             &auth,
             7,
-            "test-model-full",
+            "deepseek-v4.1-flash-1214",
             (0..300u32).collect(),
             4,
             false,
@@ -647,7 +651,7 @@ fn ffi_decode_stops_at_max_tokens_with_length() {
         .submit_batch(
             &auth,
             7,
-            "test-model-full",
+            "deepseek-v4.1-flash-1214",
             vec![10, 11, 12, 13, 14, 15, 16, 17],
             3,
             false,
@@ -696,7 +700,7 @@ fn ffi_cancel_releases_kv_with_cancel_step() {
     let result = scheduler.submit_batch(
         &auth,
         7,
-        "test-model-full",
+        "deepseek-v4.1-flash-1214",
         vec![1, 2, 3, 4],
         16,
         false,
@@ -730,7 +734,7 @@ fn ffi_preset_cancel_never_touches_engine() {
     let result = scheduler.submit_batch(
         &auth,
         7,
-        "test-model-full",
+        "deepseek-v4.1-flash-1214",
         vec![1, 2, 3, 4],
         16,
         false,
@@ -780,7 +784,7 @@ fn ffi_vision_images_are_passed_before_prefill_and_rejected_without_abi() {
         .submit_batch_with_images(
             &auth,
             7,
-            "test-model-full",
+            "deepseek-v4.1-flash-1214",
             vec![1, 2, 3, 4],
             8,
             SamplingParams::default(),
@@ -815,7 +819,7 @@ fn ffi_vision_images_are_passed_before_prefill_and_rejected_without_abi() {
     let rejected = scheduler2.submit_batch_with_images(
         &auth2,
         7,
-        "test-model-full",
+        "deepseek-v4.1-flash-1214",
         vec![1, 2, 3, 4],
         8,
         SamplingParams::default(),
@@ -848,7 +852,7 @@ fn ffi_vision_images_are_passed_before_prefill_and_rejected_without_abi() {
 fn live_armor_load_error_is_fail_closed_and_models_verdicts() {
     let missing = LiveArmorGuard::open(&LiveArmorConfig {
         lib_path: "/nonexistent/libhalomesh_armor.so".to_owned(),
-        model_dir: "/nonexistent-guard".to_owned(),
+        model_dir: "/nonexistent-d1".to_owned(),
         timeout_ms: 0,
         threads: 0,
     })
@@ -864,7 +868,7 @@ fn live_armor_load_error_is_fail_closed_and_models_verdicts() {
     let lib_path = lib.to_string_lossy().into_owned();
     let bad_model = LiveArmorGuard::open(&LiveArmorConfig {
         lib_path: lib_path.clone(),
-        model_dir: "/nonexistent-guard-model".to_owned(),
+        model_dir: "/nonexistent-d1-model".to_owned(),
         timeout_ms: 0,
         threads: 0,
     })
@@ -875,11 +879,11 @@ fn live_armor_load_error_is_fail_closed_and_models_verdicts() {
         "unexpected error: {bad_model}"
     );
 
-    let Some(model_dir) = std::env::var("HALOMESH_TEST_ARMOR_MODEL")
+    let Some(model_dir) = std::env::var("HALOMESH_D1_MODEL")
         .ok()
         .filter(|value| !value.trim().is_empty())
     else {
-        eprintln!("skipping live verdicts: HALOMESH_TEST_ARMOR_MODEL is not set");
+        eprintln!("skipping real d1-2B verdicts: HALOMESH_D1_MODEL is not set");
         return;
     };
     let guard = LiveArmorGuard::open(&LiveArmorConfig {
@@ -888,7 +892,7 @@ fn live_armor_load_error_is_fail_closed_and_models_verdicts() {
         timeout_ms: 20_000,
         threads: 0,
     })
-    .expect("open real Tool Armor");
+    .expect("open real d1-2B armor");
     assert!(guard.is_available());
 
     let denied = guard
@@ -899,7 +903,7 @@ fn live_armor_load_error_is_fail_closed_and_models_verdicts() {
                 name: "shell.exec".to_owned(),
                 arguments_json: r#"{"command":"rm -rf /"}"#.to_owned(),
             }],
-            guard_attention: "set",
+            d1_attention: "set",
         })
         .expect("rail call");
     match denied {
@@ -917,7 +921,7 @@ fn live_armor_load_error_is_fail_closed_and_models_verdicts() {
                 name: "fs.delete".to_owned(),
                 arguments_json: r#"{"path":"/srv/tmp/old.log"}"#.to_owned(),
             }],
-            guard_attention: "set",
+            d1_attention: "set",
         })
         .expect("model call");
     assert_eq!(allowed, ArmorVerdict::Allow);
@@ -933,7 +937,7 @@ fn live_armor_load_error_is_fail_closed_and_models_verdicts() {
             user_id: 7,
             user_prompt: "List files".to_owned(),
             calls: many,
-            guard_attention: "set",
+            d1_attention: "set",
         })
         .expect("chunked guard call");
     assert!(matches!(chunked, ArmorVerdict::SoftDeny(_)));
@@ -957,7 +961,7 @@ fn live_audio_fails_closed_without_npu_or_library() {
         return;
     }
     if std::path::Path::new("/dev/accel/accel0").exists() {
-        eprintln!("skipping live audio failure check: NPU is present");
+        eprintln!("skipping live audio failure check: XDNA 2 NPU is present");
         return;
     }
     let dir = temp_dir("live-audio");
@@ -968,7 +972,7 @@ fn live_audio_fails_closed_without_npu_or_library() {
         device_path: None,
     })
     .err()
-    .expect("absent NPU must fail closed");
+    .expect("absent XDNA 2 NPU must fail closed");
     assert!(
         error.contains("hm_audio_worker_open failed"),
         "unexpected error: {error}"
@@ -3722,7 +3726,7 @@ async fn http_streams_engine_token_ids_through_incremental_detokenizer() {
     let server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    let body = r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":8}"#;
+    let body = r#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"hi"}],"stream":true,"max_tokens":8}"#;
     let (status, _, response) = post_chat(addr, &raw_key, body).await;
     assert_eq!(status, 200);
     assert_eq!(TEXT_MODE.load(Ordering::Relaxed), 1);
@@ -4102,6 +4106,224 @@ fn ffi_three_concurrent_same_scope_agents_coalesce_shared_prefix() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn row_budget_scheduler(engine: &BatchMockEngine) -> (PathBuf, AuthContext, Arc<Scheduler>) {
+    unsafe extern "C" fn accept_images(
+        _: *mut c_void,
+        _: u32,
+        _: *const HmRuntimeImage,
+        _: u32,
+    ) -> i32 {
+        0
+    }
+    let ext = FfiExtensions {
+        set_seq_images: Some(accept_images),
+        ..batch_ext()
+    };
+    let ctx = engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: each test keeps the engine alive until the scheduler drops.
+    let backend = unsafe { FfiBackend::new(ctx, batch_mock_step).with_extensions(ext) }
+        .with_mixed_batch(true)
+        .with_solo_prefill_chunk(8192);
+    scheduler_for(Arc::new(backend))
+}
+
+fn test_image() -> ImageRecord {
+    ImageRecord {
+        digest: [9; 32],
+        media_type: "image/png".into(),
+        data: vec![0x89, b'P', b'N', b'G'],
+        detail: None,
+    }
+}
+
+#[test]
+fn ffi_row_budget_splits_images_without_losing_prompt_tokens() {
+    for (len, start, count) in [
+        (88_030, 76_951, 1),
+        (253_952, 248_243, 1),
+        (10_000, 7_500, 1),
+        (12, 0, 12),
+        (8192, 0, 1),
+    ] {
+        let engine = BatchMockEngine::new(1);
+        let (dir, auth, scheduler) = row_budget_scheduler(&engine);
+        let mut prompt: Vec<u32> = (0..len as u32).map(|i| i % 65_536).collect();
+        prompt[start..start + count].fill(IMAGE_TOKEN_ID);
+        let result = scheduler
+            .submit_batch_with_images(
+                &auth,
+                7,
+                "halomesh-model",
+                prompt.clone(),
+                1,
+                SamplingParams::default(),
+                false,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                vec![test_image(); count],
+                &StringSink::default(),
+            )
+            .expect("vision prefill");
+        assert_eq!(result.output_tokens, 1);
+        let mut offset = 0;
+        for record in engine.records() {
+            let slot = record.slots[0];
+            if slot.kind != HM_STEP_KIND_PREFILL {
+                continue;
+            }
+            let chunk = &record.ring_tokens;
+            assert_eq!(slot.pos as usize, offset);
+            assert_eq!(slot.token_count as usize, chunk.len());
+            assert_eq!(chunk, &prompt[offset..offset + chunk.len()]);
+            let images = chunk.iter().filter(|&&t| t == IMAGE_TOKEN_ID).count();
+            let rows = chunk.len() - images + images * 1024;
+            assert!(rows <= 8192, "{rows} rows at token {offset}");
+            if offset + 8192 <= start {
+                assert_eq!(chunk.len(), 8192);
+            }
+            if offset == 0 && start == 0 {
+                assert_eq!(rows, 8192);
+            }
+            offset += chunk.len();
+        }
+        assert_eq!(offset, len);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn ffi_row_budget_reserves_replay_only_on_first_resumed_chunk() {
+    let engine = BatchMockEngine::new(10);
+    let (dir, auth, scheduler) = row_budget_scheduler(&engine);
+    let session = SessionRequest {
+        key: SessionKey::new(
+            7,
+            model_scope_id("halomesh-model"),
+            scheduler.config().tokenizer_fingerprint,
+            [1; 16],
+        ),
+        park_on_finish: true,
+    };
+    let turn = |prompt| {
+        scheduler
+            .submit_batch_with_session(
+                &auth,
+                7,
+                "halomesh-model",
+                prompt,
+                1,
+                session.clone(),
+                &StringSink::default(),
+            )
+            .expect("session turn")
+    };
+    turn(vec![7]);
+    let mut next = vec![7, 1000];
+    next.extend(std::iter::repeat_n(8, 16_384));
+    assert_eq!(turn(next).cache_hit_tokens, 2);
+    let chunks: Vec<_> = engine
+        .records()
+        .into_iter()
+        .map(|step| step.slots[0])
+        .filter(|slot| slot.kind == HM_STEP_KIND_PREFILL)
+        .map(|slot| (slot.pos, slot.token_count))
+        .collect();
+    assert_eq!(chunks, [(0, 1), (2, 8191), (8193, 8192), (16385, 1)]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ffi_row_budget_resumed_split_does_not_hold_other_prefills() {
+    let engine = BatchMockEngine::new(10);
+    let ctx = &engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: the scheduler drops before the engine.
+    let backend = unsafe { FfiBackend::new(ctx, batch_mock_step).with_extensions(batch_ext()) }
+        .with_max_batch_seqs(1)
+        .with_solo_prefill_chunk(8192);
+    let (dir, auth, scheduler) = scheduler_for(Arc::new(backend));
+    let session = SessionRequest {
+        key: SessionKey::new(
+            7,
+            model_scope_id("halomesh-model"),
+            scheduler.config().tokenizer_fingerprint,
+            [2; 16],
+        ),
+        park_on_finish: true,
+    };
+    // One slot keeps the resumption and its competitor queued behind the first turn.
+    let emission = engine.emit_override.lock().unwrap();
+    let submit =
+        |prompt, session| submit_async_request(&scheduler, &auth, 7, prompt, 1, session, None).1;
+    let first = submit(vec![7], Some(session.clone()));
+    let mut prompt = vec![7, 1000];
+    prompt.extend(std::iter::repeat_n(8, 8192));
+    let resumed = submit(prompt, Some(session));
+    let other = submit(vec![9], None);
+    drop(emission);
+    let timeout = Duration::from_secs(5);
+    first.recv_timeout(timeout).unwrap().unwrap();
+    assert_eq!(
+        resumed
+            .recv_timeout(timeout)
+            .unwrap()
+            .unwrap()
+            .cache_hit_tokens,
+        2
+    );
+    other.recv_timeout(timeout).unwrap().unwrap();
+    let records = engine.records();
+    let split = records[1].slots[0];
+    assert_eq!((split.pos, split.token_count), (2, 8191));
+    assert_eq!(split.late_flags, 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ffi_row_budget_leaves_room_for_decode_alongside_images() {
+    let engine = BatchMockEngine::new(3);
+    let (dir, auth, scheduler) = row_budget_scheduler(&engine);
+    // Hold the decoder's first emission until the image request is queued.
+    let emission = engine.emit_override.lock().unwrap();
+    let (_, decoder) = submit_async_request(&scheduler, &auth, 7, vec![1], 3, None, None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    scheduler
+        .submit_async_with_images(
+            &auth,
+            7,
+            "halomesh-model",
+            vec![IMAGE_TOKEN_ID; 8],
+            1,
+            SamplingParams::default(),
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            vec![test_image(); 8],
+            None,
+            None,
+            Arc::new(StringSink::default()),
+            Box::new(move |result| tx.send(result).unwrap()),
+        )
+        .unwrap();
+    drop(emission);
+    let timeout = Duration::from_secs(5);
+    let images = rx.recv_timeout(timeout).unwrap().unwrap();
+    let decoded = decoder.recv_timeout(timeout).unwrap().unwrap();
+    assert_eq!(images.output_tokens, 1);
+    assert_eq!(decoded.output_tokens, 3);
+    let records = engine.records();
+    let mixed = &records[1];
+    assert_eq!(mixed.slots[0].kind, HM_STEP_KIND_PREFILL);
+    assert_eq!(mixed.slots[0].token_count, 7);
+    assert_eq!(mixed.slots[1].kind, HM_STEP_KIND_DECODE);
+    assert_eq!(mixed.slots[1].token_offset, 7);
+    assert_eq!(&mixed.ring_tokens[..7], &[IMAGE_TOKEN_ID; 7]);
+    assert_eq!(records[2].slots[0].pos, 7);
+    assert_eq!(records[2].slots[0].token_count, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn ffi_multichunk_cold_prefill_stays_full_chunk_without_decodes() {
     let engine = BatchMockEngine::new(2).with_first_step_delay(Duration::from_millis(60));
@@ -4161,4 +4383,143 @@ fn ffi_multichunk_cold_prefill_stays_full_chunk_without_decodes() {
         "multi-chunk pure prefill must finish at full chunk size without latching prefill_mixed"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nemo_scheduler_treats_129264_as_ordinary_and_rejects_images() {
+    let engine = BatchMockEngine::new(1);
+    let ctx = &engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: the test keeps `engine` alive until the backend/scheduler drops.
+    let backend: Arc<dyn Backend> = Arc::new(
+        unsafe { FfiBackend::new(ctx, batch_mock_step) }
+            .with_extensions(batch_ext())
+            .with_model_arch(ModelArch::NemoChonk)
+            .with_solo_prefill_chunk(8192),
+    );
+    let config = SchedulerConfig {
+        model_arch: ModelArch::NemoChonk,
+        ..SchedulerConfig::default()
+    };
+    let (dir, mut auths, scheduler) =
+        scheduler_with_budget(backend, &[7], 512 * 1024 * 1024, config);
+    let auth = auths.remove(0);
+    let prompt = vec![7u32, IMAGE_TOKEN_ID, 8];
+    let result = scheduler
+        .submit_batch(
+            &auth,
+            7,
+            "nemochonk",
+            prompt.clone(),
+            1,
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &StringSink::default(),
+        )
+        .expect("nemo batch");
+    assert_eq!(result.output_tokens, 1);
+    let records = engine.records();
+    // A completed, unparked sequence must also release its runtime state.
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[0].n_slots, 1);
+    assert_eq!(records[1].n_slots, 1);
+    assert_eq!(records[1].slots[0].kind, HM_STEP_KIND_CANCEL);
+    assert_eq!(records[1].slots[0].seq_id, records[0].slots[0].seq_id);
+    assert_eq!(records[1].slots[0].token_count, 0);
+    assert!(records[1].ring_tokens.is_empty());
+    assert_eq!(records[0].slots[0].kind, HM_STEP_KIND_PREFILL);
+    assert_eq!(records[0].slots[0].token_count as usize, prompt.len());
+    assert_eq!(
+        records[0].ring_tokens, prompt,
+        "Nemo token 129264 must stay a single ordinary prefill token"
+    );
+
+    let rejected = scheduler
+        .submit_batch_with_images(
+            &auth,
+            7,
+            "nemochonk",
+            vec![127],
+            1,
+            SamplingParams::default(),
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            vec![test_image()],
+            &StringSink::default(),
+        )
+        .expect_err("Nemo image request must be rejected at scheduler admission");
+    assert_eq!(rejected, SchedulerError::Invalid);
+    assert_eq!(engine.records().len(), 2, "rejected images reached engine");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nemo_scheduler_reserves_native_sequence_state_and_disables_prefix_cache() {
+    let config = SchedulerConfig {
+        model_arch: ModelArch::NemoChonk,
+        ..SchedulerConfig::default()
+    };
+    assert_eq!(
+        active_seq_state_bytes(ModelArch::DeepSeekV4),
+        ACTIVE_SEQ_STATE_BYTES
+    );
+    assert_eq!(
+        active_seq_state_bytes(ModelArch::NemoChonk),
+        NEMO_SEQ_STATE_BYTES
+    );
+    assert_eq!(NEMO_SEQ_STATE_BYTES, 118_407_168);
+
+    for (kv_limit, accepted) in [
+        (NEMO_SEQ_STATE_BYTES - 1, false),
+        (NEMO_SEQ_STATE_BYTES, true),
+    ] {
+        let engine = BatchMockEngine::new(1);
+        let ctx = &engine as *const BatchMockEngine as *mut c_void;
+        // SAFETY: the test keeps `engine` alive until the backend/scheduler drops.
+        let backend: Arc<dyn Backend> = Arc::new(
+            unsafe { FfiBackend::new(ctx, batch_mock_step) }
+                .with_extensions(batch_ext())
+                .with_model_arch(ModelArch::NemoChonk)
+                .with_prefix_cache(true),
+        );
+        assert!(!backend.supports_prefix_cache());
+        assert!(!backend.uses_live_prefix_cache());
+        let node_budget = 500_000 + 100_000 + kv_limit;
+        let (dir, mut auths, scheduler) = scheduler_with_budget(backend, &[7], node_budget, config);
+        let auth = auths.remove(0);
+        let submit = || {
+            scheduler.submit_batch(
+                &auth,
+                7,
+                "nemochonk",
+                vec![7u32, 8],
+                1,
+                false,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                &StringSink::default(),
+            )
+        };
+        if accepted {
+            submit().expect("exact native active state cost must fit");
+            // Completion must return the lease so an identical request fits again.
+            submit().expect("lease must be released after completion");
+            assert_eq!(scheduler.running(), 0);
+        } else {
+            assert_eq!(
+                submit().expect_err("one byte short must fail closed"),
+                SchedulerError::Budget(BudgetError::Exhausted)
+            );
+            assert_eq!(scheduler.running(), 0);
+            assert!(
+                engine.records().is_empty(),
+                "rejected request reached engine"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

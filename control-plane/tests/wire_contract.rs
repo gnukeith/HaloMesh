@@ -268,7 +268,7 @@ async fn sse_contract_think_dsmsl_parallel_tool_calls_and_usage() {
     );
     let (addr, server) = spawn(state).await;
     let bearer = format!("Bearer {key}");
-    let body = br#"{"model":"test-model","messages":[{"role":"user","content":"use tools"}],"stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":64,"tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"write"}}]}"#;
+    let body = br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"use tools"}],"stream":true,"stream_options":{"include_usage":true},"max_completion_tokens":64,"tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"write"}}]}"#;
     let (status, head, response_body) = http_request(
         addr,
         "POST",
@@ -294,7 +294,7 @@ async fn sse_contract_think_dsmsl_parallel_tool_calls_and_usage() {
     let id = chunks[0]["id"].as_str().expect("id").to_owned();
     assert!(!id.is_empty());
     let model = chunks[0]["model"].as_str().expect("model").to_owned();
-    assert_eq!(model, "test-model");
+    assert_eq!(model, "deepseek-v4.1");
     assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
     for chunk in &chunks {
         assert_eq!(chunk["id"], id);
@@ -414,7 +414,7 @@ async fn non_stream_dsmsl_shape_and_reasoning() {
     );
     let (addr, server) = spawn(state).await;
     let bearer = format!("Bearer {key}");
-    let body = br#"{"model":"test-model","messages":[{"role":"user","content":"use tools"}],"max_completion_tokens":64,"seed":7}"#;
+    let body = br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"use tools"}],"max_completion_tokens":64,"seed":7}"#;
     let (status, _, response) = http_request(
         addr,
         "POST",
@@ -453,7 +453,7 @@ async fn non_stream_dsmsl_shape_and_reasoning() {
 }
 
 #[tokio::test]
-async fn armor_runs_post_emission_batched_with_guard_attention_set() {
+async fn armor_runs_post_emission_batched_with_d1_attention_set() {
     let dir = temp_dir("armor");
     let keys =
         Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
@@ -483,7 +483,7 @@ async fn armor_runs_post_emission_batched_with_guard_attention_set() {
     );
     let (addr, server) = spawn(state).await;
     let bearer = format!("Bearer {key}");
-    let body = br#"{"model":"test-model","messages":[{"role":"user","content":"do both"}],"tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"write"}}],"max_tokens":16}"#;
+    let body = br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"do both"}],"tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"write"}}],"max_tokens":16}"#;
     let (status, _, response) = http_request(
         addr,
         "POST",
@@ -502,7 +502,7 @@ async fn armor_runs_post_emission_batched_with_guard_attention_set() {
         assert_eq!(jobs[0].calls.len(), 2);
         assert_eq!(jobs[0].calls[0].name, "read");
         assert_eq!(jobs[0].calls[1].name, "write");
-        assert_eq!(jobs[0].guard_attention, "set");
+        assert_eq!(jobs[0].d1_attention, "set");
         assert_eq!(jobs[0].user_prompt, "[authority]\ncurrent: do both");
     }
     let events = log.lock().expect("log").clone();
@@ -630,7 +630,7 @@ async fn auth_before_json_parse_and_duplicate_opt_out_validation() {
     assert_eq!(status, 400);
 
     let valid =
-        br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#;
+        br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"hi"}],"max_tokens":4}"#;
     let (status, _, _) = http_request(
         addr,
         "POST",
@@ -705,10 +705,10 @@ async fn multimodal_image_url_hash_is_in_prefix_cache_key() {
     let bearer = format!("Bearer {key}");
     let long_text = "describe this image in detail ".repeat(80);
     let body_a = format!(
-        r#"{{"model":"test-model","messages":[{{"role":"user","content":[{{"type":"text","text":{long_text:?}}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,AAAA","detail":"high"}}}}]}}],"max_tokens":4}}"#
+        r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":[{{"type":"text","text":{long_text:?}}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,AAAA","detail":"high"}}}}]}}],"max_tokens":4}}"#
     );
     let body_b = format!(
-        r#"{{"model":"test-model","messages":[{{"role":"user","content":[{{"type":"text","text":{long_text:?}}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,BBBB","detail":"high"}}}}]}}],"max_tokens":4}}"#
+        r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":[{{"type":"text","text":{long_text:?}}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,BBBB","detail":"high"}}}}]}}],"max_tokens":4}}"#
     );
     let call = |body: &[u8]| {
         let bearer = bearer.clone();
@@ -771,7 +771,7 @@ async fn streaming_flushes_first_token_before_backend_finishes() {
     );
     let (addr, server) = spawn(state).await;
     let bearer = format!("Bearer {key}");
-    let body = br#"{"model":"test-model","messages":[{"role":"user","content":"stream"}],"stream":true,"max_tokens":4}"#;
+    let body = br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"stream"}],"stream":true,"max_tokens":4}"#;
     let mut stream = TcpStream::connect(addr).await.expect("connect");
     let head = format!(
         "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: {bearer}\r\nContent-Length: {}\r\n\r\n",
@@ -981,7 +981,7 @@ async fn joint_context_and_vision_and_ready_gates_fail_closed() {
     let (addr, server) = spawn(state).await;
     let bearer = format!("Bearer {key}");
     // prompt + max_tokens > max_context must be rejected before the backend runs.
-    let body = br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"max_tokens":262144}"#;
+    let body = br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"hi"}],"max_tokens":262144}"#;
     let (status, _, _) = http_request(
         addr,
         "POST",
@@ -995,7 +995,7 @@ async fn joint_context_and_vision_and_ready_gates_fail_closed() {
     assert_eq!(backend.call_count(), 0);
 
     // Vision defaults to disabled: even a valid data URI must fail closed.
-    let image_body = br#"{"model":"test-model","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}],"max_tokens":4}"#;
+    let image_body = br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}],"max_tokens":4}"#;
     let (status, _, _) = http_request(
         addr,
         "POST",
@@ -1008,7 +1008,7 @@ async fn joint_context_and_vision_and_ready_gates_fail_closed() {
     assert_eq!(status, 400);
 
     // Named tool_choice must reference a real tool.
-    let bad_choice = br#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"tools":[{"type":"function","function":{"name":"read"}}],"tool_choice":{"type":"function","function":{"name":"missing"}}}"#;
+    let bad_choice = br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"hi"}],"max_tokens":4,"tools":[{"type":"function","function":{"name":"read"}}],"tool_choice":{"type":"function","function":{"name":"missing"}}}"#;
     let (status, _, _) = http_request(
         addr,
         "POST",
@@ -1066,7 +1066,7 @@ async fn sse_drains_final_frame_after_fast_producer_finish() {
     let (addr, server) = spawn(state).await;
     let bearer = format!("Bearer {key}");
     for _ in 0..20 {
-        let body = br#"{"model":"test-model","messages":[{"role":"user","content":"drain"}],"stream":true,"max_tokens":4}"#;
+        let body = br#"{"model":"deepseek-v4.1","messages":[{"role":"user","content":"drain"}],"stream":true,"max_tokens":4}"#;
         let (status, _, response_body) = http_request(
             addr,
             "POST",
@@ -1093,7 +1093,7 @@ async fn models_lists_configured_model_id_and_ready_matches_backend() {
     let user = keys.add_key(Some(73), false, false).expect("user");
     let key = user.raw_key.clone();
     let config = AppConfig {
-        served_model: "test-model-full".to_owned(),
+        served_model: "deepseek-v4.1-flash-1214".to_owned(),
         ..Default::default()
     };
     let state = make_state(
@@ -1116,7 +1116,7 @@ async fn models_lists_configured_model_id_and_ready_matches_backend() {
     .await;
     assert_eq!(status, 200);
     let json: serde_json::Value = serde_json::from_slice(&body).expect("models json");
-    assert_eq!(json["data"][0]["id"], "test-model-full");
+    assert_eq!(json["data"][0]["id"], "deepseek-v4.1-flash-1214");
     let (ready_status, _, ready_body) = http_request(addr, "GET", "/ready", &[], "", b"").await;
     assert_eq!(ready_status, 200);
     assert!(String::from_utf8_lossy(&ready_body).contains("\"backend\":true"));
@@ -1191,7 +1191,7 @@ async fn armor_gate_fail_closed_parity_across_streaming_and_non_streaming() {
         let bearer = format!("Bearer {key}");
         let tools = r#""tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"write"}}]"#;
         let non_stream = format!(
-            r#"{{"model":"test-model","messages":[{{"role":"user","content":"read a.rs"}}],{tools},"max_tokens":16}}"#
+            r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":"read a.rs"}}],{tools},"max_tokens":16}}"#
         );
         let (status, _, body) = http_request(
             addr,
@@ -1208,7 +1208,7 @@ async fn armor_gate_fail_closed_parity_across_streaming_and_non_streaming() {
         assert!(!text.contains("\"tool_calls\""), "must not allow tool call");
 
         let stream = format!(
-            r#"{{"model":"test-model","messages":[{{"role":"user","content":"read a.rs"}}],{tools},"stream":true,"max_tokens":16}}"#
+            r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":"read a.rs"}}],{tools},"stream":true,"max_tokens":16}}"#
         );
         let (status, _, body) = http_request(
             addr,
@@ -1274,7 +1274,7 @@ impl ArmorGuard for CancellableArmor {
 fn armor_tool_request(stream: bool) -> String {
     let tools = r#""tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"write"}}]"#;
     format!(
-        r#"{{"model":"test-model","messages":[{{"role":"user","content":"read a.rs"}}],{tools},"stream":{stream},"max_tokens":16}}"#
+        r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":"read a.rs"}}],{tools},"stream":{stream},"max_tokens":16}}"#
     )
 }
 
@@ -1368,7 +1368,7 @@ async fn armor_ambiguous_history_and_oversized_authority_return_distinct_422() {
     let tools = r#""tools":[{"type":"function","function":{"name":"read"}},{"type":"function","function":{"name":"write"}}]"#;
 
     let ambiguous = format!(
-        r#"{{"model":"test-model","messages":[{{"role":"user","content":"Replace colour with color."}},{{"role":"user","content":"\u200b   "}}],{tools},"max_tokens":16}}"#
+        r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":"Replace colour with color."}},{{"role":"user","content":"\u200b   "}}],{tools},"max_tokens":16}}"#
     );
     let (status, _, body) = http_request(
         addr,
@@ -1386,7 +1386,7 @@ async fn armor_ambiguous_history_and_oversized_authority_return_distinct_422() {
     assert!(armor.jobs.lock().expect("jobs").is_empty());
 
     let oversized = format!(
-        r#"{{"model":"test-model","messages":[{{"role":"user","content":"Never touch production DB. {}"}}],{tools},"max_tokens":16}}"#,
+        r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":"Never touch production DB. {}"}}],{tools},"max_tokens":16}}"#,
         "Do benign work. ".repeat(600)
     );
     let (status, _, body) = http_request(
@@ -1405,7 +1405,7 @@ async fn armor_ambiguous_history_and_oversized_authority_return_distinct_422() {
     assert!(armor.jobs.lock().expect("jobs").is_empty());
 
     let stream = format!(
-        r#"{{"model":"test-model","messages":[{{"role":"user","content":"Replace colour with color."}},{{"role":"user","content":"\u200b   "}}],{tools},"stream":true,"max_tokens":16}}"#
+        r#"{{"model":"deepseek-v4.1","messages":[{{"role":"user","content":"Replace colour with color."}},{{"role":"user","content":"\u200b   "}}],{tools},"stream":true,"max_tokens":16}}"#
     );
     let (status, _, body) = http_request(
         addr,
@@ -1475,6 +1475,155 @@ async fn armor_timeout_cancels_worker_and_releases_burst_guard() {
     assert!(!scheduler.fabric_gate().burst_active());
     assert_eq!(scheduler.fabric_gate().burst_waiting(), 0);
     assert!(scheduler.fabric_gate().try_enter_decode().is_some());
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct RejectingBackend {
+    detail: String,
+    calls: AtomicU64,
+}
+
+impl Backend for RejectingBackend {
+    fn submit_batch(
+        &self,
+        _ticket: &DispatchTicket,
+        _request: &BatchRequest,
+        _sink: &dyn TokenSink,
+    ) -> Result<BatchResult, BackendError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Err(BackendError::Rejected(self.detail.clone()))
+    }
+}
+
+fn rejection_reference(message: &str) -> String {
+    let reference = message
+        .strip_prefix("model backend rejected request (reference ")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .expect("rejection message must use generic prefix with reference wrapper");
+    let hex = reference
+        .strip_prefix("chatcmpl-")
+        .expect("rejection reference must use completion id prefix");
+    assert_eq!(hex.len(), 24, "rejection reference hex must be 24 chars");
+    assert!(
+        hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "rejection reference must be lowercase hex"
+    );
+    reference.to_owned()
+}
+
+#[tokio::test]
+async fn backend_rejection_contract_for_vision_requests() {
+    let dir = temp_dir("reject-contract");
+    let keys =
+        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
+    let user = keys.add_key(Some(94), true, false).expect("user");
+    let key = user.raw_key.clone();
+    let detail = "SECRET_BACKEND_DETAIL /srv/private/model.bin data:image/png;base64,AAAA x-request-id=HEADER_ID_CANARY";
+    let backend = Arc::new(RejectingBackend {
+        detail: detail.to_owned(),
+        calls: AtomicU64::new(0),
+    });
+    let state = make_state(
+        keys,
+        backend.clone(),
+        Arc::new(UnavailableArmor),
+        Arc::new(UnavailableAudio),
+        AppConfig {
+            vision_enabled: true,
+            ..AppConfig::default()
+        },
+    );
+    let (addr, server) = spawn(state).await;
+    let bearer = format!("Bearer {key}");
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let canaries = [
+        ("backend_detail", detail),
+        ("backend_detail_marker", "SECRET_BACKEND_DETAIL"),
+        ("prompt", "PROMPT_SECRET_CANARY"),
+        ("model", "MODEL_SECRET_CANARY"),
+        ("header_id", "HEADER_ID_CANARY"),
+        ("media_type", "data:image/png"),
+        ("encoding", "base64"),
+        ("path", "/srv/private"),
+        ("api_key", key.as_str()),
+    ];
+    let assert_absent = |text: &str, include_model: bool| {
+        for &(label, needle) in &canaries {
+            if !include_model && label == "model" {
+                continue;
+            }
+            assert!(!text.contains(needle), "sensitive field leaked: {label}");
+        }
+    };
+
+    let mut references = Vec::new();
+    for stream in [false, true] {
+        let req_body = format!(
+            r#"{{"model":"MODEL_SECRET_CANARY","messages":[{{"role":"user","content":[{{"type":"text","text":"PROMPT_SECRET_CANARY describe"}},{{"type":"image_url","image_url":{{"url":"{png}","detail":"high"}}}}]}}],"max_tokens":4,"stream":{stream}}}"#
+        );
+        let (status, head, response) = http_request(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[
+                ("Authorization", bearer.as_str()),
+                ("X-Request-Id", "HEADER_ID_CANARY"),
+            ],
+            "application/json",
+            req_body.as_bytes(),
+        )
+        .await;
+        assert_eq!(status, if stream { 200 } else { 500 });
+        assert_absent(&head, true);
+        let body = String::from_utf8(response).expect("utf8 response");
+        assert_absent(&format!("{head}\n{body}"), !stream);
+
+        let (error_obj, role_id) = if stream {
+            assert!(
+                head.to_ascii_lowercase().contains("text/event-stream"),
+                "streaming response must be SSE"
+            );
+            let events: Vec<serde_json::Value> = sse_events(&body)
+                .into_iter()
+                .filter(|event| event != "[DONE]")
+                .map(|event| serde_json::from_str(&event).expect("SSE event JSON"))
+                .collect();
+            let role = events
+                .iter()
+                .find(|event| event["choices"][0]["delta"]["role"] == "assistant")
+                .expect("SSE role event present");
+            assert_eq!(role["model"].as_str(), Some("MODEL_SECRET_CANARY"));
+            let error = events
+                .iter()
+                .find_map(|event| event.get("error"))
+                .expect("SSE error object present")
+                .clone();
+            assert!(error.get("model").is_none());
+            assert!(!error.to_string().contains("MODEL_SECRET_CANARY"));
+            (error, role["id"].as_str().map(str::to_owned))
+        } else {
+            let json: serde_json::Value = serde_json::from_str(&body).expect("error json");
+            (json["error"].clone(), None)
+        };
+        assert_eq!(error_obj["type"], "server_error");
+        assert_eq!(error_obj["code"], 500);
+        let reference = rejection_reference(
+            error_obj["message"]
+                .as_str()
+                .expect("rejection error message string"),
+        );
+        if let Some(id) = role_id {
+            assert_eq!(
+                id, reference,
+                "SSE rejection reference must match role chunk completion id"
+            );
+        }
+        references.push(reference);
+    }
+    assert_ne!(references[0], references[1]);
+    assert_eq!(backend.calls.load(Ordering::Relaxed), 2);
+
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

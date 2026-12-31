@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use halomesh_control_plane::ffi::{
     Backend, DispatchTicket, FfiBackend, FinishReason, HM_ENGINE_ABI_VERSION, HM_KV_PAGE_BYTES,
-    HM_KV_PAGE_SLOTS, HmStepBatch, HmStepSlot, HmTokenCb, HmTokenEvent, MockBackend, RingSink,
-    StringSink, TOKEN_RING_CAP, TokenRing,
+    HM_KV_PAGE_SLOTS, HmLoadShardsReq, HmStepBatch, HmStepSlot, HmTokenCb, HmTokenEvent,
+    MockBackend, RingSink, StringSink, TOKEN_RING_CAP, TokenRing,
 };
 use halomesh_control_plane::keys::{KeyError, KeyStore};
 use halomesh_control_plane::prefix::{MemoryBudget, PrefixCache, PrefixError};
@@ -226,7 +226,7 @@ unsafe extern "C" fn fake_step(
 }
 
 #[test]
-fn ffi_abi_v3_layout_and_streaming_callback() {
+fn ffi_abi_v4_layout_and_streaming_callback() {
     assert_eq!(std::mem::size_of::<HmStepSlot>(), 48);
     assert_eq!(std::mem::offset_of!(HmStepSlot, new_pages), 24);
     assert_eq!(std::mem::offset_of!(HmStepSlot, total_prompt_tokens), 40);
@@ -235,6 +235,9 @@ fn ffi_abi_v3_layout_and_streaming_callback() {
     assert_eq!(std::mem::offset_of!(HmStepBatch, reserved0), 20);
     assert_eq!(std::mem::offset_of!(HmStepBatch, kv_generation), 24);
     assert_eq!(std::mem::offset_of!(HmStepBatch, slots), 248);
+    assert_eq!(std::mem::size_of::<HmLoadShardsReq>(), 80);
+    assert_eq!(std::mem::offset_of!(HmLoadShardsReq, gguf_paths), 64);
+    assert_eq!(std::mem::offset_of!(HmLoadShardsReq, gguf_count), 72);
     let batch = HmStepBatch::empty(1);
     assert_eq!(batch.reserved0, 0);
     assert_eq!(std::mem::offset_of!(HmStepBatch, inline_tokens), 12536);
@@ -292,7 +295,7 @@ fn ffi_abi_v3_layout_and_streaming_callback() {
         .submit_batch(
             &auth,
             auth.user_id,
-            "test-model",
+            "deepseek-v4.1",
             vec![1, 2, 3, 4],
             16,
             true,

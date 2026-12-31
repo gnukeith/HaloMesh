@@ -11,7 +11,7 @@ extern "C" {
 #define HM_ASSERT _Static_assert
 #endif
 
-#define HM_ENGINE_ABI_VERSION 3u
+#define HM_ENGINE_ABI_VERSION 4u
 #define HM_ENGINE_WORLD_SIZE 3u
 #define HM_STEP_MAX_SLOTS 256u
 #define HM_STEP_PAGE_MAP 4u
@@ -110,7 +110,8 @@ typedef enum hm_hmidx_dtype {
     HM_HMIDX_DTYPE_F64 = 3,
     HM_HMIDX_DTYPE_I8 = 4,
     HM_HMIDX_DTYPE_F8_E4M3 = 5,
-    HM_HMIDX_DTYPE_F8_E8M0 = 6
+    HM_HMIDX_DTYPE_F8_E8M0 = 6,
+    HM_HMIDX_DTYPE_I64 = 7
 } hm_hmidx_dtype_t;
 
 typedef enum hm_hmidx_axis {
@@ -124,7 +125,8 @@ typedef enum hm_hmidx_section {
     HM_HMIDX_SECTION_TEXT = 0,
     HM_HMIDX_SECTION_MTP = 1,
     HM_HMIDX_SECTION_VISION = 2,
-    HM_HMIDX_SECTION_PARALLEL_DRAFT = 3
+    HM_HMIDX_SECTION_DFLY = 3,
+    HM_HMIDX_SECTION_DSPINE2 = 4
 } hm_hmidx_section_kind_t;
 
 typedef enum hm_hmidx_storage {
@@ -193,7 +195,6 @@ HM_ASSERT(offsetof(hm_hmidx_header_t, manifest_sha256) == 96, "hmidx manifest di
 /* On-disk .hmidx v1 format remains stable at HM_HMIDX_ENGINE_ABI_VERSION (2u)
  * across live step-batch ABI revisions so existing shard files need no rebuild. */
 HM_ASSERT(HM_HMIDX_ENGINE_ABI_VERSION == 2u, "index ABI");
-#undef HM_ASSERT
 
 typedef struct {
     uint32_t seq_id;
@@ -231,7 +232,17 @@ typedef struct {
     uint32_t mtp_role;
     uint32_t vision_role;
     uint32_t verify_blake3; /* 0 or 1 */
+    /* Native NemoChonk target6: six ordered, nonempty, distinct GGUF split
+     * paths (shard 0..5). Must not be combined with legacy shard fields;
+     * mixed requests are rejected. */
+    const char *const *gguf_paths;
+    uint32_t gguf_count;
 } hm_load_shards_req_t;
+
+HM_ASSERT(sizeof(hm_load_shards_req_t) == 80, "load shards request size");
+HM_ASSERT(offsetof(hm_load_shards_req_t, gguf_paths) == 64, "gguf paths offset");
+HM_ASSERT(offsetof(hm_load_shards_req_t, gguf_count) == 72, "gguf count offset");
+#undef HM_ASSERT
 
 typedef struct {
     uint64_t resident_bytes;

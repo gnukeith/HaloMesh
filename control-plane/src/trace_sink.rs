@@ -1,4 +1,4 @@
-//! Non-blocking background trace forwarder for drafter training.
+//! Non-blocking background trace forwarder for DFly2 / DSpark distillation.
 //!
 //! Captures completed chat, thinking, and tool-call turns (including exact
 //! prompt and completion token IDs) and forwards them over HTTP/1.1 to a
@@ -322,7 +322,7 @@ mod tests {
         sink.try_emit(TracePayload {
             request_id: "req-42".to_owned(),
             ts_ms: 1_700_000_000_000,
-            model: "test-model-full".to_owned(),
+            model: "deepseek-v4.1-flash-1214".to_owned(),
             user_id: 3,
             stream: true,
             finish_reason: "stop".to_owned(),

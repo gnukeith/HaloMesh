@@ -236,7 +236,7 @@ HM_INLINE uint8_t encode4(float x) {
 }
 
 // Compensate for rounding in 1+exp(z), especially when it rounds to one.
-// ROCm 7.2 log1pf extracts its exponent via FP64 on the target architecture.
+// ROCm 7.2 log1pf extracts its exponent via FP64 on gfx1151.
 HM_INLINE float softplus(float z) {
     if (z > 20.f) return z;
     float e = expf(z), t = 1.f + e;

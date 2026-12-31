@@ -655,7 +655,6 @@ dependencies = [
  "bytes",
  "futures-util",
  "halomesh_core",
- "memchr",
  "serde",
  "serde_json",
  "sha2",

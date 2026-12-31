@@ -52,12 +52,16 @@ pub fn make_state(
     config: AppConfig,
 ) -> AppState {
     let budget = large_budget();
+    let tokenizer = tokenizer();
     let cache = Arc::new(Mutex::new(PrefixCache::new(budget.clone())));
     let scheduler = Arc::new(Scheduler::new(
         keys.clone(),
         budget,
         backend,
-        SchedulerConfig::default(),
+        SchedulerConfig {
+            tokenizer_fingerprint: tokenizer.hash(),
+            ..SchedulerConfig::default()
+        },
     ));
     AppState {
         keys,
@@ -67,7 +71,7 @@ pub fn make_state(
         armor,
         audio,
         metrics: Arc::new(Metrics::new()),
-        tokenizer: tokenizer(),
+        tokenizer,
         config,
     }
 }

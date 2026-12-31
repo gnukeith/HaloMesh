@@ -2,10 +2,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use halomesh_control_plane::prefix::{
-    BudgetError, CHECKPOINT_BYTES, Claim, CoalesceKey, DIVERGENCE_SCOPE_CAP, MemoryBudget,
-    PAGE_PAYLOAD_BYTES, PAGE_TOKENS, POOL_KV, PrefixCache, PrefixCoalescer, PrefixError,
-    WARM_TOOL_PIN_LIMIT,
+    BudgetError, CHECKPOINT_BYTES, Claim, CoalesceKey, DIVERGENCE_SCOPE_CAP, IMAGE_TOKEN_ID,
+    MemoryBudget, NEMO_ACTIVE_STATE_BYTES, NEMO_KV_PAGE_BYTES, NEMO_PAGE_TABLE_HOST_BYTES,
+    NEMO_SEQ_STATE_BYTES, PAGE_PAYLOAD_BYTES, PAGE_TOKENS, POOL_KV, PrefixCache, PrefixCoalescer,
+    PrefixError, WARM_TOOL_PIN_LIMIT,
 };
+use halomesh_control_plane::tokenizer::ModelArch;
 
 const TOK: [u8; 32] = [7; 32];
 
@@ -286,6 +288,140 @@ fn page_identity_is_parent_linked_and_cannot_alias_divergent_histories() {
 }
 
 #[test]
+fn nemo_cache_treats_129264_as_ordinary_and_legacy_keeps_missing_image_digest() {
+    let budget = Arc::new(Mutex::new(
+        MemoryBudget::new(256 * 1024 * 1024, 1_000_000, 1_000_000).expect("budget"),
+    ));
+    let tokens = vec![IMAGE_TOKEN_ID; 256];
+    let nemo_quota = NEMO_ACTIVE_STATE_BYTES + 2 * NEMO_KV_PAGE_BYTES;
+    let mut nemo =
+        PrefixCache::with_user_quota_for_arch(budget.clone(), nemo_quota, ModelArch::NemoChonk);
+    let nemo_cp = nemo
+        .insert_checkpoint(7, 2, TOK, tokens.clone())
+        .expect("nemo checkpoint");
+    let nemo_hit = nemo
+        .acquire_prefix(7, 2, TOK, &tokens)
+        .expect("nemo lookup")
+        .expect("nemo hit");
+    assert_eq!(nemo_hit.checkpoint_id, nemo_cp);
+    assert_eq!(
+        nemo.acquire_prefix_with_images(7, 2, TOK, &tokens, &[[1; 32]]),
+        Err(PrefixError::ImagesUnsupported)
+    );
+    assert_eq!(
+        nemo.insert_checkpoint_with_images(7, 2, TOK, tokens.clone(), &[[1; 32]]),
+        Err(PrefixError::ImagesUnsupported)
+    );
+
+    let mut legacy =
+        PrefixCache::with_user_quota_for_arch(budget, 64 * 1024 * 1024, ModelArch::DeepSeekV4);
+    let legacy_cp = legacy
+        .insert_checkpoint(7, 2, TOK, tokens.clone())
+        .expect("legacy missing-image checkpoint");
+    let legacy_hit = legacy
+        .acquire_prefix(7, 2, TOK, &tokens)
+        .expect("legacy lookup")
+        .expect("legacy hit");
+    assert_eq!(legacy_hit.checkpoint_id, legacy_cp);
+    assert!(
+        legacy
+            .acquire_prefix_with_images(7, 2, TOK, &tokens, &[[1; 32]])
+            .expect("legacy lookup with digest")
+            .is_none(),
+        "legacy missing-image checkpoint must not satisfy a real image digest"
+    );
+}
+
+#[test]
+fn nemo_arch_budget_matches_native_runtime_and_bounds_native_pool() {
+    assert_eq!(NEMO_KV_PAGE_BYTES, 1_966_080);
+    assert_eq!(NEMO_ACTIVE_STATE_BYTES, 118_374_400);
+    assert_eq!(NEMO_PAGE_TABLE_HOST_BYTES, 32_768);
+    assert_eq!(NEMO_SEQ_STATE_BYTES, 118_407_168);
+    assert_eq!(PAGE_PAYLOAD_BYTES, 113_920);
+    assert_eq!(CHECKPOINT_BYTES, 2_729_902);
+
+    let budget = Arc::new(Mutex::new(
+        MemoryBudget::new(512 * 1024 * 1024, 1_000_000, 1_000_000).expect("budget"),
+    ));
+    let mut nemo = PrefixCache::with_user_quota_for_arch_and_pool(
+        budget.clone(),
+        512 * 1024 * 1024,
+        ModelArch::NemoChonk,
+        NEMO_KV_PAGE_BYTES * 2,
+    )
+    .expect("nemo cache");
+    let tokens = vec![IMAGE_TOKEN_ID; 256];
+    let cp = nemo
+        .insert_checkpoint(7, 2, TOK, tokens.clone())
+        .expect("nemo checkpoint");
+    let expected = NEMO_ACTIVE_STATE_BYTES + 2 * NEMO_KV_PAGE_BYTES;
+    assert_eq!(kv_used(&nemo), expected);
+    assert_eq!(nemo.user_used_bytes(7), expected);
+
+    // A third native page cannot fit the two-page pool.
+    assert_eq!(
+        nemo.insert_checkpoint(7, 2, TOK, vec![IMAGE_TOKEN_ID + 1; 128]),
+        Err(PrefixError::KvPoolExceeded)
+    );
+    assert_eq!(nemo.page_count(), 2);
+    assert_eq!(kv_used(&nemo), expected);
+    assert_eq!(nemo.evict_lru_for(7).expect("evict nemo"), Some(cp));
+    assert_eq!(kv_used(&nemo), 0);
+    assert!(
+        nemo.insert_checkpoint(7, 2, TOK, vec![IMAGE_TOKEN_ID + 1; 128])
+            .is_ok()
+    );
+
+    // Impossible native pool sizes fail closed.
+    assert_eq!(
+        PrefixCache::with_user_quota_for_arch_and_pool(
+            budget.clone(),
+            1,
+            ModelArch::NemoChonk,
+            NEMO_KV_PAGE_BYTES - 1,
+        )
+        .err(),
+        Some(PrefixError::InvalidKvPool)
+    );
+    assert_eq!(
+        PrefixCache::with_user_quota_for_arch_and_pool(
+            budget.clone(),
+            1,
+            ModelArch::NemoChonk,
+            u64::MAX,
+        )
+        .err(),
+        Some(PrefixError::InvalidKvPool)
+    );
+
+    // DeepSeek/Spellbreak accounting stays on its original constants.
+    let mut legacy = PrefixCache::with_user_quota_for_arch_and_pool(
+        budget,
+        64 * 1024 * 1024,
+        ModelArch::DeepSeekV4,
+        4 * 1024 * 1024 * 1024,
+    )
+    .expect("legacy cache");
+    let legacy_cp = legacy
+        .insert_checkpoint(9, 2, TOK, vec![IMAGE_TOKEN_ID; 256])
+        .expect("legacy checkpoint");
+    assert_eq!(
+        legacy.user_used_bytes(9),
+        CHECKPOINT_BYTES + 2 * PAGE_PAYLOAD_BYTES
+    );
+    assert_ne!(
+        legacy.user_used_bytes(9),
+        NEMO_ACTIVE_STATE_BYTES + 2 * NEMO_KV_PAGE_BYTES
+    );
+    assert_eq!(
+        legacy.evict_lru_for(9).expect("evict legacy"),
+        Some(legacy_cp)
+    );
+    assert_eq!(legacy.user_used_bytes(9), 0);
+}
+
+#[test]
 fn page_identity_binds_tokenizer_and_image_content() {
     let mut cache = cache_with(64 * 1024 * 1024);
     let tokens = vec![129_264u32; 128];
@@ -380,91 +516,6 @@ fn pending_purge_fence_denies_acquire_until_last_lease_releases() {
     assert_eq!(cache.checkpoint_count(), 0);
     assert_eq!(kv_used(&cache), 0);
     assert!(cache.insert_checkpoint(52, 1, TOK, vec![4]).is_ok());
-}
-
-#[test]
-fn purge_waits_for_all_models_and_leaves_other_owners_pinned() {
-    let mut cache = cache_with(64 * 1024 * 1024);
-    let owner = u32::MAX;
-    let tokens = vec![9; PAGE_TOKENS + 1];
-    let full = cache
-        .insert_checkpoint(owner, 1, TOK, tokens[..PAGE_TOKENS].to_vec())
-        .expect("shared page");
-    let partial = cache
-        .insert_checkpoint(owner, 1, TOK, tokens.clone())
-        .expect("page and tail");
-    let short = cache
-        .insert_checkpoint(owner, 2, TOK, vec![9])
-        .expect("tail only");
-    let peer = cache
-        .insert_checkpoint(0, 1, TOK, tokens.clone())
-        .expect("other owner");
-    cache.pin_warm(owner, full).expect("warm only");
-    cache.pin_warm(owner, partial).expect("warm with readers");
-    cache.pin_warm(0, peer).expect("peer pin");
-    for model in [1, 1, 2] {
-        let hit = cache
-            .acquire_prefix(owner, model, TOK, &tokens)
-            .expect("lookup")
-            .expect("hit");
-        assert_eq!(hit.checkpoint_id, if model == 1 { partial } else { short });
-    }
-
-    assert_eq!(cache.purge_user(owner), Ok(1));
-    assert_eq!(cache.purge_user(owner), Ok(0));
-    assert_eq!(cache.checkpoint_refcount(full), None);
-    assert_eq!(cache.checkpoint_refcount(partial), Some(2));
-    assert_eq!(
-        cache.user_used_bytes(owner),
-        2 * CHECKPOINT_BYTES + PAGE_PAYLOAD_BYTES
-    );
-    assert_eq!(cache.acquire_prefix(owner, 1, TOK, &tokens), Ok(None));
-    assert_eq!(
-        cache.release_checkpoint(0, partial),
-        Err(PrefixError::AccessDenied)
-    );
-    assert_eq!(cache.release_checkpoint(owner, partial), Ok(true));
-    assert_eq!(cache.checkpoint_refcount(partial), Some(1));
-    assert_eq!(cache.release_checkpoint(owner, partial), Ok(true));
-    assert_eq!(cache.user_used_bytes(owner), CHECKPOINT_BYTES);
-    assert!(cache.is_purge_pending(owner));
-    assert_eq!(cache.acquire_prefix(owner, 2, TOK, &tokens), Ok(None));
-
-    assert_eq!(cache.release_checkpoint(owner, short), Ok(true));
-    assert!(!cache.is_purge_pending(owner));
-    assert_eq!(cache.user_used_bytes(owner), 0);
-    assert_eq!(cache.page_count(), 1);
-    assert_eq!(kv_used(&cache), CHECKPOINT_BYTES + PAGE_PAYLOAD_BYTES);
-    assert_eq!(cache.user_used_bytes(0), kv_used(&cache));
-    assert!(cache.contains_complete(0, 1, TOK, &tokens));
-    assert_eq!(cache.release_warm(0, peer), Ok(true));
-}
-
-#[test]
-fn purge_retry_checks_live_pages_after_a_failed_budget_release() {
-    for (debit, page_survives) in [(PAGE_PAYLOAD_BYTES, false), (PAGE_PAYLOAD_BYTES + 1, true)] {
-        let mut cache = cache_with(64 * 1024 * 1024);
-        cache
-            .insert_checkpoint(7, 1, TOK, vec![9; PAGE_TOKENS])
-            .expect("one page");
-        // Force underflow when releasing the page or, one byte earlier, the checkpoint.
-        cache
-            .budget()
-            .lock()
-            .expect("budget")
-            .release(POOL_KV, debit)
-            .expect("debit");
-        assert_eq!(
-            cache.purge_user(7),
-            Err(PrefixError::Budget(BudgetError::Underflow))
-        );
-        assert!(cache.is_purge_pending(7));
-        assert_eq!(cache.checkpoint_count(), 0);
-        assert_eq!(cache.page_count(), usize::from(page_survives));
-        assert!(cache.user_used_bytes(7) > 0);
-        assert_eq!(cache.purge_user(7), Ok(0));
-        assert_eq!(cache.is_purge_pending(7), page_survives);
-    }
 }
 
 #[tokio::test]

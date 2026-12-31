@@ -41,6 +41,12 @@ typedef struct {
 // SiLU(min(gate,10))*clamp(up,-10,10). Otherwise pass {NULL,NULL}.
 hm_status_t hm_mxfp4_gemv_bf16(hm_context, const hm_bf16 *x, hm_weights gate, hm_weights up,
                                void *y, hm_dtype_t, uint32_t n, uint32_t k);
+// Native F32 activation input to the same raw MXFP4 weights and E4M3FN / UE8M0
+// per-32-column round trip. The round trip reads F32 directly: no BF16 input
+// cast, and signed zero is preserved. Same alignment, output, up and nonfinite
+// checks as the BF16 form.
+hm_status_t hm_mxfp4_gemv_f32(hm_context, const float *x, hm_weights gate, hm_weights up,
+                              void *y, hm_dtype_t, uint32_t n, uint32_t k);
 hm_status_t hm_fp8_ue8m0_gemv_bf16(hm_context, const hm_bf16 *x, hm_weights, void *y, hm_dtype_t,
                                    uint32_t n, uint32_t k);
 // Independent contiguous groups: x[G,K], weights[G,N,K], scales[G,ceil(N/32),K/32], y[G,N].
@@ -58,6 +64,8 @@ hm_status_t hm_fp8_ue8m0_grouped_gemm_bf16_from_packed(
     uint32_t groups, uint32_t n_per_group, uint32_t k_per_group);
 hm_status_t hm_mxfp4_gemm_wmma_bf16(hm_context, const hm_bf16 *x, hm_weights, void *y, hm_dtype_t,
                                     uint32_t m, uint32_t n, uint32_t k);
+hm_status_t hm_mxfp4_gemm_wmma_f32(hm_context, const float *x, hm_weights, void *y, hm_dtype_t,
+                                   uint32_t m, uint32_t n, uint32_t k);
 hm_status_t hm_fp8_ue8m0_gemm_wmma_bf16(hm_context, const hm_bf16 *x, hm_weights, void *y,
                                         hm_dtype_t, uint32_t m, uint32_t n, uint32_t k);
 
@@ -109,6 +117,8 @@ hm_status_t hm_zip3_gemv_bf16(hm_context, const hm_bf16 *x, hm_zip3 w, hm_bf16 *
                               uint32_t k);
 hm_status_t hm_zip3_gemm(hm_context, const hm_bf16 *x, hm_zip3 w, float *y, uint32_t m, uint32_t n,
                          uint32_t k);
+hm_status_t hm_zip3_gemm_cached(hm_context, const hm_bf16 *x, hm_zip3 w, float *y, uint32_t m,
+                                uint32_t n, uint32_t k);
 hm_status_t hm_zip3_gemm_bf16(hm_context, const hm_bf16 *x, hm_zip3 w, hm_bf16 *y, uint32_t m,
                               uint32_t n, uint32_t k);
 // row_ids[count] selects rows of [total_n,k] in output order, including repeats.
@@ -122,6 +132,8 @@ hm_status_t hm_mode_a_gemv(hm_context, const hm_bf16 *x, hm_mode_a w, float *y, 
                            uint32_t k);
 hm_status_t hm_bf16_gemm(hm_context, const hm_bf16 *x, const hm_bf16 *w, float *y, uint32_t m,
                          uint32_t n, uint32_t k);
+hm_status_t hm_bf16_gemm_cached(hm_context, const hm_bf16 *x, const hm_bf16 *w, float *y,
+                                uint32_t m, uint32_t n, uint32_t k);
 // Same FP32 accumulation, rounded once on store. GEMV requires K%32=0.
 // GEMM requires K%16=0 and 16-byte aligned inputs.
 hm_status_t hm_bf16_gemv_bf16(hm_context, const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y,

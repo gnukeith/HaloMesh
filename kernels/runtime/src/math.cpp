@@ -220,63 +220,31 @@ uint32_t sample_logits(const float *logits, int n, float temperature, uint32_t t
     };
     if (!(temperature > 0.f)) return argmax();
     double inv_t = 1.0 / double(std::max(temperature, 1e-5f));
+    double maxv = double(logits[0]) * inv_t;
+    for (int i = 1; i < n; ++i) {
+        double v = double(logits[i]) * inv_t;
+        if (v > maxv) maxv = v;
+    }
     int keep = n;
     if (top_k > 0 && int(top_k) < keep) keep = int(top_k);
     if (keep < 1) keep = 1;
     bool use_top_p = (top_p > 0.f && top_p < 1.f);
     struct Cand { double k; double w; int id; };
+    std::vector<Cand> hot;
+    hot.reserve(512);
+    double sum_all = 0.0;
+    double hot_cut = maxv - 18.0;
+    for (int i = 0; i < n; ++i) {
+        double kv = double(logits[i]) * inv_t;
+        double d = kv - maxv;
+        double w = std::exp(d);
+        sum_all += w;
+        if (kv >= hot_cut) hot.push_back({kv, w, i});
+    }
     auto cmp_cand = [](const Cand &a, const Cand &b) {
         if (a.k != b.k) return a.k > b.k;
         return a.id < b.id;
     };
-    constexpr size_t capacity = 512;
-    std::vector<Cand> hot;
-    hot.reserve(capacity);
-    if (top_k > 0 && top_k <= 64 && keep < n && n >= 64 && std::isfinite(temperature)) {
-        // Small rows are faster on the original path below. Keep the best k
-        // so far whenever the buffer fills.
-        auto trim = [&] {
-            std::nth_element(hot.begin(), hot.begin() + keep - 1, hot.end(), cmp_cand);
-            hot.resize(keep);
-            return logits[hot.back().id];
-        };
-        // Any non-finite score, or a finite sum that overflows, makes the
-        // probe non-finite and sends the row to the original path below.
-        float probe = 0.f;
-        float cutoff = -std::numeric_limits<float>::infinity();
-        for (int i = 0; i < n; ++i) {
-            float score = logits[i];
-            probe += score;
-            // Positive scaling preserves order and later IDs lose ties.
-            if (!(score > cutoff)) continue;
-            hot.push_back({double(score) * inv_t, 0.0, i});
-            if (hot.size() == capacity) cutoff = trim();
-        }
-        if (!std::isfinite(probe)) {
-            hot.clear();
-        } else if (hot.size() > size_t(keep)) {
-            trim();
-        }
-    }
-    double maxv = double(logits[0]) * inv_t;
-    double sum_all = 0.0;
-    if (!hot.empty()) {
-        // Top-p normalizes only over the retained prefix when keep < n.
-        maxv = std::min_element(hot.begin(), hot.end(), cmp_cand)->k;
-        for (auto &c : hot) c.w = std::exp(c.k - maxv);
-    } else {
-        for (int i = 1; i < n; ++i) {
-            double v = double(logits[i]) * inv_t;
-            if (v > maxv) maxv = v;
-        }
-        double hot_cut = maxv - 18.0;
-        for (int i = 0; i < n; ++i) {
-            double kv = double(logits[i]) * inv_t;
-            double w = std::exp(kv - maxv);
-            sum_all += w;
-            if (kv >= hot_cut) hot.push_back({kv, w, i});
-        }
-    }
     bool exact_hot = false;
     if (int(hot.size()) >= keep && !use_top_p) {
         std::nth_element(hot.begin(), hot.begin() + keep, hot.end(), cmp_cand);

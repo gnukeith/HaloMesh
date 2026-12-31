@@ -3,7 +3,8 @@
 use std::env;
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 
 unsafe extern "C" {
     fn _exit(status: std::ffi::c_int) -> !;
@@ -251,16 +252,95 @@ fn parse_context_env() -> Result<usize, Box<dyn Error>> {
     }
 }
 
-fn build_backend(tokenizer_path: &str) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
+fn parse_gguf_shards(raw: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let parts: Vec<String> = raw.split(',').map(|part| part.trim().to_owned()).collect();
+    if parts.len() != 6 {
+        return Err(format!(
+            "HALOMESH_GGUF_SHARDS must list 6 target GGUF parts, got {}",
+            parts.len()
+        )
+        .into());
+    }
+    if parts.iter().any(|part| part.is_empty()) {
+        return Err("HALOMESH_GGUF_SHARDS must list 6 nonempty target GGUF parts".into());
+    }
+    for (index, part) in parts.iter().enumerate() {
+        if parts[..index].iter().any(|other| other == part) {
+            return Err(format!(
+                "HALOMESH_GGUF_SHARDS must list 6 distinct target GGUF parts, duplicate {part}"
+            )
+            .into());
+        }
+    }
+    Ok(parts)
+}
+
+fn gguf_shards_env() -> Result<Vec<String>, Box<dyn Error>> {
+    let Some(raw) = configured_env("HALOMESH_GGUF_SHARDS")? else {
+        return Ok(Vec::new());
+    };
+    parse_gguf_shards(&raw)
+}
+
+fn reject_gguf_legacy_conflicts() -> Result<(), Box<dyn Error>> {
+    for name in [
+        "HALOMESH_INDEX_PATH",
+        "HALOMESH_TEXT_SHARD",
+        "HALOMESH_MTP_SHARD",
+        "HALOMESH_VISION_SHARD",
+        "HALOMESH_TOKENIZER_PATH",
+    ] {
+        if configured_env(name)?.is_some() {
+            return Err(format!("{name} cannot be combined with HALOMESH_GGUF_SHARDS").into());
+        }
+    }
+    if parse_bool_env("HALOMESH_VISION_ENABLED")?.unwrap_or(false) {
+        return Err(
+            "HALOMESH_VISION_ENABLED cannot be enabled with HALOMESH_GGUF_SHARDS (NemoChonk GGUF path is text-only)"
+                .into(),
+        );
+    }
+    if parse_bool_env("HALOMESH_SPEC_ENABLED")?.unwrap_or(false) {
+        return Err(
+            "HALOMESH_SPEC_ENABLED cannot be enabled with HALOMESH_GGUF_SHARDS (NemoChonk has no external draft verify path)"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn build_backend(
+    tokenizer_path: Option<&str>,
+    gguf_shards: &[String],
+    kv_pool_bytes: u64,
+) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
+    let use_gguf = !gguf_shards.is_empty();
+    if use_gguf {
+        reject_gguf_legacy_conflicts()?;
+    }
     let Some(lib_path) = configured_env("HALOMESH_RUNTIME_LIB")? else {
         return Ok(Arc::new(UnavailableBackend));
     };
-    let index_path = required_env("HALOMESH_INDEX_PATH")?;
-    let text_shard = required_env("HALOMESH_TEXT_SHARD")?;
-    let mtp_shard = configured_env("HALOMESH_MTP_SHARD")?;
-    let vision_shard = configured_env("HALOMESH_VISION_SHARD")?;
-    let kv_pool_bytes =
-        parse_optional_u64_env("HALOMESH_KV_POOL_BYTES")?.unwrap_or(DEFAULT_KV_POOL_BYTES);
+    let index_path = if use_gguf {
+        String::new()
+    } else {
+        required_env("HALOMESH_INDEX_PATH")?
+    };
+    let text_shard = if use_gguf {
+        String::new()
+    } else {
+        required_env("HALOMESH_TEXT_SHARD")?
+    };
+    let mtp_shard = if use_gguf {
+        None
+    } else {
+        configured_env("HALOMESH_MTP_SHARD")?
+    };
+    let vision_shard = if use_gguf {
+        None
+    } else {
+        configured_env("HALOMESH_VISION_SHARD")?
+    };
     let engram_hot_bytes = parse_optional_u64_env("HALOMESH_ENGRAM_HOT_BYTES")?.unwrap_or(0);
     let key_path = required_env("HALOMESH_RDMA_KEY_PATH")?;
     let mut links = Vec::with_capacity(2);
@@ -313,7 +393,7 @@ fn build_backend(tokenizer_path: &str) -> Result<Arc<dyn Backend>, Box<dyn Error
     let config = LiveRuntimeConfig {
         lib_path,
         index_path,
-        tokenizer_path: tokenizer_path.to_owned(),
+        tokenizer_path: tokenizer_path.unwrap_or("").to_owned(),
         text_shard,
         mtp_shard,
         vision_shard,
@@ -329,6 +409,7 @@ fn build_backend(tokenizer_path: &str) -> Result<Arc<dyn Backend>, Box<dyn Error
         session_max_parked,
         session_ttl,
         fabric,
+        gguf_shards: gguf_shards.to_vec(),
     };
     LiveRuntimeBackend::open(&config)
         .map(|backend| Arc::new(backend) as Arc<dyn Backend>)
@@ -369,8 +450,7 @@ fn build_audio() -> Result<Arc<dyn AudioBackend>, Box<dyn Error>> {
     .map_err(|err| format!("failed to attach live NPU audio worker: {err}").into())
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     // Secure default: bind loopback unless the operator explicitly selects an interface.
     let bind = env::var("HALOMESH_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let keys_db = env::var("HALOMESH_KEYS_DB").unwrap_or_else(|_| "keys.db".to_owned());
@@ -379,8 +459,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let node_budget = parse_u64_env("HALOMESH_NODE_BUDGET_BYTES")?;
     let backbone = parse_u64_env("HALOMESH_BACKBONE_BYTES")?;
     let drafter = parse_u64_env("HALOMESH_DRAFTER_BYTES")?;
-    let tokenizer_path = required_env("HALOMESH_TOKENIZER_PATH")?;
+    let gguf_shards = gguf_shards_env()?;
+    if !gguf_shards.is_empty() {
+        reject_gguf_legacy_conflicts()?;
+    }
+    let tokenizer_path = if gguf_shards.is_empty() {
+        Some(required_env("HALOMESH_TOKENIZER_PATH")?)
+    } else {
+        None
+    };
     let user_quota = parse_optional_u64_env("HALOMESH_USER_KV_QUOTA_BYTES")?;
+    let kv_pool_bytes =
+        parse_optional_u64_env("HALOMESH_KV_POOL_BYTES")?.unwrap_or(DEFAULT_KV_POOL_BYTES);
     let max_context_tokens = parse_context_env()?;
     let suffix_max_k = parse_suffix_max_k_env()?;
     let fairness_lead_cap = parse_fairness_lead_cap_env()?;
@@ -390,7 +480,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let vision_enabled = configured_env("HALOMESH_VISION_SHARD")?.is_some()
         || parse_bool_env("HALOMESH_VISION_ENABLED")?.unwrap_or(false);
 
-    let tokenizer = Arc::new(HfTokenizer::from_file(&tokenizer_path)?);
+    let tokenizer = Arc::new(match &tokenizer_path {
+        Some(path) => HfTokenizer::from_file(path)?,
+        None => HfTokenizer::from_gguf_shard(&gguf_shards[0])?,
+    });
     let keys = Arc::new(KeyStore::open(&keys_db, &pepper, Some(&admin_key))?);
     let budget = Arc::new(Mutex::new(MemoryBudget::new(
         node_budget,
@@ -404,18 +497,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
             .map(|guard| (guard.kv_limit() / 4).max(1))
             .unwrap_or(1),
     };
-    let cache = Arc::new(Mutex::new(PrefixCache::with_user_quota(
+    let cache = Arc::new(Mutex::new(PrefixCache::with_user_quota_for_arch_and_pool(
         budget.clone(),
         quota,
-    )));
+        tokenizer.arch(),
+        kv_pool_bytes,
+    )?));
     let coalescer = Arc::new(PrefixCoalescer::new());
     // A configured live component must attach cleanly; never fall back to a
     // placeholder when its library, shards, fabric, model, or NPU is missing.
-    let backend = build_backend(&tokenizer_path)?;
-    let monitor_backend = backend.is_available();
-    let watch_backend = backend.clone();
+    let trace_sink_cfg = if let Some(sink_url) = configured_env("HALOMESH_TRACE_SINK_URL")? {
+        Some((sink_url, configured_env("HALOMESH_TRACE_SINK_TOKEN")?))
+    } else {
+        None
+    };
     let armor = build_armor()?;
     let audio = build_audio()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let backend = build_backend(tokenizer_path.as_deref(), &gguf_shards, kv_pool_bytes)?;
+    let monitor_backend = backend.is_available();
+    let backend_owner = Arc::clone(&backend);
+    let backend_drop_done = backend_owner.drop_signal();
+    let backend_weak: Weak<dyn Backend> = Arc::downgrade(&backend);
+    let watch_backend: Weak<dyn Backend> = Arc::downgrade(&backend);
+    let armor_owner = Arc::clone(&armor);
+    let audio_owner = Arc::clone(&audio);
     let scheduler = Arc::new(Scheduler::new(
         keys.clone(),
         budget,
@@ -425,13 +533,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
             tokenizer_fingerprint: tokenizer.hash(),
             suffix_max_k,
             fairness_lead_cap,
+            model_arch: tokenizer.arch(),
             ..SchedulerConfig::default()
         },
     ));
     let metrics = Arc::new(Metrics::new());
     let mut config = AppConfig::default();
     if let Some(secs) = backend_timeout_secs {
-        let timeout = std::time::Duration::from_secs(secs);
+        let timeout = Duration::from_secs(secs);
         config.backend_timeout = timeout;
         config.stream_idle_timeout = config.stream_idle_timeout.max(timeout);
     }
@@ -439,75 +548,186 @@ async fn main() -> Result<(), Box<dyn Error>> {
     config.max_tokens_limit = config.max_tokens_limit.min(max_context_tokens as u32);
     config.served_model = served_model;
     config.vision_enabled = vision_enabled;
-    if let Some(sink_url) = configured_env("HALOMESH_TRACE_SINK_URL")? {
-        let sink_token = configured_env("HALOMESH_TRACE_SINK_TOKEN")?;
-        config.trace_sink = Some(
-            TraceSink::spawn(&sink_url, sink_token)
-                .map_err(|err| format!("failed to configure trace sink: {err}"))?,
-        );
+    #[cfg(feature = "private-completion-receipt")]
+    {
+        config.receipt_sink = halomesh_control_plane::receipt::ReceiptSink::from_env()?;
     }
-    let state = AppState {
-        keys,
-        cache,
-        coalescer,
-        scheduler,
-        armor,
-        audio,
-        metrics,
-        tokenizer,
-        config,
-    };
-    let app = build_router(state);
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
-    let listener = listener.tap_io(|stream| {
-        stream
-            .set_nodelay(true)
-            .expect("TCP_NODELAY is required for the streaming gateway");
-    });
+
     let fatal_exit = Arc::new(AtomicBool::new(false));
     let fatal_exit_shutdown = fatal_exit.clone();
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            let ctrl_c = async {
-                let _ = tokio::signal::ctrl_c().await;
-            };
-            if monitor_backend {
-                let fatal_watch = async {
-                    let mut ticker = tokio::time::interval(std::time::Duration::from_millis(500));
-                    loop {
-                        ticker.tick().await;
-                        if !watch_backend.is_available() {
-                            eprintln!(
-                                "halomesh-control-plane: backend entered fatal state; exiting for supervisor restart"
-                            );
-                            fatal_exit_shutdown.store(true, Ordering::Release);
-                            // Bound full shutdown + teardown so a wedged client or HIP/RDMA
-                            // driver cannot block systemd Restart=on-failure recovery.
-                            std::thread::spawn(|| {
-                                std::thread::sleep(std::time::Duration::from_secs(5));
+    let serve_result: Result<(), Box<dyn Error>> = rt.block_on(async move {
+        if let Some((sink_url, sink_token)) = trace_sink_cfg {
+            config.trace_sink = Some(
+                TraceSink::spawn(&sink_url, sink_token)
+                    .map_err(|err| format!("failed to configure trace sink: {err}"))?,
+            );
+        }
+        let state = AppState {
+            keys,
+            cache,
+            coalescer,
+            scheduler,
+            armor,
+            audio,
+            metrics,
+            tokenizer,
+            config,
+        };
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind(&bind).await?;
+        let listener = listener.tap_io(|stream| {
+            stream
+                .set_nodelay(true)
+                .expect("TCP_NODELAY is required for the streaming gateway");
+        });
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let stop_signal = async {
+                    #[cfg(unix)]
+                    {
+                        let mut sigterm = match tokio::signal::unix::signal(
+                            tokio::signal::unix::SignalKind::terminate(),
+                        ) {
+                            Ok(sig) => Some(sig),
+                            Err(err) => {
                                 eprintln!(
-                                    "halomesh-control-plane: shutdown timed out after fatal backend fault; forcing exit"
+                                    "halomesh-control-plane: failed to register SIGTERM handler: {err}"
                                 );
-                                // SAFETY: immediate process termination after bounded teardown grace.
-                                unsafe { _exit(1) };
-                            });
-                            // Allow in-flight HTTP 503 responses to flush before closing listener.
-                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                            break;
+                                None
+                            }
+                        };
+                        let term = async {
+                            if let Some(ref mut s) = sigterm {
+                                let _ = s.recv().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        };
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            () = term => {}
                         }
                     }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
                 };
-                tokio::select! {
-                    () = ctrl_c => {}
-                    () = fatal_watch => {}
+                if monitor_backend {
+                    let fatal_watch = async {
+                        let mut ticker = tokio::time::interval(Duration::from_millis(500));
+                        loop {
+                            ticker.tick().await;
+                            match watch_backend.upgrade() {
+                                Some(active) if !active.is_available() => {
+                                    drop(active);
+                                    eprintln!(
+                                        "halomesh-control-plane: backend entered fatal state; exiting for supervisor restart"
+                                    );
+                                    fatal_exit_shutdown.store(true, Ordering::Release);
+                                    // Bound full shutdown + teardown (above 250 ms flush + 2 s
+                                    // runtime drain + 6 s C++ teardown sum) so a wedged client or
+                                    // HIP/RDMA driver cannot block systemd recovery.
+                                    std::thread::spawn(|| {
+                                        std::thread::sleep(Duration::from_secs(12));
+                                        eprintln!(
+                                            "halomesh-control-plane: shutdown timed out after fatal backend fault; forcing exit"
+                                        );
+                                        // SAFETY: immediate process termination after bounded teardown grace.
+                                        unsafe { _exit(1) };
+                                    });
+                                    // Allow in-flight HTTP 503 responses to flush before closing listener.
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                    break;
+                                }
+                                None => break,
+                                _ => {}
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        () = stop_signal => {}
+                        () = fatal_watch => {}
+                    }
+                } else {
+                    stop_signal.await;
                 }
-            } else {
-                ctrl_c.await;
+            })
+            .await?;
+        Ok(())
+    });
+
+    // Wake any queued/blocked backend calls (such as admin purges) before
+    // draining Tokio connection and blocking tasks past axum's drop boundary.
+    backend_owner.begin_shutdown();
+    rt.shutdown_timeout(Duration::from_secs(2));
+    drop(backend_owner);
+    drop(armor_owner);
+    drop(audio_owner);
+    if let Some(done_signal) = backend_drop_done {
+        let (mu, cv) = done_signal.as_ref();
+        let guard = mu.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (guard, timeout) = cv
+            .wait_timeout_while(guard, Duration::from_secs(7), |finished| !*finished)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if timeout.timed_out() && !*guard {
+            eprintln!(
+                "halomesh-control-plane: backend teardown still in progress at exit (strong_count={})",
+                backend_weak.strong_count()
+            );
+        }
+    } else {
+        for _ in 0..200 {
+            if backend_weak.strong_count() == 0 {
+                break;
             }
-        })
-        .await?;
-    if fatal_exit.load(Ordering::Acquire) {
-        std::process::exit(1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if backend_weak.strong_count() > 0 {
+            eprintln!(
+                "halomesh-control-plane: backend handle still referenced at exit (strong_count={})",
+                backend_weak.strong_count()
+            );
+        }
     }
-    Ok(())
+
+    let exit_code = match serve_result {
+        Ok(()) => i32::from(fatal_exit.load(Ordering::Acquire)),
+        Err(err) => {
+            eprintln!("halomesh-control-plane: server error: {err}");
+            1
+        }
+    };
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    // SAFETY: Tokio runtime has drained and Backend::drop (hm_engine_destroy)
+    // has completed (or reached its bounded timeout); bypass libc atexit so
+    // detached background threads cannot race OpenSSL/ROCr finalizers.
+    unsafe { _exit(exit_code) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_gguf_shards;
+
+    #[test]
+    fn gguf_shards_require_six_nonempty_distinct_paths() {
+        let parsed =
+            parse_gguf_shards(" /a/0.gguf , /a/1.gguf,/a/2.gguf,/a/3.gguf,/a/4.gguf,/a/5.gguf ")
+                .expect("valid shards");
+        assert_eq!(parsed[0], "/a/0.gguf");
+        assert_eq!(parsed[5], "/a/5.gguf");
+        for raw in [
+            "",
+            "   ",
+            "/a/0,/a/1,/a/2,/a/3,/a/4",
+            "/a/0,/a/1,/a/2,/a/3,/a/4,/a/5,/a/6",
+            "/a/0,,/a/2,/a/3,/a/4,/a/5",
+            "/a/0,/a/1,/a/2,/a/3,/a/4,",
+            ",/a/1,/a/2,/a/3,/a/4,/a/5",
+            "/a/0,/a/0,/a/2,/a/3,/a/4,/a/5",
+        ] {
+            assert!(parse_gguf_shards(raw).is_err(), "accepted {raw:?}");
+        }
+    }
 }

@@ -5,6 +5,9 @@ edition = "2024"
 license = "MIT"
 description = "Single front-door HaloMesh control plane gateway"
 
+[features]
+private-completion-receipt = []
+
 [lib]
 name = "halomesh_control_plane"
 path = "src/lib.rs"
@@ -25,7 +28,6 @@ arc-swap = "1"
 bytes = "1"
 futures-util = "0.3"
 base64 = "0.22"
-memchr = "2.8.4"
 tokenizers = { version = "1.0.0", features = ["regex"] }
 halomesh_core = { path = "core" }
 

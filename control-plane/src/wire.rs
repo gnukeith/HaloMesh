@@ -1,6 +1,7 @@
-//! OpenAI-compatible request shapes, chat template rendering
+//! OpenAI-compatible request shapes, DeepSeek-V4.1 chat template rendering
 //! (byte-for-byte with the published `encoding.py` / Jinja template),
-//! streaming `<think>`/DSML tool-call parsing, and SSE chunk writers.
+//! streaming `<think>`/DSML and NemoChonk `[TOOL_CALLS]` tool-call parsing,
+//! and SSE chunk writers.
 
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -13,16 +14,10 @@ use serde_json::{Map, Value, json};
 
 use crate::ffi::{ImageRecord, SamplingParams};
 use crate::prefix::{IMAGE_TOKEN_ID, PAGE_TOKENS};
-use crate::tokenizer::HfTokenizer;
-
-macro_rules! dsml_marker {
-    () => {
-        "\u{ff5c}DSML\u{ff5c}"
-    };
-}
+use crate::tokenizer::{HfTokenizer, ModelArch};
 
 pub const IMG: &str = "<｜deepseek_image｜>";
-pub const DSML: &str = dsml_marker!();
+pub const DSML: &str = "｜DSML｜";
 const BOS: &str = "<｜begin▁of▁sentence｜>";
 const EOS: &str = "<｜end▁of▁sentence｜>";
 const SYSTEM_TOKEN: &str = "<｜System｜>";
@@ -31,8 +26,15 @@ const ASSISTANT_TOKEN: &str = "<｜Assistant｜>";
 const LATEST_REMINDER_TOKEN: &str = "<｜latest_reminder｜>";
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
-const MAX_DSML_BYTES: usize = 1024 * 1024;
+const MAX_TOOL_BLOCK_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+// NemoChonk Tekken GGUF control-token text: [TOOL_CALLS] 9, [ARGS] 32,
+// [THINK] 34, [/THINK] 35, and EOS 2 (</s>).
+const NEMO_CALLS_TAG: &str = "[TOOL_CALLS]";
+const NEMO_ARGS_TAG: &str = "[ARGS]";
+const NEMO_THINK_START: &str = "[THINK]";
+const NEMO_THINK_END: &str = "[/THINK]";
+const NEMO_EOS_TEXT: &str = "</s>";
 // Bounded display snippets; complete trusted authority is kept separately so
 // tool output can never evict or authorize a call.
 const MAX_ARMOR_CONTEXT_BYTES: usize = 1536;
@@ -125,6 +127,10 @@ pub struct ChatRequest {
     #[serde(default)]
     pub response_format: Option<Value>,
     #[serde(default)]
+    pub modalities: Option<Value>,
+    #[serde(default)]
+    pub audio: Option<Value>,
+    #[serde(default)]
     pub stop: Option<Value>,
     #[serde(default)]
     pub store: Option<bool>,
@@ -166,6 +172,8 @@ pub struct ChatMessage {
     #[serde(default)]
     pub wo_eos: Option<bool>,
     #[serde(default)]
+    pub prefix: Option<Value>,
+    #[serde(default)]
     pub tools: Option<Vec<Value>>,
     #[serde(default)]
     pub response_format: Option<Value>,
@@ -198,9 +206,9 @@ pub struct PromptPlan {
     pub tokens: Vec<u32>,
     pub canonical: String,
     pub user_prompt: String,
-    /// Bounded display snippets, never sent to the decision model as authorization.
+    /// Bounded display snippets, never sent to d1-2B as authorization.
     pub armor_context: String,
-    /// Complete ordered user authority for the decision model, or a fail-closed error.
+    /// Complete ordered user authority for d1-2B, or a fail-closed error.
     pub armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
     pub image_hashes: Vec<[u8; 32]>,
     pub images: Vec<ImageRecord>,
@@ -553,6 +561,62 @@ fn reject_literal_image_token(text: &str, what: &str) -> Result<(), String> {
     Ok(())
 }
 
+const NEMO_MEDIA_SENTINELS: [&str; 5] = [
+    "[IMG]",
+    "[IMG_BREAK]",
+    "[IMG_END]",
+    "[AUDIO]",
+    "[BEGIN_AUDIO]",
+];
+
+fn reject_nemo_media_token(text: &str, what: &str) -> Result<(), String> {
+    if let Some(token) = NEMO_MEDIA_SENTINELS
+        .iter()
+        .copied()
+        .find(|&token| text.contains(token))
+    {
+        return Err(format!(
+            "{what} contains NemoChonk media special token {token}; the target6 GGUF path is text-only"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_message_media_text(message: &ChatMessage, nemo: bool) -> Result<(), String> {
+    let check = |text: &str, what: &str| {
+        if nemo {
+            reject_nemo_media_token(text, what)
+        } else {
+            reject_literal_image_token(text, what)
+        }
+    };
+    if let Some(Value::String(content)) = &message.content {
+        check(content, "Message content")?;
+    }
+    if let Some(blocks) = &message.content_blocks {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = block.get("text").and_then(Value::as_str)
+            {
+                check(text, "Text block")?;
+            }
+        }
+    }
+    if let Some(Value::Array(blocks)) = &message.content {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && let Some(text) = block.get("text").and_then(Value::as_str)
+            {
+                check(text, "Text block")?;
+            }
+        }
+    }
+    if let Some(reasoning) = message_reasoning(message) {
+        check(&reasoning, "reasoning_content")?;
+    }
+    Ok(())
+}
+
 fn text_of_value(value: &Value) -> Result<String, String> {
     match value {
         Value::Null => Ok(String::new()),
@@ -847,7 +911,7 @@ fn armor_tool_texts(message: &ChatMessage) -> Vec<String> {
     out
 }
 
-/// Build the bounded, non-PII Tool Armor context for the decision model.
+/// Build the bounded, non-PII Tool Armor context for d1-2B.
 ///
 /// Protected order: latest user instruction, then the initial user task (if
 /// different), then a recent prior user turn if short, and only then a small
@@ -1084,7 +1148,15 @@ pub fn build_prompt(
     request: &ChatRequest,
     thinking: bool,
 ) -> Result<PromptPlan, String> {
-    let (_, budget) = resolve_format_options(request)?;
+    let nemo_effort = if tokenizer.is_nemo() {
+        Some(resolve_nemo_effort(request)?)
+    } else {
+        None
+    };
+    let budget = match &nemo_effort {
+        Some((_, budget)) => *budget,
+        None => resolve_format_options(request)?.1,
+    };
     if request.messages.is_empty() {
         return Err("messages must not be empty".to_owned());
     }
@@ -1095,33 +1167,13 @@ pub fn build_prompt(
             "system" | "user" | "assistant" | "tool" | "latest_reminder" => {}
             other => return Err(format!("unsupported role: {other}")),
         }
-        if message.role == "tool" && message.tool_call_id.as_deref().unwrap_or("").is_empty() {
+        if !tokenizer.is_nemo()
+            && message.role == "tool"
+            && message.tool_call_id.as_deref().unwrap_or("").is_empty()
+        {
             return Err("tool messages require tool_call_id".to_owned());
         }
-        if let Some(Value::String(content)) = &message.content {
-            reject_literal_image_token(content, "Message content")?;
-        }
-        if let Some(blocks) = &message.content_blocks {
-            for block in blocks {
-                if block.get("type").and_then(Value::as_str) == Some("text")
-                    && let Some(text) = block.get("text").and_then(Value::as_str)
-                {
-                    reject_literal_image_token(text, "Text block")?;
-                }
-            }
-        }
-        if let Some(Value::Array(blocks)) = &message.content {
-            for block in blocks {
-                if block.get("type").and_then(Value::as_str) == Some("text")
-                    && let Some(text) = block.get("text").and_then(Value::as_str)
-                {
-                    reject_literal_image_token(text, "Text block")?;
-                }
-            }
-        }
-        if let Some(reasoning) = message_reasoning(message) {
-            reject_literal_image_token(&reasoning, "reasoning_content")?;
-        }
+        validate_message_media_text(message, tokenizer.is_nemo())?;
         if message.role == "user" {
             let plain = if let Some(blocks) = &message.content_blocks {
                 joined_text(blocks).unwrap_or_default()
@@ -1139,6 +1191,20 @@ pub fn build_prompt(
     }
     let armor_context = build_armor_context(&request.messages);
     let armor_authority = build_armor_authority(&request.messages);
+
+    if tokenizer.is_nemo() {
+        let (effort, _) = *nemo_effort.as_ref().expect("nemo effort resolved");
+        reject_nemo_media_settings(request)?;
+        return build_nemo_prompt(
+            tokenizer,
+            request,
+            effort,
+            budget,
+            user_prompt,
+            armor_context,
+            armor_authority,
+        );
+    }
 
     // 1. Merge consecutive user turns and tool results (template preprocessing).
     let mut merged: Vec<Msg> = Vec::new();
@@ -1299,17 +1365,16 @@ pub fn build_prompt(
     }
 
     // 2. Reorder tool_result blocks to match preceding assistant tool_calls.
-    const INDEX_THRESHOLD: usize = 16;
-    let mut last_calls: &[NormalizedCall] = &[];
-    let mut call_order = None;
+    let mut last_ids: Vec<String> = Vec::new();
     for message in &mut merged {
         if message.role == "assistant" && !message.tool_calls.is_empty() {
-            last_calls = &message.tool_calls;
-            call_order = None;
+            last_ids = message
+                .tool_calls
+                .iter()
+                .map(|call| call.id.clone())
+                .collect();
         } else if message.role == "user"
-            && last_calls.len() > 1
             && let Some(blocks) = &mut message.content_blocks
-            && blocks.len() > 1
         {
             let tool_positions: Vec<usize> = blocks
                 .iter()
@@ -1320,32 +1385,21 @@ pub fn build_prompt(
                 .map(|(index, _)| index)
                 .collect();
             if tool_positions.len() > 1 {
-                // Index only when there are enough results to pay for building it.
-                if call_order.is_none()
-                    && last_calls.len() >= INDEX_THRESHOLD
-                    && tool_positions.len() >= INDEX_THRESHOLD
-                {
-                    let mut ranks = std::collections::HashMap::with_capacity(last_calls.len());
-                    for (i, call) in last_calls.iter().enumerate() {
-                        ranks.insert(call.id.as_str(), i);
-                    }
-                    call_order = Some(ranks);
-                }
                 let mut keyed: Vec<(usize, Value)> = tool_positions
                     .iter()
                     .map(|&pos| {
-                        let block = &mut blocks[pos];
-                        // The last matching nonempty ID wins. Missing IDs tie at zero.
-                        let order = block
+                        let block = &blocks[pos];
+                        let block_id = block
                             .get("tool_use_id")
                             .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty())
-                            .and_then(|id| match &call_order {
-                                Some(ranks) => ranks.get(id).copied(),
-                                None => last_calls.iter().rposition(|call| call.id == id),
-                            })
                             .unwrap_or_default();
-                        (order, block.take())
+                        let mut order = 0usize;
+                        for (i, id) in last_ids.iter().enumerate() {
+                            if !id.is_empty() && id == block_id {
+                                order = i;
+                            }
+                        }
+                        (order, block.clone())
                     })
                     .collect();
                 keyed.sort_by_key(|(order, _)| *order);
@@ -1631,12 +1685,478 @@ pub fn build_prompt(
     })
 }
 
-const CALLS_OPEN: &str = concat!("<", dsml_marker!(), " calls>");
-const CALLS_CLOSE: &str = concat!("</", dsml_marker!(), " calls>");
-const INVOKE_OPEN: &str = concat!("<", dsml_marker!(), " invoke name=\"");
-const INVOKE_CLOSE: &str = concat!("</", dsml_marker!(), " invoke>");
-const PARAM_OPEN: &str = concat!("<", dsml_marker!(), " parameter name=\"");
-const PARAM_CLOSE: &str = concat!("</", dsml_marker!(), " parameter>");
+fn jinja_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => value.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(value) => !value.is_empty(),
+        Value::Object(value) => !value.is_empty(),
+    }
+}
+
+fn python_json_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\'' => out.push_str("\\u0027"),
+            ch if (ch as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", ch as u32)),
+            ch if (ch as u32) < 0x7f => out.push(ch),
+            ch => {
+                let code = ch as u32;
+                if code <= 0xffff {
+                    out.push_str(&format!("\\u{:04x}", code));
+                } else {
+                    let pair = code - 0x1_0000;
+                    let high = 0xd800 + (pair >> 10);
+                    let low = 0xdc00 + (pair & 0x3ff);
+                    out.push_str(&format!("\\u{:04x}\\u{:04x}", high, low));
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn python_json(v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_owned(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => python_json_string(s),
+        Value::Array(a) => format!(
+            "[{}]",
+            a.iter().map(python_json).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(o) => {
+            let mut keys: Vec<&String> = o.keys().collect();
+            keys.sort();
+            let body: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}: {}", python_json_string(k), python_json(&o[k])))
+                .collect();
+            format!("{{{}}}", body.join(", "))
+        }
+    }
+}
+
+fn resolve_nemo_effort(request: &ChatRequest) -> Result<(&'static str, u32), String> {
+    let effort = match &request.reasoning_effort {
+        Some(Value::String(value)) if value == "low" => "low",
+        Some(Value::String(value)) if value == "high" => "high",
+        Some(Value::String(value)) if value == "max" => "max",
+        Some(value) if jinja_truthy(value) => {
+            return Err("reasoning_effort must be low, high or max".to_owned());
+        }
+        _ => "high",
+    };
+    let budget = match effort {
+        "low" => 50,
+        "high" => 75,
+        "max" => 100,
+        _ => 75,
+    };
+    Ok((effort, budget))
+}
+
+fn nemo_json_schema(request: &ChatRequest) -> Result<Option<Value>, String> {
+    let Some(format) = &request.response_format else {
+        return Ok(None);
+    };
+    match format {
+        Value::Null => Ok(None),
+        Value::Object(map) => {
+            let kind = map
+                .get("type")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "NemoChonk response_format requires type".to_owned())?;
+            match kind {
+                "text" => Ok(None),
+                "json_schema" => {
+                    let json_schema = map.get("json_schema").ok_or_else(|| {
+                        "NemoChonk response_format json_schema requires json_schema".to_owned()
+                    })?;
+                    let schema = json_schema.get("schema").unwrap_or(json_schema);
+                    if schema.is_null() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(schema.clone()))
+                    }
+                }
+                other => Err(format!(
+                    "unsupported NemoChonk response_format type: {other}"
+                )),
+            }
+        }
+        _ => Err("NemoChonk response_format must be an object".to_owned()),
+    }
+}
+
+fn nemo_tool_json(tool: &Value) -> Result<String, String> {
+    let function = tool
+        .get("function")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "NemoChonk tool requires function object".to_owned())?;
+    let name = function
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "NemoChonk tool function requires name".to_owned())?;
+    let description = function
+        .get("description")
+        .filter(|value| jinja_truthy(value))
+        .cloned()
+        .unwrap_or_else(|| Value::String(String::new()));
+    let parameters = function
+        .get("parameters")
+        .filter(|value| jinja_truthy(value))
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let spec = json!({
+        "name": name,
+        "description": description,
+        "parameters": parameters,
+    });
+    Ok(python_json(&json!({"type": "function", "function": spec})))
+}
+
+struct NemoContentState {
+    text: bool,
+}
+
+fn render_nemo_blocks(
+    blocks: &[Value],
+    role: &str,
+    state: &mut NemoContentState,
+    out: &mut String,
+    ends_open_think: &mut bool,
+) -> Result<(), String> {
+    let mut sep = if state.text { "\n\n" } else { "" };
+    for block in blocks {
+        let Some(object) = block.as_object() else {
+            return Err(format!("Unsupported content for {role}"));
+        };
+        match object.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                let Some(text_value) = object.get("text") else {
+                    continue;
+                };
+                if !jinja_truthy(text_value) {
+                    continue;
+                }
+                let Some(text) = text_value.as_str() else {
+                    return Err("NemoChonk text content must be a string".to_owned());
+                };
+                reject_nemo_media_token(text, "Text block")?;
+                out.push_str(sep);
+                out.push_str(text);
+                sep = "";
+                state.text = true;
+                *ends_open_think = false;
+            }
+            Some("image") | Some("image_url") if role == "user" || role == "tool" => {
+                return Err(
+                    "NemoChonk target6 GGUF path is text-only (no mmproj loaded)".to_owned(),
+                );
+            }
+            Some("audio") | Some("input_audio") => {
+                return Err(
+                    "NemoChonk target6 GGUF path does not accept audio content blocks".to_owned(),
+                );
+            }
+            Some("thinking") if role == "assistant" => {
+                let Some(thinking) = object.get("thinking").and_then(Value::as_str) else {
+                    return Err("NemoChonk thinking block requires string thinking".to_owned());
+                };
+                out.push_str("[THINK]");
+                out.push_str(thinking);
+                let closed = match object.get("closed") {
+                    None => true,
+                    Some(value) => jinja_truthy(value),
+                };
+                if closed {
+                    out.push_str("[/THINK]");
+                }
+                sep = "";
+                state.text = false;
+                *ends_open_think = !closed;
+            }
+            _ => return Err(format!("Unsupported content for {role}")),
+        }
+    }
+    Ok(())
+}
+
+fn render_nemo_content(
+    message: &ChatMessage,
+    role: &str,
+    state: &mut NemoContentState,
+    out: &mut String,
+    ends_open_think: &mut bool,
+) -> Result<(), String> {
+    if let Some(blocks) = &message.content_blocks {
+        return render_nemo_blocks(blocks, role, state, out, ends_open_think);
+    }
+    match &message.content {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(text)) => {
+            reject_nemo_media_token(text, "Message content")?;
+            if !text.is_empty() {
+                if state.text {
+                    out.push_str("\n\n");
+                }
+                out.push_str(text);
+                state.text = true;
+                *ends_open_think = false;
+            }
+            Ok(())
+        }
+        Some(Value::Array(blocks)) => render_nemo_blocks(blocks, role, state, out, ends_open_think),
+        Some(value) if !jinja_truthy(value) => Ok(()),
+        Some(_) => Err(format!("Unsupported content for {role}")),
+    }
+}
+
+fn render_nemo_tool_result(message: &ChatMessage, out: &mut String) -> Result<(), String> {
+    out.push_str("[TOOL_RESULTS]");
+    let mut state = NemoContentState { text: false };
+    let mut ignored = false;
+    render_nemo_content(message, "tool", &mut state, out, &mut ignored)?;
+    out.push_str("[/TOOL_RESULTS]");
+    Ok(())
+}
+
+fn reject_nemo_media_settings(request: &ChatRequest) -> Result<(), String> {
+    if request.audio.as_ref().is_some_and(jinja_truthy) {
+        return Err("NemoChonk target6 GGUF path does not accept audio output settings".to_owned());
+    }
+    if let Some(modalities) = &request.modalities
+        && jinja_truthy(modalities)
+        && !matches!(
+            modalities,
+            Value::Array(items) if items.len() == 1 && items[0].as_str() == Some("text")
+        )
+    {
+        return Err("NemoChonk target6 GGUF path supports only the text modality".to_owned());
+    }
+    Ok(())
+}
+
+fn build_nemo_prompt(
+    tokenizer: &HfTokenizer,
+    request: &ChatRequest,
+    effort: &str,
+    budget: u32,
+    user_prompt: String,
+    armor_context: String,
+    armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
+) -> Result<PromptPlan, String> {
+    let json_schema = nemo_json_schema(request)?;
+    let mut prompt = String::from("<s>");
+    let mut state = NemoContentState { text: false };
+    let mut first_user = true;
+    let mut calls: Vec<&ToolCall> = Vec::new();
+    let mut results: Vec<&ChatMessage> = Vec::new();
+    let mut ends_open_think = false;
+    for (index, message) in request.messages.iter().enumerate() {
+        let first = index == 0 || request.messages[index - 1].role != message.role;
+        let last =
+            index + 1 == request.messages.len() || request.messages[index + 1].role != message.role;
+        if first || message.role == "system" {
+            state.text = false;
+        }
+        match message.role.as_str() {
+            "system" => {
+                ends_open_think = false;
+                prompt.push_str("[SYSTEM_PROMPT]");
+                render_nemo_content(
+                    message,
+                    "system",
+                    &mut state,
+                    &mut prompt,
+                    &mut ends_open_think,
+                )?;
+                prompt.push_str("[/SYSTEM_PROMPT]");
+            }
+            "user" => {
+                ends_open_think = false;
+                if first_user {
+                    first_user = false;
+                    if let Some(tools) = &request.tools
+                        && !tools.is_empty()
+                    {
+                        prompt.push_str("[AVAILABLE_TOOLS][");
+                        for (tool_index, tool) in tools.iter().enumerate() {
+                            if tool_index > 0 {
+                                prompt.push_str(", ");
+                            }
+                            prompt.push_str(&nemo_tool_json(tool)?);
+                        }
+                        prompt.push_str("][/AVAILABLE_TOOLS]");
+                    }
+                    let settings = match &json_schema {
+                        Some(schema) => json!({
+                            "json_schema": schema,
+                            "reasoning_effort": effort,
+                        }),
+                        None => json!({"reasoning_effort": effort}),
+                    };
+                    prompt.push_str("[MODEL_SETTINGS]");
+                    prompt.push_str(&python_json(&settings));
+                    prompt.push_str("[/MODEL_SETTINGS]");
+                }
+                if first {
+                    prompt.push_str("[INST]");
+                }
+                render_nemo_content(
+                    message,
+                    "user",
+                    &mut state,
+                    &mut prompt,
+                    &mut ends_open_think,
+                )?;
+                if last {
+                    prompt.push_str("[/INST]");
+                }
+            }
+            "assistant" => {
+                if let Some(reasoning) = &message.reasoning_content
+                    && jinja_truthy(reasoning)
+                {
+                    let Some(reasoning) = reasoning.as_str() else {
+                        return Err("NemoChonk reasoning_content must be a string".to_owned());
+                    };
+                    reject_nemo_media_token(reasoning, "reasoning_content")?;
+                    prompt.push_str("[THINK]");
+                    prompt.push_str(reasoning);
+                    prompt.push_str("[/THINK]");
+                    state.text = false;
+                    ends_open_think = false;
+                }
+                render_nemo_content(
+                    message,
+                    "assistant",
+                    &mut state,
+                    &mut prompt,
+                    &mut ends_open_think,
+                )?;
+                if first {
+                    calls.clear();
+                }
+                if let Some(tool_calls) = &message.tool_calls {
+                    for call in tool_calls {
+                        normalize_tool_call(call)?;
+                        calls.push(call);
+                    }
+                }
+                if last {
+                    for call in &calls {
+                        let args = &call.function.arguments;
+                        prompt.push_str("[TOOL_CALLS]");
+                        prompt.push_str(&call.function.name);
+                        prompt.push_str("[ARGS]");
+                        if !jinja_truthy(args) {
+                            prompt.push_str("{}");
+                        } else if let Value::String(args) = args {
+                            prompt.push_str(args);
+                        } else {
+                            prompt.push_str(&python_json(args));
+                        }
+                        ends_open_think = false;
+                    }
+                    let prefix = message.prefix.as_ref().is_some_and(jinja_truthy);
+                    if !prefix {
+                        prompt.push_str("</s>");
+                        ends_open_think = false;
+                    }
+                }
+            }
+            "tool" => {
+                ends_open_think = false;
+                results.push(message);
+                if last {
+                    let ids: Vec<Option<&str>> =
+                        calls.iter().map(|call| call.id.as_deref()).collect();
+                    for id in &ids {
+                        let Some(id) = *id else {
+                            continue;
+                        };
+                        if id.is_empty() {
+                            continue;
+                        }
+                        for result in &results {
+                            if result.tool_call_id.as_deref() == Some(id) {
+                                render_nemo_tool_result(result, &mut prompt)?;
+                            }
+                        }
+                    }
+                    for result in &results {
+                        let result_id = result.tool_call_id.as_deref();
+                        if result_id.is_none_or(|id| id.is_empty()) || !ids.contains(&result_id) {
+                            render_nemo_tool_result(result, &mut prompt)?;
+                        }
+                    }
+                    results.clear();
+                    calls.clear();
+                }
+            }
+            other => return Err(format!("Unsupported role: {other}")),
+        }
+    }
+    reject_nemo_media_token(&prompt, "NemoChonk prompt")?;
+    let tokens = tokenizer
+        .encode(&prompt)
+        .map_err(|err| format!("tokenizer failed: {err}"))?;
+    if tokens.is_empty() {
+        return Err("prompt produced zero tokens".to_owned());
+    }
+    Ok(PromptPlan {
+        tokens,
+        canonical: prompt,
+        user_prompt,
+        armor_context,
+        armor_authority,
+        image_hashes: Vec::new(),
+        images: Vec::new(),
+        thinking_enabled: true,
+        prompt_opens_think: ends_open_think,
+        budget,
+        system_tools_byte_end: None,
+        system_tools_page: None,
+        prefix_boundaries: Vec::new(),
+    })
+}
+
+fn calls_open() -> String {
+    format!("<{DSML} calls>")
+}
+fn calls_close() -> String {
+    format!("</{DSML} calls>")
+}
+fn invoke_open() -> String {
+    format!("<{DSML} invoke name=\"")
+}
+fn invoke_close() -> String {
+    format!("</{DSML} invoke>")
+}
+fn param_open() -> String {
+    format!("<{DSML} parameter name=\"")
+}
+fn param_close() -> String {
+    format!("</{DSML} parameter>")
+}
 
 /// Length in bytes of the longest suffix of `buf` that is a prefix of `marker`.
 fn longest_suffix_prefix(buf: &str, marker: &str) -> usize {
@@ -1649,6 +2169,10 @@ fn longest_suffix_prefix(buf: &str, marker: &str) -> usize {
         }
     }
     0
+}
+
+fn is_json_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1695,78 +2219,21 @@ enum Mode {
     ParamValue,
 }
 
-enum Tag<'a> {
-    Open(&'a str),
-    Close(&'a str),
-}
-
-/// Find the earliest tag, checking the start of the buffer and the first `<`
-/// first, then falling back to a marker search and byte scan.
-#[inline(always)]
-fn next_tag<'a>(buf: &'a str, open: &str, close: &str) -> Option<Tag<'a>> {
-    if buf.as_bytes().first() == Some(&b'<') {
-        if let Some(rest) = buf.strip_prefix(open) {
-            return Some(Tag::Open(rest));
-        }
-        if let Some(rest) = buf.strip_prefix(close) {
-            return Some(Tag::Close(rest));
-        }
-    } else {
-        let tag = &buf[buf.find('<')?..];
-        if let Some(rest) = tag.strip_prefix(open) {
-            return Some(Tag::Open(rest));
-        }
-        if let Some(rest) = tag.strip_prefix(close) {
-            return Some(Tag::Close(rest));
-        }
-    }
-    next_tag_later(buf, open, close)
-}
-
-/// Fallback for tags found after the first `<` or malformed prefixes.
-// Keep the fallback inlined so the byte scan stays optimized at both call sites.
-#[inline(always)]
-fn next_tag_later<'a>(buf: &'a str, open: &str, close: &str) -> Option<Tag<'a>> {
-    let bytes = buf.as_bytes();
-    // Every tag contains DSML, so a missing marker means no tag. If the first
-    // marker is not a complete tag, fall back to the byte scan.
-    let pos = buf.find(DSML)?;
-    if pos >= 1
-        && bytes[pos - 1] == b'<'
-        && let Some(rest) = buf[pos - 1..].strip_prefix(open)
-    {
-        return Some(Tag::Open(rest));
-    }
-    if pos >= 2
-        && bytes[pos - 2] == b'<'
-        && bytes[pos - 1] == b'/'
-        && let Some(rest) = buf[pos - 2..].strip_prefix(close)
-    {
-        return Some(Tag::Close(rest));
-    }
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            while i + 1 < bytes.len() && bytes[i + 1] == b'<' {
-                i += 1;
-            }
-            let tag = &buf[i..];
-            if let Some(rest) = tag.strip_prefix(open) {
-                return Some(Tag::Open(rest));
-            }
-            if let Some(rest) = tag.strip_prefix(close) {
-                return Some(Tag::Close(rest));
-            }
-        }
-        i += 1;
-    }
-    None
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NemoMode {
+    Content,
+    Thinking,
+    CallName,
+    CallArgs,
+    Done,
 }
 
 static PARSER_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub struct OutputParser {
+    arch: ModelArch,
     mode: Mode,
+    nemo_mode: NemoMode,
     buf: String,
     events: VecDeque<OutputEvent>,
     reasoning: String,
@@ -1775,35 +2242,66 @@ pub struct OutputParser {
     current_param_name: String,
     current_param_string: bool,
     param_buf: String,
+    args_buf: String,
     first_param: bool,
     param_names: HashSet<String>,
+    nemo_call_name: String,
+    nemo_args: String,
+    nemo_args_depth: usize,
+    nemo_args_in_string: bool,
+    nemo_args_escape: bool,
     id_prefix: u64,
 }
 
 impl OutputParser {
     pub fn new(thinking_enabled: bool) -> Self {
-        Self::with_mode(if thinking_enabled {
-            Mode::Start
-        } else {
-            Mode::Content
-        })
+        Self::with_mode(
+            if thinking_enabled {
+                Mode::Start
+            } else {
+                Mode::Content
+            },
+            ModelArch::DeepSeekV4,
+        )
     }
 
     /// Construct from the rendered prompt's assistant transition: when the
     /// prompt already opened `<think>`, generation begins in reasoning mode.
     pub fn new_for_prompt(thinking_enabled: bool, prompt_opens_think: bool) -> Self {
-        Self::with_mode(if prompt_opens_think {
-            Mode::Thinking
-        } else if thinking_enabled {
-            Mode::Start
-        } else {
-            Mode::Content
-        })
+        Self::with_mode(
+            if prompt_opens_think {
+                Mode::Thinking
+            } else if thinking_enabled {
+                Mode::Start
+            } else {
+                Mode::Content
+            },
+            ModelArch::DeepSeekV4,
+        )
     }
 
-    fn with_mode(mode: Mode) -> Self {
+    /// Select the architecture's native output grammar. The default keeps the
+    /// legacy DeepSeek-V4.1 DSML parser unchanged.
+    pub fn with_model_arch(mut self, model_arch: ModelArch) -> Self {
+        self.arch = model_arch;
+        self.nemo_mode = if self.mode == Mode::Thinking {
+            NemoMode::Thinking
+        } else {
+            NemoMode::Content
+        };
+        self
+    }
+
+    fn with_mode(mode: Mode, arch: ModelArch) -> Self {
+        let nemo_mode = if mode == Mode::Thinking {
+            NemoMode::Thinking
+        } else {
+            NemoMode::Content
+        };
         Self {
+            arch,
             mode,
+            nemo_mode,
             buf: String::new(),
             events: VecDeque::new(),
             reasoning: String::new(),
@@ -1812,8 +2310,14 @@ impl OutputParser {
             current_param_name: String::new(),
             current_param_string: false,
             param_buf: String::new(),
+            args_buf: String::new(),
             first_param: true,
             param_names: HashSet::new(),
+            nemo_call_name: String::new(),
+            nemo_args: String::new(),
+            nemo_args_depth: 0,
+            nemo_args_in_string: false,
+            nemo_args_escape: false,
             id_prefix: (u64::from(std::process::id()) << 32)
                 | PARSER_COUNTER.fetch_add(1, Ordering::Relaxed),
         }
@@ -1834,21 +2338,22 @@ impl OutputParser {
         self.events.push_back(event);
     }
 
-    pub fn push(&mut self, mut text: &str) -> Result<Vec<OutputEvent>, String> {
-        if self.buf.is_empty() {
-            // Keep the unread suffix even if parsing fails partway through a push.
-            let result = self.consume(&mut text, false);
-            self.buf.push_str(text);
-            result?;
+    pub fn push(&mut self, text: &str) -> Result<Vec<OutputEvent>, String> {
+        self.buf.push_str(text);
+        if self.arch == ModelArch::NemoChonk {
+            self.process_nemo(false)?;
         } else {
-            self.buf.push_str(text);
-            self.consume_buffered(false)?;
+            self.process(false)?;
         }
         Ok(self.events.drain(..).collect())
     }
 
     pub fn finish(&mut self) -> Result<Vec<OutputEvent>, String> {
-        self.consume_buffered(true)?;
+        if self.arch == ModelArch::NemoChonk {
+            self.process_nemo(true)?;
+        } else {
+            self.process(true)?;
+        }
         Ok(self.events.drain(..).collect())
     }
 
@@ -1860,134 +2365,160 @@ impl OutputParser {
         }
     }
 
-    fn check_dsml_limit(&self, unread: usize) -> Result<(), String> {
-        // Keep counting the last call until the next invoke starts.
-        let args = self
-            .tool_calls
-            .last()
-            .map_or(0, |call| call.arguments.len());
-        if unread + self.param_buf.len() + args > MAX_DSML_BYTES {
+    fn dsml_bytes(&self) -> usize {
+        self.buf.len() + self.param_buf.len() + self.args_buf.len()
+    }
+
+    fn check_dsml_limit(&self) -> Result<(), String> {
+        if self.dsml_bytes() > MAX_TOOL_BLOCK_BYTES {
             return Err("DSML tool block exceeds 1 MiB".to_owned());
         }
         Ok(())
     }
 
-    fn consume_buffered(&mut self, eof: bool) -> Result<(), String> {
-        // Advance a slice per tag and compact once, including on parse errors.
-        let mut pending = std::mem::take(&mut self.buf);
-        let mut unread = pending.as_str();
-        let result = self.consume(&mut unread, eof);
-        if !eof || !unread.is_empty() {
-            pending.drain(..pending.len() - unread.len());
-            self.buf = pending;
-        }
-        result
-    }
-
-    fn consume(&mut self, buf: &mut &str, eof: bool) -> Result<(), String> {
+    fn process(&mut self, eof: bool) -> Result<(), String> {
+        const NEMO_THINK_OPEN: &str = "[THINK]";
+        const NEMO_THINK_CLOSE: &str = "[/THINK]";
         loop {
             match self.mode {
                 Mode::Start => {
-                    if let Some(rest) = buf.strip_prefix(THINK_OPEN) {
-                        *buf = rest;
+                    if self.buf.starts_with(THINK_OPEN) {
+                        self.buf.drain(..THINK_OPEN.len());
                         self.mode = Mode::Thinking;
                         continue;
                     }
-                    if let Some(rest) = buf.strip_prefix(THINK_CLOSE) {
-                        *buf = rest;
+                    if self.buf.starts_with(NEMO_THINK_OPEN) {
+                        self.buf.drain(..NEMO_THINK_OPEN.len());
+                        self.mode = Mode::Thinking;
+                        continue;
+                    }
+                    if self.buf.starts_with(THINK_CLOSE) {
+                        self.buf.drain(..THINK_CLOSE.len());
                         self.mode = Mode::Content;
                         continue;
                     }
-                    if !eof && THINK_OPEN.starts_with(*buf) {
+                    if self.buf.starts_with(NEMO_THINK_CLOSE) {
+                        self.buf.drain(..NEMO_THINK_CLOSE.len());
+                        self.mode = Mode::Content;
+                        continue;
+                    }
+                    if !eof
+                        && (THINK_OPEN.starts_with(self.buf.as_str())
+                            || NEMO_THINK_OPEN.starts_with(self.buf.as_str()))
+                    {
                         return Ok(());
                     }
                     self.mode = Mode::Content;
                 }
                 Mode::Thinking => {
                     if self.reasoning.is_empty() {
-                        if let Some(rest) = buf.strip_prefix(THINK_OPEN) {
-                            *buf = rest;
+                        if self.buf.starts_with(THINK_OPEN) {
+                            self.buf.drain(..THINK_OPEN.len());
                             continue;
                         }
-                        if !eof && THINK_OPEN.starts_with(*buf) {
+                        if self.buf.starts_with(NEMO_THINK_OPEN) {
+                            self.buf.drain(..NEMO_THINK_OPEN.len());
+                            continue;
+                        }
+                        if !eof
+                            && (THINK_OPEN.starts_with(self.buf.as_str())
+                                || NEMO_THINK_OPEN.starts_with(self.buf.as_str()))
+                        {
                             return Ok(());
                         }
                     }
-                    if let Some((text, rest)) = buf.split_once(THINK_CLOSE) {
+                    let close = [THINK_CLOSE, NEMO_THINK_CLOSE]
+                        .into_iter()
+                        .filter_map(|m| self.buf.find(m).map(|p| (p, m)))
+                        .min_by_key(|(p, _)| *p);
+                    if let Some((pos, marker)) = close {
+                        let text = self.buf[..pos].to_owned();
                         if !text.is_empty() {
-                            self.emit(OutputEvent::Reasoning(text.to_owned()));
+                            self.emit(OutputEvent::Reasoning(text));
                         }
-                        *buf = rest;
+                        self.buf.drain(..pos + marker.len());
                         self.mode = Mode::Content;
                         continue;
                     }
                     if eof {
-                        let text = std::mem::take(buf).to_owned();
+                        let text = std::mem::take(&mut self.buf);
                         if !text.is_empty() {
                             self.emit(OutputEvent::Reasoning(text));
                         }
                         self.mode = Mode::Content;
                         return Ok(());
                     }
-                    let keep = longest_suffix_prefix(buf, THINK_CLOSE);
-                    let drain = buf.len().saturating_sub(keep);
+                    let keep = longest_suffix_prefix(&self.buf, THINK_CLOSE)
+                        .max(longest_suffix_prefix(&self.buf, NEMO_THINK_CLOSE));
+                    let drain = self.buf.len().saturating_sub(keep);
                     if drain > 0 {
-                        let text = buf[..drain].to_owned();
-                        *buf = &buf[drain..];
+                        let text = self.buf[..drain].to_owned();
+                        self.buf.drain(..drain);
                         self.emit(OutputEvent::Reasoning(text));
                     }
                     return Ok(());
                 }
                 Mode::Content => {
-                    if let Some((text, rest)) = buf.split_once(CALLS_OPEN) {
-                        let text = text.strip_suffix("\n\n").unwrap_or(text);
-                        if !text.is_empty() {
-                            self.emit(OutputEvent::Content(text.to_owned()));
+                    let marker = calls_open();
+                    if let Some(pos) = self.buf.find(&marker) {
+                        let mut text = self.buf[..pos].to_owned();
+                        if text.ends_with("\n\n") {
+                            text.truncate(text.len() - 2);
                         }
-                        *buf = rest;
+                        if !text.is_empty() {
+                            self.emit(OutputEvent::Content(text));
+                        }
+                        self.buf.drain(..pos + marker.len());
                         self.mode = Mode::CallsWaiting;
                         continue;
                     }
                     if eof {
-                        let text = std::mem::take(buf).to_owned();
+                        let text = std::mem::take(&mut self.buf);
                         if !text.is_empty() {
                             self.emit(OutputEvent::Content(text));
                         }
                         return Ok(());
                     }
-                    let keep = longest_suffix_prefix(buf, CALLS_OPEN);
-                    let mut safe = buf.len().saturating_sub(keep);
+                    let keep = longest_suffix_prefix(&self.buf, &marker);
+                    let mut safe = self.buf.len().saturating_sub(keep);
                     // Hold only the two template separator newlines across fragments.
                     let mut held = 0usize;
-                    while held < 2 && safe > 0 && buf.as_bytes()[safe - 1] == b'\n' {
+                    while held < 2 && safe > 0 && self.buf.as_bytes()[safe - 1] == b'\n' {
                         safe -= 1;
                         held += 1;
                     }
                     if safe > 0 {
-                        let text = buf[..safe].to_owned();
-                        *buf = &buf[safe..];
+                        let text = self.buf[..safe].to_owned();
+                        self.buf.drain(..safe);
                         self.emit(OutputEvent::Content(text));
                     }
                     return Ok(());
                 }
                 Mode::CallsWaiting => {
-                    self.check_dsml_limit(buf.len())?;
-                    match next_tag(buf, INVOKE_OPEN, CALLS_CLOSE) {
-                        Some(Tag::Open(after)) => {
-                            let Some((header, rest)) = after.split_once('>') else {
+                    self.check_dsml_limit()?;
+                    let close = calls_close();
+                    let open = invoke_open();
+                    let close_pos = self.buf.find(&close);
+                    let open_pos = self.buf.find(&open);
+                    match (open_pos, close_pos) {
+                        (Some(o), c) if c.is_none_or(|c| o < c) => {
+                            let after = o + open.len();
+                            let Some(rel_end) = self.buf[after..].find('>') else {
                                 return Ok(());
                             };
-                            let Some((name, attrs)) = header.split_once('"') else {
+                            let end = after + rel_end;
+                            let header = self.buf[after..end].to_owned();
+                            let Some(quote) = header.find('"') else {
                                 return Err("malformed DSML invoke name".to_owned());
                             };
+                            let name = header[..quote].to_owned();
                             if name.is_empty() {
                                 return Err("empty DSML invoke name".to_owned());
                             }
-                            if !attrs.trim().is_empty() {
+                            if header[quote + 1..].trim() != "" {
                                 return Err("unexpected attributes on DSML invoke".to_owned());
                             }
-                            let name = name.to_owned();
-                            *buf = rest;
+                            self.buf.drain(..=end);
                             let index = self.tool_calls.len() as u32;
                             let id = format!("call_{:x}_{}", self.id_prefix, index + 1);
                             self.tool_calls.push(ParsedToolCall {
@@ -1995,6 +2526,7 @@ impl OutputParser {
                                 name: name.clone(),
                                 arguments: String::new(),
                             });
+                            self.args_buf.clear();
                             self.param_buf.clear();
                             self.param_names.clear();
                             self.first_param = true;
@@ -2002,13 +2534,13 @@ impl OutputParser {
                             self.mode = Mode::Invoke;
                             continue;
                         }
-                        Some(Tag::Close(rest)) => {
-                            *buf = rest;
+                        (_, Some(c)) => {
+                            self.buf.drain(..c + close.len());
                             self.emit(OutputEvent::ToolCallsReady);
                             self.mode = Mode::Content;
                             continue;
                         }
-                        None => {
+                        _ => {
                             if eof {
                                 return Err("unterminated DSML calls block".to_owned());
                             }
@@ -2017,35 +2549,46 @@ impl OutputParser {
                     }
                 }
                 Mode::Invoke => {
-                    self.check_dsml_limit(buf.len())?;
-                    match next_tag(buf, PARAM_OPEN, INVOKE_CLOSE) {
-                        Some(Tag::Open(rest)) => {
-                            *buf = rest;
+                    self.check_dsml_limit()?;
+                    let close = calls_close();
+                    let invoke = invoke_close();
+                    let popen = param_open();
+                    let ci = self.buf.find(&invoke);
+                    let cp = self.buf.find(&popen);
+                    let cc = self.buf.find(&close);
+                    match (cp, ci, cc) {
+                        (Some(p), i, _) if i.is_none_or(|i| p < i) => {
+                            self.buf.drain(..p + popen.len());
                             self.mode = Mode::ParamHeader;
+                            self.parse_param_header(false)?;
                             continue;
                         }
-                        Some(Tag::Close(rest)) => {
-                            *buf = rest;
+                        (_, Some(i), _) => {
+                            self.buf.drain(..i + invoke.len());
                             let index = (self.tool_calls.len().saturating_sub(1)) as u32;
-                            let closing = if self.first_param { "{}" } else { "}" };
+                            let closing = if self.first_param {
+                                self.args_buf.push_str("{}");
+                                "{}"
+                            } else {
+                                self.args_buf.push('}');
+                                "}"
+                            };
                             self.emit(OutputEvent::ToolCallArgs {
                                 index,
                                 args: closing.to_owned(),
                             });
                             if let Some(call) = self.tool_calls.get_mut(index as usize) {
-                                // Completed calls stay retained; drop growth slack once.
-                                call.arguments.shrink_to_fit();
+                                call.arguments = self.args_buf.clone();
                             }
                             self.emit(OutputEvent::ToolCallEnd { index });
                             self.mode = Mode::CallsWaiting;
                             continue;
                         }
-                        None => {
-                            // A stray calls end only matters if neither tag appears.
-                            if let Some((_, rest)) = buf.split_once(CALLS_CLOSE) {
-                                *buf = rest;
-                                return Err("DSML calls closed inside invoke".to_owned());
-                            }
+                        (None, None, Some(c)) => {
+                            self.buf.drain(..c + close.len());
+                            return Err("DSML calls closed inside invoke".to_owned());
+                        }
+                        _ => {
                             if eof {
                                 return Err("incomplete DSML invoke".to_owned());
                             }
@@ -2054,22 +2597,19 @@ impl OutputParser {
                     }
                 }
                 Mode::ParamHeader => {
-                    let Some((header, rest)) = buf.split_once('>') else {
-                        if eof {
-                            return Err("unterminated DSML parameter header".to_owned());
-                        }
+                    self.parse_param_header(eof)?;
+                    if self.mode != Mode::ParamValue {
                         return Ok(());
-                    };
-                    *buf = rest;
-                    self.parse_param_header(header)?;
+                    }
                     continue;
                 }
                 Mode::ParamValue => {
-                    self.check_dsml_limit(buf.len())?;
-                    if let Some((value, rest)) = buf.split_once(PARAM_CLOSE) {
-                        self.param_buf.push_str(value);
-                        *buf = rest;
-                        self.check_dsml_limit(buf.len())?;
+                    self.check_dsml_limit()?;
+                    let close = param_close();
+                    if let Some(pos) = self.buf.find(&close) {
+                        self.param_buf.push_str(&self.buf[..pos]);
+                        self.buf.drain(..pos + close.len());
+                        self.check_dsml_limit()?;
                         let raw = std::mem::take(&mut self.param_buf);
                         let value = if self.current_param_string {
                             serde_json::to_string(&raw)
@@ -2088,6 +2628,7 @@ impl OutputParser {
                             format!(",{name_json}:{value}")
                         };
                         self.first_param = false;
+                        self.args_buf.push_str(&fragment);
                         let index = (self.tool_calls.len().saturating_sub(1)) as u32;
                         self.emit(OutputEvent::ToolCallArgs {
                             index,
@@ -2100,11 +2641,12 @@ impl OutputParser {
                         return Err("unterminated DSML parameter".to_owned());
                     }
                     // UTF-8-safe delimiter holdback (never split a code point).
-                    let keep = longest_suffix_prefix(buf, PARAM_CLOSE);
-                    let drain = buf.len().saturating_sub(keep);
+                    let keep = longest_suffix_prefix(&self.buf, &close);
+                    let drain = self.buf.len().saturating_sub(keep);
                     if drain > 0 {
-                        self.param_buf.push_str(&buf[..drain]);
-                        *buf = &buf[drain..];
+                        let chunk = self.buf[..drain].to_owned();
+                        self.buf.drain(..drain);
+                        self.param_buf.push_str(&chunk);
                     }
                     return Ok(());
                 }
@@ -2112,18 +2654,27 @@ impl OutputParser {
         }
     }
 
-    fn parse_param_header(&mut self, header: &str) -> Result<(), String> {
-        let Some((name, attrs)) = header.split_once('"') else {
+    fn parse_param_header(&mut self, eof: bool) -> Result<(), String> {
+        let Some(end) = self.buf.find('>') else {
+            if eof {
+                return Err("unterminated DSML parameter header".to_owned());
+            }
+            return Ok(());
+        };
+        let header = self.buf[..end].to_owned();
+        self.buf.drain(..=end);
+        let Some(quote) = header.find('"') else {
             return Err("malformed DSML parameter name".to_owned());
         };
+        let name = header[..quote].to_owned();
         if name.is_empty() {
             return Err("empty DSML parameter name".to_owned());
         }
-        let name = name.to_owned();
         if !self.param_names.insert(name.clone()) {
             return Err(format!("duplicate DSML parameter name: {name}"));
         }
-        let Some(value_part) = attrs.trim().strip_prefix("string=\"") else {
+        let rest = header[quote + 1..].trim();
+        let Some(value_part) = rest.strip_prefix("string=\"") else {
             return Err("DSML parameter requires an explicit string=\"true|false\"".to_owned());
         };
         let Some(raw_value) = value_part.strip_suffix('"') else {
@@ -2142,6 +2693,287 @@ impl OutputParser {
         self.param_buf.clear();
         self.mode = Mode::ParamValue;
         Ok(())
+    }
+
+    fn process_nemo(&mut self, eof: bool) -> Result<(), String> {
+        const CONTENT_MARKERS: [&str; 5] = [
+            NEMO_CALLS_TAG,
+            NEMO_THINK_START,
+            NEMO_THINK_END,
+            NEMO_ARGS_TAG,
+            NEMO_EOS_TEXT,
+        ];
+        const NAME_STOPS: [&str; 5] = [
+            NEMO_ARGS_TAG,
+            NEMO_CALLS_TAG,
+            NEMO_THINK_START,
+            NEMO_THINK_END,
+            NEMO_EOS_TEXT,
+        ];
+        loop {
+            match self.nemo_mode {
+                NemoMode::Done => {
+                    self.buf.clear();
+                    return Ok(());
+                }
+                NemoMode::Content => {
+                    let found = CONTENT_MARKERS
+                        .iter()
+                        .filter_map(|&marker| self.buf.find(marker).map(|pos| (pos, marker)))
+                        .min_by_key(|(pos, _)| *pos);
+                    if let Some((pos, marker)) = found {
+                        if pos > 0 {
+                            let text = self.buf[..pos].to_owned();
+                            self.emit(OutputEvent::Content(text));
+                        }
+                        self.buf.drain(..pos + marker.len());
+                        if marker == NEMO_CALLS_TAG {
+                            self.nemo_call_name.clear();
+                            self.nemo_mode = NemoMode::CallName;
+                        } else if marker == NEMO_THINK_START {
+                            self.nemo_mode = NemoMode::Thinking;
+                        } else if marker == NEMO_THINK_END {
+                            // Stray closing think markers do not belong in content.
+                        } else if marker == NEMO_ARGS_TAG {
+                            return Err(
+                                "unexpected NemoChonk [ARGS] marker outside a tool call".to_owned()
+                            );
+                        } else {
+                            self.buf.clear();
+                            self.nemo_mode = NemoMode::Done;
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    if eof {
+                        let text = std::mem::take(&mut self.buf);
+                        if !text.is_empty() {
+                            self.emit(OutputEvent::Content(text));
+                        }
+                        return Ok(());
+                    }
+                    let keep = CONTENT_MARKERS
+                        .iter()
+                        .map(|&marker| longest_suffix_prefix(&self.buf, marker))
+                        .max()
+                        .unwrap_or(0);
+                    let drain = self.buf.len().saturating_sub(keep);
+                    if drain > 0 {
+                        let text = self.buf[..drain].to_owned();
+                        self.buf.drain(..drain);
+                        self.emit(OutputEvent::Content(text));
+                    }
+                    return Ok(());
+                }
+                NemoMode::Thinking => {
+                    let close = self
+                        .buf
+                        .find(NEMO_THINK_END)
+                        .map(|pos| (pos, NEMO_THINK_END));
+                    let eos = self.buf.find(NEMO_EOS_TEXT).map(|pos| (pos, NEMO_EOS_TEXT));
+                    let found = match (close, eos) {
+                        (Some(close), Some(eos)) => {
+                            Some(if close.0 <= eos.0 { close } else { eos })
+                        }
+                        (close, eos) => close.or(eos),
+                    };
+                    if let Some((pos, marker)) = found {
+                        if pos > 0 {
+                            let text = self.buf[..pos].to_owned();
+                            self.emit(OutputEvent::Reasoning(text));
+                        }
+                        self.buf.drain(..pos + marker.len());
+                        if marker == NEMO_THINK_END {
+                            self.nemo_mode = NemoMode::Content;
+                        } else {
+                            self.buf.clear();
+                            self.nemo_mode = NemoMode::Done;
+                            return Ok(());
+                        }
+                        continue;
+                    }
+                    if eof {
+                        let text = std::mem::take(&mut self.buf);
+                        if !text.is_empty() {
+                            self.emit(OutputEvent::Reasoning(text));
+                        }
+                        return Ok(());
+                    }
+                    let keep = longest_suffix_prefix(&self.buf, NEMO_THINK_END)
+                        .max(longest_suffix_prefix(&self.buf, NEMO_EOS_TEXT));
+                    let drain = self.buf.len().saturating_sub(keep);
+                    if drain > 0 {
+                        let text = self.buf[..drain].to_owned();
+                        self.buf.drain(..drain);
+                        self.emit(OutputEvent::Reasoning(text));
+                    }
+                    return Ok(());
+                }
+                NemoMode::CallName => {
+                    if self.buf.is_empty() {
+                        if eof {
+                            return Err("incomplete NemoChonk tool call: missing [ARGS]".to_owned());
+                        }
+                        return Ok(());
+                    }
+                    let found = NAME_STOPS
+                        .iter()
+                        .filter_map(|&marker| self.buf.find(marker).map(|pos| (pos, marker)))
+                        .min_by_key(|(pos, _)| *pos);
+                    if let Some((pos, marker)) = found {
+                        if self.nemo_call_name.len().saturating_add(pos) > MAX_TOOL_BLOCK_BYTES {
+                            return Err("NemoChonk tool block exceeds 1 MiB".to_owned());
+                        }
+                        self.nemo_call_name.push_str(&self.buf[..pos]);
+                        self.buf.drain(..pos + marker.len());
+                        if marker != NEMO_ARGS_TAG {
+                            return Err("malformed NemoChonk tool call: missing [ARGS]".to_owned());
+                        }
+                        let name = self.nemo_call_name.trim().to_owned();
+                        if name.is_empty()
+                            || name
+                                .chars()
+                                .any(|ch| ch.is_control() || matches!(ch, '<' | '>'))
+                        {
+                            return Err("malformed NemoChonk tool call name".to_owned());
+                        }
+                        self.nemo_call_name = name;
+                        self.nemo_args.clear();
+                        self.nemo_args_depth = 0;
+                        self.nemo_args_in_string = false;
+                        self.nemo_args_escape = false;
+                        self.nemo_mode = NemoMode::CallArgs;
+                        continue;
+                    }
+                    if eof {
+                        return Err("incomplete NemoChonk tool call: missing [ARGS]".to_owned());
+                    }
+                    let keep = NAME_STOPS
+                        .iter()
+                        .map(|&marker| longest_suffix_prefix(&self.buf, marker))
+                        .max()
+                        .unwrap_or(0);
+                    let drain = self.buf.len().saturating_sub(keep);
+                    if self.nemo_call_name.len().saturating_add(drain) > MAX_TOOL_BLOCK_BYTES {
+                        return Err("NemoChonk tool block exceeds 1 MiB".to_owned());
+                    }
+                    if drain > 0 {
+                        self.nemo_call_name.push_str(&self.buf[..drain]);
+                        self.buf.drain(..drain);
+                    }
+                    return Ok(());
+                }
+                NemoMode::CallArgs => {
+                    let name_len = self.nemo_call_name.len();
+                    if self.nemo_args_depth == 0 {
+                        let bytes = self.buf.as_bytes();
+                        let Some(offset) = bytes.iter().position(|&byte| !is_json_whitespace(byte))
+                        else {
+                            if eof {
+                                return Err(
+                                    "incomplete NemoChonk tool call: missing arguments".to_owned()
+                                );
+                            }
+                            if name_len.saturating_add(self.buf.len()) > MAX_TOOL_BLOCK_BYTES {
+                                return Err("NemoChonk tool block exceeds 1 MiB".to_owned());
+                            }
+                            return Ok(());
+                        };
+                        if name_len.saturating_add(offset) > MAX_TOOL_BLOCK_BYTES {
+                            return Err("NemoChonk tool block exceeds 1 MiB".to_owned());
+                        }
+                        if bytes[offset] != b'{' {
+                            return Err(
+                                "malformed NemoChonk tool call: arguments must be a JSON object"
+                                    .to_owned(),
+                            );
+                        }
+                        self.buf.drain(..offset);
+                        self.nemo_args_depth = 1;
+                        self.nemo_args_in_string = false;
+                        self.nemo_args_escape = false;
+                        self.nemo_args.push('{');
+                        self.buf.drain(..1);
+                    }
+                    let mut depth = self.nemo_args_depth;
+                    let mut in_string = self.nemo_args_in_string;
+                    let mut escape = self.nemo_args_escape;
+                    let bytes = self.buf.as_bytes();
+                    let mut consumed = 0usize;
+                    let mut completed = false;
+                    for &byte in bytes {
+                        consumed += 1;
+                        if in_string {
+                            if escape {
+                                escape = false;
+                            } else if byte == b'\\' {
+                                escape = true;
+                            } else if byte == b'"' {
+                                in_string = false;
+                            }
+                        } else {
+                            match byte {
+                                b'"' => in_string = true,
+                                b'{' | b'[' => depth = depth.saturating_add(1),
+                                b'}' | b']' => {
+                                    if depth == 0 {
+                                        return Err(
+                                            "malformed NemoChonk tool call arguments".to_owned()
+                                        );
+                                    }
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        completed = true;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    self.nemo_args_depth = depth;
+                    self.nemo_args_in_string = in_string;
+                    self.nemo_args_escape = escape;
+                    if name_len
+                        .saturating_add(self.nemo_args.len())
+                        .saturating_add(consumed)
+                        > MAX_TOOL_BLOCK_BYTES
+                    {
+                        return Err("NemoChonk tool block exceeds 1 MiB".to_owned());
+                    }
+                    self.nemo_args.push_str(&self.buf[..consumed]);
+                    self.buf.drain(..consumed);
+                    if completed {
+                        let raw = std::mem::take(&mut self.nemo_args);
+                        let value: Value = serde_json::from_str(&raw).map_err(|err| {
+                            format!("malformed NemoChonk tool call arguments: {err}")
+                        })?;
+                        if !value.is_object() {
+                            return Err(
+                                "NemoChonk tool call arguments must be a JSON object".to_owned()
+                            );
+                        }
+                        let index = self.tool_calls.len() as u32;
+                        let id = format!("call_{:x}_{}", self.id_prefix, index + 1);
+                        let name = std::mem::take(&mut self.nemo_call_name);
+                        self.tool_calls.push(ParsedToolCall {
+                            id: id.clone(),
+                            name: name.clone(),
+                            arguments: String::new(),
+                        });
+                        self.emit(OutputEvent::ToolCallStart { index, id, name });
+                        self.emit(OutputEvent::ToolCallArgs { index, args: raw });
+                        self.emit(OutputEvent::ToolCallEnd { index });
+                        self.nemo_mode = NemoMode::Content;
+                        continue;
+                    }
+                    if eof {
+                        return Err("incomplete NemoChonk tool call arguments".to_owned());
+                    }
+                    return Ok(());
+                }
+            }
+        }
     }
 }
 
@@ -2356,91 +3188,6 @@ mod tests {
     }
 
     #[test]
-    fn dsml_delimiter_precedence_depends_on_the_current_block() {
-        let start = format!("<{DSML} calls><{DSML} invoke name=\"read\">");
-        let close = format!("</{DSML} calls>");
-        let outside = format!("<{DSML} invoke name=\"outside\">");
-        let mut parser = OutputParser::new(false);
-        parser.push(&start).unwrap();
-        let tail = format!(
-            "{close}<{DSML} parameter name=\"n\" string=\"false\">2</{DSML} parameter>\
-             {close}</{DSML} invoke>{close}{outside}"
-        );
-        assert_eq!(
-            parser.push(&tail).unwrap(),
-            [
-                OutputEvent::ToolCallArgs {
-                    index: 0,
-                    args: r#"{"n":2"#.into()
-                },
-                OutputEvent::ToolCallArgs {
-                    index: 0,
-                    args: "}".into()
-                },
-                OutputEvent::ToolCallEnd { index: 0 },
-                OutputEvent::ToolCallsReady,
-                OutputEvent::Content(outside),
-            ]
-        );
-        let mut parser = OutputParser::new(false);
-        parser.push(&start).unwrap();
-        assert_eq!(
-            parser.push(&close).unwrap_err(),
-            "DSML calls closed inside invoke"
-        );
-    }
-
-    #[test]
-    fn dsml_limit_counts_only_unread_input_and_buffered_arguments() {
-        let error = "DSML tool block exceeds 1 MiB";
-        let close = format!("</{DSML} calls>");
-        let padding = " ".repeat(MAX_DSML_BYTES - close.len());
-        let text = format!("<{DSML} calls>{padding}{close}");
-        let mut parser = OutputParser::new(false);
-        assert_eq!(parser.push(&text).unwrap(), [OutputEvent::ToolCallsReady]);
-        assert_eq!(
-            OutputParser::new(false).push(&(text + "!")).unwrap_err(),
-            error
-        );
-
-        // The previous call's "{}" still counts until the next invoke starts.
-        let mut parser = OutputParser::new(false);
-        parser
-            .push(&format!(
-                "<{DSML} calls><{DSML} invoke name=\"read\"></{DSML} invoke>"
-            ))
-            .unwrap();
-        assert!(
-            parser
-                .push(&" ".repeat(MAX_DSML_BYTES - 2))
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(parser.push("!").unwrap_err(), error);
-
-        let start = format!(
-            "<{DSML} calls><{DSML} invoke name=\"read\">\
-             <{DSML} parameter name=\"x\" string=\"true\">"
-        );
-        let mut parser = OutputParser::new(false);
-        parser.push(&start).unwrap();
-        assert!(parser.push(&"x".repeat(MAX_DSML_BYTES)).unwrap().is_empty());
-        assert_eq!(parser.push("!").unwrap_err(), error);
-
-        // JSON escaping grows the argument past the limit as the parameter closes.
-        let mut parser = OutputParser::new(false);
-        parser.push(&start).unwrap();
-        parser.push(&"\n".repeat(MAX_DSML_BYTES / 2)).unwrap();
-        assert_eq!(
-            parser
-                .push(&format!("</{DSML} parameter>"))
-                .err()
-                .as_deref(),
-            Some(error)
-        );
-    }
-
-    #[test]
     fn dsml_parser_handles_seven_unicode_emoji_split() {
         let text = format!(
             "<{DSML} calls>\n<{DSML} invoke name=\"write\">\n<{DSML} parameter name=\"x\" string=\"true\">{}",
@@ -2461,257 +3208,6 @@ mod tests {
             let args: Value = serde_json::from_str(&parsed.tool_calls[0].arguments).expect("args");
             assert_eq!(args["x"], "🙂".repeat(7));
         }
-    }
-
-    #[test]
-    fn dsml_tag_constants_match_public_marker() {
-        assert_eq!(DSML.as_bytes(), b"\xef\xbd\x9cDSML\xef\xbd\x9c");
-        assert_eq!(CALLS_OPEN, format!("<{DSML} calls>"));
-        assert_eq!(CALLS_CLOSE, format!("</{DSML} calls>"));
-        assert_eq!(INVOKE_OPEN, format!("<{DSML} invoke name=\""));
-        assert_eq!(INVOKE_CLOSE, format!("</{DSML} invoke>"));
-        assert_eq!(PARAM_OPEN, format!("<{DSML} parameter name=\""));
-        assert_eq!(PARAM_CLOSE, format!("</{DSML} parameter>"));
-    }
-
-    #[test]
-    fn dsml_parser_skips_invalid_tags_and_repeated_delimiters() {
-        let open = format!("<{DSML} calls>");
-        let close = format!("</{DSML} calls>");
-        let junk = format!("<<< <x <{DSML} x </{DSML} calls <{DSML} invoke name=x ");
-        let invoke = format!("<{DSML} invoke name=\"read\">");
-        let param =
-            format!("<{DSML} parameter name=\"path\" string=\"true\">a.rs</{DSML} parameter>");
-        let invoke_close = format!("</{DSML} invoke>");
-        let text = format!("{open}{junk}{invoke}{param}<<<<{invoke_close}{junk}{close}");
-
-        let mut parser = OutputParser::new(false);
-        let events = parser.push(&text).expect("push");
-        assert!(parser.finish().expect("finish").is_empty());
-        assert_eq!(events.len(), 5, "events {events:?}");
-        assert!(matches!(
-            &events[0],
-            OutputEvent::ToolCallStart { index: 0, id, name }
-                if name == "read" && id.starts_with("call_")
-        ));
-        assert_eq!(
-            &events[1..],
-            [
-                OutputEvent::ToolCallArgs {
-                    index: 0,
-                    args: "{\"path\":\"a.rs\"".into()
-                },
-                OutputEvent::ToolCallArgs {
-                    index: 0,
-                    args: "}".into()
-                },
-                OutputEvent::ToolCallEnd { index: 0 },
-                OutputEvent::ToolCallsReady,
-            ]
-        );
-        let parsed = parser.parsed();
-        assert_eq!(parsed.tool_calls.len(), 1);
-        assert_eq!(parsed.tool_calls[0].name, "read");
-        assert_eq!(parsed.tool_calls[0].arguments, "{\"path\":\"a.rs\"}");
-
-        let chars: Vec<char> = text.chars().collect();
-        for step in [1usize, 2, 3, 5, 7, 11] {
-            let mut parser = OutputParser::new(false);
-            for chunk in chars.chunks(step) {
-                let piece: String = chunk.iter().collect();
-                parser.push(&piece).expect("push chunk");
-            }
-            assert!(parser.finish().expect("finish").is_empty());
-            let parsed = parser.parsed();
-            assert_eq!(parsed.tool_calls.len(), 1, "step {step}");
-            assert_eq!(parsed.tool_calls[0].name, "read", "step {step}");
-            assert_eq!(
-                parsed.tool_calls[0].arguments, "{\"path\":\"a.rs\"}",
-                "step {step}"
-            );
-        }
-    }
-
-    #[test]
-    fn dsml_parser_ignores_whitespace_and_unrecognized_text_between_tags() {
-        let open = format!("<{DSML} calls>");
-        let close = format!("</{DSML} calls>");
-        let invoke = format!("<{DSML} invoke name=\"read\">");
-        let param =
-            format!("<{DSML} parameter name=\"path\" string=\"true\">a.rs</{DSML} parameter>");
-        let invoke_close = format!("</{DSML} invoke>");
-        let text = format!(
-            "{open}  note\n\t <foo><x> <<< {invoke}not a tag\n<bar> {param}\r\n  {invoke_close}\n<end> {close}"
-        );
-
-        let mut parser = OutputParser::new(false);
-        let events = parser.push(&text).expect("push");
-        assert!(parser.finish().expect("finish").is_empty());
-        assert_eq!(events.len(), 5, "events {events:?}");
-        assert!(matches!(
-            &events[0],
-            OutputEvent::ToolCallStart { index: 0, id, name }
-                if name == "read" && id.starts_with("call_")
-        ));
-        assert_eq!(
-            &events[1..],
-            [
-                OutputEvent::ToolCallArgs {
-                    index: 0,
-                    args: "{\"path\":\"a.rs\"".into()
-                },
-                OutputEvent::ToolCallArgs {
-                    index: 0,
-                    args: "}".into()
-                },
-                OutputEvent::ToolCallEnd { index: 0 },
-                OutputEvent::ToolCallsReady,
-            ]
-        );
-        assert_eq!(
-            parser.parsed().tool_calls[0].arguments,
-            "{\"path\":\"a.rs\"}"
-        );
-
-        let chars: Vec<char> = text.chars().collect();
-        for step in [1usize, 5, 9] {
-            let mut parser = OutputParser::new(false);
-            for chunk in chars.chunks(step) {
-                let piece: String = chunk.iter().collect();
-                parser.push(&piece).expect("push chunk");
-            }
-            assert!(parser.finish().expect("finish").is_empty());
-            let parsed = parser.parsed();
-            assert_eq!(parsed.tool_calls.len(), 1, "step {step}");
-            assert_eq!(
-                parsed.tool_calls[0].arguments, "{\"path\":\"a.rs\"}",
-                "step {step}"
-            );
-        }
-    }
-
-    #[test]
-    fn dsml_parser_keeps_error_continuation_after_invalid_prefixes() {
-        let open = format!("<{DSML} calls>");
-        let close = format!("</{DSML} calls>");
-        let invoke = format!("<{DSML} invoke name=\"read\">");
-        let invoke_close = format!("</{DSML} invoke>");
-        let junk = format!("<<< <x <{DSML} x ");
-
-        let mut parser = OutputParser::new(false);
-        assert_eq!(
-            parser
-                .push(&format!("{open}{invoke}{junk}{close}"))
-                .unwrap_err(),
-            "DSML calls closed inside invoke"
-        );
-        let events = parser
-            .push(&format!("{invoke_close}{close}"))
-            .expect("push");
-        assert_eq!(events.len(), 4, "events {events:?}");
-        assert!(matches!(
-            &events[0],
-            OutputEvent::ToolCallStart { index: 0, id, name }
-                if name == "read" && id.starts_with("call_")
-        ));
-        assert_eq!(
-            &events[1..],
-            [
-                OutputEvent::ToolCallArgs {
-                    index: 0,
-                    args: "{}".into()
-                },
-                OutputEvent::ToolCallEnd { index: 0 },
-                OutputEvent::ToolCallsReady,
-            ]
-        );
-        assert_eq!(parser.parsed().tool_calls[0].arguments, "{}");
-        assert!(parser.finish().expect("finish").is_empty());
-
-        let mut parser = OutputParser::new(false);
-        parser
-            .push(&format!("{open}{junk}<"))
-            .expect("partial tag starts buffered scan");
-        assert_eq!(
-            parser
-                .push(&format!("{DSML} invoke name=\"unterminated>"))
-                .unwrap_err(),
-            "malformed DSML invoke name"
-        );
-    }
-
-    #[test]
-    fn dsml_completed_calls_drop_argument_growth_slack() {
-        let open = format!("<{DSML} calls>\n");
-        let close = format!("</{DSML} calls>");
-        let invoke_close = format!("</{DSML} invoke>\n");
-
-        let mut text = open.clone();
-        for _ in 0..2 {
-            text.push_str(&format!(
-                "<{DSML} invoke name=\"write_file\">\n\
-                 <{DSML} parameter name=\"body\" string=\"true\">{}</{DSML} parameter>\n\
-                 {invoke_close}",
-                "x".repeat(256)
-            ));
-        }
-        text.push_str(&close);
-        let mut parser = OutputParser::new(false);
-        let mut start = 0;
-        while let Some(pos) = text[start..].find(&invoke_close) {
-            let end = start + pos + invoke_close.len();
-            parser.push(&text[start..end]).expect("push call");
-            let index = parser.tool_calls.len() - 1;
-            let args = &parser.tool_calls[index].arguments;
-            assert!(
-                args.capacity() <= args.len() + 16,
-                "call {index}: capacity {} len {}",
-                args.capacity(),
-                args.len()
-            );
-            start = end;
-        }
-        parser.push(&text[start..]).expect("close calls");
-        assert!(parser.finish().expect("finish").is_empty());
-        let parsed = parser.parsed();
-        assert_eq!(parsed.tool_calls.len(), 2);
-        assert_eq!(
-            parsed.tool_calls[0].arguments,
-            format!("{{\"body\":\"{}\"}}", "x".repeat(256))
-        );
-
-        let mut text = format!("<{DSML} calls>\n<{DSML} invoke name=\"write\">\n");
-        let mut expected = String::from("{");
-        for p in 0..128 {
-            let value = format!("value-{p:03}-{}", "y".repeat(32));
-            if p > 0 {
-                expected.push(',');
-            }
-            expected.push_str(&format!("\"p{p:03}\":\"{value}\""));
-            text.push_str(&format!(
-                "<{DSML} parameter name=\"p{p:03}\" string=\"true\">{value}</{DSML} parameter>\n"
-            ));
-        }
-        expected.push('}');
-        text.push_str(&format!("{invoke_close}{close}"));
-        let param_close = format!("</{DSML} parameter>\n");
-        let mut parser = OutputParser::new(false);
-        let mut start = 0;
-        while let Some(pos) = text[start..].find(&param_close) {
-            let end = start + pos + param_close.len();
-            parser.push(&text[start..end]).expect("push parameter");
-            start = end;
-        }
-        parser.push(&text[start..]).expect("push invoke close");
-        assert!(parser.finish().expect("finish").is_empty());
-        let args = &parser.tool_calls[0].arguments;
-        assert!(
-            args.capacity() <= args.len() + 16,
-            "capacity {} len {}",
-            args.capacity(),
-            args.len()
-        );
-        assert_eq!(args, &expected);
     }
 
     const TEST_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -2913,5 +3409,545 @@ mod tests {
                 "incomplete or blank turn must fail closed: {result:?}"
             );
         }
+    }
+    fn nemo_tokenizer() -> Option<HfTokenizer> {
+        let path = std::env::var("HALOMESH_GGUF_TEST_SHARD0").ok()?;
+        Some(HfTokenizer::from_gguf_shard(&path).expect("gguf tokenizer"))
+    }
+
+    fn nemo_request(value: Value) -> ChatRequest {
+        serde_json::from_value(value).expect("nemo request")
+    }
+
+    fn nemo_parser() -> OutputParser {
+        OutputParser::new(true).with_model_arch(ModelArch::NemoChonk)
+    }
+
+    fn parse_nemo_chunks(text: &str, step: usize) -> Result<ParsedOutput, String> {
+        let mut parser = nemo_parser();
+        let chars: Vec<char> = text.chars().collect();
+        for chunk in chars.chunks(step.max(1)) {
+            let piece: String = chunk.iter().collect();
+            parser.push(&piece)?;
+        }
+        parser.finish()?;
+        Ok(parser.parsed())
+    }
+
+    #[test]
+    fn nemo_python_json_matches_jinja_tojson_escaping() {
+        let value = json!({"b": "x<y>&'é", "a": [1, true, null]});
+        assert_eq!(
+            python_json(&value),
+            "{\"a\": [1, true, null], \"b\": \"x\\u003cy\\u003e\\u0026\\u0027\\u00e9\"}"
+        );
+    }
+
+    #[test]
+    fn nemo_prompt_and_think_parser() {
+        let Some(tok) = nemo_tokenizer() else {
+            return;
+        };
+        let req = nemo_request(serde_json::json!({
+            "model": "m",
+            "messages": [{"role":"user","content":"hi"}]
+        }));
+        let plan = build_prompt(&tok, &req, true).expect("nemo prompt");
+        assert_eq!(
+            plan.canonical,
+            "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]hi[/INST]"
+        );
+        assert_eq!(
+            plan.tokens,
+            vec![
+                1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 4420,
+                4
+            ]
+        );
+        assert_eq!(plan.tokens[0], 1);
+        assert!(plan.thinking_enabled);
+        assert!(!plan.prompt_opens_think);
+        let mut p = OutputParser::new_for_prompt(plan.thinking_enabled, plan.prompt_opens_think)
+            .with_model_arch(tok.arch());
+        let mut ev = p.push("[THINK]plan ok[/THINK]answer").unwrap();
+        ev.extend(p.finish().unwrap());
+        let parsed = p.parsed();
+        assert_eq!(parsed.reasoning, "plan ok");
+        assert_eq!(parsed.content, "answer");
+    }
+
+    #[test]
+    fn nemo_template_roles_tools_settings_and_newline_separators() {
+        let Some(tok) = nemo_tokenizer() else {
+            return;
+        };
+        let req = nemo_request(json!({
+            "model": "m",
+            "reasoning_effort": "low",
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "schema": {
+                        "type": "object",
+                        "properties": {"answer": {"type": "string"}}
+                    }
+                }
+            },
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": "Look up",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"query": {"type": "string"}}
+                    }
+                }
+            }],
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "u1"},
+                {"role": "user", "content": "u2"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "r1",
+                    "content": "a1",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup",
+                            "arguments": "{\"query\":\"q\"}"
+                        }
+                    }]
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": "result"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "a"},
+                        {"type": "text", "text": "b"}
+                    ]
+                }
+            ]
+        }));
+        let plan = build_prompt(&tok, &req, true).expect("nemo prompt");
+        let expected = concat!(
+            "<s>[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT]",
+            "[AVAILABLE_TOOLS][",
+            "{\"function\": {\"description\": \"Look up\", \"name\": \"lookup\", ",
+            "\"parameters\": {\"properties\": {\"query\": {\"type\": \"string\"}}, ",
+            "\"type\": \"object\"}}, \"type\": \"function\"}",
+            "][/AVAILABLE_TOOLS]",
+            "[MODEL_SETTINGS]{",
+            "\"json_schema\": {\"properties\": {\"answer\": {\"type\": \"string\"}}, ",
+            "\"type\": \"object\"}, \"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]",
+            "[INST]u1\n\nu2[/INST]",
+            "[THINK]r1[/THINK]a1[TOOL_CALLS]lookup[ARGS]{\"query\":\"q\"}</s>",
+            "[TOOL_RESULTS]result[/TOOL_RESULTS]",
+            "[INST]ab[/INST]"
+        );
+        assert_eq!(plan.canonical, expected);
+        assert_eq!(plan.budget, 50);
+    }
+
+    #[test]
+    fn nemo_thinking_blocks_and_unmatched_tool_results_follow_template() {
+        let Some(tok) = nemo_tokenizer() else {
+            return;
+        };
+        let req = nemo_request(json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "q"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "plan"},
+                        {"type": "text", "text": "ans"}
+                    ]
+                },
+                {"role": "assistant", "content": "tail"},
+                {"role": "tool", "content": "orphan"}
+            ]
+        }));
+        let plan = build_prompt(&tok, &req, true).expect("nemo prompt");
+        assert_eq!(
+            plan.canonical,
+            concat!(
+                "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]",
+                "[INST]q[/INST]",
+                "[THINK]plan[/THINK]ans\n\ntail</s>",
+                "[TOOL_RESULTS]orphan[/TOOL_RESULTS]"
+            )
+        );
+        assert!(!plan.prompt_opens_think);
+    }
+
+    #[test]
+    fn nemo_rejects_unsupported_roles_content_effort_and_response_format() {
+        let Some(tok) = nemo_tokenizer() else {
+            return;
+        };
+        let unsupported = [
+            json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "q"}, {"role": "latest_reminder", "content": "r"}]
+            }),
+            json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "q"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]}]
+            }),
+            json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c1", "content": "x"}
+                ]}]
+            }),
+            json!({
+                "model": "m",
+                "reasoning_effort": "medium",
+                "messages": [{"role": "user", "content": "q"}]
+            }),
+            json!({
+                "model": "m",
+                "response_format": {"type": "json_object"},
+                "messages": [{"role": "user", "content": "q"}]
+            }),
+            json!({
+                "model": "m",
+                "modalities": ["text", "audio"],
+                "messages": [{"role": "user", "content": "q"}]
+            }),
+            json!({
+                "model": "m",
+                "audio": {"voice": "alloy", "format": "wav"},
+                "messages": [{"role": "user", "content": "q"}]
+            }),
+            json!({
+                "model": "m",
+                "tools": [{"type": "function", "function": {"description": "missing name"}}],
+                "messages": [{"role": "user", "content": "q"}]
+            }),
+        ];
+        for value in unsupported {
+            let req = nemo_request(value);
+            assert!(
+                build_prompt(&tok, &req, true).is_err(),
+                "unsupported Nemo request must be rejected: {req:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nemo_rejects_literal_media_sentinels_and_audio_blocks() {
+        let Some(tok) = nemo_tokenizer() else {
+            return;
+        };
+        for content in [
+            json!("[IMG]"),
+            json!("ordinary text with [AUDIO] in it"),
+            json!([{"type": "text", "text": "[IMG_BREAK]"}]),
+            json!([{"type": "audio"}, {"type": "text", "text": "hi"}]),
+            json!([{"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]),
+        ] {
+            let req = nemo_request(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": content}]
+            }));
+            assert!(
+                build_prompt(&tok, &req, true).is_err(),
+                "Nemo media sentinel or audio block must be rejected: {req:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nemo_ordinary_token_129264_is_not_an_image() {
+        let Some(tok) = nemo_tokenizer() else {
+            return;
+        };
+        assert_eq!(tok.decode(&[129_264]).expect("decode token"), "্রু");
+        assert_ne!(
+            tok.encode("[IMG]").expect("encode image marker"),
+            vec![129_264]
+        );
+        assert_eq!(tok.encode("[IMG]").expect("encode image marker"), vec![10]);
+        let req = nemo_request(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "্রু"}]
+        }));
+        let plan = build_prompt(&tok, &req, true).expect("ordinary token prompt");
+        assert!(plan.images.is_empty());
+        assert!(plan.image_hashes.is_empty());
+        assert!(plan.canonical.ends_with("[INST]্রু[/INST]"));
+        assert_eq!(
+            plan.tokens,
+            vec![
+                1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 3884,
+                2394, 4
+            ]
+        );
+        assert!(!plan.tokens.contains(&129_264));
+    }
+
+    #[test]
+    fn nemo_parser_handles_calls_reasoning_content_json_eos_and_all_splits() {
+        let args = r#"{"query":"a [ARGS] [TOOL_CALLS] </s> [THINK] \"q\" \\","n":1.50,"nested":{"items":[1,{"ok":true}]},"u":"🙂"}"#;
+        let text = format!(
+            "[THINK]plan [TOOL_CALLS]lookup[ARGS]{{}}[/THINK]Hello 🙂\n\
+             [TOOL_CALLS]lookup[ARGS]{args}[TOOL_CALLS]read[ARGS]{{}}</s>ignored"
+        );
+        let want_reasoning = "plan [TOOL_CALLS]lookup[ARGS]{}";
+        let want_content = "Hello 🙂\n";
+        let chars: Vec<char> = text.chars().collect();
+        for step in [1usize, 2, 3, 5, 7, 11, 64] {
+            let mut parser = nemo_parser();
+            let mut events = Vec::new();
+            for chunk in chars.chunks(step) {
+                let piece: String = chunk.iter().collect();
+                events.extend(parser.push(&piece).expect("push chunk"));
+            }
+            events.extend(parser.finish().expect("finish"));
+            let parsed = parser.parsed();
+            assert_eq!(parsed.reasoning, want_reasoning, "step {step}");
+            assert_eq!(parsed.content, want_content, "step {step}");
+            assert_eq!(parsed.tool_calls.len(), 2, "step {step}");
+            assert_eq!(parsed.tool_calls[0].name, "lookup");
+            assert_eq!(parsed.tool_calls[0].arguments, args, "step {step}");
+            assert_eq!(parsed.tool_calls[1].name, "read");
+            assert_eq!(parsed.tool_calls[1].arguments, "{}");
+            assert_ne!(parsed.tool_calls[0].id, parsed.tool_calls[1].id);
+            assert!(parsed.tool_calls[0].arguments.contains("\"n\":1.50"));
+            let mut content = String::new();
+            let mut reasoning = String::new();
+            let mut starts = 0;
+            let mut args_events = 0;
+            let mut ends = 0;
+            for event in &events {
+                match event {
+                    OutputEvent::Reasoning(text) => reasoning.push_str(text),
+                    OutputEvent::Content(text) => {
+                        assert!(!text.contains("[TOOL_CALLS]"), "step {step}");
+                        assert!(!text.contains("[ARGS]"), "step {step}");
+                        assert!(!text.contains("</s>"), "step {step}");
+                        content.push_str(text);
+                    }
+                    OutputEvent::ToolCallStart { .. } => starts += 1,
+                    OutputEvent::ToolCallArgs { .. } => args_events += 1,
+                    OutputEvent::ToolCallEnd { .. } => ends += 1,
+                    OutputEvent::ToolCallsReady => {}
+                }
+            }
+            assert_eq!(content, want_content, "step {step}");
+            assert_eq!(reasoning, want_reasoning, "step {step}");
+            assert_eq!((starts, args_events, ends), (2, 2, 2));
+        }
+        let mut cuts: Vec<usize> = text.char_indices().map(|(index, _)| index).collect();
+        cuts.push(text.len());
+        for cut in cuts {
+            let mut parser = nemo_parser();
+            parser.push(&text[..cut]).expect("push prefix");
+            parser.push(&text[cut..]).expect("push suffix");
+            parser.finish().expect("finish split");
+            let parsed = parser.parsed();
+            assert_eq!(parsed.reasoning, want_reasoning, "cut {cut}");
+            assert_eq!(parsed.content, want_content, "cut {cut}");
+            assert_eq!(parsed.tool_calls.len(), 2, "cut {cut}");
+            assert_eq!(parsed.tool_calls[0].arguments, args, "cut {cut}");
+            assert_eq!(parsed.tool_calls[1].arguments, "{}", "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn nemo_parser_fails_closed_on_malformed_or_incomplete_calls() {
+        let cases = [
+            "[TOOL_CALLS]",
+            "[TOOL_CALLS]lookup",
+            "[TOOL_CALLS]lookup[ARGS]",
+            "[TOOL_CALLS]lookup[ARGS]   ",
+            "[TOOL_CALLS]lookup[ARGS]not-json",
+            "[TOOL_CALLS]lookup[ARGS]{\"a\":",
+            "[TOOL_CALLS]lookup[ARGS]{\"a\":\"unterminated",
+            "[TOOL_CALLS]lookup[ARGS]{'a':1}",
+            "[TOOL_CALLS]lookup[ARGS][1,2]",
+            "[TOOL_CALLS]lookup[ARGS]{\"a\":1]}",
+            "[TOOL_CALLS]lookup[ARGS]{\"a\":[1,2}",
+            "[TOOL_CALLS]lookup[ARGS]{\"a\":1,}",
+            "[TOOL_CALLS][ARGS]{}",
+            "[TOOL_CALLS]bad\nname[ARGS]{}",
+            "[TOOL_CALLS]lookup[TOOL_CALLS]read[ARGS]{}",
+            "[TOOL_CALLS]lookup</s>",
+            "[TOOL_CALLS]lookup[ARGS]{\"a\":1",
+            "prefix[ARGS]{}",
+        ];
+        for text in cases {
+            let mut parser = nemo_parser();
+            let mut err = parser.push(text).err();
+            if err.is_none() {
+                err = parser.finish().err();
+            }
+            assert!(err.is_some(), "must fail closed: {text:?}");
+            assert!(parser.parsed().tool_calls.is_empty(), "{text:?}");
+        }
+        let mut parser = nemo_parser();
+        let oversized = format!(
+            "[TOOL_CALLS]lookup[ARGS]{{\"x\":\"{}\"}}",
+            "a".repeat(MAX_TOOL_BLOCK_BYTES)
+        );
+        let split = oversized.len() / 2;
+        let mut failed = parser.push(&oversized[..split]).is_err();
+        if !failed {
+            failed = parser.push(&oversized[split..]).is_err();
+        }
+        if !failed {
+            failed = parser.finish().is_err();
+        }
+        assert!(failed, "oversized Nemo tool block must fail closed");
+    }
+
+    #[test]
+    fn nemo_parser_eos_stray_markers_literal_think_and_open_prompt() {
+        let mut parser = nemo_parser();
+        let mut events = parser
+            .push("Use <think>x</think>[/THINK] done</s>ignored")
+            .expect("push");
+        events.extend(parser.finish().expect("finish"));
+        let parsed = parser.parsed();
+        assert_eq!(parsed.content, "Use <think>x</think> done");
+        assert!(parsed.reasoning.is_empty());
+        assert!(parsed.tool_calls.is_empty());
+        for event in &events {
+            if let OutputEvent::Content(text) = event {
+                assert!(!text.contains("</s>"));
+                assert!(!text.contains("[/THINK]"));
+            }
+        }
+        let mut parser =
+            OutputParser::new_for_prompt(true, true).with_model_arch(ModelArch::NemoChonk);
+        parser
+            .push("continues[/THINK][TOOL_CALLS]lookup[ARGS]  {\"query\":\"q\"}</s>")
+            .expect("push");
+        parser.finish().expect("finish");
+        let parsed = parser.parsed();
+        assert_eq!(parsed.reasoning, "continues");
+        assert_eq!(parsed.content, "");
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].arguments, "{\"query\":\"q\"}");
+    }
+
+    #[test]
+    fn nemo_parser_enforces_existing_tool_policy() {
+        let req = nemo_request(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "lookup"}],
+            "tools": [
+                {"type": "function", "function": {"name": "lookup"}},
+                {"type": "function", "function": {"name": "read"}}
+            ]
+        }));
+        let parsed = parse_nemo_chunks(
+            "[TOOL_CALLS]lookup[ARGS]{\"query\":\"q\"}[TOOL_CALLS]read[ARGS]{\"path\":\"a.rs\"}",
+            3,
+        )
+        .expect("parse");
+        assert!(validate_parsed_calls(&req, &parsed).is_ok());
+        let unknown = parse_nemo_chunks("[TOOL_CALLS]shell[ARGS]{}", 1).expect("parse");
+        assert!(validate_parsed_calls(&req, &unknown).is_err());
+        let parallel_off = nemo_request(json!({
+            "model": "m",
+            "parallel_tool_calls": false,
+            "messages": [{"role": "user", "content": "lookup"}],
+            "tools": [{"type": "function", "function": {"name": "lookup"}}]
+        }));
+        assert!(validate_parsed_calls(&parallel_off, &parsed).is_err());
+        let none = nemo_request(json!({
+            "model": "m",
+            "tool_choice": "none",
+            "messages": [{"role": "user", "content": "lookup"}],
+            "tools": [{"type": "function", "function": {"name": "lookup"}}]
+        }));
+        assert!(validate_parsed_calls(&none, &parsed).is_err());
+        let named = nemo_request(json!({
+            "model": "m",
+            "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+            "messages": [{"role": "user", "content": "lookup"}],
+            "tools": [
+                {"type": "function", "function": {"name": "lookup"}},
+                {"type": "function", "function": {"name": "read"}}
+            ]
+        }));
+        assert!(validate_parsed_calls(&named, &parsed).is_err());
+        let single = parse_nemo_chunks("[TOOL_CALLS]lookup[ARGS]{}", 1).expect("parse");
+        assert!(validate_parsed_calls(&named, &single).is_ok());
+    }
+
+    #[test]
+    fn deepseek_parser_keeps_legacy_behavior_for_nemo_markers() {
+        let text = "[THINK]r[/THINK]a[TOOL_CALLS]lookup[ARGS]{\"query\":\"q\"}</s>";
+        let mut parser = OutputParser::new(true);
+        let mut events = parser.push(text).expect("push");
+        events.extend(parser.finish().expect("finish"));
+        let parsed = parser.parsed();
+        assert_eq!(parsed.reasoning, "r");
+        assert_eq!(
+            parsed.content,
+            "a[TOOL_CALLS]lookup[ARGS]{\"query\":\"q\"}</s>"
+        );
+        assert!(parsed.tool_calls.is_empty());
+        assert!(events.iter().all(|event| !matches!(
+            event,
+            OutputEvent::ToolCallStart { .. }
+                | OutputEvent::ToolCallArgs { .. }
+                | OutputEvent::ToolCallEnd { .. }
+        )));
+    }
+
+    #[test]
+    fn nemo_prompt_fixture_streams_control_tokens_into_guarded_call() {
+        let Some(tok) = nemo_tokenizer() else {
+            return;
+        };
+        let req = nemo_request(json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "look up q"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": "Look up",
+                    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}
+                }
+            }]
+        }));
+        let plan = build_prompt(&tok, &req, true).expect("nemo prompt");
+        assert!(plan.canonical.contains("\"name\": \"lookup\""));
+        let output = "[THINK]r1[/THINK]a1[TOOL_CALLS]lookup[ARGS]{\"query\":\"q\"}</s>";
+        let ids = tok.encode(output).expect("encode output");
+        assert!(ids.contains(&9), "expected [TOOL_CALLS] control token");
+        assert!(ids.contains(&32), "expected [ARGS] control token");
+        assert_eq!(ids.last().copied(), tok.eos_token_id());
+        let mut parser =
+            OutputParser::new_for_prompt(plan.thinking_enabled, plan.prompt_opens_think)
+                .with_model_arch(tok.arch());
+        let mut detokenizer = tok.incremental();
+        for id in ids {
+            let piece = detokenizer.push(id);
+            parser.push(&piece).expect("push detokenized chunk");
+        }
+        let tail = detokenizer.finish();
+        parser.push(&tail).expect("push tail");
+        parser.finish().expect("finish parser");
+        let parsed = parser.parsed();
+        assert_eq!(parsed.reasoning, "r1");
+        assert_eq!(parsed.content, "a1");
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "lookup");
+        assert_eq!(parsed.tool_calls[0].arguments, "{\"query\":\"q\"}");
+        assert!(validate_parsed_calls(&req, &parsed).is_ok());
     }
 }

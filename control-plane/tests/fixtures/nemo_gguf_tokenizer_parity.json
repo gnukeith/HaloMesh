@@ -1,0 +1,50 @@
+{
+  "description": "NemoChonk target GGUF shard 0 tokenizer parity, generated from local authorized gguf/0 metadata (Tekken-num3 BPE, 262144 tokens, 1000 control specials).",
+  "general_architecture": "nemochonk",
+  "tokenizer_model": "gpt2",
+  "tokenizer_pre": "tekken-num3",
+  "vocab_size": 262144,
+  "bos_token_id": 1,
+  "eos_token_id": 2,
+  "image_marker_token_id": 10,
+  "ordinary_token_129264": 129264,
+  "ordinary_token_129264_text": "\u09cd\u09b0\u09c1",
+  "cases": [
+    {
+      "text": "hello world",
+      "ids": [35909, 7451]
+    },
+    {
+      "text": "Hello, world!",
+      "ids": [21424, 1044, 7451, 1033]
+    },
+    {
+      "text": "[INST] hi [/INST]",
+      "ids": [3, 8892, 1032, 4]
+    },
+    {
+      "text": "[IMG]",
+      "ids": [10]
+    },
+    {
+      "text": "<s>",
+      "ids": [1]
+    },
+    {
+      "text": "\u09cd\u09b0\u09c1",
+      "ids": [3884, 2394]
+    },
+    {
+      "text": "[THINK]plan[/THINK]answer",
+      "ids": [34, 11619, 35, 29916]
+    },
+    {
+      "text": "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]hi[/INST]",
+      "ids": [36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 4420, 4]
+    },
+    {
+      "text": "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]hi[/INST]",
+      "ids": [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 34037, 23665, 37, 3, 4420, 4]
+    }
+  ]
+}
