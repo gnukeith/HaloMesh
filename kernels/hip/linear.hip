@@ -7,6 +7,7 @@
 #include <hip/hip_cooperative_groups.h>
 #include <algorithm>
 #include <cstdlib>
+#include <iterator>
 #include <type_traits>
 
 #ifndef HM_TIER1_EAGER_FUSIONS
@@ -266,10 +267,32 @@ __device__ void quant_strip(Group &g, unsigned strip, F32x8 v, unsigned *err) {
 template <bool Fused, unsigned Lanes>
 constexpr unsigned gemv_threads = Lanes == 32 && !Fused ? 256 : 128;
 
-template <bool EightBit, bool Fused, unsigned Lanes, bool Grouped, bench::Load Policy, class X>
-__global__ void gemv(const X *x, hm_weights w, hm_weights up, void *y, hm_dtype_t type,
+struct RoutedWeights {
+    hm_weights matrices[10];
+    unsigned stride;
+};
+
+template <bool EightBit, bool Fused, unsigned Lanes, bool Grouped, bench::Load Policy,
+          class X, class W>
+__global__ void gemv(const X *x, W weights, hm_weights up, void *y, hm_dtype_t type,
                      unsigned n, unsigned blocks, uint32_t *err) {
     extern __shared__ Group a[];
+    hm_weights w;
+    if constexpr (std::is_same_v<W, RoutedWeights>) {
+        static_assert(!EightBit && !Grouped && !Fused && std::is_same_v<X, float>);
+        const size_t g = blockIdx.y;
+        x += g * weights.stride;
+        w = weights.matrices[g];
+        y = static_cast<float *>(y) + g * n;
+    } else if constexpr (std::is_same_v<W, ProjectionBatch>) {
+        static_assert(!EightBit && !Grouped && !Fused && std::is_same_v<X, float>);
+        const auto &job = weights.items[blockIdx.y];
+        x += size_t(job.start) * blocks * 32;
+        y = static_cast<float *>(y) + size_t(job.start) * n;
+        w = job.w;
+    } else {
+        w = weights;
+    }
     if constexpr (Grouped) {
         size_t g = blockIdx.y;
         x += g * blocks * 32;
@@ -420,12 +443,25 @@ __device__ inline Fragment decode_weight(typename Inputs<EightBit>::Packed packe
 // A wave holds the activation rows and 16 weight columns in registers.
 // Split K within one block so each group is decoded once, with no atomics
 // or global workspace. Both half-waves need identical WMMA fragments.
-template <bool EightBit, unsigned Waves, unsigned Bands, class X>
-__global__ void small_gemm(const X *x, hm_weights w, void *y, hm_dtype_t type, unsigned m,
+template <bool EightBit, unsigned Waves, unsigned Bands, class X, class W>
+__global__ void small_gemm(const X *x, W weights, void *y, hm_dtype_t type, unsigned m,
                            unsigned n, unsigned blocks, uint32_t *err) {
     unsigned tx = threadIdx.x, wave = tx / 32, half = tx / 16 % 2, lane = tx % 16;
     unsigned row = blockIdx.y * (16 * Bands), col = blockIdx.x * 16 + lane;
     size_t group = blockIdx.z, groups = gridDim.z;
+    hm_weights w;
+    if constexpr (std::is_same_v<W, ProjectionBatch>) {
+        static_assert(!EightBit && std::is_same_v<X, float>);
+        const auto &job = weights.items[group];
+        w = job.w;
+        x += size_t(job.start) * blocks * 32;
+        y = static_cast<float *>(y) + size_t(job.start) * n;
+        m = job.rows;
+        group = 0;
+        groups = 1;
+    } else {
+        w = weights;
+    }
     if constexpr (EightBit) {
         if constexpr (std::is_same_v<X, uint8_t>)
             x = packed_group(x, group, blocks);
@@ -685,6 +721,24 @@ __global__ __launch_bounds__(2 * Cols) void gemm(const X *x, hm_weights w, void 
             }
 }
 
+template <bool EightBit, class X, class W>
+void launch_small_gemm(hm_context c, const X *x, const W &w, void *y, hm_dtype_t type,
+                       unsigned m, unsigned n, unsigned blocks, unsigned groups) {
+    auto launch_small = [&]<unsigned Bands>() {
+        dim3 small((n + 15) / 16, (m + 16 * Bands - 1) / (16 * Bands), groups);
+        if (blocks >= 64 && m <= 32)
+            small_gemm<EightBit, 8, Bands>
+                <<<small, 256, 0, stream(c)>>>(x, w, y, type, m, n, blocks, c.device_error);
+        else
+            small_gemm<EightBit, 4, Bands>
+                <<<small, 128, 0, stream(c)>>>(x, w, y, type, m, n, blocks, c.device_error);
+    };
+    if (m > 16)
+        launch_small.template operator()<2>();
+    else
+        launch_small.template operator()<1>();
+}
+
 template <bool EightBit, class X>
 void launch_gemm(hm_context c, const X *x, hm_weights w, void *y, hm_dtype_t type,
                  unsigned m, unsigned n, unsigned blocks, unsigned groups = 1) {
@@ -695,19 +749,7 @@ void launch_gemm(hm_context c, const X *x, hm_weights w, void *y, hm_dtype_t typ
     };
     unsigned cols = gemm_cols(m, n);
     if (cols == 16) {
-        auto launch_small = [&]<unsigned Bands>() {
-            dim3 small((n + 15) / 16, (m + 16 * Bands - 1) / (16 * Bands), groups);
-            if (blocks >= 64 && m <= 32)
-                small_gemm<EightBit, 8, Bands>
-                    <<<small, 256, 0, stream(c)>>>(x, w, y, type, m, n, blocks, c.device_error);
-            else
-                small_gemm<EightBit, 4, Bands>
-                    <<<small, 128, 0, stream(c)>>>(x, w, y, type, m, n, blocks, c.device_error);
-        };
-        if (m > 16)
-            launch_small.template operator()<2>();
-        else
-            launch_small.template operator()<1>();
+        launch_small_gemm<EightBit>(c, x, w, y, type, m, n, blocks, groups);
     } else if (cols == 64)
         run.template operator()<64>();
     else
@@ -715,14 +757,14 @@ void launch_gemm(hm_context c, const X *x, hm_weights w, void *y, hm_dtype_t typ
 }
 
 template <bool EightBit, bool Fused, bool Grouped = false, bench::Load Policy = bench::Load::nt,
-          class X>
-void launch_gemv(hm_context c, const X *x, hm_weights w, hm_weights up, void *y, hm_dtype_t type,
+          class X, class W>
+void launch_gemv(hm_context c, const X *x, W w, hm_weights up, void *y, hm_dtype_t type,
                  unsigned n, unsigned blocks, unsigned groups = 1) {
     size_t lds = std::min(blocks, gemv_capacity) * sizeof(Group);
     auto run = [&]<unsigned Lanes>() {
         constexpr unsigned threads = gemv_threads<Fused, Lanes>, cols = threads / Lanes;
         dim3 grid((n + cols - 1) / cols, groups);
-        gemv<EightBit, Fused, Lanes, Grouped, Policy, X>
+        gemv<EightBit, Fused, Lanes, Grouped, Policy, X, W>
             <<<grid, threads, lds, stream(c)>>>(x, w, up, y, type, n, blocks, c.device_error);
     };
     if (blocks < 32)
@@ -774,6 +816,53 @@ hm_status_t hm_mxfp4_gemm_wmma_bf16(hm_context c, const hm_bf16 *x, hm_weights w
 hm_status_t hm_mxfp4_gemv_f32(hm_context c, const float *x, hm_weights w, hm_weights up, void *y,
                               hm_dtype_t type, uint32_t n, uint32_t k) {
     return linear<false>(c, x, w, up, y, type, 1, n, k);
+}
+hm_status_t hm_mxfp4_routed_gemv_f32(hm_context c, const float *x, const hm_weights *weights,
+                                     float *y, unsigned groups, unsigned n, unsigned k,
+                                     unsigned input_stride) {
+    RoutedWeights batch{};
+    if (!valid(c) || !aligned(x) || !weights || !valid_output(y, HM_FP32) ||
+        !groups || groups > std::size(batch.matrices) || !n || n > INT32_MAX ||
+        !k || k % 32 || (input_stride && input_stride != k)) return HM_INVALID_ARGUMENT;
+    for (unsigned i = 0; i < groups; ++i) {
+        if (!aligned(weights[i].data) || !weights[i].scales) return HM_INVALID_ARGUMENT;
+        batch.matrices[i] = weights[i];
+    }
+    batch.stride = input_stride;
+    launch_gemv<false, false>(c, x, batch, {}, y, HM_FP32, n, k / 32, groups);
+    return launched();
+}
+hm_status_t hm_mxfp4_experts_f32(hm_context c, const float *x, const hm_expert *experts,
+                                 const uint32_t *offsets, uint32_t count, float *y, uint32_t rows,
+                                 uint32_t n, uint32_t k, uint32_t down) {
+    if (!valid(c) || !aligned(x) || !valid_output(y, HM_FP32) ||
+        !aligned(experts, alignof(hm_expert)) || !aligned(offsets, alignof(uint32_t)) ||
+        !count || count > 512 || !rows || rows > 65535 || !k || k % 32 || !n || n > INT32_MAX ||
+        down > 1 || offsets[count] < offsets[0] || offsets[count] - offsets[0] != rows)
+        return HM_INVALID_ARGUMENT;
+    for (unsigned i = 0; i < count; ++i) {
+        if (offsets[i+1] < offsets[i]) return HM_INVALID_ARGUMENT;
+        if (offsets[i+1] == offsets[i]) continue;
+        auto w = down ? experts[i].w2 : experts[i].w1;
+        if (!aligned(w.data) || !w.scales) return HM_INVALID_ARGUMENT;
+    }
+    const unsigned blocks = k / 32;
+    auto run = [&](const ProjectionBatch &batch, unsigned jobs, unsigned kind) {
+        if (kind == 3) {
+            const auto &j = batch.items[0];
+            return linear<false>(c, x + size_t(j.start) * k, j.w, {}, y + size_t(j.start) * n,
+                                 HM_FP32, j.rows, n, k);
+        }
+        if (!kind) {
+            launch_gemv<false, false>(c, x, batch, {}, y, HM_FP32, n, blocks, jobs);
+        } else {
+            // Every job has the same band count and K partition. Inside
+            // the kernel each group uses its own exact row bound.
+            launch_small_gemm<false>(c, x, batch, y, HM_FP32, batch.items[0].rows, n, blocks, jobs);
+        }
+        return launched();
+    };
+    return projection_batches(experts, offsets, count, down, run);
 }
 hm_status_t hm_mxfp4_gemm_wmma_f32(hm_context c, const float *x, hm_weights w, void *y,
                                    hm_dtype_t type, uint32_t m, uint32_t n, uint32_t k) {

@@ -1525,6 +1525,18 @@ struct QueueState {
 }
 
 impl QueueState {
+    fn collecting(&self, width: usize) -> bool {
+        !self.closed
+            && self.controls.is_empty()
+            && !self.pending.is_empty()
+            && self.pending.len() < width
+            && self.pending.iter().all(|job| {
+                job.request.session.is_none()
+                    && !job.request.cancel.load(Ordering::Acquire)
+                    && job.authorized()
+            })
+    }
+
     fn blocked(&self, user_id: u32) -> bool {
         self.blocked_users.get(&user_id).copied().unwrap_or(0) > 0
             || self.fail_gen.get(&user_id).copied().unwrap_or(0)
@@ -1745,7 +1757,7 @@ impl JobQueue {
 
     /// Block until work/control arrives, the queue closes, or `timeout` elapses.
     /// Returns `true` when the queue is closed.
-    fn wait_until_work_or_closed(&self, timeout: Option<Duration>) -> bool {
+    fn wait_until_work_or_closed(&self, timeout: Option<Duration>, width: usize) -> bool {
         let mut state = self.lock();
         let deadline = timeout.map(|duration| Instant::now() + duration);
         loop {
@@ -1753,6 +1765,19 @@ impl JobQueue {
                 return true;
             }
             if !state.pending.is_empty() || !state.controls.is_empty() {
+                // A second prefill behind the first would stall every active
+                // decode. Group close arrivals only at an idle Nano worker.
+                if width > 1 && state.collecting(width) {
+                    let window = Duration::from_micros(450);
+                    let left = deadline.map_or(window, |end| {
+                        end.saturating_duration_since(Instant::now()).min(window)
+                    });
+                    let (ready, _) = self
+                        .cv
+                        .wait_timeout_while(state, left, |s| s.collecting(width))
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    return ready.closed;
+                }
                 return false;
             }
             match deadline {
@@ -2454,6 +2479,28 @@ impl ActiveSeq {
         limit
     }
 
+    fn prefill_slot(&self, chunk: usize, offset: usize, yoco: bool) -> HmStepSlot {
+        let mut slot = HmStepSlot::empty();
+        slot.seq_id = self.seq_id;
+        slot.pos = (self.prefix_tokens + self.prefill_offset) as u32;
+        slot.token_offset = offset as u16;
+        slot.token_count = chunk as u16;
+        slot.kind = HM_STEP_KIND_PREFILL;
+        if self.prefill_offset == 0 && !self.resumed {
+            slot.flags |= HM_STEP_FLAG_FIRST_PREFILL;
+        }
+        if self.prefill_offset + chunk == self.total {
+            slot.flags |= HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT;
+        }
+        if yoco || (self.job.request.images.is_empty() && !self.resumed) {
+            slot.total_prompt_tokens = self.gen_start;
+        }
+        if yoco {
+            slot.late_flags = HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS;
+        }
+        slot
+    }
+
     fn finish_result(&self, finish_reason: FinishReason) -> BatchResult {
         BatchResult {
             output_text: String::new(),
@@ -2657,7 +2704,13 @@ impl EngineWorker {
             spec_enabled: config.spec_enabled,
             prefix_cache_enabled: config.prefix_cache_enabled,
             mixed_batch_enabled: config.mixed_batch_enabled,
-            max_batch_seqs: config.max_batch_seqs,
+            max_batch_seqs: if cfg!(feature = "nemo-nano")
+                && config.model_arch == ModelArch::NemoChonk
+            {
+                config.max_batch_seqs.min(usize::from(HM_ENGINE_WORLD_SIZE))
+            } else {
+                config.max_batch_seqs
+            },
             latency_budget: config.latency_budget.clamped(),
             solo_prefill_chunk: config.solo_prefill_chunk,
             text_mode: config.text_mode,
@@ -2776,6 +2829,23 @@ impl EngineWorker {
         }
         *next_step_id = next_step_id.saturating_add(1);
         Ok(())
+    }
+
+    fn nano_ring(&self) -> bool {
+        cfg!(feature = "nemo-nano")
+            && self.model_arch == ModelArch::NemoChonk
+            && self.ext.stage_prefill_tokens.is_some()
+    }
+
+    fn solo_chunk_cap(&self, remaining: usize) -> usize {
+        if self.solo_prefill_chunk > HM_PREFILL_RING_CHUNK_SOLO
+            && remaining > HM_PREFILL_RING_CHUNK_SOLO
+            && remaining < HM_PREFILL_RING_CHUNK_SOLO + HM_PREFILL_RING_CHUNK_SOLO / 2
+        {
+            HM_PREFILL_RING_CHUNK_SOLO
+        } else {
+            self.solo_prefill_chunk
+        }
     }
 
     fn budget_chunk(&self, remaining: usize) -> usize {
@@ -3288,6 +3358,11 @@ impl EngineWorker {
         pending_cancels: &mut Vec<PendingCancel>,
     ) {
         self.expire_parked();
+        // Stop backfilling while a Nano prompt waits for the current decodes.
+        // A stream of short arrivals must not postpone that prompt forever.
+        let draining = self.nano_ring()
+            && active.iter().any(|s| s.prefill_done)
+            && active.iter().any(|s| !s.prefill_done);
         while active.len() < self.max_batch_seqs {
             if self.broken.load(Ordering::Acquire) {
                 break;
@@ -3301,10 +3376,10 @@ impl EngineWorker {
                     break;
                 }
             }
-            let yoco_busy = Self::has_active_yoco_prefill(active);
+            let busy = draining || Self::has_active_yoco_prefill(active);
             let Some(mut job) = self
                 .queue
-                .pop_matching(|job| !yoco_busy && !self.should_defer_for_live_prefix(active, job))
+                .pop_matching(|job| !busy && !self.should_defer_for_live_prefix(active, job))
             else {
                 break;
             };
@@ -3832,61 +3907,84 @@ impl EngineWorker {
             .map(|(index, _)| index)
     }
 
-    /// One lockstep step carrying both a prefill chunk and active decodes:
-    /// slot 0 prefills, slots `1..1+n_decode` decode, and any remaining slots
-    /// piggyback pending cancellations. Every input token travels in the
-    /// single prefill ring (`token_offset` addresses into it), so the MoE and
-    /// dense weight sweep is shared by all sequences in the step.
-    fn run_mixed_batch(
+    /// All slots share the ring. Nano can pack one full solo chunk per rank.
+    fn run_ring_batch(
         &mut self,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
         cursor: &mut u32,
     ) {
-        let Some(chosen) = Self::choose_prefill(active, *cursor, true) else {
-            return;
-        };
         let Some(stage) = self.ext.stage_prefill_tokens else {
             return;
         };
         self.decode_indices.clear();
         for (index, seq) in active.iter().enumerate() {
-            if index != chosen && seq.prefill_done && seq.terminal.is_none() {
+            if seq.prefill_done && seq.terminal.is_none() {
                 self.decode_indices.push(index);
                 if self.decode_indices.len() + 1 == HM_STEP_MAX_SLOTS {
                     break;
                 }
             }
         }
-        if self.decode_indices.is_empty() {
-            return;
-        }
         self.decode_indices
             .sort_by_key(|&index| (active[index].cohort, index));
-        let n_decodes = self.decode_indices.len();
-        for slot_index in 0..n_decodes {
-            let seq_index = self.decode_indices[slot_index];
-            self.seed_drafts_for(&active[seq_index], n_decodes);
-        }
-        let seq_id = active[chosen].seq_id;
-        *cursor = seq_id.wrapping_add(1).max(1);
-        active[chosen].prefill_mixed = true;
-        let prefix_tokens = active[chosen].prefix_tokens;
-        let total = active[chosen].total;
-        let offset = active[chosen].prefill_offset;
-        let request_cap = active[chosen].job.request.prefill_chunk as usize;
         let n_decode = self.decode_indices.len();
-        // Keep ring room for every decode slot token in the same staging call.
-        let ring_cap = HM_STEP_PREFILL_RING_TOKENS.saturating_sub(n_decode).max(1);
-        let remaining = total.saturating_sub(offset);
-        let chunk_cap = self
-            .budget_chunk(remaining.min(ring_cap))
-            .min(request_cap.max(1));
-        let chunk = active[chosen].prefill_chunk(remaining.min(chunk_cap).max(1), n_decode);
+        let mut chunks = [(0, 0); HM_ENGINE_WORLD_SIZE as usize];
+        let mut count = 0;
+        if self.nano_ring() {
+            let mut rows = HM_STEP_PREFILL_RING_TOKENS - n_decode;
+            for (index, seq) in active.iter().enumerate() {
+                if seq.prefill_done || seq.terminal.is_some() {
+                    continue;
+                }
+                let remaining = seq.total - seq.prefill_offset;
+                let chunk = seq.prefill_chunk(remaining.min(self.solo_chunk_cap(remaining)), 0);
+                // The ring is synchronous. Defer a long chunk instead of
+                // stalling every decode or changing this prompt's arithmetic.
+                if n_decode > 0 && (!self.mixed_batch_enabled || chunk > HM_MIXED_PREFILL_CHUNK_MAX)
+                {
+                    continue;
+                }
+                let cost = chunk + usize::from(seq.resumed && seq.prefill_offset == 0);
+                if cost <= rows {
+                    chunks[count] = (index, chunk);
+                    count += 1;
+                    rows -= cost;
+                }
+            }
+            if count == 0 {
+                self.run_decode_batch(active, pending_cancels);
+                return;
+            }
+        } else {
+            let Some(chosen) = Self::choose_prefill(active, *cursor, true) else {
+                return;
+            };
+            let seq = &mut active[chosen];
+            *cursor = seq.seq_id.wrapping_add(1).max(1);
+            seq.prefill_mixed = true;
+            let remaining = seq.total.saturating_sub(seq.prefill_offset);
+            let ring_cap = HM_STEP_PREFILL_RING_TOKENS - n_decode;
+            let chunk_cap = self
+                .budget_chunk(remaining.min(ring_cap))
+                .min((seq.job.request.prefill_chunk as usize).max(1));
+            chunks[0] = (
+                chosen,
+                seq.prefill_chunk(remaining.min(chunk_cap).max(1), n_decode),
+            );
+            count = 1;
+        }
+        let chunks = &chunks[..count];
+        for slot_index in 0..n_decode {
+            let seq_index = self.decode_indices[slot_index];
+            self.seed_drafts_for(&active[seq_index], n_decode);
+        }
         let step_id = match self.peek_step_id() {
             Ok(step_id) => step_id,
             Err(err) => {
-                active[chosen].terminal = Some(Err(err.clone()));
+                for &(index, _) in chunks {
+                    active[index].terminal = Some(Err(err.clone()));
+                }
                 for &index in &self.decode_indices {
                     active[index].terminal = Some(Err(err.clone()));
                 }
@@ -3894,49 +3992,27 @@ impl EngineWorker {
                 return;
             }
         };
-        let last = offset + chunk == total;
-        self.batch.reset(step_id, 1 + n_decode, 0);
-        self.batch.batch.n_slots = (1 + n_decode) as u32;
-        {
-            let slot = &mut self.batch.batch.slots[0];
-            *slot = HmStepSlot::empty();
-            slot.seq_id = seq_id;
-            // `prefix_tokens + offset <= gen_start <= u32::MAX` was checked above.
-            slot.pos = (prefix_tokens + offset) as u32;
-            slot.token_offset = 0;
-            slot.token_count = chunk as u16;
-            slot.kind = HM_STEP_KIND_PREFILL;
-            let mut flags = 0u8;
-            if offset == 0 && !active[chosen].resumed {
-                flags |= HM_STEP_FLAG_FIRST_PREFILL;
-            }
-            if last {
-                flags |= HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT;
-            }
-            slot.flags = flags;
-            if active[chosen].job.request.images.is_empty() && !active[chosen].resumed {
-                slot.total_prompt_tokens = u32::try_from(active[chosen].input_len).unwrap_or(0);
-            }
-        }
+        self.batch.reset(step_id, count + n_decode, 0);
         self.mixed_tokens.clear();
-        {
-            let request = &active[chosen].job.request;
-            let tail = &request.input_tokens[prefix_tokens..];
+        for (slot_index, &(index, chunk)) in chunks.iter().enumerate() {
+            let seq = &active[index];
+            let start = seq.prefix_tokens + seq.prefill_offset;
+            self.batch.batch.slots[slot_index] =
+                seq.prefill_slot(chunk, self.mixed_tokens.len(), false);
             self.mixed_tokens
-                .extend_from_slice(&tail[offset..offset + chunk]);
+                .extend_from_slice(&seq.job.request.input_tokens[start..start + chunk]);
         }
         for slot_index in 0..n_decode {
             let seq_index = self.decode_indices[slot_index];
             let seq = &active[seq_index];
-            self.mixed_tokens.push(seq.last_token_id);
-            let decode_slot = &mut self.batch.batch.slots[1 + slot_index];
-            *decode_slot = HmStepSlot::empty();
+            let decode_slot = &mut self.batch.batch.slots[count + slot_index];
             decode_slot.seq_id = seq.seq_id;
             decode_slot.pos = seq.last_pos;
-            decode_slot.token_offset = (chunk + slot_index) as u16;
+            decode_slot.token_offset = self.mixed_tokens.len() as u16;
             decode_slot.token_count = 1;
             decode_slot.kind = HM_STEP_KIND_DECODE;
             decode_slot.flags = HM_STEP_FLAG_EMIT;
+            self.mixed_tokens.push(seq.last_token_id);
         }
         let ring_count = self.mixed_tokens.len() as u32;
         // SAFETY: `mixed_tokens` lives for the synchronous staging call and
@@ -3953,9 +4029,11 @@ impl EngineWorker {
             if status_is_fatal(status) {
                 self.broken.store(true, Ordering::Release);
             }
-            active[chosen].terminal = Some(Err(BackendError::Rejected(format!(
-                "mixed_prefill_stage failed with status {status}"
-            ))));
+            for &(index, _) in chunks {
+                active[index].terminal = Some(Err(BackendError::Rejected(format!(
+                    "mixed_prefill_stage failed with status {status}"
+                ))));
+            }
             self.decode_indices.clear();
             return;
         }
@@ -3966,7 +4044,9 @@ impl EngineWorker {
         self.pack_staged_cancels(pending_cancels);
         self.sink_ctx.prepare(
             step_id,
-            std::iter::once(&active[chosen])
+            chunks
+                .iter()
+                .map(|&(index, _)| &active[index])
                 .chain(self.decode_indices.iter().map(|&index| &active[index])),
         );
         let ctx_ptr = std::ptr::addr_of_mut!(self.sink_ctx).cast::<c_void>();
@@ -3978,7 +4058,15 @@ impl EngineWorker {
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
-            StepTiming::MixedPrefill { tokens: chunk },
+            if n_decode == 0 {
+                StepTiming::Prefill {
+                    tokens: self.mixed_tokens.len(),
+                }
+            } else {
+                StepTiming::MixedPrefill {
+                    tokens: self.mixed_tokens.len() - n_decode,
+                }
+            },
             batch_token_callback,
             ctx_ptr,
         );
@@ -3992,21 +4080,21 @@ impl EngineWorker {
             return;
         }
         self.complete_staged_cancels();
-        active[chosen].prefill_offset = offset + chunk;
-        if last {
-            active[chosen].prefill_done = true;
-            active[chosen].prefill_yoco = false;
+        for (slot_index, &(index, chunk)) in chunks.iter().enumerate() {
+            let seq = &mut active[index];
+            seq.prefill_offset += chunk;
+            seq.prefill_done = seq.prefill_offset == seq.total;
+            Self::apply_track(seq, &self.sink_ctx.seqs[slot_index], false);
+            self.commit_slot_emitted(seq, slot_index);
         }
-        Self::apply_track(&mut active[chosen], &self.sink_ctx.seqs[0], false);
-        self.commit_slot_emitted(&mut active[chosen], 0);
         for slot_index in 0..n_decode {
             let seq_index = self.decode_indices[slot_index];
             Self::apply_track(
                 &mut active[seq_index],
-                &self.sink_ctx.seqs[1 + slot_index],
+                &self.sink_ctx.seqs[count + slot_index],
                 true,
             );
-            self.commit_slot_emitted(&mut active[seq_index], 1 + slot_index);
+            self.commit_slot_emitted(&mut active[seq_index], count + slot_index);
         }
         self.decode_indices.clear();
     }
@@ -4042,14 +4130,7 @@ impl EngineWorker {
         }
         let chunk_cap = if use_ring {
             if full_chunk || active[chosen].prefill_yoco {
-                if self.solo_prefill_chunk > HM_PREFILL_RING_CHUNK_SOLO
-                    && remaining > HM_PREFILL_RING_CHUNK_SOLO
-                    && remaining < HM_PREFILL_RING_CHUNK_SOLO + HM_PREFILL_RING_CHUNK_SOLO / 2
-                {
-                    HM_PREFILL_RING_CHUNK_SOLO
-                } else {
-                    self.solo_prefill_chunk
-                }
+                self.solo_chunk_cap(remaining)
             } else {
                 self.budget_chunk(remaining).min(request_cap.max(1))
             }
@@ -4065,43 +4146,22 @@ impl EngineWorker {
             }
         };
         let last = offset + chunk == total;
-        let has_other_ready = self
-            .queue
-            .has_matching(|job| !self.should_defer_for_live_prefix(active, job));
+        // Nano has no YOCO pass. Marking it active would block later arrivals.
         let can_yoco = active[chosen].prefill_yoco
             || (full_chunk
+                && !self.nano_ring()
                 && active[chosen].job.request.images.is_empty()
                 && pending_cancels.is_empty()
                 && active[chosen].terminal.is_none()
                 && (!active[chosen].resumed || remaining > HM_LIVE_PREFIX_GRANULARITY as usize)
-                && (last || (active.len() == 1 && !has_other_ready)));
+                && (last
+                    || (active.len() == 1
+                        && !self
+                            .queue
+                            .has_matching(|job| !self.should_defer_for_live_prefix(active, job)))));
         let inline_count = if use_ring { 0 } else { chunk };
         self.batch.reset(step_id, 1, inline_count);
-        self.batch.batch.n_slots = 1;
-        {
-            let slot = &mut self.batch.batch.slots[0];
-            *slot = HmStepSlot::empty();
-            slot.seq_id = seq_id;
-            // `prefix_tokens + offset <= gen_start <= u32::MAX` was checked above.
-            slot.pos = (prefix_tokens + offset) as u32;
-            slot.token_offset = 0;
-            slot.token_count = chunk as u16;
-            slot.kind = HM_STEP_KIND_PREFILL;
-            let mut flags = 0u8;
-            if offset == 0 && !active[chosen].resumed {
-                flags |= HM_STEP_FLAG_FIRST_PREFILL;
-            }
-            if last {
-                flags |= HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT;
-            }
-            slot.flags = flags;
-            if can_yoco {
-                slot.total_prompt_tokens = u32::try_from(active[chosen].input_len).unwrap_or(0);
-                slot.late_flags = HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS;
-            } else if active[chosen].job.request.images.is_empty() && !active[chosen].resumed {
-                slot.total_prompt_tokens = u32::try_from(active[chosen].input_len).unwrap_or(0);
-            }
-        }
+        self.batch.batch.slots[0] = active[chosen].prefill_slot(chunk, 0, can_yoco);
         if let Some(stage) = self.ext.stage_prefill_tokens {
             let request = &active[chosen].job.request;
             let tail = &request.input_tokens[prefix_tokens..];
@@ -4268,6 +4328,14 @@ impl EngineWorker {
         // Nano cannot prove a live sequence belongs to a different scope.
         // Cancel the target immediately, then drain peers before native revoke.
         let mut waiting: VecDeque<(QueueControl, u64, usize)> = VecDeque::new();
+        let idle_width = if self.nano_ring() {
+            self.max_batch_seqs
+        } else {
+            1
+        };
+        if idle_width > 1 {
+            self.queue.wait_until_work_or_closed(None, idle_width);
+        }
         loop {
             loop {
                 let resume = waiting.front().is_some_and(|(control, _, _)| {
@@ -4443,7 +4511,7 @@ impl EngineWorker {
             if self.broken.load(Ordering::Acquire) {
                 self.fail_everything(&mut active, &mut pending_cancels, BackendError::Unavailable);
                 fail_jobs(self.queue.take_all(), BackendError::Unavailable);
-                let _ = self.queue.wait_until_work_or_closed(None);
+                let _ = self.queue.wait_until_work_or_closed(None, 1);
                 continue;
             }
             for seq in active.iter_mut() {
@@ -4480,7 +4548,7 @@ impl EngineWorker {
                 } else {
                     Some(self.session_ttl.min(Duration::from_secs(1)))
                 };
-                let _ = self.queue.wait_until_work_or_closed(timeout);
+                let _ = self.queue.wait_until_work_or_closed(timeout, idle_width);
                 continue;
             }
             let has_decode = active
@@ -4489,10 +4557,14 @@ impl EngineWorker {
             let has_prefill = active
                 .iter()
                 .any(|seq| !seq.prefill_done && seq.terminal.is_none());
-            if has_decode && has_prefill {
-                if self.mixed_batch_enabled && self.ext.stage_prefill_tokens.is_some() {
-                    self.run_mixed_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
-                } else if prefer_prefill {
+            let share_ring = (self.nano_ring() && active.len() > 1)
+                || (has_decode
+                    && self.mixed_batch_enabled
+                    && self.ext.stage_prefill_tokens.is_some());
+            if has_prefill && share_ring {
+                self.run_ring_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
+            } else if has_decode && has_prefill {
+                if prefer_prefill {
                     self.run_prefill_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
                     prefer_prefill = false;
                 } else {
@@ -4910,6 +4982,11 @@ fn validate_gguf_config(config: &LiveRuntimeConfig) -> Result<(), String> {
     if config.gguf_shards.is_empty() {
         return Ok(());
     }
+    if cfg!(feature = "nemo-nano") && config.max_batch_seqs > usize::from(HM_ENGINE_WORLD_SIZE) {
+        return Err(format!(
+            "Nano requires HALOMESH_MAX_BATCH_SEQS <= {HM_ENGINE_WORLD_SIZE} (one sequence per rank)"
+        ));
+    }
     if config.gguf_shards.len() != GGUF_SHARD_COUNT {
         return Err(format!(
             "gguf_shards must contain exactly {GGUF_SHARD_COUNT} paths, got {}",
@@ -4972,6 +5049,9 @@ impl LiveRuntimeBackend {
         let revoke_scope = load_revoke_scope_symbol(&lib)?;
         let engine_health: Option<HmEngineHealthFn> = lib.optional_symbol(c"hm_engine_health")?;
         let use_gguf = !config.gguf_shards.is_empty();
+        if cfg!(feature = "nemo-nano") && use_gguf && ext.stage_prefill_tokens.is_none() {
+            return Err("Nano requires hm_engine_stage_prefill_tokens".to_owned());
+        }
         let prefix_cache_enabled =
             !use_gguf && (ext.attach_prefix.is_some() || attach_prefix_ex.is_some());
         let token_id_mode = ext.set_text_mode.is_some();
@@ -6274,6 +6354,11 @@ mod tests {
         assert_eq!(GGUF_SHARD_COUNT, 2);
         let valid = ["/a/0", "/a/1"];
         assert_gguf_config_contract(&valid);
+        let mut config = gguf_config(valid.to_vec());
+        config.max_batch_seqs = 3;
+        assert!(validate_gguf_config(&config).is_ok());
+        config.max_batch_seqs = 4;
+        assert!(validate_gguf_config(&config).is_err());
         assert!(
             validate_gguf_config(&gguf_config(vec![
                 "/a/0", "/a/1", "/a/2", "/a/3", "/a/4", "/a/5"
@@ -7632,7 +7717,9 @@ mod tests {
         let job = make_job(gate.clone());
         assert!(job.authorized());
         assert!(q.push(job).is_ok(), "valid key queued");
+        assert!(q.lock().collecting(3));
         keys.revoke(key.info.id).expect("revoke");
+        assert!(!q.lock().collecting(3));
         let queued = q.pop_matching(|_| true).expect("queued job");
         assert!(
             !queued.authorized(),
@@ -8695,28 +8782,14 @@ mod tests {
         assert!(!q.lock().next_gen.contains_key(&72));
     }
 
-    #[test]
-    fn queue_blocked_valid_job_maps_to_unavailable() {
+    fn pending_test_job() -> Job {
         struct NoopSink;
         impl TokenSink for NoopSink {
             fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
                 true
             }
         }
-        let q = JobQueue::new();
-        let (tx, _rx) = std::sync::mpsc::channel();
-        assert!(
-            q.push_control(QueueControl::PurgeUser {
-                user_id: 86,
-                canonical_scope: 1,
-                strict: true,
-                drain_until: Instant::now() + Duration::from_secs(5),
-                token: 1,
-                ack: tx,
-            })
-            .is_ok()
-        );
-        let job = Job {
+        Job {
             request: Arc::new(BatchRequest {
                 user_id: 86,
                 scope_hash: 1,
@@ -8743,7 +8816,61 @@ mod tests {
             total: 3,
             gate: None,
             completion: None,
-        };
+        }
+    }
+
+    #[test]
+    fn idle_batch_requires_capacity_and_ordinary_pending_work() {
+        let q = JobQueue::new();
+        assert!(!q.lock().collecting(3));
+        let job = pending_test_job();
+        let cancel = job.request.cancel.clone();
+        assert!(q.push(job).is_ok());
+        assert!(!q.lock().collecting(1));
+        assert!(q.lock().collecting(3));
+        assert!(q.push(pending_test_job()).is_ok());
+        assert!(!q.lock().collecting(2));
+        assert!(q.lock().collecting(3));
+        cancel.store(true, Ordering::Release);
+        assert!(!q.lock().collecting(3));
+        drop(q.pop_matching(|_| false).expect("cancel first"));
+        assert!(q.lock().collecting(3));
+        let (tx, _rx) = std::sync::mpsc::channel();
+        assert!(
+            q.push_control(QueueControl::PurgeUser {
+                user_id: 86,
+                canonical_scope: 1,
+                strict: true,
+                drain_until: Instant::now() + Duration::from_secs(5),
+                token: 1,
+                ack: tx,
+            })
+            .is_ok()
+        );
+        assert!(!q.lock().collecting(3));
+        q.pop_control().unwrap();
+        q.finish_purge(86, 1, true);
+        assert!(q.lock().collecting(3));
+        q.shutdown();
+        assert!(!q.lock().collecting(3));
+    }
+
+    #[test]
+    fn queue_blocked_valid_job_maps_to_unavailable() {
+        let q = JobQueue::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        assert!(
+            q.push_control(QueueControl::PurgeUser {
+                user_id: 86,
+                canonical_scope: 1,
+                strict: true,
+                drain_until: Instant::now() + Duration::from_secs(5),
+                token: 1,
+                ack: tx,
+            })
+            .is_ok()
+        );
+        let job = pending_test_job();
         assert!(
             matches!(q.push(job), Err((_, BackendError::Unavailable))),
             "blocked valid job must be 503 not 401"

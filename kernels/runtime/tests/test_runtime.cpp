@@ -1,5 +1,8 @@
 #include "runtime_internal.hpp"
 #include "snapshot.hpp"
+#if HM_NEMO_NANO
+#include "nemo_pick.hpp"
+#endif
 #include <sys/stat.h>
 #include "../../tests/oracle.hpp"
 
@@ -375,6 +378,88 @@ static void legacy_distribution(const float *logits, int n, float temperature, u
 }
 
 static void test_sampling() {
+#if HM_NEMO_NANO
+    {
+        auto host = std::make_unique<NemoHost>();
+        std::vector<float> row(nemo::kV);
+        Rng gen(4827);
+        int widths[3];
+        split32_extents(nemo::kV, widths);
+        NemoPick shards[3 * NemoHost::kHeadChunk]{};
+        auto greedy = [&](unsigned count, unsigned idx) {
+            for (unsigned r = 0; r < 3; ++r)
+                shards[r * count + idx] = NemoPick::local(
+                    row.data() + split32_offset(nemo::kV, r), widths[r]);
+            return NemoPick::winner(shards + idx, count, widths);
+        };
+        for (unsigned r = 0; r < 3; ++r) {
+            const int first = split32_offset(nemo::kV, r);
+            for (int col : {0, 65535, 65536, widths[r] - 1}) {
+                std::fill(row.begin(), row.end(), -1.f);
+                row[first + col] = -0.f;
+                row.back() = 0.f;
+                CHECK(greedy(3, r) == uint32_t(first + col));
+                shards[r * 3 + r].index = widths[r];
+                CHECK(NemoPick::winner(shards + r, 3, widths) == nemo::kV);
+                shards[r * 3 + r] = {NAN, 0};
+                CHECK(NemoPick::winner(shards + r, 3, widths) == nemo::kV);
+            }
+        }
+        for (unsigned j = 0; j < 12; ++j) {
+            for (int i = 0; i < nemo::kV; ++i) {
+                switch (j % 4) {
+                case 0: row[i] = float(gen.uniform01() * 25.0 - 12.0); break;
+                case 1: row[i] = i % 2 ? -0.f : 0.f; break;
+                case 2: row[i] = float(int(gen.next() % 11) - 5); break;
+                default: row[i] = i % 2 ? float(i) : -float(i); break;
+                }
+            }
+            CHECK(greedy(1 + j % 4, j % 4) ==
+                  sample_logits(row.data(), nemo::kV, 0.f, 0, 1.f, gen));
+            const float temp = j < 4 ? 1.f : (j < 8 ? 2.f : .000001f);
+            Rng a(gen.next()), b = a;
+            const uint32_t ref = sample_logits(row.data(), nemo::kV, temp, 0, 1.f, a);
+            CHECK(host->sample_full(row.data(), temp, b) == ref && b.state == a.state);
+            for (int i = 1; i < nemo::kV; ++i) {
+                const auto x = host->sort_a[i-1], y = host->sort_a[i];
+                CHECK(row[x] > row[y] || (row[x] == row[y] && x < y));
+            }
+        }
+        SampleParams sp{};
+        for (unsigned k : {0u, 1u, 20u, 64u, 65u}) {
+            sp.top_k = k;
+            for (float temp : {0.f, 1.f}) {
+                sp.temperature = temp;
+                for (float p : {1.f, .95f}) {
+                    sp.top_p = p;
+                    Rng a(gen.next()), b = a;
+                    const uint32_t ref = sample_logits(row.data(), nemo::kV, temp, k, p, a);
+                    CHECK(host->sample_row(row.data(), sp, b) == ref && b.state == a.state);
+                }
+            }
+        }
+        const auto state = gen.state;
+        for (int at : {0, nemo::kV / 2, nemo::kV - 1}) {
+            const float original = row[at];
+            for (float invalid : {NAN, INFINITY, -INFINITY}) {
+                row[at] = invalid;
+                CHECK(greedy(1, 0) == nemo::kV);
+                CHECK(host->sample_full(row.data(), 1.f, gen) == nemo::kV && gen.state == state);
+                for (unsigned k : {0u, 1u, 20u, 64u, 65u}) {
+                    sp.top_k = k;
+                    for (float temp : {0.f, 1.f}) {
+                        sp.temperature = temp;
+                        for (float p : {1.f, .95f}) {
+                            sp.top_p = p;
+                            CHECK(host->sample_row(row.data(), sp, gen) == nemo::kV && gen.state == state);
+                        }
+                    }
+                }
+            }
+            row[at] = original;
+        }
+    }
+#endif
     float logits[4] = {1.f, 2.f, 2.f, 0.f};
     Rng rng(1);
     uint32_t tok = 0;
