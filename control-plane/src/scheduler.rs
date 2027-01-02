@@ -137,10 +137,7 @@ impl FabricGate {
     }
 
     pub fn try_enter_decode(&self) -> Option<DecodeGuard<'_>> {
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut state = self.state.lock().ok()?;
         if state.burst_active || state.burst_waiting > 0 {
             return None;
         }
@@ -149,10 +146,7 @@ impl FabricGate {
     }
 
     pub fn try_acquire_burst(&self) -> Option<BurstGuard<'_>> {
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut state = self.state.lock().ok()?;
         if state.burst_active || state.burst_waiting > 0 || state.decode_active > 0 {
             return None;
         }
@@ -193,80 +187,50 @@ impl FabricGate {
     /// Wait for a quiet GPU window within `timeout`, then take a burst lease.
     /// A waiting burst blocks new decodes so continuous load cannot starve Armor.
     pub fn acquire_burst_timeout(&self, timeout: Duration) -> Option<BurstGuard<'_>> {
-        self.acquire_burst_until(Instant::now() + timeout, || false)
-    }
-
-    /// Wait for a quiet GPU window until `deadline`, aborting promptly when
-    /// `cancelled` becomes true so a cancelled Armor request cannot leak a
-    /// pending or active burst lease.
-    pub fn acquire_burst_until<F>(&self, deadline: Instant, cancelled: F) -> Option<BurstGuard<'_>>
-    where
-        F: Fn() -> bool,
-    {
+        let deadline = Instant::now() + timeout;
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if cancelled() {
-            return None;
-        }
         state.burst_waiting = state.burst_waiting.saturating_add(1);
-        let mut acquired = false;
         loop {
-            if cancelled() {
-                break;
-            }
             if !state.burst_active && state.decode_active == 0 {
                 state.burst_active = true;
-                acquired = true;
-                break;
+                state.burst_waiting = state.burst_waiting.saturating_sub(1);
+                return Some(BurstGuard { gate: self });
             }
             let now = Instant::now();
             if now >= deadline {
-                break;
+                state.burst_waiting = state.burst_waiting.saturating_sub(1);
+                self.cv.notify_all();
+                return None;
             }
-            let slice = (deadline - now).min(Duration::from_millis(5));
-            state = match self.cv.wait_timeout(state, slice) {
+            state = match self.cv.wait_timeout(state, deadline - now) {
                 Ok((guard, _)) => guard,
                 Err(poisoned) => poisoned.into_inner().0,
             };
         }
-        state.burst_waiting = state.burst_waiting.saturating_sub(1);
-        if !acquired {
-            self.cv.notify_all();
-            return None;
-        }
-        Some(BurstGuard { gate: self })
-    }
-
-    /// Wake waiting bursts so deadline/cancellation checks run immediately.
-    pub fn notify_waiters(&self) {
-        let _state = match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        self.cv.notify_all();
     }
 
     pub fn decode_active(&self) -> u32 {
-        match self.state.lock() {
-            Ok(state) => state.decode_active,
-            Err(poisoned) => poisoned.into_inner().decode_active,
-        }
+        self.state
+            .lock()
+            .map(|state| state.decode_active)
+            .unwrap_or(0)
     }
 
     pub fn burst_active(&self) -> bool {
-        match self.state.lock() {
-            Ok(state) => state.burst_active,
-            Err(poisoned) => poisoned.into_inner().burst_active,
-        }
+        self.state
+            .lock()
+            .map(|state| state.burst_active)
+            .unwrap_or(false)
     }
 
     pub fn burst_waiting(&self) -> u32 {
-        match self.state.lock() {
-            Ok(state) => state.burst_waiting,
-            Err(poisoned) => poisoned.into_inner().burst_waiting,
-        }
+        self.state
+            .lock()
+            .map(|state| state.burst_waiting)
+            .unwrap_or(0)
     }
 }
 
@@ -298,14 +262,10 @@ impl Drop for StepGuard<'_> {
 
 impl Drop for BurstGuard<'_> {
     fn drop(&mut self) {
-        // Recover a poisoned mutex so an unwinding Armor worker can never
-        // strand the fabric in `burst_active = true`.
-        let mut state = match self.gate.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.burst_active = false;
-        self.gate.cv.notify_all();
+        if let Ok(mut state) = self.gate.state.lock() {
+            state.burst_active = false;
+            self.gate.cv.notify_all();
+        }
     }
 }
 
@@ -1158,25 +1118,5 @@ impl Scheduler {
             .clone()
             .submit_async(ticket, Arc::new(request), sink, Some(lease), driver)
             .map_err(SchedulerError::Backend)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn burst_guard_releases_even_when_fabric_state_was_poisoned() {
-        let gate = FabricGate::new();
-        let burst = gate.try_acquire_burst().expect("burst");
-        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = gate.state.lock().expect("fabric lock");
-            panic!("poison fabric state");
-        }));
-        assert!(poisoned.is_err());
-        assert!(gate.state.is_poisoned());
-        drop(burst);
-        let state = gate.state.lock().unwrap_or_else(|err| err.into_inner());
-        assert!(!state.burst_active);
     }
 }

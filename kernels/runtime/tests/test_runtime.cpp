@@ -5284,6 +5284,336 @@ static void test_shortlist() {
     }
 }
 
+static void test_df2_capture() {
+#if !HM_ENABLE_DF2_CAPTURE
+    // Default serving build: capture code is compiled out (zero bytes, zero syncs/boundaries),
+    // and all capture env vars and C ABI entry points fail closed.
+    {
+        Engine e;
+        CHECK(!e.df2_capture_active());
+        unsetenv("HALOMESH_DF2TRC2_CAPTURE_ROWS");
+        unsetenv("HALOMESH_DF2TRC2_TEACHER_K");
+        CHECK(runtime_options(e));
+        setenv("HALOMESH_DF2TRC2_CAPTURE_ROWS", "64", 1);
+        CHECK(!runtime_options(e));
+        unsetenv("HALOMESH_DF2TRC2_CAPTURE_ROWS");
+        setenv("HALOMESH_DF2TRC2_TEACHER_K", "64", 1);
+        CHECK(!runtime_options(e));
+        unsetenv("HALOMESH_DF2TRC2_TEACHER_K");
+
+        hm_engine_config_t ecfg{};
+        ecfg.abi_version = HM_ENGINE_ABI_VERSION;
+        ecfg.rank = 0;
+        ecfg.world_size = HM_ENGINE_WORLD_SIZE;
+        ecfg.kv_pool_bytes = HM_KV_PAGE_BYTES;
+        hm_engine_t *eng = nullptr;
+        CHECK(hm_engine_create(&ecfg, &eng) == HM_ENGINE_OK && eng != nullptr);
+        hm_df2_session_cfg_t scfg{HM_DF2_CAPTURE_ABI_VERSION, 1, HM_DF2_MODE_TEACHER, 64,
+                                  HM_DF2_SESSION_SYNTHETIC, 0.f, 0.f, 0};
+        hm_df2_flush_req_t freq{HM_DF2_CAPTURE_ABI_VERSION, 1, "/tmp/unused.teacher.df2trc2"};
+        hm_df2_flush_out_t fout{};
+        CHECK(hm_engine_df2_begin_session(eng, &scfg) == HM_ENGINE_E_INVALID);
+        CHECK(hm_engine_df2_flush_session(eng, &freq, &fout) == HM_ENGINE_E_INVALID);
+        CHECK(hm_engine_df2_abort_session(eng, 1) == HM_ENGINE_E_INVALID);
+        hm_engine_destroy(eng);
+    }
+#else
+    // 1. Fixed binary header, C ABI sizes, and layer-mapping contracts.
+    static_assert(sizeof(df2::Header) == 136);
+    static_assert(offsetof(df2::Header, checksum) == 104);
+    static_assert(sizeof(hm_df2_session_cfg_t) == 32);
+    static_assert(sizeof(hm_df2_flush_req_t) == 16);
+    static_assert(sizeof(hm_df2_flush_out_t) == 56);
+    CHECK(df2::tap_slot_for_pre_layer(9) == 0);
+    CHECK(df2::tap_slot_for_pre_layer(15) == 1);
+    CHECK(df2::tap_slot_for_pre_layer(21) == 2);
+    CHECK(df2::tap_slot_for_pre_layer(8) == -1 && df2::tap_slot_for_pre_layer(14) == -1 &&
+          df2::tap_slot_for_pre_layer(20) == -1 && df2::tap_slot_for_pre_layer(39) == -1);
+    CHECK(df2::stage_slot_for_layer(24) == 0 && df2::stage_slot_for_layer(28) == 1 &&
+          df2::stage_slot_for_layer(32) == 2 && df2::stage_slot_for_layer(36) == 3 &&
+          df2::stage_slot_for_layer(20) == -1);
+    CHECK(df2::stage_bytes(0) == 0);
+    CHECK(df2::valid_trace_filename_for_mode("/tmp/a.features.df2trc2", HM_DF2_MODE_FEATURE_ONLY));
+    CHECK(!df2::valid_trace_filename_for_mode("/tmp/a.teacher.df2trc2", HM_DF2_MODE_FEATURE_ONLY));
+    CHECK(df2::valid_trace_filename_for_mode("/tmp/a.teacher.df2trc2", HM_DF2_MODE_TEACHER));
+    CHECK(!df2::valid_trace_filename_for_mode("/tmp/a.features.df2trc2", HM_DF2_MODE_TEACHER));
+    CHECK(!df2::valid_trace_filename_for_mode("/tmp/a.df2trc2", HM_DF2_MODE_TEACHER));
+
+    // 2. Workspace layout: zero bytes & null pointers when OFF; exact bounds & no overlap when ON.
+    {
+        Engine e_off, e_on;
+        e_off.cfg.kv_pool_bytes = e_on.cfg.kv_pool_bytes = size_t(2048) * HM_KV_PAGE_BYTES;
+        e_off.pingpong = e_on.pingpong = false;
+        e_off.w.layers.resize(kLayers);
+        e_on.w.layers.resize(kLayers);
+        auto b_off = workspace_layout(e_off);
+        e_on.df2_capture_rows = 64;
+        auto b_on = workspace_layout(e_on);
+        CHECK(b_on.arena == b_off.arena + df2::stage_bytes(64));
+        CHECK(b_on.private_lane == b_off.private_lane && b_on.staging == b_off.staging);
+        e_on.ws = static_cast<uint8_t *>(
+            mmap(nullptr, b_on.arena, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
+        CHECK(e_on.ws != MAP_FAILED);
+        CHECK(workspace_layout(e_on).arena == b_on.arena);
+        CHECK(e_on.df2_tap_staged && e_on.df2_kv_staged && e_on.df2_win_staged &&
+              e_on.df2_picks_staged);
+        auto *lo = e_on.ws, *hi = e_on.ws + b_on.arena;
+        auto *tap_b = reinterpret_cast<uint8_t *>(e_on.df2_tap_staged);
+        auto *kv_b = reinterpret_cast<uint8_t *>(e_on.df2_kv_staged);
+        auto *win_b = reinterpret_cast<uint8_t *>(e_on.df2_win_staged);
+        auto *pick_b = reinterpret_cast<uint8_t *>(e_on.df2_picks_staged);
+        CHECK(tap_b >= lo && tap_b + size_t(df2::kTaps) * 64u * kHidden * 2u <= kv_b);
+        CHECK(kv_b + size_t(64u) * kKVDim * 2u <= win_b);
+        CHECK(win_b + size_t(df2::kStages) * 64u * kKVDim * 2u <= pick_b);
+        CHECK(pick_b + size_t(df2::kStages) * 64u * kIndexTopK * 4u <= hi);
+        CHECK(munmap(e_on.ws, b_on.arena) == 0);
+        e_on.ws = nullptr;
+    }
+
+    // 3. runtime_options parsing: capture rows + teacher_k validation (fail-closed on invalid combos).
+    {
+        unsetenv("HALOMESH_DF2TRC2_CAPTURE_ROWS");
+        unsetenv("HALOMESH_DF2TRC2_TEACHER_K");
+        Engine e;
+        CHECK(runtime_options(e) && !e.df2_capture_active() && e.df2_capture_rows == 0 &&
+              e.df2_teacher_k == 0);
+        setenv("HALOMESH_DF2TRC2_CAPTURE_ROWS", "576", 1);
+        CHECK(runtime_options(e) && e.df2_capture_active() && e.df2_capture_rows == 576 &&
+              e.df2_teacher_k == 0);
+        setenv("HALOMESH_DF2TRC2_TEACHER_K", "64", 1);
+        CHECK(runtime_options(e) && e.df2_teacher_k == 64);
+        // teacher_k in 1..31 rejected fail-closed.
+        setenv("HALOMESH_DF2TRC2_TEACHER_K", "16", 1);
+        CHECK(!runtime_options(e));
+        // teacher_k > 0 without capture_rows rejected fail-closed.
+        setenv("HALOMESH_DF2TRC2_CAPTURE_ROWS", "0", 1);
+        setenv("HALOMESH_DF2TRC2_TEACHER_K", "64", 1);
+        CHECK(!runtime_options(e));
+        setenv("HALOMESH_DF2TRC2_CAPTURE_ROWS", "8193", 1);
+        unsetenv("HALOMESH_DF2TRC2_TEACHER_K");
+        CHECK(!runtime_options(e));
+        setenv("HALOMESH_DF2TRC2_CAPTURE_ROWS", "-1", 1);
+        CHECK(!runtime_options(e));
+        setenv("HALOMESH_DF2TRC2_CAPTURE_ROWS", "bad", 1);
+        CHECK(!runtime_options(e));
+        unsetenv("HALOMESH_DF2TRC2_CAPTURE_ROWS");
+        unsetenv("HALOMESH_DF2TRC2_TEACHER_K");
+    }
+
+    // 4. Exact target top-k teacher extraction (lower-ID tie break, peaked tail stability, NaN rejection).
+    {
+        std::string err;
+        std::vector<float> logits(kVocab, -15.0f);
+        // Inject exact 3-way tie at top score + sharply peaked mass.
+        logits[500] = 8.0f;
+        logits[12] = 8.0f;
+        logits[90000] = 8.0f;
+        for (uint32_t i = 0; i < 40; ++i) logits[1000 + i] = 3.0f - 0.1f * float(i);
+        std::vector<int32_t> ids(32);
+        std::vector<float> lp(33);
+        CHECK(df2::extract_teacher_topk_row(logits.data(), uint32_t(kVocab), 32, ids.data(),
+                                            lp.data(), &err));
+        CHECK(ids[0] == 12 && ids[1] == 500 && ids[2] == 90000);
+        CHECK(lp[0] == lp[1] && lp[1] == lp[2]);
+        double sum_p = 0.0;
+        for (float v : lp) sum_p += std::exp(double(v));
+        CHECK(std::abs(std::log(sum_p)) < 2e-5);
+        // Non-finite logit rejected fail-closed.
+        logits[42] = std::numeric_limits<float>::quiet_NaN();
+        CHECK(!df2::extract_teacher_topk_row(logits.data(), uint32_t(kVocab), 32, ids.data(),
+                                             lp.data(), &err));
+    }
+
+    // 5. Strict offline session isolation: reject all serving traffic fail-closed.
+    {
+        std::string err;
+        df2::CaptureSession sess;
+        StepPlan p{};
+        SlotMeta sm{};
+        sm.seq_id = 42;
+        sm.kind = 1; // prefill
+        p.slots.push_back(sm);
+        p.rows.push_back({42, 0, 10, 0, 0, UINT32_MAX, 1});
+
+        // No active session on rank 0 -> serving traffic fails closed!
+        CHECK(!sess.validate_step_isolation(p, /*rank=*/0, &err));
+
+        // Begin session bound to seq_id=7, mode=TEACHER, teacher_k=64.
+        hm_df2_session_cfg_t scfg{HM_DF2_CAPTURE_ABI_VERSION, 7, HM_DF2_MODE_TEACHER, 64,
+                                  HM_DF2_SESSION_SYNTHETIC, 0.f, 0.f, 0};
+        // Mismatched engine_teacher_k fails closed.
+        CHECK(!sess.begin(scfg, /*engine_teacher_k=*/32, &err));
+        CHECK(sess.begin(scfg, /*engine_teacher_k=*/64, &err));
+        // Double begin fails closed.
+        CHECK(!sess.begin(scfg, 64, &err));
+
+        // Unbound serving seq_id=42 fails closed!
+        CHECK(!sess.validate_step_isolation(p, 0, &err));
+        // Bound seq_id=7 passes isolation.
+        p.slots[0].seq_id = 7;
+        p.rows[0].seq_id = 7;
+        CHECK(sess.validate_step_isolation(p, 0, &err));
+        // Multi-slot serving batch fails closed!
+        p.slots.push_back(sm);
+        CHECK(!sess.validate_step_isolation(p, 0, &err));
+        p.slots.pop_back();
+        // Image rows fail closed!
+        p.n_image_rows = 1;
+        CHECK(!sess.validate_step_isolation(p, 0, &err));
+        p.n_image_rows = 0;
+        // Prefix-cache attachment fails closed!
+        p.slots[0].prefix.id = 0;
+        CHECK(!sess.validate_step_isolation(p, 0, &err));
+        p.slots[0].prefix.id = kNoPrefix;
+        // Abort cleanly releases session; post-abort serving traffic again fails closed.
+        CHECK(!sess.abort(99, &err));
+        CHECK(sess.abort(7, &err));
+        CHECK(!sess.validate_step_isolation(p, 0, &err));
+        // Post-session cancel (kind=3, empty rows) allowed for cleanup.
+        StepPlan cancel_p{};
+        SlotMeta cm{};
+        cm.seq_id = 7;
+        cm.kind = 3;
+        cancel_p.slots.push_back(cm);
+        CHECK(sess.validate_step_isolation(cancel_p, 0, &err));
+    }
+
+    // 6. C ABI fail-closed on unarmed engine (df2_capture_rows == 0) and non-rank-0 engine.
+    {
+        hm_engine_config_t ecfg{};
+        ecfg.abi_version = HM_ENGINE_ABI_VERSION;
+        ecfg.rank = 0;
+        ecfg.world_size = HM_ENGINE_WORLD_SIZE;
+        ecfg.kv_pool_bytes = HM_KV_PAGE_BYTES;
+        hm_engine_t *eng = nullptr;
+        CHECK(hm_engine_create(&ecfg, &eng) == HM_ENGINE_OK && eng != nullptr);
+        hm_df2_session_cfg_t scfg{HM_DF2_CAPTURE_ABI_VERSION, 1, HM_DF2_MODE_FEATURE_ONLY, 0,
+                                  HM_DF2_SESSION_SYNTHETIC, 0.f, 0.f, 0};
+        CHECK(hm_engine_df2_begin_session(eng, &scfg) == HM_ENGINE_E_INVALID);
+        hm_engine_destroy(eng);
+    }
+
+    // 7. End-to-end offline simulation for BOTH feature-only and teacher-enabled files +
+    //    zero future conditioning leakage + atomic no-clobber flush + tamper/DF2TRC1/symlink checks.
+    char tmpl[] = "/tmp/hm_df2trc2_test_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != nullptr);
+    CHECK(chmod(dir, 0700) == 0);
+    std::string feat_path = std::string(dir) + "/sim.features.df2trc2";
+    std::string teacher_path = std::string(dir) + "/sim.teacher.df2trc2";
+    std::string real_teacher_path = std::string(dir) + "/real.teacher.df2trc2";
+    std::string link_path = std::string(dir) + "/link.teacher.df2trc2";
+    std::string err;
+
+    // 7a. Feature-only simulation.
+    {
+        df2::SimConfig sc{};
+        sc.seed = 20260410ULL;
+        sc.seq_id = 11;
+        sc.mode = HM_DF2_MODE_FEATURE_ONLY;
+        sc.teacher_k = 0;
+        sc.prompt_len = 6;
+        sc.gen_len = 8;
+        sc.session_flags = HM_DF2_SESSION_SYNTHETIC;
+        sc.out_path = feat_path;
+        df2::SimResult res{};
+        CHECK(df2::simulate_offline_capture(sc, res, &err));
+        CHECK(res.zero_future_leakage_verified && res.speculative_rejection_excluded);
+        CHECK(res.flush_out.mode == HM_DF2_MODE_FEATURE_ONLY && res.flush_out.teacher_k == 0);
+        CHECK(res.flush_out.committed_rows == 14 && res.flush_out.prompt_rows == 6);
+        struct stat st{};
+        CHECK(stat(feat_path.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600);
+        df2::TraceBuffer tb;
+        CHECK(df2::read_trace_verified(feat_path, tb, /*allow_synthetic=*/true, &err));
+        CHECK((tb.flags & df2::kFlagFeatureOnly) && !(tb.flags & df2::kFlagTeacherEnabled));
+        CHECK(tb.is_feature_only() && tb.teacher_ids.empty() && tb.teacher_logp.empty());
+        // Atomic no-clobber: re-running flush to existing path MUST fail closed!
+        CHECK(!df2::simulate_offline_capture(sc, res, &err));
+    }
+
+    // 7b. Teacher-enabled simulation (synthetic + real non-synthetic verification).
+    {
+        df2::SimConfig sc{};
+        sc.seed = 20260411ULL;
+        sc.seq_id = 12;
+        sc.mode = HM_DF2_MODE_TEACHER;
+        sc.teacher_k = 64;
+        sc.prompt_len = 6;
+        sc.gen_len = 8;
+        sc.session_flags = HM_DF2_SESSION_SYNTHETIC;
+        sc.out_path = teacher_path;
+        df2::SimResult res{};
+        CHECK(df2::simulate_offline_capture(sc, res, &err));
+        CHECK(res.zero_future_leakage_verified && res.speculative_rejection_excluded);
+        CHECK(res.flush_out.mode == HM_DF2_MODE_TEACHER && res.flush_out.teacher_k == 64);
+        df2::TraceBuffer tb;
+        // Real mode rejects synthetic trace; allow_synthetic=true verifies completely.
+        CHECK(!df2::read_trace_verified(teacher_path, tb, /*allow_synthetic=*/false, &err));
+        CHECK(df2::read_trace_verified(teacher_path, tb, /*allow_synthetic=*/true, &err));
+        CHECK((tb.flags & df2::kFlagTeacherEnabled) && !(tb.flags & df2::kFlagFeatureOnly));
+        CHECK(tb.is_teacher_enabled() && tb.teacher_ids.size() == 14u * 64u);
+        // Greedy alignment: teacher top-1 at row r equals tokens[r + 1] for r in [p-1, n-2].
+        for (uint32_t r = tb.prompt - 1u; r + 1u < tb.tokens.size(); ++r)
+            CHECK(tb.teacher_ids[size_t(r) * 64u] == tb.tokens[r + 1u]);
+
+        // Symlink, tamper, conflicting flags, DF2TRC1, zeroed real tap, NaN BF16, noncausal pick checks.
+        CHECK(symlink(teacher_path.c_str(), link_path.c_str()) == 0);
+        df2::TraceBuffer loaded;
+        CHECK(!df2::read_trace_verified(link_path, loaded, true, &err));
+
+        std::vector<uint8_t> wire;
+        CHECK(df2::serialize_trace(tb, wire, true, &err));
+        wire.back() ^= 0x01u;
+        CHECK(!df2::parse_trace_bytes(wire.data(), wire.size(), loaded, true, &err));
+
+        std::vector<uint8_t> v1(256, 0);
+        std::memcpy(v1.data(), df2::kMagicV1, 8);
+        CHECK(!df2::parse_trace_bytes(v1.data(), v1.size(), loaded, true, &err));
+        CHECK(err.find("DF2TRC1") != std::string::npos);
+
+        df2::TraceBuffer conflict = tb;
+        conflict.flags |= df2::kFlagFeatureOnly;
+        CHECK(!df2::validate_trace(conflict, true, &err));
+
+        // Non-synthetic teacher-enabled trace passes strict real mode; zeroed tap/NaN/noncausal fail.
+        sc.session_flags = 0; // non-synthetic flags for strict real-mode validation test
+        sc.out_path = real_teacher_path;
+        CHECK(df2::simulate_offline_capture(sc, res, &err));
+        df2::TraceBuffer real_tb;
+        CHECK(df2::read_trace_verified(real_teacher_path, real_tb, /*allow_synthetic=*/false, &err));
+        df2::TraceBuffer zero_tap = real_tb;
+        const size_t tap_plane = zero_tap.taps.size() / df2::kTaps;
+        std::fill_n(zero_tap.taps.data() + tap_plane, tap_plane, uint16_t(0));
+        CHECK(!df2::validate_trace(zero_tap, false, &err));
+        df2::TraceBuffer nan_tb = real_tb;
+        nan_tb.global_kv[0] = 0x7FC0u;
+        CHECK(!df2::validate_trace(nan_tb, false, &err));
+        df2::TraceBuffer bad_pick = real_tb;
+        bad_pick.picks[0] = int32_t(real_tb.prompt);
+        CHECK(!df2::validate_trace(bad_pick, false, &err));
+
+        // Optional cross-language C++ <-> Python DF2TRC2 verification hook.
+        if (const char *xdir = std::getenv("HALOMESH_TEST_DF2TRC2_XCHECK_DIR"); xdir && *xdir) {
+            std::string cpp_t = std::string(xdir) + "/cpp_written.teacher.df2trc2";
+            CHECK(df2::write_trace_atomic(cpp_t, real_tb, /*allow_synthetic=*/false, &err));
+            std::string py_in = std::string(xdir) + "/py_written.teacher.df2trc2";
+            struct stat pst{};
+            if (stat(py_in.c_str(), &pst) == 0) {
+                df2::TraceBuffer py_tb;
+                CHECK(df2::read_trace_verified(py_in, py_tb, /*allow_synthetic=*/true, &err));
+                CHECK(py_tb.is_teacher_enabled() && py_tb.teacher_k == 32);
+            }
+        }
+    }
+
+    unlink(link_path.c_str());
+    unlink(feat_path.c_str());
+    unlink(teacher_path.c_str());
+    unlink(real_teacher_path.c_str());
+    rmdir(dir);
+#endif
+}
+
 int run_fabric_parity();
 
 int main(int argc, char **argv) {
@@ -5375,6 +5705,7 @@ int main(int argc, char **argv) {
     test_head_chunks();
     test_workspace_layout();
     test_workspace_bounds();
+    test_df2_capture();
     std::printf("runtime_tests: all checks passed\n");
     return 0;
 }

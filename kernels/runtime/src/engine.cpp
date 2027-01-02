@@ -130,6 +130,14 @@ void workspace_free(Engine &e) {
     e.ws_bytes = 0;
     e.dfly_global_kv = nullptr;
     e.prefix_storage = nullptr;
+#if HM_ENABLE_DF2_CAPTURE
+    e.df2_tap_staged = nullptr;
+    e.df2_kv_staged = nullptr;
+    e.df2_win_staged = nullptr;
+    e.df2_picks_staged = nullptr;
+    e.df2_step = {};
+    e.df2_session.reset();
+#endif
     e.pending_prefix.clear();
     e.baselines = {};
     for (auto &cp : e.prefixes) cp = {};
@@ -408,6 +416,10 @@ void seq_reset(Engine &e, SeqState &s) {
         if (pg != UINT32_MAX) release_page(e, pg);
     if (s.slot >= 0 && s.slot < int(e.slot_seq.size()) && e.slot_seq[s.slot] == &s)
         e.slot_seq[s.slot] = nullptr;
+#if HM_ENABLE_DF2_CAPTURE
+    if (e.df2_session && e.df2_session->active && e.df2_session->bound_seq_id == s.seq_id)
+        e.df2_session->reset_all();
+#endif
     auto it = e.seqs.find(s.seq_id);
     if (it != e.seqs.end() && it->second == &s) e.seqs.erase(it);
     delete &s;
@@ -566,6 +578,18 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_DFLY_KV_PAGES", e.dfly_kv_page_cap, 0, HM_KV_PAGE_SLOTS) ||
         !number("HALOMESH_DFLY_SHORTLIST_K", e.shortlist, 0, kVocab) ||
         !number("HALOMESH_DFLY_FULL_HEAD", full, 0, 1)) return false;
+#if HM_ENABLE_DF2_CAPTURE
+    if (!number("HALOMESH_DF2TRC2_CAPTURE_ROWS", e.df2_capture_rows, 0, kMaxRows) ||
+        !number("HALOMESH_DF2TRC2_TEACHER_K", e.df2_teacher_k, 0, df2::kMaxTeacherK))
+        return false;
+    if (e.df2_teacher_k > 0 &&
+        (e.df2_capture_rows == 0 || e.df2_teacher_k < df2::kMinRealTeacherK))
+        return false;
+#else
+    if (std::getenv("HALOMESH_DF2TRC2_CAPTURE_ROWS") ||
+        std::getenv("HALOMESH_DF2TRC2_TEACHER_K"))
+        return false;
+#endif
     if (const char *value = std::getenv("HALOMESH_PREFIX_PRELOAD_MAX_BYTES")) {
         auto *end = value+std::strlen(value);
         auto r = std::from_chars(value,end,e.preload_bytes);
@@ -711,6 +735,12 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
                              kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
                              uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync)})
             signature = (signature ^ opt) * 16777619u;
+#if HM_ENABLE_DF2_CAPTURE
+        if (e.df2_capture_active()) {
+            for (uint32_t opt : {uint32_t(0x44463243u), e.df2_capture_rows, e.df2_teacher_k})
+                signature = (signature ^ opt) * 16777619u;
+        }
+#endif
         uint32_t hdr[5] = {kCmdReady, cfg.qps_per_peer, signature};
         for (unsigned li = 0; li < 2; ++li)
             for (auto col : e.w.engram_cols[li]) hdr[3+li] |= 1u<<col;
@@ -1679,4 +1709,81 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_run_worker_loop(hm_engine
     } catch (...) {
         return HM_ENGINE_E_CAPACITY;
     }
+}
+
+extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_df2_begin_session(
+    hm_engine_t *eng, const hm_df2_session_cfg_t *cfg) {
+#if HM_ENABLE_DF2_CAPTURE
+    try {
+        if (!eng || !cfg || eng->cfg.rank != 0) return HM_ENGINE_E_INVALID;
+        std::lock_guard<std::mutex> lock(eng->step_mu);
+        if (!eng->df2_capture_active()) return HM_ENGINE_E_INVALID;
+        if (!eng->fabric_ready || eng->fabric_fatal) return HM_ENGINE_E_RDMA;
+        if (!eng->seqs.empty() || !eng->pending_prefix.empty() || !eng->pending_images.empty())
+            return HM_ENGINE_E_PROTOCOL;
+        if (!eng->df2_session) eng->df2_session = std::make_unique<df2::CaptureSession>();
+        std::string err;
+        if (!eng->df2_session->begin(*cfg, eng->df2_teacher_k, &err)) {
+            std::fprintf(stderr, "halomesh_runtime: hm_engine_df2_begin_session rejected: %s\n",
+                         err.c_str());
+            return HM_ENGINE_E_INVALID;
+        }
+        return HM_ENGINE_OK;
+    } catch (...) {
+        return HM_ENGINE_E_CAPACITY;
+    }
+#else
+    (void)eng;
+    (void)cfg;
+    return HM_ENGINE_E_INVALID;
+#endif
+}
+
+extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_df2_flush_session(
+    hm_engine_t *eng, const hm_df2_flush_req_t *req, hm_df2_flush_out_t *out) {
+#if HM_ENABLE_DF2_CAPTURE
+    try {
+        if (!eng || !req || eng->cfg.rank != 0) return HM_ENGINE_E_INVALID;
+        std::lock_guard<std::mutex> lock(eng->step_mu);
+        if (!eng->df2_capture_active() || !eng->df2_session) return HM_ENGINE_E_INVALID;
+        std::string err;
+        if (!eng->df2_session->flush(*req, out, &err)) {
+            std::fprintf(stderr, "halomesh_runtime: hm_engine_df2_flush_session rejected: %s\n",
+                         err.c_str());
+            return HM_ENGINE_E_PROTOCOL;
+        }
+        return HM_ENGINE_OK;
+    } catch (...) {
+        return HM_ENGINE_E_CAPACITY;
+    }
+#else
+    (void)eng;
+    (void)req;
+    (void)out;
+    return HM_ENGINE_E_INVALID;
+#endif
+}
+
+extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_df2_abort_session(
+    hm_engine_t *eng, uint32_t seq_id) {
+#if HM_ENABLE_DF2_CAPTURE
+    try {
+        if (!eng || eng->cfg.rank != 0) return HM_ENGINE_E_INVALID;
+        std::lock_guard<std::mutex> lock(eng->step_mu);
+        if (!eng->df2_capture_active() || !eng->df2_session) return HM_ENGINE_E_INVALID;
+        std::string err;
+        if (!eng->df2_session->abort(seq_id, &err)) {
+            std::fprintf(stderr, "halomesh_runtime: hm_engine_df2_abort_session rejected: %s\n",
+                         err.c_str());
+            return HM_ENGINE_E_INVALID;
+        }
+        return HM_ENGINE_OK;
+    } catch (...) {
+        return HM_ENGINE_E_CAPACITY;
+    }
+#else
+    (void)eng;
+    (void)seq_id;
+    return HM_ENGINE_E_INVALID;
+#endif
 }

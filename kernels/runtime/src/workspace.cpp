@@ -121,6 +121,13 @@ WorkspaceBytes workspace_layout(Engine &e) {
     const size_t global = dfly ? std::min<size_t>(e.dfly_kv_page_cap,pages) : 0;
     region(&Engine::dfly_global_kv,global*kWindow*kKVDim*2);
     region(&Engine::prefix_storage,kPrefixSlots*prefix_bytes(dfly));
+#if HM_ENABLE_DF2_CAPTURE
+    const size_t df2_rows = e.df2_capture_rows;
+    region(&Engine::df2_tap_staged,df2_rows ? size_t(df2::kTaps)*df2_rows*kHidden*2 : 0);
+    region(&Engine::df2_kv_staged,df2_rows ? df2_rows*kKVDim*2 : 0);
+    region(&Engine::df2_win_staged,df2_rows ? size_t(df2::kStages)*df2_rows*kKVDim*2 : 0);
+    region(&Engine::df2_picks_staged,df2_rows ? size_t(df2::kStages)*df2_rows*kIndexTopK*4 : 0);
+#endif
     size.pages = (pages+unsigned(e.hip_graphs))*HM_KV_PAGE_BYTES;
     auto descriptors = [&](const auto &layers) {
         for (const auto &l : layers)

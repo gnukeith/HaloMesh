@@ -1,10 +1,17 @@
 #ifndef HM_RUNTIME_INTERNAL_HPP
 #define HM_RUNTIME_INTERNAL_HPP
 
+#ifndef HM_ENABLE_DF2_CAPTURE
+#define HM_ENABLE_DF2_CAPTURE 0
+#endif
+
 #include "halomesh_runtime.h"
 #include "halomesh_kernels.h"
 #include "halomesh_hmidx.h"
 #include "halomesh_transport.h"
+#if HM_ENABLE_DF2_CAPTURE
+#include "df2_capture.hpp"
+#endif
 #include "pipeline.hpp"
 #include "../../hip/packed.hpp"
 
@@ -1024,6 +1031,19 @@ struct Engine {
     int32_t *dfly_topk_save = nullptr, *dfly_picks = nullptr;
     uint16_t *dfly_hidden = nullptr;
     uint16_t *dfly_window = nullptr, *dfly_staged = nullptr;
+#if HM_ENABLE_DF2_CAPTURE
+    uint32_t df2_capture_rows = 0;
+    uint32_t df2_teacher_k = 0;
+    uint16_t *df2_tap_staged = nullptr;   /* [4][df2_capture_rows][kHidden] bf16 (layers 8,14,20,39) */
+    uint16_t *df2_kv_staged = nullptr;    /* [df2_capture_rows][kKVDim] bf16 (layer 20 post-RoPE) */
+    uint16_t *df2_win_staged = nullptr;   /* [4][df2_capture_rows][kKVDim] bf16 (layers 24,28,32,36) */
+    int32_t *df2_picks_staged = nullptr;  /* [4][df2_capture_rows][kIndexTopK] int32 */
+    df2::StepMasks df2_step{};
+    std::unique_ptr<df2::CaptureSession> df2_session;
+    bool df2_capture_active() const { return df2_capture_rows != 0; }
+#else
+    static constexpr bool df2_capture_active() { return false; }
+#endif
     PrefixDigest manifest{}, index_digest{}, draft_digest{};
     VisionCache vision_cache;
     uint32_t vision_wmma = 0, vision_slice = 0;
@@ -1230,8 +1250,9 @@ hm_engine_status_t apply_engram(Engine &e, int layer_idx, const TensorRef &wkv,
                                 EngramPrefetch::Job &prefetch, uint32_t base);
 
 inline bool split_prefill(const Engine &e, unsigned rows) {
-    return e.pingpong && rows >= 2*kWindow && rows >= e.pingpong_min && e.plan.slots.size() == 1 &&
-           e.plan.slots[0].kind == 1 && !e.plan.n_image_rows && !e.plan.spec_verify &&
+    return e.pingpong && !e.df2_capture_active() && rows >= 2*kWindow && rows >= e.pingpong_min &&
+           e.plan.slots.size() == 1 && e.plan.slots[0].kind == 1 && !e.plan.n_image_rows &&
+           !e.plan.spec_verify &&
            std::all_of(e.plan.rows.begin(), e.plan.rows.end(), [](auto &r) { return r.kind == 0; });
 }
 

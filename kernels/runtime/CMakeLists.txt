@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.22)
 project(halomesh_runtime LANGUAGES C CXX)
 
 set(TARGET_GPU_ARCH "gfx1151" CACHE STRING "RDNA 3/3.5 wave32 target")
+option(HALOMESH_ENABLE_DF2_CAPTURE
+    "Enable opt-in offline DF2TRC2 feature/teacher capture and halomesh_df2_capture executable" OFF)
+if(HALOMESH_ENABLE_DF2_CAPTURE)
+    set(HM_ENABLE_DF2_CAPTURE_VAL 1)
+else()
+    set(HM_ENABLE_DF2_CAPTURE_VAL 0)
+endif()
 if(NOT TARGET_GPU_ARCH MATCHES "^gfx11[0-9a-f][0-9a-f]$")
     message(FATAL_ERROR "The 16-element BF16 WMMA fragments require a gfx11 target")
 endif()
@@ -69,12 +76,16 @@ add_custom_target(runtime_ops DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o
 
 set(SOURCES src/math.cpp src/tokenizer.cpp src/loader.cpp src/vision.cpp
             src/collectives.cpp src/cp_graph.cpp src/workspace.cpp src/schedule.cpp src/forward.cpp src/spec.cpp src/prefix.cpp src/snapshot.cpp src/engine.cpp)
+if(HALOMESH_ENABLE_DF2_CAPTURE)
+    list(APPEND SOURCES src/df2_capture.cpp)
+endif()
 set_source_files_properties(src/tokenizer.cpp PROPERTIES COMPILE_DEPENDS
     "${CMAKE_CURRENT_BINARY_DIR}/unicode_tables.inc")
 
 add_library(halomesh_runtime SHARED ${SOURCES} "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o")
 add_dependencies(halomesh_runtime unicode_tables runtime_ops)
-target_compile_definitions(halomesh_runtime PRIVATE __HIP_PLATFORM_AMD__)
+target_compile_definitions(halomesh_runtime PRIVATE __HIP_PLATFORM_AMD__
+    HM_ENABLE_DF2_CAPTURE=${HM_ENABLE_DF2_CAPTURE_VAL})
 target_include_directories(halomesh_runtime PUBLIC "${ROOT}/include" PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}")
 target_compile_options(halomesh_runtime PRIVATE -Wall -Wextra -Werror
@@ -94,6 +105,18 @@ target_compile_options(halomesh_worker PRIVATE -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off)
 target_link_libraries(halomesh_worker PRIVATE halomesh_runtime)
 
+if(HALOMESH_ENABLE_DF2_CAPTURE)
+    add_executable(halomesh_df2_capture src/df2_capture_main.cpp src/df2_capture.cpp src/math.cpp)
+    target_compile_definitions(halomesh_df2_capture PRIVATE __HIP_PLATFORM_AMD__ HM_ENABLE_DF2_CAPTURE=0)
+    target_include_directories(halomesh_df2_capture PRIVATE "${ROOT}/include" "${ROOT}/src"
+        "${KERNEL_INC}" "${TRANSPORT_INC}")
+    target_compile_options(halomesh_df2_capture PRIVATE -Wall -Wextra -Werror
+        -fno-fast-math -ffp-contract=off)
+    target_compile_features(halomesh_df2_capture PRIVATE cxx_std_20)
+    target_link_libraries(halomesh_df2_capture PRIVATE halomesh_runtime halomesh_transport_pic
+        OpenSSL::Crypto Threads::Threads)
+endif()
+
 add_executable(test_runtime tests/test_runtime.cpp tests/fabric_parity.cpp ${SOURCES}
     "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o")
 add_dependencies(test_runtime unicode_tables runtime_ops)
@@ -102,6 +125,7 @@ target_include_directories(test_runtime PRIVATE "${ROOT}/include" "${ROOT}/src"
 target_compile_options(test_runtime PRIVATE -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off)
 target_compile_definitions(test_runtime PRIVATE __HIP_PLATFORM_AMD__
+    HM_ENABLE_DF2_CAPTURE=${HM_ENABLE_DF2_CAPTURE_VAL}
     HM_TEST_TARGET_ARCH="${TARGET_GPU_ARCH}"
     HM_TEST_BUILD_DIR="${CMAKE_CURRENT_BINARY_DIR}"
     HM_TEST_TOKEN_MAP_PATH="${ROOT}/../transport/data/engram_token_map.bin")
