@@ -1678,6 +1678,134 @@ fn ffi_concurrent_requests_share_one_step_batch() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(feature = "nemo-nano")]
+#[test]
+fn nano_ready_prompts_pack_only_whole_chunks_and_keep_sinks_separate() {
+    for (lengths, first_slots) in [([502, 512, 97, 64], 3), ([4096, 4096, 513, 64], 2)] {
+        let engine = BatchMockEngine::new(3);
+        engine.block_cancels();
+        let (dir, auths, scheduler, budget) =
+            nemo_scheduler_with_pool(nemo_backend(&engine, batch_ext()), &[7, 8, 9, 10], 512, 5);
+        let submit = |i: usize, len| {
+            let user = 7 + i as u32;
+            submit_async_request(&scheduler, &auths[i], user, vec![user; len], 3, None, None)
+        };
+        // Queue four prompts during teardown so all are ready at the next admission.
+        let (_, first) = submit(0, 1);
+        engine.wait_for_cancel_step();
+        let jobs = lengths
+            .into_iter()
+            .enumerate()
+            .map(|(i, len)| submit(i, len))
+            .collect::<Vec<_>>();
+        engine.release_cancel_step();
+        let wait = Duration::from_secs(5);
+        first.recv_timeout(wait).unwrap().unwrap();
+        for (i, (sink, rx)) in jobs.into_iter().enumerate() {
+            assert_eq!(rx.recv_timeout(wait).unwrap().unwrap().output_tokens, 3);
+            let base = (i as u32 + 2) * 1000;
+            assert_eq!(*sink.token_ids.lock().unwrap(), [base, base + 1, base + 2]);
+        }
+        let records = engine.records();
+        let batch = records
+            .iter()
+            .find(|b| b.slots.iter().any(|s| s.seq_id == 2))
+            .unwrap();
+        assert_eq!(batch.n_slots, first_slots);
+        let mut offset = 0usize;
+        for (i, slot) in batch.slots.iter().enumerate() {
+            assert_eq!(usize::from(slot.token_offset), offset);
+            offset += lengths[i];
+        }
+        assert_eq!(batch.token_ring_count as usize, offset);
+        for record in &records {
+            assert!(record.n_slots <= 3);
+            for slot in record
+                .slots
+                .iter()
+                .filter(|s| s.kind == HM_STEP_KIND_PREFILL && s.seq_id >= 2)
+            {
+                let i = slot.seq_id as usize - 2;
+                let offset = usize::from(slot.token_offset);
+                assert_eq!(usize::from(slot.token_count), lengths[i]);
+                assert_eq!(
+                    slot.flags,
+                    HM_STEP_FLAG_FIRST_PREFILL | HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT
+                );
+                assert_eq!(
+                    &record.ring_tokens[offset..offset + lengths[i]],
+                    vec![7 + i as u32; lengths[i]]
+                );
+            }
+        }
+        assert!(
+            records.iter().any(|b| b.n_slots == first_slots
+                && b.slots.iter().all(|s| s.kind == HM_STEP_KIND_DECODE))
+        );
+        assert_eq!(scheduler.running(), 0);
+        assert_eq!(budget.lock().unwrap().kv_used(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(feature = "nemo-nano")]
+#[test]
+fn nano_arrivals_keep_solo_chunks_and_long_prompts_wait_for_decodes() {
+    let engine = BatchMockEngine::new(4);
+    let ctx = &engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: the mock engine outlives the scheduler.
+    let backend = Arc::new(
+        unsafe { FfiBackend::new(ctx, batch_mock_step) }
+            .with_extensions(batch_ext())
+            .with_model_arch(ModelArch::NemoChonk)
+            .with_mixed_batch(true)
+            .with_max_batch_seqs(3)
+            .with_solo_prefill_chunk(8192),
+    );
+    let (dir, auths, scheduler, _) = nemo_scheduler_with_pool(backend, &[7], 256, 3);
+    let submit =
+        |len| submit_async_request(&scheduler, &auths[0], 7, vec![42; len], 4, None, None).1;
+    let hold_first_token = engine.emitted.lock().unwrap();
+    let first = submit(10);
+    engine.wait_for_steps(1);
+    let short = submit(512);
+    let long = submit(5000);
+    drop(hold_first_token);
+    for rx in [first, short, long] {
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+                .output_tokens,
+            4
+        );
+    }
+    let records = engine.records();
+    let mixed = &records[1];
+    assert_eq!(mixed.n_slots, 2);
+    assert_eq!(mixed.slots[0].token_count, 512);
+    assert_eq!(mixed.slots[1].kind, HM_STEP_KIND_DECODE);
+    assert_eq!(mixed.slots[1].token_offset, 512);
+    assert_eq!(mixed.ring_tokens[512], 1000);
+    let mut chunks = Vec::new();
+    for record in &records {
+        for slot in &record.slots {
+            if slot.seq_id == 3 && slot.kind == HM_STEP_KIND_PREFILL {
+                assert!(record.slots.iter().all(|s| s.kind != HM_STEP_KIND_DECODE));
+                chunks.push((slot.pos, slot.token_count, slot.flags));
+            }
+        }
+    }
+    assert_eq!(
+        chunks,
+        [
+            (0, 4096, HM_STEP_FLAG_FIRST_PREFILL),
+            (4096, 904, HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT)
+        ]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn ffi_long_prefill_interleaves_with_active_decode() {
     let engine = BatchMockEngine::new(10).with_first_step_delay(Duration::from_millis(50));
