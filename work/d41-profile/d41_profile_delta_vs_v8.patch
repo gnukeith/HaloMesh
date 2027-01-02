@@ -1,0 +1,1767 @@
+diff --git a/kernels/runtime/src/collectives.cpp b/kernels/runtime/src/collectives.cpp
+index f04847d..98c99e4 100644
+--- a/kernels/runtime/src/collectives.cpp
++++ b/kernels/runtime/src/collectives.cpp
+@@ -402,6 +402,7 @@ void stop_prefill_worker(Engine &e) {
+ }
+ 
+ hm_engine_status_t OutputReduction::begin(Engine &e, uint32_t count, bool fp32, bool overlap) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (e.pipe) return HM_ENGINE_OK;
+     if (e.cp_capture()) {
+         if (overlap || count > kChunkElems) return HM_ENGINE_E_PROTOCOL;
+@@ -431,6 +432,7 @@ hm_engine_status_t OutputReduction::reserve(Engine &e, uint32_t count, bool fp32
+ 
+ hm_engine_status_t OutputReduction::finish(Engine &e, const void *input, uint16_t *output,
+                                             const uint16_t **direct) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (e.cp_capture()) {
+         if (!direct) return HM_ENGINE_E_PROTOCOL;
+         *direct = output;
+@@ -470,6 +472,7 @@ hm_engine_status_t OutputReduction::finish(Engine &e, const void *input, uint16_
+ 
+ template<class Input, class Output>
+ static hm_engine_status_t reduce(Engine &e, const Input *src, Output *dst, uint32_t count) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     hipStream_t stream = static_cast<hipStream_t>(e.stream);
+     for (uint32_t off = 0; off < count; off += kChunkElems) {
+         uint32_t n = std::min(kChunkElems, count - off);
+@@ -502,6 +505,7 @@ hm_engine_status_t allreduce_f32(Engine &e, float *dev, uint32_t count) {
+     return reduce(e, dev, dev, count);
+ }
+ hm_engine_status_t F32HostReduction::begin(Engine &e, uint32_t n) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     slot = {};
+     count = n;
+     pad = (n + 31u) & ~31u;
+@@ -511,6 +515,7 @@ hm_engine_status_t F32HostReduction::begin(Engine &e, uint32_t n) {
+     return acquire(e, pad * 4u, mode, slot);
+ }
+ hm_engine_status_t F32HostReduction::finish(Engine &e, float *fallback, float *host_out) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (!count) return HM_ENGINE_OK;
+     if (!slot.tx) {
+         auto st = allreduce_f32(e, fallback, count);
+@@ -541,6 +546,7 @@ hm_engine_status_t allreduce_bf16_inplace(Engine &e, uint16_t *dev, uint32_t cou
+ template<class T>
+ static hm_engine_status_t gather_columns(Engine &e, const T *local, unsigned rows,
+         unsigned cols, unsigned offset, unsigned total, T *full, ShardSplit split) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     RawGather g{};
+     auto r = e.cfg.rank;
+     if (!e.gather_buf || !local || !full || !g.layout(split,r,rows,cols,offset,total,sizeof(T)))
+@@ -633,6 +639,7 @@ hm_engine_status_t allgather_index_chunk(Engine &lane,
+                                          const size_t offsets[HM_RDMA_WORLD_SIZE],
+                                          const size_t bytes[HM_RDMA_WORLD_SIZE],
+                                          uint8_t *wire_buf) {
++    step_profile::StageScope prof(step_prof(lane), step_profile::Stage::Collectives, lane.stream);
+     auto &root = lane.owner ? *lane.owner : lane;
+     if (!wire_buf || !root.fabric.connected || !root.fabric.rdma ||
+         root.cfg.rank >= HM_RDMA_WORLD_SIZE)
+@@ -673,6 +680,7 @@ hm_engine_status_t allgather_index_chunk(Engine &lane,
+ }
+ 
+ hm_engine_status_t gather_engram_wkv_chunk(Engine &e, size_t len) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (e.pipe || !e.fabric.connected || !e.fabric.rdma || !e.gather_buf ||
+         e.cfg.rank >= HM_RDMA_WORLD_SIZE || !len || len > kGatherBytes / HM_RDMA_WORLD_SIZE)
+         return HM_ENGINE_E_PROTOCOL;
+@@ -687,6 +695,7 @@ hm_engine_status_t gather_engram_wkv_chunk(Engine &e, size_t len) {
+ 
+ hm_engine_status_t allgather_engram_embed(Engine &e, const uint16_t *local_dev, uint32_t rows,
+                                           uint16_t *full_dev) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     engram_ag::EmbedGatherPlan plan{};
+     if (!e.gather_buf || !local_dev || !full_dev || e.cfg.rank >= HM_RDMA_WORLD_SIZE ||
+         !engram_ag::build_embed_gather_plan(rows, kEngramChunkRows, kGatherBytes, plan))
+@@ -719,6 +728,7 @@ hm_engine_status_t allgather_engram_embed(Engine &e, const uint16_t *local_dev,
+ 
+ hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_t per_rank_bytes,
+                                          void *dst_3x) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (!e.fabric.connected || !e.fabric.rdma || !local_src || !dst_3x || !per_rank_bytes ||
+         per_rank_bytes * 3u > HM_RDMA_MAX_PAYLOAD_BYTES)
+         return HM_ENGINE_E_PROTOCOL;
+@@ -769,6 +779,7 @@ hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count)
+ 
+ hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
+                                       uint32_t col_off, float *host_full) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     RawGather g{};
+     if (!e.fabric.connected || !e.fabric.rdma || !local_dev || !host_full ||
+         !g.layout(ShardSplit::Block32,e.cfg.rank,1,n_local,col_off,kVocab,sizeof(float)))
+@@ -784,6 +795,7 @@ hm_engine_status_t gather_full_logits_batch_owned(Engine &e, const float *local_
+                                                   uint32_t n_rows, uint32_t n_local,
+                                                   uint32_t col_off, uint32_t owner_rank,
+                                                   uint32_t world, float *host_full) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (!e.fabric.connected || !e.fabric.rdma || !local_dev || !host_full || !n_rows ||
+         n_rows > kMaxBatchLogitsRows || size_t(n_rows)*n_local > size_t(n_rows)*kVocab ||
+         !world || owner_rank >= world)
+@@ -823,6 +835,7 @@ hm_engine_status_t gather_full_logits_batch(Engine &e, const float *local_dev, u
+ }
+ 
+ hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uint64_t timeout_ns) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (!e.fabric.rdma || !e.fabric.connected) return HM_ENGINE_E_RDMA;
+     hm_transport_status_t st = hm_rdma_engine_exchange_inline(e.fabric.rdma, &ex, timeout_ns);
+     if (__builtin_expect(st != HM_TRANSPORT_OK, 0))
+@@ -832,6 +845,7 @@ hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uin
+ 
+ hm_engine_status_t exchange_idle_worker(Engine &e, hm_rdma_inline_exchange_t &ex,
+                                         uint64_t timeout_ns, uint32_t step_cmd) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (!e.fabric.rdma || !e.fabric.connected) return HM_ENGINE_E_RDMA;
+     hm_transport_status_t st = hm_rdma_exchange_idle_worker(e.fabric.rdma, &ex, timeout_ns, step_cmd);
+     if (__builtin_expect(st != HM_TRANSPORT_OK, 0))
+@@ -1139,6 +1153,7 @@ void clear_device_error(Engine &e) {
+ }
+ 
+ hm_engine_status_t check_device_error(Engine &e) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     if (!e.device_error) return HM_ENGINE_OK;
+     uint32_t err = 0;
+     if (e.device_error_mapped && e.device_error_host) {
+diff --git a/kernels/runtime/src/dspine2.cpp b/kernels/runtime/src/dspine2.cpp
+index f7bdae6..92e4860 100644
+--- a/kernels/runtime/src/dspine2.cpp
++++ b/kernels/runtime/src/dspine2.cpp
+@@ -34,6 +34,7 @@ hm_engine_status_t dspine2_allgather_topk(Engine &e, const uint32_t *dev_ids,
+                                           const float *dev_vals, uint32_t rows, uint32_t k,
+                                           uint32_t *merged_ids, float *merged_vals,
+                                           bool ordered = true, bool already_synced = false) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Collectives, e.stream);
+     const size_t n = size_t(rows) * k;
+     const size_t per_rank_bytes = n * (sizeof(uint32_t) + sizeof(float));
+     if (n > kDspine2MaxP1 || !e.dspine2_pkt_local_pin || !merged_ids || !merged_vals)
+diff --git a/kernels/runtime/src/engine.cpp b/kernels/runtime/src/engine.cpp
+index 53a54e5..08e86f7 100644
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -140,6 +140,8 @@ void report_cleanup(int status) {
+                      hipGetErrorString(static_cast<hipError_t>(status)));
+ }
+ 
++static void emit_step_profile_lines(Engine &e, uint64_t step);
++
+ static void wipe_images_vec(std::vector<ImageStore> &images) {
+     for (auto &img : images) {
+         scrub_host_vec(img.bytes, false);
+@@ -536,6 +538,11 @@ bool workspace_free(Engine &e) {
+         e.signals = nullptr;
+     }
+     if (e.gather_buf) { report_cleanup(hipHostFree(e.gather_buf)); e.gather_buf = nullptr; }
++    if (e.prof) {
++        emit_step_profile_lines(e, e.step_counter);
++        e.prof->shutdown();
++        e.prof.reset();
++    }
+     e.cp.reset();
+     for (auto &graph : e.graphs) graph.reset();
+     e.graphs.clear();
+@@ -728,6 +735,41 @@ static hm_engine_status_t init_lanes(Engine &e) {
+     });
+ }
+ 
++static bool step_prof_event_create(void *, void **out) noexcept {
++    hipEvent_t event = nullptr;
++    if (hipEventCreate(&event) != hipSuccess || !event) return false;
++    *out = event;
++    return true;
++}
++static void step_prof_event_destroy(void *, void *event) noexcept {
++    if (event) report_cleanup(hipEventDestroy(static_cast<hipEvent_t>(event)));
++}
++static bool step_prof_event_record(void *, void *event, void *stream) noexcept {
++    return event && stream &&
++           hipEventRecord(static_cast<hipEvent_t>(event), static_cast<hipStream_t>(stream)) ==
++               hipSuccess;
++}
++static bool step_prof_event_sync(void *, void *event) noexcept {
++    return event && hipEventSynchronize(static_cast<hipEvent_t>(event)) == hipSuccess;
++}
++static bool step_prof_event_elapsed(void *, void *start, void *end, float *out_ms) noexcept {
++    if (!start || !end || !out_ms) return false;
++    return hipEventElapsedTime(out_ms, static_cast<hipEvent_t>(start),
++                               static_cast<hipEvent_t>(end)) == hipSuccess;
++}
++static uint64_t step_prof_clock_ns(void *) noexcept {
++    using namespace std::chrono;
++    return uint64_t(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
++}
++static void emit_step_profile_lines(Engine &e, uint64_t step) {
++    if (!e.prof) return;
++    e.prof->emit_summary_to([](const char *line) { std::fputs(line, stderr); }, step, true);
++}
++static void maybe_emit_step_profile(Engine &e) {
++    if (!e.prof || !e.prof->enabled() || !step_profile::should_emit(e.step_counter)) return;
++    emit_step_profile_lines(e, e.step_counter);
++}
++
+ hm_engine_status_t workspace_init(Engine &e) {
+     hipStream_t stream = nullptr;
+     if (hipStreamCreateWithFlags(&stream,hipStreamNonBlocking) != hipSuccess) return HM_ENGINE_E_HIP;
+@@ -861,6 +903,23 @@ hm_engine_status_t workspace_init(Engine &e) {
+     if (hipMemsetAsync(e.hc_counters, 0, 256, stream) != hipSuccess) return HM_ENGINE_E_HIP;
+     /* Env validation */
+     ops::set_ctx(e.stream, e.device_error);
++    if (e.step_profile_opt) {
++        const step_profile::EventOps ops{nullptr,
++                                         &step_prof_event_create,
++                                         &step_prof_event_destroy,
++                                         &step_prof_event_record,
++                                         &step_prof_event_sync,
++                                         &step_prof_event_elapsed};
++        try {
++            e.prof = std::make_unique<step_profile::StepProfiler>();
++        } catch (...) {
++            return HM_ENGINE_E_CAPACITY;
++        }
++        if (!e.prof->init(ops, &step_prof_clock_ns, nullptr)) {
++            e.prof.reset();
++            return HM_ENGINE_E_HIP;
++        }
++    }
+     return HM_ENGINE_OK;
+ }
+ 
+@@ -1147,6 +1206,9 @@ bool runtime_options(Engine &e) {
+     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
+     uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0, mr_ffn = 0, dist_idx_opt = 0;
+     uint32_t eng_ag = 0, eng_ag_min = engram_ag::kDefaultMinRows;
++    bool step_profile_on = false;
++    if (!step_profile::parse_env_flag(std::getenv("HALOMESH_STEP_PROFILE"), step_profile_on))
++        return false;
+     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
+         !number("HALOMESH_VISION_WMMA_ATTN",e.vision_wmma,0,1) ||
+         !number("HALOMESH_VISION_SLICE_LAYERS",e.vision_slice,0,32) ||
+@@ -1215,6 +1277,7 @@ bool runtime_options(Engine &e) {
+     e.gpu_spin_sync = spin;
+     e.rdma_zero_copy = zero;
+     e.pingpong = ping;
++    e.step_profile_opt = step_profile_on;
+     if (full) e.shortlist = 0;
+     return true;
+ }
+@@ -2057,6 +2120,7 @@ hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb
+     }
+     e.last_step_id = batch.step_id;
+     ++e.step_counter;
++    maybe_emit_step_profile(e);
+     if (e.decode_telemetry && (e.step_counter % 256u) == 0u) emit_mr_ffn_telemetry(e);
+     return HM_ENGINE_OK;
+ }
+@@ -2428,6 +2492,7 @@ hm_engine_status_t run_worker(Engine &e) {
+         }
+         e.last_step_id = plan.step_id;
+         ++e.step_counter;
++        maybe_emit_step_profile(e);
+         if (e.decode_telemetry && (e.step_counter % 256u) == 0u) emit_mr_ffn_telemetry(e);
+     }
+ }
+diff --git a/kernels/runtime/src/forward.cpp b/kernels/runtime/src/forward.cpp
+index b41e0e9..5639fa8 100644
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -859,6 +859,7 @@ static hm_engine_status_t index_queries_dist(Engine &e, unsigned layer, unsigned
+ static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base, unsigned row,
+         unsigned count, unsigned n, const AttentionBatch *batch, unsigned slot = 0,
+         bool in_graph = false, bool is_prefill = false) {
++    step_profile::StageScope prof(step_prof(e), step_profile::Stage::Index, e.stream);
+     const bool compact = layer > kCandidateLayer, candidates = layer == kCandidateLayer;
+     const unsigned cr = compress_ratio(layer), stride = index_stride(n,cr);
+     if (n <= kIndexTopK) {
+@@ -995,6 +996,7 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+                                       OutputReduction *reserved, ProjectionSlice slice, bool second,
+                                       bool long_attn) {
+     if (!slice.original) slice.original = rows;
++    step_profile::StageScope attn_prof(step_prof(e), step_profile::Stage::AttnMla, e.stream);
+     bool graph = reserved != nullptr;
+     hm_context ctx = ctx_of(e);
+     uint32_t local_heads = L.local_heads;
+@@ -1067,6 +1069,7 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+         }
+     }
+     if (need_idx_q) {
++        step_profile::StageScope idx_prof(step_prof(e), step_profile::Stage::Index, e.stream);
+         st = linear_bf16_to_bf16(e, e.qr_full, L.idx_wq_b, &L.idx_wq_b_scale, rows, e.index_q_bf16, slice.original);
+         if (st != HM_ENGINE_OK) return st;
+         ops::rope_apply_heads(e.index_q_bf16, (e.row_pos_dev + base), rows, kIndexHeads, kIndexDim,
+@@ -1234,6 +1237,7 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+             if (graph) ops::decode_groups(e,cr,gcount);
+             else ops::fill_group_bounds(p0,cr,gcount,e.group_last_dev,e.group_start_dev);
+             if (idx_src) {
++                step_profile::StageScope idx_prof(step_prof(e), step_profile::Stage::Index, e.stream);
+                 /* key from pre-RoPE latent */
+                 const auto prompt = prompt_projection(e,base+r0);
+                 st = linear_bf16_to_bf16(e,e.comp_latent,L.idx_wk,nullptr,gcount,e.comp_key,
+@@ -1500,6 +1504,8 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t rows,
+                                  const uint16_t *x_norm, uint32_t base, const uint16_t **direct,
+                                  OutputReduction *reserved, ProjectionSlice slice) {
++    auto *prof = step_prof(e);
++    step_profile::StageScope route_prof(prof, step_profile::Stage::MoeRoute, e.stream);
+     hm_context ctx = ctx_of(e);
+     uint32_t experts = L.experts_count;
+     uint32_t topk = L.moe_topk;
+@@ -1534,18 +1540,21 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
+             constexpr uint32_t limit = kMoeGroupedMaxRows;
+             for (uint32_t r0 = 0; r0 < rows; r0 += limit) {
+                 uint32_t cnt = std::min(limit, rows - r0);
+-                if (e.plan.n_image_rows == 0) {
+-                    if (hm_moe_route_topk6_fp32(ctx, logits + size_t(r0) * experts, L.gate_bias_all,
+-                                                e.gate_ids, e.gate_routes, e.moe_counts, e.moe_offsets,
+-                                                e.moe_jobs, cnt, experts) != HM_OK)
+-                        return HM_ENGINE_E_HIP;
+-                } else {
+-                    ops::moe_route(logits + size_t(r0) * experts, L.gate_bias_all, L.gate_bias_vl_all,
+-                                   e.row_kind_dev + base + r0, cnt, experts, topk,
+-                                   e.gate_ids, e.gate_routes);
+-                    if (!ops::moe_bucket_jobs(e.gate_ids, e.moe_counts, e.moe_offsets, e.moe_jobs,
+-                                              cnt, topk, experts))
+-                        return HM_ENGINE_E_HIP;
++                {
++                    step_profile::StageScope route_call(prof, step_profile::Stage::MoeRoute, e.stream);
++                    if (e.plan.n_image_rows == 0) {
++                        if (hm_moe_route_topk6_fp32(ctx, logits + size_t(r0) * experts, L.gate_bias_all,
++                                                    e.gate_ids, e.gate_routes, e.moe_counts, e.moe_offsets,
++                                                    e.moe_jobs, cnt, experts) != HM_OK)
++                            return HM_ENGINE_E_HIP;
++                    } else {
++                        ops::moe_route(logits + size_t(r0) * experts, L.gate_bias_all, L.gate_bias_vl_all,
++                                       e.row_kind_dev + base + r0, cnt, experts, topk,
++                                       e.gate_ids, e.gate_routes);
++                        if (!ops::moe_bucket_jobs(e.gate_ids, e.moe_counts, e.moe_offsets, e.moe_jobs,
++                                                  cnt, topk, experts))
++                            return HM_ENGINE_E_HIP;
++                    }
+                 }
+                 hm_moe_grouped gp{};
+                 gp.x = reinterpret_cast<const hm_bf16 *>(x_norm + size_t(r0) * kHidden);
+@@ -1560,9 +1569,13 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
+                 gp.k = kHidden;
+                 gp.hidden = kMoeInter / 3;
+                 gp.experts = experts;
+-                auto rc = L.experts_u2_dev ? hm_moe_grouped_prefill_u2(ctx,{gp,L.experts_u2_dev}) :
+-                                            hm_moe_grouped_prefill(ctx,gp);
+-                if (rc != HM_OK) return HM_ENGINE_E_HIP;
++                {
++                    step_profile::StageScope routed_prof(prof, step_profile::Stage::MoeRouted, e.stream);
++                    auto rc = L.experts_u2_dev ? hm_moe_grouped_prefill_u2(ctx,{gp,L.experts_u2_dev}) :
++                                                hm_moe_grouped_prefill(ctx,gp);
++                    if (rc != HM_OK) return HM_ENGINE_E_HIP;
++                    if (prof) prof->note_moe_shared_fused();
++                }
+             }
+         } else {
+             // The fused schedule takes raw routed weights and the text bias.
+@@ -1571,9 +1584,11 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
+                                      !e.plan.n_image_rows && rows >= 2 && slice.original <= 16;
+             const bool fused_m1 = e.tier1_fusions && !e.plan.n_image_rows &&
+                                   rows == 1 && slice.original == 1;
+-            if (!fused_dedup && !fused_m1)
++            if (!fused_dedup && !fused_m1) {
++                step_profile::StageScope route_call(prof, step_profile::Stage::MoeRoute, e.stream);
+                 ops::moe_route(logits,L.gate_bias_all,L.gate_bias_vl_all,e.row_kind_dev+base,rows,
+                                experts,topk,e.gate_ids,e.gate_routes);
++            }
+             for (uint32_t r0 = 0, cnt; r0 < rows; r0 += cnt) {
+                 auto tile = slice.tile(r0,kDedupChunkRows);
+                 cnt = std::min(tile.original-tile.offset,rows-r0);
+@@ -1582,16 +1597,23 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
+                                     e.gate_ids + size_t(r0)*topk, e.gate_routes + size_t(r0)*topk,
+                                     e.moe_dedup_scratch, e.moe_dedup_bytes, partial + size_t(r0)*kHidden,
+                                     cnt, kHidden, kMoeInter/3, experts, topk};
+-                    auto rc = fused_dedup
+-                        ? (L.experts_u2_dev
+-                               ? hm_topk6_dedup_schedule_u2(ctx, logits, L.gate_bias_all,
+-                                                            e.gate_ids, e.gate_routes,
+-                                                            {md, L.experts_u2_dev}, 0)
+-                               : hm_topk6_dedup_schedule(ctx, logits, L.gate_bias_all, e.gate_ids,
+-                                                         e.gate_routes, md, 0))
+-                        : (L.experts_u2_dev ? hm_moe_decode_dedup_u2(ctx, {md, L.experts_u2_dev})
+-                                            : hm_moe_decode_dedup(ctx, md));
+-                    if (rc != HM_OK) return HM_ENGINE_E_HIP;
++                    {
++                        step_profile::StageScope routed_prof(prof, step_profile::Stage::MoeRouted, e.stream);
++                        auto rc = fused_dedup
++                            ? (L.experts_u2_dev
++                                   ? hm_topk6_dedup_schedule_u2(ctx, logits, L.gate_bias_all,
++                                                                e.gate_ids, e.gate_routes,
++                                                                {md, L.experts_u2_dev}, 0)
++                                   : hm_topk6_dedup_schedule(ctx, logits, L.gate_bias_all, e.gate_ids,
++                                                             e.gate_routes, md, 0))
++                            : (L.experts_u2_dev ? hm_moe_decode_dedup_u2(ctx, {md, L.experts_u2_dev})
++                                                : hm_moe_decode_dedup(ctx, md));
++                        if (rc != HM_OK) return HM_ENGINE_E_HIP;
++                        if (prof) {
++                            if (fused_dedup) prof->note_moe_route_fused();
++                            prof->note_moe_shared_fused();
++                        }
++                    }
+                     continue;
+                 }
+                 hm_moe p{};
+@@ -1606,18 +1628,25 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
+                 p.hidden = kMoeInter / 3;
+                 p.experts = experts;
+                 p.poll_limit = 10000000u;
+-                hm_status_t mst = fused_m1
+-                    ? (L.experts_u2_dev
+-                           ? hm_moe_persistent_fast_route_u2(ctx, logits, L.gate_bias_all,
+-                                                             e.gate_ids, e.gate_routes,
+-                                                             {p, L.experts_u2_dev},
+-                                                             e.moe_coop_blocks, 0)
+-                           : hm_moe_persistent_fast_route(ctx, logits, L.gate_bias_all, e.gate_ids,
+-                                                          e.gate_routes, p, e.moe_coop_blocks, 0))
+-                    : (L.experts_u2_dev
+-                           ? hm_moe_persistent_fast_u2(ctx, {p, L.experts_u2_dev}, e.moe_coop_blocks)
+-                           : hm_moe_persistent_fast(ctx, p, e.moe_coop_blocks));
+-                if (mst != HM_OK) return HM_ENGINE_E_HIP;
++                {
++                    step_profile::StageScope routed_prof(prof, step_profile::Stage::MoeRouted, e.stream);
++                    hm_status_t mst = fused_m1
++                        ? (L.experts_u2_dev
++                               ? hm_moe_persistent_fast_route_u2(ctx, logits, L.gate_bias_all,
++                                                                 e.gate_ids, e.gate_routes,
++                                                                 {p, L.experts_u2_dev},
++                                                                 e.moe_coop_blocks, 0)
++                               : hm_moe_persistent_fast_route(ctx, logits, L.gate_bias_all, e.gate_ids,
++                                                              e.gate_routes, p, e.moe_coop_blocks, 0))
++                        : (L.experts_u2_dev
++                               ? hm_moe_persistent_fast_u2(ctx, {p, L.experts_u2_dev}, e.moe_coop_blocks)
++                               : hm_moe_persistent_fast(ctx, p, e.moe_coop_blocks));
++                    if (mst != HM_OK) return HM_ENGINE_E_HIP;
++                    if (prof) {
++                        if (fused_m1) prof->note_moe_route_fused();
++                        prof->note_moe_shared_fused();
++                    }
++                }
+             }
+         }
+     } else {
+@@ -1778,6 +1807,10 @@ static hm_engine_status_t run_mr_ffn_stage(Engine &e, MrFfnStepState &mr_ffn,
+         if (st != HM_ENGINE_OK) {
+             if (!e.mr_ffn_graphs->record_replay_failure(key, destroy_exec))
+                 e.mr_ffn_graphs->disable_admission();
++        } else if (auto *p = step_prof(e)) {
++            p->note_graph_replay();
++            p->note_moe_route_fused();
++            p->note_moe_shared_fused();
+         }
+         return st;
+     }
+@@ -1785,8 +1818,15 @@ static hm_engine_status_t run_mr_ffn_stage(Engine &e, MrFfnStepState &mr_ffn,
+         if (!res.exec) return HM_ENGINE_E_PROTOCOL;
+         auto &g = *res.exec;
+         g.tx = slot.tx;
+-        hm_engine_status_t st = g.begin(e.stream);
+-        if (st == HM_ENGINE_OK) st = g.end(e.stream, launch(&reduction));
++        hm_engine_status_t st;
++        {
++            step_profile::CaptureSuppressGuard cap(step_prof(e));
++            st = g.begin(e.stream);
++            if (st == HM_ENGINE_OK) st = g.end(e.stream, launch(&reduction));
++            if (st == HM_ENGINE_OK) {
++                if (auto *p = step_prof(e)) p->note_graph_capture();
++            }
++        }
+         if (st != HM_ENGINE_OK) {
+             if (!e.mr_ffn_graphs->abort_capture(key, destroy_exec))
+                 e.mr_ffn_graphs->disable_admission();
+@@ -1798,6 +1838,11 @@ static hm_engine_status_t run_mr_ffn_stage(Engine &e, MrFfnStepState &mr_ffn,
+                 e.mr_ffn_graphs->disable_admission();
+             return st;
+         }
++        if (auto *p = step_prof(e)) {
++            p->note_graph_replay();
++            p->note_moe_route_fused();
++            p->note_moe_shared_fused();
++        }
+         return e.mr_ffn_graphs->publish_capture(key) ? HM_ENGINE_OK : HM_ENGINE_E_PROTOCOL;
+     }
+     case MrFfnLookup::MissCold: {
+@@ -1843,6 +1888,7 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+     auto &L = w.layers[layer];
+     auto ctx = ctx_of(e);
+     if (!ffn && is_engram_layer(layer)) {
++        step_profile::StageScope eng_prof(step_prof(e), step_profile::Stage::Engram, e.stream);
+         auto off = size_t(batch.start)*kHcDim;
+         auto st = apply_engram(e,layer == 1 ? 0 : 1,L.engram_wkv,L.engram_wkv_scale,
+                                L.engram_q,L.engram_k,batch.count,batch.cur+off,batch.next+off,
+@@ -1878,10 +1924,16 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+                                        bf_ptr(ffn ? L.ffn_norm : L.attn_norm),n,x);
+         };
+         if (part.kv_only) {
+-            auto st = normalize();
+-            if (st != HM_ENGINE_OK) return st;
+-            st = do_late_kv_prologue(e,L,layer,base,runs.front(),x,source.original);
+-            if (st != HM_ENGINE_OK) return st;
++            {
++                step_profile::StageScope norm_prof(step_prof(e), step_profile::Stage::Norm, e.stream);
++                auto st = normalize();
++                if (st != HM_ENGINE_OK) return st;
++            }
++            {
++                step_profile::StageScope attn_prof(step_prof(e), step_profile::Stage::AttnMla, e.stream);
++                auto st = do_late_kv_prologue(e,L,layer,base,runs.front(),x,source.original);
++                if (st != HM_ENGINE_OK) return st;
++            }
+             continue;
+         }
+         const uint16_t *result = nullptr;
+@@ -1897,28 +1949,31 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+                                  unsigned(layer - 37) * kHidden, kMtpLayers * kHidden);
+                 }
+             }
+-            auto &fn = ffn ? L.hc_ffn_fn : L.hc_attn_fn;
+-            const bool fuse_hc_sink = e.tier1_fusions && fn.replicated && fn.rows == 24u &&
+-                                      n <= 16u && source.original <= 16u &&
+-                                      !(n == 1u && source.original > 1u);
+             hm_engine_status_t st;
+-            if (fuse_hc_sink) {
+-                st = ops::hc_proj_sinkhorn(cur, f32_ptr(fn), n,
+-                                           f32_ptr(ffn ? L.hc_ffn_scale : L.hc_attn_scale),
+-                                           f32_ptr(ffn ? L.hc_ffn_base : L.hc_attn_base),
+-                                           e.hc_mix, mix, e.hc_partial, e.hc_counters);
+-                if (st != HM_ENGINE_OK) return st;
+-            } else {
+-                st = project_hc(e, cur, fn, n, source.original);
++            {
++                step_profile::StageScope norm_prof(step_prof(e), step_profile::Stage::Norm, e.stream);
++                auto &fn = ffn ? L.hc_ffn_fn : L.hc_attn_fn;
++                const bool fuse_hc_sink = e.tier1_fusions && fn.replicated && fn.rows == 24u &&
++                                          n <= 16u && source.original <= 16u &&
++                                          !(n == 1u && source.original > 1u);
++                if (fuse_hc_sink) {
++                    st = ops::hc_proj_sinkhorn(cur, f32_ptr(fn), n,
++                                               f32_ptr(ffn ? L.hc_ffn_scale : L.hc_attn_scale),
++                                               f32_ptr(ffn ? L.hc_ffn_base : L.hc_attn_base),
++                                               e.hc_mix, mix, e.hc_partial, e.hc_counters);
++                    if (st != HM_ENGINE_OK) return st;
++                } else {
++                    st = project_hc(e, cur, fn, n, source.original);
++                    if (st != HM_ENGINE_OK) return st;
++                    if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix,
++                                             f32_ptr(ffn ? L.hc_ffn_scale : L.hc_attn_scale),
++                                             f32_ptr(ffn ? L.hc_ffn_base : L.hc_attn_base), mix,
++                                             n) != HM_OK)
++                        return HM_ENGINE_E_HIP;
++                }
++                st = normalize();
+                 if (st != HM_ENGINE_OK) return st;
+-                if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix,
+-                                         f32_ptr(ffn ? L.hc_ffn_scale : L.hc_attn_scale),
+-                                         f32_ptr(ffn ? L.hc_ffn_base : L.hc_attn_base), mix,
+-                                         n) != HM_OK)
+-                    return HM_ENGINE_E_HIP;
+             }
+-            st = normalize();
+-            if (st != HM_ENGINE_OK) return st;
+             const bool long_attn = long_graph && !ffn && !is_index_source(layer);
+             return ffn ? do_ffn(e,L,n,x,base,direct,reserved,source)
+                        : do_attention_layer(e,L,layer,n,x,runs,base,direct,reserved,source,
+@@ -1926,6 +1981,10 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+                                             long_attn);
+         };
+         hm_engine_status_t st;
++        {
++        step_profile::StageScope stage_prof(
++            step_prof(e), ffn ? step_profile::Stage::MoeRouted : step_profile::Stage::AttnMla,
++            e.stream);
+         const bool stage_long_attn = long_graph && !ffn && !is_index_source(layer);
+         const int stage_shape = (long_graph && !ffn && is_index_source(layer)) ? -1 : shape;
+         const bool stage_mr_ffn = stage_shape < 0 && ffn && mr_ffn && mr_ffn->admitted &&
+@@ -1968,13 +2027,27 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+                 } else {
+                     if (!graph.exec) {
+                         graph.tx = slot.tx;
+-                        st = graph.begin(e.stream);
+-                        if (st != HM_ENGINE_OK) return st;
+-                        st = graph.end(e.stream,launch(&reduction));
++                        {
++                            step_profile::CaptureSuppressGuard cap(step_prof(e));
++                            st = graph.begin(e.stream);
++                            if (st == HM_ENGINE_OK) st = graph.end(e.stream,launch(&reduction));
++                            if (st == HM_ENGINE_OK) {
++                                if (auto *p = step_prof(e)) p->note_graph_capture();
++                            }
++                        }
+                         if (st != HM_ENGINE_OK) return st;
+                     }
+                     if (graph.tx != slot.tx) return HM_ENGINE_E_PROTOCOL;
+                     st = graph.replay(e.stream);
++                    if (st == HM_ENGINE_OK) {
++                        if (auto *p = step_prof(e)) {
++                            p->note_graph_replay();
++                            if (ffn) {
++                                p->note_moe_route_fused();
++                                p->note_moe_shared_fused();
++                            }
++                        }
++                    }
+                 }
+             }
+             if (st != HM_ENGINE_OK) return st;
+@@ -1982,8 +2055,11 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+             st = reduction.finish(e,src,ffn ? e.ffn_out_x : e.attn_out_x,direct);
+         }
+         if (st != HM_ENGINE_OK) return st;
++        }
+         bool final = ffn && layer == kLayers-1;
+         bool fuse = (e.tier1_fusions ? n >= 1u : n >= 64u) && (!ffn || !is_engram_layer(layer+1));
++        {
++        step_profile::StageScope post_prof(step_prof(e), step_profile::Stage::Norm, e.stream);
+         if (fuse) {
+             auto *weight = bf_ptr(!ffn ? L.ffn_norm : final ? w.norm : w.layers[layer+1].attn_norm);
+             if (hm_hc_post_collapse_rmsnorm_bf16(ctx,result,cur,mix,weight,next,x,n,kHidden,1e-20f) != HM_OK)
+@@ -1995,6 +2071,7 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+                 if (st != HM_ENGINE_OK) return st;
+             }
+         }
++        }
+         if (result != (ffn ? e.ffn_out_x : e.attn_out_x)+size_t(base)*kHidden) {
+             st = record_consumed(e);
+             if (st != HM_ENGINE_OK) return st;
+@@ -2031,6 +2108,7 @@ static hm_engine_status_t dual_prefill(Engine &e, TargetBatch (&batches)[2], con
+     } binding(e, b, pipe);
+     auto compute = [&](unsigned index) {
+         auto &lane = index ? b : e;
++        step_profile::LaneScope lane_prof(step_prof(lane));
+         ops::set_ctx(lane.stream,lane.device_error);
+         for (int layer = 0; layer < kLayers; ++layer) {
+             if (!yoco.spans(layer,0,run.count).size()) continue;
+@@ -2162,20 +2240,35 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
+         if (!e.cp) return HM_ENGINE_E_PROTOCOL;
+         auto &cp = *e.cp;
+         auto &graph = cp.graphs[shape];
++        step_profile::StageScope target_graph_prof(
++            step_prof(e), step_profile::Stage::TargetGraph, e.stream);
+         if (!graph.exec) {
+-            auto status = graph.begin(e.stream);
+-            if (status != HM_ENGINE_OK) return status;
+-            cp.rows = rows;
+-            cp.cursor = 0;
+-            cp.capturing = true;
+-            status = embed_rows(e,rows);
+-            if (status == HM_ENGINE_OK) status = execute();
+-            cp.capturing = false;
+-            if (status == HM_ENGINE_OK && cp.cursor != kCpOps) status = HM_ENGINE_E_PROTOCOL;
+-            status = graph.end(e.stream,status);
++            hm_engine_status_t status;
++            {
++                step_profile::CaptureSuppressGuard cap(step_prof(e));
++                status = graph.begin(e.stream);
++                if (status == HM_ENGINE_OK) {
++                    cp.rows = rows;
++                    cp.cursor = 0;
++                    cp.capturing = true;
++                    status = embed_rows(e,rows);
++                    if (status == HM_ENGINE_OK) status = execute();
++                    cp.capturing = false;
++                    if (status == HM_ENGINE_OK && cp.cursor != kCpOps)
++                        status = HM_ENGINE_E_PROTOCOL;
++                    status = graph.end(e.stream,status);
++                }
++                if (status == HM_ENGINE_OK) {
++                    if (auto *p = step_prof(e)) p->note_graph_capture();
++                }
++            }
+             if (status != HM_ENGINE_OK) return status;
+         }
+-        return cp.replay(e,shape,prefetch);
++        const auto status = cp.replay(e,shape,prefetch);
++        if (status == HM_ENGINE_OK) {
++            if (auto *p = step_prof(e)) p->note_graph_replay();
++        }
++        return status;
+     }
+     auto status = embed_rows(e,rows);
+     if (status != HM_ENGINE_OK) return status;
+@@ -2268,6 +2361,7 @@ struct HeadProjection {
+     HeadChunk current{};
+ 
+     hm_engine_status_t load(unsigned row, const float *&logits) {
++        step_profile::StageScope prof(step_prof(e), step_profile::Stage::LmHead, e.stream);
+         if (row < current.first || row-current.first >= current.count) {
+             current = head_chunk(row,head.size,e.w.head_rows);
+             if (!current.count || e.w.head_rows != e.w.head.rows) return HM_ENGINE_E_CAPACITY;
+@@ -2286,6 +2380,7 @@ struct HeadProjection {
+     }
+ 
+     hm_engine_status_t prepare(unsigned *picks, bool exchange) {
++        step_profile::StageScope prof(step_prof(e), step_profile::Stage::LmHead, e.stream);
+         if (!head.size) return HM_ENGINE_OK;
+         if (head.source[head.size-1]-head.source[0]+1 != head.size) {
+             std::copy_n(head.source,head.size,e.arg_host_buf);
+@@ -2335,6 +2430,7 @@ struct HeadProjection {
+     }
+ 
+     hm_engine_status_t sample(unsigned row, const SeqState &seq, unsigned emitted, uint32_t *out) {
++        step_profile::StageScope prof(step_prof(e), step_profile::Stage::Sampling, e.stream);
+         const float *logits;
+         auto st = load(row,logits);
+         if (st != HM_ENGINE_OK) return st;
+@@ -2768,8 +2864,24 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+         for (uint32_t i = 1; i < rows; ++i)
+             if (plan.rows[i].token_id != plan.spec_drafts[i - 1]) return HM_ENGINE_E_PROTOCOL;
+     }
++    auto step_phase = [&]() {
++        bool has_decode = false, has_prefill = false;
++        for (const auto &sm : plan.slots) {
++            if (sm.kind == 1) has_prefill = true;
++            else if (sm.kind == 0) has_decode = true;
++        }
++        return step_profile::classify_step_phase(has_decode, has_prefill);
++    };
++    auto *prof = step_prof(e);
++    step_profile::StepScope step_scope(prof, prof ? step_phase() : step_profile::Phase::Decode,
++                                       rows, e.stream, uint32_t(plan.slots.size()));
+     if (plan.spec_verify && e.suffix_limit) {
+-        auto st = resolve_drafts(e, plan);
++        hm_engine_status_t st;
++        {
++            step_profile::StageScope draft_prof(step_prof(e), step_profile::Stage::Draft,
++                                                e.stream);
++            st = resolve_drafts(e, plan);
++        }
+         if (st != HM_ENGINE_OK) return st;
+         rows = uint32_t(plan.rows.size());
+         if (!rows || rows > uint32_t(kMaxRows)) return HM_ENGINE_E_PROTOCOL;
+@@ -2838,6 +2950,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+         int64_t hist[3];
+     } snapshots[HM_STEP_MAX_SLOTS];
+     if (plan.spec_verify) {
++        step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                               e.stream);
+         auto stream = static_cast<hipStream_t>(e.stream);
+         for (const auto &run : runs) {
+             if (plan.slots[run.slot_index].kind || run.count == 1) continue;
+@@ -2921,6 +3035,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+     if (!e.eng_reader[0] || !e.eng_reader[1] || !e.engram_token_map) return HM_ENGINE_E_LOAD;
+     auto &eng_prefetch = e.prefetch.next();
+     {
++        step_profile::StageScope engram_prof(step_prof(e), step_profile::Stage::Engram,
++                                             e.stream);
+         EngCols ec[2];
+         if (!engram_local_cols(e, 0, ec[0]) || !engram_local_cols(e, 1, ec[1]))
+             return HM_ENGINE_E_LOAD;
+@@ -2943,9 +3059,9 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+             for (auto [end,id] : s->captures)
+                 if (pos[r]+1 == end) std::copy_n(s->eng_hist,3,e.prefixes[id].eng_hist);
+         }
++        /* Start async Engram NVMe prefetch for layers 1 and 14 behind embedding + layer 0. */
++        e.prefetch.post(rows);
+     }
+-    /* Start async Engram NVMe prefetch for layers 1 and 14 behind embedding + layer 0. */
+-    e.prefetch.post(rows);
+     hm_engine_status_t st;
+     auto &first_seq = *e.slot_seq[runs.front().seqslot];
+     const YocoPlan yoco(plan,runs.front().p0,first_seq.prefix_end,e.yoco_skip,first_seq.cuts);
+@@ -2956,6 +3072,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+                                   plan.slots[0].total_prompt_tokens : 0;
+     const bool dspine2_pre_save = bool(e.w.dspine2) && plan.spec_verify;
+     if (e.w.dfly || dspine2_pre_save) {
++        step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                               e.stream);
+         if (e.w.dspine2 && e.dspine2_batch_save) {
+             Dspine2SaveRequest saves[HM_STEP_MAX_SLOTS];
+             size_t save_count = 0;
+@@ -2989,6 +3107,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+     bool spec_any = false;
+     for (const auto &sm : plan.slots)
+         if (sm.kind != 3 && (sm.sp.flags & 1u)) spec_any = true;
++    {
++    step_profile::StageScope draft_seed_prof(step_prof(e), step_profile::Stage::Draft, e.stream);
+     if (!plan.spec_verify && !e.w.has_ext_draft() && (spec_any || cache_prefill) && rows > 0) {
+         for (auto span : yoco.seeds(rows)) {
+             // An unaligned chunk can round a seed block into dead rows.
+@@ -3009,8 +3129,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+             if (st != HM_ENGINE_OK) return st;
+         }
+     }
++    }
+     const bool defer_dspine2_capture = bool(e.w.dspine2) && !dspine2_pre_save;
+     if (cache_prefill && !defer_dspine2_capture) {
++        step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                               e.stream);
+         for (const auto &run : runs) {
+             auto &seq = *e.slot_seq[run.seqslot];
+             for (auto [end,id] : seq.captures) {
+@@ -3033,23 +3156,41 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+     unsigned pending = 0, prefill_ready = 0;
+     auto finish = [&]() {
+         const unsigned next_active = std::min(kSpecSlots, decodes + prefill_ready);
+-        auto status = propose_batch(e, {requests,pending}, next_active, plan.step_id);
++        hm_engine_status_t status;
++        {
++            step_profile::StageScope draft_prof(step_prof(e), step_profile::Stage::Draft,
++                                                e.stream);
++            status = propose_batch(e, {requests,pending}, next_active, plan.step_id);
++        }
+         if (status != HM_ENGINE_OK) return status;
+         status = check_device_error(e);
+-        return status != HM_ENGINE_OK ? status : sink.status;
++        if (status != HM_ENGINE_OK || sink.status != HM_ENGINE_OK)
++            return status != HM_ENGINE_OK ? status : sink.status;
++        if (prof) {
++            step_scope.set_bucket(step_phase(), rows, uint32_t(plan.slots.size()));
++            (void)step_scope.finish();
++        }
++        return HM_ENGINE_OK;
+     };
+     HeadRows head;
+     if (!head.build(plan)) return HM_ENGINE_E_PROTOCOL;
+     uint32_t picks[kMaxRows];
+     HeadProjection projection{e,head};
+-    st = projection.prepare(picks,multi || !plan.spec_verify);
++    {
++        step_profile::StageScope lm_prof(step_prof(e), step_profile::Stage::LmHead, e.stream);
++        st = projection.prepare(picks,multi || !plan.spec_verify);
++    }
+     if (st != HM_ENGINE_OK) return st;
+     if (plan.spec_verify) {
+         if (!multi && head.size != rows) return HM_ENGINE_E_PROTOCOL;
+         ShardedVerifyResult sharded_results[HM_STEP_MAX_SLOTS]{};
+         Dspine2SaveRequest pending_dspine2_saves[HM_STEP_MAX_SLOTS]{};
+         size_t pending_dspine2_save_count = 0;
+-        st = verify_sharded_unfiltered_batch(e, plan, runs, head, projection, sharded_results);
++        {
++            step_profile::StageScope samp_prof(step_prof(e), step_profile::Stage::Sampling,
++                                               e.stream);
++            st = verify_sharded_unfiltered_batch(e, plan, runs, head, projection, sharded_results);
++        }
+         if (st != HM_ENGINE_OK) return st;
+         for (const auto &run : runs) {
+             auto &snap = snapshots[run.slot_index];
+@@ -3064,6 +3205,9 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+             const SampleParams &sp = s->sp;
+             auto &emitted_tokens = e.emitted_buf;
+             emitted_tokens.clear();
++            {
++            step_profile::StageScope samp_prof(step_prof(e), step_profile::Stage::Sampling,
++                                               e.stream);
+             SpecVerifyMode vmode = spec_verify_mode(
+                 sp, s->pending_q_deterministic, s->pending_q_probs.size(), prefill ? 1 : count,
+                 s->sharded_q_count(), uint32_t(s->pending_q_sparse.size()));
+@@ -3237,9 +3381,12 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+                     r0 += g;
+                 }
+             }
++            }
+             uint32_t valid_rows = prefill ? count : spec_valid_rows(count, uint32_t(emitted_tokens.size()));
+             auto stream0 = static_cast<hipStream_t>(e.stream);
+             if (valid_rows < count) {
++                step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                                       e.stream);
+                 const uint32_t p0 = run.p0;
+                 /* Transactional rollback: restore only state past valid_rows. */
+                 ops::window_restore_span(e.window_ring + size_t(s->slot) * kSpecSnapWinBytes,
+@@ -3278,6 +3425,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+                     std::memcpy(s->eng_hist, snap.hist, sizeof(snap.hist));
+             }
+             if (!prefill && e.w.has_ext_draft()) {
++                step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                                       e.stream);
+                 if (e.w.dspine2 && e.dspine2_batch_save) {
+                     if (pending_dspine2_save_count >= HM_STEP_MAX_SLOTS) return HM_ENGINE_E_CAPACITY;
+                     pending_dspine2_saves[pending_dspine2_save_count++] = {s, run.row0, valid_rows};
+@@ -3287,14 +3436,20 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+                     if (st != HM_ENGINE_OK) return st;
+                 }
+             } else if (!multi && !e.w.has_ext_draft() && spec_any) {
++                step_profile::StageScope draft_prof(step_prof(e), step_profile::Stage::Draft,
++                                                    e.stream);
+                 st = mtp_seed(e, valid_rows, row_seqslot, run.row0);
+                 if (st != HM_ENGINE_OK) return st;
+             }
+             if (!prefill) s->observe(count,valid_rows);
+             s->processed += valid_rows;
+-            for (uint32_t tok_id : emitted_tokens) {
+-                sink.emit(*s,run.slot_index,tok_id);
+-                if (s->finished) break;
++            {
++                step_profile::StageScope emit_prof(step_prof(e), step_profile::Stage::Sampling,
++                                                   e.stream);
++                for (uint32_t tok_id : emitted_tokens) {
++                    sink.emit(*s,run.slot_index,tok_id);
++                    if (s->finished) break;
++                }
+             }
+             s->pending_draft_count = 0;
+             s->pending_q_probs.clear();
+@@ -3310,11 +3465,15 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+             }
+         }
+         if (pending_dspine2_save_count) {
++            step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                                   e.stream);
+             st = dspine2_save_predecessor_batch(
+                 e, {pending_dspine2_saves, pending_dspine2_save_count});
+             if (st != HM_ENGINE_OK) return st;
+         }
+         if (multi && !e.w.has_ext_draft() && spec_any) {
++            step_profile::StageScope draft_prof(step_prof(e), step_profile::Stage::Draft,
++                                                e.stream);
+             st = mtp_seed(e,rows,row_seqslot,0,true);
+             if (st != HM_ENGINE_OK) return st;
+         }
+@@ -3330,6 +3489,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+         if (!(plan.rows[r].flags & 2u)) continue;
+         SeqState *s = e.slot_seq[row_seqslot[r]];
+         if (!s) return HM_ENGINE_E_PROTOCOL;
++        step_profile::StageScope sample_prof(step_prof(e), step_profile::Stage::Sampling,
++                                             e.stream);
+         const SampleParams &sp = s->sp;
+         unsigned index = head.offset[plan.rows[r].slot_index];
+         uint32_t token = 0;
+@@ -3360,6 +3521,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+     }
+     for (const auto &run : runs) e.slot_seq[run.seqslot]->processed += run.count;
+     if (e.w.dspine2 && !dspine2_pre_save) {
++        step_profile::StageScope rollback_prof(step_prof(e), step_profile::Stage::Rollback,
++                                               e.stream);
+         // Keep aux_hidden_fusion + Hybrid Own-SWA completely off the Token-0 TTFT path,
+         // including for prefix-cached prefills.
+         if (e.dspine2_batch_save) {
+diff --git a/kernels/runtime/src/runtime_internal.hpp b/kernels/runtime/src/runtime_internal.hpp
+index 7bf6e40..ee80ce1 100644
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -6,6 +6,7 @@
+ #include "halomesh_hmidx.h"
+ #include "halomesh_transport.h"
+ #include "pipeline.hpp"
++#include "step_profile.hpp"
+ #include "multirun_ffn_graph.hpp"
+ #include "../../hip/packed.hpp"
+ 
+@@ -1542,9 +1543,16 @@ struct Engine {
+     uint64_t mr_ffn_epoch = 0;
+     std::unique_ptr<MrFfnTable<DecodeGraph>> mr_ffn_graphs;
+     uint64_t last_rng_seq = 0;
++    bool step_profile_opt = false;
+     uint64_t boot_ns = 0;
++    std::unique_ptr<step_profile::StepProfiler> prof;
+ };
+ 
++inline step_profile::StepProfiler *step_prof(Engine &e) noexcept {
++    Engine &root = e.owner ? *e.owner : e;
++    return root.prof && root.prof->enabled() ? root.prof.get() : nullptr;
++}
++
+ static_assert(kMrFfnLayers == kLayers);
+ static_assert(kMrFfnMaxRowShapes <= 32u);
+ static_assert(kMrFfnMaxFabricSlots == HM_RDMA_MAX_SLOTS);
+diff --git a/kernels/runtime/src/step_profile.hpp b/kernels/runtime/src/step_profile.hpp
+new file mode 100644
+index 0000000..875abe6
+--- /dev/null
++++ b/kernels/runtime/src/step_profile.hpp
+@@ -0,0 +1,806 @@
++#pragma once
++
++// Opt-in per-step host/GPU stage profiler (HALOMESH_STEP_PROFILE=0|1).
++// Header-only so the collector, fake-clock/event tests, and runtime share one
++// implementation. Disabled scopes compile to a pointer check and touch no
++// clock, event, allocation, or log.
++
++#include <array>
++#include <atomic>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++
++namespace hmrt::step_profile {
++
++using ClockFn = uint64_t (*)(void *) noexcept;
++
++struct EventOps {
++    void *ctx = nullptr;
++    bool (*create)(void *ctx, void **event) noexcept = nullptr;
++    void (*destroy)(void *ctx, void *event) noexcept = nullptr;
++    bool (*record)(void *ctx, void *event, void *stream) noexcept = nullptr;
++    bool (*sync)(void *ctx, void *event) noexcept = nullptr;
++    bool (*elapsed_ms)(void *ctx, void *start, void *end, float *out_ms) noexcept = nullptr;
++};
++
++enum class Phase : uint8_t { Decode = 0, Prefill = 1, Mixed = 2, Count = 3 };
++
++enum class Stage : uint8_t {
++    Draft = 0,
++    Engram,
++    Index,
++    AttnMla,
++    MoeRoute,
++    MoeRouted,
++    MoeShared,
++    Norm,
++    Collectives,
++    LmHead,
++    Sampling,
++    Rollback,
++    TargetGraph,
++    Count
++};
++
++inline constexpr uint64_t kEmitInterval = 128;
++inline constexpr uint32_t kMaxGpuEvents = 2048;
++inline constexpr uint32_t kMaxFrames = 2048;
++inline constexpr uint32_t kMaxStackDepth = 16;
++inline constexpr uint32_t kNoFrame = UINT32_MAX;
++
++// Exact small shapes used by the step census, then powers of two.
++inline constexpr uint32_t kMBuckets[] = {0,   1,   4,   8,    9,    16,   24,   32,   40,
++                                         64,  128, 256, 512,  1024, 2048, 4096, 8192, 16384};
++inline constexpr uint32_t kSBuckets[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256};
++inline constexpr size_t kMBucketCount = std::size(kMBuckets);
++inline constexpr size_t kSBucketCount = std::size(kSBuckets);
++inline constexpr size_t kBucketCount = size_t(Phase::Count) * kMBucketCount * kSBucketCount;
++inline constexpr size_t kStageCount = size_t(Stage::Count);
++
++inline const char *phase_name(Phase p) noexcept {
++    switch (p) {
++    case Phase::Decode: return "decode";
++    case Phase::Prefill: return "prefill";
++    case Phase::Mixed: return "mixed";
++    case Phase::Count: break;
++    }
++    return "invalid";
++}
++
++inline constexpr const char *kStageNames[kStageCount] = {
++    "draft",      "engram",     "index",     "attn_mla",    "moe_route",
++    "moe_routed", "moe_shared", "norm",      "collectives", "lm_head",
++    "sampling",   "rollback",   "target_graph"};
++
++inline constexpr const char *kStageFieldNames[kStageCount] = {
++    "draft_ms",      "engram_ms",     "index_ms",     "attn_mla_ms",    "moe_route_ms",
++    "moe_routed_ms", "moe_shared_ms", "norm_ms",      "collectives_ms", "lm_head_ms",
++    "sampling_ms",   "rollback_ms",   "target_graph_ms"};
++
++inline Phase classify_phase(bool prefill) noexcept {
++    return prefill ? Phase::Prefill : Phase::Decode;
++}
++
++inline Phase classify_step_phase(bool has_decode, bool has_prefill) noexcept {
++    if (has_decode && has_prefill) return Phase::Mixed;
++    return has_prefill ? Phase::Prefill : Phase::Decode;
++}
++
++inline uint8_t bucket_index(uint32_t m) noexcept {
++    for (size_t i = 0; i < kMBucketCount; ++i)
++        if (m <= kMBuckets[i]) return uint8_t(i);
++    return uint8_t(kMBucketCount - 1);
++}
++
++inline uint8_t slot_bucket_index(uint32_t slots) noexcept {
++    for (size_t i = 0; i < kSBucketCount; ++i)
++        if (slots <= kSBuckets[i]) return uint8_t(i);
++    return uint8_t(kSBucketCount - 1);
++}
++
++inline size_t bucket_key(Phase phase, uint32_t m, uint32_t slots) noexcept {
++    return (size_t(phase) * kMBucketCount + bucket_index(m)) * kSBucketCount +
++           slot_bucket_index(slots);
++}
++
++inline bool parse_env_flag(const char *value, bool &out) noexcept {
++    if (!value) {
++        out = false;
++        return true;
++    }
++    if (value[0] == '0' && value[1] == '\0') {
++        out = false;
++        return true;
++    }
++    if (value[0] == '1' && value[1] == '\0') {
++        out = true;
++        return true;
++    }
++    out = false;
++    return false;
++}
++
++inline bool should_emit(uint64_t step, uint64_t interval = kEmitInterval) noexcept {
++    return step && interval && (step % interval) == 0;
++}
++
++inline uint64_t sat_add_u64(uint64_t a, uint64_t b) noexcept {
++    return b > std::numeric_limits<uint64_t>::max() - a ? std::numeric_limits<uint64_t>::max()
++                                                         : a + b;
++}
++
++struct BucketStats {
++    uint64_t host_steps = 0;
++    uint64_t gpu_steps = 0;
++    uint64_t gpu_unavailable = 0;
++    uint64_t host_wall_ns = 0;
++    uint64_t host_gap_ns = 0;
++    double gpu_wall_ms = 0.0;
++    double gpu_gap_ms = 0.0;
++    std::array<uint64_t, kStageCount> host_stage_ns{};
++    std::array<double, kStageCount> gpu_stage_ms{};
++    uint64_t graph_captures = 0;
++    uint64_t graph_replays = 0;
++    uint64_t suppressed_frames = 0;
++    uint64_t moe_route_fused = 0;
++    uint64_t moe_shared_fused = 0;
++};
++
++inline bool format_bucket_line(char *buf, size_t cap, uint64_t step, Phase phase,
++                               uint32_t m_bucket, uint32_t s_bucket, bool gpu,
++                               const BucketStats &b, uint64_t errs, uint64_t ovf,
++                               uint64_t clamps) noexcept;
++
++struct Frame {
++    uint64_t start_ns = 0;
++    uint64_t end_ns = 0;
++    uint64_t host_child = 0;
++    double gpu_child = 0.0;
++    uint32_t parent = kNoFrame;
++    uint32_t evt_start = kNoFrame;
++    uint32_t evt_end = kNoFrame;
++    uint8_t stage = 0;
++    uint8_t depth = 0;
++    uint8_t flags = 0;
++};
++
++class StepProfiler {
++    friend class StepScope;
++    friend class StageScope;
++    friend class CaptureSuppressGuard;
++
++    EventOps ev_{};
++    ClockFn clock_ = nullptr;
++    void *clock_ctx_ = nullptr;
++    std::array<void *, kMaxGpuEvents> events_{};
++    std::array<Frame, kMaxFrames> frames_{};
++    std::array<BucketStats, kBucketCount> buckets_{};
++    uint32_t events_created_ = 0;
++    std::atomic<uint32_t> event_cursor_{0};
++    std::atomic<uint32_t> frame_count_{0};
++    uint32_t start_event_ = kNoFrame;
++    uint32_t end_event_ = kNoFrame;
++    void *root_stream_ = nullptr;
++    uint64_t start_ns_ = 0;
++    uint64_t end_ns_ = 0;
++    bool enabled_ = false;
++    bool gpu_enabled_ = false;
++    bool active_ = false;
++    std::atomic<bool> gpu_step_ok_{false};
++    int suppress_depth_ = 0;
++    std::atomic<uint64_t> pending_graph_captures_{0};
++    std::atomic<uint64_t> pending_graph_replays_{0};
++    std::atomic<uint64_t> pending_suppressed_{0};
++    std::atomic<uint64_t> pending_route_fused_{0};
++    std::atomic<uint64_t> pending_shared_fused_{0};
++    std::array<double, kStageCount> step_gpu_stage_{};
++    std::atomic<uint64_t> total_gpu_errors_{0};
++    std::atomic<uint64_t> total_gpu_neg_clamps_{0};
++    std::atomic<uint64_t> total_host_neg_clamps_{0};
++    std::atomic<uint64_t> total_gpu_pool_overflows_{0};
++    std::atomic<uint64_t> total_stack_overflows_{0};
++    std::atomic<uint64_t> total_frame_overflows_{0};
++
++    inline uint64_t now() const noexcept { return clock_(clock_ctx_); }
++
++    void reset_state() noexcept {
++        events_created_ = 0;
++        event_cursor_.store(0, std::memory_order_relaxed);
++        frame_count_.store(0, std::memory_order_relaxed);
++        start_event_ = end_event_ = kNoFrame;
++        start_ns_ = end_ns_ = 0;
++        active_ = false;
++        gpu_step_ok_.store(false, std::memory_order_relaxed);
++        suppress_depth_ = 0;
++        pending_graph_captures_.store(0, std::memory_order_relaxed);
++        pending_graph_replays_.store(0, std::memory_order_relaxed);
++        pending_suppressed_.store(0, std::memory_order_relaxed);
++        pending_route_fused_.store(0, std::memory_order_relaxed);
++        pending_shared_fused_.store(0, std::memory_order_relaxed);
++        total_gpu_errors_.store(0, std::memory_order_relaxed);
++        total_gpu_neg_clamps_.store(0, std::memory_order_relaxed);
++        total_host_neg_clamps_.store(0, std::memory_order_relaxed);
++        total_gpu_pool_overflows_.store(0, std::memory_order_relaxed);
++        total_stack_overflows_.store(0, std::memory_order_relaxed);
++        total_frame_overflows_.store(0, std::memory_order_relaxed);
++        buckets_.fill(BucketStats{});
++        events_.fill(nullptr);
++    }
++
++    bool begin_step(void *stream) noexcept {
++        if (!enabled_ || active_) return false;
++        active_ = true;
++        frame_count_.store(0, std::memory_order_relaxed);
++        event_cursor_.store(0, std::memory_order_relaxed);
++        suppress_depth_ = 0;
++        pending_graph_captures_.store(0, std::memory_order_relaxed);
++        pending_graph_replays_.store(0, std::memory_order_relaxed);
++        pending_suppressed_.store(0, std::memory_order_relaxed);
++        pending_route_fused_.store(0, std::memory_order_relaxed);
++        pending_shared_fused_.store(0, std::memory_order_relaxed);
++        step_gpu_stage_.fill(0.0);
++        start_event_ = end_event_ = kNoFrame;
++        root_stream_ = stream;
++        start_ns_ = now();
++        gpu_step_ok_.store(gpu_enabled_, std::memory_order_relaxed);
++        if (gpu_enabled_) {
++            const uint32_t slot = event_cursor_.fetch_add(1, std::memory_order_relaxed);
++            if (slot < kMaxGpuEvents) {
++                if (ev_.record && ev_.record(ev_.ctx, events_[slot], stream))
++                    start_event_ = slot;
++                else {
++                    total_gpu_errors_.fetch_add(1, std::memory_order_relaxed);
++                    gpu_step_ok_.store(false, std::memory_order_relaxed);
++                }
++            } else {
++                total_gpu_pool_overflows_.fetch_add(1, std::memory_order_relaxed);
++                gpu_step_ok_.store(false, std::memory_order_relaxed);
++            }
++        }
++        return true;
++    }
++
++    void abort_step() noexcept {
++        active_ = false;
++        frame_count_.store(0, std::memory_order_relaxed);
++        event_cursor_.store(0, std::memory_order_relaxed);
++        gpu_step_ok_.store(false, std::memory_order_relaxed);
++        suppress_depth_ = 0;
++    }
++
++    bool finish_step(Phase phase, uint32_t m, uint32_t slots) noexcept {
++        if (!active_) return false;
++        end_ns_ = now();
++        if (gpu_enabled_ && gpu_step_ok_.load(std::memory_order_relaxed)) {
++            const uint32_t slot = event_cursor_.fetch_add(1, std::memory_order_relaxed);
++            if (slot < kMaxGpuEvents) {
++                if (ev_.record && ev_.record(ev_.ctx, events_[slot], root_stream_))
++                    end_event_ = slot;
++                else {
++                    total_gpu_errors_.fetch_add(1, std::memory_order_relaxed);
++                    gpu_step_ok_.store(false, std::memory_order_relaxed);
++                }
++            } else {
++                total_gpu_pool_overflows_.fetch_add(1, std::memory_order_relaxed);
++                gpu_step_ok_.store(false, std::memory_order_relaxed);
++            }
++        }
++        active_ = false;
++        const uint32_t nframes =
++            std::min<uint32_t>(frame_count_.load(std::memory_order_relaxed), kMaxFrames);
++
++        BucketStats &b = buckets_[bucket_key(phase, m, slots)];
++        auto host_neg = [&]() { total_host_neg_clamps_.fetch_add(1, std::memory_order_relaxed); };
++        const uint64_t wall = end_ns_ >= start_ns_ ? end_ns_ - start_ns_ : (host_neg(), uint64_t(0));
++        uint64_t host_excl = 0;
++        for (uint32_t ri = nframes; ri > 0; --ri) {
++            Frame &f = frames_[ri - 1];
++            const uint64_t inc =
++                f.end_ns >= f.start_ns ? f.end_ns - f.start_ns : (host_neg(), uint64_t(0));
++            const uint64_t excl =
++                inc >= f.host_child ? inc - f.host_child : (host_neg(), uint64_t(0));
++            b.host_stage_ns[f.stage] = sat_add_u64(b.host_stage_ns[f.stage], excl);
++            host_excl = sat_add_u64(host_excl, excl);
++            if (f.parent != kNoFrame)
++                frames_[f.parent].host_child = sat_add_u64(frames_[f.parent].host_child, inc);
++        }
++        ++b.host_steps;
++        b.host_wall_ns = sat_add_u64(b.host_wall_ns, wall);
++        const uint64_t hgap = wall >= host_excl ? wall - host_excl : (host_neg(), uint64_t(0));
++        b.host_gap_ns = sat_add_u64(b.host_gap_ns, hgap);
++        b.graph_captures += pending_graph_captures_.load(std::memory_order_relaxed);
++        b.graph_replays += pending_graph_replays_.load(std::memory_order_relaxed);
++        b.suppressed_frames += pending_suppressed_.load(std::memory_order_relaxed);
++        b.moe_route_fused += pending_route_fused_.load(std::memory_order_relaxed);
++        b.moe_shared_fused += pending_shared_fused_.load(std::memory_order_relaxed);
++
++        bool result = true;
++        auto gpu_clamp = [&]() { total_gpu_neg_clamps_.fetch_add(1, std::memory_order_relaxed); };
++        if (gpu_enabled_) {
++            if (!gpu_step_ok_.load(std::memory_order_relaxed) || start_event_ == kNoFrame ||
++                end_event_ == kNoFrame) {
++                ++b.gpu_unavailable;
++            } else if (!ev_.sync || !ev_.sync(ev_.ctx, events_[end_event_])) {
++                total_gpu_errors_.fetch_add(1, std::memory_order_relaxed);
++                ++b.gpu_unavailable;
++                result = false;
++            } else {
++                bool ok = true;
++                float root_f = 0.f;
++                if (!ev_.elapsed_ms ||
++                    !ev_.elapsed_ms(ev_.ctx, events_[start_event_], events_[end_event_],
++                                    &root_f) ||
++                    !std::isfinite(root_f))
++                    ok = false;
++                double root_ms = 0.0;
++                double gpu_excl = 0.0;
++                if (ok) {
++                    if (root_f < 0.f) {
++                        gpu_clamp();
++                        root_ms = 0.0;
++                    } else {
++                        root_ms = double(root_f);
++                    }
++                    for (uint32_t ri = nframes; ri > 0; --ri) {
++                        Frame &f = frames_[ri - 1];
++                        double incl = 0.0;
++                        if (f.evt_start != kNoFrame && f.evt_end != kNoFrame) {
++                            float v = 0.f;
++                            if (!ev_.elapsed_ms(ev_.ctx, events_[f.evt_start],
++                                                events_[f.evt_end], &v) ||
++                                !std::isfinite(v)) {
++                                ok = false;
++                                break;
++                            }
++                            if (v < 0.f) {
++                                gpu_clamp();
++                                incl = 0.0;
++                            } else {
++                                incl = double(v);
++                            }
++                        }
++                        double excl = 0.0;
++                        if (incl >= f.gpu_child) {
++                            excl = incl - f.gpu_child;
++                        } else {
++                            gpu_clamp();
++                        }
++                        step_gpu_stage_[f.stage] += excl;
++                        gpu_excl += excl;
++                        if (f.parent != kNoFrame)
++                            frames_[f.parent].gpu_child += incl;
++                    }
++                }
++                if (!ok) {
++                    total_gpu_errors_.fetch_add(1, std::memory_order_relaxed);
++                    ++b.gpu_unavailable;
++                } else {
++                    ++b.gpu_steps;
++                    b.gpu_wall_ms += root_ms;
++                    for (size_t s = 0; s < kStageCount; ++s)
++                        b.gpu_stage_ms[s] += step_gpu_stage_[s];
++                    if (root_ms >= gpu_excl) {
++                        b.gpu_gap_ms += root_ms - gpu_excl;
++                    } else {
++                        gpu_clamp();
++                    }
++                }
++            }
++        }
++        return result;
++    }
++
++public:
++    ~StepProfiler() noexcept { shutdown(); }
++    StepProfiler() = default;
++    StepProfiler(const StepProfiler &) = delete;
++    StepProfiler &operator=(const StepProfiler &) = delete;
++
++    bool init(EventOps ops, ClockFn now, void *clock_ctx = nullptr) noexcept {
++        if (enabled_) return false;
++        if (!now || !ops.create || !ops.destroy || !ops.record || !ops.sync ||
++            !ops.elapsed_ms)
++            return false;
++        reset_state();
++        ev_ = ops;
++        clock_ = now;
++        clock_ctx_ = clock_ctx;
++        uint32_t made = 0;
++        for (uint32_t i = 0; i < kMaxGpuEvents; ++i) {
++            void *event = nullptr;
++            if (!ev_.create(ev_.ctx, &event) || !event) {
++                for (uint32_t j = 0; j < made; ++j)
++                    if (events_[j]) ev_.destroy(ev_.ctx, events_[j]);
++                events_.fill(nullptr);
++                ev_ = {};
++                clock_ = nullptr;
++                clock_ctx_ = nullptr;
++                events_created_ = 0;
++                return false;
++            }
++            events_[i] = event;
++            ++made;
++        }
++        events_created_ = made;
++        gpu_enabled_ = true;
++        enabled_ = true;
++        return true;
++    }
++
++    bool init_host_only(ClockFn now, void *clock_ctx = nullptr) noexcept {
++        if (enabled_) return false;
++        if (!now) return false;
++        reset_state();
++        clock_ = now;
++        clock_ctx_ = clock_ctx;
++        gpu_enabled_ = false;
++        enabled_ = true;
++        return true;
++    }
++
++    void shutdown() noexcept {
++        if (events_created_ && ev_.destroy) {
++            for (uint32_t i = 0; i < events_created_; ++i)
++                if (events_[i]) ev_.destroy(ev_.ctx, events_[i]);
++        }
++        events_.fill(nullptr);
++        events_created_ = 0;
++        active_ = false;
++        enabled_ = false;
++        gpu_enabled_ = false;
++        gpu_step_ok_.store(false, std::memory_order_relaxed);
++        ev_ = {};
++        clock_ = nullptr;
++        clock_ctx_ = nullptr;
++    }
++
++    bool initialized() const noexcept { return enabled_; }
++    bool enabled() const noexcept { return enabled_; }
++    bool gpu_enabled() const noexcept { return enabled_ && gpu_enabled_; }
++    bool is_active_on_this_thread() const noexcept;
++
++    bool begin_on_thread(void *stream) noexcept {
++        if (!accessible_on_thread()) return false;
++        return begin_step(stream);
++    }
++    bool accessible_on_thread() const noexcept;
++
++    void note_graph_capture() noexcept {
++        if (active_) pending_graph_captures_.fetch_add(1, std::memory_order_relaxed);
++    }
++    void note_graph_replay() noexcept {
++        if (active_) pending_graph_replays_.fetch_add(1, std::memory_order_relaxed);
++    }
++    void note_moe_route_fused() noexcept {
++        if (active_) pending_route_fused_.fetch_add(1, std::memory_order_relaxed);
++    }
++    void note_moe_shared_fused() noexcept {
++        if (active_) pending_shared_fused_.fetch_add(1, std::memory_order_relaxed);
++    }
++
++    uint64_t gpu_errors() const noexcept {
++        return total_gpu_errors_.load(std::memory_order_relaxed);
++    }
++    uint64_t gpu_neg_clamps() const noexcept {
++        return total_gpu_neg_clamps_.load(std::memory_order_relaxed);
++    }
++    uint64_t host_neg_clamps() const noexcept {
++        return total_host_neg_clamps_.load(std::memory_order_relaxed);
++    }
++    uint64_t gpu_pool_overflows() const noexcept {
++        return total_gpu_pool_overflows_.load(std::memory_order_relaxed);
++    }
++    uint64_t stack_overflows() const noexcept {
++        return total_stack_overflows_.load(std::memory_order_relaxed);
++    }
++    uint64_t frame_overflows() const noexcept {
++        return total_frame_overflows_.load(std::memory_order_relaxed);
++    }
++
++    const BucketStats &bucket(Phase phase, uint32_t m, uint32_t slots = 1) const noexcept {
++        return buckets_[bucket_key(phase, m, slots)];
++    }
++    const BucketStats &bucket_by_index(size_t key) const noexcept { return buckets_[key]; }
++
++    template <class Sink>
++    size_t emit_summary_to(Sink &&sink, uint64_t step, bool reset) {
++        size_t emitted = 0;
++        char line[1024];
++        for (size_t pi = 0; pi < size_t(Phase::Count); ++pi) {
++            const Phase phase = static_cast<Phase>(pi);
++            for (size_t mi = 0; mi < kMBucketCount; ++mi) {
++                for (size_t si = 0; si < kSBucketCount; ++si) {
++                    BucketStats &b =
++                        buckets_[(pi * kMBucketCount + mi) * kSBucketCount + si];
++                    if (!b.host_steps && !b.gpu_steps && !b.gpu_unavailable) continue;
++                    const uint64_t errs = gpu_errors();
++                    const uint64_t ovf = gpu_pool_overflows() + stack_overflows() +
++                                         frame_overflows();
++                    const uint64_t clamps = gpu_neg_clamps() + host_neg_clamps();
++                    if (b.host_steps) {
++                        if (format_bucket_line(line, sizeof(line), step, phase, kMBuckets[mi],
++                                               kSBuckets[si], false, b, errs, ovf, clamps)) {
++                            sink(line);
++                            ++emitted;
++                        }
++                    }
++                    if (b.gpu_steps) {
++                        if (format_bucket_line(line, sizeof(line), step, phase, kMBuckets[mi],
++                                               kSBuckets[si], true, b, errs, ovf, clamps)) {
++                            sink(line);
++                            ++emitted;
++                        }
++                    } else if (b.gpu_unavailable) {
++                        const int n = std::snprintf(
++                            line, sizeof(line),
++                            "[halomesh-profile] step=%llu phase=%s m_bucket=%u s_bucket=%u "
++                            "n=%llu clock=gpu unavailable=1 gpu_unavail=%llu errs=%llu ovf=%llu "
++                            "clamps=%llu\n",
++                            static_cast<unsigned long long>(step), phase_name(phase),
++                            kMBuckets[mi], kSBuckets[si],
++                            static_cast<unsigned long long>(b.host_steps),
++                            static_cast<unsigned long long>(b.gpu_unavailable),
++                            static_cast<unsigned long long>(errs),
++                            static_cast<unsigned long long>(ovf),
++                            static_cast<unsigned long long>(clamps));
++                        if (n > 0 && size_t(n) < sizeof(line)) {
++                            sink(line);
++                            ++emitted;
++                        }
++                    }
++                    if (reset) b = BucketStats{};
++                }
++            }
++        }
++        return emitted;
++    }
++};
++
++inline bool format_bucket_line(char *buf, size_t cap, uint64_t step, Phase phase,
++                               uint32_t m_bucket, uint32_t s_bucket, bool gpu,
++                               const BucketStats &b, uint64_t errs, uint64_t ovf,
++                               uint64_t clamps) noexcept {
++    if (!buf || !cap) return false;
++    buf[0] = '\0';
++    char tmp[1024];
++    const uint64_t nsteps = gpu ? b.gpu_steps : b.host_steps;
++    const double denom = nsteps ? double(nsteps) : 1.0;
++    const double nscale = gpu ? 1.0 / denom : 1e-6 / denom;
++    int n = std::snprintf(
++        tmp, sizeof(tmp),
++        "[halomesh-profile] step=%llu phase=%s m_bucket=%u s_bucket=%u n=%llu clock=%s "
++        "step_wall_ms=%.3f "
++        "draft_ms=%.3f engram_ms=%.3f index_ms=%.3f attn_mla_ms=%.3f moe_route_ms=%.3f "
++        "moe_routed_ms=%.3f moe_shared_ms=%.3f norm_ms=%.3f collectives_ms=%.3f "
++        "lm_head_ms=%.3f sampling_ms=%.3f rollback_ms=%.3f target_graph_ms=%.3f "
++        "unaccounted_gap_ms=%.3f gpu_unavail=%llu captures=%llu replays=%llu "
++        "route_fused=%llu shared_fused=%llu suppressed=%llu errs=%llu ovf=%llu clamps=%llu\n",
++        static_cast<unsigned long long>(step), phase_name(phase), m_bucket, s_bucket,
++        static_cast<unsigned long long>(nsteps),
++        gpu ? "gpu" : "host",
++        gpu ? b.gpu_wall_ms / denom : double(b.host_wall_ns) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Draft)] : double(b.host_stage_ns[size_t(Stage::Draft)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Engram)] : double(b.host_stage_ns[size_t(Stage::Engram)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Index)] : double(b.host_stage_ns[size_t(Stage::Index)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::AttnMla)] : double(b.host_stage_ns[size_t(Stage::AttnMla)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::MoeRoute)] : double(b.host_stage_ns[size_t(Stage::MoeRoute)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::MoeRouted)] : double(b.host_stage_ns[size_t(Stage::MoeRouted)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::MoeShared)] : double(b.host_stage_ns[size_t(Stage::MoeShared)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Norm)] : double(b.host_stage_ns[size_t(Stage::Norm)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Collectives)] : double(b.host_stage_ns[size_t(Stage::Collectives)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::LmHead)] : double(b.host_stage_ns[size_t(Stage::LmHead)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Sampling)] : double(b.host_stage_ns[size_t(Stage::Sampling)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::Rollback)] : double(b.host_stage_ns[size_t(Stage::Rollback)])) * nscale,
++        (gpu ? b.gpu_stage_ms[size_t(Stage::TargetGraph)] : double(b.host_stage_ns[size_t(Stage::TargetGraph)])) * nscale,
++        (gpu ? b.gpu_gap_ms : double(b.host_gap_ns)) * nscale,
++        static_cast<unsigned long long>(b.gpu_unavailable),
++        static_cast<unsigned long long>(b.graph_captures),
++        static_cast<unsigned long long>(b.graph_replays),
++        static_cast<unsigned long long>(b.moe_route_fused),
++        static_cast<unsigned long long>(b.moe_shared_fused),
++        static_cast<unsigned long long>(b.suppressed_frames),
++        static_cast<unsigned long long>(errs), static_cast<unsigned long long>(ovf),
++        static_cast<unsigned long long>(clamps));
++    if (n <= 0 || size_t(n) >= sizeof(tmp) || size_t(n) >= cap) return false;
++    std::memcpy(buf, tmp, size_t(n) + 1);
++    return true;
++}
++
++inline thread_local StepProfiler *t_step_owner = nullptr;
++inline thread_local StepProfiler *t_lane_owner = nullptr;
++inline thread_local uint32_t t_top_idx = kNoFrame;
++inline thread_local StepProfiler *t_top_prof = nullptr;
++
++class StageScope;
++
++class StepProfiler;
++
++inline bool StepProfiler::accessible_on_thread() const noexcept {
++    return t_step_owner == this || t_lane_owner == this;
++}
++
++inline bool StepProfiler::is_active_on_this_thread() const noexcept {
++    return active_ && accessible_on_thread();
++}
++
++class StepScope {
++    StepProfiler *p_ = nullptr;
++    StepProfiler *prev_owner_ = nullptr;
++    Phase phase_ = Phase::Decode;
++    uint32_t m_ = 0;
++    uint32_t slots_ = 0;
++    bool started_ = false;
++    bool finished_ = false;
++    bool restored_ = false;
++
++    void restore() noexcept {
++        if (!restored_) {
++            restored_ = true;
++            t_step_owner = prev_owner_;
++        }
++    }
++
++public:
++    StepScope(StepProfiler *p, Phase phase, uint32_t m, void *stream, uint32_t slots = 1) noexcept
++        : p_(p), phase_(phase), m_(m), slots_(slots) {
++        prev_owner_ = t_step_owner;
++        if (!p_ || !p_->enabled_ || p_->active_) {
++            p_ = nullptr;
++            return;
++        }
++        if (p_->begin_step(stream)) {
++            t_step_owner = p_;
++            started_ = true;
++        } else {
++            p_ = nullptr;
++        }
++    }
++    ~StepScope() {
++        if (p_ && started_ && !finished_) p_->abort_step();
++        restore();
++    }
++    StepScope(const StepScope &) = delete;
++    StepScope &operator=(const StepScope &) = delete;
++
++    void set_bucket(Phase phase, uint32_t m, uint32_t slots = 1) noexcept {
++        if (p_) {
++            phase_ = phase;
++            m_ = m;
++            slots_ = slots;
++        }
++    }
++    bool finish() noexcept {
++        if (!p_ || !started_ || finished_) return true;
++        finished_ = true;
++        const bool ok = p_->finish_step(phase_, m_, slots_);
++        restore();
++        return ok;
++    }
++};
++
++class StageScope {
++    StepProfiler *p_ = nullptr;
++    StepProfiler *prev_top_prof_ = nullptr;
++    uint32_t prev_top_idx_ = kNoFrame;
++    void *stream_ = nullptr;
++    uint32_t idx_ = kNoFrame;
++    bool pushed_ = false;
++
++public:
++    StageScope(StepProfiler *p, Stage stage, void *stream = nullptr) noexcept
++        : p_(p), stream_(stream) {
++        if (!p_ || !p_->enabled_ || !p_->active_ || !p_->accessible_on_thread()) {
++            p_ = nullptr;
++            return;
++        }
++        const uint32_t parent =
++            (t_top_prof == p_ && t_top_idx != kNoFrame) ? t_top_idx : kNoFrame;
++        const uint8_t depth =
++            parent != kNoFrame ? uint8_t(p_->frames_[parent].depth + 1u) : uint8_t(0);
++        if (depth >= kMaxStackDepth) {
++            p_->total_stack_overflows_.fetch_add(1, std::memory_order_relaxed);
++            return;
++        }
++        const uint32_t idx = p_->frame_count_.fetch_add(1, std::memory_order_relaxed);
++        if (idx >= kMaxFrames) {
++            p_->total_frame_overflows_.fetch_add(1, std::memory_order_relaxed);
++            return;
++        }
++        idx_ = idx;
++        Frame &f = p_->frames_[idx_];
++        f = Frame{};
++        f.stage = uint8_t(stage);
++        f.parent = parent;
++        f.depth = depth;
++        f.start_ns = p_->now();
++        if (p_->gpu_step_ok_.load(std::memory_order_relaxed)) {
++            if (p_->suppress_depth_ > 0) {
++                f.flags = 1u;
++                p_->pending_suppressed_.fetch_add(1, std::memory_order_relaxed);
++            } else {
++                const uint32_t slot = p_->event_cursor_.fetch_add(1, std::memory_order_relaxed);
++                if (slot < kMaxGpuEvents) {
++                    if (p_->ev_.record(p_->ev_.ctx, p_->events_[slot], stream_)) {
++                        f.evt_start = slot;
++                    } else {
++                        p_->total_gpu_errors_.fetch_add(1, std::memory_order_relaxed);
++                        p_->gpu_step_ok_.store(false, std::memory_order_relaxed);
++                    }
++                } else {
++                    p_->total_gpu_pool_overflows_.fetch_add(1, std::memory_order_relaxed);
++                    p_->gpu_step_ok_.store(false, std::memory_order_relaxed);
++                }
++            }
++        }
++        prev_top_prof_ = t_top_prof;
++        prev_top_idx_ = t_top_idx;
++        t_top_prof = p_;
++        t_top_idx = idx_;
++        pushed_ = true;
++    }
++    ~StageScope() {
++        if (!pushed_) return;
++        t_top_prof = prev_top_prof_;
++        t_top_idx = prev_top_idx_;
++        Frame &f = p_->frames_[idx_];
++        f.end_ns = p_->now();
++        if (p_->gpu_step_ok_.load(std::memory_order_relaxed) && f.evt_start != kNoFrame) {
++            const uint32_t slot = p_->event_cursor_.fetch_add(1, std::memory_order_relaxed);
++            if (slot < kMaxGpuEvents) {
++                if (p_->ev_.record(p_->ev_.ctx, p_->events_[slot], stream_)) {
++                    f.evt_end = slot;
++                } else {
++                    p_->total_gpu_errors_.fetch_add(1, std::memory_order_relaxed);
++                    p_->gpu_step_ok_.store(false, std::memory_order_relaxed);
++                }
++            } else {
++                p_->total_gpu_pool_overflows_.fetch_add(1, std::memory_order_relaxed);
++                p_->gpu_step_ok_.store(false, std::memory_order_relaxed);
++            }
++        }
++        pushed_ = false;
++    }
++    StageScope(const StageScope &) = delete;
++    StageScope &operator=(const StageScope &) = delete;
++};
++
++class CaptureSuppressGuard {
++    StepProfiler *p_ = nullptr;
++
++public:
++    explicit CaptureSuppressGuard(StepProfiler *p) noexcept : p_(p) {
++        if (p_ && p_->active_) ++p_->suppress_depth_;
++    }
++    ~CaptureSuppressGuard() {
++        if (p_ && p_->suppress_depth_ > 0) --p_->suppress_depth_;
++    }
++    CaptureSuppressGuard(const CaptureSuppressGuard &) = delete;
++    CaptureSuppressGuard &operator=(const CaptureSuppressGuard &) = delete;
++};
++
++class LaneScope {
++    StepProfiler *p_ = nullptr;
++    StepProfiler *prev_ = nullptr;
++    StepProfiler *prev_top_prof_ = nullptr;
++    uint32_t prev_top_idx_ = kNoFrame;
++
++public:
++    explicit LaneScope(StepProfiler *p) noexcept
++        : p_(p), prev_(t_lane_owner), prev_top_prof_(t_top_prof), prev_top_idx_(t_top_idx) {
++        if (p_) t_lane_owner = p_;
++    }
++    ~LaneScope() {
++        if (!p_) return;
++        if (t_lane_owner == p_) t_lane_owner = prev_;
++        t_top_prof = prev_top_prof_;
++        t_top_idx = prev_top_idx_;
++    }
++    LaneScope(const LaneScope &) = delete;
++    LaneScope &operator=(const LaneScope &) = delete;
++};
++
++} // namespace hmrt::step_profile

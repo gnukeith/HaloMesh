@@ -1,0 +1,477 @@
+--- a/hip/linear.hip
++++ b/hip/linear.hip
+@@ -1,4 +1,5 @@
+ #include "common.hpp"
++#include "engram_operand.hpp"
+ #include "packed.hpp"
+ #include "grouped.hpp"
+ #include "selection.hpp"
+@@ -199,9 +200,19 @@
+ template <bool Fused, unsigned Lanes>
+ constexpr unsigned gemv_threads = Lanes == 32 && !Fused ? 256 : 128;
+ 
+-template <bool EightBit, bool Fused, unsigned Lanes, bool Grouped, bench::Load Policy>
++// The operand specialisations take the scale plane as one trailing argument,
++// so the stock instantiations keep their argument list and kernarg layout.
++template <class... Plane> __device__ inline const uint8_t *operand_scale(Plane... plane) {
++    const uint8_t *xs = nullptr;
++    if constexpr (sizeof...(Plane)) xs = (plane, ...);
++    return xs;
++}
++
++template <bool EightBit, bool Fused, unsigned Lanes, bool Grouped, bench::Load Policy,
++          class... Operand>
+ __global__ void gemv(const hm_bf16 *x, hm_weights w, hm_weights up, void *y, hm_dtype_t type,
+-                     unsigned n, unsigned blocks, uint32_t *err) {
++                     unsigned n, unsigned blocks, uint32_t *err, Operand... plane) {
++    const uint8_t *xs = operand_scale(plane...);
+     extern __shared__ Group a[];
+     if constexpr (Grouped) {
+         size_t g = blockIdx.y;
+@@ -220,7 +231,16 @@
+         unsigned count = min(gemv_capacity, blocks - start);
+         for (unsigned j = threadIdx.x; j < count * 4; j += threads) {
+             Eight v = load<Eight>(x + start * 32 + j * 8);
+-            quant_strip(a[j / 4], j % 4, v, err);
++            if constexpr (sizeof...(Operand)) {
++                // The producer already rounded these operands and stored the
++                // group scale. The GEMV group holds FP16 pairs, so widen.
++                if (!(j % 4)) a[j / 4].scale = operand_scale_value(xs[start + j / 4]);
++#pragma unroll
++                for (unsigned k = 0; k < 4; ++k)
++                    a[j / 4].pairs[(j % 4) * 4 + k] =
++                        Pair{_Float16(expand(v[2 * k])), _Float16(expand(v[2 * k + 1]))};
++            } else
++                quant_strip(a[j / 4], j % 4, v, err);
+         }
+         sync_lds();
+         if (col < n) {
+@@ -347,9 +367,10 @@
+ // A wave holds the activation rows and 16 weight columns in registers.
+ // Split K within one block so each group is decoded once, with no atomics
+ // or global workspace. Both half-waves need identical WMMA fragments.
+-template <bool EightBit, unsigned Waves, unsigned Bands, class X>
++template <bool EightBit, unsigned Waves, unsigned Bands, class X, class... Operand>
+ __global__ void small_gemm(const X *x, hm_weights w, void *y, hm_dtype_t type, unsigned m,
+-                           unsigned n, unsigned blocks, uint32_t *err) {
++                           unsigned n, unsigned blocks, uint32_t *err, Operand... plane) {
++    const uint8_t *xs = operand_scale(plane...);
+     unsigned tx = threadIdx.x, wave = tx / 32, half = tx / 16 % 2, lane = tx % 16;
+     unsigned row = blockIdx.y * (16 * Bands), col = blockIdx.x * 16 + lane;
+     size_t group = blockIdx.z, groups = gridDim.z;
+@@ -372,11 +393,21 @@
+             if (row + b * 16 >= m) break;
+             Fragment a = b ? fetch_activation(x, row + b * 16 + lane, half, m, blocks, z, groups)
+                            : in.x;
+-            float high = peak<16>(a, err);
+-            float sx = activation_scale(fmaxf(high, exchange<16>(high)));
+-            float inv = inverse_activation_scale(sx);
++            float sx;
++            if constexpr (sizeof...(Operand)) {
++                // Every lane owns its own row of the band, so the scale index
++                // carries the lane. A masked row keeps the scale a zero strip
++                // produces instead of reading outside the plane.
++                const unsigned lane_row = row + b * 16 + lane;
++                sx = operand_scale_value(lane_row < m ? xs[size_t(lane_row) * groups * blocks + z]
++                                                      : operand_floor_byte());
++            } else {
++                float high = peak<16>(a, err);
++                sx = activation_scale(fmaxf(high, exchange<16>(high)));
++                float inv = inverse_activation_scale(sx);
+ #pragma unroll
+-            for (int i = 0; i < 16; i++) a[i] = round_e4m3(expand(a[i]) * inv);
++                for (int i = 0; i < 16; i++) a[i] = round_e4m3(expand(a[i]) * inv);
++            }
+             Fragment ax = other_half(a);
+             Acc part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                 half ? ax : a, half ? bw : weight, Acc{});
+@@ -490,10 +521,12 @@
+         total[i] += part[i] * x.scale[r + 2 * i + half] * w.scale[W::scale_row(c, slot)];
+ }
+ 
+-template <bool EightBit, unsigned Cols, class X>
++template <bool EightBit, unsigned Cols, class X, class... Operand>
+ __global__ __launch_bounds__(2 * Cols) void gemm(const X *x, hm_weights w, void *y,
+                                                  hm_dtype_t type, unsigned m, unsigned n,
+-                                                 unsigned blocks, uint32_t *err) {
++                                                 unsigned blocks, uint32_t *err,
++                                                 Operand... plane) {
++    const uint8_t *xs = operand_scale(plane...);
+     constexpr bool packed = std::is_same_v<X, uint8_t>;
+     constexpr unsigned depth = WeightPanel<EightBit>::depth, stride = Cols / 2;
+     constexpr unsigned stages = depth > 2 ? 2 : depth;
+@@ -544,18 +577,29 @@
+ #pragma unroll
+                 for (unsigned b = 0; b < stages; ++b) {
+                     auto v = next_x[i][phase + b];
+-                    float high = peak<8>(v, err);
+-                    if constexpr (EightBit && !packed && Cols == 128) {
+-                        // Keep the wide FP8 tile's original LDS shuffle schedule.
+-                        for (int mask = 2; mask; mask >>= 1)
+-                            high = fmaxf(high, __shfl_xor(high, mask, 4));
+-                    } else
+-                        high = maximum<4>(high);
+-                    float sx = activation_scale(high);
+-                    float inv = inverse_activation_scale(sx);
+-                    if (!q) a[b].scale[r] = sx;
++                    if constexpr (sizeof...(Operand)) {
++                        if (!q) {
++                            // The stock fetch masks a row or group that is out
++                            // of range, so the scale read is masked the same way.
++                            a[b].scale[r] = operand_scale_value(
++                                row + r < m && z + phase + b < blocks
++                                    ? xs[size_t(row + r) * groups * blocks + z + phase + b]
++                                    : operand_floor_byte());
++                        }
++                    } else {
++                        float high = peak<8>(v, err);
++                        if constexpr (EightBit && !packed && Cols == 128) {
++                            // Keep the wide FP8 tile's original LDS shuffle schedule.
++                            for (int mask = 2; mask; mask >>= 1)
++                                high = fmaxf(high, __shfl_xor(high, mask, 4));
++                        } else
++                            high = maximum<4>(high);
++                        float sx = activation_scale(high);
++                        float inv = inverse_activation_scale(sx);
++                        if (!q) a[b].scale[r] = sx;
+ #pragma unroll
+-                    for (unsigned j = 0; j < 8; ++j) v[j] = round_e4m3(expand(v[j]) * inv);
++                        for (unsigned j = 0; j < 8; ++j) v[j] = round_e4m3(expand(v[j]) * inv);
++                    }
+                     a[b].data.put_strip(r, q, v);
+                 }
+             }
+@@ -677,6 +721,51 @@
+     return linear<true>(c, x, w, {}, y, type, m, n, k);
+ }
+ 
++// The Engram projection from a pre-rounded operand plane. operand[rows,2048]
++// holds the round_e4m3 code of every activation value and scale[rows,64] the
++// biased exponent of its 32-value group scale, so no activation conversion
++// runs here. This is the only shape with an operand specialisation and it is
++// not a general linear(): n, k and the output type are fixed, and rows is
++// bounded by the Engram chunk. Five kernels, one per reachable shape.
++hm_status_t hm_engram_operand_projection(hm_context c, const hm_bf16 *operand,
++                                         const uint8_t *scale, hm_weights w, float *y,
++                                         uint32_t rows) {
++    if (!valid(c) || !aligned(operand) || !scale || !aligned(w.data) || !w.scales ||
++        !aligned(y, 4) || !rows || rows > hm::operand_rows)
++        return HM_INVALID_ARGUMENT;
++    constexpr unsigned n = hm::operand_n, blocks = hm::operand_k / 32;
++    constexpr unsigned threads = gemv_threads<false, 32>, cols = threads / 32;
++    switch (hm::operand_kernel(rows)) {
++    case hm::OperandKernel::gemv:
++        gemv<true, false, 32, false, hm::bench::Load::nt, const uint8_t *>
++            <<<dim3((n + cols - 1) / cols, 1), threads,
++               std::min(blocks, gemv_capacity) * sizeof(Group), stream(c)>>>(
++                operand, w, {}, y, HM_FP32, n, blocks, c.device_error, scale);
++        break;
++    case hm::OperandKernel::small1:
++        small_gemm<true, 8, 1, hm_bf16, const uint8_t *>
++            <<<dim3((n + 15) / 16, (rows + 15) / 16, 1), 256, 0, stream(c)>>>(
++                operand, w, y, HM_FP32, rows, n, blocks, c.device_error, scale);
++        break;
++    case hm::OperandKernel::small2:
++        small_gemm<true, 8, 2, hm_bf16, const uint8_t *>
++            <<<dim3((n + 15) / 16, (rows + 31) / 32, 1), 256, 0, stream(c)>>>(
++                operand, w, y, HM_FP32, rows, n, blocks, c.device_error, scale);
++        break;
++    case hm::OperandKernel::gemm64:
++        gemm<true, 64, hm_bf16, const uint8_t *>
++            <<<dim3((n + 63) / 64, (rows + 63) / 64, 1), 128, 0, stream(c)>>>(
++                operand, w, y, HM_FP32, rows, n, blocks, c.device_error, scale);
++        break;
++    case hm::OperandKernel::gemm128:
++        gemm<true, 128, hm_bf16, const uint8_t *>
++            <<<dim3((n + 127) / 128, (rows + 63) / 64, 1), 256, 0, stream(c)>>>(
++                operand, w, y, HM_FP32, rows, n, blocks, c.device_error, scale);
++        break;
++    }
++    return launched();
++}
++
+ namespace {
+ __device__ Pair quant_pair(float v, float &s, unsigned *err) {
+     if (!isfinite(v)) reject(err);
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -29,6 +29,13 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++// The one operand-plane projection, defined in hip/linear.hip. operand holds
++// the round_e4m3 code of every activation value, scale the biased exponent of
++// its 32-value group scale. n, k and the output type are fixed; this is not a
++// general linear().
++hm_status_t hm_engram_operand_projection(hm_context, const hm_bf16 *operand, const uint8_t *scale,
++                                         hm_weights, float *y, uint32_t rows);
++
+ namespace hmrt {
+ 
+ /* Fixed DeepSeek-V4.1-Flash-1214 geometry shared by the reference Python
+@@ -243,6 +250,13 @@
+ constexpr size_t kEngramReserve = 256u << 20;
+ constexpr size_t kTier1BytesPerRow = 384;
+ constexpr size_t kEngramEmbedBytes = size_t(kEngramChunkRows) * 2048u * 2u;
++// Operand plane: 32 BF16 codes per group, one scale byte per group, both
++// indexed by row * 64 + group for the 2048-value Engram row.
++constexpr size_t kEngramOperandBytes = size_t(kEngramChunkRows) * 2048u * 2u;
++constexpr size_t kEngramOperandScaleBytes = size_t(kEngramChunkRows) * 64u;
++static_assert(kEngramOperandBytes == size_t(kEngramChunkRows) * 2048u * sizeof(uint16_t));
++static_assert(kEngramOperandScaleBytes == kEngramOperandBytes / 64u,
++              "one biased exponent byte per 32-value group of the operand plane");
+ constexpr size_t kEngramEmbedAllBytes = 3u * kEngramEmbedBytes;
+ constexpr size_t kEngramKvBytes = size_t(kEngramChunkRows) * 25600u * 2u;
+ constexpr size_t kEngramPartialF32Bytes = size_t(kEngramChunkRows) * 25600u * sizeof(float);
+@@ -1501,6 +1515,8 @@
+     hm_engram_tier0_t *eng_tier0[2] = {nullptr, nullptr};
+     hm_engram_cache_t *eng_tier1[2] = {nullptr, nullptr};
+     uint16_t *eng_embed = nullptr;  /* [kEngramChunkRows*2048] bf16 */
++    uint16_t *eng_operand = nullptr; /* [kEngramChunkRows*2048] rounded operands */
++    uint8_t *eng_operand_scale = nullptr; /* [kEngramChunkRows*64] biased exponent */
+     uint16_t *eng_embed_all = nullptr; /* [3*kEngramChunkRows*2048] bf16 when opt-in enabled */
+     float *eng_partial_f32 = nullptr;  /* [kEngramChunkRows*25600] fp32 when opt-in enabled */
+     uint8_t *eng_wkv_peer_w[2][2] = {}; /* replicated peer FP8 wkv weights (root only) */
+@@ -2279,6 +2295,12 @@
+ void dequant_engram_rows(const uint8_t *payload, uint16_t *out, uint32_t rows,
+                          const DecodeState *decode = nullptr, unsigned layer = 0,
+                          const uint64_t *guard = nullptr);
++// The same producer, writing the rounded operand and its scale bytes instead of
++// the BF16 row. The caller has no reader for eng_embed in that window.
++void dequant_engram_operand_rows(const uint8_t *payload, uint16_t *operand,
++                                 uint8_t *operand_scale, uint32_t rows,
++                                 const DecodeState *decode = nullptr, unsigned layer = 0,
++                                 const uint64_t *guard = nullptr);
+ bool cp_transfer(const CpBuffers *slot, const uint64_t *guard, const void *src, void *dst,
+                  unsigned bytes);
+ void engram_gate(const uint16_t *x, const uint16_t *kv, const uint16_t *qw, const uint16_t *kw,
+--- a/runtime/src/runtime_ops.hip
++++ b/runtime/src/runtime_ops.hip
+@@ -1,5 +1,6 @@
+ #include "../../hip/common.hpp"
+ #include "../../hip/hc.hpp"
++#include "../../hip/engram_operand.hpp"
+ #include "runtime_internal.hpp"
+ #include "engram_allgather.hpp"
+ #include "vision_order.hpp"
+@@ -747,6 +748,57 @@
+             dst[d] = bf16(fp8(p[d]) * e8m0(p[256 + d / 32]));
+     }
+ }
++static_assert(hm::operand_rows == kEngramChunkRows && hm::operand_k == 2048 &&
++              hm::operand_n == 25600,
++              "the operand kernels are specialised for the Engram row shape");
++static_assert(kEngramOperandBytes == size_t(hm::operand_rows) * hm::operand_k * 2u &&
++              kEngramOperandScaleBytes == size_t(hm::operand_rows) * hm::operand_k / 32u,
++              "the operand planes must cover every row the projection reads");
++// The stock producer arithmetic plus the once-per-group operand plane. The lane
++// assignment is unchanged (thread d owns element d of a 256-value column), so
++// one 32-value group is exactly one wave32 and the launcher must keep 256
++// threads per row; any other block size fails fast instead of reading the scale
++// bytes as data. The group peak is taken per 8-value strip with the 1e-4 floor
++// applied per strip, exactly as the consumer does: a single 32-lane maximum
++// would differ when one strip holds inf and another holds NaN, because
++// fmaxf(1.e-4f, NaN) hides the NaN strip's magnitude. No extra launch, no
++// lookup, no cross-row state, and no BF16 row: the caller has no reader for
++// eng_embed in this window.
++__global__ void k_dequant_engram_operand(const uint8_t *payload, uint16_t *operand,
++                                         uint8_t *operand_scale, const DecodeState *decode,
++                                         unsigned layer, const uint64_t *guard, uint32_t *err) {
++    uint32_t r = blockIdx.x;
++    const uint32_t lane = threadIdx.x & 31u;
++    if (blockDim.x != 256) {
++        if (!threadIdx.x) hm::reject(err);
++        return;
++    }
++    if (decode) {
++        auto seen = __hip_atomic_load(guard,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM);
++        if (!valid_signal(seen,1)) {
++            if (!threadIdx.x) hm::reject(err);
++            const uint8_t floor_byte = hm::operand_floor_byte();
++            for (unsigned i = threadIdx.x; i < 2048; i += blockDim.x) operand[r*2048+i] = 0;
++            for (unsigned i = threadIdx.x; i < 64; i += blockDim.x)
++                operand_scale[r*64+i] = floor_byte;
++            return;
++        }
++        payload = decode->engram[layer];
++    }
++    for (int col = 0; col < 8; ++col) {
++        const uint8_t *p = payload + (size_t(r) * 8 + col) * HM_ENGRAM_ROW_SLOT_BYTES;
++        const uint32_t d = threadIdx.x;
++        const uint16_t v = bf16(fp8(p[d]) * e8m0(p[256 + d / 32]));
++        unsigned high = unsigned(v) & 0x7fffu;
++        for (int m = 1; m < 8; m <<= 1) high = max(high, __shfl_xor(high, m, 8));
++        if (high >= 0x7f80u) hm::reject(err);
++        float sx = hm::activation_scale(hm::maximum<32>(fmaxf(1.e-4f, expand(uint16_t(high)))));
++        float inv = hm::inverse_activation_scale(sx);
++        if (!lane)
++            operand_scale[size_t(r) * 64 + col * 8 + (d >> 5)] = hm::operand_scale_byte(sx);
++        operand[size_t(r) * 2048 + col * 256 + d] = hm::round_e4m3(expand(v) * inv);
++    }
++}
+ __global__ void k_engram_gate(const uint16_t *x, const uint16_t *kv, const uint16_t *qw,
+                               const uint16_t *kw, const uint8_t *mask, uint16_t *out) {
+     __shared__ float sh[8];
+@@ -5178,6 +5230,13 @@
+                          const DecodeState *decode, unsigned layer, const uint64_t *guard) {
+     if (rows) k_dequant_engram<<<rows,256,0,g_stream>>>(payload,out,decode,layer,guard,g_err);
+ }
++void dequant_engram_operand_rows(const uint8_t *payload, uint16_t *operand,
++                                 uint8_t *operand_scale, uint32_t rows,
++                                 const DecodeState *decode, unsigned layer,
++                                 const uint64_t *guard) {
++    if (rows) k_dequant_engram_operand<<<rows,256,0,g_stream>>>(
++        payload,operand,operand_scale,decode,layer,guard,g_err);
++}
+ 
+ bool cp_transfer(const CpBuffers *slot, const uint64_t *guard, const void *src, void *dst,
+                  unsigned bytes) {
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -448,14 +448,30 @@
+             gate(r0,cnt);
+             continue;
+         }
++        // Guarded selection: the operand plane serves the unpadded projection
++        // only. Nothing reads eng_embed in that window, so the producer writes
++        // the rounded operand and its scale bytes instead of the BF16 row, and
++        // the projection skips the activation conversion. A padded launch keeps
++        // the stock producer and the stock projection.
++        const unsigned launch = tile.launch(cnt,true);
+         if (e.cp_capture()) {
+             const uint64_t *guard = nullptr;
+             auto status = e.cp->wait_engram(e,layer_idx,&guard);
+             if (status != HM_ENGINE_OK) return status;
+-            ops::dequant_engram_rows(nullptr,e.eng_embed,cnt,e.decode,layer_idx,guard);
++            if (launch == cnt)
++                ops::dequant_engram_operand_rows(nullptr,e.eng_operand,e.eng_operand_scale,
++                                                 cnt,e.decode,layer_idx,guard);
++            else
++                ops::dequant_engram_rows(nullptr,e.eng_embed,cnt,e.decode,layer_idx,guard);
+         } else {
+             if (!prefetch.wait(layer_idx,base+r0+cnt)) return HM_ENGINE_E_LOAD;
+-            ops::dequant_engram_rows(all_payloads+size_t(r0)*8*HM_ENGRAM_ROW_SLOT_BYTES,e.eng_embed,cnt);
++            if (launch == cnt)
++                ops::dequant_engram_operand_rows(
++                    all_payloads+size_t(r0)*8*HM_ENGRAM_ROW_SLOT_BYTES,
++                    e.eng_operand,e.eng_operand_scale,cnt);
++            else
++                ops::dequant_engram_rows(all_payloads+size_t(r0)*8*HM_ENGRAM_ROW_SLOT_BYTES,
++                                         e.eng_embed,cnt);
+         }
+         hm_context ctx = ctx_of(e);
+         hm_weights ww{wkv.ptr, wkv_scale.ptr};
+@@ -463,9 +479,10 @@
+             return hm_fp8_ue8m0_gemm_wmma_bf16(ctx,x,ww,out,HM_FP32,n,25600,2048) == HM_OK
+                 ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+         };
+-        unsigned launch = tile.launch(cnt,true);
+-        auto st = launch == cnt ? project(e.eng_embed,cnt,e.tmp_f32) :
+-            padded_projection(e,e.eng_embed,e.tmp_f32,cnt,launch,2048,25600,project);
++        auto st = launch == cnt
++            ? (hm_engram_operand_projection(ctx,e.eng_operand,e.eng_operand_scale,ww,e.tmp_f32,
++                                            cnt) == HM_OK ? HM_ENGINE_OK : HM_ENGINE_E_HIP)
++            : padded_projection(e,e.eng_embed,e.tmp_f32,cnt,launch,2048,25600,project);
+         if (st != HM_ENGINE_OK) return st;
+         if (!overlap) {
+             auto status = e.cp_capture() ? e.cp->reduce(e,e.tmp_f32,e.eng_kv_bf16,cnt*25600,true)
+--- a/runtime/src/workspace.cpp
++++ b/runtime/src/workspace.cpp
+@@ -108,6 +108,8 @@
+     sliced(&Engine::group_last_dev,4);
+     scratch(&Engine::hc_counters,256);
+     scratch(&Engine::eng_embed,kEngramEmbedBytes);
++    scratch(&Engine::eng_operand,kEngramOperandBytes);
++    scratch(&Engine::eng_operand_scale,kEngramOperandScaleBytes);
+     scratch(&Engine::eng_kv_bf16,kEngramKvBytes);
+     scratch(&Engine::eng_embed_all,e.engram_allgather_embed ? kEngramEmbedAllBytes : 0);
+     scratch(&Engine::eng_partial_f32,e.engram_allgather_embed ? kEngramPartialF32Bytes : 0);
+--- a/runtime/src/prefix.cpp
++++ b/runtime/src/prefix.cpp
+@@ -584,6 +584,10 @@
+                      other ? other->seq_page_table_tmp : nullptr);
+                 uniq(lane->hc_counters, 256, other ? other->hc_counters : nullptr);
+                 uniq(lane->eng_embed, kEngramEmbedBytes, other ? other->eng_embed : nullptr);
++                uniq(lane->eng_operand, kEngramOperandBytes,
++                     other ? other->eng_operand : nullptr);
++                uniq(lane->eng_operand_scale, kEngramOperandScaleBytes,
++                     other ? other->eng_operand_scale : nullptr);
+                 uniq(lane->eng_kv_bf16, kEngramKvBytes, other ? other->eng_kv_bf16 : nullptr);
+                 uniq(lane->eng_embed_all, kEngramEmbedAllBytes,
+                      other ? other->eng_embed_all : nullptr);
+--- a/runtime/tests/test_runtime.cpp
++++ b/runtime/tests/test_runtime.cpp
+@@ -5062,6 +5062,10 @@
+     constexpr unsigned rows = 2*kEngramChunkRows+3, base = 7;
+     e.eng_reader[0] = reinterpret_cast<hm_engram_reader_t *>(&job);
+     e.eng_embed = gpu.alloc<uint16_t>(kEngramEmbedBytes/2);
++    // The operand path writes rows*2048 codes and rows*64 scale bytes, and the
++    // largest chunk is kEngramChunkRows, so both planes are sized exactly.
++    e.eng_operand = gpu.alloc<uint16_t>(kEngramOperandBytes/2);
++    e.eng_operand_scale = gpu.alloc<uint8_t>(kEngramOperandScaleBytes);
+     e.eng_kv_bf16 = gpu.alloc<uint16_t>(kEngramKvBytes/2);
+     e.tmp_f32 = gpu.alloc<float>(kTmpF32Bytes/4);
+     e.row_mask_dev = gpu.upload(std::vector<uint8_t>(rows+base,1));
+--- /dev/null
++++ b/hip/engram_operand.hpp
+@@ -0,0 +1,60 @@
++#pragma once
++// Engram operand plane: the producer rounds each 32-value activation group
++// once, so the projection kernels do not repeat it.
++//
++// The Engram producer already materialises the 2048-value BF16 row, and every
++// output-column tile of the projection then repeats peak -> activation_scale
++// -> round_e4m3 on the same group: 3200, 1600, 400 or 200 times per row. Those
++// three steps depend on no output column, weight, peer or user, so the producer
++// runs them once and stores the rounded operand beside the group's biased
++// exponent byte: 32 BF16 codes plus one byte, 65 B per group, against the 64 B
++// the stock consumer reads and converts again.
++//
++// Nothing here is a cache. There is no key, no lookup, no eviction, no
++// cross-request or cross-user state, and no weight is touched.
++//
++// Requires common.hpp for hm::reject and wave.hpp for hm::maximum; every
++// including translation unit has both.
++#include <cmath>
++#include <cstdint>
++#include "formats.hpp"
++
++// formats.hpp undefines HM_INLINE on the way out, so this header carries its own.
++#ifdef __HIPCC__
++#define HM_OP_INLINE __host__ __device__ __forceinline__
++#else
++#define HM_OP_INLINE inline
++#endif
++
++namespace hm {
++
++// The one shape that has an operand specialisation: Engram rows.
++constexpr unsigned operand_rows = 256, operand_n = 25600, operand_k = 2048;
++
++// The group scale is always a normal positive power of two, so one biased
++// exponent byte reproduces activation_scale() bit for bit. Only bytes 105..247
++// are reachable, which host/diff.cpp proves over the whole 16-bit activation
++// space, so no byte has to be reserved.
++HM_OP_INLINE uint8_t operand_scale_byte(float sx) { return uint8_t(bits(sx) >> 23); }
++HM_OP_INLINE float operand_scale_value(uint8_t e) { return real(uint32_t(e) << 23); }
++
++// The scale a zero strip produces in the stock path. A masked tile must not
++// read outside the operand plane, so it takes this byte instead.
++HM_OP_INLINE uint8_t operand_floor_byte() {
++    return operand_scale_byte(activation_scale(fmaxf(1.e-4f, 0.f)));
++}
++
++// Which kernel a row count selects. This repeats the stock launch_gemv and
++// launch_gemm rules at the one shape that has an operand specialisation, so a
++// change to either must be mirrored here; host/diff.cpp checks every row count
++// against the stock rules. k is fixed, so blocks is always 64: the GEMV takes
++// 32 lanes and small_gemm takes eight waves.
++enum class OperandKernel { gemv, small1, small2, gemm64, gemm128 };
++HM_OP_INLINE OperandKernel operand_kernel(unsigned rows) {
++    if (rows == 1) return OperandKernel::gemv;
++    unsigned cols = gemm_cols(rows, operand_n);
++    if (cols == 16) return rows > 16 ? OperandKernel::small2 : OperandKernel::small1;
++    return cols == 64 ? OperandKernel::gemm64 : OperandKernel::gemm128;
++}
++} // namespace hm
++#undef HM_OP_INLINE

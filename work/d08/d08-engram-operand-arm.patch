@@ -1,0 +1,256 @@
+diff -ruN a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -7,6 +7,14 @@
+ if(HALOMESH_TIER1_EAGER_FUSIONS)
+     set(HM_TIER1_DEF 1)
+ endif()
++# Build-time A/B arm for the Engram operand plane. OFF keeps the stock Engram
++# producer and projection and reserves no operand plane. Every target in this
++# directory sees the same value, so one artefact cannot mix arms.
++option(HALOMESH_ENGRAM_OPERAND_ARM "Build the Engram operand-plane A/B arm (default OFF)" OFF)
++set(HM_ENGRAM_OPERAND_DEF 0)
++if(HALOMESH_ENGRAM_OPERAND_ARM)
++    set(HM_ENGRAM_OPERAND_DEF 1)
++endif()
+ if(NOT TARGET_GPU_ARCH MATCHES "^gfx11[0-9a-f][0-9a-f]$")
+     message(FATAL_ERROR "The 16-element BF16 WMMA fragments require a gfx11 target")
+ endif()
+@@ -16,7 +24,7 @@
+ set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ set(CMAKE_CXX_EXTENSIONS OFF)
+-add_compile_definitions(__HIP_PLATFORM_AMD__)
++add_compile_definitions(__HIP_PLATFORM_AMD__ HM_ENGRAM_OPERAND_ARM=${HM_ENGRAM_OPERAND_DEF})
+ 
+ find_program(HIPCC hipcc REQUIRED)
+ find_program(PYTHON3 python3 REQUIRED)
+@@ -64,6 +72,7 @@
+             -Wall -Wextra -Werror -fPIC -fvisibility=hidden
+             -fno-fast-math -ffp-contract=off
+             -DHM_TIER1_EAGER_FUSIONS=${HM_TIER1_DEF}
++            -DHM_ENGRAM_OPERAND_ARM=${HM_ENGRAM_OPERAND_DEF}
+             -I${ROOT}/include -I${KERNEL_INC} -I${TRANSPORT_INC}
+             -MMD -MF "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.d"
+             -c "${ROOT}/src/runtime_ops.hip"
+@@ -186,6 +195,14 @@
+ add_test(NAME runtime_tests COMMAND test_runtime)
+ add_test(NAME vision_exact COMMAND vision_exact)
+ 
++# Host-only: hip/formats.hpp and hip/engram_operand.hpp need no GPU. Compiled in
++# both arms so every build qualifies the operand instrument it links.
++add_executable(test_engram_operand_arm tests/test_engram_operand_arm.cpp)
++target_compile_options(test_engram_operand_arm PRIVATE -Wall -Wextra -Werror
++    -fno-fast-math -ffp-contract=off)
++target_compile_features(test_engram_operand_arm PRIVATE cxx_std_20)
++add_test(NAME engram_operand_arm COMMAND test_engram_operand_arm)
++
+ if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_CURRENT_BINARY_DIR AND
+    NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/.gitignore")
+     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/.gitignore" "*\n")
+diff -ruN a/runtime/src/forward.cpp b/runtime/src/forward.cpp
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -448,23 +448,30 @@
+             gate(r0,cnt);
+             continue;
+         }
++#if HM_ENGRAM_OPERAND_ARM
+         // Guarded selection: the operand plane serves the unpadded projection
+         // only. Nothing reads eng_embed in that window, so the producer writes
+         // the rounded operand and its scale bytes instead of the BF16 row, and
+         // the projection skips the activation conversion. A padded launch keeps
+         // the stock producer and the stock projection.
+         const unsigned launch = tile.launch(cnt,true);
++#endif
+         if (e.cp_capture()) {
+             const uint64_t *guard = nullptr;
+             auto status = e.cp->wait_engram(e,layer_idx,&guard);
+             if (status != HM_ENGINE_OK) return status;
++#if HM_ENGRAM_OPERAND_ARM
+             if (launch == cnt)
+                 ops::dequant_engram_operand_rows(nullptr,e.eng_operand,e.eng_operand_scale,
+                                                  cnt,e.decode,layer_idx,guard);
+             else
+                 ops::dequant_engram_rows(nullptr,e.eng_embed,cnt,e.decode,layer_idx,guard);
++#else
++            ops::dequant_engram_rows(nullptr,e.eng_embed,cnt,e.decode,layer_idx,guard);
++#endif
+         } else {
+             if (!prefetch.wait(layer_idx,base+r0+cnt)) return HM_ENGINE_E_LOAD;
++#if HM_ENGRAM_OPERAND_ARM
+             if (launch == cnt)
+                 ops::dequant_engram_operand_rows(
+                     all_payloads+size_t(r0)*8*HM_ENGRAM_ROW_SLOT_BYTES,
+@@ -472,6 +479,9 @@
+             else
+                 ops::dequant_engram_rows(all_payloads+size_t(r0)*8*HM_ENGRAM_ROW_SLOT_BYTES,
+                                          e.eng_embed,cnt);
++#else
++            ops::dequant_engram_rows(all_payloads+size_t(r0)*8*HM_ENGRAM_ROW_SLOT_BYTES,e.eng_embed,cnt);
++#endif
+         }
+         hm_context ctx = ctx_of(e);
+         hm_weights ww{wkv.ptr, wkv_scale.ptr};
+@@ -479,10 +489,16 @@
+             return hm_fp8_ue8m0_gemm_wmma_bf16(ctx,x,ww,out,HM_FP32,n,25600,2048) == HM_OK
+                 ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+         };
++#if HM_ENGRAM_OPERAND_ARM
+         auto st = launch == cnt
+             ? (hm_engram_operand_projection(ctx,e.eng_operand,e.eng_operand_scale,ww,e.tmp_f32,
+                                             cnt) == HM_OK ? HM_ENGINE_OK : HM_ENGINE_E_HIP)
+             : padded_projection(e,e.eng_embed,e.tmp_f32,cnt,launch,2048,25600,project);
++#else
++        unsigned launch = tile.launch(cnt,true);
++        auto st = launch == cnt ? project(e.eng_embed,cnt,e.tmp_f32) :
++            padded_projection(e,e.eng_embed,e.tmp_f32,cnt,launch,2048,25600,project);
++#endif
+         if (st != HM_ENGINE_OK) return st;
+         if (!overlap) {
+             auto status = e.cp_capture() ? e.cp->reduce(e,e.tmp_f32,e.eng_kv_bf16,cnt*25600,true)
+diff -ruN a/runtime/src/prefix.cpp b/runtime/src/prefix.cpp
+--- a/runtime/src/prefix.cpp
++++ b/runtime/src/prefix.cpp
+@@ -584,10 +584,12 @@
+                      other ? other->seq_page_table_tmp : nullptr);
+                 uniq(lane->hc_counters, 256, other ? other->hc_counters : nullptr);
+                 uniq(lane->eng_embed, kEngramEmbedBytes, other ? other->eng_embed : nullptr);
++#if HM_ENGRAM_OPERAND_ARM
+                 uniq(lane->eng_operand, kEngramOperandBytes,
+                      other ? other->eng_operand : nullptr);
+                 uniq(lane->eng_operand_scale, kEngramOperandScaleBytes,
+                      other ? other->eng_operand_scale : nullptr);
++#endif
+                 uniq(lane->eng_kv_bf16, kEngramKvBytes, other ? other->eng_kv_bf16 : nullptr);
+                 uniq(lane->eng_embed_all, kEngramEmbedAllBytes,
+                      other ? other->eng_embed_all : nullptr);
+diff -ruN a/runtime/src/runtime_internal.hpp b/runtime/src/runtime_internal.hpp
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -29,6 +29,17 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++// Build-time A/B arm for the Engram operand plane. 0 keeps the stock Engram
++// producer and projection and reserves no operand plane; 1 builds the operand
++// arm. The build defines it for every translation unit, so one artefact cannot
++// mix arms and no runtime knob can diverge between ranks.
++#ifndef HM_ENGRAM_OPERAND_ARM
++#define HM_ENGRAM_OPERAND_ARM 0
++#endif
++#if HM_ENGRAM_OPERAND_ARM != 0 && HM_ENGRAM_OPERAND_ARM != 1
++#error "HM_ENGRAM_OPERAND_ARM must be 0 (stock Engram path) or 1 (operand-plane arm)"
++#endif
++
+ // The one operand-plane projection, defined in hip/linear.hip. operand holds
+ // the round_e4m3 code of every activation value, scale the biased exponent of
+ // its 32-value group scale. n, k and the output type are fixed; this is not a
+diff -ruN a/runtime/src/workspace.cpp b/runtime/src/workspace.cpp
+--- a/runtime/src/workspace.cpp
++++ b/runtime/src/workspace.cpp
+@@ -108,8 +108,10 @@
+     sliced(&Engine::group_last_dev,4);
+     scratch(&Engine::hc_counters,256);
+     scratch(&Engine::eng_embed,kEngramEmbedBytes);
++#if HM_ENGRAM_OPERAND_ARM
+     scratch(&Engine::eng_operand,kEngramOperandBytes);
+     scratch(&Engine::eng_operand_scale,kEngramOperandScaleBytes);
++#endif
+     scratch(&Engine::eng_kv_bf16,kEngramKvBytes);
+     scratch(&Engine::eng_embed_all,e.engram_allgather_embed ? kEngramEmbedAllBytes : 0);
+     scratch(&Engine::eng_partial_f32,e.engram_allgather_embed ? kEngramPartialF32Bytes : 0);
+diff -ruN a/runtime/tests/test_engram_operand_arm.cpp b/runtime/tests/test_engram_operand_arm.cpp
+--- a/runtime/tests/test_engram_operand_arm.cpp
++++ b/runtime/tests/test_engram_operand_arm.cpp
+@@ -0,0 +1,90 @@
++// Host-only qualification of the Engram operand instrument. hip/formats.hpp and
++// hip/engram_operand.hpp are plain C++ when __HIPCC__ is undefined, so this runs
++// without a GPU and is compiled in both A/B arms. It refuses to build unless the
++// build made an explicit arm choice, and it reports the arm it was compiled for.
++#include "../../hip/engram_operand.hpp"
++
++#include <cstdio>
++
++#ifndef HM_ENGRAM_OPERAND_ARM
++#error "HM_ENGRAM_OPERAND_ARM must be defined by the build (0 stock, 1 operand arm)"
++#endif
++
++namespace {
++
++unsigned failures = 0;
++
++void expect(bool ok, const char *what) {
++    if (ok) return;
++    std::fprintf(stderr, "FAIL %s\n", what);
++    ++failures;
++}
++
++} // namespace
++
++int main() {
++    // One 2048-value row is 64 groups of 32, so a plane row is 64 scale bytes
++    // and the largest index a projection can read is 255 * 64 + 63.
++    expect(hm::operand_rows == 256u && hm::operand_k == 2048u && hm::operand_n == 25600u,
++           "operand geometry is the Engram row shape");
++    expect(hm::operand_k % 32u == 0u && hm::operand_k / 32u == 64u, "64 groups per row");
++    const size_t plane = size_t(hm::operand_rows) * hm::operand_k;
++    expect(plane * 2u == 1048576u, "operand plane is 1 MiB");
++    expect(plane / 32u == 16384u, "scale plane is 16 KiB");
++    expect(size_t(hm::operand_rows - 1) * 64u + 63u == plane / 32u - 1u,
++           "largest scale index is inside the plane");
++
++    // The stored biased exponent must reproduce activation_scale bit for bit
++    // over every reachable peak and must never land on a reserved byte. The
++    // peak is clamped to 1e-4 from below and reaches +inf from above.
++    expect(hm::operand_floor_byte() == 105u, "a zero strip keeps the 1e-4 floor scale");
++    expect(hm::operand_scale_byte(hm::activation_scale(1.0e-4f)) == 105u, "floor peak byte");
++    expect(hm::operand_scale_byte(hm::activation_scale(3.402823466e38f)) == 247u,
++           "largest finite peak byte");
++    expect(hm::operand_scale_byte(hm::activation_scale(INFINITY)) == 247u, "+inf peak byte");
++    float peak = 1.0e-4f;
++    for (unsigned step = 0; step < 200000u && peak < 3.0e38f; ++step) {
++        const float sx = hm::activation_scale(peak);
++        const unsigned byte = hm::operand_scale_byte(sx);
++        if (byte < 105u || byte > 247u) {
++            expect(false, "biased exponent stays in 105..247");
++            break;
++        }
++        if (hm::bits(hm::operand_scale_value(uint8_t(byte))) != hm::bits(sx)) {
++            expect(false, "scale byte round-trips activation_scale");
++            break;
++        }
++        peak *= 1.0009765625f;
++    }
++
++    // At this width the stock launcher picks 16-column tiles only for m <= 32,
++    // so its small_gemm always runs eight waves. The operand producer depends
++    // on that when it chooses the peak width.
++    for (unsigned rows = 1; rows <= hm::operand_rows; ++rows) {
++        const unsigned cols = hm::gemm_cols(rows, hm::operand_n);
++        if (cols == 16u) expect(rows <= 32u, "16-column tiles stay inside 32 rows");
++        const hm::OperandKernel kernel = hm::operand_kernel(rows);
++        if (rows == 1u)
++            expect(kernel == hm::OperandKernel::gemv, "one row uses the GEMV");
++        else if (cols == 16u)
++            expect(kernel == (rows > 16u ? hm::OperandKernel::small2 : hm::OperandKernel::small1),
++                   "16-column tiles pick the matching band count");
++        else
++            expect(kernel == (cols == 64u ? hm::OperandKernel::gemm64 : hm::OperandKernel::gemm128),
++                   "wide tiles pick the matching column count");
++        // The producer must combine peaks over the width the projection uses.
++        expect(hm::operand_half_peak(rows) ==
++                   (kernel == hm::OperandKernel::small1 || kernel == hm::OperandKernel::small2),
++               "producer peak width follows the projection kernel");
++    }
++
++    std::printf("engram operand arm %d: %s\n", HM_ENGRAM_OPERAND_ARM,
++                HM_ENGRAM_OPERAND_ARM
++                    ? "operand plane drives the unpadded Engram projection"
++                    : "stock Engram producer and projection, no operand plane reserved");
++    if (failures) {
++        std::fprintf(stderr, "%u check(s) failed\n", failures);
++        return 1;
++    }
++    return 0;
++}

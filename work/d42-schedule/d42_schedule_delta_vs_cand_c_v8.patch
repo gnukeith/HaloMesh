@@ -1,0 +1,216 @@
+--- a/kernels/hip/grouped.hpp
++++ b/kernels/hip/grouped.hpp
+@@ -67,7 +67,9 @@
+ };
+ 
+ HM_GROUPED size_t schedule_bytes(unsigned m) {
+-    return m <= 16 ? sizeof(DecodeSchedule<16>) : sizeof(DecodeSchedule<64>);
++    return m <= 16 ? sizeof(DecodeSchedule<16>)
++         : m <= 64 ? sizeof(DecodeSchedule<64>)
++                   : sizeof(DecodeSchedule<96>);
+ }
+ 
+ struct ExpertTile {
+--- a/kernels/hip/linear.hip
++++ b/kernels/hip/linear.hip
+@@ -2178,10 +2178,11 @@
+ }
+ 
+ // Keep a decoded weight group in registers while 16-job activation slabs
+-// pass through LDS. Even an expert selected by all 64 rows is read once.
+-template <bool First, bool Shared, unsigned Limit = 64, unsigned Full = 0>
+-__device__ __forceinline__ void dedup_long(const auto &p, DecodeScratch<64> s,
+-                                          const ExpertJobs<64> &list, Group *cache,
++// pass through LDS. Even an expert selected by all 96 rows is read once.
++template <bool First, bool Shared, unsigned Limit = 64, unsigned Full = 0,
++          unsigned Size = 64>
++__device__ __forceinline__ void dedup_long(const auto &p, DecodeScratch<Size> s,
++                                          const ExpertJobs<Size> &list, Group *cache,
+                                           float (*gate)[32], unsigned rows, unsigned *err) {
+     const auto &w = expert<Shared>(p, Shared ? p.experts : list.id);
+     constexpr unsigned lanes = First ? 32 : 8, slab = 16, words = sizeof(Group) / 4;
+@@ -2221,10 +2222,14 @@
+             };
+             consume.template operator()<0>();
+             consume.template operator()<16>();
+-            if constexpr (Limit == 64) {
++            if constexpr (Limit == 64 || Limit == 96) {
+                 consume.template operator()<32>();
+                 consume.template operator()<48>();
+             }
++            if constexpr (Limit == 96) {
++                consume.template operator()<64>();
++                consume.template operator()<80>();
++            }
+         }
+ #pragma unroll
+         for (unsigned r = 0; r < Limit; ++r) {
+@@ -2254,30 +2259,32 @@
+     unsigned entry = blockIdx.y + skip_shared;
+     if (!s.schedule->count || entry > s.schedule->long_count) return;
+     static_assert((Size == 16 && (Limit == 8 || Limit == 16)) ||
+-                  (Size == 64 && (Limit == 32 || Limit == 64)));
++                  (Size == 64 && (Limit == 32 || Limit == 64)) ||
++                  (Size == 96 && Limit == 96));
+     constexpr unsigned rows = Limit == 8 ? 8 : 16;
+     // Small decode has at least five shared rows. Routed lists contain
+     // at least two jobs, or at least four after the short tail is handled.
+-    constexpr unsigned capacity = First ? 32 : Limit == 64 ? 16 : Limit == 8 ? 24 : 32;
++    constexpr unsigned capacity =
++        First ? 32 : (Limit == 64 || Limit == 96) ? 16 : Limit == 8 ? 24 : 32;
+     // Above 32 rows the shared expert fills two slabs. A routed list
+     // reaching dedup_long fills at least one.
+-    constexpr unsigned full = Limit == 64 ? 16 : 0;
++    constexpr unsigned full = (Limit == 64 || Limit == 96) ? 16 : 0;
+     __shared__ Group cache[(rows + 1) * capacity];
+     __shared__ float tile[First ? Limit : 1][32];
+     if (!entry) {
+         const auto &unused = s.schedule->active[0];
+-        if constexpr (Size == 64)
++        if constexpr (Size == 64 || Size == 96)
+             dedup_long<First, true, Limit, 2 * full>(p, s, unused, cache, tile, p.m, err);
+         else
+             dedup_rows<rows, First, true, capacity, Policy, Limit == 8 ? 5 : 0>(
+                 p, s, unused, cache, tile, err, p.m);
+     } else {
+         const auto &list = s.schedule->active[8 * Size - entry];
+-        if constexpr (Size == 64)
++        if constexpr (Size == 64 || Size == 96)
+             if (list.count > 16)
+                 return dedup_long<First, false, Limit, full>(
+                     p, s, list, cache, tile, list.count, err);
+-        if constexpr (Limit == 64) {
++        if constexpr (Limit == 64 || Limit == 96) {
+             // Seven rows at twice the depth still fit in 17 strips.
+             if (list.count <= 7)
+                 return dedup_rows<7, First, false, 2 * capacity, Policy>(
+@@ -2312,8 +2319,10 @@
+     __shared__ float tile[First ? max_rows : 1][32];
+     if constexpr (Size > 16 && !short_only) {
+         static_assert(M == 16);
++        constexpr unsigned limit = Size == 96 ? 96 : 64;
+         if (Shared || list.count > M)
+-            return dedup_long<First, Shared>(p, s, list, cache, tile, Shared ? p.m : list.count, err);
++            return dedup_long<First, Shared, limit>(p, s, list, cache, tile,
++                                                   Shared ? p.m : list.count, err);
+     }
+     if constexpr (!Shared) {
+         auto exact = [&]<unsigned Rows>() {
+@@ -2398,7 +2407,7 @@
+ 
+ size_t hm_moe_decode_dedup_scratch_bytes(unsigned m, unsigned k, unsigned h, unsigned experts,
+                                          unsigned topk) {
+-    if (!m || m > 64 || !topk || topk > 8 || experts < topk || experts > 512 ||
++    if (!m || m > 96 || !topk || topk > 8 || experts < topk || experts > 512 ||
+         !k || k % 32 || k > 65536 || !h || h % 32 || h > 65536)
+         return 0;
+     size_t jobs = m * (topk + 1);
+@@ -2426,7 +2435,8 @@
+         constexpr bool split = M <= 3;
+         constexpr unsigned short_cap = M <= 2 ? M : 3;
+         if (use_fused) {
+-            constexpr unsigned sched_threads = Size == 16 ? 256 : 512;
++            constexpr unsigned sched_threads =
++                Size == 16 ? 256 : Size == 64 ? 512 : 1024;
+             constexpr unsigned sched_waves = sched_threads / 32;
+             const unsigned quant_blocks = (p.m * (p.k / 32) + sched_waves - 1) / sched_waves;
+             if (logits)
+@@ -2445,7 +2455,8 @@
+                 small_schedule<M><<<1, 64, 0, stream(c)>>>(p, c.device_error);
+             else
+                 dedup_schedule<Size, split>
+-                    <<<1, Size == 16 ? 256 : 512, 0, stream(c)>>>(p, c.device_error);
++                    <<<1, (Size == 16 ? 256 : Size == 64 ? 512 : 1024), 0, stream(c)>>>(
++                        p, c.device_error);
+             if (launched() != HM_OK) return HM_HIP_ERROR;
+             dedup_quant<Size><<<(p.m * (p.k / 32) + 3) / 4, 128, 0, stream(c)>>>(p, c.device_error);
+             if (launched() != HM_OK) return HM_HIP_ERROR;
+@@ -2491,7 +2502,8 @@
+         if (p.m <= 16) return run.template operator()<3>();
+         if constexpr (Policy == bench::Load::nt) {
+             if (p.m <= 32) return run.template operator()<3, 64>();
+-            return run.template operator()<3, 64, 64>();
++            if (p.m <= 64) return run.template operator()<3, 64, 64>();
++            return run.template operator()<3, 96, 96>();
+         }
+     }
+     if (!native && !allow_split && p.topk == 6 && p.m >= 5 && p.m <= 8)
+@@ -2499,7 +2511,10 @@
+     if (p.m <= 4) return run.template operator()<4>();
+     if (p.m <= 8) return run.template operator()<8>();
+     if (p.m <= 16) return run.template operator()<16>();
+-    if constexpr (Policy == bench::Load::nt) return run.template operator()<16, 64>();
++    if constexpr (Policy == bench::Load::nt) {
++        if (p.m <= 64) return run.template operator()<16, 64>();
++        return run.template operator()<16, 96, 96>();
++    }
+     return HM_INVALID_ARGUMENT;
+ }
+ 
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -235,6 +235,7 @@
+ constexpr uint32_t kEngramChunkRows = 256;
+ constexpr uint32_t kMoeGroupedMaxRows = kAttnBatchRows;
+ constexpr uint32_t kDedupChunkRows = 64;
++constexpr uint32_t kDedupWideRows = 96;
+ constexpr size_t kTmpF32Bytes = 32u * 1024u * 1024u;
+ constexpr size_t kTmpBf16Bytes = 64u << 20;
+ constexpr size_t kSeqPageTableTmpBytes = size_t(kSeqPageTableTmpRows) * kPageTableStride * 4u;
+@@ -1553,6 +1554,8 @@
+ static_assert(kMrFfnMaxRows == kDedupChunkRows);
+ static_assert(kMrFfnMaxRows <= kSpecBatchRows && kMrFfnMaxRows <= kAttnBatchRows &&
+               kMrFfnMaxRows <= kMaxRows);
++static_assert(kDedupWideRows > kDedupChunkRows && kDedupWideRows <= kSpecBatchRows &&
++              kDedupWideRows <= kAttnBatchRows && kDedupWideRows <= kMaxRows);
+ static_assert(kMrFfnExperts == kExperts && kMrFfnTopK == kTopK);
+ static_assert(size_t(kMrFfnMaxRows) * kHidden * sizeof(float) <= kRdmaMaxPayload);
+ 
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -1527,7 +1527,12 @@
+     float *partial = reduction.dest(e.moe_f32);
+     if (experts == kExperts && topk == kTopK) {
+         if (!L.experts_dev) return HM_ENGINE_E_HIP;
+-        if (slice.original >= e.grouped_min) {
++        // Decode verification keeps the 65..96 row range on dedup instead of
++        // the grouped BM16 path; all other spans retain their dispatch.
++        const bool wide_dedup = e.plan.spec_verify && !e.plan.n_image_rows &&
++                                slice.offset == 0 && slice.original > kDedupChunkRows &&
++                                slice.original <= kDedupWideRows;
++        if (slice.original >= e.grouped_min && !wide_dedup) {
+             /* Zero-sync GPU routing + fused grouped MXFP4/FP8 MoE prefill for both text and vision rows. */
+             // Each 4,096-row physical half is one single-read grouped pass;
+             // dual lanes own disjoint full scratch in workspace_layout().
+@@ -1575,7 +1580,7 @@
+                 ops::moe_route(logits,L.gate_bias_all,L.gate_bias_vl_all,e.row_kind_dev+base,rows,
+                                experts,topk,e.gate_ids,e.gate_routes);
+             for (uint32_t r0 = 0, cnt; r0 < rows; r0 += cnt) {
+-                auto tile = slice.tile(r0,kDedupChunkRows);
++                auto tile = slice.tile(r0, wide_dedup ? kDedupWideRows : kDedupChunkRows);
+                 cnt = std::min(tile.original-tile.offset,rows-r0);
+                 if (tile.original > 1) {
+                     hm_moe_dedup md{x_norm + size_t(r0)*kHidden, L.experts_dev, nullptr, nullptr, nullptr,
+--- a/kernels/runtime/src/workspace.cpp
++++ b/kernels/runtime/src/workspace.cpp
+@@ -39,7 +39,7 @@
+     };
+     const size_t grouped = hm_moe_grouped_scratch_bytes(kMoeGroupedMaxRows,kHidden,kMoeInter/3,kExperts);
+     const size_t target = hm_moe_decode_dedup_scratch_bytes(
+-        kDedupChunkRows,kHidden,kMoeInter/3,kExperts,kTopK);
++        kDedupWideRows,kHidden,kMoeInter/3,kExperts,kTopK);
+     const size_t draft = hm_moe_decode_dedup_scratch_bytes(
+         kDedupChunkRows,kHidden,kMoeInter/3,kMtpExperts,kMtpTopK);
+     if (!grouped || !target || !draft) return {};
+--- a/kernels/tests/test_v10.cpp
++++ b/kernels/tests/test_v10.cpp
+@@ -387,7 +387,8 @@
+ static void arguments() {
+     auto bytes = hm_moe_decode_dedup_scratch_bytes;
+     if (!bytes(16, 65536, 65536, 512, 8) || !bytes(17, 32, 32, 8, 8) ||
+-        !bytes(64, 65536, 65536, 512, 8) || bytes(65, 32, 32, 8, 8) ||
++        !bytes(64, 65536, 65536, 512, 8) || !bytes(65, 32, 32, 8, 8) ||
++        !bytes(96, 65536, 65536, 512, 8) || bytes(97, 32, 32, 8, 8) ||
+         bytes(0, 32, 32, 6, 6) || bytes(1, 32, 32, 3, 4) || bytes(1, 32, 32, 513, 3) ||
+         bytes(1, 32, 32, 9, 9) || bytes(1, 32, 32, 6, 0) || bytes(1, 33, 32, 3, 3) ||
+         bytes(1, 32, 31, 3, 3))
