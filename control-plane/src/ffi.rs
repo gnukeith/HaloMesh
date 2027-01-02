@@ -4413,6 +4413,404 @@ impl Backend for MockBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicI32;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum ProbeEvent {
+        Scoped(u32, u64),
+        Purged(u64),
+        Step(u32),
+    }
+
+    struct ProbeState {
+        scoped: Mutex<Vec<(u32, u64)>>,
+        purged: Mutex<Vec<u64>>,
+        events: Mutex<Vec<ProbeEvent>>,
+        indices: Mutex<HashMap<u32, u32>>,
+        purge_status: AtomicI32,
+        block_first: bool,
+        step_calls: AtomicU64,
+        started: Mutex<bool>,
+        started_cv: Condvar,
+        released: Mutex<bool>,
+        released_cv: Condvar,
+    }
+
+    impl ProbeState {
+        fn new(block_first: bool) -> Self {
+            Self {
+                scoped: Mutex::new(Vec::new()),
+                purged: Mutex::new(Vec::new()),
+                events: Mutex::new(Vec::new()),
+                indices: Mutex::new(HashMap::new()),
+                purge_status: AtomicI32::new(0),
+                block_first,
+                step_calls: AtomicU64::new(0),
+                started: Mutex::new(false),
+                started_cv: Condvar::new(),
+                released: Mutex::new(false),
+                released_cv: Condvar::new(),
+            }
+        }
+    }
+
+    struct ProbeSink;
+
+    impl TokenSink for ProbeSink {
+        fn emit(&self, _token_id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+            true
+        }
+    }
+
+    fn probe_image() -> ImageRecord {
+        ImageRecord {
+            digest: [9u8; 32],
+            media_type: "image/png".to_owned(),
+            data: vec![1, 2, 3, 4],
+            detail: None,
+        }
+    }
+
+    fn probe_request(user_id: u32, scope_hash: u64, image: ImageRecord) -> BatchRequest {
+        BatchRequest {
+            user_id,
+            scope_hash,
+            model: "probe-model".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: vec![10, 20, 30],
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 64,
+            images: vec![image],
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        }
+    }
+
+    unsafe extern "C" fn probe_step(
+        ctx: *mut c_void,
+        batch: *const HmStepBatch,
+        cb: HmTokenCb,
+        user_data: *mut c_void,
+    ) -> c_int {
+        let state = unsafe { &*(ctx as *const ProbeState) };
+        let batch = unsafe { &*batch };
+        let has_work =
+            (0..batch.n_slots as usize).any(|idx| batch.slots[idx].kind != HM_STEP_KIND_CANCEL);
+        if !has_work {
+            return 0;
+        }
+        let call = state.step_calls.fetch_add(1, Ordering::AcqRel);
+        if call == 0 && state.block_first {
+            {
+                let mut started = state.started.lock().expect("started");
+                *started = true;
+                state.started_cv.notify_all();
+            }
+            let mut released = state.released.lock().expect("released");
+            while !*released {
+                released = state.released_cv.wait(released).expect("release wait");
+            }
+        }
+        let flags = if call == 0 && state.block_first {
+            0
+        } else {
+            HM_TOKEN_FLAG_FINAL
+        };
+        for idx in 0..batch.n_slots as usize {
+            let slot = batch.slots[idx];
+            if slot.kind == HM_STEP_KIND_CANCEL {
+                continue;
+            }
+            state
+                .events
+                .lock()
+                .expect("events")
+                .push(ProbeEvent::Step(slot.seq_id));
+            let index = {
+                let mut indices = state.indices.lock().expect("indices");
+                let entry = indices.entry(slot.seq_id).or_insert(0);
+                let value = *entry;
+                *entry += 1;
+                value
+            };
+            let event = HmTokenEvent {
+                seq_id: slot.seq_id,
+                token_id: 7,
+                index,
+                flags,
+                step_id: batch.step_id,
+                text: std::ptr::null(),
+                text_len: 0,
+                slot_index: idx as u32,
+            };
+            if unsafe { cb(user_data, &event) } != 0 {
+                return 9;
+            }
+        }
+        0
+    }
+
+    unsafe extern "C" fn probe_set_images_scoped(
+        ctx: *mut c_void,
+        seq_id: u32,
+        scope_hash: u64,
+        _images: *const HmRuntimeImage,
+        _n_images: u32,
+    ) -> c_int {
+        let state = unsafe { &*(ctx as *const ProbeState) };
+        state
+            .scoped
+            .lock()
+            .expect("scoped")
+            .push((seq_id, scope_hash));
+        state
+            .events
+            .lock()
+            .expect("events")
+            .push(ProbeEvent::Scoped(seq_id, scope_hash));
+        0
+    }
+
+    unsafe extern "C" fn probe_purge_scope(ctx: *mut c_void, scope_hash: u64) -> c_int {
+        let state = unsafe { &*(ctx as *const ProbeState) };
+        state.purged.lock().expect("purged").push(scope_hash);
+        state
+            .events
+            .lock()
+            .expect("events")
+            .push(ProbeEvent::Purged(scope_hash));
+        state.purge_status.load(Ordering::Acquire)
+    }
+
+    fn probe_backend(state: &ProbeState) -> Arc<FfiBackend> {
+        let ctx = (state as *const ProbeState as *mut ProbeState).cast::<c_void>();
+        // SAFETY: `state` outlives the backend in every test below; callbacks
+        // only touch `ProbeState` fields and never unwind across FFI.
+        Arc::new(
+            unsafe { FfiBackend::new(ctx, probe_step) }
+                .with_set_seq_images_scoped(probe_set_images_scoped)
+                .with_purge_scope(probe_purge_scope),
+        )
+    }
+
+    #[test]
+    fn positive_fatal_engine_status_codes_are_recognized() {
+        for status in [2, 4, 9, 10] {
+            assert!(
+                status_is_fatal(status),
+                "engine status {status} must be fatal"
+            );
+        }
+        assert!(!status_is_fatal(0));
+    }
+
+    #[test]
+    fn prefix_scope_hash_never_returns_zero_sentinel() {
+        for user in 0..128u32 {
+            for model_idx in 0..64u64 {
+                let model_id = model_scope_id(&format!("probe-model-{model_idx}"));
+                let mut tokenizer = [0u8; 32];
+                tokenizer[0] = user as u8;
+                tokenizer[1] = model_idx as u8;
+                assert_ne!(
+                    prefix_scope_hash(user, model_id, &tokenizer),
+                    0,
+                    "scope hash must never collide with the 0 disabled sentinel"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn purge_queue_scrub_cancels_active_and_queued_before_scope_purge() {
+        let state = Box::new(ProbeState::new(true));
+        let backend = probe_backend(&state);
+        let image = probe_image();
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+
+        Backend::submit_async(
+            backend.clone(),
+            DispatchTicket { _private: () },
+            Arc::new(probe_request(11, 0xAAAA_1111_2222_3333, image.clone())),
+            Arc::new(ProbeSink),
+            None,
+            Box::new(move |outcome| {
+                let _ = tx_a.send(outcome.result);
+            }),
+        )
+        .expect("active request queued");
+
+        {
+            let mut started = state.started.lock().expect("started");
+            while !*started {
+                let (guard, timeout) = state
+                    .started_cv
+                    .wait_timeout(started, Duration::from_secs(5))
+                    .expect("start wait");
+                started = guard;
+                assert!(
+                    !timeout.timed_out(),
+                    "active request never reached engine step"
+                );
+            }
+        }
+
+        // Submit B while the worker is blocked inside A's step: B stays queued
+        // with a second scope for the same user.
+        Backend::submit_async(
+            backend.clone(),
+            DispatchTicket { _private: () },
+            Arc::new(probe_request(11, 0xBBBB_4444_5555_6666, image)),
+            Arc::new(ProbeSink),
+            None,
+            Box::new(move |outcome| {
+                let _ = tx_b.send(outcome.result);
+            }),
+        )
+        .expect("queued request queued");
+
+        let purge_backend = backend.clone();
+        let purge = std::thread::spawn(move || Backend::purge_sessions(purge_backend.as_ref(), 11));
+
+        // Wait until the purge control is actually queued behind the active
+        // step, then release the engine step so the worker must process it.
+        {
+            let mut queue = backend.queue.lock();
+            while queue.controls.is_empty() {
+                let (guard, timeout) = backend
+                    .queue
+                    .cv
+                    .wait_timeout(queue, Duration::from_secs(5))
+                    .expect("control wait");
+                queue = guard;
+                assert!(!timeout.timed_out(), "purge control was never queued");
+            }
+        }
+        {
+            let mut released = state.released.lock().expect("released");
+            *released = true;
+            state.released_cv.notify_all();
+        }
+        let _ = purge.join().expect("purge join");
+
+        let result_a = rx_a
+            .recv_timeout(Duration::from_secs(5))
+            .expect("active completion");
+        let result_b = rx_b
+            .recv_timeout(Duration::from_secs(5))
+            .expect("queued completion");
+        let events = state.events.lock().expect("events").clone();
+        let purged = state.purged.lock().expect("purged").clone();
+        let scoped = state.scoped.lock().expect("scoped").clone();
+        drop(backend);
+
+        assert!(
+            matches!(result_a, Err(BackendError::Cancelled)),
+            "active request must be cancelled before purge: {result_a:?}"
+        );
+        assert!(
+            result_b.is_err(),
+            "queued request must fail before purge acknowledgement: {result_b:?}"
+        );
+        assert!(
+            scoped
+                .iter()
+                .all(|&(_, scope)| scope == 0xAAAA_1111_2222_3333),
+            "queued request must not apply images after purge: {scoped:?}"
+        );
+        assert!(
+            purged.contains(&0xAAAA_1111_2222_3333) && purged.contains(&0xBBBB_4444_5555_6666),
+            "scopes recorded at submission (active and queued) must both be purged: {purged:?}"
+        );
+        let first_purge = events
+            .iter()
+            .position(|event| matches!(event, ProbeEvent::Purged(_)))
+            .expect("purge event");
+        assert!(
+            events[first_purge + 1..]
+                .iter()
+                .all(|event| !matches!(event, ProbeEvent::Scoped(..) | ProbeEvent::Step(..))),
+            "no scoped bind or engine work may run after purge starts: {events:?}"
+        );
+    }
+
+    #[test]
+    fn purge_error_status_is_fatal_and_scopes_retained_for_retry() {
+        for status in [5, 9] {
+            let state = Box::new(ProbeState::new(false));
+            state.purge_status.store(status, Ordering::Release);
+            let backend = probe_backend(&state);
+            let scope = 0xCCCC_1111_2222_3333;
+            backend
+                .submit_batch(
+                    &DispatchTicket { _private: () },
+                    &probe_request(11, scope, probe_image()),
+                    &ProbeSink,
+                )
+                .expect("vision request");
+            let _ = Backend::purge_sessions(backend.as_ref(), 11);
+            assert!(
+                !backend.is_available(),
+                "nonzero purge status {status} must latch the backend broken"
+            );
+            let first_calls = state.purged.lock().expect("purged").clone();
+            assert_eq!(
+                first_calls.iter().filter(|&&value| value == scope).count(),
+                1,
+                "scope purge must be attempted with status {status}: {first_calls:?}"
+            );
+
+            state.purge_status.store(0, Ordering::Release);
+            let _ = Backend::purge_sessions(backend.as_ref(), 11);
+            let all_calls = state.purged.lock().expect("purged").clone();
+            assert!(
+                all_calls.iter().filter(|&&value| value == scope).count() >= 2,
+                "failed purge must retain user_scopes until a successful retry: {all_calls:?}"
+            );
+            drop(backend);
+        }
+    }
+
+    #[test]
+    fn zero_scope_image_request_fails_closed_or_remaps_before_purge() {
+        let state = Box::new(ProbeState::new(false));
+        let backend = probe_backend(&state);
+        let result = backend.submit_batch(
+            &DispatchTicket { _private: () },
+            &probe_request(11, 0, probe_image()),
+            &ProbeSink,
+        );
+        let scoped = state.scoped.lock().expect("scoped").clone();
+        if result.is_ok() {
+            assert!(
+                scoped.iter().all(|&(_, scope)| scope != 0),
+                "scope 0 must never reach the scoped vision hook: {scoped:?}"
+            );
+            let _ = Backend::purge_sessions(backend.as_ref(), 11);
+            let purged = state.purged.lock().expect("purged").clone();
+            for (_, scope) in &scoped {
+                assert!(
+                    purged.contains(scope),
+                    "admitted remapped scope {scope:#x} must be purged: {purged:?}"
+                );
+            }
+        } else {
+            assert!(
+                scoped.is_empty(),
+                "rejected scope-0 request must not bind images: {scoped:?}"
+            );
+        }
+        drop(backend);
+    }
 
     #[test]
     fn latency_budget_clamps_and_defaults_to_abi_safe_values() {
