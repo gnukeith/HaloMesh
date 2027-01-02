@@ -1,0 +1,173 @@
+--- a/runtime/src/spec_telemetry.hpp
++++ b/runtime/src/spec_telemetry.hpp
+@@ -59,6 +59,8 @@
+ inline constexpr uint32_t kMaxSlots = 256u;
+ inline constexpr uint32_t kMaxSlotGens = 256u;
+ inline constexpr uint32_t kBucketCount = 5u;
++// Bucket keys, shared by the inline bucket object and the deferred detail frames.
++inline constexpr const char *kBucketNames[kBucketCount] = {"1", "2", "3-4", "5-8", "9+"};
+ inline constexpr uint64_t kEmitEverySteps = 128u;
+ inline constexpr size_t kMaxRecordBytes = 65536u;
+ inline constexpr size_t kInlineAggregateBytes = 12288u;
+@@ -997,6 +999,12 @@
+     }
+ };
+ 
++// Every split-aggregate piece must fit the framing bound. A piece that does not
++// is dropped and accounted by its caller; it is never emitted oversized.
++inline bool fits_split_frame(const LineBuffer &b) {
++    return !b.overflow && b.size <= kMaxSplitSummaryBytes;
++}
++
+ inline bool exclusive_fd_check(int fd, const struct stat &target, int &err) {
+     DIR *dir = ::opendir("/proc/self/fd");
+     if (!dir) {
+@@ -2124,10 +2132,9 @@
+ 
+     void write_buckets(LineBuffer &out) const {
+         out.puts(",\"buckets\":{");
+-        static const char *const names[kBucketCount] = {"1", "2", "3-4", "5-8", "9+"};
+         for (uint32_t b = 0; b < kBucketCount; ++b) {
+             if (b) out.put(',');
+-            out.printf("\"%s\":", names[b]);
++            out.printf("\"%s\":", kBucketNames[b]);
+             write_group(out, buckets[b]);
+         }
+         out.put('}');
+@@ -2188,24 +2195,47 @@
+         out.puts("}\n");
+     }
+ 
+-    // The existing framing contract keeps split summaries <= 4096 bytes. Build
+-    // the full-name form first; only when it would break that bound is the
+-    // summary rewritten with compact, value-complete aliases.
+-    void write_aggregate_summary(LineBuffer &out, uint64_t aggregate_id, uint64_t engine_steps,
+-                                 const char *event, bool complete, bool include_complete,
+-                                 uint32_t detail_chunks) const {
++    // One split-summary form. compact_delivery selects the delivery aliases;
++    // defer_buckets moves the bucket groups into the detail stream, so the
++    // summary reports an empty bucket object and detail_chunks already counts
++    // the frames that carry them.
++    void write_aggregate_summary_form(LineBuffer &out, uint64_t aggregate_id,
++                                      uint64_t engine_steps, const char *event, bool complete,
++                                      bool include_complete, uint32_t detail_chunks,
++                                      bool compact_delivery, bool defer_buckets) const {
+         write_aggregate_base(out, aggregate_id, engine_steps, event, complete, include_complete,
+-                             -1, detail_chunks, true, false);
++                             -1, detail_chunks, true, compact_delivery);
+         out.puts(",\"by_S\":{}");
+-        write_buckets(out);
++        if (defer_buckets)
++            out.puts(",\"buckets\":{}");
++        else
++            write_buckets(out);
+         out.puts(",\"slots\":[],\"generations\":[]}\n");
+-        if (!out.overflow && out.size <= kMaxSplitSummaryBytes) return;
++    }
++
++    // The framing contract keeps every split piece <= kMaxSplitSummaryBytes. The
++    // summary is rendered in up to three value-complete forms and each one is
++    // bound-checked: full names, then compact delivery aliases, then compact
++    // aliases with the bucket groups deferred to ordered detail frames. Returns
++    // false when even the last form does not fit: the caller then drops the
++    // summary and counts it in the split census instead of emitting it oversized.
++    bool write_aggregate_summary(LineBuffer &out, uint64_t aggregate_id, uint64_t engine_steps,
++                                 const char *event, bool complete, bool include_complete,
++                                 uint32_t detail_chunks, bool &buckets_deferred) const {
++        buckets_deferred = false;
++        write_aggregate_summary_form(out, aggregate_id, engine_steps, event, complete,
++                                     include_complete, detail_chunks, false, false);
++        if (fits_split_frame(out)) return true;
+         out.clear();
+-        write_aggregate_base(out, aggregate_id, engine_steps, event, complete, include_complete,
+-                             -1, detail_chunks, true, true);
+-        out.puts(",\"by_S\":{}");
+-        write_buckets(out);
+-        out.puts(",\"slots\":[],\"generations\":[]}\n");
++        write_aggregate_summary_form(out, aggregate_id, engine_steps, event, complete,
++                                     include_complete, detail_chunks, true, false);
++        if (fits_split_frame(out)) return true;
++        out.clear();
++        write_aggregate_summary_form(out, aggregate_id, engine_steps, event, complete,
++                                     include_complete, detail_chunks + kBucketCount, true, true);
++        if (!fits_split_frame(out)) return false;
++        buckets_deferred = true;
++        return true;
+     }
+ 
+     void write_aggregate_end(LineBuffer &out, uint64_t aggregate_id, uint32_t detail_chunks,
+@@ -2265,6 +2295,21 @@
+         out.puts("}}\n");
+     }
+ 
++    // A deferred bucket group: the same object the inline summary carries, in the
++    // ordered detail stream, indexed and counted like every other detail frame.
++    void write_bucket_detail(LineBuffer &out, uint64_t aggregate_id, uint32_t index,
++                             uint32_t dtotal, uint32_t b) const {
++        out.printf(
++            "{\"schema\":\"halomesh.spec_telemetry.v1\",\"event\":\"aggregate_detail\","
++            "\"aggregate_id\":%llu,\"detail_index\":%u,\"detail_total\":%u,"
++            "\"run\":\"%016llx\",\"rank\":0,\"kind\":\"bucket\",\"key\":\"%s\","
++            "\"value\":",
++            (unsigned long long)aggregate_id, index, dtotal, (unsigned long long)run_id,
++            kBucketNames[b]);
++        write_group(out, buckets[b]);
++        out.puts("}\n");
++    }
++
+     uint32_t count_by_s() const {
+         uint32_t n = 0;
+         for (uint32_t s = 1u; s <= kMaxSlots; ++s)
+@@ -2297,13 +2342,18 @@
+             publish_diag();
+             return AggregateDelivery{ok, ok};
+         }
+-        const uint32_t planned = count_details();
++        uint32_t planned = count_details();
+         // Summary first so an overflowed pipe still carries totals + loss ledger.
+         work_buf.clear();
+-        write_aggregate_summary(work_buf, aggregate_id, engine_steps, event, complete,
+-                                include_complete, planned);
++        bool buckets_deferred = false;
++        const bool summary_fits = write_aggregate_summary(work_buf, aggregate_id, engine_steps,
++                                                          event, complete, include_complete,
++                                                          planned, buckets_deferred);
++        // A summary that defers its bucket groups accounts for them here, so every
++        // detail frame and the terminator agree on the same detail_total.
++        if (buckets_deferred) planned += kBucketCount;
+         bool summary_ok = false;
+-        if (work_buf.overflow) {
++        if (!summary_fits) {
+             sink.note_unbuilt_drop();
+             ++split.summary_missing;
+         } else {
+@@ -2314,7 +2364,7 @@
+         uint32_t sent = 0, dropped = 0, index = 0;
+         auto detail = [&](LineBuffer &b) {
+             ++detail_attempted;
+-            if (b.overflow) {
++            if (!fits_split_frame(b)) {
+                 sink.note_unbuilt_drop();
+                 ++detail_dropped;
+                 ++dropped;
+@@ -2345,12 +2395,19 @@
+             write_gen_detail(work_buf, aggregate_id, index++, planned, i);
+             detail(work_buf);
+         }
++        if (buckets_deferred) {
++            for (uint32_t b = 0; b < kBucketCount; ++b) {
++                work_buf.clear();
++                write_bucket_detail(work_buf, aggregate_id, index++, planned, b);
++                detail(work_buf);
++            }
++        }
+         work_buf.clear();
+         write_aggregate_end(work_buf, aggregate_id, planned, sent, dropped, summary_ok);
+         // The terminator decides whether a consumer can trust the split aggregate.
+         // Its outcome used to be discarded; now it is counted either way.
+         bool end_ok = false;
+-        if (work_buf.overflow) {
++        if (!fits_split_frame(work_buf)) {
+             sink.note_unbuilt_drop();
+             ++split.end_missing;
+         } else if (emit_one(work_buf.data, work_buf.size)) {

@@ -1,0 +1,643 @@
+--- a/runtime/src/spec_telemetry.hpp
++++ b/runtime/src/spec_telemetry.hpp
+@@ -153,6 +153,11 @@
+     uint64_t streams = 0;
+     uint64_t planned_proposed = 0;
+     uint64_t planned_verify_rows = 0;
++    // Completed streams in this slot that left planned proposals unreached.
++    // Tracked per slot/generation as well as run-wide so a partial slot cannot
++    // hide inside the global census.
++    uint64_t partial_streams = 0;
++    uint64_t partial_unreached = 0;
+ };
+ 
+ struct SlotGenStats : SlotStats {
+@@ -178,6 +183,55 @@
+     uint32_t accepted = 0;
+ };
+ 
++inline uint64_t sat_add(uint64_t a, uint64_t b);
++
++// Token delivery for one stream's emit loop (F12). "committed" counts what the
++// model committed; these three count what the client callback did with it.
++// A refused callback latches in the sink, so later commits are still committed
++// by the model while their callbacks are suppressed: committed != delivered.
++struct TokenDelivery {
++    uint32_t accepted = 0;     // callback ran and returned 0
++    uint32_t refused = 0;      // callback ran and returned non-zero (latches)
++    uint32_t suppressed = 0;   // callback skipped because a refusal already latched
++    uint32_t unattempted = 0;  // no callback existed on this rank for this commit
++};
++
++// Per slot / per slot-generation / run-wide delivery census. Only streams that
++// produced a verified observation are folded in; a stream that never completed
++// has unknown delivery and is deliberately absent (never reported as zero).
++struct DeliveryCensus {
++    uint64_t accepted = 0;
++    uint64_t refused = 0;
++    uint64_t suppressed = 0;
++    uint64_t unattempted = 0;
++    uint64_t streams = 0;            // completed streams that reported delivery
++    uint64_t incomplete_streams = 0; // streams with refused/suppressed/unattempted tokens
++
++    void add(const DeliveryCensus &o) {
++        accepted = sat_add(accepted, o.accepted);
++        refused = sat_add(refused, o.refused);
++        suppressed = sat_add(suppressed, o.suppressed);
++        unattempted = sat_add(unattempted, o.unattempted);
++        streams = sat_add(streams, o.streams);
++        incomplete_streams = sat_add(incomplete_streams, o.incomplete_streams);
++    }
++    void add_stream(uint32_t acc, uint32_t ref, uint32_t sup, uint32_t una) {
++        accepted = sat_add(accepted, acc);
++        refused = sat_add(refused, ref);
++        suppressed = sat_add(suppressed, sup);
++        unattempted = sat_add(unattempted, una);
++        streams = sat_add(streams, 1u);
++        if (ref || sup || una) incomplete_streams = sat_add(incomplete_streams, 1u);
++    }
++    bool any() const {
++        return accepted || refused || suppressed || unattempted || streams ||
++               incomplete_streams;
++    }
++    // Delivery is only "ok" when every reported commit reached a callback that
++    // accepted it. No callback configured is not success.
++    bool ok() const { return refused == 0u && suppressed == 0u && unattempted == 0u; }
++};
++
+ inline uint64_t sat_add(uint64_t a, uint64_t b) {
+     return a > std::numeric_limits<uint64_t>::max() - b
+                ? std::numeric_limits<uint64_t>::max()
+@@ -366,6 +420,15 @@
+     uint64_t split_summary_missing = 0;
+     uint64_t split_end_written = 0;
+     uint64_t split_end_missing = 0;
++    // Token delivery (client callbacks) and the callback wall time kept out of
++    // the verify scope. committed counts model commits; these count delivery.
++    uint64_t delivery_accepted = 0;
++    uint64_t delivery_refused = 0;
++    uint64_t delivery_suppressed = 0;
++    uint64_t delivery_unattempted = 0;
++    uint64_t delivery_streams = 0;
++    uint64_t delivery_incomplete_streams = 0;
++    uint64_t callback_ns = 0;
+ 
+     uint64_t dropped_records() const { return sat_add(frames_dropped, write_failures); }
+     bool loss_consistent() const {
+@@ -393,7 +456,9 @@
+         W_UNV_CANCELLED_PROPOSED, W_UNV_CANCELLED_ROWS, W_UNV_CANCELLED_UNKNOWN,
+         W_UNV_PARTIAL, W_UNV_PARTIAL_UNREACHED,
+         W_SPLIT_AGGREGATES, W_SPLIT_SUMMARY_MISSING, W_SPLIT_END_WRITTEN, W_SPLIT_END_MISSING,
+-        W_POST_FINAL, W_COUNT
++        W_POST_FINAL, W_DELIVERY_ACCEPTED, W_DELIVERY_REFUSED, W_DELIVERY_SUPPRESSED,
++        W_DELIVERY_UNATTEMPTED, W_DELIVERY_STREAMS, W_DELIVERY_INCOMPLETE,
++        W_CALLBACK_NS, W_COUNT
+     };
+ 
+     DiagChannel() {
+@@ -473,6 +538,13 @@
+         st(W_SPLIT_END_WRITTEN, s.split_end_written);
+         st(W_SPLIT_END_MISSING, s.split_end_missing);
+         st(W_POST_FINAL, s.post_final_publishes);
++        st(W_DELIVERY_ACCEPTED, s.delivery_accepted);
++        st(W_DELIVERY_REFUSED, s.delivery_refused);
++        st(W_DELIVERY_SUPPRESSED, s.delivery_suppressed);
++        st(W_DELIVERY_UNATTEMPTED, s.delivery_unattempted);
++        st(W_DELIVERY_STREAMS, s.delivery_streams);
++        st(W_DELIVERY_INCOMPLETE, s.delivery_incomplete_streams);
++        st(W_CALLBACK_NS, s.callback_ns);
+         (void)s.version;
+         st(W_VERSION, version_.fetch_add(1, std::memory_order_relaxed) + 1);
+         seq_.fetch_add(1, std::memory_order_release);
+@@ -553,6 +625,13 @@
+             s.split_end_written = w[W_SPLIT_END_WRITTEN];
+             s.split_end_missing = w[W_SPLIT_END_MISSING];
+             s.post_final_publishes = w[W_POST_FINAL];
++            s.delivery_accepted = w[W_DELIVERY_ACCEPTED];
++            s.delivery_refused = w[W_DELIVERY_REFUSED];
++            s.delivery_suppressed = w[W_DELIVERY_SUPPRESSED];
++            s.delivery_unattempted = w[W_DELIVERY_UNATTEMPTED];
++            s.delivery_streams = w[W_DELIVERY_STREAMS];
++            s.delivery_incomplete_streams = w[W_DELIVERY_INCOMPLETE];
++            s.callback_ns = w[W_CALLBACK_NS];
+             out = s;
+             return true;
+         }
+@@ -821,6 +900,12 @@
+     bool pending = false;
+     bool cancel_record = false;
+     bool planned_known = false; // cancel record carries caller-supplied planned work
++    // Client callback outcome for this stream's emit loop. Model commits stay in
++    // `committed`; these count what was actually delivered.
++    uint32_t delivered_accepted = 0;
++    uint32_t delivered_refused = 0;
++    uint32_t delivered_suppressed = 0;
++    uint32_t delivered_unattempted = 0;
+ };
+ 
+ struct StepScratch {
+@@ -850,6 +935,9 @@
+     InvalidCensus invalid{};
+     UnverifiedCensus unverified{};
+     uint64_t clamps_at_begin = 0;
++    // Client callback wall time removed from the shared verify scope.
++    uint64_t callback_ns = 0;
++    DeliveryCensus delivery{};
+ };
+ 
+ struct LineBuffer {
+@@ -1230,6 +1318,10 @@
+     // Rare-path tables last so they do not sit between the hot per-step members.
+     SlotUnverified slot_unverified[kMaxSlots]{};
+     SlotUnverified gen_unverified[kMaxSlotGens]{};
++    DeliveryCensus delivery{};
++    DeliveryCensus slot_delivery[kMaxSlots]{};
++    DeliveryCensus gen_delivery[kMaxSlotGens]{};
++    uint64_t callback_ns = 0;
+ 
+     ~SpecState() { sink.stop(); }
+ 
+@@ -1327,6 +1419,13 @@
+         s.split_summary_missing = split.summary_missing;
+         s.split_end_written = split.end_written;
+         s.split_end_missing = split.end_missing;
++        s.delivery_accepted = delivery.accepted;
++        s.delivery_refused = delivery.refused;
++        s.delivery_suppressed = delivery.suppressed;
++        s.delivery_unattempted = delivery.unattempted;
++        s.delivery_streams = delivery.streams;
++        s.delivery_incomplete_streams = delivery.incomplete_streams;
++        s.callback_ns = callback_ns;
+         diag->publish(s);
+     }
+ 
+@@ -1336,6 +1435,10 @@
+         std::fill_n(slot_gens, kMaxSlotGens, SlotGenStats{});
+         std::fill_n(slot_unverified, kMaxSlots, SlotUnverified{});
+         std::fill_n(gen_unverified, kMaxSlotGens, SlotUnverified{});
++        std::fill_n(slot_delivery, kMaxSlots, DeliveryCensus{});
++        std::fill_n(gen_delivery, kMaxSlotGens, DeliveryCensus{});
++        delivery = DeliveryCensus{};
++        callback_ns = 0;
+         slot_gen_count = 0;
+         slot_gen_overflow = 0;
+         std::fill_n(by_s, kMaxSlots + 1u, Counts{});
+@@ -1463,7 +1566,7 @@
+     }
+ 
+     bool complete_stream(uint32_t slot, const VerifyObservation &obs, bool rollback,
+-                         uint64_t alloc_gen = 0) {
++                         uint64_t alloc_gen = 0, const TokenDelivery *delivery = nullptr) {
+         if (!scratch.active) return false;
+         PendingStream *found = nullptr;
+         for (uint32_t i = 0; i < scratch.record_count; ++i) {
+@@ -1545,17 +1648,23 @@
+         r.outcome = static_cast<uint8_t>(outcome);
+         r.stop = static_cast<uint8_t>(stop);
+         r.rollback = rollback;
++        if (delivery) {
++            r.delivered_accepted = delivery->accepted;
++            r.delivered_refused = delivery->refused;
++            r.delivered_suppressed = delivery->suppressed;
++            r.delivered_unattempted = delivery->unattempted;
++        }
+         r.pending = false;
+         return true;
+     }
+ 
+     bool complete_plain(uint32_t slot, uint32_t committed, bool rollback = false,
+-                        uint64_t alloc_gen = 0) {
++                        uint64_t alloc_gen = 0, const TokenDelivery *delivery = nullptr) {
+         VerifyObservation obs;
+         obs.committed = committed;
+         obs.outcome = StreamOutcome::Plain;
+         obs.stop = StopReason::None;
+-        return complete_stream(slot, obs, rollback, alloc_gen);
++        return complete_stream(slot, obs, rollback, alloc_gen, delivery);
+     }
+ 
+     void add_phase_ns(Phase phase, uint64_t ns) {
+@@ -1576,6 +1685,22 @@
+         }
+     }
+ 
++    // Remove client-callback wall time from a phase scope without hiding it.
++    // The removed time is kept in scratch.callback_ns and published as
++    // callback_ms, so verify stays a decode-cost scope and nothing disappears.
++    // Phase scopes are shared batch scopes: this subtracts once per step, never
++    // per slot, and never divides a batch time among slots.
++    void exclude_phase_ns(Phase phase, uint64_t ns) {
++        if (!scratch.active || !ns) return;
++        switch (phase) {
++        case Phase::Verify:
++            scratch.verify_ns -= std::min(scratch.verify_ns, ns);
++            scratch.callback_ns = sat_add(scratch.callback_ns, ns);
++            break;
++        default: break;
++        }
++    }
++
+     static void add_counts(Counts &d, const Counts &s) {
+         d.steps = sat_add(d.steps, s.steps);
+         d.decode_steps = sat_add(d.decode_steps, s.decode_steps);
+@@ -1625,14 +1750,17 @@
+     }
+ 
+     static void write_slot_fields(LineBuffer &out, const SlotStats &x,
+-                                   const SlotUnverified &u) {
++                                   const SlotUnverified &u, const DeliveryCensus &d) {
+         out.printf(
+             "\"steps\":%llu,\"spec_streams\":%llu,\"plain_streams\":%llu,"
+             "\"proposed\":%llu,\"reached\":%llu,\"accepted\":%llu,\"committed\":%llu,"
+             "\"verify_rows\":%llu,\"wasted\":%llu,\"all_accepted\":%llu,"
+             "\"rejected\":%llu,\"truncated\":%llu,\"plain\":%llu,\"cancelled\":%llu,"
+             "\"failed_streams\":%llu,\"unverified_streams\":%llu,"
+-            "\"unverified_proposed\":%llu,\"unverified_rows\":%llu",
++            "\"unverified_proposed\":%llu,\"unverified_rows\":%llu,"
++            "\"partial_streams\":%llu,\"partial_unreached\":%llu,"
++            "\"delivered_accepted\":%llu,\"delivered_refused\":%llu,"
++            "\"delivered_suppressed\":%llu",
+             (unsigned long long)x.steps, (unsigned long long)x.spec_streams,
+             (unsigned long long)x.plain_streams, (unsigned long long)x.proposed,
+             (unsigned long long)x.reached, (unsigned long long)x.accepted,
+@@ -1642,7 +1770,10 @@
+             (unsigned long long)x.truncated, (unsigned long long)x.plain,
+             (unsigned long long)x.cancelled, (unsigned long long)x.failed_streams,
+             (unsigned long long)u.streams, (unsigned long long)u.planned_proposed,
+-            (unsigned long long)u.planned_verify_rows);
++            (unsigned long long)u.planned_verify_rows,
++            (unsigned long long)u.partial_streams, (unsigned long long)u.partial_unreached,
++            (unsigned long long)d.accepted, (unsigned long long)d.refused,
++            (unsigned long long)d.suppressed);
+     }
+ 
+     // Refused records, planned-but-unverified work and split-aggregate terminators.
+@@ -1711,6 +1842,34 @@
+         }
+     }
+ 
++    // Delivery of one completed stream. A cancelled or failed record has no
++    // observable delivery and reports null (unknown), never zero.
++    static void write_record_delivery(LineBuffer &out, const PendingStream &r) {
++        out.printf(",\"delivered_accepted\":%u,\"delivered_refused\":%u,"
++                   "\"delivered_suppressed\":%u,\"delivered_unattempted\":%u",
++                   r.delivered_accepted, r.delivered_refused, r.delivered_suppressed,
++                   r.delivered_unattempted);
++    }
++    static void write_record_delivery_unknown(LineBuffer &out) {
++        out.puts(",\"delivered_accepted\":null,\"delivered_refused\":null,"
++                 "\"delivered_suppressed\":null,\"delivered_unattempted\":null");
++    }
++
++    // Run-wide delivery plus the callback time removed from the verify scope.
++    // phase_scope states that phase times are shared batch scopes: they are not
++    // divided among slots and do not sum to wall_ms.
++    static void write_delivery(LineBuffer &out, const DeliveryCensus &d, uint64_t callback_ns) {
++        out.printf(",\"delivery\":{\"accepted\":%llu,\"refused\":%llu,\"suppressed\":%llu,"
++                   "\"unattempted\":%llu,\"streams\":%llu,\"incomplete_streams\":%llu,"
++                   "\"ok\":%s},\"callback_ms\":%.6f,"
++                   "\"phase_scope\":\"shared_batch_non_additive;verify_excludes_client_callback\"",
++                   (unsigned long long)d.accepted, (unsigned long long)d.refused,
++                   (unsigned long long)d.suppressed, (unsigned long long)d.unattempted,
++                   (unsigned long long)d.streams,
++                   (unsigned long long)d.incomplete_streams, d.ok() ? "true" : "false",
++                   ns_to_ms(callback_ns));
++    }
++
+     void write_slot(LineBuffer &out, const PendingStream &r) const {
+         out.put('{');
+         if (r.slot == std::numeric_limits<uint32_t>::max()) {
+@@ -1729,7 +1888,9 @@
+                 out.puts(",\"planned_proposed\":null,\"planned_verify_rows\":null");
+             }
+             out.puts(",\"reached\":null,\"accepted\":null,\"committed\":null,"
+-                     "\"verified_rows\":null,\"stop\":\"unknown\"}");
++                     "\"verified_rows\":null,\"stop\":\"unknown\"");
++            write_record_delivery_unknown(out);
++            out.put('}');
+             return;
+         }
+         out.printf(",\"K\":%u,\"M\":%u,\"outcome\":\"%s\"", r.proposed, r.verify_rows,
+@@ -1739,8 +1900,10 @@
+             // observable, so it is reported as unknown rather than as zero.
+             out.printf(",\"planned_proposed\":%u,\"planned_verify_rows\":%u,"
+                        "\"reached\":null,\"accepted\":null,\"committed\":null,"
+-                       "\"verified_rows\":null,\"stop\":\"unknown\"}",
++                       "\"verified_rows\":null,\"stop\":\"unknown\"",
+                        r.proposed, r.verify_rows);
++            write_record_delivery_unknown(out);
++            out.put('}');
+             return;
+         }
+         const uint32_t wasted = r.verify_rows >= r.committed ? r.verify_rows - r.committed : 0u;
+@@ -1762,7 +1925,9 @@
+             const double cond = got_reached ? (got_accepted ? 1.0 : 0.0) : 0.0;
+             out.printf("[1,%u,%u,%.6f]", got_reached, got_accepted, cond);
+         }
+-        out.puts("]}");
++        out.puts("]");
++        write_record_delivery(out, r);
++        out.put('}');
+     }
+ 
+     static void write_health(LineBuffer &out, const OutputHealth &h) {
+@@ -1846,6 +2011,7 @@
+         }
+         out.printf("],\"ok\":%s,\"status\":%d", status == 0 ? "true" : "false", status);
+         write_census(out, scratch.invalid, scratch.unverified, split);
++        write_delivery(out, scratch.delivery, scratch.callback_ns);
+         out.puts("}\n");
+     }
+ 
+@@ -1916,6 +2082,7 @@
+                    (unsigned long long)total.pos_overflow_reached,
+                    (unsigned long long)total.pos_overflow_accepted);
+         write_census(out, invalid, unverified, split);
++        write_delivery(out, delivery, callback_ns);
+     }
+ 
+     void write_buckets(LineBuffer &out) const {
+@@ -1951,7 +2118,7 @@
+             if (!first) out.put(',');
+             first = false;
+             out.printf("{\"slot\":%u,", s);
+-            write_slot_fields(out, x, slot_unverified[s]);
++            write_slot_fields(out, x, slot_unverified[s], slot_delivery[s]);
+             out.put('}');
+         }
+         out.put(']');
+@@ -1964,7 +2131,7 @@
+             if (i) out.put(',');
+             out.printf("{\"slot\":%u,\"alloc_gen\":%llu,", x.slot,
+                        (unsigned long long)x.alloc_gen);
+-            write_slot_fields(out, x, gen_unverified[i]);
++            write_slot_fields(out, x, gen_unverified[i], gen_delivery[i]);
+             out.put('}');
+         }
+         out.put(']');
+@@ -2007,6 +2174,7 @@
+             detail_sent, ddropped, summary_written ? "true" : "false");
+         write_health(out, h);
+         write_census(out, invalid, unverified, split);
++        write_delivery(out, delivery, callback_ns);
+         out.puts("}\n");
+     }
+ 
+@@ -2030,7 +2198,7 @@
+             (unsigned long long)aggregate_id, index, dtotal, (unsigned long long)run_id, s);
+         out.put('{');
+         out.printf("\"slot\":%u,", s);
+-        write_slot_fields(out, slots[s], slot_unverified[s]);
++        write_slot_fields(out, slots[s], slot_unverified[s], slot_delivery[s]);
+         out.puts("}}\n");
+     }
+ 
+@@ -2046,7 +2214,7 @@
+             (unsigned long long)x.alloc_gen);
+         out.put('{');
+         out.printf("\"slot\":%u,\"alloc_gen\":%llu,", x.slot, (unsigned long long)x.alloc_gen);
+-        write_slot_fields(out, x, gen_unverified[i]);
++        write_slot_fields(out, x, gen_unverified[i], gen_delivery[i]);
+         out.puts("}}\n");
+     }
+ 
+@@ -2159,6 +2327,8 @@
+             // of dropping them with the scratch record.
+             scratch.invalid.clamps = invariant_clamps - scratch.clamps_at_begin;
+             if (scratch.invalid.any()) invalid.add(scratch.invalid);
++            if (scratch.delivery.any()) delivery.add(scratch.delivery);
++            callback_ns = sat_add(callback_ns, scratch.callback_ns);
+             scratch = StepScratch{};
+             return;
+         }
+@@ -2267,6 +2437,17 @@
+                 ++scratch.unverified.partial_streams;
+                 scratch.unverified.partial_unreached =
+                     sat_add(scratch.unverified.partial_unreached, r.proposed - r.reached);
++                if (valid_slot) {
++                    SlotUnverified &su = slot_unverified[r.slot];
++                    ++su.partial_streams;
++                    su.partial_unreached =
++                        sat_add(su.partial_unreached, r.proposed - r.reached);
++                }
++                if (gen_stats) {
++                    SlotUnverified &gu = gen_unverified[uint32_t(gen_stats - slot_gens)];
++                    ++gu.partial_streams;
++                    gu.partial_unreached = sat_add(gu.partial_unreached, r.proposed - r.reached);
++                }
+             }
+             const uint32_t plen = std::min(r.proposed, kMaxK);
+             for (uint32_t p = 0; p < plen; ++p) {
+@@ -2293,11 +2474,25 @@
+             }
+             if (valid_slot) apply_stream_stats(slots[r.slot], r, outcome, waste);
+             if (gen_stats) apply_stream_stats(*gen_stats, r, outcome, waste);
++            // Delivery is folded only for completed streams: a stream that never
++            // completed has unknown delivery and must not read as zero.
++            scratch.delivery.add_stream(r.delivered_accepted, r.delivered_refused,
++                                        r.delivered_suppressed, r.delivered_unattempted);
++            if (valid_slot)
++                slot_delivery[r.slot].add_stream(r.delivered_accepted, r.delivered_refused,
++                                                 r.delivered_suppressed,
++                                                 r.delivered_unattempted);
++            if (gen_stats)
++                gen_delivery[uint32_t(gen_stats - slot_gens)].add_stream(
++                    r.delivered_accepted, r.delivered_refused, r.delivered_suppressed,
++                    r.delivered_unattempted);
+         }
+         if (scratch.max_pos > max_proposed_seen) max_proposed_seen = scratch.max_pos;
+         scratch.invalid.clamps = invariant_clamps - scratch.clamps_at_begin;
+         if (scratch.invalid.any()) invalid.add(scratch.invalid);
+         if (scratch.unverified.any()) unverified.add(scratch.unverified);
++        if (scratch.delivery.any()) delivery.add(scratch.delivery);
++        callback_ns = sat_add(callback_ns, scratch.callback_ns);
+         add_counts(total, step_counts);
+         for (uint32_t p = 0; p < kMaxK; ++p) {
+             total.proposed_by_pos[p] =
+@@ -2602,13 +2797,26 @@
+             state_->note_cancel_planned(slot, alloc_gen, planned_proposed, planned_verify_rows);
+     }
+     bool complete_stream(uint32_t slot, const VerifyObservation &obs, bool rollback,
+-                         uint64_t alloc_gen = 0) {
+-        return state_ && state_->complete_stream(slot, obs, rollback, alloc_gen);
++                         uint64_t alloc_gen = 0, const TokenDelivery *delivery = nullptr) {
++        return state_ && state_->complete_stream(slot, obs, rollback, alloc_gen, delivery);
+     }
+     bool complete_plain(uint32_t slot, uint32_t committed, bool rollback = false,
+-                        uint64_t alloc_gen = 0) {
+-        return state_ && state_->complete_plain(slot, committed, rollback, alloc_gen);
++                        uint64_t alloc_gen = 0, const TokenDelivery *delivery = nullptr) {
++        return state_ && state_->complete_plain(slot, committed, rollback, alloc_gen, delivery);
++    }
++    void exclude_phase_ns(Phase phase, uint64_t ns) {
++        if (state_) state_->exclude_phase_ns(phase, ns);
++    }
++    const DeliveryCensus &delivery_census() const {
++        return state_ ? state_->delivery : empty_delivery();
+     }
++    const DeliveryCensus &slot_delivery(uint32_t s) const {
++        return (state_ && s < kMaxSlots) ? state_->slot_delivery[s] : empty_delivery();
++    }
++    const DeliveryCensus &gen_delivery(uint32_t i) const {
++        return (state_ && i < kMaxSlotGens) ? state_->gen_delivery[i] : empty_delivery();
++    }
++    uint64_t callback_ns() const { return state_ ? state_->callback_ns : 0u; }
+     void add_phase_ns(Phase phase, uint64_t ns) {
+         if (state_) state_->add_phase_ns(phase, ns);
+     }
+@@ -2706,6 +2914,10 @@
+         static const SlotUnverified e{};
+         return e;
+     }
++    static const DeliveryCensus &empty_delivery() {
++        static const DeliveryCensus e{};
++        return e;
++    }
+ 
+     std::unique_ptr<SpecState> state_{};
+     std::unique_ptr<DiagChannel> diag_{};
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -1664,6 +1664,15 @@
+     hm_token_cb_t callback;
+     void *context;
+     hm_engine_status_t status = HM_ENGINE_OK;
++    // F12 delivery census. The caller counts model commits; these count what the
++    // client callback did with them. A non-zero callback return latches
++    // `status`, so later commits are still committed but their callbacks are
++    // suppressed. No allocation, no logging, no reordering.
++    uint32_t delivered_accepted = 0;
++    uint32_t delivered_refused = 0;
++    uint32_t delivered_suppressed = 0;
++    uint32_t delivered_unattempted = 0;
++    uint64_t callback_ns = 0; // wall time inside client callbacks only
+     void emit(SeqState &s, unsigned slot, uint32_t token);
+ };
+ 
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -2834,22 +2834,43 @@
+ // callbacks. The public slot number belongs to the plan, never the KV pool.
+ void TokenSink::emit(SeqState &s, unsigned slot, uint32_t token) {
+     const bool eos = s.sp.eos_token_id && token == s.sp.eos_token_id;
+-    if (!engine.cfg.rank && callback && status == HM_ENGINE_OK) {
+-        const auto &plan = engine.plan;
+-        const bool known = slot < plan.slots.size() && plan.slots[slot].seq_id == s.seq_id;
+-        const bool prefill = known && plan.slots[slot].kind == 1;
+-        std::string text;
+-        if (!eos && !engine.omit_text) tokenizer_text(engine,s,token,&text);
+-        hm_token_event_t event{};
+-        event.seq_id = s.seq_id;
+-        event.slot_index = known ? slot : UINT32_MAX;
+-        event.token_id = token;
+-        event.index = s.emitted;
+-        event.flags = (s.emitted ? 0u : 1u) | (eos ? 2u : 0u) | (prefill ? 8u : 0u);
+-        event.step_id = plan.step_id;
+-        event.text = text.empty() ? nullptr : reinterpret_cast<const uint8_t *>(text.data());
+-        event.text_len = uint32_t(text.size());
+-        if (callback(context,&event)) status = HM_ENGINE_E_PROTOCOL;
++    const bool rank0 = !engine.cfg.rank;
++    if (rank0 && callback) {
++        if (status == HM_ENGINE_OK) {
++            const auto &plan = engine.plan;
++            const bool known = slot < plan.slots.size() && plan.slots[slot].seq_id == s.seq_id;
++            const bool prefill = known && plan.slots[slot].kind == 1;
++            std::string text;
++            if (!eos && !engine.omit_text) tokenizer_text(engine,s,token,&text);
++            hm_token_event_t event{};
++            event.seq_id = s.seq_id;
++            event.slot_index = known ? slot : UINT32_MAX;
++            event.token_id = token;
++            event.index = s.emitted;
++            event.flags = (s.emitted ? 0u : 1u) | (eos ? 2u : 0u) | (prefill ? 8u : 0u);
++            event.step_id = plan.step_id;
++            event.text = text.empty() ? nullptr : reinterpret_cast<const uint8_t *>(text.data());
++            event.text_len = uint32_t(text.size());
++            // Only the client callback call is timed, and only while telemetry is
++            // enabled: a disabled engine pays one pointer test, not two clocks.
++            const bool timed = engine.spec_telemetry.enabled();
++            const uint64_t t0 = timed ? engine.spec_telemetry.now_ns() : 0u;
++            const bool refused = callback(context,&event) != 0;
++            if (timed)
++                callback_ns += spec_telem::delta_ns(t0, engine.spec_telemetry.now_ns());
++            if (refused) {
++                status = HM_ENGINE_E_PROTOCOL;
++                ++delivered_refused;
++            } else {
++                ++delivered_accepted;
++            }
++        } else {
++            // A latched refusal suppresses this callback. The token is still
++            // committed by the model and the engine status is unchanged.
++            ++delivered_suppressed;
++        }
++    } else {
++        ++delivered_unattempted;
+     }
+     ++s.emitted;
+     s.history.append(token, engine.suffix_limit != 0);
+@@ -3522,6 +3543,10 @@
+                 step_profile::StageScope emit_prof(step_prof(e), step_profile::Stage::Sampling,
+                                                    e.stream);
+                 if (!prefill && spec_telem_on) {
++                    const uint32_t acc0 = sink.delivered_accepted;
++                    const uint32_t ref0 = sink.delivered_refused;
++                    const uint32_t sup0 = sink.delivered_suppressed;
++                    const uint32_t una0 = sink.delivered_unattempted;
+                     uint32_t committed = 0;
+                     for (uint32_t tok_id : emitted_tokens) {
+                         sink.emit(*s, run.slot_index, tok_id);
+@@ -3537,8 +3562,14 @@
+                         s->slot >= 0 && uint32_t(s->slot) < spec_telem::kMaxSlots
+                             ? uint32_t(s->slot)
+                             : std::numeric_limits<uint32_t>::max();
++                    spec_telem::TokenDelivery delivery;
++                    delivery.accepted = sink.delivered_accepted - acc0;
++                    delivery.refused = sink.delivered_refused - ref0;
++                    delivery.suppressed = sink.delivered_suppressed - sup0;
++                    delivery.unattempted = sink.delivered_unattempted - una0;
+                     e.spec_telemetry.complete_stream(telemetry_slot, observation,
+-                                                     valid_rows < count, s->alloc_gen);
++                                                     valid_rows < count, s->alloc_gen,
++                                                     &delivery);
+                 } else {
+                     for (uint32_t tok_id : emitted_tokens) {
+                         sink.emit(*s,run.slot_index,tok_id);
+@@ -3573,6 +3604,11 @@
+             if (st != HM_ENGINE_OK) return st;
+         }
+         verify_phase.stop();
++        // Client callback time is not verify work. Remove it from the shared
++        // batch verify scope (every slot, not just the first) and publish it
++        // separately as callback_ms; the phase is never divided among slots.
++        if (spec_telem_on && sink.callback_ns)
++            e.spec_telemetry.exclude_phase_ns(spec_telem::Phase::Verify, sink.callback_ns);
+         // Drafting reuses x_norm and logits. Consume every target row first.
+         return finish();
+     }
+@@ -3601,6 +3637,10 @@
+             st = check_device_error(e);
+             if (st != HM_ENGINE_OK) return st;
+         }
++        const uint32_t acc0 = sink.delivered_accepted;
++        const uint32_t ref0 = sink.delivered_refused;
++        const uint32_t sup0 = sink.delivered_suppressed;
++        const uint32_t una0 = sink.delivered_unattempted;
+         sink.emit(*s,plan.rows[r].slot_index,token);
+         const auto &meta = plan.slots[plan.rows[r].slot_index];
+         if (!meta.kind && spec_telem_on) {
+@@ -3608,7 +3648,13 @@
+                 s->slot >= 0 && uint32_t(s->slot) < spec_telem::kMaxSlots
+                     ? uint32_t(s->slot)
+                     : std::numeric_limits<uint32_t>::max();
+-            e.spec_telemetry.complete_plain(telemetry_slot, 1u, false, s->alloc_gen);
++            spec_telem::TokenDelivery delivery;
++            delivery.accepted = sink.delivered_accepted - acc0;
++            delivery.refused = sink.delivered_refused - ref0;
++            delivery.suppressed = sink.delivered_suppressed - sup0;
++            delivery.unattempted = sink.delivered_unattempted - una0;
++            e.spec_telemetry.complete_plain(telemetry_slot, 1u, false, s->alloc_gen,
++                                            &delivery);
+         }
+         if (!meta.kind) s->observe(1, 1);
+         if (!plan.spec_replay && batch_draft && (sp.flags & 1u) && !s->finished &&
