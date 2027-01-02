@@ -1,0 +1,525 @@
+--- a/transport/src/engram_reader.hpp
++++ b/transport/src/engram_reader.hpp
+@@ -62,6 +62,16 @@
+         uint32_t chunk_begin;
+         uint32_t chunk_end;
+         uint32_t earliest_chunk;
++        uint32_t late_head;
++    };
++    /* A later chunk that references a block whose read is still outstanding.
++     * The block is read once; this records the extra requests to scatter and
++     * the extra chunk to unblock when that single read completes. */
++    struct ProgLateRef {
++        uint32_t chunk;
++        uint32_t req_begin;
++        uint32_t req_end;
++        uint32_t next;
+     };
+     std::vector<ProgRequest> prog_reqs;
+     std::vector<ProgBlock> prog_blocks;
+@@ -70,6 +80,12 @@
+     std::vector<uint8_t> prog_chunk_done;
+     std::vector<uint32_t> prog_tmp_chunks;
+     std::vector<uint32_t> prog_slot_block;
++    std::vector<uint32_t> prog_chunk_begin;
++    std::vector<uint8_t> prog_block_done;
++    std::vector<ProgLateRef> prog_late_refs;
++    std::vector<uint64_t> prog_block_keys;
++    std::vector<uint32_t> prog_block_vals;
++    uint64_t prog_block_mask = 0;
+ 
+     uint64_t row_limit() const {
+         return (file_size / HM_ENGRAM_BLOCK_BYTES) * HM_ENGRAM_ROWS_PER_BLOCK;
+--- a/transport/src/engram_io.cpp
++++ b/transport/src/engram_io.cpp
+@@ -1634,6 +1634,79 @@
+     }
+ };
+ 
++/* ---------------------------------------------------------------------- */
++/* Per-chunk streaming support                                            */
++/* ---------------------------------------------------------------------- */
++
++/* Open-addressing block -> read-block index, used so a block shared by two
++ * chunks is still read exactly once. Linear probing over a power-of-two table
++ * sized to at least twice the largest possible live entry count, so an empty
++ * slot always exists and probing terminates. */
++bool prog_map_reset(hm_engram_reader_t *r, uint64_t min_capacity) {
++    uint64_t cap = 16;
++    while (cap < min_capacity) cap <<= 1;
++    if (cap > (1ULL << 32)) {
++        return false;
++    }
++    r->prog_block_keys.assign(static_cast<size_t>(cap), UINT64_MAX);
++    r->prog_block_vals.assign(static_cast<size_t>(cap), 0u);
++    r->prog_block_mask = cap - 1u;
++    return true;
++}
++
++bool prog_map_find(const hm_engram_reader_t *r, uint64_t block, uint32_t *out) {
++    if (r->prog_block_keys.empty()) {
++        return false;
++    }
++    uint64_t i = mix64(block) & r->prog_block_mask;
++    for (;;) {
++        const uint64_t key = r->prog_block_keys[static_cast<size_t>(i)];
++        if (key == UINT64_MAX) {
++            return false;
++        }
++        if (key == block) {
++            if (out != nullptr) {
++                *out = r->prog_block_vals[static_cast<size_t>(i)];
++            }
++            return true;
++        }
++        i = (i + 1u) & r->prog_block_mask;
++    }
++}
++
++void prog_map_insert(hm_engram_reader_t *r, uint64_t block, uint32_t value) {
++    uint64_t i = mix64(block) & r->prog_block_mask;
++    for (;;) {
++        uint64_t &key = r->prog_block_keys[static_cast<size_t>(i)];
++        if (key == UINT64_MAX || key == block) {
++            key = block;
++            r->prog_block_vals[static_cast<size_t>(i)] = value;
++            return;
++        }
++        i = (i + 1u) & r->prog_block_mask;
++    }
++}
++
++/* Validate one request's slot padding and scatter its payload out of a
++ * completed page. Returns false when the slot padding is not zero. */
++bool prog_scatter_one(
++    const hm_engram_reader_t *r,
++    uint32_t req_index,
++    const uint8_t *page,
++    const ProgressiveRowSink &sink) {
++    const hm_engram_reader_t::ProgRequest &req = r->prog_reqs[req_index];
++    const uint8_t *payload =
++        page + (req.row % HM_ENGRAM_ROWS_PER_BLOCK) * HM_ENGRAM_ROW_SLOT_BYTES;
++    for (uint32_t p = 0; p < HM_ENGRAM_SLOT_PAD_BYTES; ++p) {
++        if (payload[HM_ENGRAM_WEIGHT_BYTES + HM_ENGRAM_SCALE_BYTES + p] != 0) {
++            return false;
++        }
++    }
++    sink.set_row(req.index, req.row);
++    std::memcpy(sink.payload(req.index), payload, HM_ENGRAM_ROW_SLOT_BYTES);
++    return true;
++}
++
+ hm_transport_status_t gather_8col_progressive_impl(
+     hm_engram_reader_t *reader,
+     const hm_engram_tier0_t *tier0,
+@@ -1669,42 +1742,30 @@
+         hm_engram_reader_t *r = reader;
+         const uint64_t block_div =
+             static_cast<uint64_t>(HM_ENGRAM_COLS_PER_RANK) * run_chunk;
+-        if (r != nullptr) {
+-            r->prog_reqs.clear();
+-        }
+-        for (uint32_t idx = 0; idx < total; ++idx) {
+-            uint64_t row = local_rows[idx];
+-            if (r != nullptr && row >= r->row_limit()) {
+-                return HM_TRANSPORT_E_BAD_LAYOUT;
+-            }
+-            sink.set_row(idx, row);
+-            const uint8_t *p = tier0 ? hm_engram_tier0_peek(tier0, row) : nullptr;
+-            if (p) {
+-                std::memcpy(sink.payload(idx), p, HM_ENGRAM_ROW_SLOT_BYTES);
+-                continue;
+-            }
+-            if (tier1) {
+-                int hit = 0;
+-                hm_transport_status_t st =
+-                    hm_engram_cache_lookup(tier1, row, sink.payload(idx), &hit);
+-                if (st != HM_TRANSPORT_OK) {
+-                    return st;
+-                }
+-                if (hit) {
++
++        if (r == nullptr) {
++            /* No reader: every row must be served from Tier-0 or Tier-1. */
++            for (uint32_t idx = 0; idx < total; ++idx) {
++                const uint64_t row = local_rows[idx];
++                sink.set_row(idx, row);
++                const uint8_t *p = tier0 ? hm_engram_tier0_peek(tier0, row) : nullptr;
++                if (p) {
++                    std::memcpy(sink.payload(idx), p, HM_ENGRAM_ROW_SLOT_BYTES);
+                     continue;
+                 }
+-            }
+-            if (r == nullptr) {
++                if (tier1) {
++                    int hit = 0;
++                    hm_transport_status_t st =
++                        hm_engram_cache_lookup(tier1, row, sink.payload(idx), &hit);
++                    if (st != HM_TRANSPORT_OK) {
++                        return st;
++                    }
++                    if (hit) {
++                        continue;
++                    }
++                }
+                 return HM_TRANSPORT_E_INVALID;
+             }
+-            uint32_t chunk = static_cast<uint32_t>(
+-                static_cast<uint64_t>(idx) / block_div);
+-            if (chunk >= num_chunks) {
+-                chunk = num_chunks - 1;
+-            }
+-            r->prog_reqs.push_back({row, idx, chunk});
+-        }
+-        if (r == nullptr || r->prog_reqs.empty()) {
+             for (uint32_t c = 0; c < num_chunks; ++c) {
+                 uint64_t end64 = static_cast<uint64_t>(c + 1u) * run_chunk;
+                 uint32_t done = end64 >= token_count
+@@ -1721,64 +1782,22 @@
+             }
+             return HM_TRANSPORT_OK;
+         }
+-        if (r->failed) {
+-            return HM_TRANSPORT_E_FATAL;
+-        }
+-        std::sort(r->prog_reqs.begin(), r->prog_reqs.end(),
+-                  [](const hm_engram_reader_t::ProgRequest &a,
+-                     const hm_engram_reader_t::ProgRequest &b) {
+-                      if (a.row != b.row) return a.row < b.row;
+-                      return a.index < b.index;
+-                  });
++
++        r->prog_reqs.clear();
+         r->prog_blocks.clear();
+         r->prog_block_chunks.clear();
++        r->prog_block_done.clear();
++        r->prog_late_refs.clear();
++        r->prog_chunk_begin.assign(static_cast<size_t>(num_chunks) + 1u, 0u);
+         r->prog_chunk_pending.assign(num_chunks, 0);
+         r->prog_chunk_done.assign(num_chunks, 0);
+-        size_t pos = 0;
+-        while (pos < r->prog_reqs.size()) {
+-            const uint64_t block = r->prog_reqs[pos].row / HM_ENGRAM_ROWS_PER_BLOCK;
+-            const uint32_t req_begin = static_cast<uint32_t>(pos);
+-            r->prog_tmp_chunks.clear();
+-            while (pos < r->prog_reqs.size() &&
+-                   r->prog_reqs[pos].row / HM_ENGRAM_ROWS_PER_BLOCK == block) {
+-                r->prog_tmp_chunks.push_back(r->prog_reqs[pos].chunk);
+-                ++pos;
+-            }
+-            std::sort(r->prog_tmp_chunks.begin(), r->prog_tmp_chunks.end());
+-            r->prog_tmp_chunks.erase(
+-                std::unique(r->prog_tmp_chunks.begin(), r->prog_tmp_chunks.end()),
+-                r->prog_tmp_chunks.end());
+-            const uint32_t chunk_begin = static_cast<uint32_t>(r->prog_block_chunks.size());
+-            for (uint32_t c : r->prog_tmp_chunks) {
+-                r->prog_block_chunks.push_back(c);
+-                if (r->prog_chunk_pending[c] != UINT32_MAX) {
+-                    ++r->prog_chunk_pending[c];
+-                }
+-            }
+-            hm_engram_reader_t::ProgBlock desc{};
+-            desc.block = block;
+-            desc.req_begin = req_begin;
+-            desc.req_end = static_cast<uint32_t>(pos);
+-            desc.chunk_begin = chunk_begin;
+-            desc.chunk_end = static_cast<uint32_t>(r->prog_block_chunks.size());
+-            desc.earliest_chunk = r->prog_tmp_chunks[0];
+-            r->prog_blocks.push_back(desc);
+-        }
+-        std::sort(r->prog_blocks.begin(), r->prog_blocks.end(),
+-                  [](const hm_engram_reader_t::ProgBlock &a,
+-                     const hm_engram_reader_t::ProgBlock &b) {
+-                      if (a.earliest_chunk != b.earliest_chunk) {
+-                          return a.earliest_chunk < b.earliest_chunk;
+-                      }
+-                      return a.block < b.block;
+-                  });
+-        for (uint32_t c = 0; c < num_chunks; ++c) {
+-            if (r->prog_chunk_pending[c] == 0) {
+-                r->prog_chunk_done[c] = 1;
+-            }
++        if (!prog_map_reset(r, 2u * static_cast<uint64_t>(total))) {
++            return HM_TRANSPORT_E_CAPACITY;
+         }
++
+         uint32_t published_chunks = 0;
+         bool cancelled = false;
++        bool reads_seen = false;
+         auto publish_ready = [&]() -> bool {
+             while (published_chunks < num_chunks &&
+                    r->prog_chunk_done[published_chunks] != 0) {
+@@ -1801,13 +1820,120 @@
+             }
+             return true;
+         };
+-        if (!publish_ready()) {
+-            return HM_TRANSPORT_E_CANCELLED;
+-        }
+-        if (cancel_flag != nullptr &&
+-            __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0) {
+-            return HM_TRANSPORT_E_CANCELLED;
+-        }
++
++        /* Prepare exactly one chunk: scan its rows, sort its requests by
++         * (row, index), group them into blocks and append the blocks that are
++         * new to the global read list. Chunk c covers the contiguous index
++         * range [c * block_div, (c + 1) * block_div), so no partition pass is
++         * needed. Blocks appended chunk by chunk come out in exactly the
++         * (earliest_chunk, block) order the whole-step sort produced. */
++        auto prepare_chunk = [&](uint32_t c) -> hm_transport_status_t {
++            const uint64_t begin64 = static_cast<uint64_t>(c) * block_div;
++            const uint64_t end64 = begin64 + block_div;
++            const uint32_t begin =
++                begin64 >= total ? total : static_cast<uint32_t>(begin64);
++            const uint32_t end =
++                end64 >= total ? total : static_cast<uint32_t>(end64);
++            const uint32_t req_begin = static_cast<uint32_t>(r->prog_reqs.size());
++            r->prog_chunk_begin[c] = req_begin;
++            for (uint32_t idx = begin; idx < end; ++idx) {
++                const uint64_t row = local_rows[idx];
++                if (row >= r->row_limit()) {
++                    return HM_TRANSPORT_E_BAD_LAYOUT;
++                }
++                sink.set_row(idx, row);
++                const uint8_t *p = tier0 ? hm_engram_tier0_peek(tier0, row) : nullptr;
++                if (p) {
++                    std::memcpy(sink.payload(idx), p, HM_ENGRAM_ROW_SLOT_BYTES);
++                    continue;
++                }
++                if (tier1) {
++                    int hit = 0;
++                    hm_transport_status_t st =
++                        hm_engram_cache_lookup(tier1, row, sink.payload(idx), &hit);
++                    if (st != HM_TRANSPORT_OK) {
++                        return st;
++                    }
++                    if (hit) {
++                        continue;
++                    }
++                }
++                r->prog_reqs.push_back({row, idx, c});
++            }
++            const uint32_t req_end = static_cast<uint32_t>(r->prog_reqs.size());
++            r->prog_chunk_begin[c + 1u] = req_end;
++            if (req_end == req_begin) {
++                r->prog_chunk_done[c] = 1;
++                return HM_TRANSPORT_OK;
++            }
++            if (!reads_seen) {
++                reads_seen = true;
++                if (r->failed) {
++                    return HM_TRANSPORT_E_FATAL;
++                }
++            }
++            std::sort(r->prog_reqs.begin() + req_begin,
++                      r->prog_reqs.begin() + req_end,
++                      [](const hm_engram_reader_t::ProgRequest &a,
++                         const hm_engram_reader_t::ProgRequest &b) {
++                          if (a.row != b.row) return a.row < b.row;
++                          return a.index < b.index;
++                      });
++            size_t pos = req_begin;
++            while (pos < req_end) {
++                const uint64_t block =
++                    r->prog_reqs[pos].row / HM_ENGRAM_ROWS_PER_BLOCK;
++                const uint32_t group_begin = static_cast<uint32_t>(pos);
++                while (pos < req_end &&
++                       r->prog_reqs[pos].row / HM_ENGRAM_ROWS_PER_BLOCK == block) {
++                    ++pos;
++                }
++                const uint32_t group_end = static_cast<uint32_t>(pos);
++                uint32_t existing = 0;
++                if (prog_map_find(r, block, &existing) &&
++                    r->prog_block_done[existing] == 0) {
++                    /* The first read of this block is still outstanding, so its
++                     * page will still be in its staging slot when it lands. */
++                    hm_engram_reader_t::ProgLateRef lr{};
++                    lr.chunk = c;
++                    lr.req_begin = group_begin;
++                    lr.req_end = group_end;
++                    lr.next = r->prog_blocks[existing].late_head;
++                    r->prog_late_refs.push_back(lr);
++                    r->prog_blocks[existing].late_head =
++                        static_cast<uint32_t>(r->prog_late_refs.size() - 1u);
++                    if (r->prog_chunk_pending[c] != UINT32_MAX) {
++                        ++r->prog_chunk_pending[c];
++                    }
++                    continue;
++                }
++                /* Either the block is new to this step, or its earlier read has
++                 * already completed and the staging slot has been recycled. A
++                 * recycled slot cannot be scattered again, so the block gets a
++                 * top-up read rather than a stale page. */
++                const uint32_t chunk_begin =
++                    static_cast<uint32_t>(r->prog_block_chunks.size());
++                r->prog_block_chunks.push_back(c);
++                if (r->prog_chunk_pending[c] != UINT32_MAX) {
++                    ++r->prog_chunk_pending[c];
++                }
++                hm_engram_reader_t::ProgBlock desc{};
++                desc.block = block;
++                desc.req_begin = group_begin;
++                desc.req_end = group_end;
++                desc.chunk_begin = chunk_begin;
++                desc.chunk_end = chunk_begin + 1u;
++                desc.earliest_chunk = c;
++                desc.late_head = UINT32_MAX;
++                prog_map_insert(r, block,
++                                static_cast<uint32_t>(r->prog_blocks.size()));
++                r->prog_blocks.push_back(desc);
++                r->prog_block_done.push_back(0);
++            }
++            return HM_TRANSPORT_OK;
++        };
++
++        uint32_t next_chunk = 0;
+         const uint32_t qd = std::min<uint32_t>(
+             r->queue_depth,
+             std::min<uint32_t>(r->staging_capacity, r->ring.sq_entries));
+@@ -1862,23 +1988,21 @@
+                 const hm_engram_reader_t::ProgBlock &b = r->prog_blocks[block_idx];
+                 if (!bad) {
+                     for (uint32_t ri = b.req_begin; ri < b.req_end; ++ri) {
+-                        const hm_engram_reader_t::ProgRequest &req =
+-                            r->prog_reqs[ri];
+-                        const uint8_t *payload =
+-                            page + (req.row % HM_ENGRAM_ROWS_PER_BLOCK) *
+-                                       HM_ENGRAM_ROW_SLOT_BYTES;
+-                        for (uint32_t p = 0; p < HM_ENGRAM_SLOT_PAD_BYTES; ++p) {
+-                            if (payload[HM_ENGRAM_WEIGHT_BYTES +
+-                                        HM_ENGRAM_SCALE_BYTES + p] != 0) {
+-                                bad = true;
+-                                break;
+-                            }
++                        if (!prog_scatter_one(r, ri, page, sink)) {
++                            bad = true;
++                            break;
++                        }
++                    }
++                }
++                for (uint32_t ref = b.late_head; ref != UINT32_MAX && !bad;
++                     ref = r->prog_late_refs[ref].next) {
++                    const hm_engram_reader_t::ProgLateRef &lr =
++                        r->prog_late_refs[ref];
++                    for (uint32_t ri = lr.req_begin; ri < lr.req_end; ++ri) {
++                        if (!prog_scatter_one(r, ri, page, sink)) {
++                            bad = true;
++                            break;
+                         }
+-                        if (bad) break;
+-                        sink.set_row(req.index, req.row);
+-                        std::memcpy(
+-                            sink.payload(req.index), payload,
+-                            HM_ENGRAM_ROW_SLOT_BYTES);
+                     }
+                 }
+                 if (bad) {
+@@ -1895,6 +2019,17 @@
+                         }
+                     }
+                 }
++                for (uint32_t ref = b.late_head; ref != UINT32_MAX;
++                     ref = r->prog_late_refs[ref].next) {
++                    const uint32_t chunk = r->prog_late_refs[ref].chunk;
++                    if (r->prog_chunk_pending[chunk] > 0) {
++                        --r->prog_chunk_pending[chunk];
++                        if (r->prog_chunk_pending[chunk] == 0) {
++                            r->prog_chunk_done[chunk] = 1;
++                        }
++                    }
++                }
++                r->prog_block_done[block_idx] = 1;
+                 if (!publish_ready()) {
+                     // cancelled is set; remaining CQEs are drained without scatter
+                 }
+@@ -1903,7 +2038,26 @@
+             if (error != HM_TRANSPORT_OK || cancelled) {
+                 if (in_flight == 0) break;
+             } else {
+-                if (cancel_flag != nullptr &&
++                /* Prepare the next chunk before the queue is refilled, so the
++                 * device keeps working while the host keeps preparing. A chunk
++                 * is only published once this step is known to have reads, so a
++                 * poisoned reader still returns HM_TRANSPORT_E_FATAL without
++                 * exposing anything. */
++                if (next_chunk < num_chunks) {
++                    const hm_transport_status_t pst = prepare_chunk(next_chunk);
++                    ++next_chunk;
++                    if (pst != HM_TRANSPORT_OK) {
++                        error = pst;
++                    } else if (!r->failed || next_chunk >= num_chunks) {
++                        if (!publish_ready()) {
++                            // cancelled is set; in-flight reads are drained below
++                        }
++                    }
++                } else if (!publish_ready()) {
++                    // cancelled is set; in-flight reads are drained below
++                }
++                if (error == HM_TRANSPORT_OK && !cancelled &&
++                    cancel_flag != nullptr &&
+                     __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE) != 0) {
+                     cancelled = true;
+                     if (in_flight == 0) break;
+@@ -1963,7 +2117,8 @@
+                 }
+             }
+             if (error == HM_TRANSPORT_OK && !cancelled &&
+-                in_flight == 0 && next_block >= r->prog_blocks.size()) {
++                in_flight == 0 && next_block >= r->prog_blocks.size() &&
++                next_chunk >= num_chunks) {
+                 break;
+             }
+             if ((error != HM_TRANSPORT_OK || cancelled) && in_flight == 0) {
+@@ -1977,6 +2132,11 @@
+                 }
+                 break;
+             }
++            if (in_flight == 0) {
++                /* Nothing outstanding: never block, there is preparation or
++                 * submission left to do. */
++                continue;
++            }
+             uint64_t rem = deadline - now;
+             if (cancel_flag != nullptr && rem > 1000000ULL) rem = 1000000ULL;
+             if ((error != HM_TRANSPORT_OK || cancelled) && rem > 1000000ULL) {
+@@ -2010,13 +2170,38 @@
+             return HM_TRANSPORT_E_CANCELLED;
+         }
+         if (published_chunks != num_chunks || in_flight != 0 ||
+-            next_block != r->prog_blocks.size()) {
++            next_block != r->prog_blocks.size() || next_chunk != num_chunks) {
+             r->failed = true;
+             return HM_TRANSPORT_E_FATAL;
+         }
+         if (tier1 == nullptr) {
+             return HM_TRANSPORT_OK;
+         }
++        /* The per-chunk runs are each sorted by (row, index); merge them back
++         * into one globally sorted run so the Tier-1 publish still walks rows in
++         * ascending order and leaves the S3-FIFO state identical to the
++         * whole-step sort. O(N log chunks), and off the first-read path. */
++        if (num_chunks > 1u) {
++            for (uint32_t width = 1u; width < num_chunks; width <<= 1) {
++                for (uint32_t c = 0; c + width < num_chunks; c += 2u * width) {
++                    const uint32_t lo = r->prog_chunk_begin[c];
++                    const uint32_t mid = r->prog_chunk_begin[c + width];
++                    const uint32_t hi = r->prog_chunk_begin[
++                        std::min(c + 2u * width, num_chunks)];
++                    if (lo < mid && mid < hi) {
++                        std::inplace_merge(
++                            r->prog_reqs.begin() + lo,
++                            r->prog_reqs.begin() + mid,
++                            r->prog_reqs.begin() + hi,
++                            [](const hm_engram_reader_t::ProgRequest &a,
++                               const hm_engram_reader_t::ProgRequest &b) {
++                                if (a.row != b.row) return a.row < b.row;
++                                return a.index < b.index;
++                            });
++                    }
++                }
++            }
++        }
+         uint64_t previous = UINT64_MAX;
+         for (const auto &req : r->prog_reqs) {
+             if (req.row == previous) continue;

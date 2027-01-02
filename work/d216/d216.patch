@@ -1,0 +1,352 @@
+--- a/transport/src/engram_reader.hpp
++++ b/transport/src/engram_reader.hpp
+@@ -86,6 +86,19 @@
+     std::vector<uint64_t> prog_block_keys;
+     std::vector<uint32_t> prog_block_vals;
+     uint64_t prog_block_mask = 0;
++    std::vector<uint8_t> prog_chunk_dense;
++    std::vector<uint8_t> prog_chunk_reuse;
++    std::vector<uint32_t> prog_block_retain;
++    std::vector<uint8_t> prog_retain_pages;
++    std::vector<uint32_t> prog_retain_owner;
++    uint32_t prog_retain_next = 0;
++    uint32_t prog_retain_cap = 0;
++    std::vector<uint64_t> prog_row_keys;
++    std::vector<uint32_t> prog_row_vals;
++    std::vector<uint32_t> prog_row_gen;
++    uint64_t prog_row_mask = 0;
++    uint32_t prog_row_used = 0;
++    uint32_t prog_row_gen_cur = 0;
+ 
+     uint64_t row_limit() const {
+         return (file_size / HM_ENGRAM_BLOCK_BYTES) * HM_ENGRAM_ROWS_PER_BLOCK;
+--- a/transport/src/engram_io.cpp
++++ b/transport/src/engram_io.cpp
+@@ -1707,6 +1707,135 @@
+     return true;
+ }
+ 
++constexpr uint32_t kProgRetainPages = 1024u;
++constexpr uint32_t kProgRowRepSlots = 16384u;
++constexpr uint32_t kProgRowRepMax = kProgRowRepSlots / 2u;
++constexpr uint32_t kProgRowRepMinRequests = 16384u;
++
++/* A row representative is the sink slot of an already-scattered request with
++ * the same local row. Reusing that payload avoids a reread for duplicate rows
++ * in sparse chunks without copying whole pages; the table is lazy, fixed-size,
++ * and a miss simply falls back to MC13's top-up read. */
++
++bool prog_row_find(
++    const hm_engram_reader_t *r,
++    uint64_t row,
++    uint32_t *out) {
++    if (r->prog_row_keys.empty()) {
++        return false;
++    }
++    uint64_t i = mix64(row) & r->prog_row_mask;
++    for (;;) {
++        if (r->prog_row_gen[static_cast<size_t>(i)] !=
++            r->prog_row_gen_cur) {
++            return false;
++        }
++        const uint64_t key = r->prog_row_keys[static_cast<size_t>(i)];
++        if (key == row) {
++            if (out != nullptr) {
++                *out = r->prog_row_vals[static_cast<size_t>(i)];
++            }
++            return true;
++        }
++        i = (i + 1u) & r->prog_row_mask;
++    }
++}
++
++void prog_row_insert(
++    hm_engram_reader_t *r,
++    uint64_t row,
++    uint32_t req_index) {
++    if (r->prog_row_keys.size() != kProgRowRepSlots) {
++        r->prog_row_keys.assign(kProgRowRepSlots, 0u);
++        r->prog_row_vals.assign(kProgRowRepSlots, 0u);
++        r->prog_row_gen.assign(kProgRowRepSlots, 0u);
++        r->prog_row_mask = kProgRowRepSlots - 1u;
++        r->prog_row_gen_cur = 1u;
++    }
++    if (r->prog_row_used >= kProgRowRepMax) {
++        return;
++    }
++    uint64_t i = mix64(row) & r->prog_row_mask;
++    for (;;) {
++        uint32_t &gen = r->prog_row_gen[static_cast<size_t>(i)];
++        uint64_t &key = r->prog_row_keys[static_cast<size_t>(i)];
++        if (gen != r->prog_row_gen_cur) {
++            gen = r->prog_row_gen_cur;
++            key = row;
++            r->prog_row_vals[static_cast<size_t>(i)] = req_index;
++            ++r->prog_row_used;
++            return;
++        }
++        if (key == row) {
++            return;
++        }
++        i = (i + 1u) & r->prog_row_mask;
++    }
++}
++
++void prog_record_rows(
++    hm_engram_reader_t *r,
++    const hm_engram_reader_t::ProgBlock &b) {
++    for (uint32_t ri = b.req_begin; ri < b.req_end; ++ri) {
++        prog_row_insert(r, r->prog_reqs[ri].row, ri);
++    }
++    for (uint32_t ref = b.late_head; ref != UINT32_MAX;
++         ref = r->prog_late_refs[ref].next) {
++        const hm_engram_reader_t::ProgLateRef &lr = r->prog_late_refs[ref];
++        for (uint32_t ri = lr.req_begin; ri < lr.req_end; ++ri) {
++            prog_row_insert(r, r->prog_reqs[ri].row, ri);
++        }
++    }
++}
++
++/* Retain a validated completed page in reader-owned storage. The staging slot
++ * is recycled after completion, so retained bytes are always copied out before
++ * the slot can be reused. Capacity is fixed per step (at most 1024 pages) and
++ * only dense chunks retain pages; eviction clears the old owner's slot id so a
++ * stale entry cannot be addressed. */
++void prog_retain_put(
++    hm_engram_reader_t *r,
++    uint32_t block_idx,
++    const uint8_t *page) {
++    const size_t page_bytes = HM_ENGRAM_BLOCK_BYTES;
++    const uint32_t max_pages = r->prog_retain_cap;
++    if (max_pages == 0) {
++        return;
++    }
++    uint32_t slot = UINT32_MAX;
++    if (r->prog_retain_owner.size() < max_pages) {
++        if (r->prog_retain_owner.capacity() < max_pages) {
++            r->prog_retain_owner.reserve(max_pages);
++        }
++        if (r->prog_retain_pages.capacity() <
++            static_cast<size_t>(max_pages) * page_bytes) {
++            r->prog_retain_pages.reserve(
++                static_cast<size_t>(max_pages) * page_bytes);
++        }
++        slot = static_cast<uint32_t>(r->prog_retain_owner.size());
++        r->prog_retain_owner.push_back(block_idx);
++        r->prog_retain_pages.insert(
++            r->prog_retain_pages.end(), page, page + page_bytes);
++    } else {
++        slot = r->prog_retain_next;
++        r->prog_retain_next = (r->prog_retain_next + 1u) % max_pages;
++        const uint32_t old_block = r->prog_retain_owner[slot];
++        if (old_block != UINT32_MAX &&
++            old_block < r->prog_block_retain.size()) {
++            r->prog_block_retain[old_block] = UINT32_MAX;
++        }
++        r->prog_retain_owner[slot] = block_idx;
++        std::memcpy(r->prog_retain_pages.data() +
++                        static_cast<size_t>(slot) * page_bytes,
++                    page, page_bytes);
++    }
++    if (r->prog_block_retain.size() <= block_idx) {
++        r->prog_block_retain.resize(
++            static_cast<size_t>(block_idx) + 1u, UINT32_MAX);
++    }
++    r->prog_block_retain[block_idx] = slot;
++}
++
+ hm_transport_status_t gather_8col_progressive_impl(
+     hm_engram_reader_t *reader,
+     const hm_engram_tier0_t *tier0,
+@@ -1738,6 +1867,8 @@
+             return HM_TRANSPORT_E_INVALID;
+         }
+         const uint32_t num_chunks = static_cast<uint32_t>(num_chunks64);
++        const bool use_row_rep =
++            num_chunks > 1u && total >= kProgRowRepMinRequests;
+         __atomic_store_n(ready_rows, 0u, __ATOMIC_RELEASE);
+         hm_engram_reader_t *r = reader;
+         const uint64_t block_div =
+@@ -1791,6 +1922,23 @@
+         r->prog_chunk_begin.assign(static_cast<size_t>(num_chunks) + 1u, 0u);
+         r->prog_chunk_pending.assign(num_chunks, 0);
+         r->prog_chunk_done.assign(num_chunks, 0);
++        r->prog_chunk_dense.assign(num_chunks, 0);
++        r->prog_chunk_reuse.assign(num_chunks, 0);
++        r->prog_block_retain.clear();
++        r->prog_retain_pages.clear();
++        r->prog_retain_owner.clear();
++        r->prog_retain_next = 0;
++        r->prog_retain_cap = 0;
++        if (use_row_rep) {
++            if (!r->prog_row_keys.empty()) {
++                ++r->prog_row_gen_cur;
++                if (r->prog_row_gen_cur == 0) {
++                    r->prog_row_gen.assign(kProgRowRepSlots, 0u);
++                    r->prog_row_gen_cur = 1u;
++                }
++            }
++            r->prog_row_used = 0;
++        }
+         if (!prog_map_reset(r, 2u * static_cast<uint64_t>(total))) {
+             return HM_TRANSPORT_E_CAPACITY;
+         }
+@@ -1880,6 +2028,7 @@
+                           return a.index < b.index;
+                       });
+             size_t pos = req_begin;
++            uint32_t block_groups = 0;
+             while (pos < req_end) {
+                 const uint64_t block =
+                     r->prog_reqs[pos].row / HM_ENGRAM_ROWS_PER_BLOCK;
+@@ -1889,28 +2038,71 @@
+                     ++pos;
+                 }
+                 const uint32_t group_end = static_cast<uint32_t>(pos);
++                ++block_groups;
+                 uint32_t existing = 0;
+-                if (prog_map_find(r, block, &existing) &&
+-                    r->prog_block_done[existing] == 0) {
+-                    /* The first read of this block is still outstanding, so its
+-                     * page will still be in its staging slot when it lands. */
+-                    hm_engram_reader_t::ProgLateRef lr{};
+-                    lr.chunk = c;
+-                    lr.req_begin = group_begin;
+-                    lr.req_end = group_end;
+-                    lr.next = r->prog_blocks[existing].late_head;
+-                    r->prog_late_refs.push_back(lr);
+-                    r->prog_blocks[existing].late_head =
+-                        static_cast<uint32_t>(r->prog_late_refs.size() - 1u);
+-                    if (r->prog_chunk_pending[c] != UINT32_MAX) {
+-                        ++r->prog_chunk_pending[c];
++                if (prog_map_find(r, block, &existing)) {
++                    if (r->prog_block_done[existing] == 0) {
++                        /* The first read of this block is still outstanding, so
++                         * its page will still be in its staging slot when it
++                         * lands. */
++                        hm_engram_reader_t::ProgLateRef lr{};
++                        lr.chunk = c;
++                        lr.req_begin = group_begin;
++                        lr.req_end = group_end;
++                        lr.next = r->prog_blocks[existing].late_head;
++                        r->prog_late_refs.push_back(lr);
++                        r->prog_blocks[existing].late_head =
++                            static_cast<uint32_t>(r->prog_late_refs.size() - 1u);
++                        if (r->prog_chunk_pending[c] != UINT32_MAX) {
++                            ++r->prog_chunk_pending[c];
++                        }
++                        continue;
+                     }
+-                    continue;
++                    const uint32_t retain_slot =
++                        existing < r->prog_block_retain.size()
++                            ? r->prog_block_retain[existing]
++                            : UINT32_MAX;
++                    if (retain_slot != UINT32_MAX) {
++                        const uint8_t *page =
++                            r->prog_retain_pages.data() +
++                            static_cast<size_t>(retain_slot) *
++                                HM_ENGRAM_BLOCK_BYTES;
++                        for (uint32_t ri = group_begin; ri < group_end; ++ri) {
++                            if (!prog_scatter_one(r, ri, page, sink)) {
++                                r->failed = true;
++                                return HM_TRANSPORT_E_BAD_LAYOUT;
++                            }
++                        }
++                        continue;
++                    }
++                    if (use_row_rep) {
++                        bool all_reps = true;
++                        for (uint32_t ri = group_begin; ri < group_end; ++ri) {
++                            uint32_t rep = 0;
++                            if (!prog_row_find(
++                                    r, r->prog_reqs[ri].row, &rep)) {
++                                all_reps = false;
++                                break;
++                            }
++                            const hm_engram_reader_t::ProgRequest &req =
++                                r->prog_reqs[ri];
++                            const hm_engram_reader_t::ProgRequest &src =
++                                r->prog_reqs[rep];
++                            sink.set_row(req.index, req.row);
++                            std::memcpy(
++                                sink.payload(req.index),
++                                sink.payload(src.index),
++                                HM_ENGRAM_ROW_SLOT_BYTES);
++                        }
++                        if (all_reps) {
++                            continue;
++                        }
++                    }
+                 }
+-                /* Either the block is new to this step, or its earlier read has
+-                 * already completed and the staging slot has been recycled. A
+-                 * recycled slot cannot be scattered again, so the block gets a
+-                 * top-up read rather than a stale page. */
++                /* Either the block is new to this step, or its earlier read
++                 * completed without a retained page. The staging slot may have
++                 * been recycled, so the block gets a top-up read rather than a
++                 * stale page. */
+                 const uint32_t chunk_begin =
+                     static_cast<uint32_t>(r->prog_block_chunks.size());
+                 r->prog_block_chunks.push_back(c);
+@@ -1930,6 +2122,17 @@
+                 r->prog_blocks.push_back(desc);
+                 r->prog_block_done.push_back(0);
+             }
++            const uint64_t req_count = req_end - req_begin;
++            r->prog_chunk_dense[c] =
++                (req_count >= 2ull * block_groups) ? 1u : 0u;
++            r->prog_chunk_reuse[c] =
++                (req_count * 10ull >=
++                 static_cast<uint64_t>(block_groups) * 11ull)
++                    ? 1u
++                    : 0u;
++            if (r->prog_chunk_pending[c] == 0) {
++                r->prog_chunk_done[c] = 1;
++            }
+             return HM_TRANSPORT_OK;
+         };
+ 
+@@ -1941,6 +2144,14 @@
+             r->failed = true;
+             return HM_TRANSPORT_E_IO;
+         }
++        if (num_chunks > 1u) {
++            uint64_t pages =
++                static_cast<uint64_t>(qd) * (num_chunks - 1u);
++            if (pages > kProgRetainPages) {
++                pages = kProgRetainPages;
++            }
++            r->prog_retain_cap = static_cast<uint32_t>(pages);
++        }
+         r->prog_slot_block.assign(qd, UINT32_MAX);
+         const uint64_t start = now_ns();
+         const uint64_t timeout = timeout_ns == 0 ? 5000000000ULL : timeout_ns;
+@@ -2010,6 +2221,26 @@
+                     r->failed = true;
+                     continue;
+                 }
++                bool retain =
++                    r->prog_chunk_dense[b.earliest_chunk] != 0;
++                bool row_reuse =
++                    r->prog_chunk_reuse[b.earliest_chunk] != 0;
++                for (uint32_t ref = b.late_head; ref != UINT32_MAX;
++                     ref = r->prog_late_refs[ref].next) {
++                    const hm_engram_reader_t::ProgLateRef &lr =
++                        r->prog_late_refs[ref];
++                    retain = retain ||
++                        r->prog_chunk_dense[lr.chunk] != 0;
++                    row_reuse = row_reuse ||
++                        r->prog_chunk_reuse[lr.chunk] != 0;
++                }
++                if (next_chunk < num_chunks) {
++                    if (retain) {
++                        prog_retain_put(r, block_idx, page);
++                    } else if (use_row_rep && row_reuse) {
++                        prog_record_rows(r, b);
++                    }
++                }
+                 for (uint32_t ci = b.chunk_begin; ci < b.chunk_end; ++ci) {
+                     const uint32_t chunk = r->prog_block_chunks[ci];
+                     if (r->prog_chunk_pending[chunk] > 0) {

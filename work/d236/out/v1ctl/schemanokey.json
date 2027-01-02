@@ -1,0 +1,239 @@
+{
+ "frames": 22,
+ "events": {
+  "step": 20,
+  "periodic": 1,
+  "drain": 1
+ },
+ "runs": [
+  {
+   "run": "6d66303030303031",
+   "frames": 22,
+   "steps": 20,
+   "complete": false,
+   "terminal": true,
+   "schema": "v2",
+   "v2_steps": 1,
+   "unknown_records": 0,
+   "unknown_records_observed": 0,
+   "steps_without_telemetry_record": false,
+   "prefill_only_steps": false,
+   "engine_step_counter_last_record": 160,
+   "engine_step_counter_terminal": 160,
+   "callback_time_unaccounted": false,
+   "detail_frames": 0,
+   "failed_steps": 0,
+   "failed_streams": 0,
+   "cancelled": 0,
+   "unverified_failed": 0,
+   "unverified_cancelled": 0,
+   "unverified_partial": 7,
+   "delivery": {
+    "accepted": 47,
+    "refused": 0,
+    "suppressed": 0,
+    "unattempted": 0,
+    "streams": 26,
+    "incomplete_streams": 0,
+    "ok": true
+   },
+   "interrupted_streams": null,
+   "prefill_streams": null,
+   "unknown_callbacks": 0,
+   "accepted_uncommitted": 0,
+   "v2_delivery_loss": false
+  }
+ ],
+ "findings": [
+  {
+   "severity": "ERROR",
+   "code": "bad_schema",
+   "message": "line 1: v2 frame carries no v2 key (producer never emits this)"
+  },
+  {
+   "severity": "LOSS",
+   "code": "bytes_missing",
+   "message": "line 2: 63 bytes written before this frame are absent from the capture"
+  },
+  {
+   "severity": "GAP",
+   "code": "completeness_unproven",
+   "message": "6d66303030303031: history is not proven complete; run-level total and identity cross-checks are skipped"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter interrupted_streams on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter interrupted_committed on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter interrupted_accepted on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter interrupted_refused on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter interrupted_suppressed on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter interrupted_unattempted on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter interrupted_unknown on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter prefill_streams on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter prefill_committed on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter prefill_accepted on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter prefill_refused on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter prefill_suppressed on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter prefill_unattempted on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_v2_missing",
+   "message": "snapshot lacks v2 counter prefill_unknown on a v2 run"
+  },
+  {
+   "severity": "ERROR",
+   "code": "snapshot_bytes",
+   "message": "snapshot bytes_written 57133 != captured bytes 55409"
+  }
+ ],
+ "accounting": {
+  "6d66303030303031": {
+   "schema": "v2",
+   "step_frames": 20,
+   "scope": "all_recorded_steps",
+   "accounting_complete": true,
+   "committed_tokens": 47,
+   "completed_committed": 47,
+   "interrupted_committed": 0,
+   "prefill_committed": 0,
+   "total_committed": 47,
+   "committed_tokens_run_total": 47,
+   "interrupted_census": {
+    "streams": 0,
+    "committed": 0,
+    "accepted": 0,
+    "refused": 0,
+    "suppressed": 0,
+    "unattempted": 0,
+    "unknown": 0,
+    "accepted_uncommitted": 0
+   },
+   "prefill_census": {
+    "streams": 0,
+    "committed": 0,
+    "accepted": 0,
+    "refused": 0,
+    "suppressed": 0,
+    "unattempted": 0,
+    "unknown": 0,
+    "accepted_uncommitted": 0
+   },
+   "accepted_uncommitted": 0,
+   "unknown_callbacks": 0,
+   "callbacks_invoked": 47,
+   "emitted_tokens_delivery_accepted": 47,
+   "delivery_accepted_total": 47,
+   "refused_tokens": 0,
+   "delivery_refused_total": 0,
+   "suppressed_tokens": 0,
+   "delivery_suppressed_total": 0,
+   "unattempted_tokens": 0,
+   "delivery_unattempted_total": 0,
+   "unattributed_commits_recorded": 0,
+   "unattributed_commits_unknown": 0,
+   "unknown_records": 0,
+   "failed_without_observed": 0,
+   "cancelled_records": 0,
+   "unknown_record_outcomes": {
+    "failed": 0,
+    "cancelled": 0
+   },
+   "unknown_fields": [],
+   "steps_without_telemetry_record": false,
+   "prefill_only_steps": false,
+   "engine_step_counter_last_record": 160,
+   "engine_step_counter_terminal": 160,
+   "callback_ms": 0.0,
+   "callback_ms_source": "terminal_frame"
+  }
+ },
+ "validation_errors": 16,
+ "loss_findings": 1,
+ "unknown_findings": 0,
+ "gaps": 1,
+ "verdict": "errors",
+ "capture_validity": "invalid",
+ "task_success": null,
+ "eligibility": {
+  "performance_eligible": false,
+  "block_reasons": [
+   {
+    "code": "capture_invalid",
+    "message": "the history has structural errors and must not be used"
+   },
+   {
+    "code": "capture_incomplete",
+    "message": "frames or aggregates are missing or disclosed as dropped"
+   },
+   {
+    "code": "unreached_planned_work",
+    "message": "6d66303030303031: 7 completed stream(s) left planned proposals unreached"
+   }
+  ],
+  "required_independent_record": [
+   "a per-record commit ledger for failed and cancelled records, or a matching independent client/engine record keyed by (run, step, slot, alloc_gen): the v1 frame keeps those counts null by design and no frame can supply them",
+   "a producer census category for a step that emits no telemetry record: v1 has none, so such a step's commits, callbacks and delivery are outside the schema",
+   "the producer's own final DiagnosticSnapshot (--final-snapshot): it closes tail truncation and the last frame's own write outcome"
+  ]
+ },
+ "cannot_be_proven_from_frames": [
+  "tail truncation: nothing in the frames discloses a frame lost after the last captured one; only out-of-band evidence (--final-snapshot) closes it",
+  "the last frame's own write outcome is absent from every frame, because each ledger snapshot is taken before that frame is written",
+  "frames carry no integrity tag: a mutated frame is detectable only through the byte/record ledger, never through its content",
+  "delivery.accepted means 'client callback returned 0', not 'client received the token'; client receipt is out of band",
+  "committed counts come from producer counters only; no independent target logit, activation, RNG or per-token client tape exists in this packet",
+  "an emission the producer never attempted cannot be distinguished from one that was attempted and lost, except through the attempted/written counters",
+  "a step that emitted no record and made no callback leaves no trace in v1: an unrecorded step is detectable only when the engine step counter advances past the last step record, or when callback time exists that no step record accounts for",
+  "clean telemetry is not task success: no frame carries task completion, client receipt or output content, and truncated output or reasoning-only caps cannot establish it"
+ ]
+}

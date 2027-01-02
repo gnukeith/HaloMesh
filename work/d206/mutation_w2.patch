@@ -1,0 +1,31 @@
+--- a/e224/w2.hip
++++ b/e224/w2.hip
+@@ -49,13 +49,16 @@
+ #pragma unroll 8
+ #endif
+         for (unsigned j = 0; j < 32; ++j) {
+-            const float x = act[32 * a + j];
+-            const uint32_t mag = __builtin_bit_cast(uint32_t, x) & 0x7fffffffu;
++            const float xr = act[32 * a + j];
++            const uint32_t mag = __builtin_bit_cast(uint32_t, xr) & 0x7fffffffu;
+             const bool live = (mask >> j) & 1;
+             if (mag >= 0x7f800000u || (mag && (!live || j >= used))) bad |= activity;
+             // Below 2^-102 the next FMA can round to -0 or a subnormal.
+             // From then on even a zero input may need the original weight sign.
+-            preserve_zero |= mag != 0 && mag < (25u << 23);
++            // MUTATION (D206): fold activation scale into the FMA operand.
++            const float x = __fmul_rn(xr, asc[a]);
++            const uint32_t xmag = __builtin_bit_cast(uint32_t, x) & 0x7fffffffu;
++            preserve_zero |= xmag != 0 && xmag < (25u << 23);
+             if (!live && !preserve_zero) continue;
+             const uint8_t b = block[ss + j * cs + n / 2];
+             const unsigned q = (j / 2) % 4;
+@@ -66,7 +69,7 @@
+             const unsigned s = (sc >> (8 * i)) & 255;
+             const float ws = __builtin_bit_cast(float, s ? s << 23 : 0x00400000u);
+             const float v = __fadd_rn(__fadd_rn(p[i][0], p[i][1]), __fadd_rn(p[i][2], p[i][3]));
+-            sum[i] = __fadd_rn(sum[i], __fmul_rn(__fmul_rn(v, asc[a]), ws));
++            sum[i] = __fadd_rn(sum[i], __fmul_rn(v, ws));
+         }
+     }
+     partial[wave][lane] = sum[0];

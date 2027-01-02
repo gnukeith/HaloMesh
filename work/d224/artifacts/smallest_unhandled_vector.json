@@ -1,0 +1,33 @@
+{
+  "case": "stale_restore_wrong_key",
+  "change_count": 1,
+  "effect": "cache key set stays {pfx-cand-0-0,pfx-cand-0-1}; arm status ok; pair gates all true; md1 ratio scored; d133 path warm and paired faster",
+  "expected": "reject restore key/generation mismatch with prefix_lookup",
+  "injected": "pfx-cand-0-0",
+  "observed_combined": [
+    "improvement",
+    "md1 and the repeat-level paired estimator agree"
+  ],
+  "observed_d133": {
+    "ci": [
+      1.0869565217391304,
+      1.0869565217391304
+    ],
+    "delivery_issues": [],
+    "delivery_ok": true,
+    "issues": [],
+    "n_pairs": 10,
+    "ratio": 1.0869565217391304,
+    "verdict": "faster"
+  },
+  "observed_md1_all_ok": true,
+  "observed_md1_ratio": 1.0869565217391304,
+  "original": "pfx-cand-0-1",
+  "path": [
+    "candidate",
+    "events",
+    "stream=1",
+    "kind=restore",
+    "key"
+  ]
+}

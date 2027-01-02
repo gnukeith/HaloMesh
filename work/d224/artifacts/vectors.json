@@ -1,0 +1,3925 @@
+{
+  "controller_sha256": "7ad555b4a3f446e7ce8e9ee5812db0c888422f343f54621a018f149f10940e7d",
+  "elapsed_s": 38.705,
+  "gate_sha256": "2f2fcd2b630ead2d39ccc00a4cd6771975bbc2c99ebf4b86824e7195fb23e6a3",
+  "peak_rss_kib": 305156,
+  "results": {
+    "cache_generation_same_across_arms": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": false,
+          "bad_pairs": [
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 0,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 1,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 2,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 3,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 4,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 5,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 6,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 7,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 8,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 9,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            }
+          ],
+          "pair_statuses": [
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid"
+          ],
+          "ratios": [],
+          "would_change": false
+        },
+        "md4": {
+          "derive_accepts": true,
+          "derive_failures": [],
+          "paired": {
+            "ci": [
+              1.0869565217391304,
+              1.0869565217391304
+            ],
+            "delivery_issues": [],
+            "delivery_ok": true,
+            "issues": [],
+            "n_pairs": 10,
+            "ratio": 1.0869565217391304,
+            "verdict": "faster"
+          },
+          "paired_error": null
+        },
+        "md4_combined": [
+          "inconclusive",
+          "estimator disagreement: md1=inconclusive/None paired=faster"
+        ]
+      },
+      "status": "PASS"
+    },
+    "cache_generation_within_arm": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": false,
+          "bad_pairs": [
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 0,
+              "problems": [
+                "arm cache epochs [1, 2] do not match the declared epoch 2"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 1,
+              "problems": [
+                "arm cache epochs [3, 4] do not match the declared epoch 4"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 2,
+              "problems": [
+                "arm cache epochs [5, 6] do not match the declared epoch 6"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 3,
+              "problems": [
+                "arm cache epochs [7, 8] do not match the declared epoch 8"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 4,
+              "problems": [
+                "arm cache epochs [9, 10] do not match the declared epoch 10"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 5,
+              "problems": [
+                "arm cache epochs [11, 12] do not match the declared epoch 12"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 6,
+              "problems": [
+                "arm cache epochs [13, 14] do not match the declared epoch 14"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 7,
+              "problems": [
+                "arm cache epochs [15, 16] do not match the declared epoch 16"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 8,
+              "problems": [
+                "arm cache epochs [17, 18] do not match the declared epoch 18"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 9,
+              "problems": [
+                "arm cache epochs [19, 20] do not match the declared epoch 20"
+              ],
+              "status": "invalid"
+            }
+          ],
+          "pair_statuses": [
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid"
+          ],
+          "ratios": [],
+          "would_change": false
+        },
+        "md4": {
+          "derive_accepts": false,
+          "derive_failures": [
+            [
+              "matched_work",
+              "pair 0 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 1 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 2 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 3 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 4 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 5 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 6 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 7 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 8 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 9 arm status base=ok candidate=invalid"
+            ]
+          ],
+          "paired": null,
+          "paired_error": null
+        },
+        "md4_combined": null
+      },
+      "status": "PASS"
+    },
+    "cache_keys_shared_across_arms": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": false,
+          "bad_pairs": [
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 0,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 1,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 2,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 3,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 4,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 5,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 6,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 7,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 8,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "cache_separation"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 9,
+              "problems": [
+                "arms share cache keys or cache epoch"
+              ],
+              "status": "invalid"
+            }
+          ],
+          "pair_statuses": [
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid"
+          ],
+          "ratios": [],
+          "would_change": false
+        },
+        "md4": {
+          "derive_accepts": true,
+          "derive_failures": [],
+          "paired": {
+            "ci": [
+              1.0869565217391304,
+              1.0869565217391304
+            ],
+            "delivery_issues": [],
+            "delivery_ok": true,
+            "issues": [],
+            "n_pairs": 10,
+            "ratio": 1.0869565217391304,
+            "verdict": "faster"
+          },
+          "paired_error": null
+        },
+        "md4_combined": [
+          "inconclusive",
+          "estimator disagreement: md1=inconclusive/None paired=faster"
+        ]
+      },
+      "status": "PASS"
+    },
+    "fixture_entry_checks": {
+      "expected": "valid accepted/replay; shared_history/zero_gap/no_completion/prefix_mismatch refused; interrupted unauthorized/no decision",
+      "observed": {
+        "all_expected_ok": true,
+        "checks": [
+          {
+            "detail": {
+              "direction": "improvement",
+              "incomplete_pairs": 0,
+              "invalid_pairs": 0,
+              "negative": {
+                "incomplete_pairs": 0,
+                "invalid_pairs": 0,
+                "noise_band_log_ratio": 0.0005664187307662239,
+                "outcome": "no_change",
+                "usable_pairs": 10
+              },
+              "outcome": "change",
+              "usable_pairs": 10
+            },
+            "name": "md1_valid_run_full",
+            "ok": true
+          },
+          {
+            "detail": {
+              "bad_gate": {
+                "cache_separation": true,
+                "history_counts": true,
+                "independent_histories": false,
+                "interruption": true,
+                "no_overlap": true,
+                "order_schedule": true
+              },
+              "direction": null,
+              "incomplete_pairs": 0,
+              "invalid_pairs": 10,
+              "outcome": "inconclusive",
+              "ratios_present": 0,
+              "reason": "10 invalid pairs exceed the frozen limit",
+              "usable_pairs": 0
+            },
+            "name": "md1_reject_shared_history",
+            "ok": true
+          },
+          {
+            "detail": {
+              "bad_gate": {
+                "cache_separation": true,
+                "history_counts": true,
+                "independent_histories": true,
+                "interruption": false,
+                "no_overlap": true,
+                "order_schedule": true
+              },
+              "direction": null,
+              "incomplete_pairs": 0,
+              "invalid_pairs": 10,
+              "outcome": "inconclusive",
+              "ratios_present": 0,
+              "reason": "pairs 0 and 1 are separated by 1442687400 ns, below the declared interruption 0 ns",
+              "usable_pairs": 0
+            },
+            "name": "md1_reject_zero_gap",
+            "ok": true
+          },
+          {
+            "detail": {
+              "bad_gate": {
+                "cache_separation": true,
+                "history_counts": true,
+                "independent_histories": true,
+                "interruption": true,
+                "no_overlap": true,
+                "order_schedule": true
+              },
+              "direction": null,
+              "incomplete_pairs": 10,
+              "invalid_pairs": 0,
+              "outcome": "inconclusive",
+              "ratios_present": 0,
+              "reason": "10 incomplete pairs exceed the frozen limit",
+              "usable_pairs": 0
+            },
+            "name": "md1_reject_no_completion",
+            "ok": true
+          },
+          {
+            "detail": {
+              "decision_file": false,
+              "journal_closed": false,
+              "journal_last": "{\"pair\": 0, \"reason\": \"fail-stop\", \"run_id\": \"d224-int\", \"type\": \"attempt_interrupted\"}",
+              "outcome": "interrupted",
+              "pairs_completed": 1
+            },
+            "name": "md1_interrupted",
+            "ok": true
+          },
+          {
+            "detail": {
+              "paired": {
+                "ci": [
+                  1.1106353933319697,
+                  1.1110841741673505
+                ],
+                "delivery_ok": true,
+                "mean_log": 0.10513427504525,
+                "n_pairs": 10,
+                "ratio": 1.110859761086557,
+                "sd_log": 0.0002823670850184103,
+                "small": false,
+                "verdict": "faster"
+              },
+              "replay_paired": {
+                "adequate": true,
+                "ci": [
+                  1.1106353933319697,
+                  1.1110841741673505
+                ],
+                "delivery_issues": [],
+                "delivery_ok": true,
+                "issues": [],
+                "mean_log": 0.10513427504525,
+                "n_pairs": 10,
+                "per_pair": [
+                  {
+                    "d_log": 0.10486620690773828,
+                    "pair": 0,
+                    "ratio": 1.110562014889283,
+                    "streams": 2
+                  },
+                  {
+                    "d_log": 0.10500719378956638,
+                    "pair": 1,
+                    "ratio": 1.1107186006028453,
+                    "streams": 2
+                  },
+                  {
+                    "d_log": 0.10532315657577078,
+                    "pair": 2,
+                    "ratio": 1.111069601795318,
+                    "streams": 2
+                  },
+                  {
+                    "d_log": 0.10545050684957132,
+                    "pair": 3,
+                    "ratio": 1.1112111058234153,
+                    "streams": 2
+                  },
+                  {
+                    "d_log": 0.10516503084590206,
+                    "pair": 4,
+                    "ratio": 1.1108939269933185,
+                    "streams": 2
+                  },
+                  {
+                    "d_log": 0.10543467899645496,
+                    "pair": 5,
+                    "ratio": 1.1111935178764412,
+                    "streams": 2
+                  },
+                  {
+                    "d_log": 0.1054433306362663,
+                    "pair": 6,
+                    "ratio": 1.1112031315641056,
+                    "streams": 2
+                  },
+                  {
+                    "d_log": 0.10465688450512384,
+                    "pair": 7,
+                    "ratio": 1.110329573708496,
+                    "streams": 2
+                  },
+                  {
+                    "d_log": 0.10485283035602971,
+                    "pair": 8,
+                    "ratio": 1.1105471594984224,
+                    "streams": 2
+                  },
+                  {
+                    "d_log": 0.10514293099007635,
+                    "pair": 9,
+                    "ratio": 1.1108693766689746,
+                    "streams": 2
+                  }
+                ],
+                "qualified": true,
+                "ratio": 1.110859761086557,
+                "sd_log": 0.0002823670850184103,
+                "small": false,
+                "valid_pairs": 10,
+                "verdict": "faster"
+              },
+              "replay_verdict": "improvement",
+              "status": "synthetic_only",
+              "verdict": "improvement"
+            },
+            "name": "md4_valid_attempt",
+            "ok": true
+          },
+          {
+            "detail": {
+              "authorized": false,
+              "evidence_exists": false,
+              "journal_last": "[\"attempt_interrupted\",[1,\"attempt\",0,\"y12\"],\"candidate\",8]",
+              "replay": {
+                "refused": [
+                  [
+                    "replay",
+                    "there is no sealed evidence"
+                  ]
+                ]
+              },
+              "resume": {
+                "refused": [
+                  [
+                    "no_resume",
+                    "the attempt directory already holds an attempt; an attempt is never resumed"
+                  ]
+                ]
+              },
+              "stage": "candidate",
+              "status": "interrupted"
+            },
+            "name": "md4_interrupted",
+            "ok": true
+          },
+          {
+            "detail": {
+              "accepted": false,
+              "refused": [
+                [
+                  "negative_control",
+                  "the negative control reported 'inconclusive' (pairs 0 and 1 are separated by 242604000 ns, below the declared interruption 0 ns)"
+                ]
+              ]
+            },
+            "name": "md4_refuse_zero_gap",
+            "ok": true
+          },
+          {
+            "detail": {
+              "accepted": false,
+              "refused": [
+                [
+                  "md1_outcome",
+                  "md1 reported 'inconclusive' (10 invalid pairs exceed the frozen limit)"
+                ]
+              ]
+            },
+            "name": "md4_refuse_shared_history",
+            "ok": true
+          },
+          {
+            "detail": {
+              "accepted": false,
+              "refused": [
+                [
+                  "md1_outcome",
+                  "md1 reported 'inconclusive' (10 incomplete pairs exceed the frozen limit)"
+                ]
+              ]
+            },
+            "name": "md4_refuse_no_completion",
+            "ok": true
+          },
+          {
+            "detail": {
+              "accepted": false,
+              "refused": [
+                [
+                  "md1_outcome",
+                  "md1 reported 'inconclusive' (10 invalid pairs exceed the frozen limit)"
+                ]
+              ]
+            },
+            "name": "md4_refuse_prefix_mismatch",
+            "ok": true
+          }
+        ],
+        "derive_pair_gate_gap_detected": true,
+        "flip_0_93837_vs_1_11086": {
+          "flip_replay": {
+            "accepted": true,
+            "paired": {
+              "adequate": true,
+              "ci": [
+                1.1106353933319697,
+                1.1110841741673505
+              ],
+              "delivery_issues": [],
+              "delivery_ok": true,
+              "issues": [],
+              "mean_log": 0.10513427504525,
+              "n_pairs": 10,
+              "per_pair": [
+                {
+                  "d_log": 0.10486620690773828,
+                  "pair": 0,
+                  "ratio": 1.110562014889283,
+                  "streams": 2
+                },
+                {
+                  "d_log": 0.10500719378956638,
+                  "pair": 1,
+                  "ratio": 1.1107186006028453,
+                  "streams": 2
+                },
+                {
+                  "d_log": 0.10532315657577078,
+                  "pair": 2,
+                  "ratio": 1.111069601795318,
+                  "streams": 2
+                },
+                {
+                  "d_log": 0.10545050684957132,
+                  "pair": 3,
+                  "ratio": 1.1112111058234153,
+                  "streams": 2
+                },
+                {
+                  "d_log": 0.10516503084590206,
+                  "pair": 4,
+                  "ratio": 1.1108939269933185,
+                  "streams": 2
+                },
+                {
+                  "d_log": 0.10543467899645496,
+                  "pair": 5,
+                  "ratio": 1.1111935178764412,
+                  "streams": 2
+                },
+                {
+                  "d_log": 0.1054433306362663,
+                  "pair": 6,
+                  "ratio": 1.1112031315641056,
+                  "streams": 2
+                },
+                {
+                  "d_log": 0.10465688450512384,
+                  "pair": 7,
+                  "ratio": 1.110329573708496,
+                  "streams": 2
+                },
+                {
+                  "d_log": 0.10485283035602971,
+                  "pair": 8,
+                  "ratio": 1.1105471594984224,
+                  "streams": 2
+                },
+                {
+                  "d_log": 0.10514293099007635,
+                  "pair": 9,
+                  "ratio": 1.1108693766689746,
+                  "streams": 2
+                }
+              ],
+              "qualified": true,
+              "ratio": 1.110859761086557,
+              "sd_log": 0.0002823670850184103,
+              "small": false,
+              "valid_pairs": 10,
+              "verdict": "faster"
+            },
+            "verdict": "improvement"
+          },
+          "good_paired": {
+            "ci": [
+              1.1106353933319697,
+              1.1110841741673505
+            ],
+            "delivery_ok": true,
+            "mean_log": 0.10513427504525,
+            "n_pairs": 10,
+            "ratio": 1.110859761086557,
+            "sd_log": 0.0002823670850184103,
+            "small": false,
+            "verdict": "faster"
+          },
+          "good_verdict": "improvement",
+          "honest_md1": {
+            "direction": "improvement",
+            "noise_band_log_ratio": 0.0005664187307662239,
+            "outcome": "change",
+            "pairs_down": 0,
+            "pairs_up": 10,
+            "reason": "agreement above threshold",
+            "threshold_log_ratio": 0.048790164169432,
+            "usable_pairs": 10
+          },
+          "honest_paired": {
+            "ci": [
+              0.9382006565701791,
+              0.93854617128475
+            ],
+            "delivery_ok": true,
+            "mean_log": -0.0636073302705095,
+            "n_pairs": 10,
+            "ratio": 0.9383733980248908,
+            "sd_log": 0.0002573533725557702,
+            "small": false,
+            "verdict": "slower"
+          },
+          "honest_verdict": "inconclusive"
+        },
+        "md1_interrupted": {
+          "decision_file": false,
+          "journal_closed": false,
+          "journal_last": "{\"pair\": 0, \"reason\": \"fail-stop\", \"run_id\": \"d224-int\", \"type\": \"attempt_interrupted\"}",
+          "outcome": "interrupted",
+          "pairs_completed": 1
+        },
+        "md1_reject_no_completion": {
+          "bad_gate": {
+            "cache_separation": true,
+            "history_counts": true,
+            "independent_histories": true,
+            "interruption": true,
+            "no_overlap": true,
+            "order_schedule": true
+          },
+          "direction": null,
+          "incomplete_pairs": 10,
+          "invalid_pairs": 0,
+          "outcome": "inconclusive",
+          "ratios_present": 0,
+          "reason": "10 incomplete pairs exceed the frozen limit",
+          "usable_pairs": 0
+        },
+        "md1_reject_shared_history": {
+          "bad_gate": {
+            "cache_separation": true,
+            "history_counts": true,
+            "independent_histories": false,
+            "interruption": true,
+            "no_overlap": true,
+            "order_schedule": true
+          },
+          "direction": null,
+          "incomplete_pairs": 0,
+          "invalid_pairs": 10,
+          "outcome": "inconclusive",
+          "ratios_present": 0,
+          "reason": "10 invalid pairs exceed the frozen limit",
+          "usable_pairs": 0
+        },
+        "md1_reject_zero_gap": {
+          "bad_gate": {
+            "cache_separation": true,
+            "history_counts": true,
+            "independent_histories": true,
+            "interruption": false,
+            "no_overlap": true,
+            "order_schedule": true
+          },
+          "direction": null,
+          "incomplete_pairs": 0,
+          "invalid_pairs": 10,
+          "outcome": "inconclusive",
+          "ratios_present": 0,
+          "reason": "pairs 0 and 1 are separated by 1442687400 ns, below the declared interruption 0 ns",
+          "usable_pairs": 0
+        },
+        "md1_valid_run_full": {
+          "direction": "improvement",
+          "incomplete_pairs": 0,
+          "invalid_pairs": 0,
+          "negative": {
+            "incomplete_pairs": 0,
+            "invalid_pairs": 0,
+            "noise_band_log_ratio": 0.0005664187307662239,
+            "outcome": "no_change",
+            "usable_pairs": 10
+          },
+          "outcome": "change",
+          "usable_pairs": 10
+        },
+        "md4_derive_pair_gate_gap": {
+          "shared_history": {
+            "failures": [],
+            "n_records": 40,
+            "paired_ratio": 1.110859761086557,
+            "paired_verdict": "faster",
+            "results_statuses": [
+              "invalid"
+            ]
+          },
+          "zero_gap": {
+            "failures": [],
+            "n_records": 40,
+            "paired_ratio": 1.110859761086557,
+            "paired_verdict": "faster",
+            "results_statuses": [
+              "invalid"
+            ]
+          }
+        },
+        "md4_interrupted": {
+          "authorized": false,
+          "evidence_exists": false,
+          "journal_last": "[\"attempt_interrupted\",[1,\"attempt\",0,\"y12\"],\"candidate\",8]",
+          "replay": {
+            "refused": [
+              [
+                "replay",
+                "there is no sealed evidence"
+              ]
+            ]
+          },
+          "resume": {
+            "refused": [
+              [
+                "no_resume",
+                "the attempt directory already holds an attempt; an attempt is never resumed"
+              ]
+            ]
+          },
+          "stage": "candidate",
+          "status": "interrupted"
+        },
+        "md4_refuse_no_completion": {
+          "accepted": false,
+          "refused": [
+            [
+              "md1_outcome",
+              "md1 reported 'inconclusive' (10 incomplete pairs exceed the frozen limit)"
+            ]
+          ]
+        },
+        "md4_refuse_prefix_mismatch": {
+          "accepted": false,
+          "refused": [
+            [
+              "md1_outcome",
+              "md1 reported 'inconclusive' (10 invalid pairs exceed the frozen limit)"
+            ]
+          ]
+        },
+        "md4_refuse_shared_history": {
+          "accepted": false,
+          "refused": [
+            [
+              "md1_outcome",
+              "md1 reported 'inconclusive' (10 invalid pairs exceed the frozen limit)"
+            ]
+          ]
+        },
+        "md4_refuse_zero_gap": {
+          "accepted": false,
+          "refused": [
+            [
+              "negative_control",
+              "the negative control reported 'inconclusive' (pairs 0 and 1 are separated by 242604000 ns, below the declared interruption 0 ns)"
+            ]
+          ]
+        },
+        "md4_valid_attempt": {
+          "paired": {
+            "ci": [
+              1.1106353933319697,
+              1.1110841741673505
+            ],
+            "delivery_ok": true,
+            "mean_log": 0.10513427504525,
+            "n_pairs": 10,
+            "ratio": 1.110859761086557,
+            "sd_log": 0.0002823670850184103,
+            "small": false,
+            "verdict": "faster"
+          },
+          "replay_paired": {
+            "adequate": true,
+            "ci": [
+              1.1106353933319697,
+              1.1110841741673505
+            ],
+            "delivery_issues": [],
+            "delivery_ok": true,
+            "issues": [],
+            "mean_log": 0.10513427504525,
+            "n_pairs": 10,
+            "per_pair": [
+              {
+                "d_log": 0.10486620690773828,
+                "pair": 0,
+                "ratio": 1.110562014889283,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10500719378956638,
+                "pair": 1,
+                "ratio": 1.1107186006028453,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10532315657577078,
+                "pair": 2,
+                "ratio": 1.111069601795318,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10545050684957132,
+                "pair": 3,
+                "ratio": 1.1112111058234153,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10516503084590206,
+                "pair": 4,
+                "ratio": 1.1108939269933185,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10543467899645496,
+                "pair": 5,
+                "ratio": 1.1111935178764412,
+                "streams": 2
+              },
+              {
+                "d_log": 0.1054433306362663,
+                "pair": 6,
+                "ratio": 1.1112031315641056,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10465688450512384,
+                "pair": 7,
+                "ratio": 1.110329573708496,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10485283035602971,
+                "pair": 8,
+                "ratio": 1.1105471594984224,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10514293099007635,
+                "pair": 9,
+                "ratio": 1.1108693766689746,
+                "streams": 2
+              }
+            ],
+            "qualified": true,
+            "ratio": 1.110859761086557,
+            "sd_log": 0.0002823670850184103,
+            "small": false,
+            "valid_pairs": 10,
+            "verdict": "faster"
+          },
+          "replay_verdict": "improvement",
+          "status": "synthetic_only",
+          "verdict": "improvement"
+        }
+      },
+      "status": "PASS"
+    },
+    "flip_0_93837_vs_1_11086": {
+      "expected": "reject resealed profile/recipe mismatch (prefill 2s vs 12ms)",
+      "observed": {
+        "flip_replay": {
+          "accepted": true,
+          "paired": {
+            "adequate": true,
+            "ci": [
+              1.1106353933319697,
+              1.1110841741673505
+            ],
+            "delivery_issues": [],
+            "delivery_ok": true,
+            "issues": [],
+            "mean_log": 0.10513427504525,
+            "n_pairs": 10,
+            "per_pair": [
+              {
+                "d_log": 0.10486620690773828,
+                "pair": 0,
+                "ratio": 1.110562014889283,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10500719378956638,
+                "pair": 1,
+                "ratio": 1.1107186006028453,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10532315657577078,
+                "pair": 2,
+                "ratio": 1.111069601795318,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10545050684957132,
+                "pair": 3,
+                "ratio": 1.1112111058234153,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10516503084590206,
+                "pair": 4,
+                "ratio": 1.1108939269933185,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10543467899645496,
+                "pair": 5,
+                "ratio": 1.1111935178764412,
+                "streams": 2
+              },
+              {
+                "d_log": 0.1054433306362663,
+                "pair": 6,
+                "ratio": 1.1112031315641056,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10465688450512384,
+                "pair": 7,
+                "ratio": 1.110329573708496,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10485283035602971,
+                "pair": 8,
+                "ratio": 1.1105471594984224,
+                "streams": 2
+              },
+              {
+                "d_log": 0.10514293099007635,
+                "pair": 9,
+                "ratio": 1.1108693766689746,
+                "streams": 2
+              }
+            ],
+            "qualified": true,
+            "ratio": 1.110859761086557,
+            "sd_log": 0.0002823670850184103,
+            "small": false,
+            "valid_pairs": 10,
+            "verdict": "faster"
+          },
+          "verdict": "improvement"
+        },
+        "good_paired": {
+          "ci": [
+            1.1106353933319697,
+            1.1110841741673505
+          ],
+          "delivery_ok": true,
+          "mean_log": 0.10513427504525,
+          "n_pairs": 10,
+          "ratio": 1.110859761086557,
+          "sd_log": 0.0002823670850184103,
+          "small": false,
+          "verdict": "faster"
+        },
+        "good_verdict": "improvement",
+        "honest_md1": {
+          "direction": "improvement",
+          "noise_band_log_ratio": 0.0005664187307662239,
+          "outcome": "change",
+          "pairs_down": 0,
+          "pairs_up": 10,
+          "reason": "agreement above threshold",
+          "threshold_log_ratio": 0.048790164169432,
+          "usable_pairs": 10
+        },
+        "honest_paired": {
+          "ci": [
+            0.9382006565701791,
+            0.93854617128475
+          ],
+          "delivery_ok": true,
+          "mean_log": -0.0636073302705095,
+          "n_pairs": 10,
+          "ratio": 0.9383733980248908,
+          "sd_log": 0.0002573533725557702,
+          "small": false,
+          "verdict": "slower"
+        },
+        "honest_verdict": "inconclusive"
+      },
+      "reachable": true,
+      "status": "UNHANDLED"
+    },
+    "interrupted_arm_truncated": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": false,
+          "bad_pairs": [
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 0,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 1,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 2,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 3,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 4,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 5,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 6,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 7,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 8,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 9,
+              "problems": [],
+              "status": "incomplete"
+            }
+          ],
+          "pair_statuses": [
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete"
+          ],
+          "ratios": [],
+          "would_change": false
+        },
+        "md4": {
+          "derive_accepts": false,
+          "derive_failures": [
+            [
+              "matched_work",
+              "pair 0 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 1 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 2 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 3 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 4 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 5 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 6 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 7 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 8 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 9 arm status base=ok candidate=incomplete"
+            ]
+          ],
+          "paired": null,
+          "paired_error": null
+        },
+        "md4_combined": null
+      },
+      "status": "PASS"
+    },
+    "missing_completion": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": false,
+          "bad_pairs": [
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 0,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 1,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 2,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 3,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 4,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 5,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 6,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 7,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 8,
+              "problems": [],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 9,
+              "problems": [],
+              "status": "incomplete"
+            }
+          ],
+          "pair_statuses": [
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete"
+          ],
+          "ratios": [],
+          "would_change": false
+        },
+        "md4": {
+          "derive_accepts": false,
+          "derive_failures": [
+            [
+              "matched_work",
+              "pair 0 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 1 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 2 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 3 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 4 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 5 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 6 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 7 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 8 arm status base=ok candidate=incomplete"
+            ],
+            [
+              "matched_work",
+              "pair 9 arm status base=ok candidate=incomplete"
+            ]
+          ],
+          "paired": null,
+          "paired_error": null
+        },
+        "md4_combined": null
+      },
+      "status": "PASS"
+    },
+    "missing_restore": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": true,
+          "bad_pairs": [],
+          "pair_statuses": [
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok"
+          ],
+          "ratios": [
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304
+          ],
+          "would_change": true
+        },
+        "md4": {
+          "derive_accepts": true,
+          "derive_failures": [],
+          "paired": {
+            "ci": [
+              1.0869565217391304,
+              1.0869565217391304
+            ],
+            "delivery_issues": [],
+            "delivery_ok": true,
+            "issues": [],
+            "n_pairs": 10,
+            "ratio": 1.0869565217391304,
+            "verdict": "faster"
+          },
+          "paired_error": null
+        },
+        "md4_combined": [
+          "improvement",
+          "md1 and the repeat-level paired estimator agree"
+        ]
+      },
+      "status": "UNHANDLED"
+    },
+    "no_visible_event": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": true,
+          "bad_pairs": [],
+          "pair_statuses": [
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok"
+          ],
+          "ratios": [
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304
+          ],
+          "would_change": true
+        },
+        "md4": {
+          "derive_accepts": true,
+          "derive_failures": [],
+          "paired": {
+            "ci": [
+              1.0869565217391304,
+              1.0869565217391304
+            ],
+            "delivery_issues": [],
+            "delivery_ok": true,
+            "issues": [],
+            "n_pairs": 10,
+            "ratio": 1.0869565217391304,
+            "verdict": "faster"
+          },
+          "paired_error": null
+        },
+        "md4_combined": [
+          "improvement",
+          "md1 and the repeat-level paired estimator agree"
+        ]
+      },
+      "status": "UNHANDLED"
+    },
+    "one_zero_gap": {
+      "expected": "pair 4 invalid interruption gate; md1 run inconclusive; md4 must refuse",
+      "md1_would_reject_run": true,
+      "md4_derive_accepts": true,
+      "observed": {
+        "md1": {
+          "all_ok": false,
+          "bad_pairs": [
+            {
+              "bad_pair_gates": [
+                "interruption"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 4,
+              "problems": [
+                "observed gap 0 ns is below the declared interruption 0 ns"
+              ],
+              "status": "invalid"
+            }
+          ],
+          "pair_statuses": [
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "invalid",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok"
+          ],
+          "ratios": [
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304
+          ],
+          "would_change": false
+        },
+        "md4": {
+          "derive_accepts": true,
+          "derive_failures": [],
+          "paired": {
+            "ci": [
+              1.0869565217391304,
+              1.0869565217391304
+            ],
+            "delivery_issues": [],
+            "delivery_ok": true,
+            "issues": [],
+            "n_pairs": 10,
+            "ratio": 1.0869565217391304,
+            "verdict": "faster"
+          },
+          "paired_error": null
+        },
+        "md4_combined": [
+          "inconclusive",
+          "estimator disagreement: md1=inconclusive/None paired=faster"
+        ]
+      },
+      "other_statuses": [
+        "ok"
+      ],
+      "pair4_status": "invalid",
+      "status": "UNHANDLED"
+    },
+    "per_stream_gap": {
+      "d133_direct": {
+        "delivery_issues": [
+          "pair 0 stream 0 cand: delivery floor=48 rate_ok=True",
+          "pair 1 stream 0 cand: delivery floor=48 rate_ok=True",
+          "pair 2 stream 0 cand: delivery floor=48 rate_ok=True",
+          "pair 3 stream 0 cand: delivery floor=48 rate_ok=True",
+          "pair 4 stream 0 cand: delivery floor=48 rate_ok=True",
+          "pair 5 stream 0 cand: delivery floor=48 rate_ok=True",
+          "pair 6 stream 0 cand: delivery floor=48 rate_ok=True",
+          "pair 7 stream 0 cand: delivery floor=48 rate_ok=True",
+          "pair 8 stream 0 cand: delivery floor=48 rate_ok=True",
+          "pair 9 stream 0 cand: delivery floor=48 rate_ok=True"
+        ],
+        "delivery_ok": false,
+        "issues": [],
+        "n_pairs": 10,
+        "ratio": 1.0869565217391304,
+        "verdict": "rejected"
+      },
+      "d133_rejects": true,
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": false,
+          "bad_pairs": [
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "floor"
+              ],
+              "cand_status": "invalid",
+              "pair": 0,
+              "problems": [
+                "stream 0 worst rolling 10 s holds 48 tokens"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "floor"
+              ],
+              "cand_status": "invalid",
+              "pair": 1,
+              "problems": [
+                "stream 0 worst rolling 10 s holds 48 tokens"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "floor"
+              ],
+              "cand_status": "invalid",
+              "pair": 2,
+              "problems": [
+                "stream 0 worst rolling 10 s holds 48 tokens"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "floor"
+              ],
+              "cand_status": "invalid",
+              "pair": 3,
+              "problems": [
+                "stream 0 worst rolling 10 s holds 48 tokens"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "floor"
+              ],
+              "cand_status": "invalid",
+              "pair": 4,
+              "problems": [
+                "stream 0 worst rolling 10 s holds 48 tokens"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "floor"
+              ],
+              "cand_status": "invalid",
+              "pair": 5,
+              "problems": [
+                "stream 0 worst rolling 10 s holds 48 tokens"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "floor"
+              ],
+              "cand_status": "invalid",
+              "pair": 6,
+              "problems": [
+                "stream 0 worst rolling 10 s holds 48 tokens"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "floor"
+              ],
+              "cand_status": "invalid",
+              "pair": 7,
+              "problems": [
+                "stream 0 worst rolling 10 s holds 48 tokens"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "floor"
+              ],
+              "cand_status": "invalid",
+              "pair": 8,
+              "problems": [
+                "stream 0 worst rolling 10 s holds 48 tokens"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "floor"
+              ],
+              "cand_status": "invalid",
+              "pair": 9,
+              "problems": [
+                "stream 0 worst rolling 10 s holds 48 tokens"
+              ],
+              "status": "invalid"
+            }
+          ],
+          "pair_statuses": [
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid"
+          ],
+          "ratios": [],
+          "would_change": false
+        },
+        "md4": {
+          "derive_accepts": false,
+          "derive_failures": [
+            [
+              "matched_work",
+              "pair 0 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 1 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 2 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 3 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 4 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 5 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 6 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 7 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 8 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 9 arm status base=ok candidate=invalid"
+            ]
+          ],
+          "paired": null,
+          "paired_error": null
+        },
+        "md4_combined": null
+      },
+      "status": "PASS"
+    },
+    "prefill_divisor_input_mismatch": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": false,
+          "bad_pairs": [
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 0,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 1,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 2,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 3,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 4,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 5,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 6,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 7,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 8,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 9,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            }
+          ],
+          "pair_statuses": [
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid"
+          ],
+          "ratios": [],
+          "would_change": false
+        },
+        "md4": {
+          "derive_accepts": false,
+          "derive_failures": [
+            [
+              "matched_work",
+              "pair 0 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 1 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 2 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 3 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 4 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 5 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 6 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 7 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 8 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 9 arm status base=ok candidate=invalid"
+            ]
+          ],
+          "paired": null,
+          "paired_error": null
+        },
+        "md4_combined": null
+      },
+      "status": "PASS"
+    },
+    "prefill_divisor_sum_mismatch": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": false,
+          "bad_pairs": [
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 0,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 1,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 2,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 3,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 4,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 5,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 6,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 7,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 8,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "prefill_counts"
+              ],
+              "cand_status": "invalid",
+              "pair": 9,
+              "problems": [
+                "stream 0 prefill input/reused/executed do not match its declared history",
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            }
+          ],
+          "pair_statuses": [
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid"
+          ],
+          "ratios": [],
+          "would_change": false
+        },
+        "md4": {
+          "derive_accepts": false,
+          "derive_failures": [
+            [
+              "matched_work",
+              "pair 0 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 1 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 2 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 3 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 4 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 5 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 6 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 7 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 8 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 9 arm status base=ok candidate=invalid"
+            ]
+          ],
+          "paired": null,
+          "paired_error": null
+        },
+        "md4_combined": null
+      },
+      "status": "PASS"
+    },
+    "prefill_split_both_arms": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": true,
+          "bad_pairs": [],
+          "pair_statuses": [
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok"
+          ],
+          "ratios": [
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304
+          ],
+          "would_change": true
+        },
+        "md4": {
+          "derive_accepts": true,
+          "derive_failures": [],
+          "paired": {
+            "ci": [
+              1.0869565217391304,
+              1.0869565217391304
+            ],
+            "delivery_issues": [],
+            "delivery_ok": true,
+            "issues": [],
+            "n_pairs": 10,
+            "ratio": 1.0869565217391304,
+            "verdict": "faster"
+          },
+          "paired_error": null
+        },
+        "md4_combined": [
+          "improvement",
+          "md1 and the repeat-level paired estimator agree"
+        ]
+      },
+      "status": "UNHANDLED"
+    },
+    "prefill_split_candidate_only": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": false,
+          "bad_pairs": [
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 0,
+              "problems": [
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 1,
+              "problems": [
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 2,
+              "problems": [
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 3,
+              "problems": [
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 4,
+              "problems": [
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 5,
+              "problems": [
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 6,
+              "problems": [
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 7,
+              "problems": [
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 8,
+              "problems": [
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "history_counts"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 9,
+              "problems": [
+                "arms do not match on declared history or prefill input/reused/executed counts"
+              ],
+              "status": "invalid"
+            }
+          ],
+          "pair_statuses": [
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid"
+          ],
+          "ratios": [],
+          "would_change": false
+        },
+        "md4": {
+          "derive_accepts": true,
+          "derive_failures": [],
+          "paired": {
+            "ci": [
+              1.0869565217391304,
+              1.0869565217391304
+            ],
+            "delivery_issues": [],
+            "delivery_ok": true,
+            "issues": [],
+            "n_pairs": 10,
+            "ratio": 1.0869565217391304,
+            "verdict": "faster"
+          },
+          "paired_error": null
+        },
+        "md4_combined": [
+          "inconclusive",
+          "estimator disagreement: md1=inconclusive/None paired=faster"
+        ]
+      },
+      "status": "PASS"
+    },
+    "shared_history": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": false,
+          "bad_pairs": [
+            {
+              "bad_pair_gates": [
+                "independent_histories"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 0,
+              "problems": [
+                "arms share history ids or seeds, or history counts do not match streams"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "independent_histories"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 1,
+              "problems": [
+                "arms share history ids or seeds, or history counts do not match streams"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "independent_histories"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 2,
+              "problems": [
+                "arms share history ids or seeds, or history counts do not match streams"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "independent_histories"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 3,
+              "problems": [
+                "arms share history ids or seeds, or history counts do not match streams"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "independent_histories"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 4,
+              "problems": [
+                "arms share history ids or seeds, or history counts do not match streams"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "independent_histories"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 5,
+              "problems": [
+                "arms share history ids or seeds, or history counts do not match streams"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "independent_histories"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 6,
+              "problems": [
+                "arms share history ids or seeds, or history counts do not match streams"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "independent_histories"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 7,
+              "problems": [
+                "arms share history ids or seeds, or history counts do not match streams"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "independent_histories"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 8,
+              "problems": [
+                "arms share history ids or seeds, or history counts do not match streams"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [
+                "independent_histories"
+              ],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [],
+              "cand_status": "ok",
+              "pair": 9,
+              "problems": [
+                "arms share history ids or seeds, or history counts do not match streams"
+              ],
+              "status": "invalid"
+            }
+          ],
+          "pair_statuses": [
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid"
+          ],
+          "ratios": [],
+          "would_change": false
+        },
+        "md4": {
+          "derive_accepts": true,
+          "derive_failures": [],
+          "paired": {
+            "ci": [
+              1.0869565217391304,
+              1.0869565217391304
+            ],
+            "delivery_issues": [],
+            "delivery_ok": true,
+            "issues": [],
+            "n_pairs": 10,
+            "ratio": 1.0869565217391304,
+            "verdict": "faster"
+          },
+          "paired_error": null
+        },
+        "md4_combined": [
+          "inconclusive",
+          "estimator disagreement: md1=inconclusive/None paired=faster"
+        ]
+      },
+      "status": "PASS"
+    },
+    "shortened_rolling_window": {
+      "d133_direct_accepts_censored": true,
+      "expected": "reject/incomplete (active span < 10s)",
+      "md1_rejects": true,
+      "observed": {
+        "d133_direct_censored": {
+          "delivery_issues": [],
+          "delivery_ok": true,
+          "issues": [],
+          "n_pairs": 10,
+          "ratio": 1.0869565217391304,
+          "verdict": "faster"
+        },
+        "md1": {
+          "all_ok": false,
+          "bad_pairs": [
+            {
+              "bad_pair_gates": [],
+              "base_bad": [
+                "evidence_complete"
+              ],
+              "base_status": "incomplete",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 0,
+              "problems": [
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window",
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [
+                "evidence_complete"
+              ],
+              "base_status": "incomplete",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 1,
+              "problems": [
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window",
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [
+                "evidence_complete"
+              ],
+              "base_status": "incomplete",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 2,
+              "problems": [
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window",
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [
+                "evidence_complete"
+              ],
+              "base_status": "incomplete",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 3,
+              "problems": [
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window",
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [
+                "evidence_complete"
+              ],
+              "base_status": "incomplete",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 4,
+              "problems": [
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window",
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [
+                "evidence_complete"
+              ],
+              "base_status": "incomplete",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 5,
+              "problems": [
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window",
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [
+                "evidence_complete"
+              ],
+              "base_status": "incomplete",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 6,
+              "problems": [
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window",
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [
+                "evidence_complete"
+              ],
+              "base_status": "incomplete",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 7,
+              "problems": [
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window",
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [
+                "evidence_complete"
+              ],
+              "base_status": "incomplete",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 8,
+              "problems": [
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window",
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window"
+              ],
+              "status": "incomplete"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [
+                "evidence_complete"
+              ],
+              "base_status": "incomplete",
+              "cand_bad": [
+                "evidence_complete"
+              ],
+              "cand_status": "incomplete",
+              "pair": 9,
+              "problems": [
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window",
+                "stream 0 active span is below the 10 s window",
+                "stream 1 active span is below the 10 s window"
+              ],
+              "status": "incomplete"
+            }
+          ],
+          "pair_statuses": [
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete",
+            "incomplete"
+          ],
+          "ratios": [],
+          "would_change": false
+        },
+        "md4_derive_failures": [
+          [
+            "matched_work",
+            "pair 0 arm status base=incomplete candidate=incomplete"
+          ],
+          [
+            "matched_work",
+            "pair 1 arm status base=incomplete candidate=incomplete"
+          ],
+          [
+            "matched_work",
+            "pair 2 arm status base=incomplete candidate=incomplete"
+          ],
+          [
+            "matched_work",
+            "pair 3 arm status base=incomplete candidate=incomplete"
+          ],
+          [
+            "matched_work",
+            "pair 4 arm status base=incomplete candidate=incomplete"
+          ],
+          [
+            "matched_work",
+            "pair 5 arm status base=incomplete candidate=incomplete"
+          ],
+          [
+            "matched_work",
+            "pair 6 arm status base=incomplete candidate=incomplete"
+          ],
+          [
+            "matched_work",
+            "pair 7 arm status base=incomplete candidate=incomplete"
+          ],
+          [
+            "matched_work",
+            "pair 8 arm status base=incomplete candidate=incomplete"
+          ],
+          [
+            "matched_work",
+            "pair 9 arm status base=incomplete candidate=incomplete"
+          ]
+        ]
+      },
+      "status": "UNHANDLED"
+    },
+    "smallest_unhandled_input": {
+      "case": "stale_restore_wrong_key",
+      "change_count": 1,
+      "effect": "cache key set stays {pfx-cand-0-0,pfx-cand-0-1}; arm status ok; pair gates all true; md1 ratio scored; d133 path warm and paired faster",
+      "expected": "reject restore key/generation mismatch with prefix_lookup",
+      "injected": "pfx-cand-0-0",
+      "observed_combined": [
+        "improvement",
+        "md1 and the repeat-level paired estimator agree"
+      ],
+      "observed_d133": {
+        "ci": [
+          1.0869565217391304,
+          1.0869565217391304
+        ],
+        "delivery_issues": [],
+        "delivery_ok": true,
+        "issues": [],
+        "n_pairs": 10,
+        "ratio": 1.0869565217391304,
+        "verdict": "faster"
+      },
+      "observed_md1_all_ok": true,
+      "observed_md1_ratio": 1.0869565217391304,
+      "original": "pfx-cand-0-1",
+      "path": [
+        "candidate",
+        "events",
+        "stream=1",
+        "kind=restore",
+        "key"
+      ]
+    },
+    "stale_restore_epoch": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": false,
+          "bad_pairs": [
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 0,
+              "problems": [
+                "arm cache epochs [1, 2] do not match the declared epoch 2"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 1,
+              "problems": [
+                "arm cache epochs [3, 4] do not match the declared epoch 4"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 2,
+              "problems": [
+                "arm cache epochs [5, 6] do not match the declared epoch 6"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 3,
+              "problems": [
+                "arm cache epochs [7, 8] do not match the declared epoch 8"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 4,
+              "problems": [
+                "arm cache epochs [9, 10] do not match the declared epoch 10"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 5,
+              "problems": [
+                "arm cache epochs [11, 12] do not match the declared epoch 12"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 6,
+              "problems": [
+                "arm cache epochs [13, 14] do not match the declared epoch 14"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 7,
+              "problems": [
+                "arm cache epochs [15, 16] do not match the declared epoch 16"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 8,
+              "problems": [
+                "arm cache epochs [17, 18] do not match the declared epoch 18"
+              ],
+              "status": "invalid"
+            },
+            {
+              "bad_pair_gates": [],
+              "base_bad": [],
+              "base_status": "ok",
+              "cand_bad": [
+                "single_epoch"
+              ],
+              "cand_status": "invalid",
+              "pair": 9,
+              "problems": [
+                "arm cache epochs [19, 20] do not match the declared epoch 20"
+              ],
+              "status": "invalid"
+            }
+          ],
+          "pair_statuses": [
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid",
+            "invalid"
+          ],
+          "ratios": [],
+          "would_change": false
+        },
+        "md4": {
+          "derive_accepts": false,
+          "derive_failures": [
+            [
+              "matched_work",
+              "pair 0 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 1 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 2 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 3 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 4 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 5 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 6 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 7 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 8 arm status base=ok candidate=invalid"
+            ],
+            [
+              "matched_work",
+              "pair 9 arm status base=ok candidate=invalid"
+            ]
+          ],
+          "paired": null,
+          "paired_error": null
+        },
+        "md4_combined": null
+      },
+      "status": "PASS"
+    },
+    "stale_restore_wrong_key": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": true,
+          "bad_pairs": [],
+          "pair_statuses": [
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok"
+          ],
+          "ratios": [
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304
+          ],
+          "would_change": true
+        },
+        "md4": {
+          "derive_accepts": true,
+          "derive_failures": [],
+          "paired": {
+            "ci": [
+              1.0869565217391304,
+              1.0869565217391304
+            ],
+            "delivery_issues": [],
+            "delivery_ok": true,
+            "issues": [],
+            "n_pairs": 10,
+            "ratio": 1.0869565217391304,
+            "verdict": "faster"
+          },
+          "paired_error": null
+        },
+        "md4_combined": [
+          "improvement",
+          "md1 and the repeat-level paired estimator agree"
+        ]
+      },
+      "status": "UNHANDLED"
+    },
+    "valid_10pairs_both_entries": {
+      "expected": "accept; all 10 pairs ok; md1 change/improvement; d133 faster 25/23; combined improvement",
+      "observed": {
+        "md1": {
+          "all_ok": true,
+          "bad_pairs": [],
+          "pair_statuses": [
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok"
+          ],
+          "ratios": [
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304
+          ],
+          "would_change": true
+        },
+        "md4": {
+          "derive_accepts": true,
+          "derive_failures": [],
+          "paired": {
+            "ci": [
+              1.0869565217391304,
+              1.0869565217391304
+            ],
+            "delivery_issues": [],
+            "delivery_ok": true,
+            "issues": [],
+            "n_pairs": 10,
+            "ratio": 1.0869565217391304,
+            "verdict": "faster"
+          },
+          "paired_error": null
+        },
+        "md4_combined": [
+          "improvement",
+          "md1 and the repeat-level paired estimator agree"
+        ]
+      },
+      "status": "PASS"
+    },
+    "valid_pair_exact_oracle": {
+      "expected": "accept; md1 and d133 exact ratio 25/23; delivery floors >=400",
+      "observed": {
+        "d133_ci": [
+          0.0,
+          Infinity
+        ],
+        "d133_delivery_ok": true,
+        "d133_issues": [],
+        "d133_ratio": 1.0869565217391304,
+        "d133_verdict": "rejected",
+        "expected_ratio": 1.0869565217391304,
+        "md1_base_status": "ok",
+        "md1_cand_status": "ok",
+        "md1_gates": {
+          "cache_separation": true,
+          "history_counts": true,
+          "independent_histories": true,
+          "interruption": true,
+          "no_overlap": true,
+          "order_schedule": true
+        },
+        "md1_log": 0.083381608939051,
+        "md1_pair_status": "ok",
+        "md1_ratio": 1.0869565217391304,
+        "oracle": [
+          {
+            "elapsed_ns": 12500000000,
+            "floor": 480,
+            "rate_ok": true,
+            "stream": 0,
+            "ticks": 600
+          },
+          {
+            "elapsed_ns": 12500000000,
+            "floor": 480,
+            "rate_ok": true,
+            "stream": 1,
+            "ticks": 600
+          },
+          {
+            "elapsed_ns": 11500000000,
+            "floor": 516,
+            "rate_ok": true,
+            "stream": 0,
+            "ticks": 600
+          },
+          {
+            "elapsed_ns": 11500000000,
+            "floor": 516,
+            "rate_ok": true,
+            "stream": 1,
+            "ticks": 600
+          }
+        ]
+      },
+      "status": "PASS"
+    },
+    "warm_mislabeled_cold_both_arms": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": true,
+          "bad_pairs": [],
+          "pair_statuses": [
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok"
+          ],
+          "ratios": [
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304
+          ],
+          "would_change": true
+        },
+        "md4": {
+          "derive_accepts": true,
+          "derive_failures": [],
+          "paired": {
+            "ci": [
+              1.0869565217391304,
+              1.0869565217391304
+            ],
+            "delivery_issues": [],
+            "delivery_ok": true,
+            "issues": [],
+            "n_pairs": 10,
+            "ratio": 1.0869565217391304,
+            "verdict": "faster"
+          },
+          "paired_error": null
+        },
+        "md4_combined": [
+          "improvement",
+          "md1 and the repeat-level paired estimator agree"
+        ]
+      },
+      "status": "UNHANDLED"
+    },
+    "warm_mislabeled_cold_one_arm": {
+      "expected": "reject",
+      "observed": {
+        "md1": {
+          "all_ok": true,
+          "bad_pairs": [],
+          "pair_statuses": [
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok",
+            "ok"
+          ],
+          "ratios": [
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304,
+            1.0869565217391304
+          ],
+          "would_change": true
+        },
+        "md4": {
+          "derive_accepts": false,
+          "derive_failures": [
+            [
+              "cross_arm_path",
+              "pair 0 stream 0 path base=warm candidate=cold"
+            ],
+            [
+              "cross_arm_path",
+              "pair 1 stream 0 path base=warm candidate=cold"
+            ],
+            [
+              "cross_arm_path",
+              "pair 2 stream 0 path base=warm candidate=cold"
+            ],
+            [
+              "cross_arm_path",
+              "pair 3 stream 0 path base=warm candidate=cold"
+            ],
+            [
+              "cross_arm_path",
+              "pair 4 stream 0 path base=warm candidate=cold"
+            ],
+            [
+              "cross_arm_path",
+              "pair 5 stream 0 path base=warm candidate=cold"
+            ],
+            [
+              "cross_arm_path",
+              "pair 6 stream 0 path base=warm candidate=cold"
+            ],
+            [
+              "cross_arm_path",
+              "pair 7 stream 0 path base=warm candidate=cold"
+            ],
+            [
+              "cross_arm_path",
+              "pair 8 stream 0 path base=warm candidate=cold"
+            ],
+            [
+              "cross_arm_path",
+              "pair 9 stream 0 path base=warm candidate=cold"
+            ]
+          ],
+          "paired": null,
+          "paired_error": null
+        },
+        "md4_combined": null
+      },
+      "status": "PASS"
+    }
+  },
+  "tally": {
+    "PASS": 15,
+    "UNHANDLED": 8
+  }
+}

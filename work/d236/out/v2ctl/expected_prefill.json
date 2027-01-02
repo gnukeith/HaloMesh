@@ -1,0 +1,139 @@
+{
+ "frames": 1,
+ "events": {
+  "drain": 1
+ },
+ "runs": [
+  {
+   "run": "000000000000002a",
+   "frames": 1,
+   "steps": 0,
+   "complete": true,
+   "terminal": true,
+   "schema": "v2",
+   "v2_steps": 0,
+   "unknown_records": 0,
+   "unknown_records_observed": 0,
+   "steps_without_telemetry_record": false,
+   "prefill_only_steps": true,
+   "engine_step_counter_last_record": null,
+   "engine_step_counter_terminal": 1,
+   "callback_time_unaccounted": false,
+   "detail_frames": 0,
+   "failed_steps": 0,
+   "failed_streams": 0,
+   "cancelled": 0,
+   "unverified_failed": 0,
+   "unverified_cancelled": 0,
+   "unverified_partial": 0,
+   "delivery": {
+    "accepted": 0,
+    "refused": 0,
+    "suppressed": 0,
+    "unattempted": 0,
+    "streams": 0,
+    "incomplete_streams": 0,
+    "ok": true
+   },
+   "interrupted_streams": null,
+   "prefill_streams": 1,
+   "unknown_callbacks": 0,
+   "accepted_uncommitted": 0,
+   "v2_delivery_loss": false
+  }
+ ],
+ "findings": [
+  {
+   "severity": "GAP",
+   "code": "snapshot_ledger_absent",
+   "message": "compact snapshot carries no records_written/bytes_written counters"
+  }
+ ],
+ "accounting": {
+  "000000000000002a": {
+   "schema": "v2",
+   "step_frames": 0,
+   "scope": "all_recorded_steps",
+   "accounting_complete": true,
+   "committed_tokens": 0,
+   "completed_committed": 0,
+   "interrupted_committed": 0,
+   "prefill_committed": 1,
+   "total_committed": 1,
+   "committed_tokens_run_total": 1,
+   "interrupted_census": {
+    "streams": 0,
+    "committed": 0,
+    "accepted": 0,
+    "refused": 0,
+    "suppressed": 0,
+    "unattempted": 0,
+    "unknown": 0,
+    "accepted_uncommitted": 0
+   },
+   "prefill_census": {
+    "streams": 1,
+    "committed": 1,
+    "accepted": 1,
+    "refused": 0,
+    "suppressed": 0,
+    "unattempted": 0,
+    "unknown": 0,
+    "accepted_uncommitted": 0
+   },
+   "accepted_uncommitted": 0,
+   "unknown_callbacks": 0,
+   "callbacks_invoked": 1,
+   "emitted_tokens_delivery_accepted": 0,
+   "delivery_accepted_total": 1,
+   "refused_tokens": 0,
+   "delivery_refused_total": 0,
+   "suppressed_tokens": 0,
+   "delivery_suppressed_total": 0,
+   "unattempted_tokens": 0,
+   "delivery_unattempted_total": 0,
+   "unattributed_commits_recorded": 0,
+   "unattributed_commits_unknown": 0,
+   "unknown_records": 0,
+   "failed_without_observed": 0,
+   "cancelled_records": 0,
+   "unknown_record_outcomes": {
+    "failed": 0,
+    "cancelled": 0
+   },
+   "unknown_fields": [],
+   "steps_without_telemetry_record": false,
+   "prefill_only_steps": true,
+   "engine_step_counter_last_record": null,
+   "engine_step_counter_terminal": 1,
+   "callback_ms": 0.1,
+   "callback_ms_source": "terminal_frame"
+  }
+ },
+ "validation_errors": 0,
+ "loss_findings": 0,
+ "unknown_findings": 0,
+ "gaps": 1,
+ "verdict": "clean",
+ "capture_validity": "valid",
+ "task_success": null,
+ "eligibility": {
+  "performance_eligible": true,
+  "block_reasons": [],
+  "required_independent_record": [
+   "a per-record commit ledger for failed and cancelled records, or a matching independent client/engine record keyed by (run, step, slot, alloc_gen): the v1 frame keeps those counts null by design and no frame can supply them",
+   "a producer census category for a step that emits no telemetry record: v1 has none, so such a step's commits, callbacks and delivery are outside the schema",
+   "the producer's own final DiagnosticSnapshot (--final-snapshot): it closes tail truncation and the last frame's own write outcome"
+  ]
+ },
+ "cannot_be_proven_from_frames": [
+  "tail truncation: nothing in the frames discloses a frame lost after the last captured one; only out-of-band evidence (--final-snapshot) closes it",
+  "the last frame's own write outcome is absent from every frame, because each ledger snapshot is taken before that frame is written",
+  "frames carry no integrity tag: a mutated frame is detectable only through the byte/record ledger, never through its content",
+  "delivery.accepted means 'client callback returned 0', not 'client received the token'; client receipt is out of band",
+  "committed counts come from producer counters only; no independent target logit, activation, RNG or per-token client tape exists in this packet",
+  "an emission the producer never attempted cannot be distinguished from one that was attempted and lost, except through the attempted/written counters",
+  "a step that emitted no record and made no callback leaves no trace in v1: an unrecorded step is detectable only when the engine step counter advances past the last step record, or when callback time exists that no step record accounts for",
+  "clean telemetry is not task success: no frame carries task completion, client receipt or output content, and truncated output or reasoning-only caps cannot establish it"
+ ]
+}

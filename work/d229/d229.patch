@@ -1,0 +1,15 @@
+--- a/hip/attention.hip
++++ b/hip/attention.hip
+@@ -382,8 +382,11 @@ hm_status_t hm_sparse_mla(hm_context c, hm_attention p) {
+         !p.heads || p.heads > 65535 || !p.n || p.n > INT32_MAX || !p.width || p.width > INT32_MAX ||
+         p.layer >= 40 ||
+         (p.tree &&
+-         (!aligned(p.tree, 2) || p.tree_start > p.n || p.n - p.tree_start > 16 || p.m > 16)))
++         (!aligned(p.tree, 2) || p.tree_start > p.n || p.n - p.tree_start > 16 || p.m > 16 ||
++          !p.kv)))
+         return HM_INVALID_ARGUMENT;
++    // A tree mask needs p.kv: packed pages index keys by absolute position/group,
++    // so siblings at one position share a record and cannot be isolated.
+     if (!p.kv) {
+         if (!valid_pages(p.pages) || p.n > HM_CONTEXT_MAX / ratio(p.pages) || p.width > 640 ||
+             !aligned(p.gather, 2) || p.gather_bytes < size_t(p.m) * p.width * 512 * sizeof(hm_bf16))

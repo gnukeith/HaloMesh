@@ -1,0 +1,114 @@
+--- a/runtime/src/dspine2.cpp
++++ b/runtime/src/dspine2.cpp
+@@ -33,11 +33,13 @@
+ hm_engine_status_t dspine2_allgather_topk(Engine &e, const uint32_t *dev_ids,
+                                           const float *dev_vals, uint32_t rows, uint32_t k,
+                                           uint32_t *merged_ids, float *merged_vals,
+-                                          bool ordered = true, bool already_synced = false) {
++                                          bool ordered = true, bool already_synced = false,
++                                          uint32_t max_depth = uint32_t(kDspine2Block)) {
+     const size_t n = size_t(rows) * k;
+     const size_t per_rank_bytes = n * (sizeof(uint32_t) + sizeof(float));
+     if (n > kDspine2MaxP1 || !e.dspine2_pkt_local_pin || !merged_ids || !merged_vals)
+         return HM_ENGINE_E_CAPACITY;
++    if (!max_depth || max_depth > uint32_t(kDspine2Block)) return HM_ENGINE_E_INVALID;
+     if (!already_synced) {
+         auto stream = static_cast<hipStream_t>(e.stream);
+         if (hipMemcpyAsync(e.dspine2_pkt_local_pin, dev_ids, n * sizeof(uint32_t),
+@@ -62,7 +64,7 @@
+                     n * sizeof(float));
+     }
+     dspine2_merge_topk(e.dspine2_rank_ids.data(), e.dspine2_rank_vals.data(), rows, k, k,
+-                       merged_ids, merged_vals, ordered);
++                       merged_ids, merged_vals, ordered, max_depth);
+     return HM_ENGINE_OK;
+ }
+ 
+@@ -624,7 +626,10 @@
+ // Return the first row that needs generic filtering, or rows if all were merged.
+ static uint32_t dspine2_merge_topk_unordered_fast(const uint32_t *rank_ids, const float *rank_vals,
+                                                   uint32_t rows, uint32_t k_per_rank, uint32_t k_out,
+-                                                  uint32_t *out_ids, float *out_vals, uint32_t start) {
++                                                  uint32_t *out_ids, float *out_vals, uint32_t start,
++                                                  uint32_t max_depth) {
++    const uint32_t block = uint32_t(kDspine2Block);
++    const uint32_t depth = max_depth < block ? max_depth : block;
+     constexpr size_t cap = kDspine2Pass1TopK;
+     const size_t n_valid = 3u * size_t(k_per_rank);
+     if (k_per_rank > cap || k_out > cap || k_out >= n_valid) return start;
+@@ -658,7 +663,10 @@
+     static constexpr uint32_t kNarrowFloor = 256u; // below this, nth_element is cheap enough
+ 
+     uint32_t hist[2048];
+-    for (uint32_t r = start; r < rows; ++r) {
++    for (uint32_t r0 = start - start % block; r0 < rows; r0 += block) {
++        const uint32_t r_begin = std::max(r0, start);
++        const uint32_t r_stop = r0 + std::min<uint32_t>(depth, rows - r0);
++        for (uint32_t r = r_begin; r < r_stop; ++r) {
+         uint32_t exceptional = 0u;
+         for (unsigned rank = 0; rank < 3u; ++rank) {
+             const uint32_t *ids = rank_ids + size_t(rank) * stride + size_t(r) * k_per_rank;
+@@ -764,17 +772,29 @@
+             out_ids[size_t(r) * k_out + i] = id;
+             out_vals[size_t(r) * k_out + i] = v;
+         }
++        }
+     }
+     return rows;
+ }
+ 
+ void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32_t rows,
+                         uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals,
+-                        bool ordered) {
++                        bool ordered, uint32_t max_depth) {
++    const uint32_t block = uint32_t(kDspine2Block);
++    const uint32_t depth = max_depth < block ? max_depth : block;
++    if (depth == 0u) return;
++    auto next_row = [&](uint32_t r) -> uint32_t {
++        if (r >= rows) return rows;
++        const uint32_t r0 = r - r % block;
++        const uint32_t stop = r0 + std::min<uint32_t>(depth, rows - r0);
++        if (r < stop) return r;
++        const uint32_t nr = r0 + block;
++        return nr < rows ? nr : rows;
++    };
+     auto merge_run = [&](uint32_t start) {
+         if (ordered || k_out <= 64u || start == rows) return start;
+         return dspine2_merge_topk_unordered_fast(rank_ids, rank_vals, rows, k_per_rank, k_out,
+-                                                  out_ids, out_vals, start);
++                                                  out_ids, out_vals, start, max_depth);
+     };
+     const uint32_t first = merge_run(0);
+     if (first == rows) return;
+@@ -843,7 +863,7 @@
+     if (bnd_buf.capacity() < max_in) bnd_buf.reserve(std::max<size_t>(max_in, 3u * kDspine2Pass1TopK));
+ 
+     size_t hist[2048]; // Generic callers can supply more than UINT32_MAX keys across ranks.
+-    for (uint32_t r = first; r < rows; r = merge_run(r + 1)) {
++    for (uint32_t r = first; r < rows; r = merge_run(next_row(r + 1))) {
+         tls_wipe.note();
+         keys.clear();
+         bool high_id = false;
+@@ -1984,8 +2004,10 @@
+     // Pass-1 consumers (prefix length stopping, candidate packing, and slot-0 selection
+     // with Rank-0 agreement) do not require global sorted output; keep exact winner-set
+     // and (val desc, id asc) boundary tie-breaking inside dspine2_merge_topk(..., false).
++    // Rows at depth >= max_count are received on the unchanged wire but never read: skip.
+     st = dspine2_allgather_topk(e, e.dspine2_cand_ids, e.dspine2_cand_vals, rows, k_cand,
+-                                e.dspine2_merged_ids_pin, e.dspine2_merged_vals_pin, false, true);
++                                e.dspine2_merged_ids_pin, e.dspine2_merged_vals_pin, false, true,
++                                max_count);
+     if (st != HM_ENGINE_OK) return st;
+ 
+     // Slot 0 selection directly from Pass-1 (tail_protect_slot0 = true).
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -2087,7 +2087,7 @@
+                                                    uint32_t owner_rank = 0u);
+ void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32_t rows,
+                         uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals,
+-                        bool ordered = true);
++                        bool ordered = true, uint32_t max_depth = uint32_t(kDspine2Block));
+ hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
+                                  unsigned active, uint64_t step);
+ uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, uint32_t minimum);

@@ -1,0 +1,236 @@
+{
+  "schema": "halomesh-d234-source-anchors-v1",
+  "h_root": "reference-v8/control-plane",
+  "files": {
+    "src/http.rs": "b9468ac03306d43c3669cbf1acee2e4ec00942b0ff9321dcce17e9f05b6330f2",
+    "src/scheduler.rs": "6cd7099d7885cbf0008ecb118cc724d6edc07966b398ea183f890783d1d0ce41",
+    "src/ffi.rs": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334",
+    "src/main.rs": "7c8e6f9fcdda7b7255e023883178dca40a63ece6180968f4ac0d0924054d3c89"
+  },
+  "anchors": [
+    {
+      "id": "stream_cancel_created",
+      "file": "src/http.rs",
+      "line": 1190,
+      "text": "let cancel = Arc::new(AtomicBool::new(false));",
+      "supports": "request carries an in-process cancel flag"
+    },
+    {
+      "id": "nonstream_timeout_sets_cancel",
+      "file": "src/http.rs",
+      "line": 1259,
+      "text": "let joined = tokio::time::timeout(state.config.backend_timeout, rx)",
+      "supports": "non-stream client loss has no drop guard; only backend timeout path sets cancel"
+    },
+    {
+      "id": "sse_drop_sets_cancel",
+      "file": "src/http.rs",
+      "line": 1578,
+      "text": "impl Drop for SseState {",
+      "supports": "streaming response body owns the cancel flag"
+    },
+    {
+      "id": "sse_drop_store",
+      "file": "src/http.rs",
+      "line": 1580,
+      "text": "self.cancel.store(true, Ordering::Release);",
+      "supports": "streaming client loss sets the cancel flag"
+    },
+    {
+      "id": "sse_fail_sets_cancel",
+      "file": "src/http.rs",
+      "line": 1716,
+      "text": "self.cancel.store(true, Ordering::Release);",
+      "supports": "stream failure cancels the request"
+    },
+    {
+      "id": "cancelled_is_error",
+      "file": "src/http.rs",
+      "line": 1735,
+      "text": "BackendError::Cancelled => (\"server_error\", 500, \"model request cancelled\"),",
+      "supports": "cancellation maps to an error, not success"
+    },
+    {
+      "id": "abort_if_failed",
+      "file": "src/http.rs",
+      "line": 1743,
+      "text": "fn abort_if_failed(&mut self) -> bool {",
+      "supports": "stream checks abort/cancel state before emitting/finalizing"
+    },
+    {
+      "id": "cancel_fails_stream",
+      "file": "src/http.rs",
+      "line": 1759,
+      "text": "self.fail(\"model request cancelled\", \"server_error\", 500);",
+      "supports": "cancelled stream fails closed"
+    },
+    {
+      "id": "health_route",
+      "file": "src/http.rs",
+      "line": 318,
+      "text": ".route(\"/health\", get(health))",
+      "supports": "health endpoint exists"
+    },
+    {
+      "id": "ready_route",
+      "file": "src/http.rs",
+      "line": 319,
+      "text": ".route(\"/ready\", get(ready))",
+      "supports": "readiness endpoint exists"
+    },
+    {
+      "id": "ready_checks_backend",
+      "file": "src/http.rs",
+      "line": 336,
+      "text": "let backend = state.scheduler.backend_available();",
+      "supports": "/ready only checks backend_available plus armor/audio booleans, not per-rank completeness"
+    },
+    {
+      "id": "ready_503",
+      "file": "src/http.rs",
+      "line": 340,
+      "text": "StatusCode::SERVICE_UNAVAILABLE",
+      "supports": "not-ready backend yields 503"
+    },
+    {
+      "id": "scheduler_pre_admission_cancel",
+      "file": "src/scheduler.rs",
+      "line": 1260,
+      "text": "if cancel.load(Ordering::Acquire) {",
+      "supports": "pre-admission cancellation is checked before dispatch"
+    },
+    {
+      "id": "scheduler_pre_admission_cancelled",
+      "file": "src/scheduler.rs",
+      "line": 1261,
+      "text": "return Err(SchedulerError::Backend(BackendError::Cancelled));",
+      "supports": "pre-admission cancelled request returns error without engine touch"
+    },
+    {
+      "id": "world_size_three",
+      "file": "src/ffi.rs",
+      "line": 56,
+      "text": "pub const HM_ENGINE_WORLD_SIZE: u16 = 3;",
+      "supports": "H fixes world size at 3 ranks"
+    },
+    {
+      "id": "rank_zero",
+      "file": "src/ffi.rs",
+      "line": 111,
+      "text": "pub const HM_ENGINE_WORLD_RANK: u32 = 0;",
+      "supports": "control plane is rank 0; remote rank readiness is not exposed here"
+    },
+    {
+      "id": "ffi_pre_submit_cancel",
+      "file": "src/ffi.rs",
+      "line": 2186,
+      "text": "if request.cancel.load(Ordering::Acquire) {",
+      "supports": "FFI submission refuses a pre-cancelled request before engine touch"
+    },
+    {
+      "id": "pop_matching_cancel",
+      "file": "src/ffi.rs",
+      "line": 1590,
+      "text": ".position(|job| job.request.cancel.load(Ordering::Acquire) || allow(job))?;",
+      "supports": "queued jobs with cancel flag are selected and cancelled"
+    },
+    {
+      "id": "admit_pending_cancel",
+      "file": "src/ffi.rs",
+      "line": 3490,
+      "text": "if cancel.load(Ordering::Acquire) {",
+      "supports": "queued cancelled job is completed Cancelled in admit_pending"
+    },
+    {
+      "id": "active_cancel_terminal",
+      "file": "src/ffi.rs",
+      "line": 4682,
+      "text": "seq.terminal = Some(Err(BackendError::Cancelled));",
+      "supports": "active cancelled sequence gets Err(Cancelled), never success"
+    },
+    {
+      "id": "execute_cancels",
+      "file": "src/ffi.rs",
+      "line": 3257,
+      "text": "fn execute_cancels(&mut self, pending: &mut Vec<PendingCancel>) -> Option<BackendError> {",
+      "supports": "touched engine sequences get a cancel step"
+    },
+    {
+      "id": "execute_cancel_slot",
+      "file": "src/ffi.rs",
+      "line": 3289,
+      "text": "slot.kind = HM_STEP_KIND_CANCEL;",
+      "supports": "cancel step carries HM_STEP_KIND_CANCEL"
+    },
+    {
+      "id": "pack_staged_cancels",
+      "file": "src/ffi.rs",
+      "line": 3332,
+      "text": "fn pack_staged_cancels(&mut self, pending: &mut Vec<PendingCancel>) {",
+      "supports": "cancel slot can piggyback on an active step"
+    },
+    {
+      "id": "cancel_step_failure",
+      "file": "src/ffi.rs",
+      "line": 3313,
+      "text": "BackendError::Rejected(format!(\"cancel step failed with status {status}\"))",
+      "supports": "cancel step failure marks backend broken/fails closed"
+    },
+    {
+      "id": "drain_queued_user",
+      "file": "src/ffi.rs",
+      "line": 4449,
+      "text": "fn drain_queued_user(&mut self, user_id: u32, scopes: &mut HashSet<u64>) -> usize {",
+      "supports": "admin purge cancels queued jobs for the targeted user"
+    },
+    {
+      "id": "cancel_active_user",
+      "file": "src/ffi.rs",
+      "line": 4470,
+      "text": "fn cancel_active_user(",
+      "supports": "admin purge cancels active sequences for the targeted user only"
+    },
+    {
+      "id": "ffi_available_broken",
+      "file": "src/ffi.rs",
+      "line": 4788,
+      "text": "fn is_available(&self) -> bool {",
+      "supports": "availability is broken flag plus optional engine_health"
+    },
+    {
+      "id": "ffi_available_health",
+      "file": "src/ffi.rs",
+      "line": 4792,
+      "text": "if let Some(health) = self.engine_health {",
+      "supports": "engine health probe is optional, not a rank inventory"
+    },
+    {
+      "id": "revoke_scope_required",
+      "file": "src/ffi.rs",
+      "line": 5118,
+      "text": "fn load_revoke_scope_symbol(lib: &DlLibrary) -> Result<HmRevokeScopeFn, String> {",
+      "supports": "live backend requires revoke-scope symbol for per-user purge"
+    },
+    {
+      "id": "revoke_scope_wired",
+      "file": "src/ffi.rs",
+      "line": 5313,
+      "text": "inner = inner.with_revoke_scope(revoke_scope);",
+      "supports": "live backend wires per-user scope purge"
+    },
+    {
+      "id": "engine_health_optional",
+      "file": "src/ffi.rs",
+      "line": 5315,
+      "text": "inner = inner.with_engine_health(engine_health);",
+      "supports": "engine health probe is optional in live backend"
+    },
+    {
+      "id": "fatal_exit",
+      "file": "src/main.rs",
+      "line": 525,
+      "text": "halomesh-control-plane: backend entered fatal state; exiting for supervisor restart",
+      "supports": "fatal backend fault causes process exit, not silent success"
+    }
+  ]
+}

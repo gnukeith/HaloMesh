@@ -1,0 +1,1193 @@
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -12215,4 +12215,1190 @@
+         assert!(EngineWorker::release_finished_cohort(&mut active));
+         assert!(active[0].prefill_done && active[1].prefill_done);
+     }
++
++    // -----------------------------------------------------------------------
++    // D232 · cohort reservation after the first emitted row (H + MB8 delta)
++    //
++    // Drives the real patched EngineWorker::run with a synchronous mock engine.
++    // Records every staged row, grant, decode, cancel, emitted token and client
++    // completion. No timing/sleep assumption; request chunk 16 makes the
++    // non-full mixed/pure chunks deterministic; the default decode EMA keeps
++    // the cold floor refusal deterministic before any decode step.
++    // -----------------------------------------------------------------------
++
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    enum D232Kind {
++        Cancel,
++        Deadline,
++        Length,
++        Other,
++    }
++
++    #[derive(Clone, Debug, PartialEq, Eq)]
++    struct D232Outcome {
++        id: u32,
++        kind: D232Kind,
++        output_tokens: u64,
++        done_batch: usize,
++    }
++
++    #[derive(Clone, Debug, PartialEq, Eq)]
++    struct D232Grant {
++        step: usize,
++        seq: u32,
++        pos: u32,
++        count: u32,
++        flags: u8,
++        late: u32,
++        n_decode: usize,
++        ring_count: u32,
++        n_slots: usize,
++    }
++
++    #[derive(Clone, Debug, PartialEq, Eq)]
++    struct D232Decode {
++        step: usize,
++        seq: u32,
++        pos: u32,
++    }
++
++    #[derive(Clone, Debug, PartialEq, Eq)]
++    struct D232Cancel {
++        step: usize,
++        seq: u32,
++        pos: u32,
++    }
++
++    #[derive(Clone, Debug, PartialEq, Eq)]
++    struct D232Emit {
++        step: usize,
++        seq: u32,
++        index: u32,
++        token_id: u32,
++    }
++
++    struct D232Mock {
++        clock: Arc<std::sync::atomic::AtomicUsize>,
++        pending_staged: Vec<u32>,
++        stage_calls: usize,
++        grants: Vec<D232Grant>,
++        decodes: Vec<D232Decode>,
++        cancels: Vec<D232Cancel>,
++        emits: Vec<D232Emit>,
++        emitted_count: HashMap<u32, u32>,
++        last_token: HashMap<u32, u32>,
++        next_pos: HashMap<u32, usize>,
++        expected_total: HashMap<u32, usize>,
++        seen_grants: HashSet<(u32, u32, u32)>,
++        queue: Option<Arc<JobQueue>>,
++        arrival: Option<Job>,
++        arrival_at: Option<usize>,
++        purge_control: Option<QueueControl>,
++        purge_at: Option<usize>,
++        cancel_at: Option<(usize, Arc<AtomicBool>)>,
++        purged_scopes: Vec<u64>,
++        panic: Option<Box<dyn std::any::Any + Send>>,
++    }
++
++    impl Default for D232Mock {
++        fn default() -> Self {
++            Self {
++                clock: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
++                pending_staged: Vec::new(),
++                stage_calls: 0,
++                grants: Vec::new(),
++                decodes: Vec::new(),
++                cancels: Vec::new(),
++                emits: Vec::new(),
++                emitted_count: HashMap::new(),
++                last_token: HashMap::new(),
++                next_pos: HashMap::new(),
++                expected_total: HashMap::new(),
++                seen_grants: HashSet::new(),
++                queue: None,
++                arrival: None,
++                arrival_at: None,
++                purge_control: None,
++                purge_at: None,
++                cancel_at: None,
++                purged_scopes: Vec::new(),
++                panic: None,
++            }
++        }
++    }
++
++    fn d232_token(id: u32, pos: usize) -> u32 {
++        256 + (pos as u32 % 10_000) + 11_000 * id
++    }
++
++    impl D232Mock {
++        fn run_step(&mut self, batch: *const HmStepBatch, cb: HmTokenCb, cb_ctx: *mut c_void) {
++            let step = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
++            let b = unsafe { &*batch };
++            assert_eq!(b.step_id, step as u64, "step id");
++            let staged = std::mem::take(&mut self.pending_staged);
++            let slots = &b.slots[..b.n_slots as usize];
++            let mut prefill = None;
++            let mut decode_slots = Vec::new();
++            let mut cancel_slots = Vec::new();
++            for (i, s) in slots.iter().enumerate() {
++                match s.kind {
++                    HM_STEP_KIND_PREFILL => {
++                        assert!(prefill.is_none(), "one prefill slot");
++                        prefill = Some(i);
++                    }
++                    HM_STEP_KIND_DECODE => decode_slots.push(i),
++                    HM_STEP_KIND_CANCEL => cancel_slots.push(i),
++                    other => panic!("unexpected slot kind {other}"),
++                }
++            }
++            let ring = b.flags & HM_BATCH_FLAG_PREFILL_RING != 0;
++            if ring {
++                assert_eq!(b.token_ring_slot, HM_PREFILL_RING_SLOT);
++                assert_eq!(b.token_ring_offset, 0);
++                assert_eq!(b.token_ring_count as usize, staged.len(), "ring count");
++                assert_eq!(b.n_inline_tokens, 0);
++            } else {
++                assert!(staged.is_empty(), "unexpected staged tokens");
++                assert_eq!(b.token_ring_count, 0);
++                if decode_slots.is_empty() {
++                    assert_eq!(b.n_inline_tokens, 0);
++                } else {
++                    assert_eq!(b.n_inline_tokens as usize, decode_slots.len());
++                }
++            }
++            let prefill_count = if let Some(pi) = prefill {
++                assert_eq!(pi, 0, "prefill slot is first");
++                let s = slots[0];
++                assert!(ring, "prefill needs the ring flag");
++                assert_eq!(s.token_offset, 0);
++                let count = u32::from(s.token_count);
++                assert!(count > 0);
++                let seq = s.seq_id;
++                let pos = s.pos;
++                let next = self.next_pos.get(&seq).copied().unwrap_or(0);
++                assert_eq!(pos as usize, next, "non-contiguous staged rows for seq {seq}");
++                let total = *self.expected_total.get(&seq).expect("known seq");
++                assert!(pos as usize + count as usize <= total);
++                assert!(staged.len() >= count as usize);
++                for j in 0..count as usize {
++                    assert_eq!(staged[j], d232_token(seq, pos as usize + j), "row seq {seq}");
++                }
++                assert_eq!(staged.len(), count as usize + decode_slots.len(), "ring rows");
++                let last = pos as usize + count as usize == total;
++                assert_eq!(s.flags & HM_STEP_FLAG_FIRST_PREFILL != 0, pos == 0);
++                assert_eq!(s.flags & HM_STEP_FLAG_LAST_CHUNK != 0, last);
++                assert_eq!(s.flags & HM_STEP_FLAG_EMIT != 0, last);
++                assert!(
++                    s.late_flags == 0 || s.late_flags == HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS
++                );
++                assert_eq!(s.total_prompt_tokens as usize, total);
++                assert!(
++                    self.seen_grants.insert((seq, pos, count)),
++                    "replayed grant ({seq}, {pos}, {count})"
++                );
++                self.grants.push(D232Grant {
++                    step,
++                    seq,
++                    pos,
++                    count,
++                    flags: s.flags,
++                    late: s.late_flags,
++                    n_decode: decode_slots.len(),
++                    ring_count: b.token_ring_count,
++                    n_slots: b.n_slots,
++                });
++                self.next_pos.insert(seq, pos as usize + count as usize);
++                count as usize
++            } else {
++                assert!(!ring, "ring without prefill");
++                assert!(staged.is_empty());
++                0
++            };
++            for (ord, &di) in decode_slots.iter().enumerate() {
++                let s = slots[di];
++                assert_eq!(s.token_count, 1);
++                assert_eq!(s.token_offset as usize, prefill_count + ord);
++                assert_eq!(s.flags, HM_STEP_FLAG_EMIT);
++                assert_eq!(s.late_flags, 0);
++                let token = *self.last_token.get(&s.seq_id).expect("decode token");
++                if ring {
++                    assert_eq!(staged[prefill_count + ord], token, "mixed decode token");
++                } else {
++                    assert_eq!(b.inline_tokens[ord], token, "inline decode token");
++                }
++                self.decodes.push(D232Decode {
++                    step,
++                    seq: s.seq_id,
++                    pos: s.pos,
++                });
++            }
++            for &ci in &cancel_slots {
++                let s = slots[ci];
++                assert_eq!(s.token_offset, 0);
++                assert_eq!(s.token_count, 0);
++                assert_eq!(s.flags, 0);
++                assert_eq!(s.late_flags, 0);
++                self.cancels.push(D232Cancel {
++                    step,
++                    seq: s.seq_id,
++                    pos: s.pos,
++                });
++            }
++            for (idx, s) in slots.iter().enumerate() {
++                if s.flags & HM_STEP_FLAG_EMIT == 0 {
++                    continue;
++                }
++                assert!(matches!(s.kind, HM_STEP_KIND_PREFILL | HM_STEP_KIND_DECODE));
++                if s.kind == HM_STEP_KIND_PREFILL {
++                    assert_ne!(s.flags & HM_STEP_FLAG_LAST_CHUNK, 0);
++                }
++                let seq = s.seq_id;
++                let index = self.emitted_count.get(&seq).copied().unwrap_or(0);
++                let token_id = 1_000_000 + seq * 10_000 + index;
++                let event = HmTokenEvent {
++                    seq_id: seq,
++                    token_id,
++                    index,
++                    flags: 0,
++                    step_id: b.step_id,
++                    text: std::ptr::null(),
++                    text_len: 0,
++                    slot_index: idx as u32,
++                };
++                // SAFETY: the event and callback context are live for this synchronous call.
++                let status = unsafe { cb(cb_ctx, &event) };
++                assert_eq!(status, 0, "token callback status");
++                self.emits.push(D232Emit {
++                    step,
++                    seq,
++                    index,
++                    token_id,
++                });
++                self.emitted_count.insert(seq, index + 1);
++                self.last_token.insert(seq, token_id);
++            }
++            let fire_cancel = self
++                .cancel_at
++                .as_ref()
++                .is_some_and(|schedule| schedule.0 == step);
++            if fire_cancel {
++                let (_, flag) = self.cancel_at.take().expect("cancel schedule");
++                flag.store(true, Ordering::Release);
++            }
++            if self.arrival_at == Some(step) {
++                let job = self.arrival.take().expect("arrival job");
++                let queue = self.queue.as_ref().expect("arrival queue").clone();
++                assert!(queue.push(job).is_ok(), "arrival push");
++                self.arrival_at = None;
++            }
++            if self.purge_at == Some(step) {
++                let control = self.purge_control.take().expect("purge control");
++                let queue = self.queue.as_ref().expect("purge queue").clone();
++                assert!(queue.push_control(control).is_ok(), "purge push");
++                self.purge_at = None;
++            }
++        }
++    }
++
++    // SAFETY: synchronous FFI mock; panics are caught and close the queue.
++    unsafe extern "C" fn d232_stage(
++        ctx: *mut c_void,
++        slot: u32,
++        data: *const u32,
++        count: u32,
++    ) -> c_int {
++        // SAFETY: the local mock is live for this synchronous call.
++        let m = unsafe { &mut *ctx.cast::<D232Mock>() };
++        if slot != HM_PREFILL_RING_SLOT
++            || count == 0
++            || count as usize > HM_STEP_PREFILL_RING_TOKENS
++            || !m.pending_staged.is_empty()
++        {
++            return -1;
++        }
++        // SAFETY: `data` holds `count` words for this call.
++        let tokens = unsafe { std::slice::from_raw_parts(data, count as usize) };
++        m.pending_staged.extend_from_slice(tokens);
++        m.stage_calls += 1;
++        0
++    }
++
++    // SAFETY: synchronous FFI mock; panics are caught and close the queue.
++    unsafe extern "C" fn d232_step(
++        ctx: *mut c_void,
++        batch: *const HmStepBatch,
++        cb: HmTokenCb,
++        cb_ctx: *mut c_void,
++    ) -> c_int {
++        // SAFETY: the local mock is live for this synchronous call.
++        let m = unsafe { &mut *ctx.cast::<D232Mock>() };
++        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            m.run_step(batch, cb, cb_ctx)
++        })) {
++            Ok(()) => 0,
++            Err(payload) => {
++                m.panic = Some(payload);
++                if let Some(queue) = &m.queue {
++                    fail_jobs(queue.close_and_drain(), BackendError::Unavailable);
++                }
++                HM_ENGINE_E_HIP
++            }
++        }
++    }
++
++    // SAFETY: synchronous FFI mock; records the scope only.
++    unsafe extern "C" fn d232_purge_scope(ctx: *mut c_void, scope_hash: u64) -> c_int {
++        // SAFETY: the local mock is live for this synchronous call.
++        let m = unsafe { &mut *ctx.cast::<D232Mock>() };
++        m.purged_scopes.push(scope_hash);
++        0
++    }
++
++    fn d232_worker(
++        mock: &mut D232Mock,
++        queue: Arc<JobQueue>,
++        broken: Arc<AtomicBool>,
++        ttl: Duration,
++    ) -> EngineWorker {
++        EngineWorker::new(WorkerConfig {
++            engine: EngineHandle {
++                ctx: (&mut *mock as *mut D232Mock).cast(),
++                step_batch: d232_step,
++            },
++            ext: FfiExtensions {
++                stage_prefill_tokens: Some(d232_stage),
++                ..Default::default()
++            },
++            attach_prefix_ex: None,
++            set_seq_images_scoped: None,
++            get_parked_state: None,
++            purge_scope: Some(d232_purge_scope),
++            engine_health: None,
++            eos_token_id: 0,
++            spec_enabled: true,
++            prefix_cache_enabled: false,
++            mixed_batch_enabled: true,
++            max_batch_seqs: DEFAULT_MAX_BATCH_SEQS,
++            latency_budget: LatencyBudget::default(),
++            solo_prefill_chunk: DEFAULT_SOLO_PREFILL_CHUNK,
++            text_mode: false,
++            broken,
++            queue,
++            fabric_gate: Arc::new(FabricGate::new()),
++            speculator: None,
++            session_max_parked: 16,
++            session_ttl: ttl,
++        })
++    }
++
++    fn d232_lease(
++        running: &Arc<Mutex<u32>>,
++        budget: &Arc<Mutex<crate::prefix::MemoryBudget>>,
++        admitted_at: Instant,
++    ) -> Arc<AdmissionLease> {
++        let mut lease = AdmissionLease::new(running.clone(), budget.clone());
++        lease.admitted_at = admitted_at;
++        Arc::new(lease)
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn d232_job(
++        id: u32,
++        total: usize,
++        max_tokens: u32,
++        prefill_chunk: u32,
++        user_id: u32,
++        scope_hash: u64,
++        outcomes: &Arc<Mutex<Vec<D232Outcome>>>,
++        expected: usize,
++        queue: &Arc<JobQueue>,
++        broken: &Arc<AtomicBool>,
++        clock: &Arc<std::sync::atomic::AtomicUsize>,
++    ) -> Job {
++        let mut job = adaptive_seq(id, total).job;
++        {
++            let req = Arc::get_mut(&mut job.request).expect("request unique");
++            req.user_id = user_id;
++            req.scope_hash = scope_hash;
++            req.max_tokens = max_tokens;
++            req.armor_enabled = true;
++            req.prefill_chunk = prefill_chunk;
++            for (i, value) in req.input_tokens.iter_mut().enumerate() {
++                *value = d232_token(id, i);
++            }
++        }
++        let done = outcomes.clone();
++        let queue = queue.clone();
++        let clock = clock.clone();
++        job.completion = Some(GuardedCompletion::new(
++            Box::new(move |outcome| {
++                let done_batch = clock.load(Ordering::Relaxed);
++                let (kind, output_tokens) = match &outcome.result {
++                    Err(BackendError::Cancelled) => (D232Kind::Cancel, 0),
++                    Err(BackendError::Rejected(why))
++                        if why == "mixed prefill cannot meet decode or progress deadline" =>
++                    {
++                        (D232Kind::Deadline, 0)
++                    }
++                    Ok(result) if result.finish_reason == FinishReason::Length => {
++                        (D232Kind::Length, result.output_tokens)
++                    }
++                    _ => (D232Kind::Other, 0),
++                };
++                let mut log = done.lock().unwrap();
++                log.push(D232Outcome {
++                    id,
++                    kind,
++                    output_tokens,
++                    done_batch,
++                });
++                if log.len() == expected {
++                    assert!(queue.close_and_drain().is_empty(), "unexpected queued job");
++                }
++            }),
++            broken.clone(),
++        ));
++        job
++    }
++
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    enum D232Arrival {
++        None,
++        Short,
++        NonCold,
++        PreCancelled,
++        FreshCold,
++    }
++
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    enum D232Purge {
++        None,
++        Parked,
++        Active,
++    }
++
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    enum D232Cancel {
++        None,
++        BeforeHeld,
++        AfterHeld,
++    }
++
++    struct D232Run {
++        mock: D232Mock,
++        outcomes: Vec<D232Outcome>,
++        broken: bool,
++        queue_closed: bool,
++        running: u32,
++        kv_used: u64,
++        purge_ack: Option<Result<usize, (usize, BackendError)>>,
++        purge_closed: bool,
++        parked_lease: Option<std::sync::Weak<AdmissionLease>>,
++    }
++
++    fn d232_run(arrival: D232Arrival, purge: D232Purge, cancel: D232Cancel) -> D232Run {
++        let expected = if arrival == D232Arrival::None { 8 } else { 9 };
++        let at = Instant::now();
++        let queue = JobQueue::new();
++        let broken = Arc::new(AtomicBool::new(false));
++        let outcomes = Arc::new(Mutex::new(Vec::new()));
++        let budget = Arc::new(Mutex::new(
++            crate::prefix::MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).unwrap(),
++        ));
++        let total_leases = 8
++            + usize::from(arrival != D232Arrival::None)
++            + usize::from(purge == D232Purge::Parked);
++        let running = Arc::new(Mutex::new(total_leases as u32));
++        let mut mock = D232Mock::default();
++        let clock = mock.clock.clone();
++        mock.queue = Some(queue.clone());
++        for id in 1..=8u32 {
++            mock.expected_total.insert(id, COLD_PREFILL);
++        }
++        let mut cancel_flag = None;
++        for id in 1..=8u32 {
++            let active_purge = purge == D232Purge::Active;
++            let user_id = if active_purge { 1 } else { id };
++            let scope_hash = if active_purge { 1 } else { u64::from(id) };
++            let mut job = d232_job(
++                id,
++                COLD_PREFILL,
++                2,
++                512,
++                user_id,
++                scope_hash,
++                &outcomes,
++                expected,
++                &queue,
++                &broken,
++                &clock,
++            );
++            job.lease = Some(d232_lease(&running, &budget, at));
++            if id == 1 {
++                cancel_flag = Some(job.request.cancel.clone());
++            }
++            assert!(queue.push(job).is_ok(), "initial push");
++        }
++        if arrival != D232Arrival::None {
++            let (total, max_tokens, pre_cancel) = match arrival {
++                D232Arrival::Short => (SHORT_PREFILL, 1, false),
++                D232Arrival::NonCold => (SHORT_PREFILL + 16, 1, false),
++                D232Arrival::PreCancelled => (SHORT_PREFILL, 1, true),
++                D232Arrival::FreshCold => (COLD_PREFILL, 2, false),
++                D232Arrival::None => unreachable!(),
++            };
++            mock.expected_total.insert(9, total);
++            let mut job = d232_job(
++                9,
++                total,
++                max_tokens,
++                16,
++                9,
++                9,
++                &outcomes,
++                expected,
++                &queue,
++                &broken,
++                &clock,
++            );
++            if pre_cancel {
++                job.request.cancel.store(true, Ordering::Release);
++            }
++            job.lease = Some(d232_lease(&running, &budget, Instant::now()));
++            mock.arrival = Some(job);
++            mock.arrival_at = Some(793);
++        }
++        let mut purge_rx: Option<
++            std::sync::mpsc::Receiver<Result<usize, (usize, BackendError)>>,
++        > = None;
++        if purge != D232Purge::None {
++            let (tx, rx) =
++                std::sync::mpsc::channel::<Result<usize, (usize, BackendError)>>();
++            let (user_id, canonical_scope) = match purge {
++                D232Purge::Parked => (99, 0x7777),
++                D232Purge::Active => (1, 1),
++                D232Purge::None => unreachable!(),
++            };
++            mock.purge_control = Some(QueueControl::PurgeUser {
++                user_id,
++                canonical_scope,
++                strict: true,
++                token: 0,
++                ack: tx,
++            });
++            mock.purge_at = Some(793);
++            purge_rx = Some(rx);
++        }
++        if cancel != D232Cancel::None {
++            let flag = cancel_flag.expect("seq1 cancel flag");
++            let step = if cancel == D232Cancel::BeforeHeld { 792 } else { 793 };
++            mock.cancel_at = Some((step, flag));
++        }
++        let mut worker = d232_worker(&mut mock, queue.clone(), broken.clone(), Duration::from_secs(60));
++        let mut parked_lease = None;
++        if purge == D232Purge::Parked {
++            let lease = d232_lease(&running, &budget, at);
++            let weak = Arc::downgrade(&lease);
++            let key = SessionKey::new(99, 1, [0x99; 32], [0x77; 16]);
++            worker.parked.insert(
++                key,
++                ParkedSeq {
++                    scope_hash: 0x7777,
++                    owner_key_id: None,
++                    armor_enabled: true,
++                    seq_id: 77,
++                    last_pos: 77,
++                    total_len: 77,
++                    expanded_extra: 0,
++                    history_end: 77,
++                    emitted_total: 1,
++                    state_hash: [0x55; 32],
++                    images: Vec::new(),
++                    lease: Some(lease),
++                    last_used: Instant::now(),
++                },
++            );
++            parked_lease = Some(weak);
++        }
++        worker.run();
++        if let Some(payload) = mock.panic.take() {
++            std::panic::resume_unwind(payload);
++        }
++        let (purge_ack, purge_closed) = if let Some(rx) = purge_rx {
++            let ack = rx.try_recv().expect("purge ack");
++            let closed = matches!(
++                rx.try_recv(),
++                Err(std::sync::mpsc::TryRecvError::Disconnected)
++            );
++            (Some(ack), closed)
++        } else {
++            (None, false)
++        };
++        let mut outcomes = outcomes.lock().unwrap().clone();
++        outcomes.sort_by_key(|outcome| outcome.id);
++        D232Run {
++            mock,
++            outcomes,
++            broken: broken.load(Ordering::Acquire),
++            queue_closed: queue.is_closed(),
++            running: *running.lock().unwrap(),
++            kv_used: budget.lock().unwrap().kv_used(),
++            purge_ack,
++            purge_closed,
++            parked_lease,
++        }
++    }
++
++    fn d232_out(id: u32, kind: D232Kind, output_tokens: u64, done_batch: usize) -> D232Outcome {
++        D232Outcome {
++            id,
++            kind,
++            output_tokens,
++            done_batch,
++        }
++    }
++
++    fn d232_kind_name(kind: D232Kind) -> &'static str {
++        match kind {
++            D232Kind::Cancel => "cancel",
++            D232Kind::Deadline => "deadline",
++            D232Kind::Length => "length",
++            D232Kind::Other => "other",
++        }
++    }
++
++    fn d232_rows(mock: &D232Mock, seq: u32) -> usize {
++        mock.grants
++            .iter()
++            .filter(|grant| grant.seq == seq)
++            .map(|grant| grant.count as usize)
++            .sum()
++    }
++
++    fn d232_emit_steps(mock: &D232Mock, seq: u32) -> Vec<usize> {
++        mock.emits
++            .iter()
++            .filter(|emit| emit.seq == seq)
++            .map(|emit| emit.step)
++            .collect()
++    }
++
++    fn d232_cancel_tuples(mock: &D232Mock) -> Vec<(usize, u32, u32)> {
++        mock.cancels
++            .iter()
++            .map(|cancel| (cancel.step, cancel.seq, cancel.pos))
++            .collect()
++    }
++
++    fn d232_decode_tuples(mock: &D232Mock) -> Vec<(usize, u32, u32)> {
++        let mut decodes: Vec<_> = mock
++            .decodes
++            .iter()
++            .map(|decode| (decode.step, decode.seq, decode.pos))
++            .collect();
++        decodes.sort_unstable();
++        decodes
++    }
++
++    fn d232_format_outcomes(run: &D232Run) -> String {
++        run.outcomes
++            .iter()
++            .map(|outcome| {
++                format!(
++                    "({},{},{},{},{})",
++                    outcome.id,
++                    d232_kind_name(outcome.kind),
++                    outcome.output_tokens,
++                    outcome.done_batch,
++                    run.mock.emitted_count.get(&outcome.id).copied().unwrap_or(0)
++                )
++            })
++            .collect::<Vec<_>>()
++            .join(",")
++    }
++
++    fn d232_assert_common(
++        run: &D232Run,
++        batches: usize,
++        expected: &[D232Outcome],
++        grants: usize,
++        decodes: usize,
++        cancels: usize,
++        staged_rows: usize,
++    ) {
++        assert_eq!(run.mock.clock.load(Ordering::Relaxed), batches, "batch count");
++        assert!(!run.broken, "worker must not be broken");
++        assert!(run.queue_closed, "queue must close after last outcome");
++        assert_eq!(run.running, 0, "all leases released");
++        assert_eq!(run.kv_used, 0, "kv budget clean");
++        assert_eq!(run.outcomes.len(), expected.len(), "outcome count");
++        let mut expected = expected.to_vec();
++        expected.sort_by_key(|outcome| outcome.id);
++        assert_eq!(run.outcomes, expected, "every client outcome/delay/rejection");
++        let mut ids = HashSet::new();
++        for outcome in &run.outcomes {
++            assert!(ids.insert(outcome.id), "duplicate callback for {}", outcome.id);
++        }
++        assert_eq!(run.mock.grants.len(), grants, "grant count");
++        assert_eq!(run.mock.decodes.len(), decodes, "decode count");
++        assert_eq!(run.mock.cancels.len(), cancels, "cancel slot count");
++        assert_eq!(run.mock.seen_grants.len(), grants, "grant replay guard");
++        assert_eq!(
++            run.mock.grants.iter().map(|g| g.count as usize).sum::<usize>(),
++            staged_rows,
++            "each prompt row staged once"
++        );
++        assert!(run.mock.pending_staged.is_empty(), "unconsumed staging");
++        let mut emitted = HashMap::new();
++        for emit in &run.mock.emits {
++            let next = emitted.entry(emit.seq).or_insert(0u32);
++            assert_eq!(emit.index, *next, "token ordinal");
++            assert_eq!(emit.token_id, 1_000_000 + emit.seq * 10_000 + emit.index);
++            *next += 1;
++        }
++        for (seq, count) in &run.mock.emitted_count {
++            assert_eq!(emitted.get(seq).copied().unwrap_or(0), *count);
++        }
++    }
++
++    #[test]
++    fn d232_arrival_short_and_non_cold_release_held_row() {
++        for (name, arrival, batches, grants, staged, final_step) in [
++            (
++                "short",
++                D232Arrival::Short,
++                858usize,
++                857usize,
++                3_249_152usize,
++                858usize,
++            ),
++            (
++                "non_cold",
++                D232Arrival::NonCold,
++                859,
++                858,
++                3_249_168,
++                859,
++            ),
++        ] {
++            let run = d232_run(arrival, D232Purge::None, D232Cancel::None);
++            let mut expected = vec![d232_out(1, D232Kind::Length, 2, 795)];
++            for id in 2..=8u32 {
++                expected.push(d232_out(id, D232Kind::Deadline, 0, 794));
++            }
++            expected.push(d232_out(9, D232Kind::Length, 1, final_step));
++            d232_assert_common(&run, batches, &expected, grants, 1, 9, staged);
++            assert_eq!(d232_rows(&run.mock, 1), COLD_PREFILL);
++            for id in 2..=8u32 {
++                assert_eq!(d232_rows(&run.mock, id), 99 * 4096);
++            }
++            assert_eq!(d232_rows(&run.mock, 9), staged - COLD_PREFILL - 7 * 99 * 4096);
++            let mut expected_cancels: Vec<(usize, u32, u32)> = Vec::new();
++            for id in [2u32, 3, 8, 7, 6, 5, 4] {
++                expected_cancels.push((794, id, 409599));
++            }
++            expected_cancels.push((795, 1, 409601));
++            let final_rows = if name == "non_cold" {
++                SHORT_PREFILL as u32 + 16
++            } else {
++                SHORT_PREFILL as u32
++            };
++            expected_cancels.push((final_step, 9, final_rows));
++            assert_eq!(d232_cancel_tuples(&run.mock), expected_cancels);
++            assert_eq!(d232_decode_tuples(&run.mock), vec![(794, 1, 409600)]);
++            assert_eq!(d232_emit_steps(&run.mock, 1), vec![793, 794]);
++            assert_eq!(d232_emit_steps(&run.mock, 9), vec![final_step]);
++            for id in 2..=8u32 {
++                assert!(d232_emit_steps(&run.mock, id).is_empty());
++            }
++            let mixed = run
++                .mock
++                .grants
++                .iter()
++                .find(|grant| grant.step == 794)
++                .expect("mixed grant");
++            assert_eq!((mixed.seq, mixed.pos), (9, 0));
++            assert_eq!((mixed.n_decode, mixed.n_slots, mixed.ring_count), (1, 9, 17));
++            println!(
++                "D232 arrival_{name}: batches={} grants={} staged_rows={} outcomes=[{}] seq1_emit_steps={:?} seq9_emit_steps={:?}",
++                batches,
++                grants,
++                staged,
++                d232_format_outcomes(&run),
++                d232_emit_steps(&run.mock, 1),
++                d232_emit_steps(&run.mock, 9),
++            );
++        }
++    }
++
++    #[test]
++    fn d232_arrival_fresh_cold_extends_reserve_and_serves_all() {
++        let run = d232_run(D232Arrival::FreshCold, D232Purge::None, D232Cancel::None);
++        let expected: Vec<_> = (1..=9u32)
++            .map(|id| d232_out(id, D232Kind::Length, 2, 902))
++            .collect();
++        d232_assert_common(&run, 902, &expected, 900, 9, 9, 9 * COLD_PREFILL);
++        for id in 1..=9u32 {
++            assert_eq!(d232_rows(&run.mock, id), COLD_PREFILL);
++        }
++        let mut cancels: Vec<(usize, u32, u32)> = vec![(902, 1, 409601)];
++        for id in [9u32, 8, 7, 6, 5, 4, 3, 2] {
++            cancels.push((902, id, 409601));
++        }
++        assert_eq!(d232_cancel_tuples(&run.mock), cancels);
++        let decodes: Vec<(usize, u32, u32)> =
++            (1..=9u32).map(|id| (901, id, 409600)).collect();
++        assert_eq!(d232_decode_tuples(&run.mock), decodes);
++        assert_eq!(d232_emit_steps(&run.mock, 1), vec![793, 901]);
++        assert_eq!(d232_emit_steps(&run.mock, 9), vec![900, 901]);
++        for id in 2..=8u32 {
++            assert_eq!(d232_emit_steps(&run.mock, id), vec![891 + id as usize, 901]);
++        }
++        let finals: Vec<_> = run
++            .mock
++            .grants
++            .iter()
++            .filter(|grant| grant.flags & HM_STEP_FLAG_LAST_CHUNK != 0)
++            .map(|grant| grant.step)
++            .collect();
++        assert_eq!(finals, vec![793, 893, 894, 895, 896, 897, 898, 899, 900]);
++        assert!(
++            run.mock
++                .grants
++                .iter()
++                .filter(|grant| grant.step >= 893)
++                .all(|grant| grant.late == HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS)
++        );
++        let held_delay = 901 - 793;
++        let no_arrival_delay = 801 - 793;
++        assert_eq!((held_delay, no_arrival_delay), (108, 8));
++        println!(
++            "D232 arrival_fresh_cold: batches=902 grants=900 staged_rows={} outcomes=[{}] seq1_emit_steps={:?} held_delay={} extra_vs_no_arrival={}",
++            9 * COLD_PREFILL,
++            d232_format_outcomes(&run),
++            d232_emit_steps(&run.mock, 1),
++            held_delay,
++            held_delay - no_arrival_delay,
++        );
++    }
++
++    #[test]
++    fn d232_arrival_pre_cancelled_does_not_change_cohort() {
++        let run = d232_run(D232Arrival::PreCancelled, D232Purge::None, D232Cancel::None);
++        let mut expected: Vec<_> = (1..=8u32)
++            .map(|id| d232_out(id, D232Kind::Length, 2, 802))
++            .collect();
++        expected.push(d232_out(9, D232Kind::Cancel, 0, 793));
++        d232_assert_common(&run, 802, &expected, 800, 8, 8, 8 * COLD_PREFILL);
++        for id in 1..=8u32 {
++            assert_eq!(d232_rows(&run.mock, id), COLD_PREFILL);
++            assert_eq!(d232_emit_steps(&run.mock, id), vec![792 + id as usize, 801]);
++        }
++        assert_eq!(d232_rows(&run.mock, 9), 0);
++        assert!(d232_emit_steps(&run.mock, 9).is_empty());
++        assert!(run.mock.emits.iter().all(|emit| emit.seq <= 8));
++        let mut cancels: Vec<(usize, u32, u32)> = vec![(802, 1, 409601)];
++        for id in [8u32, 7, 6, 5, 4, 3, 2] {
++            cancels.push((802, id, 409601));
++        }
++        assert_eq!(d232_cancel_tuples(&run.mock), cancels);
++        println!(
++            "D232 arrival_pre_cancelled: batches=802 grants=800 staged_rows={} outcomes=[{}] seq9_rows=0",
++            8 * COLD_PREFILL,
++            d232_format_outcomes(&run),
++        );
++    }
++
++    #[test]
++    fn d232_cancel_active_before_and_after_held_row() {
++        for (name, cancel, batches, grants, staged, done_batch) in [
++            ("before_held", D232Cancel::BeforeHeld, 801usize, 799usize, 3_272_704usize, 793usize),
++            ("after_held", D232Cancel::AfterHeld, 802, 800, 3_276_800, 794),
++        ] {
++            let run = d232_run(D232Arrival::None, D232Purge::None, cancel);
++            let mut expected = vec![d232_out(1, D232Kind::Cancel, 0, done_batch)];
++            for id in 2..=8u32 {
++                expected.push(d232_out(id, D232Kind::Length, 2, batches));
++            }
++            d232_assert_common(&run, batches, &expected, grants, 7, 8, staged);
++            if cancel == D232Cancel::BeforeHeld {
++                assert_eq!(d232_rows(&run.mock, 1), 99 * 4096);
++                assert!(d232_emit_steps(&run.mock, 1).is_empty());
++                let mut cancels: Vec<(usize, u32, u32)> = vec![(793, 1, 409599)];
++                for id in [8u32, 7, 6, 5, 4, 3, 2] {
++                    cancels.push((801, id, 409601));
++                }
++                assert_eq!(d232_cancel_tuples(&run.mock), cancels);
++                for id in 2..=8u32 {
++                    assert_eq!(d232_rows(&run.mock, id), COLD_PREFILL);
++                    assert_eq!(d232_emit_steps(&run.mock, id), vec![791 + id as usize, 800]);
++                }
++            } else {
++                assert_eq!(d232_rows(&run.mock, 1), COLD_PREFILL);
++                assert_eq!(d232_emit_steps(&run.mock, 1), vec![793]);
++                let mut cancels: Vec<(usize, u32, u32)> = vec![(794, 1, 409600)];
++                for id in [8u32, 7, 6, 5, 4, 3, 2] {
++                    cancels.push((802, id, 409601));
++                }
++                assert_eq!(d232_cancel_tuples(&run.mock), cancels);
++                for id in 2..=8u32 {
++                    assert_eq!(d232_rows(&run.mock, id), COLD_PREFILL);
++                    assert_eq!(d232_emit_steps(&run.mock, id), vec![792 + id as usize, 801]);
++                }
++            }
++            println!(
++                "D232 cancel_{name}: batches={} grants={} staged_rows={} outcomes=[{}] seq1_emit_steps={:?}",
++                batches,
++                grants,
++                staged,
++                d232_format_outcomes(&run),
++                d232_emit_steps(&run.mock, 1),
++            );
++        }
++    }
++
++    #[test]
++    fn d232_purge_parked_after_held_emits_one_orphan_cancel() {
++        let run = d232_run(D232Arrival::None, D232Purge::Parked, D232Cancel::None);
++        let expected: Vec<_> = (1..=8u32)
++            .map(|id| d232_out(id, D232Kind::Length, 2, 803))
++            .collect();
++        d232_assert_common(&run, 803, &expected, 800, 8, 9, 8 * COLD_PREFILL);
++        assert!(matches!(run.purge_ack.as_ref(), Some(Ok(1))), "purge ack");
++        assert!(run.purge_closed, "purge ack channel must close");
++        assert_eq!(run.mock.purged_scopes, vec![0x7777u64]);
++        assert!(run.parked_lease.as_ref().unwrap().upgrade().is_none());
++        let mut cancels: Vec<(usize, u32, u32)> = vec![(794, 77, 77)];
++        for id in [1u32, 8, 7, 6, 5, 4, 3, 2] {
++            cancels.push((803, id, 409601));
++        }
++        assert_eq!(d232_cancel_tuples(&run.mock), cancels);
++        assert_eq!(d232_emit_steps(&run.mock, 1), vec![793, 802]);
++        for id in 2..=8u32 {
++            assert_eq!(d232_emit_steps(&run.mock, id), vec![793 + id as usize, 802]);
++        }
++        let decodes: Vec<(usize, u32, u32)> =
++            (1..=8u32).map(|id| (802, id, 409600)).collect();
++        assert_eq!(d232_decode_tuples(&run.mock), decodes);
++        println!(
++            "D232 purge_parked: batches=803 orphan_cancel=step794(77,77) ack=Ok(1) outcomes=[{}]",
++            d232_format_outcomes(&run),
++        );
++    }
++
++    #[test]
++    fn d232_purge_active_after_held_empties_cohort() {
++        let run = d232_run(D232Arrival::None, D232Purge::Active, D232Cancel::None);
++        let expected: Vec<_> = (1..=8u32)
++            .map(|id| d232_out(id, D232Kind::Cancel, 0, 794))
++            .collect();
++        d232_assert_common(&run, 794, &expected, 793, 0, 8, 3_248_128);
++        assert!(matches!(run.purge_ack.as_ref(), Some(Ok(8))), "purge ack");
++        assert!(run.purge_closed, "purge ack channel must close");
++        assert_eq!(run.mock.purged_scopes, vec![1u64]);
++        assert!(d232_emit_steps(&run.mock, 1) == vec![793]);
++        for id in 2..=8u32 {
++            assert!(d232_emit_steps(&run.mock, id).is_empty());
++            assert_eq!(d232_rows(&run.mock, id), 99 * 4096);
++        }
++        assert_eq!(d232_rows(&run.mock, 1), COLD_PREFILL);
++        let mut cancels: Vec<(usize, u32, u32)> = vec![(794, 1, 409600)];
++        for id in 2..=8u32 {
++            cancels.push((794, id, 409599));
++        }
++        assert_eq!(d232_cancel_tuples(&run.mock), cancels);
++        println!(
++            "D232 purge_active: batches=794 empty_cohort=ok ack=Ok(8) outcomes=[{}]",
++            d232_format_outcomes(&run),
++        );
++    }
++
++    #[test]
++    fn d232_expiry_boundary_sends_one_orphan_cancel() {
++        let queue = JobQueue::new();
++        let broken = Arc::new(AtomicBool::new(false));
++        let running = Arc::new(Mutex::new(3u32));
++        let budget = Arc::new(Mutex::new(
++            crate::prefix::MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).unwrap(),
++        ));
++        let ttl = Duration::from_secs(60);
++        let now = Instant::now();
++        let mut mock = D232Mock::default();
++        mock.queue = Some(queue.clone());
++        let mut worker = d232_worker(&mut mock, queue, broken, ttl);
++        let expired_key = SessionKey::new(91, 1, [0; 32], [91; 16]);
++        let fresh_key = SessionKey::new(92, 1, [0; 32], [92; 16]);
++        let boundary_key = SessionKey::new(93, 1, [0; 32], [93; 16]);
++        let expired_lease = d232_lease(&running, &budget, now);
++        let fresh_lease = d232_lease(&running, &budget, now);
++        let boundary_lease = d232_lease(&running, &budget, now);
++        let expired_weak = Arc::downgrade(&expired_lease);
++        let fresh_weak = Arc::downgrade(&fresh_lease);
++        let boundary_weak = Arc::downgrade(&boundary_lease);
++        let make_parked = |seq_id: u32, lease: Arc<AdmissionLease>, last_used: Instant| ParkedSeq {
++            scope_hash: 0,
++            owner_key_id: None,
++            armor_enabled: false,
++            seq_id,
++            last_pos: seq_id - 1,
++            total_len: seq_id as usize,
++            expanded_extra: 0,
++            history_end: seq_id as usize,
++            emitted_total: 0,
++            state_hash: [0; 32],
++            images: Vec::new(),
++            lease: Some(lease),
++            last_used,
++        };
++        worker.parked.insert(
++            expired_key,
++            make_parked(91, expired_lease, now.checked_sub(ttl + ttl).unwrap()),
++        );
++        worker.parked.insert(fresh_key, make_parked(92, fresh_lease, Instant::now()));
++        worker
++            .parked
++            .insert(boundary_key, make_parked(93, boundary_lease, now.checked_sub(ttl).unwrap()));
++        worker.expire_parked();
++        assert_eq!(worker.parked.len(), 1, "only the fresh entry remains");
++        assert!(worker.parked.contains_key(&fresh_key));
++        let mut orphans = worker.orphan_cancels.clone();
++        orphans.sort_unstable();
++        assert_eq!(orphans, vec![(91, 90), (93, 92)]);
++        assert!(expired_weak.upgrade().is_none());
++        assert!(boundary_weak.upgrade().is_none());
++        assert!(fresh_weak.upgrade().is_some());
++        assert_eq!(*running.lock().unwrap(), 1, "expired leases released");
++        let cancels = std::mem::take(&mut worker.orphan_cancels);
++        assert!(worker.send_cancel_only(&cancels).is_ok());
++        assert_eq!(mock.clock.load(Ordering::Relaxed), 1, "one orphan cancel batch");
++        assert_eq!(mock.stage_calls, 0, "cancel-only must not stage rows");
++        assert!(mock.grants.is_empty() && mock.emits.is_empty());
++        let mut sent: Vec<_> = d232_cancel_tuples(&mock);
++        sent.sort_unstable();
++        assert_eq!(sent, vec![(1, 91, 90), (1, 93, 92)]);
++        worker.expire_parked();
++        assert!(worker.orphan_cancels.is_empty(), "no repeated orphan cancel");
++        assert!(worker.parked.contains_key(&fresh_key));
++        assert_eq!(*running.lock().unwrap(), 1);
++        drop(worker);
++        assert!(fresh_weak.upgrade().is_none(), "dropping fresh releases lease");
++        assert_eq!(*running.lock().unwrap(), 0);
++        assert_eq!(budget.lock().unwrap().kv_used(), 0);
++        println!(
++            "D232 expiry: ttl=60s expired=[91,93] kept=[92] orphan_slots=2 step=1 stage_calls=0"
++        );
++    }
++
++    #[test]
++    fn d232_release_guards_yoco_empty_cohort_and_no_deadline_extension() {
++        let queue = JobQueue::new();
++        let broken = Arc::new(AtomicBool::new(false));
++        let mut mock = D232Mock::default();
++        mock.queue = Some(queue.clone());
++        let mut worker = d232_worker(&mut mock, queue, broken, Duration::from_secs(60));
++        let mut cursor = 1u32;
++        let mut pending = Vec::new();
++        let mut empty: Vec<ActiveSeq> = Vec::new();
++        assert!(!EngineWorker::cohort_finish_reserved(&empty));
++        assert!(!EngineWorker::release_finished_cohort(&mut empty));
++        assert!(EngineWorker::choose_prefill_reserved(&empty, 1, false, false).is_none());
++        assert!(EngineWorker::choose_prefill_reserved(&empty, 1, false, true).is_none());
++        worker.run_prefill_batch(&mut empty, &mut pending, &mut cursor);
++        assert_eq!(mock.clock.load(Ordering::Relaxed), 0);
++        assert_eq!(mock.stage_calls, 0);
++        assert!(mock.grants.is_empty() && mock.cancels.is_empty() && mock.emits.is_empty());
++
++        let held = || {
++            let mut seq = adaptive_seq(1, COLD_PREFILL);
++            seq.prefill_offset = seq.total;
++            seq
++        };
++        let open = || adaptive_seq(2, COLD_PREFILL);
++
++        // Held + remaining rows keeps the guard closed and never moves progress_at.
++        let mut active = vec![held(), open()];
++        let held_progress = active[0].progress_at;
++        let open_progress = active[1].progress_at;
++        assert!(EngineWorker::cohort_finish_reserved(&active));
++        assert!(!EngineWorker::release_finished_cohort(&mut active));
++        assert!(!active[0].prefill_done);
++        assert_eq!(active[0].progress_at, held_progress);
++        assert_eq!(active[1].progress_at, open_progress);
++        assert_eq!(active[1].prefill_offset, 0);
++
++        // Short / non-cold arrival releases the held row without extending its deadline.
++        for row in [SHORT_PREFILL, SHORT_PREFILL + 16] {
++            let mut active = vec![held(), open()];
++            active[1].total = row;
++            let progress = active[0].progress_at;
++            let open_at = active[1].progress_at;
++            assert!(!EngineWorker::cohort_finish_reserved(&active));
++            assert!(EngineWorker::release_finished_cohort(&mut active));
++            assert!(active[0].prefill_done);
++            assert!(!active[1].prefill_done);
++            assert_eq!(active[0].progress_at, progress);
++            assert_eq!(active[1].progress_at, open_at);
++        }
++
++        // A YOCO arrival disables the reserve and releases the held row; no progress change.
++        let mut active = vec![held(), open()];
++        active[1].prefill_yoco = true;
++        let progress = active[0].progress_at;
++        let yoco_at = active[1].progress_at;
++        assert!(!EngineWorker::cohort_finish_reserved(&active));
++        assert!(EngineWorker::release_finished_cohort(&mut active));
++        assert!(active[0].prefill_done);
++        assert!(!active[1].prefill_done);
++        assert_eq!(active[0].progress_at, progress);
++        assert_eq!(active[1].progress_at, yoco_at);
++
++        // A decoder disables the reserve even with another row left.
++        let mut active = vec![held(), open(), open()];
++        active[1].prefill_done = true;
++        let progress = active[0].progress_at;
++        let open_at = active[2].progress_at;
++        assert!(!EngineWorker::cohort_finish_reserved(&active));
++        assert!(EngineWorker::release_finished_cohort(&mut active));
++        assert!(active[0].prefill_done);
++        assert!(!active[2].prefill_done);
++        assert_eq!(active[0].progress_at, progress);
++        assert_eq!(active[2].progress_at, open_at);
++
++        // All rows held: release exactly once.
++        let mut active = vec![held(), held()];
++        assert!(EngineWorker::cohort_finish_reserved(&active));
++        assert!(EngineWorker::release_finished_cohort(&mut active));
++        assert!(active[0].prefill_done && active[1].prefill_done);
++        assert!(!EngineWorker::release_finished_cohort(&mut active));
++
++        // Terminal/cancelled row does not leave rows_left true.
++        let mut terminal = open();
++        terminal.terminal = Some(Err(BackendError::Cancelled));
++        let mut active = vec![held(), terminal];
++        assert!(!EngineWorker::cohort_finish_reserved(&active));
++        assert!(EngineWorker::release_finished_cohort(&mut active));
++        assert!(active[0].prefill_done);
++        assert!(!active[1].prefill_done);
++        assert!(active[1].terminal.is_some());
++
++        // Reserved picker skips a finishing chunk while another row can advance.
++        let mut near_finish = open();
++        near_finish.prefill_offset = near_finish.total - 4096;
++        let mut active = vec![near_finish, open()];
++        assert!(EngineWorker::cohort_finish_reserved(&active));
++        assert_eq!(
++            EngineWorker::choose_prefill_reserved(&active, 1, false, true),
++            Some(1)
++        );
++        assert!(!EngineWorker::release_finished_cohort(&mut active));
++
++        assert_eq!(mock.clock.load(Ordering::Relaxed), 0);
++        assert_eq!(mock.stage_calls, 0);
++        assert!(mock.grants.is_empty() && mock.decodes.is_empty());
++        assert!(mock.cancels.is_empty() && mock.emits.is_empty());
++        println!(
++            "D232 release: empty=false wait=hold short=release yoco=release decoder=release held_only=once terminal=release progress_unchanged"
++        );
++    }
+ }

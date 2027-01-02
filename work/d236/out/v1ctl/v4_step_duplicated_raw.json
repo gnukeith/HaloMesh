@@ -1,0 +1,417 @@
+{
+ "frames": 930,
+ "events": {
+  "step": 41,
+  "periodic": 2,
+  "aggregate_detail": 883,
+  "aggregate_end": 3,
+  "drain": 1
+ },
+ "runs": [
+  {
+   "run": "6d66303030303032",
+   "frames": 930,
+   "steps": 41,
+   "complete": false,
+   "terminal": true,
+   "unknown_records": 0,
+   "steps_without_telemetry_record": false,
+   "engine_step_counter_last_record": 320,
+   "engine_step_counter_terminal": 320,
+   "callback_time_unaccounted": false,
+   "detail_frames": 883,
+   "failed_steps": 0,
+   "failed_streams": 0,
+   "cancelled": 0,
+   "unverified_failed": 0,
+   "unverified_cancelled": 0,
+   "unverified_partial": 0,
+   "delivery": {
+    "accepted": 800,
+    "refused": 0,
+    "suppressed": 0,
+    "unattempted": 0,
+    "streams": 200,
+    "incomplete_streams": 0,
+    "ok": true
+   }
+  }
+ ],
+ "findings": [
+  {
+   "severity": "LOSS",
+   "code": "bytes_missing",
+   "message": "line 2: 127 bytes written before this frame are absent from the capture"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 8: ledger says 6 frames were written before this one but 7 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 8: ledger bytes_written 18557 < captured bytes 20765"
+  },
+  {
+   "severity": "ERROR",
+   "code": "step_order",
+   "message": "line 8: step 7 does not follow 7"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 9: ledger says 7 frames were written before this one but 8 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 9: ledger bytes_written 21654 < captured bytes 23735"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 10: ledger says 8 frames were written before this one but 9 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 10: ledger bytes_written 24751 < captured bytes 26705"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 11: ledger says 9 frames were written before this one but 10 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 11: ledger bytes_written 27848 < captured bytes 29675"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 12: ledger says 10 frames were written before this one but 11 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 12: ledger bytes_written 30946 < captured bytes 32646"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 13: ledger says 11 frames were written before this one but 12 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 13: ledger bytes_written 34046 < captured bytes 35619"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 14: ledger says 12 frames were written before this one but 13 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 14: ledger bytes_written 37146 < captured bytes 38592"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 15: ledger says 13 frames were written before this one but 14 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 15: ledger bytes_written 40247 < captured bytes 41566"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 16: ledger says 14 frames were written before this one but 15 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 16: ledger bytes_written 43348 < captured bytes 44540"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 17: ledger says 15 frames were written before this one but 16 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 17: ledger bytes_written 46449 < captured bytes 47514"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 18: ledger says 16 frames were written before this one but 17 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 18: ledger bytes_written 49550 < captured bytes 50488"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 180: ledger says 178 frames were written before this one but 179 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 180: ledger bytes_written 147358 < captured bytes 148062"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 181: ledger says 179 frames were written before this one but 180 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 181: ledger bytes_written 148146 < captured bytes 148845"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 182: ledger says 180 frames were written before this one but 181 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 182: ledger bytes_written 151328 < captured bytes 151900"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 183: ledger says 181 frames were written before this one but 182 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 183: ledger bytes_written 154510 < captured bytes 154955"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 184: ledger says 182 frames were written before this one but 183 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 184: ledger bytes_written 157692 < captured bytes 158010"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 185: ledger says 183 frames were written before this one but 184 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 185: ledger bytes_written 160874 < captured bytes 161065"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 186: ledger says 184 frames were written before this one but 185 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "byte_mismatch",
+   "message": "line 186: ledger bytes_written 164061 < captured bytes 164125"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 187: ledger says 185 frames were written before this one but 186 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 188: ledger says 186 frames were written before this one but 187 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 189: ledger says 187 frames were written before this one but 188 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 190: ledger says 188 frames were written before this one but 189 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 191: ledger says 189 frames were written before this one but 190 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 192: ledger says 190 frames were written before this one but 191 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 193: ledger says 191 frames were written before this one but 192 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 194: ledger says 192 frames were written before this one but 193 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 195: ledger says 193 frames were written before this one but 194 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 196: ledger says 194 frames were written before this one but 195 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 197: ledger says 195 frames were written before this one but 196 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 519: ledger says 517 frames were written before this one but 518 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 520: ledger says 518 frames were written before this one but 519 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 521: ledger says 519 frames were written before this one but 520 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 522: ledger says 520 frames were written before this one but 521 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 523: ledger says 521 frames were written before this one but 522 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 524: ledger says 522 frames were written before this one but 523 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 525: ledger says 523 frames were written before this one but 524 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 526: ledger says 524 frames were written before this one but 525 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 527: ledger says 525 frames were written before this one but 526 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 528: ledger says 526 frames were written before this one but 527 were captured"
+  },
+  {
+   "severity": "ERROR",
+   "code": "frame_duplication",
+   "message": "line 930: ledger says 928 frames were written before this one but 929 were captured"
+  },
+  {
+   "severity": "GAP",
+   "code": "completeness_unproven",
+   "message": "6d66303030303032: history is not proven complete; run-level total and identity cross-checks are skipped"
+  },
+  {
+   "severity": "GAP",
+   "code": "no_out_of_band_evidence",
+   "message": "no --final-snapshot supplied: tail truncation and the last frame's own write outcome cannot be checked"
+  }
+ ],
+ "accounting": {
+  "6d66303030303032": {
+   "step_frames": 41,
+   "scope": "all_recorded_steps",
+   "accounting_complete": true,
+   "committed_tokens": 820,
+   "committed_tokens_run_total": 820,
+   "emitted_tokens_delivery_accepted": 820,
+   "refused_tokens": 0,
+   "suppressed_tokens": 0,
+   "unattempted_tokens": 0,
+   "unattributed_commits_recorded": 0,
+   "unattributed_commits_unknown": 0,
+   "unknown_records": 0,
+   "unknown_record_outcomes": {
+    "failed": 0,
+    "cancelled": 0
+   },
+   "unknown_fields": [],
+   "steps_without_telemetry_record": false,
+   "engine_step_counter_last_record": 320,
+   "engine_step_counter_terminal": 320,
+   "callback_ms": 0.0,
+   "callback_ms_source": "terminal_frame"
+  }
+ },
+ "validation_errors": 59,
+ "loss_findings": 1,
+ "unknown_findings": 0,
+ "gaps": 2,
+ "verdict": "errors",
+ "capture_validity": "invalid",
+ "task_success": null,
+ "eligibility": {
+  "performance_eligible": false,
+  "block_reasons": [
+   {
+    "code": "capture_invalid",
+    "message": "the history has structural errors and must not be used"
+   },
+   {
+    "code": "capture_incomplete",
+    "message": "frames or aggregates are missing or disclosed as dropped"
+   },
+   {
+    "code": "no_out_of_band_evidence",
+    "message": "no final snapshot: tail truncation and the last frame's own write outcome cannot be proven from the frames"
+   }
+  ],
+  "required_independent_record": [
+   "a per-record commit ledger for failed and cancelled records, or a matching independent client/engine record keyed by (run, step, slot, alloc_gen): the v1 frame keeps those counts null by design and no frame can supply them",
+   "a producer census category for a step that emits no telemetry record: v1 has none, so such a step's commits, callbacks and delivery are outside the schema",
+   "the producer's own final DiagnosticSnapshot (--final-snapshot): it closes tail truncation and the last frame's own write outcome"
+  ]
+ },
+ "cannot_be_proven_from_frames": [
+  "tail truncation: nothing in the frames discloses a frame lost after the last captured one; only out-of-band evidence (--final-snapshot) closes it",
+  "the last frame's own write outcome is absent from every frame, because each ledger snapshot is taken before that frame is written",
+  "frames carry no integrity tag: a mutated frame is detectable only through the byte/record ledger, never through its content",
+  "delivery.accepted means 'client callback returned 0', not 'client received the token'; client receipt is out of band",
+  "committed counts come from producer counters only; no independent target logit, activation, RNG or per-token client tape exists in this packet",
+  "an emission the producer never attempted cannot be distinguished from one that was attempted and lost, except through the attempted/written counters",
+  "a step that emitted no record and made no callback leaves no trace in v1: an unrecorded step is detectable only when the engine step counter advances past the last step record, or when callback time exists that no step record accounts for",
+  "clean telemetry is not task success: no frame carries task completion, client receipt or output content, and truncated output or reasoning-only caps cannot establish it"
+ ]
+}

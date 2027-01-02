@@ -1,0 +1,115 @@
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -200,6 +200,9 @@
+     bool update(unsigned next, unsigned seq, unsigned pos, unsigned rows);
+ };
+ constexpr uint32_t kAttnLongRowBatch = 64;
++// Unselected 64-row chunks keep one rolling window bank: 127 retained rows +
++// up to 64 new rows, then private picks. Window slots are absolute pos % 191.
++constexpr uint32_t kRollKvRows = kWindow + kAttnLongRowBatch - 1;
+ inline uint32_t long_attention_rows(uint32_t pos, uint32_t remaining, uint32_t cr) {
+     // Preserve the original per-row width while the window or top-k is growing.
+     // MLA changes the reduction tile below 16 rows and the prefill kernel above 16.
+@@ -231,6 +234,9 @@
+                 groups < kIndexTopK ? groups : kIndexTopK};
+     }
+ };
++inline uint32_t roll_kv_slots(const LongKvBatch &batch) {
++    return kRollKvRows + batch.rows * batch.max_picks;
++}
+ constexpr uint32_t kApplyWoAChunkRows = 2048;
+ constexpr uint32_t kSeqPageTableTmpRows = 64;
+ constexpr uint32_t kEngramChunkRows = 256;
+@@ -2590,7 +2596,8 @@
+ void attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
+                               const uint8_t *pages, const uint32_t *table, uint32_t page_count,
+                               uint32_t source, const int32_t *topk_pos, uint16_t *kv_out,
+-                              int32_t *idx_out, bool reuse = false);
++                              int32_t *idx_out, bool reuse = false, bool roll = false,
++                              bool roll_first = false);
+ void moe_route(const float *logits, const float *bias, const float *bias_vl,
+                const uint8_t *image_mask, uint32_t rows, uint32_t experts, uint32_t topk,
+                uint32_t *ids, float *weights, bool round_bf16 = false);
+--- a/runtime/src/runtime_ops.hip
++++ b/runtime/src/runtime_ops.hip
+@@ -1488,22 +1488,31 @@
+ __global__ void k_attn_kv_build_batch(const uint8_t *win, LongKvBatch batch,
+                                       const uint8_t *pages, const uint32_t *table,
+                                       uint32_t page_count, uint32_t source,
+-                                      const int32_t *topk, uint16_t *kv, int32_t *idx, bool reuse, unsigned *err) {
++                                      const int32_t *topk, uint16_t *kv, int32_t *idx, bool reuse,
++                                      bool roll, bool roll_first, unsigned *err) {
+     uint32_t bi = blockIdx.y, t = blockIdx.x + (reuse ? batch.max_picks : 0);
+     auto row = batch.row(bi);
+     int32_t *indices = idx + bi * batch.stride;
+     if (t >= batch.max_picks) {
+-        uint32_t slot = (t - batch.max_picks) * batch.rows + bi;
+-        if (slot >= batch.span) return;
+-        unpack_window_row(win + slot * kWindowBytes, kv + slot * kHeadDim, threadIdx.x,err);
+-        if (t == batch.max_picks) {
++        uint32_t block = t - batch.max_picks, slot = block * batch.rows + bi;
++        uint32_t count = roll && !roll_first ? batch.rows : batch.span;
++        if (slot >= count) return;
++        uint32_t off = roll ? batch.span - count + slot : slot;
++        uint32_t dst = roll ? (batch.window_start + off) % kRollKvRows : off;
++        unpack_window_row(win + off * kWindowBytes, kv + dst * kHeadDim, threadIdx.x,err);
++        if (!block) {
+             uint32_t col = threadIdx.x;
+-            if (col < row.windows) indices[col] = int32_t(row.window + col);
+-            else if (col + batch.max_picks < batch.stride) indices[col + batch.max_picks] = -1;
++            if (col < row.windows) {
++                int32_t base = roll ? int32_t((batch.window_start + row.window) % kRollKvRows)
++                                    : int32_t(row.window);
++                int32_t v = base + int32_t(col);
++                if (roll && v >= int32_t(kRollKvRows)) v -= int32_t(kRollKvRows);
++                indices[col] = v;
++            } else if (col + batch.max_picks < batch.stride) indices[col + batch.max_picks] = -1;
+         }
+         return;
+     }
+-    uint32_t slot = row.selected + t;
++    uint32_t slot = (roll ? uint32_t(kRollKvRows) : batch.span) + bi * batch.max_picks + t;
+     uint16_t *d = kv + slot * kHeadDim;
+     int32_t *out_idx = indices + row.windows + t;
+     if (t >= row.picks) {
+@@ -5459,10 +5468,11 @@
+ void attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
+                               const uint8_t *pages, const uint32_t *table, uint32_t page_count,
+                               uint32_t source, const int32_t *topk_pos, uint16_t *kv_out,
+-                              int32_t *idx_out, bool reuse) {
+-    uint32_t windows = (batch.span + batch.rows - 1) / batch.rows;
++                              int32_t *idx_out, bool reuse, bool roll, bool roll_first) {
++    uint32_t windows = roll && !roll_first ? 1u : (batch.span + batch.rows - 1) / batch.rows;
+     k_attn_kv_build_batch<<<dim3((reuse ? 0 : batch.max_picks) + windows, batch.rows), 256, 0, g_stream>>>(
+-        window_packed, batch, pages, table, page_count, source, topk_pos, kv_out, idx_out, reuse,g_err);
++        window_packed, batch, pages, table, page_count, source, topk_pos, kv_out, idx_out, reuse,
++        roll, roll_first, g_err);
+ }
+ hm_engine_status_t attention_kv_build_split(const uint8_t *window_packed, uint32_t win_span,
+                                             const uint8_t *pages, const uint32_t *table,
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -1434,12 +1434,13 @@
+                 if (selected && batch.slots() > kSoloKvWidth-used) return HM_ENGINE_E_CAPACITY;
+                 auto *kv_batch = selected ? bank+size_t(used)*kHeadDim : e.tmp_bf16;
+                 auto *indices = selected ? map+off*(kWindow+kIndexTopK) : e.attn_idx_batch;
++                const bool roll = !selected;
+                 ops::attention_kv_build_batch(
+                     e.window_tmp + size_t(batch.window_start - w_start) * kWindowBytes, batch,
+                     e.kv_pages, e.page_table_dev + size_t(slot) * kPageTableStride,
+                     e.kv_page_slot_count, src_kind,
+                     reinterpret_cast<const int32_t *>(e.topk_pos + size_t(base + r0 + off) * kIndexTopK),
+-                    kv_batch, indices,selected && reuse);
++                    kv_batch, indices,selected && reuse, roll, off == 0);
+                 used += batch.slots();
+                 hm_attention pa{};
+                 pa.q = reinterpret_cast<const hm_bf16 *>(
+@@ -1453,7 +1454,7 @@
+                 pa.m = batch.rows;
+                 pa.heads = local_heads;
+                 pa.width = batch.stride;
+-                pa.n = batch.slots();
++                pa.n = roll ? roll_kv_slots(batch) : batch.slots();
+                 pa.layer = layer;
+                 pa.tree_start = 0;
+                 if (hm_sparse_mla(ctx, pa) != HM_OK) return HM_ENGINE_E_HIP;

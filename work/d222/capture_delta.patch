@@ -1,0 +1,523 @@
+diff -ruN a/runtime/src/collectives.cpp b/runtime/src/collectives.cpp
+--- a/runtime/src/collectives.cpp	2026-12-30 11:31:25.907400476 +0000
++++ b/runtime/src/collectives.cpp	2026-12-30 14:03:31.897935693 +0000
+@@ -871,7 +871,8 @@
+ // index. The incoming link identifies the shard, so a 16-way draft depth
+ // fits in one 96-byte exchange even when peer links are in reverse order.
+ hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint32_t *tokens,
+-                                     uint32_t count, uint32_t *chosen) {
++                                     uint32_t count, uint32_t *chosen,
++                                     dec_cap::PickTrace *trace) {
+     if (!count) return HM_ENGINE_OK;
+     if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
+     const unsigned me = e.cfg.rank;
+@@ -901,6 +902,15 @@
+         for (uint32_t i = 0; i < n; ++i) {
+             float best = scores[off + i];
+             uint32_t winner = tokens[off + i];
++            unsigned best_rank = me;
++            dec_cap::PickTrace *tr = trace ? &trace[off + i] : nullptr;
++            if (tr) {
++                *tr = dec_cap::PickTrace{};
++                for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) tr->tok[r] = UINT32_MAX;
++                tr->tok[me] = winner;
++                std::memcpy(&tr->score_bits[me], &best, sizeof(float));
++                tr->ranks_present = uint8_t(1u << me);
++            }
+             for (unsigned rank = 0; rank < HM_RDMA_WORLD_SIZE; ++rank) {
+                 if (rank == me) continue;
+                 auto *src = ex.peer[links[rank]]+i*kPickBytes;
+@@ -910,11 +920,21 @@
+                 if (local >= unsigned(sizes[rank]) || !std::isfinite(score))
+                     return HM_ENGINE_E_PROTOCOL;
+                 unsigned token = offsets[rank]+local;
++                if (tr) {
++                    tr->tok[rank] = token;
++                    std::memcpy(&tr->score_bits[rank], &score, sizeof(float));
++                    tr->ranks_present |= uint8_t(1u << rank);
++                }
+                 if (score > best || (score == best && token < winner)) {
+                     best = score;
+                     winner = token;
++                    best_rank = rank;
+                 }
+             }
++            if (tr) {
++                tr->winner = winner;
++                tr->winner_rank = uint8_t(best_rank);
++            }
+             chosen[off + i] = winner;
+         }
+         off += n;
+diff -ruN a/runtime/src/decision_capture.hpp b/runtime/src/decision_capture.hpp
+--- a/runtime/src/decision_capture.hpp	1970-01-01 00:00:00.000000000 +0000
++++ b/runtime/src/decision_capture.hpp	2026-12-30 14:05:46.364006136 +0000
+@@ -0,0 +1,173 @@
++#ifndef HM_DECISION_CAPTURE_HPP
++#define HM_DECISION_CAPTURE_HPP
++
++// Development-only per-ordinal decision capture (D222 delta).
++// Reuses the existing HALOMESH_SPEC_TELEMETRY fd; off unless telemetry enabled.
++// No raw prompt/text: 128-bit history chain + page-map fold + prefix digest.
++// Fields mirror runtime_internal.hpp StepPlan/RowPlan/SlotMeta/SampleParams,
++// collectives.cpp inline_pick_batch (6 B/pick exchange) and H ffi.rs caller.
++
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++
++namespace hmrt::dec_cap {
++
++inline constexpr uint32_t kRanks = 3u;
++inline constexpr uint32_t kCuts = 7u; // kPrefixTargets - 1
++inline constexpr uint32_t kMaxDecisions = 576u; // kSpecBatchRows
++inline constexpr uint32_t kPickBytes = 6u; // float score + uint16 local over wire
++inline constexpr uint32_t kTierABytes = 0u; // extra wire bytes, see record
++
++inline uint64_t mix64(uint64_t x) {
++    x += 0x9e3779b97f4a7c15ULL;
++    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
++    return x ^ (x >> 31);
++}
++
++inline void chain_step(uint64_t &lo, uint64_t &hi, uint32_t token, uint32_t pos) {
++    lo = mix64(lo ^ (uint64_t(token) | (uint64_t(pos) << 32)) ^ 0x243f6a8885a308d3ULL);
++    hi = mix64(hi ^ (uint64_t(token) * 0x9e3779b97f4a7c15ULL) ^ uint64_t(pos) ^ lo);
++}
++
++inline void fold_pages(uint64_t &lo, uint64_t &hi, const uint32_t *pages, uint32_t count) {
++    for (uint32_t i = 0; i < count; ++i) {
++        lo = mix64(lo ^ (uint64_t(i) << 32) ^ pages[i]);
++        hi = mix64(hi ^ (uint64_t(pages[i]) + 0x9e3779b97f4a7c15ULL) ^ lo);
++    }
++}
++
++inline uint32_t fbits(float f) {
++    uint32_t u;
++    std::memcpy(&u, &f, sizeof(u));
++    return u;
++}
++
++// Exact exchange-inline merge rule from collectives.cpp inline_pick_batch.
++struct PickTrace {
++    uint32_t tok[kRanks]{};
++    uint32_t score_bits[kRanks]{};
++    uint32_t shard_chk[kRanks]{}; // Tier B: xor of exact FP32 shard bits (0 = absent)
++    uint32_t winner = 0;
++    uint8_t winner_rank = 0;
++    uint8_t ranks_present = 0;
++    uint16_t pad = 0;
++};
++
++inline uint32_t rank_offset(uint32_t rank, uint32_t vocab) {
++    const uint32_t a = (vocab / 32 + 2) / 3 * 32; // split32_extents shape
++    const uint32_t b = ((vocab - a) / 32 + 1) / 2 * 32;
++    return rank == 0 ? 0 : rank == 1 ? a : a + b;
++}
++
++inline void merge_pick(PickTrace &t, uint32_t me) {
++    t.ranks_present = 0;
++    float best = 0.f;
++    bool have = false;
++    uint32_t winner = 0;
++    uint8_t winner_rank = 0;
++    for (uint32_t r = 0; r < kRanks; ++r) {
++        if (t.tok[r] == UINT32_MAX) continue; // absent rank marker
++        t.ranks_present |= uint8_t(1u << r);
++        float s;
++        std::memcpy(&s, &t.score_bits[r], sizeof(s));
++        if (!have || s > best || (s == best && t.tok[r] < winner)) {
++            best = s;
++            winner = t.tok[r];
++            winner_rank = uint8_t(r);
++            have = true;
++        }
++    }
++    t.winner = winner;
++    t.winner_rank = winner_rank;
++    (void)me;
++}
++
++struct DecisionRecord {
++    // order / identity
++    uint64_t run = 0;
++    uint64_t step_id = 0;
++    uint32_t step_seq = 0;
++    uint32_t rank = 0;
++    uint32_t seq_id = 0;
++    uint32_t slot = UINT32_MAX;       // public plan slot
++    uint32_t engine_slot = UINT32_MAX; // KV pool slot (SeqState::slot)
++    uint64_t alloc_gen = 0;
++    uint32_t emitted = 0;             // s->emitted before emit = event.index
++    uint8_t emitted_in_run = 0;
++    uint8_t tier = 1;
++    uint16_t pad0 = 0;
++    // input history / row state (SeqState + RowPlan + device mask)
++    uint32_t prior_len = 0;
++    uint64_t prior_lo = 0, prior_hi = 0;
++    uint32_t abs_pos = 0, in_token = 0, kind = 0, row_flags = 0, mask = 0;
++    uint32_t row_index = 0, rows = 0, slot_index = 0, nslots = 0;
++    uint32_t token_offset = 0, token_count = 0, plan_flags = 0, spec_cell = 0;
++    // cache pages + prefix attachment
++    uint32_t pages_used = 0, page_last = 0;
++    uint64_t pages_lo = 0, pages_hi = 0;
++    uint64_t prefix_scope = 0;
++    uint32_t prefix_target = 0, prefix_id = UINT32_MAX, prefix_start = 0, prefix_end = 0;
++    uint32_t prefix_cuts[kCuts]{};
++    uint64_t prefix_digest_lo = 0, prefix_digest_hi = 0;
++    // sampler + EOS + draft source
++    uint32_t temp_bits = 0, top_p_bits = 0, top_k = 0, max_tokens = 0, eos_id = 0;
++    uint32_t sp_flags = 0, draft_source = 0, external_source = 0;
++    uint64_t seed = 0;
++    // target vector + decision
++    PickTrace pick{};
++    uint32_t out_token = 0;
++    uint32_t event_flags = 0;
++    uint32_t eos_hit = 0;
++    uint32_t pad1 = 0;
++};
++
++static_assert(sizeof(DecisionRecord) <= 384u);
++
++// Compact single-line JSON: ~1 field group per line is avoided; keys are 1-4 chars.
++inline size_t render_json(char *out, size_t cap, const DecisionRecord &d) {
++    if (!cap) return 0;
++    size_t n = 0;
++    auto put = [&](const char *fmt, auto... args) {
++        if (n >= cap) return;
++        int r = std::snprintf(out + n, cap - n, fmt, args...);
++        if (r > 0) n = std::min(cap, n + size_t(r));
++    };
++    put("{\"o\":%u,\"r\":%u,\"s\":%u,\"g\":%llu,\"sl\":%u,\"es\":%u,"
++        "\"seq\":%u,\"st\":%llu,\"ss\":%u,",
++        d.emitted, d.rank, d.slot, (unsigned long long)d.alloc_gen, d.slot_index,
++        d.engine_slot, d.seq_id, (unsigned long long)d.step_id, d.step_seq);
++    put("\"in\":{\"pl\":%u,\"ph\":[\"%016llx\",\"%016llx\"],\"pos\":%u,\"tok\":%u,"
++        "\"k\":%u,\"fl\":%u,\"msk\":%u,\"row\":%u,\"rows\":%u,\"off\":%u,\"cnt\":%u,",
++        d.prior_len, (unsigned long long)d.prior_lo, (unsigned long long)d.prior_hi,
++        d.abs_pos, d.in_token, d.kind, d.row_flags, d.mask, d.row_index, d.rows,
++        d.token_offset, d.token_count);
++    put("\"pf\":%u,\"cell\":%u,\"ns\":%u,"
++        "\"pg\":[%u,%u,\"%016llx\",\"%016llx\"],"
++        "\"pr\":[\"%016llx\",%u,%u,%u,%u,[",
++        d.plan_flags, d.spec_cell, d.nslots, d.pages_used, d.page_last,
++        (unsigned long long)d.pages_lo, (unsigned long long)d.pages_hi,
++        (unsigned long long)d.prefix_scope, d.prefix_target, d.prefix_id, d.prefix_start,
++        d.prefix_end);
++    for (uint32_t i = 0; i < kCuts; ++i) put("%s%u", i ? "," : "", d.prefix_cuts[i]);
++    put("]],\"pd\":[\"%016llx\",\"%016llx\"]},",
++        (unsigned long long)d.prefix_digest_lo, (unsigned long long)d.prefix_digest_hi);
++    put("\"sp\":[%u,%u,%u,%u,%u,%u,%u,\"%016llx\"],\"ds\":[%u,%u],",
++        d.temp_bits, d.top_p_bits, d.top_k, d.max_tokens, d.eos_id, d.sp_flags,
++        d.external_source, (unsigned long long)d.seed, d.draft_source, d.eos_hit);
++    put("\"pk\":[");
++    for (uint32_t r = 0; r < kRanks; ++r)
++        put("%s[%u,%u,%u]", r ? "," : "", d.pick.tok[r], d.pick.score_bits[r],
++            d.pick.shard_chk[r]);
++    put("],\"win\":[%u,%u,%u],\"prs\":%u,\"out\":%u,\"ev\":%u,\"t\":%u}",
++        d.pick.winner, d.pick.winner_rank, d.pick.ranks_present, d.pick.ranks_present,
++        d.out_token, d.event_flags, d.tier);
++    return n;
++}
++
++} // namespace hmrt::dec_cap
++
++#endif
+diff -ruN a/runtime/src/forward.cpp b/runtime/src/forward.cpp
+--- a/runtime/src/forward.cpp	2026-12-30 14:05:24.250476145 +0000
++++ b/runtime/src/forward.cpp	2026-12-30 14:03:31.898875401 +0000
+@@ -537,7 +537,9 @@
+         const uint32_t n = std::min(kInlinePicks, limit - off);
+         float scores[kInlinePicks];
+         std::memcpy(scores, e.arg_host_buf + rows + off, n * sizeof(float));
+-        auto st = inline_pick_batch(e, scores, e.arg_host_buf + off, n, out.data() + off);
++        dec_cap::PickTrace *tr = e.spec_telemetry.enabled() && off + n <= e.dec_picks.size()
++                                     ? e.dec_picks.data() + off : nullptr;
++        auto st = inline_pick_batch(e, scores, e.arg_host_buf + off, n, out.data() + off, tr);
+         if (st != HM_ENGINE_OK) return st;
+         // A mismatch emits the target token. Never exchange the next batch after rejection.
+         for (uint32_t r = off; r < off + n; ++r) {
+@@ -2425,8 +2427,14 @@
+             const unsigned n = std::min(kInlinePicks,head.size-i);
+             float scores[kInlinePicks];
+             std::memcpy(scores,e.arg_host_buf+head.size+i,n*sizeof(float));
+-            st = inline_pick_batch(e,scores,e.arg_host_buf+i,n,picks+i);
+-            if (st != HM_ENGINE_OK) return st;
++            dec_cap::PickTrace tr[kInlinePicks];
++            const bool cap = e.spec_telemetry.enabled();
++            st = inline_pick_batch(e,scores,e.arg_host_buf+i,n,picks+i,cap?tr:nullptr);
++            if (st != HM_ENGINE_OK) return st;
++            if (cap)
++                for (unsigned j = 0; j < n; ++j)
++                    if (head.source[i+j] < e.dec_picks.size())
++                        e.dec_picks[head.source[i+j]] = tr[j];
+         }
+         return HM_ENGINE_OK;
+     }
+@@ -2908,6 +2916,71 @@
+     if (eos) s.finished = true;
+ }
+ 
++static dec_cap::DecisionRecord build_decision(Engine &e, SeqState &s, const StepPlan &plan,
++                                              const SlotMeta &sm, unsigned plan_slot, uint32_t row,
++                                              uint32_t token, uint8_t in_run) {
++    dec_cap::DecisionRecord d{};
++    const RowPlan &rp = plan.rows[row];
++    const uint32_t prefill = sm.kind == 1 ? 1u : 0u;
++    d.run = e.spec_telemetry.run_id_public();
++    d.step_id = plan.step_id;
++    d.step_seq = e.spec_telemetry.step_seq_public();
++    d.rank = e.cfg.rank;
++    d.seq_id = s.seq_id;
++    d.slot = plan_slot;
++    d.engine_slot = s.slot >= 0 ? uint32_t(s.slot) : UINT32_MAX;
++    d.alloc_gen = s.alloc_gen;
++    d.emitted = s.emitted;
++    d.emitted_in_run = in_run;
++    d.prior_len = s.history.end;
++    d.prior_lo = s.history.chain_lo;
++    d.prior_hi = s.history.chain_hi;
++    d.abs_pos = rp.abs_pos;
++    d.in_token = rp.token_id;
++    d.kind = rp.kind;
++    d.row_flags = rp.flags;
++    d.mask = rp.kind == 0 ? 1u : 0u;
++    d.row_index = row;
++    d.rows = uint32_t(plan.rows.size());
++    d.slot_index = rp.slot_index;
++    d.nslots = uint32_t(plan.slots.size());
++    d.token_offset = sm.pos; // slot start pos (informational)
++    d.token_count = sm.token_count;
++    d.plan_flags = (plan.spec_verify ? 1u : 0u) | (plan.spec_replay ? 2u : 0u) |
++                   (spec_greedy(s.sp) ? 4u : 0u) | (plan.slots.size() > 1 ? 8u : 0u);
++    d.spec_cell = prefill | (sm.draft_source ? 16u : 0u);
++    const uint32_t page_last = rp.abs_pos / uint32_t(kWindow);
++    const uint32_t pages_used = std::min<uint32_t>(page_last + 1u, uint32_t(s.pages.size()));
++    d.pages_used = pages_used;
++    d.page_last = page_last;
++    dec_cap::fold_pages(d.pages_lo, d.pages_hi, s.pages.data(), pages_used);
++    d.prefix_scope = s.prefix.scope;
++    d.prefix_target = s.prefix.target;
++    d.prefix_id = s.prefix.id;
++    d.prefix_start = s.prefix_start;
++    d.prefix_end = s.prefix_end;
++    std::copy_n(s.cuts.begin(), dec_cap::kCuts, d.prefix_cuts);
++    std::memcpy(&d.prefix_digest_lo, s.prefix.digest.data(), 8);
++    std::memcpy(&d.prefix_digest_hi, s.prefix.digest.data() + 8, 8);
++    d.temp_bits = dec_cap::fbits(s.sp.temperature);
++    d.top_p_bits = dec_cap::fbits(s.sp.top_p);
++    d.top_k = s.sp.top_k;
++    d.max_tokens = s.sp.max_tokens;
++    d.eos_id = s.sp.eos_token_id;
++    d.sp_flags = s.sp.flags;
++    d.seed = s.sp.seed;
++    d.draft_source = sm.draft_source;
++    d.external_source = s.external_source;
++    if (row < e.dec_picks.size()) d.pick = e.dec_picks[row];
++    else dec_cap::merge_pick(d.pick, e.cfg.rank);
++    d.out_token = token;
++    d.event_flags = (s.emitted ? 0u : 1u) | ((s.sp.eos_token_id && token == s.sp.eos_token_id) ? 2u : 0u) |
++                    (prefill ? 8u : 0u);
++    d.eos_hit = (s.sp.eos_token_id && token == s.sp.eos_token_id) ? 1u : 0u;
++    d.tier = 1u;
++    return d;
++}
++
+ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb_t cb,
+                                    void *cb_ctx) {
+     ops::set_ctx(e.stream, e.device_error);
+@@ -2984,6 +3057,13 @@
+         }
+         s->pending_q_deterministic |= learned_one_hot;
+     }
++    if (e.spec_telemetry.enabled()) {
++        e.dec_picks.assign(size_t(rows), dec_cap::PickTrace{});
++        for (auto &pt : e.dec_picks) {
++            for (auto &t : pt.tok) t = UINT32_MAX;
++            pt.winner = UINT32_MAX;
++        }
++    }
+     std::array<int,kMaxRows> row_seqslot;
+     Run storage[HM_STEP_MAX_SLOTS];
+     unsigned run_count = 0;
+@@ -3326,6 +3406,12 @@
+     }
+     TokenSink sink{e,cb,cb_ctx};
+     cb_time.sink = &sink;
++    auto note_decision = [&](SeqState &s, unsigned slot_i, uint32_t row, uint32_t tok,
++                             uint8_t in_run) {
++        if (!spec_telem_on || row >= plan.rows.size() || slot_i >= plan.slots.size()) return;
++        e.spec_telemetry.note_decision(
++            build_decision(e, s, plan, plan.slots[slot_i], slot_i, row, tok, in_run));
++    };
+     StreamObservation observed{e, sink};
+     DraftRequest requests[kSpecSlots];
+     unsigned pending = 0, prefill_ready = 0;
+@@ -3664,6 +3750,9 @@
+                     const uint32_t una0 = sink.delivered_unattempted;
+                     uint32_t committed = 0;
+                     for (uint32_t tok_id : emitted_tokens) {
++                        const uint32_t row = prefill ? run.row0 + count - 1u
++                                                     : run.row0 + std::min(committed, count - 1u);
++                        note_decision(*s, run.slot_index, row, tok_id, uint8_t(committed));
+                         sink.emit(*s, run.slot_index, tok_id);
+                         ++committed;
+                         if (s->finished) break;
+@@ -3685,8 +3774,13 @@
+                     else
+                         observed.publish();  // no planned record: keep the facts anyway
+                 } else {
++                    uint32_t emitted_i = 0;
+                     for (uint32_t tok_id : emitted_tokens) {
++                        const uint32_t row = prefill ? run.row0 + count - 1u
++                                                     : run.row0 + std::min(emitted_i, count - 1u);
++                        note_decision(*s, run.slot_index, row, tok_id, uint8_t(emitted_i));
+                         sink.emit(*s,run.slot_index,tok_id);
++                        ++emitted_i;
+                         if (s->finished) break;
+                     }
+                     // A prefill stream has no planned decode record: its commits
+@@ -3766,6 +3860,7 @@
+         const uint32_t ref0 = track ? sink.delivered_refused : 0u;
+         const uint32_t sup0 = track ? sink.delivered_suppressed : 0u;
+         const uint32_t una0 = track ? sink.delivered_unattempted : 0u;
++        if (spec_telem_on) note_decision(*s, plan.rows[r].slot_index, r, token, 0u);
+         sink.emit(*s,plan.rows[r].slot_index,token);
+         if (track) {
+             spec_telem::TokenDelivery delivery;
+diff -ruN a/runtime/src/runtime_internal.hpp b/runtime/src/runtime_internal.hpp
+--- a/runtime/src/runtime_internal.hpp	2026-12-30 14:05:24.251446221 +0000
++++ b/runtime/src/runtime_internal.hpp	2026-12-30 14:03:31.897437270 +0000
+@@ -9,6 +9,7 @@
+ #include "step_profile.hpp"
+ #include "multirun_ffn_graph.hpp"
+ #include "spec_telemetry.hpp"
++#include "decision_capture.hpp"
+ #include "../../hip/packed.hpp"
+ 
+ #include <algorithm>
+@@ -474,11 +475,13 @@
+     uint32_t end = 0, begin = 0;
+     uint32_t at(uint32_t pos) const { return tokens[pos % capacity]; }
+     void append(uint32_t token, bool index = true);
++    uint64_t chain_lo = 0, chain_hi = 0; // D222 rolling prompt+commit identity
+     void scrub() {
+         scrub_host_vec(tokens, false);
+         scrub_host_vec(previous, false);
+         scrub_host_vec(latest, false);
+         end = begin = 0;
++        chain_lo = chain_hi = 0;
+         explicit_bzero(&key, sizeof(key));
+     }
+ private:
+@@ -1389,6 +1392,7 @@
+     float *host_job_routes = nullptr;     /* [kMaxRows*kTopK] */
+     uint32_t *arg_host_buf = nullptr;     /* [tokens][FP32 scores], or draft inputs */
+     std::vector<uint32_t> plan_words_buf, emitted_buf;
++    std::vector<dec_cap::PickTrace> dec_picks; // D222: per emitting row, telemetry only
+     std::vector<float> p_raw_buf;
+     std::vector<float> p_raw_batch_buf;
+     std::vector<float> gather_stage_buf;
+@@ -2023,7 +2027,8 @@
+ static_assert(kInlinePicks >= kDflySlots && (kVocab/32+2)/3*32 <= UINT16_MAX);
+ hm_engine_status_t agree_token(Engine &e, uint32_t token);
+ hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint32_t *tokens,
+-                                     uint32_t count, uint32_t *chosen);
++                                     uint32_t count, uint32_t *chosen,
++                                     dec_cap::PickTrace *trace = nullptr);
+ struct ShardedSoftmaxGlobal {
+     float max_v = 0.f;
+     double sum_v = 0.0;
+diff -ruN a/runtime/src/spec.cpp b/runtime/src/spec.cpp
+--- a/runtime/src/spec.cpp	2026-12-30 11:31:25.905946135 +0000
++++ b/runtime/src/spec.cpp	2026-12-30 14:03:31.895254059 +0000
+@@ -961,6 +961,7 @@
+     const uint32_t pos = end, slot = pos % capacity;
+     if (slot >= tokens.size()) grow(slot, index);
+     tokens[slot] = token;
++    dec_cap::chain_step(chain_lo, chain_hi, token, pos);
+     ++end;
+     if (previous.empty()) return;
+     // Roll the four-token polynomial modulo 2^64, dropping the oldest term.
+diff -ruN a/runtime/src/spec_telemetry.hpp b/runtime/src/spec_telemetry.hpp
+--- a/runtime/src/spec_telemetry.hpp	2026-12-30 14:05:24.252352265 +0000
++++ b/runtime/src/spec_telemetry.hpp	2026-12-30 14:03:38.745840212 +0000
+@@ -53,6 +53,8 @@
+ #include <time.h>
+ #include <unistd.h>
+ 
++#include "decision_capture.hpp"
++
+ namespace hmrt::spec_telem {
+ 
+ inline constexpr uint32_t kMaxK = 16u;
+@@ -1498,6 +1500,9 @@
+     DeliveryCensus slot_delivery[kMaxSlots]{};
+     DeliveryCensus gen_delivery[kMaxSlotGens]{};
+     uint64_t callback_ns = 0;
++    // D222 per-ordinal decisions (bounded by kSpecBatchRows rows per step).
++    std::array<dec_cap::DecisionRecord, dec_cap::kMaxDecisions> dec{};
++    uint32_t dec_n = 0;
+     // Run-wide observed census of interrupted streams and of prefill streams.
+     ObservedCensus interrupted{};
+     ObservedCensus prefill{};
+@@ -1684,6 +1689,7 @@
+ 
+     void begin_step_at(uint64_t start_ns) {
+         scratch = StepScratch{};
++        dec_n = 0;
+         scratch.active = true;
+         scratch.start_ns = start_ns;
+         scratch.step_seq = ++step_seq;
+@@ -1744,9 +1750,19 @@
+         if (slot < kMaxSlots) slot_prefill[slot].add_stream(c);
+     }
+ 
++    void note_decision(const dec_cap::DecisionRecord &r) {
++        if (!scratch.active) return;
++        if (dec_n >= dec_cap::kMaxDecisions) {
++            ++invariant_clamps;
++            return;
++        }
++        dec[dec_n++] = r;
++    }
++
+     bool run_v2() const { return interrupted.any() || prefill.any(); }
+ 
+     bool step_v2() const {
++        if (dec_n) return true;
+         if (scratch.interrupted.any() || scratch.prefill.any()) return true;
+         for (uint32_t i = 0; i < scratch.record_count; ++i)
+             if (scratch.rec[i].observed_known) return true;
+@@ -2327,6 +2343,16 @@
+         write_delivery(out, scratch.delivery, scratch.callback_ns);
+         if (scratch.interrupted.any()) write_observed(out, "interrupted", scratch.interrupted);
+         if (scratch.prefill.any()) write_observed(out, "prefill", scratch.prefill);
++        if (dec_n) {
++            out.puts(",\"decisions\":[");
++            char buf[640];
++            for (uint32_t i = 0; i < dec_n; ++i) {
++                if (i) out.put(',');
++                const size_t dlen = dec_cap::render_json(buf, sizeof(buf), dec[i]);
++                out.append(buf, dlen);
++            }
++            out.put(']');
++        }
+         out.puts("}\n");
+     }
+ 
+@@ -3190,6 +3216,11 @@
+     void note_prefill_stream(uint32_t slot, const StreamCensus &c) {
+         if (state_) state_->note_prefill_stream(slot, c);
+     }
++    void note_decision(const dec_cap::DecisionRecord &r) {
++        if (state_) state_->note_decision(r);
++    }
++    uint64_t run_id_public() const { return state_ ? state_->run_id : 0u; }
++    uint32_t step_seq_public() const { return state_ ? uint32_t(state_->step_seq) : 0u; }
+     const ObservedCensus &interrupted_census() const {
+         return state_ ? state_->interrupted : empty_observed();
+     }

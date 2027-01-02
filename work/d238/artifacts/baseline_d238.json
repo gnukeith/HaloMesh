@@ -1,0 +1,803 @@
+{
+  "cases": [
+    {
+      "expect": "accept",
+      "name": "valid_warm_pair",
+      "observed": {
+        "base_gates": {
+          "cache_identities": true,
+          "every_step_commits": true,
+          "evidence_complete": true,
+          "floor": true,
+          "has_steps": true,
+          "headroom": true,
+          "history_declared": true,
+          "history_identities": true,
+          "identity": true,
+          "prefill_counts": true,
+          "prefill_evidence": true,
+          "primary_history": true,
+          "required_fields": true,
+          "restoration": true,
+          "single_domain": true,
+          "single_epoch": true,
+          "token_accounting": true,
+          "within_declared_duration": true
+        },
+        "base_status": "ok",
+        "cand_gates": {
+          "cache_identities": true,
+          "every_step_commits": true,
+          "evidence_complete": true,
+          "floor": true,
+          "has_steps": true,
+          "headroom": true,
+          "history_declared": true,
+          "history_identities": true,
+          "identity": true,
+          "prefill_counts": true,
+          "prefill_evidence": true,
+          "primary_history": true,
+          "required_fields": true,
+          "restoration": true,
+          "single_domain": true,
+          "single_epoch": true,
+          "token_accounting": true,
+          "within_declared_duration": true
+        },
+        "cand_status": "ok",
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          }
+        },
+        "pair_gates": {
+          "cache_separation": true,
+          "history_counts": true,
+          "independent_histories": true,
+          "interruption": true,
+          "no_overlap": true,
+          "order_schedule": true
+        },
+        "pair_status": "ok",
+        "ratio": 1.0869565217391304
+      },
+      "passed": true
+    },
+    {
+      "expect": "accept",
+      "name": "valid_cold_pair",
+      "observed": {
+        "base_gates": {
+          "cache_identities": true,
+          "every_step_commits": true,
+          "evidence_complete": true,
+          "floor": true,
+          "has_steps": true,
+          "headroom": true,
+          "history_declared": true,
+          "history_identities": true,
+          "identity": true,
+          "prefill_counts": true,
+          "prefill_evidence": true,
+          "primary_history": true,
+          "required_fields": true,
+          "restoration": true,
+          "single_domain": true,
+          "single_epoch": true,
+          "token_accounting": true,
+          "within_declared_duration": true
+        },
+        "base_status": "ok",
+        "cand_gates": {
+          "cache_identities": true,
+          "every_step_commits": true,
+          "evidence_complete": true,
+          "floor": true,
+          "has_steps": true,
+          "headroom": true,
+          "history_declared": true,
+          "history_identities": true,
+          "identity": true,
+          "prefill_counts": true,
+          "prefill_evidence": true,
+          "primary_history": true,
+          "required_fields": true,
+          "restoration": true,
+          "single_domain": true,
+          "single_epoch": true,
+          "token_accounting": true,
+          "within_declared_duration": true
+        },
+        "cand_status": "ok",
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "cold",
+              "cold"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "cold",
+              "cold"
+            ]
+          }
+        },
+        "pair_gates": {
+          "cache_separation": true,
+          "history_counts": true,
+          "independent_histories": true,
+          "interruption": true,
+          "no_overlap": true,
+          "order_schedule": true
+        },
+        "pair_status": "ok",
+        "ratio": 1.0869565217391304
+      },
+      "passed": true
+    },
+    {
+      "expect": "accept",
+      "name": "valid_md4_derive_fixture",
+      "observed": {
+        "failures": [],
+        "n_records": 40,
+        "n_results": 10
+      },
+      "passed": true
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "cache_stream_binding",
+      "expected_status": "invalid",
+      "name": "restore_key_substitution",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "ok",
+        "eligible": true,
+        "expected_gate_false": false,
+        "log_ratio": 0.083381608939051,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "ok",
+        "problems": [],
+        "ratio": 1.0869565217391304,
+        "scored": true
+      },
+      "passed": false
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "cache_stream_binding",
+      "expected_status": "incomplete",
+      "name": "missing_restore",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "ok",
+        "eligible": true,
+        "expected_gate_false": false,
+        "log_ratio": 0.083381608939051,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "ok",
+        "problems": [],
+        "ratio": 1.0869565217391304,
+        "scored": true
+      },
+      "passed": false
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "cache_stream_binding",
+      "expected_status": "invalid",
+      "name": "duplicated_restore",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "ok",
+        "eligible": true,
+        "expected_gate_false": false,
+        "log_ratio": 0.083381608939051,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "ok",
+        "problems": [],
+        "ratio": 1.0869565217391304,
+        "scored": true
+      },
+      "passed": false
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "prefill_division",
+      "expected_status": "invalid",
+      "name": "warm_labeled_cold_both_arms",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "ok",
+        "eligible": true,
+        "expected_gate_false": false,
+        "log_ratio": 0.083381608939051,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "cold",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "cold",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "ok",
+        "problems": [],
+        "ratio": 1.0869565217391304,
+        "scored": true
+      },
+      "passed": false
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "prefill_division",
+      "expected_status": "invalid",
+      "name": "warm_labeled_cold_one_arm",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "ok",
+        "eligible": true,
+        "expected_gate_false": false,
+        "log_ratio": 0.083381608939051,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "cold",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "ok",
+        "problems": [],
+        "ratio": 1.0869565217391304,
+        "scored": true
+      },
+      "passed": false
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "prefill_division",
+      "expected_status": "invalid",
+      "name": "wrong_prefill_division_both_arms",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "ok",
+        "eligible": true,
+        "expected_gate_false": false,
+        "log_ratio": 0.083381608939051,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "ok",
+        "problems": [],
+        "ratio": 1.0869565217391304,
+        "scored": true
+      },
+      "passed": false
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "visible_answer",
+      "expected_status": "incomplete",
+      "name": "missing_first_visible",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "ok",
+        "eligible": true,
+        "expected_gate_false": false,
+        "log_ratio": 0.083381608939051,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "ok",
+        "problems": [],
+        "ratio": 1.0869565217391304,
+        "scored": true
+      },
+      "passed": false
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "visible_answer",
+      "expected_status": "invalid",
+      "name": "invalid_first_visible_before_token",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "ok",
+        "eligible": true,
+        "expected_gate_false": false,
+        "log_ratio": 0.083381608939051,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "ok",
+        "problems": [],
+        "ratio": 1.0869565217391304,
+        "scored": true
+      },
+      "passed": false
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "visible_answer",
+      "expected_status": "invalid",
+      "name": "invalid_first_visible_at_completion",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "ok",
+        "eligible": true,
+        "expected_gate_false": false,
+        "log_ratio": 0.083381608939051,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "ok",
+        "problems": [],
+        "ratio": 1.0869565217391304,
+        "scored": true
+      },
+      "passed": false
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "visible_answer",
+      "expected_status": "incomplete",
+      "name": "reasoning_only",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "ok",
+        "eligible": true,
+        "expected_gate_false": false,
+        "log_ratio": 0.083381608939051,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "ok",
+        "problems": [],
+        "ratio": 1.0869565217391304,
+        "scored": true
+      },
+      "passed": false
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "task_completion",
+      "expected_status": "invalid",
+      "name": "wrong_task_completion_status",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "ok",
+        "eligible": true,
+        "expected_gate_false": false,
+        "log_ratio": 0.083381608939051,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [
+              [
+                "matched_work",
+                "pair 0 candidate stream 0 terminal status is 'failed', not a successful completion"
+              ]
+            ],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "ok",
+        "problems": [],
+        "ratio": 1.0869565217391304,
+        "scored": true
+      },
+      "passed": false
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "task_completion",
+      "expected_status": "incomplete",
+      "name": "missing_completion",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [
+            "evidence_complete"
+          ],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "incomplete",
+        "eligible": false,
+        "expected_gate_false": false,
+        "log_ratio": null,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [
+              [
+                "event_order",
+                "pair 0 candidate stream 0 does not hold exactly one of each lifecycle event"
+              ]
+            ],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "incomplete",
+        "problems": [],
+        "ratio": null,
+        "scored": false
+      },
+      "passed": false
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "task_completion",
+      "expected_status": "invalid",
+      "name": "completion_before_visible",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [
+            "evidence_complete"
+          ],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "incomplete",
+        "eligible": false,
+        "expected_gate_false": false,
+        "log_ratio": null,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [
+              [
+                "event_order",
+                "pair 0 candidate stream 0 lifecycle or step events are out of causal order"
+              ]
+            ],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "incomplete",
+        "problems": [
+          "stream 0 active span is below the 10 s window"
+        ],
+        "ratio": null,
+        "scored": false
+      },
+      "passed": false
+    },
+    {
+      "expect": "reject",
+      "expected_gate": "task_completion",
+      "expected_status": "invalid",
+      "name": "task_failure_event",
+      "observed": {
+        "bad_gates": {
+          "base": [],
+          "candidate": [],
+          "pair": []
+        },
+        "base_status": "ok",
+        "cand_status": "ok",
+        "eligible": true,
+        "expected_gate_false": false,
+        "log_ratio": 0.083381608939051,
+        "md4": {
+          "base": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          },
+          "candidate": {
+            "contract_failures": [],
+            "order": [],
+            "ordinal": [],
+            "paths": [
+              "warm",
+              "warm"
+            ]
+          }
+        },
+        "pair_status": "ok",
+        "problems": [],
+        "ratio": 1.0869565217391304,
+        "scored": true
+      },
+      "passed": false
+    }
+  ],
+  "controller_sha256": "7ad555b4a3f446e7ce8e9ee5812db0c888422f343f54621a018f149f10940e7d",
+  "elapsed_s": 1.624,
+  "failed": 14,
+  "gate_sha256": "3568ae2659714a2a6d3f1a6ab219157b245c86c01e956dc4f789710f1e45ca55",
+  "passed": 3,
+  "peak_rss_kib": 293672,
+  "root": "/workspace/HaloMesh/work/d238/baseline/scratch/md1",
+  "total": 17
+}

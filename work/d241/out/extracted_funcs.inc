@@ -1,0 +1,336 @@
+static inline uint64_t mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return x;
+}
+
+bool spec_greedy(const SampleParams &sp) { return !(sp.temperature > 0.f); }
+
+void TokenHistory::grow(uint32_t slot, bool index) {
+    // Reserve once and double the initialized pages when full. The hash
+    // table needs all buckets immediately. Prefix pages stay contiguous.
+    static_assert(std::has_single_bit(capacity) && capacity % kWindow == 0);
+    if (tokens.empty()) {
+        tokens.reserve(capacity);
+        if (index) {
+            previous.reserve(capacity);
+            latest.resize(capacity);
+        }
+    }
+    const auto size = std::bit_ceil(std::max<unsigned>(kWindow, slot + 1));
+    tokens.resize(size);
+    if (!latest.empty()) previous.resize(size);
+}
+
+void TokenHistory::append(uint32_t token, bool index) {
+    const uint32_t pos = end, slot = pos % capacity;
+    if (slot >= tokens.size()) grow(slot, index);
+    tokens[slot] = token;
+    dec_cap::chain_step(chain_lo, chain_hi, token, pos);
+    ++end;
+    if (previous.empty()) return;
+    // Roll the four-token polynomial modulo 2^64, dropping the oldest term.
+    constexpr uint64_t p = 131071;
+    key = key * p + token;
+    if (pos - begin >= 4) key -= at(pos - 4) * (p * p * p * p);
+    if (pos - begin < 3) return;
+    uint32_t &head = latest[mix64(key) % capacity];
+    previous[slot] = head;
+    head = end;
+}
+
+void split32_extents(int dim, int out[3]) {
+    int blocks = dim / 32, base = blocks / 3, rem = blocks % 3;
+    for (int r = 0; r < 3; ++r) out[r] = (base + (r < rem ? 1 : 0)) * 32;
+}
+
+hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint32_t *tokens,
+                                     uint32_t count, uint32_t *chosen,
+                                     dec_cap::PickTrace *trace) {
+    if (!count) return HM_ENGINE_OK;
+    if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
+    const unsigned me = e.cfg.rank;
+    if (me >= HM_RDMA_WORLD_SIZE) return HM_ENGINE_E_PROTOCOL;
+    int sizes[3];
+    split32_extents(kVocab,sizes);
+    const unsigned offsets[] = {0u,unsigned(sizes[0]),unsigned(sizes[0]+sizes[1])};
+    const auto *links = e.fabric.peer_link;
+    int a = links[(me+1)%3], b = links[(me+2)%3];
+    if (a == b || unsigned(a) >= HM_RDMA_LINKS || unsigned(b) >= HM_RDMA_LINKS)
+        return HM_ENGINE_E_PROTOCOL;
+    hm_rdma_inline_exchange_t ex{};
+    for (uint32_t off = 0; off < count;) {
+        const uint32_t n = std::min(kInlinePicks, count - off);
+        ex.length = n*kPickBytes;
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned local = tokens[off+i]-offsets[me];
+            if (local >= unsigned(sizes[me]) || !std::isfinite(scores[off+i]))
+                return HM_ENGINE_E_PROTOCOL;
+            auto *dst = ex.local+i*kPickBytes;
+            std::memcpy(dst,scores+off+i,sizeof(float));
+            dst[4] = local;
+            dst[5] = local>>8;
+        }
+        auto st = exchange_inline(e, ex, 0);
+        if (st != HM_ENGINE_OK) return st;
+        for (uint32_t i = 0; i < n; ++i) {
+            float best = scores[off + i];
+            uint32_t winner = tokens[off + i];
+            unsigned best_rank = me;
+            dec_cap::PickTrace *tr = trace ? &trace[off + i] : nullptr;
+            if (tr) {
+                *tr = dec_cap::PickTrace{};
+                for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) tr->tok[r] = UINT32_MAX;
+                tr->tok[me] = winner;
+                std::memcpy(&tr->score_bits[me], &best, sizeof(float));
+                tr->ranks_present = uint8_t(1u << me);
+            }
+            for (unsigned rank = 0; rank < HM_RDMA_WORLD_SIZE; ++rank) {
+                if (rank == me) continue;
+                auto *src = ex.peer[links[rank]]+i*kPickBytes;
+                float score;
+                std::memcpy(&score,src,sizeof(float));
+                unsigned local = src[4] | unsigned(src[5])<<8;
+                if (local >= unsigned(sizes[rank]) || !std::isfinite(score))
+                    return HM_ENGINE_E_PROTOCOL;
+                unsigned token = offsets[rank]+local;
+                if (tr) {
+                    tr->tok[rank] = token;
+                    std::memcpy(&tr->score_bits[rank], &score, sizeof(float));
+                    tr->ranks_present |= uint8_t(1u << rank);
+                }
+                if (score > best || (score == best && token < winner)) {
+                    best = score;
+                    winner = token;
+                    best_rank = rank;
+                }
+            }
+            if (tr) {
+                tr->winner = winner;
+                tr->winner_rank = uint8_t(best_rank);
+            }
+            chosen[off + i] = winner;
+        }
+        off += n;
+    }
+    return HM_ENGINE_OK;
+}
+
+void TokenSink::emit(SeqState &s, unsigned slot, uint32_t token) {
+    const bool eos = s.sp.eos_token_id && token == s.sp.eos_token_id;
+    const bool rank0 = !engine.cfg.rank;
+    // One pointer test decides whether any census work happens at all. The
+    // refusal latch below is engine state and always runs.
+    const bool timed = engine.spec_telemetry.enabled();
+    if (rank0 && callback) {
+        if (status == HM_ENGINE_OK) {
+            const auto &plan = engine.plan;
+            const bool known = slot < plan.slots.size() && plan.slots[slot].seq_id == s.seq_id;
+            const bool prefill = known && plan.slots[slot].kind == 1;
+            std::string text;
+            if (!eos && !engine.omit_text) tokenizer_text(engine,s,token,&text);
+            hm_token_event_t event{};
+            event.seq_id = s.seq_id;
+            event.slot_index = known ? slot : UINT32_MAX;
+            event.token_id = token;
+            event.index = s.emitted;
+            event.flags = (s.emitted ? 0u : 1u) | (eos ? 2u : 0u) | (prefill ? 8u : 0u);
+            event.step_id = plan.step_id;
+            event.text = text.empty() ? nullptr : reinterpret_cast<const uint8_t *>(text.data());
+            event.text_len = uint32_t(text.size());
+            // Only the client callback call is timed, and only while telemetry is
+            // enabled: a disabled engine pays one pointer test, not two clocks.
+            const uint64_t t0 = timed ? engine.spec_telemetry.now_ns() : 0u;
+            bool refused = false;
+            try {
+                refused = callback(context,&event) != 0;
+            } catch (...) {
+                // The callback ran and did not return. Its wall time up to the
+                // throw is known; what it did with the token is not knowable, so
+                // it is counted as unknown and never as a delivery outcome.
+                if (timed) {
+                    callback_ns += spec_telem::delta_ns(t0, engine.spec_telemetry.now_ns());
+                    if (stream) ++stream->unknown;
+                }
+                throw;
+            }
+            if (timed)
+                callback_ns += spec_telem::delta_ns(t0, engine.spec_telemetry.now_ns());
+            // The refusal latch is engine state and always runs. The census is
+            // telemetry: a disabled engine pays one pointer test, not four
+            // counter updates per committed token.
+            if (refused) {
+                status = HM_ENGINE_E_PROTOCOL;
+                if (timed) {
+                    ++delivered_refused;
+                    if (stream) ++stream->refused;
+                }
+            } else {
+                if (timed) {
+                    ++delivered_accepted;
+                    if (stream) ++stream->accepted;
+                }
+            }
+        } else {
+            // A latched refusal suppresses this callback. The token is still
+            // committed by the model and the engine status is unchanged.
+            if (timed) {
+                ++delivered_suppressed;
+                if (stream) ++stream->suppressed;
+            }
+        }
+    } else {
+        if (timed) {
+            ++delivered_unattempted;
+            if (stream) ++stream->unattempted;
+        }
+    }
+    ++s.emitted;
+    s.history.append(token, engine.suffix_limit != 0);
+    // Counted after the append: a token whose callback threw never got here.
+    if (timed && stream) ++stream->committed;
+    if (eos) s.finished = true;
+}
+
+static dec_cap::DecisionRecord build_decision(Engine &e, SeqState &s, const StepPlan &plan,
+                                              const SlotMeta &sm, unsigned plan_slot, uint32_t row,
+                                              uint32_t token, uint8_t in_run) {
+    dec_cap::DecisionRecord d{};
+    const RowPlan &rp = plan.rows[row];
+    const uint32_t prefill = sm.kind == 1 ? 1u : 0u;
+    d.run = e.spec_telemetry.run_id_public();
+    d.step_id = plan.step_id;
+    d.step_seq = e.spec_telemetry.step_seq_public();
+    d.rank = e.cfg.rank;
+    d.seq_id = s.seq_id;
+    d.slot = plan_slot;
+    d.engine_slot = s.slot >= 0 ? uint32_t(s.slot) : UINT32_MAX;
+    d.alloc_gen = s.alloc_gen;
+    d.emitted = s.emitted;
+    d.emitted_in_run = in_run;
+    d.prior_len = s.history.end;
+    d.prior_lo = s.history.chain_lo;
+    d.prior_hi = s.history.chain_hi;
+    d.abs_pos = rp.abs_pos;
+    d.in_token = rp.token_id;
+    d.kind = rp.kind;
+    d.row_flags = rp.flags;
+    d.mask = rp.kind == 0 ? 1u : 0u;
+    d.row_index = row;
+    d.rows = uint32_t(plan.rows.size());
+    d.slot_index = rp.slot_index;
+    d.nslots = uint32_t(plan.slots.size());
+    d.token_offset = sm.pos; // slot start pos (informational)
+    d.token_count = sm.token_count;
+    d.plan_flags = (plan.spec_verify ? 1u : 0u) | (plan.spec_replay ? 2u : 0u) |
+                   (spec_greedy(s.sp) ? 4u : 0u) | (plan.slots.size() > 1 ? 8u : 0u);
+    d.spec_cell = prefill | (sm.draft_source ? 16u : 0u);
+    const uint32_t page_last = rp.abs_pos / uint32_t(kWindow);
+    const uint32_t pages_used = std::min<uint32_t>(page_last + 1u, uint32_t(s.pages.size()));
+    d.pages_used = pages_used;
+    d.page_last = page_last;
+    dec_cap::fold_pages(d.pages_lo, d.pages_hi, s.pages.data(), pages_used);
+    d.prefix_scope = s.prefix.scope;
+    d.prefix_target = sm.prefix.target;
+    d.prefix_id = sm.prefix.id;
+    d.prefix_start = s.prefix_start;
+    d.prefix_end = s.prefix_end;
+    std::copy_n(s.cuts.begin(), dec_cap::kCuts, d.prefix_cuts);
+    std::memcpy(&d.prefix_digest_lo, s.prefix.digest.data(), 8);
+    std::memcpy(&d.prefix_digest_hi, s.prefix.digest.data() + 8, 8);
+    d.temp_bits = dec_cap::fbits(s.sp.temperature);
+    d.top_p_bits = dec_cap::fbits(s.sp.top_p);
+    d.top_k = s.sp.top_k;
+    d.max_tokens = s.sp.max_tokens;
+    d.eos_id = s.sp.eos_token_id;
+    d.sp_flags = s.sp.flags;
+    d.seed = s.sp.seed;
+    d.draft_source = sm.draft_source;
+    d.external_source = s.external_source;
+    if (row < e.dec_picks.size()) d.pick = e.dec_picks[row];
+    else dec_cap::merge_pick(d.pick, e.cfg.rank);
+    d.out_token = token;
+    d.event_flags = (s.emitted ? 0u : 1u) | ((s.sp.eos_token_id && token == s.sp.eos_token_id) ? 2u : 0u) |
+                    (prefill ? 8u : 0u);
+    d.eos_hit = (s.sp.eos_token_id && token == s.sp.eos_token_id) ? 1u : 0u;
+    d.tier = 1u;
+    return d;
+}
+
+hm_engine_status_t greedy_verify_picks(Engine &e, const StepPlan &plan, uint32_t remaining,
+                                       uint32_t eos) {
+    const uint32_t rows = uint32_t(plan.rows.size());
+    const uint32_t limit = std::min(rows, remaining);
+    auto &out = e.emitted_buf;
+    out.resize(limit);
+    for (uint32_t off = 0; off < limit; off += kInlinePicks) {
+        const uint32_t n = std::min(kInlinePicks, limit - off);
+        float scores[kInlinePicks];
+        std::memcpy(scores, e.arg_host_buf + rows + off, n * sizeof(float));
+        dec_cap::PickTrace *tr = e.spec_telemetry.enabled() && off + n <= e.dec_picks.size()
+                                     ? e.dec_picks.data() + off : nullptr;
+        auto st = inline_pick_batch(e, scores, e.arg_host_buf + off, n, out.data() + off, tr);
+        if (st != HM_ENGINE_OK) return st;
+        // A mismatch emits the target token. Never exchange the next batch after rejection.
+        for (uint32_t r = off; r < off + n; ++r) {
+            if ((r + 1 < rows && out[r] != plan.spec_drafts[r]) || (eos && out[r] == eos)) {
+                out.resize(r + 1);
+                return HM_ENGINE_OK;
+            }
+        }
+    }
+    return HM_ENGINE_OK;
+}
+
+void share_prefix(Engine &e, SeqState &s, uint32_t id) {
+    auto &cp = e.prefixes[id];
+    s.history = {};
+    s.history.begin = s.history.end = cp.token_end-uint32_t(cp.tail.size());
+    for (auto token : cp.tail) s.history.append(token, e.suffix_limit != 0);
+    s.processed = cp.token_end;
+    s.prefix = cp.key;
+    std::copy_n(cp.eng_hist, 3, s.eng_hist);
+    std::copy(cp.pages.begin(), cp.pages.end(), s.pages.begin());
+    for (auto page : cp.pages) ++e.kv_page_refcount.at(page);
+    cp.used = ++e.prefix_clock;
+}
+
+hm_engine_status_t restore_prefix(Engine &e, SeqState &s, const SlotMeta &slot) {
+    const auto &request = slot.prefix;
+    s.prefix.scope = request.scope;
+    s.cuts = request.cuts;
+    s.prefix_end = request.target > slot.pos ? request.target : 0;
+    const auto id = request.id;
+    s.prefix_start = id != kNoPrefix ? slot.pos : 0;
+    if (id == kNoPrefix) return slot.pos == 0 ? HM_ENGINE_OK : HM_ENGINE_E_PROTOCOL;
+    if (id >= kPrefixSlots || !(e.plan.pinned(id)) || s.processed ||
+        !slot.pos || slot.pos > request.target) return HM_ENGINE_E_PROTOCOL;
+    const auto &cp = e.prefixes[id];
+    if (cp.key.scope != request.scope || cp.pages.size()*kWindow != slot.pos ||
+        cp.token_end != slot.pos) return HM_ENGINE_E_PROTOCOL;
+    share_prefix(e, s, id);
+    const auto *src = e.prefix_data(id);
+    auto stream = static_cast<hipStream_t>(e.stream);
+    auto copy = [&](void *dst, size_t offset, size_t bytes) {
+        return hipMemcpyAsync(dst, src+offset, bytes, hipMemcpyDeviceToDevice, stream) == hipSuccess;
+    };
+    if (hipMemcpyAsync(e.page_table_dev + size_t(s.slot)*kPageTableStride, s.pages.data(),
+                       cp.pages.size()*4, hipMemcpyHostToDevice, stream) != hipSuccess ||
+        !copy(e.window_ring + size_t(s.slot)*kSpecSnapWinBytes, 0, kSpecSnapWinBytes) ||
+        !copy(e.comp_state + size_t(s.slot)*3*4*kKVDim, kSpecSnapWinBytes, kSpecSnapCompBytes))
+        return HM_ENGINE_E_HIP;
+    if (e.w.has_ext_draft()) {
+        if (!copy(s.dfly_prev_x_norm, kPrefixDraftOffset, kHidden*2) ||
+            !copy(s.dfly_prev_topk, kPrefixDraftOffset+kHidden*2, 3*kIndexTopK*4) ||
+            !copy(e.dfly_window + size_t(s.slot)*3*kWindow*kKVDim, kPrefixDflyWindow, kDflyWindowBytes))
+            return HM_ENGINE_E_HIP;
+        s.dfly_prev_pos = s.processed-1;
+        s.dfly_prev_valid = true;
+    } else if (!copy(e.mtp_ring + size_t(s.slot)*kPrefixMtpBytes, kPrefixDraftOffset, kPrefixMtpBytes)) {
+        return HM_ENGINE_E_HIP;
+    }
+    return HM_ENGINE_OK;
+}

@@ -1,0 +1,53 @@
+{
+ "frames": 0,
+ "events": {},
+ "runs": [],
+ "findings": [
+  {
+   "severity": "ERROR",
+   "code": "empty",
+   "message": "no frames"
+  },
+  {
+   "severity": "GAP",
+   "code": "no_out_of_band_evidence",
+   "message": "no --final-snapshot supplied: tail truncation and the last frame's own write outcome cannot be checked"
+  }
+ ],
+ "accounting": {},
+ "validation_errors": 1,
+ "loss_findings": 0,
+ "unknown_findings": 0,
+ "gaps": 1,
+ "verdict": "errors",
+ "capture_validity": "invalid",
+ "task_success": null,
+ "eligibility": {
+  "performance_eligible": false,
+  "block_reasons": [
+   {
+    "code": "capture_invalid",
+    "message": "the history has structural errors and must not be used"
+   },
+   {
+    "code": "no_out_of_band_evidence",
+    "message": "no final snapshot: tail truncation and the last frame's own write outcome cannot be proven from the frames"
+   }
+  ],
+  "required_independent_record": [
+   "a per-record commit ledger for failed and cancelled records, or a matching independent client/engine record keyed by (run, step, slot, alloc_gen): the v1 frame keeps those counts null by design and no frame can supply them",
+   "a producer census category for a step that emits no telemetry record: v1 has none, so such a step's commits, callbacks and delivery are outside the schema",
+   "the producer's own final DiagnosticSnapshot (--final-snapshot): it closes tail truncation and the last frame's own write outcome"
+  ]
+ },
+ "cannot_be_proven_from_frames": [
+  "tail truncation: nothing in the frames discloses a frame lost after the last captured one; only out-of-band evidence (--final-snapshot) closes it",
+  "the last frame's own write outcome is absent from every frame, because each ledger snapshot is taken before that frame is written",
+  "frames carry no integrity tag: a mutated frame is detectable only through the byte/record ledger, never through its content",
+  "delivery.accepted means 'client callback returned 0', not 'client received the token'; client receipt is out of band",
+  "committed counts come from producer counters only; no independent target logit, activation, RNG or per-token client tape exists in this packet",
+  "an emission the producer never attempted cannot be distinguished from one that was attempted and lost, except through the attempted/written counters",
+  "a step that emitted no record and made no callback leaves no trace in v1: an unrecorded step is detectable only when the engine step counter advances past the last step record, or when callback time exists that no step record accounts for",
+  "clean telemetry is not task success: no frame carries task completion, client receipt or output content, and truncated output or reasoning-only caps cannot establish it"
+ ]
+}

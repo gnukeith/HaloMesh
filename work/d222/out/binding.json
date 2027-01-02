@@ -1,0 +1,567 @@
+{
+ "anchors": [
+  {
+   "label": "V.cb.emit",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/forward.cpp",
+   "line": 2732,
+   "snippet": "void TokenSink::emit(SeqState &s, unsigned slot, uint32_t token) {",
+   "sha256": "49c99a732e3fc027f06b29b3f3ef09ea1f3099652b137bc9bc00fff9d03dd718"
+  },
+  {
+   "label": "V.cb.event_flags",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/forward.cpp",
+   "line": 2745,
+   "snippet": "event.flags = (s.emitted ? 0u : 1u) | (eos ? 2u : 0u) | (prefill ? 8u : 0u);",
+   "sha256": "49c99a732e3fc027f06b29b3f3ef09ea1f3099652b137bc9bc00fff9d03dd718"
+  },
+  {
+   "label": "V.cb.event_index",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/forward.cpp",
+   "line": 2744,
+   "snippet": "event.index = s.emitted;",
+   "sha256": "49c99a732e3fc027f06b29b3f3ef09ea1f3099652b137bc9bc00fff9d03dd718"
+  },
+  {
+   "label": "F.cb.event_struct",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/f15/candidate/include/halomesh_engine.h",
+   "line": 209,
+   "snippet": "} hm_token_event_t;",
+   "sha256": "f61cebe3238d0278088a02f2f2a447d4f9800680626f0d67111c9f9693704c7f"
+  },
+  {
+   "label": "H.cb.relative_index",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 1811,
+   "snippet": "let Some(relative_index) = u64::from(event.index).checked_sub(track.emitted_base) else {",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "H.cb.flags_mask",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 1817,
+   "snippet": "if event.flags & !0x0f != 0 {",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "H.cb.last_token",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 1846,
+   "snippet": "track.last_token_id = event.token_id;",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "H.cb.last_pos",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 3834,
+   "snippet": "let pos = u64::from(seq.gen_start) + last_index;",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "H.ring.emit",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 944,
+   "snippet": "fn emit(&self, token_id: u32, text: &str, index: u32, flags: u32) -> bool {",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "H.ring.slot",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 636,
+   "snippet": "pub struct TokenSlot {",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "caller.decode",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 3858,
+   "snippet": "fn run_decode_batch(",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "caller.decode.pos",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 3909,
+   "snippet": "slot.pos = seq.last_pos;",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "caller.mixed",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 4038,
+   "snippet": "fn run_mixed_batch(",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "caller.mixed.decode_offset",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 4175,
+   "snippet": "decode_slot.token_offset = (chunk + slot_index) as u16;",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "caller.mixed.ring_token",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 4170,
+   "snippet": "self.mixed_tokens.push(seq.last_token_id);",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "caller.prefill",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 4277,
+   "snippet": "fn run_prefill_batch(",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "H.prefix.attach_ex",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 3624,
+   "snippet": "let status = if let Some(attach_ex) = self.attach_prefix_ex {",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "H.prefix.first_diff_page",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 3625,
+   "snippet": "let mut first_diff_page = 0u32;",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "H.parked",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 2463,
+   "snippet": "struct ParkedSeq {",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "H.parked.matches",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 3056,
+   "snippet": "fn parked_matches(",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "H.parked.session_hash",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/ffi.rs",
+   "line": 3074,
+   "snippet": "if hasher.hash() != parked.state_hash {",
+   "sha256": "f4f334933201e6c261fdf951282232e2d1381b189e49fce6bee4462a5baaa334"
+  },
+  {
+   "label": "H.trace.completion_ids",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/http.rs",
+   "line": 1768,
+   "snippet": "self.completion_token_ids.push(slot.token_id);",
+   "sha256": "b9468ac03306d43c3669cbf1acee2e4ec00942b0ff9321dcce17e9f05b6330f2"
+  },
+  {
+   "label": "H.trace.payload",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/trace_sink.rs",
+   "line": 37,
+   "snippet": "pub struct TracePayload {",
+   "sha256": "bcd9b67c22f184bf046efb606d2206c0f5053ffa4a2a11e5c0430abe3c473310"
+  },
+  {
+   "label": "H.session.hash",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/control-plane/src/session.rs",
+   "line": 110,
+   "snippet": "pub fn session_state_hash(scope_hash: u64, tokens: &[u32]) -> [u8; 32] {",
+   "sha256": "4883b5e06d577f95a23fffa6d5e41c129282362efaf8ce8f03f9e43c1060ffc1"
+  },
+  {
+   "label": "V.pick.exchange",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/collectives.cpp",
+   "line": 859,
+   "snippet": "hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint32_t *tokens,",
+   "sha256": "db5700ca38c1e8fe116a91acafdd25becccc9a254ee1882e1dfca899abeda356"
+  },
+  {
+   "label": "V.pick.merge",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/collectives.cpp",
+   "line": 899,
+   "snippet": "if (score > best || (score == best && token < winner)) {",
+   "sha256": "db5700ca38c1e8fe116a91acafdd25becccc9a254ee1882e1dfca899abeda356"
+  },
+  {
+   "label": "V.pick.bytes",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/runtime_internal.hpp",
+   "line": 1995,
+   "snippet": "constexpr uint32_t kPickBytes = sizeof(float)+sizeof(uint16_t);",
+   "sha256": "aeea90688448b1ba5e5c7384c640a66b749a0ae18deed24f28e2567748ef6f7c"
+  },
+  {
+   "label": "V.head.prepare",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/forward.cpp",
+   "line": 2288,
+   "snippet": "hm_engine_status_t prepare(unsigned *picks, bool exchange) {",
+   "sha256": "49c99a732e3fc027f06b29b3f3ef09ea1f3099652b137bc9bc00fff9d03dd718"
+  },
+  {
+   "label": "V.head.argmax_call",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/forward.cpp",
+   "line": 2318,
+   "snippet": "ops::logits_local_argmax(logits,current.count,e.w.head_rows,e.w.head_off,",
+   "sha256": "49c99a732e3fc027f06b29b3f3ef09ea1f3099652b137bc9bc00fff9d03dd718"
+  },
+  {
+   "label": "V.mask.valid",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/forward.cpp",
+   "line": 2910,
+   "snippet": "valid[r] = plan.rows[r].kind == 0 ? 1 : 0;",
+   "sha256": "49c99a732e3fc027f06b29b3f3ef09ea1f3099652b137bc9bc00fff9d03dd718"
+  },
+  {
+   "label": "V.emit.spec_loop",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/forward.cpp",
+   "line": 3295,
+   "snippet": "for (uint32_t tok_id : emitted_tokens) {",
+   "sha256": "49c99a732e3fc027f06b29b3f3ef09ea1f3099652b137bc9bc00fff9d03dd718"
+  },
+  {
+   "label": "V.emit.plain_loop",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/forward.cpp",
+   "line": 3347,
+   "snippet": "sink.emit(*s,plan.rows[r].slot_index,token);",
+   "sha256": "49c99a732e3fc027f06b29b3f3ef09ea1f3099652b137bc9bc00fff9d03dd718"
+  },
+  {
+   "label": "V.rank0.run_step",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/engine.cpp",
+   "line": 2026,
+   "snippet": "hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb_t cb, void *ctx) {",
+   "sha256": "eb9c89ef5e40ffde99cbb50b4823812b1f2629c07af6baf882927bf2a618c5b8"
+  },
+  {
+   "label": "V.worker.rank12",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/engine.cpp",
+   "line": 2369,
+   "snippet": "hm_engine_status_t run_worker(Engine &e) {",
+   "sha256": "eb9c89ef5e40ffde99cbb50b4823812b1f2629c07af6baf882927bf2a618c5b8"
+  },
+  {
+   "label": "V.worker.no_cb",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/engine.cpp",
+   "line": 2419,
+   "snippet": "st = execute_and_clear_images(e, plan, nullptr, nullptr);",
+   "sha256": "eb9c89ef5e40ffde99cbb50b4823812b1f2629c07af6baf882927bf2a618c5b8"
+  },
+  {
+   "label": "V.plan.build",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/engine.cpp",
+   "line": 1728,
+   "snippet": "hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, StepPlan &plan) {",
+   "sha256": "eb9c89ef5e40ffde99cbb50b4823812b1f2629c07af6baf882927bf2a618c5b8"
+  },
+  {
+   "label": "V.plan.emit_row",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/engine.cpp",
+   "line": 1958,
+   "snippet": "plan.rows.back().flags |= 2u;",
+   "sha256": "eb9c89ef5e40ffde99cbb50b4823812b1f2629c07af6baf882927bf2a618c5b8"
+  },
+  {
+   "label": "V.history.ring",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/runtime_internal.hpp",
+   "line": 470,
+   "snippet": "static constexpr uint32_t capacity = 65536;",
+   "sha256": "aeea90688448b1ba5e5c7384c640a66b749a0ae18deed24f28e2567748ef6f7c"
+  },
+  {
+   "label": "V.spec.mode",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/spec.cpp",
+   "line": 188,
+   "snippet": "SpecVerifyMode spec_verify_mode(const SampleParams &sp, bool pending_deterministic,",
+   "sha256": "3c6015452226f34a06930da2110dcbd975be32d2e4e0b40410b6f6c37931bf3c"
+  },
+  {
+   "label": "V.spec.commit_count",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/runtime_internal.hpp",
+   "line": 1664,
+   "snippet": "inline uint32_t greedy_commit_count(const uint32_t *target, const uint32_t *drafts, uint32_t rows,",
+   "sha256": "aeea90688448b1ba5e5c7384c640a66b749a0ae18deed24f28e2567748ef6f7c"
+  },
+  {
+   "label": "V.prefix.find",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/prefix.cpp",
+   "line": 704,
+   "snippet": "uint32_t find_prefix(const Engine &e, uint64_t scope, const uint32_t *tokens, uint32_t count) {",
+   "sha256": "7aa43b574444fb197730e91385fd9926b56a5c554547f31b1cef5d27394e3d70"
+  },
+  {
+   "label": "V.prefix.chain",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/prefix.cpp",
+   "line": 697,
+   "snippet": "bool chain_page(PrefixDigest &digest, const uint32_t *tokens) {",
+   "sha256": "7aa43b574444fb197730e91385fd9926b56a5c554547f31b1cef5d27394e3d70"
+  },
+  {
+   "label": "V.cache.acquire_page",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/forward.cpp",
+   "line": 600,
+   "snippet": "uint32_t phys = acquire_page(e);",
+   "sha256": "49c99a732e3fc027f06b29b3f3ef09ea1f3099652b137bc9bc00fff9d03dd718"
+  },
+  {
+   "label": "V.abi.step_batch",
+   "file": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels/runtime/src/engine.cpp",
+   "line": 2507,
+   "snippet": "extern \"C\" HM_RUNTIME_API hm_engine_status_t hm_engine_step_batch(hm_engine_t *eng,",
+   "sha256": "eb9c89ef5e40ffde99cbb50b4823812b1f2629c07af6baf882927bf2a618c5b8"
+  },
+  {
+   "label": "tel.step_schema",
+   "file": "/workspace/HaloMesh/work/d222/build/prod/runtime/src/spec_telemetry.hpp",
+   "line": 2296,
+   "snippet": "schema_id(step_v2()), (unsigned long long)run_id,",
+   "sha256": "a112320885f62381fdabb48093eee15a76ecc4cd950a643d790ced34c4c46f1f"
+  },
+  {
+   "label": "tel.slot",
+   "file": "/workspace/HaloMesh/work/d222/build/prod/runtime/src/spec_telemetry.hpp",
+   "line": 2198,
+   "snippet": "void write_slot(LineBuffer &out, const PendingStream &r) const {",
+   "sha256": "a112320885f62381fdabb48093eee15a76ecc4cd950a643d790ced34c4c46f1f"
+  },
+  {
+   "label": "tel.v2",
+   "file": "/workspace/HaloMesh/work/d222/build/prod/runtime/src/spec_telemetry.hpp",
+   "line": 1762,
+   "snippet": "bool run_v2() const { return interrupted.any() || prefill.any(); }",
+   "sha256": "a112320885f62381fdabb48093eee15a76ecc4cd950a643d790ced34c4c46f1f"
+  },
+  {
+   "label": "delta.record",
+   "file": "/workspace/HaloMesh/work/d222/build/prod/runtime/src/decision_capture.hpp",
+   "line": 89,
+   "snippet": "struct DecisionRecord {",
+   "sha256": "2803aca37d7eb2bbdd5f2abafc9e5fcf84704c852bd30a4062908563a8e70d65"
+  },
+  {
+   "label": "delta.build",
+   "file": "/workspace/HaloMesh/work/d222/build/prod/runtime/src/forward.cpp",
+   "line": 2919,
+   "snippet": "static dec_cap::DecisionRecord build_decision(Engine &e, SeqState &s, const StepPlan &plan,",
+   "sha256": "a563927647097fdacb2a3b8815d7e298bbf9a1ff66671c189c6048da5b79951b"
+  },
+  {
+   "label": "delta.note",
+   "file": "/workspace/HaloMesh/work/d222/build/prod/runtime/src/spec_telemetry.hpp",
+   "line": 1753,
+   "snippet": "void note_decision(const dec_cap::DecisionRecord &r) {",
+   "sha256": "a112320885f62381fdabb48093eee15a76ecc4cd950a643d790ced34c4c46f1f"
+  },
+  {
+   "label": "delta.pick",
+   "file": "/workspace/HaloMesh/work/d222/build/prod/runtime/src/collectives.cpp",
+   "line": 906,
+   "snippet": "dec_cap::PickTrace *tr = trace ? &trace[off + i] : nullptr;",
+   "sha256": "2be81a7e8a72a8a183f483353a38a99d665d49ba479bb814047e9d9d9ae05f86"
+  }
+ ],
+ "sizes": {
+  "hm_token_event_c": 40,
+  "hm_step_slot_c": 48,
+  "hm_step_batch_c": 13560,
+  "token_slot": 16,
+  "token_ring": "16 KiB (1024x16B)",
+  "decision_record_pod": 336,
+  "decision_json": 571,
+  "stock_step_frame_avg": 1666.1,
+  "delta_step_frame_avg": 2257.6,
+  "wire_pick_bytes": 6,
+  "inline_max_bytes": 96,
+  "inline_picks": 16,
+  "tierA_extra_wire": 0,
+  "tierB_extra_wire_per_rank_row": 4
+ },
+ "callers": [
+  "H ffi.rs run_decode_batch (decode)",
+  "H ffi.rs run_mixed_batch (prefill+decode)",
+  "H ffi.rs run_prefill_batch",
+  "V engine.cpp run_step rank0(cb) vs run_worker rank1/2(cb=NULL)"
+ ],
+ "fields": [
+  "ordinal/index",
+  "seq/slot/step",
+  "token_id",
+  "flags/EOS",
+  "text",
+  "prior history/chain",
+  "input token",
+  "abs_pos",
+  "kind/mask",
+  "row layout",
+  "K/M/outcome/stop",
+  "draft source",
+  "cache pages",
+  "cache pos/page",
+  "prefix attach tuple",
+  "sampler temp/topk/topp",
+  "seed",
+  "rank identity",
+  "per-rank pick (token,score)",
+  "logit vector/chk",
+  "delivery counts/timing"
+ ],
+ "surfaces": {
+  "kernel_cb_HmTokenEvent": {
+   "ordinal/index": "yes(index cumulative)",
+   "seq/slot/step": "yes",
+   "token_id": "yes",
+   "flags/EOS": "yes(bit0 first/bit1 eos/bit3 prefill)",
+   "text": "optional",
+   "prior history/chain": "no",
+   "input token": "no",
+   "abs_pos": "no",
+   "kind/mask": "no",
+   "row layout": "no",
+   "K/M/outcome/stop": "no",
+   "draft source": "no",
+   "cache pages": "no",
+   "cache pos/page": "no",
+   "prefix attach tuple": "no",
+   "sampler temp/topk/topp": "no",
+   "seed": "no",
+   "rank identity": "rank0 only (workers cb=NULL)",
+   "per-rank pick (token,score)": "no",
+   "logit vector/chk": "no",
+   "delivery counts/timing": "no"
+  },
+  "H_batch_token_callback_TokenSlot_Trace": {
+   "ordinal/index": "yes(relative = index-base)",
+   "seq/slot/step": "yes",
+   "token_id": "yes",
+   "flags/EOS": "yes(0x0f)",
+   "text": "yes",
+   "prior history/chain": "derived(prefix+tokens; session hash only parked)",
+   "input token": "no",
+   "abs_pos": "derived(gen_start+idx-1)",
+   "kind/mask": "no",
+   "row layout": "no",
+   "K/M/outcome/stop": "callback count only",
+   "draft source": "no",
+   "cache pages": "no",
+   "cache pos/page": "derived(last_pos)",
+   "prefix attach tuple": "matched_tokens only(cached_tokens)",
+   "sampler temp/topk/topp": "request",
+   "seed": "request",
+   "rank identity": "no",
+   "per-rank pick (token,score)": "no",
+   "logit vector/chk": "no",
+   "delivery counts/timing": "yes(ttft/tok_s/completion_ids)"
+  },
+  "H_parked_state": {
+   "ordinal/index": "no(cumulative emitted)",
+   "seq/slot/step": "yes",
+   "token_id": "last_token only",
+   "flags/EOS": "flags parked",
+   "text": "no",
+   "prior history/chain": "prompt BLAKE3 state_hash",
+   "input token": "no",
+   "abs_pos": "no",
+   "kind/mask": "no",
+   "row layout": "no",
+   "K/M/outcome/stop": "no",
+   "draft source": "no",
+   "cache pages": "no",
+   "cache pos/page": "processed/history_end/prefix flags",
+   "prefix attach tuple": "scope_hash/prefix_end flag",
+   "sampler temp/topk/topp": "no",
+   "seed": "no",
+   "rank identity": "no",
+   "per-rank pick (token,score)": "no",
+   "logit vector/chk": "no",
+   "delivery counts/timing": "no"
+  },
+  "spec_telemetry_v1_step": {
+   "ordinal/index": "implicit per-step only",
+   "seq/slot/step": "slot/alloc_gen",
+   "token_id": "no",
+   "flags/EOS": "no",
+   "text": "no",
+   "prior history/chain": "no",
+   "input token": "no",
+   "abs_pos": "no",
+   "kind/mask": "no",
+   "row layout": "plan_rows only",
+   "K/M/outcome/stop": "yes(K/M/reached/accepted/committed/stop/reject_depth)",
+   "draft source": "yes",
+   "cache pages": "no",
+   "cache pos/page": "no",
+   "prefix attach tuple": "no",
+   "sampler temp/topk/topp": "greedy bool only",
+   "seed": "no",
+   "rank identity": "rank0",
+   "per-rank pick (token,score)": "no",
+   "logit vector/chk": "no",
+   "delivery counts/timing": "wall/draft/verify/rollback/callback/delivery"
+  },
+  "spec_telemetry_v2_mf6": {
+   "ordinal/index": "implicit per-step only",
+   "seq/slot/step": "slot/alloc_gen",
+   "token_id": "no",
+   "flags/EOS": "no",
+   "text": "no",
+   "prior history/chain": "no",
+   "input token": "no",
+   "abs_pos": "no",
+   "kind/mask": "no",
+   "row layout": "plan_rows only",
+   "K/M/outcome/stop": "yes + interrupted/prefill/observed",
+   "draft source": "yes",
+   "cache pages": "no",
+   "cache pos/page": "no",
+   "prefix attach tuple": "no",
+   "sampler temp/topk/topp": "greedy bool only",
+   "seed": "no",
+   "rank identity": "rank0",
+   "per-rank pick (token,score)": "no",
+   "logit vector/chk": "no",
+   "delivery counts/timing": "yes + observed census"
+  },
+  "delta_v2_decisions": {
+   "ordinal/index": "yes emitted/relative",
+   "seq/slot/step": "yes plan+KV slot step_id",
+   "token_id": "yes out_token",
+   "flags/EOS": "yes event_flags/eos_hit",
+   "text": "no(no raw text)",
+   "prior history/chain": "yes 128b prior chain+len",
+   "input token": "yes in_token",
+   "abs_pos": "yes abs_pos",
+   "kind/mask": "yes kind+mask+emit",
+   "row layout": "yes row/rows/offset/count/nslots",
+   "K/M/outcome/stop": "yes plan_flags+cell+draft_source",
+   "draft source": "yes",
+   "cache pages": "yes pages hash+used+last",
+   "cache pos/page": "yes pages_digest/used",
+   "prefix attach tuple": "yes scope/target/id/start/end/cuts/digest",
+   "sampler temp/topk/topp": "yes temp/top_p/top_k bits",
+   "seed": "yes seed+eos+flags",
+   "rank identity": "yes rank+all3 present",
+   "per-rank pick (token,score)": "yes per rank tok+score_bits, winner/rank",
+   "logit vector/chk": "TierB: shard_chk/rank(+4B); TierA top1",
+   "delivery counts/timing": "delivery stays in step"
+  },
+  "caller_run_decode_batch": {
+   "plan": "1 slot decode: pos=last_pos, token_count=1, inline=last_token_id, token_offset=slot",
+   "mask": "row flags 1|2, kind 0",
+   "cache": "seq.pages from processed; last_pos=gen_start+idx-1",
+   "prefix": "prefix_tokens after attach_prefix_ex",
+   "sampler": "hm_engine_set_seq_sampling(seq_id, full)",
+   "rank": "all ranks same batch; cb rank0 only"
+  },
+  "caller_run_mixed_batch": {
+   "plan": "slot0 prefill chunk 0..chunk, slots1.. decode: pos=last_pos, token_offset=chunk+slot, inline=0 ring",
+   "mask": "prefill rows emit only last if flags&EMIT; decode rows emit",
+   "cache": "same seq.pages; prefill slot pos=prefix+extra+offset",
+   "prefix": "same prefix_tokens/expanded_extra",
+   "sampler": "same",
+   "rank": "same"
+  }
+ },
+ "earliest": {
+  "existing_trace": "HmTokenEvent/TokenSlot token_id at relative ordinal; step frame only narrows to step/slot",
+  "delta_tierA": "per-rank (token,score_bits) + row/prefix/cache/sampler binding",
+  "delta_tierB": "+ per-rank shard checksum for non-top logit drift"
+ }
+}

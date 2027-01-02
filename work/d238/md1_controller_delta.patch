@@ -1,0 +1,277 @@
+--- a/scratch/md1/src/md1_controller.py
++++ b/scratch/md1/src/md1_controller.py
+@@ -260,6 +260,10 @@
+     history_ids = list(raw_history_ids) if isinstance(raw_history_ids, list) else []
+     seeds = list(raw_seeds) if isinstance(raw_seeds, list) else []
+     declared_cache_keys = list(raw_cache_keys) if isinstance(raw_cache_keys, list) else []
++    declared_cache_ok = (
++        len(declared_cache_keys) == n_streams
++        and len(set(declared_cache_keys)) == n_streams
++        and all(isinstance(k, str) and k for k in declared_cache_keys))
+     identities_ok = (
+         len(history_ids) == n_streams and len(set(history_ids)) == n_streams
+         and all(isinstance(x, str) and x for x in history_ids)
+@@ -359,6 +363,220 @@
+                              "input_count": b_in, "reused": reused,
+                              "executed": executed})
+ 
++    # per-stream restore/prefill/visibility/terminal bindings
++    stream_evidence_ok = True
++    restore_binding_ok = True
++    restore_invalid = False
++    prefill_division_ok = True
++    prefill_division_invalid = False
++    visible_ok = True
++    visible_invalid = False
++    completion_ok = True
++    completion_invalid = False
++    by_stream = {}
++    for e in events:
++        if e.get("stream") is not None:
++            by_stream.setdefault(e["stream"], []).append(e)
++
++    for i in range(n_streams):
++        rows_i = by_stream.get(i, [])
++        lookups = [e for e in rows_i if e.get("kind") == "prefix_lookup"]
++        restores_i = [e for e in rows_i if e.get("kind") == "restore"]
++        begins_i = [e for e in rows_i if e.get("kind") == "prefill_begin"]
++        ends_i = [e for e in rows_i if e.get("kind") == "prefill_end"]
++        first_tokens = [e["time_ns"] for e in rows_i
++                        if e.get("kind") == "first_engine_token"]
++        visibles = [e for e in rows_i if e.get("kind") == "first_visible_answer"]
++        completions_i = [e for e in rows_i if e.get("kind") == "completion"]
++        declared_key = declared_cache_keys[i] if declared_cache_ok else None
++        hit = None
++
++        if len(lookups) != 1:
++            stream_evidence_ok = False
++            restore_binding_ok = False
++            if len(lookups) > 1:
++                restore_invalid = True
++            problems.append("stream %d requires exactly one prefix_lookup event" % i)
++        else:
++            lookup = lookups[0]
++            if "hit" not in lookup:
++                stream_evidence_ok = False
++                restore_binding_ok = False
++                problems.append("stream %d prefix_lookup.hit is absent" % i)
++            elif type(lookup["hit"]) is not bool:
++                restore_binding_ok = False
++                restore_invalid = True
++                problems.append("stream %d prefix_lookup.hit is not a boolean" % i)
++            else:
++                hit = lookup["hit"]
++            if "key" not in lookup or "epoch" not in lookup:
++                stream_evidence_ok = False
++                restore_binding_ok = False
++                problems.append("stream %d prefix_lookup lacks key or epoch" % i)
++            else:
++                lkey = lookup["key"]
++                if not isinstance(lkey, str) or not lkey:
++                    restore_binding_ok = False
++                    restore_invalid = True
++                    problems.append("stream %d prefix_lookup.key is invalid" % i)
++                elif declared_key is not None and lkey != declared_key:
++                    restore_binding_ok = False
++                    restore_invalid = True
++                    problems.append(
++                        "stream %d prefix_lookup key differs from its declared cache key" % i)
++                if lookup["epoch"] != run["cache_epoch"]:
++                    restore_binding_ok = False
++                    restore_invalid = True
++                    problems.append(
++                        "stream %d prefix_lookup epoch differs from the arm epoch" % i)
++
++        if hit is True:
++            if len(restores_i) == 0:
++                stream_evidence_ok = False
++                restore_binding_ok = False
++                problems.append("stream %d warm prefix_lookup requires one restore" % i)
++            elif len(restores_i) > 1:
++                stream_evidence_ok = False
++                restore_binding_ok = False
++                restore_invalid = True
++                problems.append("stream %d has %d restore events; expected one"
++                                % (i, len(restores_i)))
++            else:
++                restore = restores_i[0]
++                if "key" not in restore or "epoch" not in restore:
++                    stream_evidence_ok = False
++                    restore_binding_ok = False
++                    problems.append("stream %d restore lacks key or epoch" % i)
++                else:
++                    if len(lookups) == 1 and restore["key"] != lookups[0].get("key"):
++                        restore_binding_ok = False
++                        restore_invalid = True
++                        problems.append("stream %d restore key differs from its prefix_lookup" % i)
++                    if declared_key is not None and restore["key"] != declared_key:
++                        restore_binding_ok = False
++                        restore_invalid = True
++                        problems.append(
++                            "stream %d restore key differs from its declared cache key" % i)
++                    if restore["epoch"] != run["cache_epoch"] or (
++                            len(lookups) == 1 and restore["epoch"] != lookups[0].get("epoch")):
++                        restore_binding_ok = False
++                        restore_invalid = True
++                        problems.append(
++                            "stream %d restore epoch differs from lookup/arm epoch" % i)
++        elif hit is False and restores_i:
++            stream_evidence_ok = False
++            restore_binding_ok = False
++            restore_invalid = True
++            problems.append("stream %d cold prefix_lookup must not carry restore events" % i)
++
++        prow = prefill_rows[i]
++        if prow is None or hit is None:
++            prefill_division_ok = False
++        else:
++            if hit:
++                division_ok = (prow["reused"] == prow["input_count"]
++                               and prow["executed"] == 0)
++            else:
++                division_ok = (prow["reused"] == 0
++                               and prow["executed"] == prow["input_count"])
++            if not division_ok:
++                prefill_division_ok = False
++                prefill_division_invalid = True
++                problems.append(
++                    "stream %d prefill reused/executed division disagrees with lookup hit" % i)
++            if (len(begins_i) == 1 and len(ends_i) == 1
++                    and begins_i[0]["time_ns"] >= ends_i[0]["time_ns"]):
++                prefill_division_ok = False
++                prefill_division_invalid = True
++                problems.append("stream %d prefill_end does not follow prefill_begin" % i)
++
++        if len(visibles) == 0:
++            visible_ok = False
++            stream_evidence_ok = False
++            problems.append("stream %d has no first_visible_answer event" % i)
++        elif len(visibles) > 1:
++            visible_ok = False
++            visible_invalid = True
++            stream_evidence_ok = False
++            problems.append("stream %d has %d first_visible_answer events; expected one"
++                            % (i, len(visibles)))
++        else:
++            visible = visibles[0]
++            v_time = visible.get("time_ns")
++            if type(v_time) is not int:
++                visible_ok = False
++                visible_invalid = True
++                problems.append("stream %d first_visible_answer time is not an integer" % i)
++            else:
++                if first_tokens and v_time < min(first_tokens):
++                    visible_ok = False
++                    visible_invalid = True
++                    problems.append(
++                        "stream %d first_visible_answer precedes first_engine_token" % i)
++                if len(completions_i) == 1:
++                    c_time = completions_i[0].get("time_ns")
++                    if type(c_time) is int and v_time >= c_time:
++                        visible_ok = False
++                        visible_invalid = True
++                        problems.append(
++                            "stream %d first_visible_answer is not before completion" % i)
++            if "status" in visible and visible.get("status") != "ok":
++                visible_ok = False
++                visible_invalid = True
++                problems.append("stream %d first_visible_answer status is not ok" % i)
++
++        if len(completions_i) == 0:
++            completion_ok = False
++            stream_evidence_ok = False
++            problems.append("stream %d has no completion event" % i)
++        elif len(completions_i) > 1:
++            completion_ok = False
++            completion_invalid = True
++            stream_evidence_ok = False
++            problems.append("stream %d has %d completion events; expected one"
++                            % (i, len(completions_i)))
++        else:
++            completion = completions_i[0]
++            c_time = completion.get("time_ns")
++            if "status" not in completion:
++                completion_ok = False
++                stream_evidence_ok = False
++                problems.append("stream %d completion lacks status" % i)
++            elif completion.get("status") != "ok":
++                completion_ok = False
++                completion_invalid = True
++                problems.append("stream %d completion status is %r, not ok"
++                                % (i, completion.get("status")))
++            if type(c_time) is not int:
++                completion_ok = False
++                completion_invalid = True
++                problems.append("stream %d completion time is not an integer" % i)
++            else:
++                if first_tokens and c_time <= min(first_tokens):
++                    completion_ok = False
++                    completion_invalid = True
++                    problems.append(
++                        "stream %d completion does not follow first_engine_token" % i)
++                if len(visibles) == 1:
++                    v_time = visibles[0].get("time_ns")
++                    if type(v_time) is int and c_time <= v_time:
++                        completion_ok = False
++                        completion_invalid = True
++                        problems.append(
++                            "stream %d completion does not follow first_visible_answer" % i)
++                receipt_times = [e["time_ns"] for e in rows_i
++                                 if e.get("kind") == "client_receipt"]
++                if receipt_times and c_time < max(receipt_times):
++                    completion_ok = False
++                    completion_invalid = True
++                    problems.append(
++                        "stream %d completion precedes its last client_receipt" % i)
++        if any(e.get("kind") == "failure" for e in rows_i):
++            completion_ok = False
++            completion_invalid = True
++            stream_evidence_ok = False
++            problems.append("stream %d records failure evidence" % i)
++
+     # steps
+     step_bounds = {}
+     for e in events:
+@@ -473,23 +691,26 @@
+     gates["prefill_counts"] = prefill_consistent_ok and prefill_evidence_ok
+     gates["primary_history"] = (not bool(declared.get("primary"))) or primary_history
+     gates["evidence_complete"] = (evidence_complete and gates["required_fields"]
+-                                  and gates["single_domain"] and prefill_evidence_ok)
++                                  and gates["single_domain"] and prefill_evidence_ok
++                                  and stream_evidence_ok)
+ 
+     restores = [e for e in events if e["kind"] == "restore"]
+     failed = [e for e in restores if e.get("status") != "ok"]
+     gates["restoration"] = not failed
++    gates["cache_stream_binding"] = restore_binding_ok
++    gates["prefill_division"] = prefill_division_ok
++    gates["visible_answer"] = visible_ok
++    gates["task_completion"] = completion_ok
+     if failed:
+         problems.append("restoration failed for %d stream(s); evidence preserved"
+                         % len(failed))
+ 
+     epochs = sorted({e["epoch"] for e in events
+-                     if e["kind"] in ("prefix_lookup", "restore")})
++                     if e["kind"] in ("prefix_lookup", "restore")
++                     and "epoch" in e})
+     cache_keys = sorted({e["key"] for e in events
+-                         if e["kind"] in ("prefix_lookup", "restore")})
+-    declared_cache_ok = (
+-        len(declared_cache_keys) == n_streams
+-        and len(set(declared_cache_keys)) == n_streams
+-        and all(isinstance(k, str) and k for k in declared_cache_keys))
++                         if e["kind"] in ("prefix_lookup", "restore")
++                         and "key" in e})
+     cache_identities_ok = declared_cache_ok and sorted(declared_cache_keys) == cache_keys
+     if not cache_identities_ok:
+         problems.append("arm must declare one unique cache key per stream matching its events")
+@@ -513,6 +734,8 @@
+               and gates["every_step_commits"] and gates["has_steps"]
+               and gates["history_declared"] and gates["history_identities"]
+               and gates["cache_identities"] and gates["primary_history"]
++              and not restore_invalid and not prefill_division_invalid
++              and not visible_invalid and not completion_invalid
+               and (not gates["prefill_evidence"] or gates["prefill_counts"])):
+         status = "invalid"
+     elif not gates["evidence_complete"]:

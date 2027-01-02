@@ -1,0 +1,416 @@
+--- a/runtime/src/decision_capture.hpp
++++ b/runtime/src/decision_capture.hpp
+@@ -20,6 +20,8 @@
+ inline constexpr uint32_t kMaxDecisions = 576u; // kSpecBatchRows
+ inline constexpr uint32_t kPickBytes = 6u; // float score + uint16 local over wire
+ inline constexpr uint32_t kTierABytes = 0u; // extra wire bytes, see record
++// Upper bound for one complete record JSON, excluding the NUL terminator.
++inline constexpr size_t kMaxDecisionJsonBytes = 1088u;
+ 
+ inline uint64_t mix64(uint64_t x) {
+     x += 0x9e3779b97f4a7c15ULL;
+@@ -128,44 +130,62 @@
+ static_assert(sizeof(DecisionRecord) <= 384u);
+ 
+ // Compact single-line JSON: ~1 field group per line is avoided; keys are 1-4 chars.
++// out == nullptr returns the required byte count. Otherwise returns 0 and leaves
++// out untouched if cap cannot hold the complete object plus its terminator.
+ inline size_t render_json(char *out, size_t cap, const DecisionRecord &d) {
+-    if (!cap) return 0;
+-    size_t n = 0;
+-    auto put = [&](const char *fmt, auto... args) {
+-        if (n >= cap) return;
+-        int r = std::snprintf(out + n, cap - n, fmt, args...);
+-        if (r > 0) n = std::min(cap, n + size_t(r));
++    auto format = [&](char *dst, size_t dst_cap) -> size_t {
++        size_t n = 0;
++        bool failed = false;
++        auto put = [&](const char *fmt, auto... args) {
++            if (failed) return;
++            if (!dst) {
++                const int r = std::snprintf(nullptr, 0, fmt, args...);
++                if (r < 0) { failed = true; return; }
++                n += size_t(r);
++                return;
++            }
++            if (n >= dst_cap) { failed = true; return; }
++            const size_t rem = dst_cap - n;
++            const int r = std::snprintf(dst + n, rem, fmt, args...);
++            if (r < 0 || size_t(r) >= rem) { failed = true; return; }
++            n += size_t(r);
++        };
++        put("{\"o\":%u,\"r\":%u,\"s\":%u,\"g\":%llu,\"sl\":%u,\"es\":%u,"
++            "\"seq\":%u,\"st\":%llu,\"ss\":%u,",
++            d.emitted, d.rank, d.slot, (unsigned long long)d.alloc_gen, d.slot_index,
++            d.engine_slot, d.seq_id, (unsigned long long)d.step_id, d.step_seq);
++        put("\"in\":{\"pl\":%u,\"ph\":[\"%016llx\",\"%016llx\"],\"pos\":%u,\"tok\":%u,"
++            "\"k\":%u,\"fl\":%u,\"msk\":%u,\"row\":%u,\"rows\":%u,\"off\":%u,\"cnt\":%u,",
++            d.prior_len, (unsigned long long)d.prior_lo, (unsigned long long)d.prior_hi,
++            d.abs_pos, d.in_token, d.kind, d.row_flags, d.mask, d.row_index, d.rows,
++            d.token_offset, d.token_count);
++        put("\"pf\":%u,\"cell\":%u,\"ns\":%u,"
++            "\"pg\":[%u,%u,\"%016llx\",\"%016llx\"],"
++            "\"pr\":[\"%016llx\",%u,%u,%u,%u,[",
++            d.plan_flags, d.spec_cell, d.nslots, d.pages_used, d.page_last,
++            (unsigned long long)d.pages_lo, (unsigned long long)d.pages_hi,
++            (unsigned long long)d.prefix_scope, d.prefix_target, d.prefix_id,
++            d.prefix_start, d.prefix_end);
++        for (uint32_t i = 0; i < kCuts; ++i) put("%s%u", i ? "," : "", d.prefix_cuts[i]);
++        put("]],\"pd\":[\"%016llx\",\"%016llx\"]},",
++            (unsigned long long)d.prefix_digest_lo, (unsigned long long)d.prefix_digest_hi);
++        put("\"sp\":[%u,%u,%u,%u,%u,%u,%u,\"%016llx\"],\"ds\":[%u,%u],",
++            d.temp_bits, d.top_p_bits, d.top_k, d.max_tokens, d.eos_id, d.sp_flags,
++            d.external_source, (unsigned long long)d.seed, d.draft_source, d.eos_hit);
++        put("%s", "\"pk\":[");
++        for (uint32_t r = 0; r < kRanks; ++r)
++            put("%s[%u,%u,%u]", r ? "," : "", d.pick.tok[r], d.pick.score_bits[r],
++                d.pick.shard_chk[r]);
++        put("],\"win\":[%u,%u,%u],\"prs\":%u,\"out\":%u,\"ev\":%u,\"t\":%u}",
++            d.pick.winner, d.pick.winner_rank, d.pick.ranks_present, d.pick.ranks_present,
++            d.out_token, d.event_flags, d.tier);
++        return failed ? 0u : n;
+     };
+-    put("{\"o\":%u,\"r\":%u,\"s\":%u,\"g\":%llu,\"sl\":%u,\"es\":%u,"
+-        "\"seq\":%u,\"st\":%llu,\"ss\":%u,",
+-        d.emitted, d.rank, d.slot, (unsigned long long)d.alloc_gen, d.slot_index,
+-        d.engine_slot, d.seq_id, (unsigned long long)d.step_id, d.step_seq);
+-    put("\"in\":{\"pl\":%u,\"ph\":[\"%016llx\",\"%016llx\"],\"pos\":%u,\"tok\":%u,"
+-        "\"k\":%u,\"fl\":%u,\"msk\":%u,\"row\":%u,\"rows\":%u,\"off\":%u,\"cnt\":%u,",
+-        d.prior_len, (unsigned long long)d.prior_lo, (unsigned long long)d.prior_hi,
+-        d.abs_pos, d.in_token, d.kind, d.row_flags, d.mask, d.row_index, d.rows,
+-        d.token_offset, d.token_count);
+-    put("\"pf\":%u,\"cell\":%u,\"ns\":%u,"
+-        "\"pg\":[%u,%u,\"%016llx\",\"%016llx\"],"
+-        "\"pr\":[\"%016llx\",%u,%u,%u,%u,[",
+-        d.plan_flags, d.spec_cell, d.nslots, d.pages_used, d.page_last,
+-        (unsigned long long)d.pages_lo, (unsigned long long)d.pages_hi,
+-        (unsigned long long)d.prefix_scope, d.prefix_target, d.prefix_id, d.prefix_start,
+-        d.prefix_end);
+-    for (uint32_t i = 0; i < kCuts; ++i) put("%s%u", i ? "," : "", d.prefix_cuts[i]);
+-    put("]],\"pd\":[\"%016llx\",\"%016llx\"]},",
+-        (unsigned long long)d.prefix_digest_lo, (unsigned long long)d.prefix_digest_hi);
+-    put("\"sp\":[%u,%u,%u,%u,%u,%u,%u,\"%016llx\"],\"ds\":[%u,%u],",
+-        d.temp_bits, d.top_p_bits, d.top_k, d.max_tokens, d.eos_id, d.sp_flags,
+-        d.external_source, (unsigned long long)d.seed, d.draft_source, d.eos_hit);
+-    put("%s", "\"pk\":[");
+-    for (uint32_t r = 0; r < kRanks; ++r)
+-        put("%s[%u,%u,%u]", r ? "," : "", d.pick.tok[r], d.pick.score_bits[r],
+-            d.pick.shard_chk[r]);
+-    put("],\"win\":[%u,%u,%u],\"prs\":%u,\"out\":%u,\"ev\":%u,\"t\":%u}",
+-        d.pick.winner, d.pick.winner_rank, d.pick.ranks_present, d.pick.ranks_present,
+-        d.out_token, d.event_flags, d.tier);
+-    return n;
++    const size_t need = format(nullptr, 0u);
++    if (!out) return need;
++    if (!need || need >= cap) return 0u;
++    const size_t wrote = format(out, cap);
++    return wrote == need ? wrote : 0u;
+ }
+ 
+ } // namespace hmrt::dec_cap
+--- a/runtime/src/spec_telemetry.hpp
++++ b/runtime/src/spec_telemetry.hpp
+@@ -1080,13 +1080,19 @@
+     void ensure() {
+         if (!storage) storage.reset(new (std::nothrow) char[kMaxRecordBytes]);
+         data = storage.get();
+-        if (!data) overflow = true;
++        overflow = data == nullptr;
+     }
+     void clear() {
+         ensure();
+         size = 0;
+         overflow = data == nullptr;
+     }
++    void scrub() {
++        if (storage) explicit_bzero(storage.get(), kMaxRecordBytes);
++        data = storage.get();
++        size = 0;
++        overflow = data == nullptr;
++    }
+     void append(const char *s, size_t n) {
+         if (overflow) return;
+         if (n > kMaxRecordBytes - size) {
+@@ -1501,6 +1507,8 @@
+     DeliveryCensus gen_delivery[kMaxSlotGens]{};
+     uint64_t callback_ns = 0;
+     // D222 per-ordinal decisions (bounded by kSpecBatchRows rows per step).
++    // Explicit synthetic opt-in only; ordinary telemetry never sets this.
++    bool synthetic_decisions = false;
+     std::array<dec_cap::DecisionRecord, dec_cap::kMaxDecisions> dec{};
+     uint32_t dec_n = 0;
+     // Run-wide observed census of interrupted streams and of prefill streams.
+@@ -1508,8 +1516,18 @@
+     ObservedCensus prefill{};
+     ObservedCensus slot_prefill[kMaxSlots]{};
+ 
+-    ~SpecState() { sink.stop(); }
++    ~SpecState() {
++        scrub_sensitive();
++        sink.stop();
++    }
+ 
++    void scrub_sensitive() {
++        explicit_bzero(dec.data(), dec.size() * sizeof(dec[0]));
++        dec_n = 0;
++        work_buf.scrub();
++        synthetic_decisions = false;
++    }
++
+     uint64_t now() const { return clock ? clock(clock_ctx) : 0u; }
+ 
+     // FILE* path is the offline/tmpfile serializer; it shares the exact same
+@@ -1656,6 +1674,10 @@
+         std::fill_n(by_s, kMaxSlots + 1u, Counts{});
+         std::fill_n(buckets, kBucketCount, Counts{});
+         scratch = StepScratch{};
++        explicit_bzero(dec.data(), dec.size() * sizeof(dec[0]));
++        dec_n = 0;
++        work_buf.scrub();
++        synthetic_decisions = false;
+         max_proposed_seen = 0;
+         step_seq = 0;
+         run_id = 0;
+@@ -1751,7 +1773,7 @@
+     }
+ 
+     void note_decision(const dec_cap::DecisionRecord &r) {
+-        if (!scratch.active) return;
++        if (!synthetic_decisions || !scratch.active) return;
+         if (dec_n >= dec_cap::kMaxDecisions) {
+             ++invariant_clamps;
+             return;
+@@ -1761,14 +1783,17 @@
+ 
+     bool run_v2() const { return interrupted.any() || prefill.any(); }
+ 
+-    bool step_v2() const {
+-        if (dec_n) return true;
++    bool step_v2_base() const {
+         if (scratch.interrupted.any() || scratch.prefill.any()) return true;
+         for (uint32_t i = 0; i < scratch.record_count; ++i)
+             if (scratch.rec[i].observed_known) return true;
+         return false;
+     }
+ 
++    bool step_v2() const {
++        return (synthetic_decisions && dec_n != 0u) || step_v2_base();
++    }
++
+     static const char *schema_id(bool v2) {
+         return v2 ? "halomesh.spec_telemetry.v2" : "halomesh.spec_telemetry.v1";
+     }
+@@ -2343,15 +2368,43 @@
+         write_delivery(out, scratch.delivery, scratch.callback_ns);
+         if (scratch.interrupted.any()) write_observed(out, "interrupted", scratch.interrupted);
+         if (scratch.prefill.any()) write_observed(out, "prefill", scratch.prefill);
+-        if (dec_n) {
+-            out.puts(",\"decisions\":[");
+-            char buf[640];
+-            for (uint32_t i = 0; i < dec_n; ++i) {
+-                if (i) out.put(',');
+-                const size_t dlen = dec_cap::render_json(buf, sizeof(buf), dec[i]);
+-                out.append(buf, dlen);
++        if (synthetic_decisions && dec_n) {
++            size_t json_bytes = 0;
++            bool fits = !out.overflow;
++            for (uint32_t i = 0; i < dec_n && fits; ++i) {
++                const size_t dlen = dec_cap::render_json(nullptr, 0u, dec[i]);
++                if (!dlen || dlen > dec_cap::kMaxDecisionJsonBytes ||
++                    dlen > kMaxRecordBytes - json_bytes) {
++                    fits = false;
++                    break;
++                }
++                json_bytes += dlen;
+             }
+-            out.put(']');
++            const size_t overhead = (sizeof(",\"decisions\":[") - 1u) +
++                                    (dec_n > 1u ? size_t(dec_n - 1u) : 0u) + 1u + 2u;
++            if (fits && out.size + overhead <= kMaxRecordBytes &&
++                json_bytes <= kMaxRecordBytes - out.size - overhead) {
++                out.puts(",\"decisions\":[");
++                char buf[dec_cap::kMaxDecisionJsonBytes];
++                for (uint32_t i = 0; i < dec_n; ++i) {
++                    if (i) out.put(',');
++                    const size_t dlen = dec_cap::render_json(buf, sizeof(buf), dec[i]);
++                    if (!dlen) {
++                        out.overflow = true;
++                        break;
++                    }
++                    out.append(buf, dlen);
++                }
++                if (!out.overflow) out.put(']');
++            } else if (!out.overflow && !step_v2_base()) {
++                // Fail closed: omit optional decisions and keep the base frame v1.
++                for (size_t i = 0; i + 4u <= out.size && i < 64u; ++i) {
++                    if (std::memcmp(out.data + i, ".v2\"", 4) == 0) {
++                        out.data[i + 2u] = '1';
++                        break;
++                    }
++                }
++            }
+         }
+         out.puts("}\n");
+     }
+@@ -3101,6 +3154,20 @@
+ 
+     bool enabled() const { return state_ != nullptr; }
+ 
++    // Explicit per-instance synthetic opt-in. No environment variable or global
++    // switch can enable per-token diagnostics; default is fail-closed off.
++    bool enable_synthetic_decisions(bool enabled = true) {
++        if (!state_) return false;
++        state_->synthetic_decisions = enabled;
++        return true;
++    }
++    bool synthetic_decisions_enabled() const {
++        return state_ && state_->synthetic_decisions;
++    }
++    void scrub_sensitive() {
++        if (state_) state_->scrub_sensitive();
++    }
++
+     bool start_output_fd(int fd) {
+         if (!state_) return false;
+         const bool ok = state_->sink.start(fd, !state_->final_published);
+@@ -3127,6 +3194,7 @@
+         if (!state_) return;
+         if (state_->final_published) return;
+         state_->sink.stop();
++        state_->scrub_sensitive();
+         state_->final_published = true;
+         state_->publish_diag(true);
+     }
+@@ -3217,7 +3285,7 @@
+         if (state_) state_->note_prefill_stream(slot, c);
+     }
+     void note_decision(const dec_cap::DecisionRecord &r) {
+-        if (state_) state_->note_decision(r);
++        if (state_ && state_->synthetic_decisions) state_->note_decision(r);
+     }
+     uint64_t run_id_public() const { return state_ ? state_->run_id : 0u; }
+     uint32_t step_seq_public() const { return state_ ? uint32_t(state_->step_seq) : 0u; }
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -537,7 +537,8 @@
+         const uint32_t n = std::min(kInlinePicks, limit - off);
+         float scores[kInlinePicks];
+         std::memcpy(scores, e.arg_host_buf + rows + off, n * sizeof(float));
+-        dec_cap::PickTrace *tr = e.spec_telemetry.enabled() && off + n <= e.dec_picks.size()
++        dec_cap::PickTrace *tr = e.spec_telemetry.synthetic_decisions_enabled() &&
++                                         off + n <= e.dec_picks.size()
+                                      ? e.dec_picks.data() + off : nullptr;
+         auto st = inline_pick_batch(e, scores, e.arg_host_buf + off, n, out.data() + off, tr);
+         if (st != HM_ENGINE_OK) return st;
+@@ -2428,7 +2429,7 @@
+             float scores[kInlinePicks];
+             std::memcpy(scores,e.arg_host_buf+head.size+i,n*sizeof(float));
+             dec_cap::PickTrace tr[kInlinePicks];
+-            const bool cap = e.spec_telemetry.enabled();
++            const bool cap = e.spec_telemetry.synthetic_decisions_enabled();
+             st = inline_pick_batch(e,scores,e.arg_host_buf+i,n,picks+i,cap?tr:nullptr);
+             if (st != HM_ENGINE_OK) return st;
+             if (cap)
+@@ -2910,7 +2911,8 @@
+         }
+     }
+     ++s.emitted;
+-    s.history.append(token, engine.suffix_limit != 0);
++    s.history.append(token, engine.suffix_limit != 0,
++                     engine.spec_telemetry.synthetic_decisions_enabled());
+     // Counted after the append: a token whose callback threw never got here.
+     if (timed && stream) ++stream->committed;
+     if (eos) s.finished = true;
+@@ -2990,6 +2992,7 @@
+     uint32_t rows = uint32_t(plan.rows.size());
+     if (rows > uint32_t(kMaxRows)) return HM_ENGINE_E_CAPACITY;
+     const bool spec_telem_on = e.spec_telemetry.enabled();
++    const bool dec_capture_on = e.spec_telemetry.synthetic_decisions_enabled();
+     const bool multi = plan.spec_verify && plan.slots.size() > 1;
+     if (multi && !valid_spec_batch(plan)) return HM_ENGINE_E_PROTOCOL;
+     if (plan.spec_verify && !multi) {
+@@ -3057,7 +3060,7 @@
+         }
+         s->pending_q_deterministic |= learned_one_hot;
+     }
+-    if (e.spec_telemetry.enabled()) {
++    if (dec_capture_on) {
+         e.dec_picks.assign(size_t(rows), dec_cap::PickTrace{});
+         for (auto &pt : e.dec_picks) {
+             for (auto &t : pt.tok) t = UINT32_MAX;
+@@ -3157,7 +3160,7 @@
+                     return HM_ENGINE_E_PROTOCOL;
+                 continue;
+             }
+-            seq.history.append(row.token_id, e.suffix_limit != 0);
++            seq.history.append(row.token_id, e.suffix_limit != 0, dec_capture_on);
+             const uint32_t end = seq.history.end;
+             if (end > seq.prefix_end || end%kWindow) continue;
+             static_assert(TokenHistory::capacity%kWindow == 0);
+@@ -3408,7 +3411,7 @@
+     cb_time.sink = &sink;
+     auto note_decision = [&](SeqState &s, unsigned slot_i, uint32_t row, uint32_t tok,
+                              uint8_t in_run) {
+-        if (!spec_telem_on || row >= plan.rows.size() || slot_i >= plan.slots.size()) return;
++        if (!dec_capture_on || row >= plan.rows.size() || slot_i >= plan.slots.size()) return;
+         e.spec_telemetry.note_decision(
+             build_decision(e, s, plan, plan.slots[slot_i], slot_i, row, tok, in_run));
+     };
+--- a/runtime/src/spec.cpp
++++ b/runtime/src/spec.cpp
+@@ -957,11 +957,11 @@
+     if (!latest.empty()) previous.resize(size);
+ }
+ 
+-void TokenHistory::append(uint32_t token, bool index) {
++void TokenHistory::append(uint32_t token, bool index, bool capture_chain) {
+     const uint32_t pos = end, slot = pos % capacity;
+     if (slot >= tokens.size()) grow(slot, index);
+     tokens[slot] = token;
+-    dec_cap::chain_step(chain_lo, chain_hi, token, pos);
++    if (capture_chain) dec_cap::chain_step(chain_lo, chain_hi, token, pos);
+     ++end;
+     if (previous.empty()) return;
+     // Roll the four-token polynomial modulo 2^64, dropping the oldest term.
+--- a/runtime/src/prefix.cpp
++++ b/runtime/src/prefix.cpp
+@@ -755,7 +755,9 @@
+     auto &cp = e.prefixes[id];
+     s.history = {};
+     s.history.begin = s.history.end = cp.token_end-uint32_t(cp.tail.size());
+-    for (auto token : cp.tail) s.history.append(token, e.suffix_limit != 0);
++    for (auto token : cp.tail)
++        s.history.append(token, e.suffix_limit != 0,
++                         e.spec_telemetry.synthetic_decisions_enabled());
+     s.processed = cp.token_end;
+     s.prefix = cp.key;
+     std::copy_n(cp.eng_hist, 3, s.eng_hist);
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -474,7 +474,7 @@
+     std::vector<uint32_t> tokens, previous, latest;
+     uint32_t end = 0, begin = 0;
+     uint32_t at(uint32_t pos) const { return tokens[pos % capacity]; }
+-    void append(uint32_t token, bool index = true);
++    void append(uint32_t token, bool index = true, bool capture_chain = false);
+     uint64_t chain_lo = 0, chain_hi = 0; // D222 rolling prompt+commit identity
+     void scrub() {
+         scrub_host_vec(tokens, false);
+--- a/runtime/src/engine.cpp
++++ b/runtime/src/engine.cpp
+@@ -312,6 +312,7 @@
+     scrub_host_vec(e.dspine2_rank_vals, true);
+     scrub_host_vec(e.plan.rows, false);
+     scrub_host_vec(e.plan.slots, false);
++    scrub_host_vec(e.dec_picks, false);
+     explicit_bzero(e.plan.spec_drafts, sizeof(e.plan.spec_drafts));
+     e.plan.clear();
+     if (!dma_safe) return;
+@@ -1577,6 +1578,7 @@
+     } catch (...) {
+     }
+     e.spec_telemetry.stop_output();
++    e.spec_telemetry.scrub_sensitive();
+     if (!drained) {
+         // A live prefill worker still references Engine and RDMA; keep both
+         // allocations alive for the worker to observe cancellation and finish.

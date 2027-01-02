@@ -1,0 +1,621 @@
+--- a/src/md1_controller.py
++++ b/src/md1_controller.py
+@@ -158,8 +158,28 @@
+ # journal
+ # --------------------------------------------------------------------------
+ 
++_ARM_IDENTITY = ("pair", "order", "slot", "arm", "epoch", "start_ns")
++_ARM_STATUSES = frozenset({"ok", "failed", "invalid", "incomplete"})
++_OUTCOMES = frozenset({"change", "no_change", "inconclusive", "void"})
++
++
++def _is_int(value):
++    return type(value) is int
++
++
++def _record_fields(problems, idx, rec, allowed, required):
++    keys = set(rec)
++    missing = sorted(required - keys)
++    extra = sorted(keys - allowed)
++    if missing:
++        problems.append("journal record %d missing fields %s" % (idx, missing))
++    if extra:
++        problems.append("journal record %d has unexpected fields %s" % (idx, extra))
++    return not missing and not extra
++
++
+ def journal_state(path: Path):
+-    """Strict closed-state check over the append-only journal."""
++    """Strict closed-state machine binding order, label, epoch, delta and closure."""
+     problems = []
+     if not path.exists():
+         return True, problems, 0
+@@ -169,60 +189,384 @@
+         if not line:
+             continue
+         try:
+-            records.append(json.loads(line))
++            rec = json.loads(line)
+         except ValueError:
+             problems.append("journal line %d is not valid JSON" % (i + 1))
+             return False, problems, len(records)
++        if type(rec) is not dict:
++            problems.append("journal line %d is not an object" % (i + 1))
++            return False, problems, len(records)
++        records.append(rec)
+     if not records:
+         problems.append("journal exists but holds no records")
+         return False, problems, 0
+-    if records[-1].get("type") != "run_close":
+-        problems.append("last journal record is %r, not run_close" % records[-1].get("type"))
+-    open_arms, open_leases = {}, {}
++
++    run = None
+     closed = False
+-    for r in records:
++    open_arm = None
++    open_lease = None
++    lease_seen = set()
++    expected_lease = 0
++    expected_pair = 0
++    phase = None
++    first_slot = None
++    first_end = None
++    pending_arm_gap = None
++    pending_pair_gap = None
++    last_pair = None
++    last_pair_hi = None
++    pair_ns = {}
++    pair_extents = {}
++
++    def check_arm_slot(rec):
++        pair, order, slot = rec.get("pair"), rec.get("order"), rec.get("slot")
++        arm, epoch = rec.get("arm"), rec.get("epoch")
++        if not _is_int(pair) or pair < 0:
++            problems.append("arm record pair %r is not a non-negative integer" % (pair,))
++            return
++        if not _is_int(epoch) or epoch < 0:
++            problems.append("arm record epoch %r is not a non-negative integer" % (epoch,))
++        want_order = "AB" if pair % 2 == 0 else "BA"
++        if order != want_order:
++            problems.append("arm pair %d order %r does not match %s"
++                            % (pair, order, want_order))
++        if slot not in ("baseline", "candidate"):
++            problems.append("arm pair %d slot %r is unknown" % (pair, slot))
++            return
++        want_epoch = 2 * pair + (1 if slot == "baseline" else 2)
++        if epoch != want_epoch:
++            problems.append("arm pair %d slot %s epoch %r does not match %d"
++                            % (pair, slot, epoch, want_epoch))
++        if type(arm) is not str or not arm:
++            problems.append("arm pair %d slot %s label is not a non-empty string"
++                            % (pair, slot))
++            return
++        if slot == "baseline":
++            want_arm = "original"
++        elif run is not None and run.get("negative") is True:
++            want_arm = "original"
++        elif run is not None and type(run.get("candidate")) is str:
++            want_arm = run["candidate"]
++        else:
++            want_arm = None
++        if want_arm is not None and arm != want_arm:
++            problems.append("arm pair %d slot %s label %r does not match %r"
++                            % (pair, slot, arm, want_arm))
++
++    for idx, r in enumerate(records, 1):
+         t = r.get("type")
+-        if closed and t != "run_open":
+-            problems.append("record %r follows run_close" % (t,))
++        if type(t) is not str:
++            problems.append("journal record %d has no string type" % idx)
+             continue
+         if t == "run_open":
+-            if open_arms or open_leases:
+-                problems.append("run_open while arms or leases were open")
++            if run is not None:
++                problems.append("run_open while run %r is open" % (run.get("run_id"),))
++                continue
++            _record_fields(problems, idx, r,
++                           {"type", "run_id", "candidate", "negative"},
++                           {"type", "run_id"})
++            if type(r.get("run_id")) is not str or not r.get("run_id"):
++                problems.append("run_open run_id must be a non-empty string")
++            if "candidate" in r and (type(r["candidate"]) is not str
++                                     or not r["candidate"]):
++                problems.append("run_open candidate must be a non-empty string")
++            if "negative" in r and type(r["negative"]) is not bool:
++                problems.append("run_open negative must be a bool")
++            run = r
+             closed = False
+-        elif t == "arm_open":
+-            key = (r.get("pair"), r.get("slot"))
+-            if key in open_arms:
+-                problems.append("arm_open twice for pair %s slot %s" % key)
+-            open_arms[key] = r
+-        elif t == "arm_close":
+-            key = (r.get("pair"), r.get("slot"))
+-            if key not in open_arms:
+-                problems.append("arm_close without arm_open for pair %s slot %s" % key)
++            open_arm = open_lease = None
++            lease_seen = set()
++            expected_lease = expected_pair = 0
++            phase = first_slot = first_end = None
++            pending_arm_gap = pending_pair_gap = None
++            last_pair = last_pair_hi = None
++            pair_ns, pair_extents = {}, {}
++            continue
++        if run is None:
++            if closed:
++                problems.append("record %r follows run_close" % (t,))
++            else:
++                problems.append("record %r before run_open" % (t,))
++            continue
++        if t == "lease_open":
++            _record_fields(problems, idx, r, {"type", "epoch"}, {"type", "epoch"})
++            e = r.get("epoch")
++            if not _is_int(e) or e < 0:
++                problems.append("lease_open epoch %r is not a non-negative integer" % (e,))
++            else:
++                if open_lease is not None:
++                    problems.append("lease_open while lease %s was open" % (open_lease,))
++                if e in lease_seen:
++                    problems.append("lease epoch %s repeated" % e)
++                if e != expected_lease:
++                    problems.append("lease epoch %s is not the expected %d"
++                                    % (e, expected_lease))
++                open_lease = e
++                lease_seen.add(e)
++            phase = "expect_first"
++            pair_extents = {}
++            pending_arm_gap = None
++            first_slot = first_end = None
++            continue
++        if t == "lease_close":
++            _record_fields(problems, idx, r, {"type", "epoch"}, {"type", "epoch"})
++            e = r.get("epoch")
++            if open_lease is None:
++                problems.append("lease_close without lease_open for epoch %s" % (e,))
++            elif e != open_lease:
++                problems.append("lease_close epoch %s does not match open lease %s"
++                                % (e, open_lease))
+             else:
+-                del open_arms[key]
+-        elif t == "lease_open":
+-            open_leases[r.get("epoch")] = r
+-        elif t == "lease_close":
+-            if r.get("epoch") not in open_leases:
+-                problems.append("lease_close without lease_open for epoch %s" % r.get("epoch"))
++                if phase not in ("expect_first", "second_closed"):
++                    problems.append("lease_close with incomplete pair %d" % expected_pair)
++                expected_lease += 1
++                open_lease = None
++            phase = None
++            pair_extents = {}
++            pending_arm_gap = None
++            continue
++        if t == "arm_open":
++            allowed = {"type"} | set(_ARM_IDENTITY)
++            _record_fields(problems, idx, r, allowed, allowed)
++            pair, order, slot = r.get("pair"), r.get("order"), r.get("slot")
++            if not _is_int(r.get("start_ns")):
++                problems.append("arm_open pair %r start_ns %r is not an integer"
++                                % (pair, r.get("start_ns")))
++            if phase == "expect_first":
++                if open_arm is not None:
++                    problems.append("arm_open while pair %s slot %s was open"
++                                    % (open_arm.get("pair"), open_arm.get("slot")))
++                if open_lease is None:
++                    problems.append("arm_open without lease_open")
++                check_arm_slot(r)
++                if _is_int(pair):
++                    if pair != expected_pair:
++                        problems.append("arm_open pair %s is not expected pair %d"
++                                        % (pair, expected_pair))
++                    if _is_int(open_lease) and pair != open_lease:
++                        problems.append("arm_open pair %s does not match lease epoch %s"
++                                        % (pair, open_lease))
++                    want_slot = "baseline" if pair % 2 == 0 else "candidate"
++                    if slot != want_slot:
++                        problems.append("arm_open pair %s first slot %r does not match %s"
++                                        % (pair, slot, want_slot))
++                    if pair > 0 and pending_pair_gap is None:
++                        problems.append("missing interruption between pair %d and pair %d"
++                                        % (pair - 1, pair))
++                    if pending_pair_gap is not None \
++                            and pending_pair_gap.get("next_pair") != pair:
++                        problems.append("between-pair interruption does not lead to pair %s"
++                                        % pair)
++                first_slot, first_end = slot, None
++                pair_extents = {}
++                open_arm = dict(r)
++                phase = "first_open"
++            elif phase == "expect_second":
++                if open_arm is not None:
++                    problems.append("arm_open while pair %s slot %s was open"
++                                    % (open_arm.get("pair"), open_arm.get("slot")))
++                check_arm_slot(r)
++                want_slot = "candidate" if first_slot == "baseline" else "baseline"
++                if slot != want_slot:
++                    problems.append("second arm_open slot %r does not match %s"
++                                    % (slot, want_slot))
++                if pending_arm_gap is None:
++                    problems.append("second arm_open without interruption record")
++                else:
++                    if pair != pending_arm_gap.get("pair"):
++                        problems.append("interruption pair does not match second arm pair")
++                    if order != pending_arm_gap.get("order"):
++                        problems.append("interruption order does not match second arm")
++                    if slot != pending_arm_gap.get("to_slot"):
++                        problems.append("interruption to_slot does not match second arm")
++                    start_ns = r.get("start_ns")
++                    if _is_int(start_ns) and _is_int(first_end):
++                        delta = start_ns - first_end
++                        if pending_arm_gap.get("delta") != delta:
++                            problems.append("arm interruption delta %r does not equal "
++                                            "observed gap %d"
++                                            % (pending_arm_gap.get("delta"), delta))
++                open_arm = dict(r)
++                pending_arm_gap = None
++                phase = "second_open"
+             else:
+-                del open_leases[r.get("epoch")]
+-        elif t == "interruption":
+-            if r.get("ns") is None:
+-                problems.append("interruption record without a duration")
+-        elif t == "attempt_interrupted":
++                problems.append("arm_open in unexpected phase %r" % (phase,))
++                if open_arm is None:
++                    open_arm = dict(r)
++            continue
++        if t == "arm_close":
++            allowed = {"type", "status", "end_ns"} | set(_ARM_IDENTITY)
++            _record_fields(problems, idx, r, allowed, allowed)
++            if open_arm is None:
++                problems.append("arm_close without arm_open for pair %s slot %s"
++                                % (r.get("pair"), r.get("slot")))
++                continue
++            for f in _ARM_IDENTITY:
++                if r.get(f) != open_arm.get(f):
++                    problems.append("arm_close %s %r does not match arm_open %r"
++                                    % (f, r.get(f), open_arm.get(f)))
++            if r.get("status") not in _ARM_STATUSES:
++                problems.append("arm_close status %r is not a known arm status"
++                                % (r.get("status"),))
++            start_ns, end_ns = r.get("start_ns"), r.get("end_ns")
++            if not _is_int(end_ns):
++                problems.append("arm_close end_ns %r is not an integer" % (end_ns,))
++            elif _is_int(start_ns) and end_ns < start_ns:
++                problems.append("arm_close end_ns %d is before start_ns %d"
++                                % (end_ns, start_ns))
++            if phase == "first_open":
++                first_slot = open_arm.get("slot")
++                first_end = end_ns if _is_int(end_ns) else None
++                pair_extents = {first_slot: (start_ns, end_ns)}
++                open_arm = None
++                phase = "first_closed"
++            elif phase == "second_open":
++                slot2 = open_arm.get("slot")
++                pair_extents[slot2] = (start_ns, end_ns)
++                pair = open_arm.get("pair")
++                a = pair_extents.get(first_slot)
++                b = pair_extents.get(slot2)
++                if a and b and all(_is_int(v) for v in a + b):
++                    lo = min(a[0], b[0])
++                    hi = max(a[1], b[1])
++                    if _is_int(pair) and pair > 0:
++                        if pending_pair_gap is None:
++                            problems.append("missing interruption between pair %d and pair %d"
++                                            % (pair - 1, pair))
++                        else:
++                            pg = pending_pair_gap
++                            if pg.get("pair") != last_pair \
++                                    or pg.get("next_pair") != pair:
++                                problems.append("between-pair interruption endpoints do not "
++                                                "match pairs %s/%s" % (last_pair, pair))
++                            elif _is_int(last_pair_hi):
++                                gap = lo - last_pair_hi
++                                if pg.get("delta") != gap:
++                                    problems.append("between-pair delta %r does not equal "
++                                                    "observed gap %d"
++                                                    % (pg.get("delta"), gap))
++                    last_pair, last_pair_hi = pair, hi
++                    if _is_int(pair):
++                        expected_pair = pair + 1
++                    pending_pair_gap = None
++                open_arm = None
++                phase = "second_closed"
++            else:
++                problems.append("arm_close in unexpected phase %r" % (phase,))
++                open_arm = None
++            continue
++        if t == "interruption":
++            scope = r.get("scope")
++            if scope == "arms":
++                allowed = {"type", "scope", "pair", "order", "from_slot", "to_slot",
++                           "ns", "delta"}
++                _record_fields(problems, idx, r, allowed, allowed)
++                if phase != "first_closed":
++                    problems.append("arm interruption in unexpected phase %r" % (phase,))
++                    continue
++                pair, order = r.get("pair"), r.get("order")
++                ns, delta = r.get("ns"), r.get("delta")
++                if not _is_int(ns) or ns <= 0:
++                    problems.append("interruption ns %r must be a positive integer" % (ns,))
++                if not _is_int(delta):
++                    problems.append("interruption delta %r is not an integer" % (delta,))
++                elif _is_int(ns) and delta < ns:
++                    problems.append("interruption delta %d is below declared ns %d"
++                                    % (delta, ns))
++                want_order = "AB" if _is_int(pair) and pair % 2 == 0 else "BA"
++                want_to = "candidate" if first_slot == "baseline" else "baseline"
++                if _is_int(pair) and pair != expected_pair:
++                    problems.append("arm interruption pair %r is not expected pair %d"
++                                    % (pair, expected_pair))
++                if order != want_order:
++                    problems.append("arm interruption order %r does not match %s"
++                                    % (order, want_order))
++                if r.get("from_slot") != first_slot:
++                    problems.append("arm interruption from_slot %r does not match %r"
++                                    % (r.get("from_slot"), first_slot))
++                if r.get("to_slot") != want_to:
++                    problems.append("arm interruption to_slot %r does not match %r"
++                                    % (r.get("to_slot"), want_to))
++                if _is_int(pair):
++                    pair_ns[pair] = ns
++                pending_arm_gap = dict(r)
++                phase = "expect_second"
++            elif scope == "pairs":
++                allowed = {"type", "scope", "pair", "next_pair", "ns", "delta"}
++                _record_fields(problems, idx, r, allowed, allowed)
++                if open_lease is not None or open_arm is not None:
++                    problems.append("between-pair interruption while lease or arm is open")
++                pair, next_pair = r.get("pair"), r.get("next_pair")
++                ns, delta = r.get("ns"), r.get("delta")
++                if not _is_int(ns) or ns <= 0:
++                    problems.append("interruption ns %r must be a positive integer" % (ns,))
++                if not _is_int(delta):
++                    problems.append("interruption delta %r is not an integer" % (delta,))
++                elif _is_int(ns) and delta < ns:
++                    problems.append("interruption delta %d is below declared ns %d"
++                                    % (delta, ns))
++                if last_pair is None or pair != last_pair:
++                    problems.append("between-pair interruption pair %r is not last pair %r"
++                                    % (pair, last_pair))
++                if not _is_int(next_pair) or not _is_int(pair) or next_pair != pair + 1:
++                    problems.append("between-pair interruption next_pair %r is not pair+1"
++                                    % (next_pair,))
++                if pending_pair_gap is not None:
++                    problems.append("redundant between-pair interruption for pair %s"
++                                    % (pair,))
++                if _is_int(pair) and pair in pair_ns and ns != pair_ns[pair]:
++                    problems.append("between-pair interruption ns %r differs from pair %d ns %r"
++                                    % (ns, pair, pair_ns[pair]))
++                pending_pair_gap = dict(r)
++            else:
++                problems.append("interruption has unknown scope %r" % (scope,))
++                if r.get("ns") is None:
++                    problems.append("interruption record without a duration")
++            continue
++        if t == "attempt_interrupted":
++            _record_fields(problems, idx, r, {"type", "run_id", "pair", "reason"},
++                           {"type"})
+             problems.append("attempt was interrupted at pair %s and can never be resumed"
+                             % (r.get("pair"),))
+-        elif t == "run_close":
++            continue
++        if t == "run_close":
++            allowed = {"type", "run_id", "outcome"}
++            _record_fields(problems, idx, r, allowed, allowed)
++            if r.get("run_id") != run.get("run_id"):
++                problems.append("run_close run_id %r does not match run_open %r"
++                                % (r.get("run_id"), run.get("run_id")))
++            if r.get("outcome") not in _OUTCOMES:
++                problems.append("run_close outcome %r is not a known outcome"
++                                % (r.get("outcome"),))
++            if open_arm is not None:
++                problems.append("arm left open: pair %s slot %s"
++                                % (open_arm.get("pair"), open_arm.get("slot")))
++            if open_lease is not None:
++                problems.append("cache lease left open: epoch %s" % (open_lease,))
++            if phase not in (None, "second_closed"):
++                problems.append("run_close with incomplete pair %d" % expected_pair)
++            if pending_pair_gap is not None:
++                problems.append("between-pair interruption after pair %s has no next pair"
++                                % (pending_pair_gap.get("pair"),))
+             closed = True
+-        else:
+-            problems.append("unknown journal record type %r" % (t,))
+-    for key in sorted(open_arms):
+-        problems.append("arm left open: pair %s slot %s" % key)
+-    for epoch in sorted(open_leases):
+-        problems.append("cache lease left open: epoch %s" % epoch)
+-    if not closed:
++            run = open_arm = open_lease = None
++            phase = None
++            pending_arm_gap = pending_pair_gap = None
++            continue
++        problems.append("unknown journal record type %r" % (t,))
++
++    if run is not None:
+         problems.append("run was never closed")
++        if open_arm is not None:
++            problems.append("arm left open: pair %s slot %s"
++                            % (open_arm.get("pair"), open_arm.get("slot")))
++        if open_lease is not None:
++            problems.append("cache lease left open: epoch %s" % (open_lease,))
++        if pending_pair_gap is not None:
++            problems.append("between-pair interruption after pair %s has no next pair"
++                            % (pending_pair_gap.get("pair"),))
++        if phase not in (None, "second_closed"):
++            problems.append("pair %d was left incomplete at %r" % (expected_pair, phase))
+     return (not problems), problems, len(records)
+ 
+ 
+@@ -231,6 +575,75 @@
+         fh.write(json.dumps(record, sort_keys=True) + "\n")
+ 
+ 
++def _journal_records(path: Path):
++    out = []
++    for line in Path(path).read_text(encoding="utf-8").splitlines():
++        line = line.strip()
++        if line:
++            out.append(json.loads(line))
++    return out
++
++
++def journal_expected(results, run_id, outcome, interruption_ns,
++                     candidate_arm, negative):
++    """Bind every journal field to the generated arm results and event extents."""
++    records = [{"type": "run_open", "run_id": run_id, "candidate": candidate_arm,
++                "negative": negative}]
++    for idx, res in enumerate(results):
++        p = res["pair"]
++        if idx:
++            prev = results[idx - 1]
++            prev_hi = max(prev["baseline"]["max_event_ns"],
++                          prev["candidate"]["max_event_ns"])
++            lo = min(res["baseline"]["min_event_ns"], res["candidate"]["min_event_ns"])
++            records.append({"type": "interruption", "scope": "pairs",
++                            "pair": prev["pair"], "next_pair": p,
++                            "ns": interruption_ns, "delta": lo - prev_hi})
++        order = res["order"]
++        first, second = (("baseline", "candidate") if order == "AB"
++                         else ("candidate", "baseline"))
++        records.append({"type": "lease_open", "epoch": idx})
++        for pos, slot in enumerate((first, second)):
++            side = res[slot]
++            opened = {"type": "arm_open", "pair": p, "order": order, "slot": slot,
++                      "arm": side["arm"], "epoch": side["cache_epoch"],
++                      "start_ns": side["min_event_ns"]}
++            closed_arm = dict(opened)
++            closed_arm.update({"type": "arm_close", "status": side["status"],
++                               "end_ns": side["max_event_ns"]})
++            records.append(opened)
++            records.append(closed_arm)
++            if pos == 0:
++                records.append({"type": "interruption", "scope": "arms", "pair": p,
++                                "order": order, "from_slot": first,
++                                "to_slot": second, "ns": interruption_ns,
++                                "delta": res["observed_interruption_ns"]})
++        records.append({"type": "lease_close", "epoch": idx})
++    records.append({"type": "run_close", "run_id": run_id, "outcome": outcome})
++    return records
++
++
++def journal_verify(path: Path, results, run_id, outcome, interruption_ns,
++                   candidate_arm, negative):
++    """State-machine closure plus exact equality with the generated event binding."""
++    ok, problems, _ = journal_state(path)
++    problems = list(problems)
++    try:
++        got = _journal_records(path)
++    except (ValueError, OSError) as exc:
++        return False, problems + ["journal cannot be read: %s" % exc]
++    expected = journal_expected(results, run_id, outcome, interruption_ns,
++                                candidate_arm, negative)
++    if got != expected:
++        detail = "record count %d != %d" % (len(got), len(expected))
++        for i in range(min(len(got), len(expected))):
++            if got[i] != expected[i]:
++                detail = "record %d %r != expected %r" % (i, got[i], expected[i])
++                break
++        problems.append("journal does not match generated events/results: " + detail)
++    return (not problems), problems
++
++
+ # --------------------------------------------------------------------------
+ # arm analysis
+ # --------------------------------------------------------------------------
+@@ -748,36 +1161,60 @@
+ def run_comparison(manifest, rules, candidate_arm, out_dir: Path, candidate_profile=None,
+                    interruption_ns=DEFAULT_INTERRUPTION_NS, negative=False,
+                    pairs=None, run_id="md1", noise_band=None, interrupt_after=None):
++    plan_pairs = rules["plan"]["pairs"]
++    pairs = plan_pairs if pairs is None else pairs
++    if not _is_int(pairs) or pairs < 1 or pairs > plan_pairs:
++        return {"outcome": "void", "run_id": run_id,
++                "reason": "pair count %r is outside 1..%d frozen plan"
++                          % (pairs, plan_pairs)}
+     out_dir.mkdir(parents=True, exist_ok=True)
+     journal = out_dir / "journal.jsonl"
+-    pairs = rules["plan"]["pairs"] if pairs is None else pairs
+ 
+     closed, jproblems, _ = journal_state(journal)
+     if not closed:
+         return {"outcome": "void", "reason": "restart state is not strictly closed",
+                 "journal_problems": jproblems, "run_id": run_id}
++    prior_journal = _journal_records(journal) if journal.exists() else []
+ 
+     journal_append(journal, {"type": "run_open", "run_id": run_id,
+                              "candidate": candidate_arm, "negative": negative})
+ 
+     results = []
+-    epoch = 0
+     for p in range(pairs):
+-        journal_append(journal, {"type": "lease_open", "epoch": epoch})
+         res = evaluate_pair(manifest, rules, candidate_arm, p, candidate_profile,
+                             interruption_ns, negative)
+-        journal_append(journal, {"type": "arm_open", "pair": p, "slot": "baseline",
+-                                 "arm": "original"})
+-        journal_append(journal, {"type": "arm_close", "pair": p, "slot": "baseline",
+-                                 "status": res["baseline"]["status"]})
+-        journal_append(journal, {"type": "interruption", "pair": p,
+-                                 "ns": interruption_ns})
+-        journal_append(journal, {"type": "arm_open", "pair": p, "slot": "candidate",
+-                                 "arm": candidate_arm})
+-        journal_append(journal, {"type": "arm_close", "pair": p, "slot": "candidate",
+-                                 "status": res["candidate"]["status"]})
+-        journal_append(journal, {"type": "lease_close", "epoch": epoch})
+-        epoch += 1
++        if results:
++            prev = results[-1]
++            prev_hi = max(prev["baseline"]["max_event_ns"],
++                          prev["candidate"]["max_event_ns"])
++            lo = min(res["baseline"]["min_event_ns"], res["candidate"]["min_event_ns"])
++            journal_append(journal, {"type": "interruption", "scope": "pairs",
++                                     "pair": prev["pair"], "next_pair": p,
++                                     "ns": interruption_ns, "delta": lo - prev_hi})
++        journal_append(journal, {"type": "lease_open", "epoch": p})
++        order = res["order"]
++        first_slot, second_slot = (("baseline", "candidate") if order == "AB"
++                                   else ("candidate", "baseline"))
++        for pos, slot in enumerate((first_slot, second_slot)):
++            side = res[slot]
++            journal_append(journal, {"type": "arm_open", "pair": p, "order": order,
++                                     "slot": slot, "arm": side["arm"],
++                                     "epoch": side["cache_epoch"],
++                                     "start_ns": side["min_event_ns"]})
++            journal_append(journal, {"type": "arm_close", "pair": p, "order": order,
++                                     "slot": slot, "arm": side["arm"],
++                                     "epoch": side["cache_epoch"],
++                                     "status": side["status"],
++                                     "start_ns": side["min_event_ns"],
++                                     "end_ns": side["max_event_ns"]})
++            if pos == 0:
++                journal_append(journal, {"type": "interruption", "scope": "arms",
++                                         "pair": p, "order": order,
++                                         "from_slot": first_slot,
++                                         "to_slot": second_slot,
++                                         "ns": interruption_ns,
++                                         "delta": res["observed_interruption_ns"]})
++        journal_append(journal, {"type": "lease_close", "epoch": p})
+         results.append(res)
+         if interrupt_after is not None and p == interrupt_after:
+             journal_append(journal, {"type": "attempt_interrupted", "run_id": run_id,
+@@ -850,6 +1287,14 @@
+         outcome, reason, direction = "no_change", "no agreement above threshold", None
+ 
+     journal_append(journal, {"type": "run_close", "run_id": run_id, "outcome": outcome})
++    try:
++        written = _journal_records(journal)
++    except (ValueError, OSError):
++        written = None
++    if written != prior_journal + journal_expected(
++            results, run_id, outcome, interruption_ns, candidate_arm, negative):
++        return {"outcome": "void", "run_id": run_id,
++                "reason": "journal does not match generated pair results"}
+ 
+     cand_tree = manifest["original"]["tree_sha256"] if negative else \
+         manifest["arms"][candidate_arm]["candidate_tree_sha256"]

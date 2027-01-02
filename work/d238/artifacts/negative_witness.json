@@ -1,0 +1,33 @@
+{
+  "case": "stale_restore_wrong_key",
+  "change_count": 1,
+  "path": [
+    "candidate",
+    "events",
+    "stream=1",
+    "kind=restore",
+    "key"
+  ],
+  "original": "pfx-cand-0-1",
+  "injected": "pfx-cand-0-0",
+  "baseline_controller_sha256": "7ad555b4a3f446e7ce8e9ee5812db0c888422f343f54621a018f149f10940e7d",
+  "baseline_observed": {
+    "pair_status": "ok",
+    "ratio": 1.0869565217391304,
+    "gate_false": false
+  },
+  "patched_controller_sha256": "c143fb2e7dfa3b577abb1dc7d5ec5a44eb1c55cd5efbb98d6efe79649b507a51",
+  "patched_observed": {
+    "pair_status": "invalid",
+    "ratio": null,
+    "gate_false": true,
+    "bad_gates": {
+      "base": [],
+      "candidate": [
+        "cache_stream_binding"
+      ],
+      "pair": []
+    }
+  },
+  "status": "RETAINED_NEGATIVE_WITNESS"
+}

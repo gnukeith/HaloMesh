@@ -1,0 +1,971 @@
+--- consumer/validate_frames_v4.py	2026-12-30 14:09:54.045460260 +0000
++++ consumer/validate_frames_v5.py	2026-12-30 14:17:31.006526981 +0000
+@@ -35,6 +35,8 @@
+ import sys
+ 
+ SCHEMA = "halomesh.spec_telemetry.v1"
++SCHEMA_V1 = SCHEMA
++SCHEMA_V2 = "halomesh.spec_telemetry.v2"
+ FINAL_SCHEMA = "halomesh.spec_telemetry.final.v1"
+ MAX_SPLIT_FRAME = 4096        # unchanged framing gate for every split piece
+ MAX_INLINE_AGGREGATE = 12288  # inline aggregate bound
+@@ -79,6 +81,18 @@
+ # implements v1 only, so a v1 frame or snapshot carrying one is refused, never
+ # silently ignored (INTERFACE_F §2 and §5).
+ V2_FRAME_KEYS = frozenset(("interrupted", "prefill", "observed", "accepted_uncommitted"))
++OBS_FIELDS = ("committed", "accepted", "refused", "suppressed", "unattempted", "unknown")
++CENSUS_FIELDS = ("streams",) + OBS_FIELDS
++AU = "accepted_uncommitted"
++V2_CENSUS_KEYS = frozenset(CENSUS_FIELDS + (AU,))
++V2_OBSERVED_KEYS = frozenset(OBS_FIELDS + (AU,))
++COMPACT_SNAPSHOT_KEYS = frozenset((
++    "diagnostics_ok", "final", "drain_ok", "final_complete", "steps", "failed_steps",
++    "committed", "callback_ns", "drain_engine_steps", "delivery_accepted",
++    "delivery_refused", "delivery_suppressed", "delivery_unattempted",
++    "unsubmitted_known_bytes", "unsubmitted_unknown_records", "frames_dropped",
++    "write_failures", "records_attempted", "records_written", "bytes_written",
++))
+ 
+ # --- mf7: typed counts, unknown accounting, eligibility ----------------------
+ # Every count the producer writes is an unsigned integer. v2 guarded each read
+@@ -112,7 +126,7 @@
+ NULLABLE_COUNT_KEYS = frozenset(("detail_dropped",))
+ NULLABLE_NUM_KEYS = frozenset(("device_elapsed_ms",))
+ RECORD_NULLABLE_KEYS = frozenset((
+-    "slot", "alloc_gen", "planned_proposed", "planned_verify_rows", "reached",
++    "slot", "alloc_gen", "K", "M", "planned_proposed", "planned_verify_rows", "reached",
+     "accepted", "committed", "verified_rows", "wasted", "reject_depth",
+ ) + RECORD_DELIVERY)
+ DELIVERY_FULL = ("accepted", "refused", "suppressed", "unattempted", "streams",
+@@ -192,6 +206,156 @@
+     return found
+ 
+ 
++def zero_census():
++    return {k: 0 for k in CENSUS_FIELDS + (AU,)}
++
++
++def parse_census(blk, rep, where, with_streams, lineno=None):
++    """Strict v2 census block -> normalized dict (absent AU = legacy MF6 0).
++
++    Never skips an unknown key, never guesses a missing required key, never
++    renders null as zero. Returns None on an unusable block.
++    """
++    if not isinstance(blk, dict):
++        if rep is not None:
++            rep.error("v2_census_type", f"{where}: census is not an object")
++        return None
++    allowed = V2_CENSUS_KEYS if with_streams else V2_OBSERVED_KEYS
++    required = CENSUS_FIELDS if with_streams else OBS_FIELDS
++    ok = True
++    for k in blk:
++        if k not in allowed:
++            ok = False
++            if rep is not None:
++                rep.error("v2_census_key",
++                          f"{where}: unknown v2 census key {k!r}; allowed {sorted(allowed)}")
++    out = {}
++    for k in required:
++        if k not in blk:
++            ok = False
++            if rep is not None:
++                rep.error("v2_census_missing", f"{where}: missing required census key {k!r}")
++            out[k] = None
++        elif not is_uint(blk[k]):
++            ok = False
++            if rep is not None:
++                rep.error("count_type", f"{where}: {k} is not a uint: {blk[k]!r}")
++            out[k] = None
++        else:
++            out[k] = blk[k]
++    au_present = AU in blk
++    if au_present:
++        if not is_uint(blk[AU]):
++            ok = False
++            if rep is not None:
++                rep.error("count_type", f"{where}: {AU} is not a uint: {blk[AU]!r}")
++            out[AU] = None
++        else:
++            out[AU] = blk[AU]
++    else:
++        out[AU] = 0
++    out["_accepted_uncommitted_present"] = au_present
++    vals_known = all(v is not None for v in out.values() if not isinstance(v, bool)) and \
++        all(out[k] is not None for k in required) and out[AU] is not None
++    if vals_known:
++        lhs = out["committed"] + out[AU]
++        rhs = out["accepted"] + out["refused"] + out["suppressed"] + out["unattempted"]
++        if lhs != rhs:
++            ok = False
++            if rep is not None:
++                rep.error("v2_census_identity",
++                          f"{where}: committed+accepted_uncommitted {lhs} != "
++                          f"accepted+refused+suppressed+unattempted {rhs}")
++        if with_streams and out["streams"] == 0 and any(
++                out[k] for k in OBS_FIELDS + (AU,) if out[k] is not None):
++            ok = False
++            if rep is not None:
++                rep.error("v2_census_facts_without_stream",
++                          f"{where}: streams=0 but facts are nonzero {out}")
++    if not ok:
++        return None
++    return out
++
++
++def v2_key_paths(obj, path=""):
++    """Every (path, v2 key) occurrence; used to reject misplacement."""
++    found = []
++    if isinstance(obj, dict):
++        for k, v in obj.items():
++            p = f"{path}.{k}" if path else k
++            if k in V2_FRAME_KEYS:
++                found.append((p, k))
++            found.extend(v2_key_paths(v, p))
++    elif isinstance(obj, list):
++        for i, v in enumerate(obj):
++            found.extend(v2_key_paths(v, f"{path}[{i}]"))
++    return found
++
++
++def check_schema_and_v2_keys(lineno, obj, rep):
++    """Return schema or None; validate v2 key placement/census shape."""
++    sc = obj.get("schema")
++    if sc == SCHEMA_V1:
++        v2 = v2_frame_keys(obj)
++        if v2:
++            rep.error("v2_key_on_v1",
++                      f"line {lineno}: v1 frame carries MF8 v2 key(s) "
++                      f"{sorted(v2)}; refusing instead of ignoring them")
++        return sc
++    if sc != SCHEMA_V2:
++        rep.error("bad_schema", f"line {lineno}: bad schema {sc!r}")
++        return None
++    paths = v2_key_paths(obj)
++    if not paths:
++        rep.error("bad_schema",
++                  f"line {lineno}: v2 frame carries no v2 key (producer never emits this)")
++        return sc
++    # Legal placements: top-level interrupted/prefill; slots[i].observed;
++    # accepted_uncommitted only inside one of those census blocks.
++    allowed_au_paths = set()
++    ok_place = True
++    for p, k in paths:
++        if k in ("interrupted", "prefill"):
++            if p != k:
++                ok_place = False
++        elif k == "observed":
++            parts = p.split(".")
++            if not (len(parts) == 2 and parts[0].startswith("slots[")
++                    and parts[0].endswith("]") and parts[1] == "observed"):
++                ok_place = False
++        else:  # accepted_uncommitted (nested; path ends .accepted_uncommitted)
++            parent = p.rsplit(".", 1)[0]
++            pparts = parent.split(".")
++            if not (parent == "interrupted" or parent == "prefill" or
++                    (len(pparts) == 3 and pparts[0].startswith("slots[")
++                     and pparts[0].endswith("]") and pparts[1] == "observed" and
++                     pparts[2] == "accepted_uncommitted")):
++                # path is slots[i].observed.accepted_uncommitted -> parent is
++                # slots[i].observed (2 parts); path check rsplit twice:
++                q = p.split(".")
++                if not (len(q) == 3 and q[0].startswith("slots[") and q[0].endswith("]")
++                        and q[1] == "observed" and q[2] == "accepted_uncommitted"):
++                    ok_place = False
++        if not ok_place:
++            rep.error("v2_key_misplaced",
++                      f"line {lineno}: v2 key {k!r} at misplaced path {p}")
++            ok_place = True  # report once per bad path; continue scanning
++    for name in ("interrupted", "prefill"):
++        if name in obj:
++            parse_census(obj[name], rep, f"line {lineno}: {name}", True, lineno)
++    srecs = obj.get("slots")
++    if isinstance(srecs, list):
++        for i, r in enumerate(srecs):
++            if isinstance(r, dict) and "observed" in r:
++                if r.get("outcome") != "failed":
++                    rep.error("v2_observed_record",
++                              f"line {lineno}: record {i} outcome {r.get('outcome')!r} "
++                              f"carries observed; only a failed record may")
++                parse_census(r["observed"], rep,
++                             f"line {lineno}: record {i}: observed", False, lineno)
++    return sc
++
++
+ def check_counts(obj, where, rep, nullable=frozenset()):
+     """A present count must be a uint, a present time a finite non-negative
+     number, a present flag a bool. Nothing is skipped: an unusable value is a
+@@ -399,14 +563,8 @@
+ 
+ 
+ def check_common(lineno, obj, rep):
+-    if obj.get("schema") != SCHEMA:
+-        rep.error("bad_schema", f"line {lineno}: bad schema {obj.get('schema')!r}")
+-    else:
+-        v2 = v2_frame_keys(obj)
+-        if v2:
+-            rep.error("v2_key_on_v1",
+-                      f"line {lineno}: v1 frame carries reader-unknown MF8 v2 key(s) "
+-                      f"{sorted(v2)}; refusing instead of ignoring them")
++    if check_schema_and_v2_keys(lineno, obj, rep) is None:
++        pass
+     if obj.get("rank") != 0:
+         rep.error("bad_rank", f"line {lineno}: rank != 0")
+     run = obj.get("run")
+@@ -553,13 +711,24 @@
+                     if is_uint(r.get(k)) and is_uint(r.get(p)) and r[k] != r[p]:
+                         rep.error("record_plan",
+                                   f"line {lineno}: record {idx} (failed) {k}={r[k]} != {p}={r[p]}")
+-                if not is_uint(r.get("planned_proposed")) or not is_uint(r.get("planned_verify_rows")):
+-                    rep.error("record_field",
+-                              f"line {lineno}: record {idx} (failed) planned work is not a uint pair: "
+-                              f"{r.get('planned_proposed')!r}/{r.get('planned_verify_rows')!r}")
++                # A null-identity record publishes null plan fields as well (MF8);
++                # when either plan field is present it must still be a uint pair.
++                if r.get("K") is not None or r.get("M") is not None:
++                    if not is_uint(r.get("planned_proposed")) or not is_uint(r.get("planned_verify_rows")):
++                        rep.error("record_field",
++                                  f"line {lineno}: record {idx} (failed) planned work is not a uint pair: "
++                                  f"{r.get('planned_proposed')!r}/{r.get('planned_verify_rows')!r}")
++            obs = None
++            if "observed" in r:
++                obs = parse_census(r["observed"], None, "", False)
++            if outcome == "failed" and (r.get("slot") is None or r.get("alloc_gen") is None):
++                rep.unknown("null_record_identity",
++                            f"line {lineno}: record {idx} (failed) has null slot/alloc_gen: "
++                            f"unattributable record; observed facts belong to no verified key")
+             run_state["unknown_records"].append(
+                 {"line": lineno, "step": obj.get("step"), "slot": r.get("slot"),
+-                 "alloc_gen": r.get("alloc_gen"), "outcome": outcome})
++                 "alloc_gen": r.get("alloc_gen"), "outcome": outcome,
++                 "observed": "observed" in r})
+             continue
+         completed.append(r)
+         for key in ("K", "M", "reached", "accepted", "committed", "wasted") + RECORD_DELIVERY:
+@@ -657,6 +826,62 @@
+     if not is_uint(obj.get("callback_ms")) and not isinstance(obj.get("callback_ms"), (int, float)):
+         rep.error("callback_ms", f"line {lineno}: callback_ms missing or not numeric")
+ 
++    # --- v2 step censuses are folded in check_step_v2_fold (once per step) ---
++    return None
++
++
++def check_step_v2_fold(lineno, obj, recs, run_state, rep):
++    """Step-level observed <-> interrupted fold (v2 only; called once per step)."""
++    failed_obs = []
++    for r in recs:
++        if isinstance(r, dict) and r.get("outcome") == "failed" and "observed" in r:
++            p = parse_census(r["observed"], None, "", False)
++            if p is not None:
++                failed_obs.append(p)
++    I = parse_census(obj.get("interrupted"), None, "", True) if "interrupted" in obj else None
++    if I is None:
++        if failed_obs:
++            rep.error("interrupted_block_missing",
++                      f"line {lineno}: failed record observed but no usable interrupted block")
++        return zero_census()
++    obs_n = len(failed_obs)
++    obs_sum = zero_census()
++    for o in failed_obs:
++        for k in OBS_FIELDS + (AU,):
++            obs_sum[k] += o[k]
++    obs_sum["streams"] = obs_n
++    if obs_n > I["streams"]:
++        rep.error("observed_without_interrupted",
++                  f"line {lineno}: {obs_n} failed records carry observed but "
++                  f"interrupted.streams={I['streams']}")
++    if I["streams"] > obs_n:
++        inv = obj.get("invalid") if isinstance(obj.get("invalid"), dict) else {}
++        unmatched = inv.get("unmatched", inv.get("unmatched_completions", 0))
++        if not is_uint(unmatched) or unmatched < I["streams"] - obs_n:
++            rep.error("unrecorded_interrupted_streams",
++                      f"line {lineno}: interrupted.streams={I['streams']} but failed records "
++                      f"with observed={obs_n} and invalid.unmatched={unmatched!r}")
++        else:
++            rep.unknown("unattributed_interrupted",
++                        f"line {lineno}: {I['streams'] - obs_n} interrupted stream(s) have no "
++                        f"attributed record; invalid.unmatched={unmatched} discloses them")
++    for k in OBS_FIELDS + (AU,):
++        if I[k] < obs_sum[k]:
++            rep.error("interrupted_record_sum",
++                      f"line {lineno}: interrupted.{k}={I[k]} < failed observed sum {obs_sum[k]}")
++        elif I[k] > obs_sum[k]:
++            inv = obj.get("invalid") if isinstance(obj.get("invalid"), dict) else {}
++            unmatched = inv.get("unmatched", inv.get("unmatched_completions", 0))
++            if I["streams"] == obs_n or not is_uint(unmatched) or unmatched == 0:
++                rep.error("interrupted_record_sum",
++                          f"line {lineno}: interrupted.{k}={I[k]} != failed observed sum "
++                          f"{obs_sum[k]} with no disclosed unmatched stream")
++            else:
++                rep.unknown("unattributed_interrupted",
++                            f"line {lineno}: interrupted.{k} has {I[k] - obs_sum[k]} "
++                            f"unattributed observed unit(s)")
++    return I
++
+ 
+ def detail_identity(lineno, obj, rep):
+     """Detail key must describe the value it carries; catches regrouped chunks."""
+@@ -951,7 +1176,9 @@
+     state = {"last_step_seq": None, "totals": {}, "last_agg_id": None,
+              "last_engine_steps": None, "captured": 0, "captured_bytes": 0,
+              "reported_missing": False, "reported_bytes": False, "reported_drop": False,
+-             "unknown_records": [], "detail_frames": 0, "delivery": {}}
++             "unknown_records": [], "detail_frames": 0, "delivery": {},
++             "v2_steps": 0, "v2_step_I": zero_census(), "v2_step_P": zero_census(),
++             "v2_unattributed": 0, "v1_steps": 0}
+     groups = collections.OrderedDict()
+     step_frames = []
+     record_slots = set()
+@@ -1020,6 +1247,19 @@
+             check_census_monotonic(lineno, obj, state, rep)
+         if ev == "step":
+             check_step(lineno, obj, rep, state)
++            if obj.get("schema") == SCHEMA_V2 or "interrupted" in obj or "prefill" in obj:
++                state["v2_steps"] += 1
++            else:
++                state["v1_steps"] += 1
++            st_I = check_step_v2_fold(lineno, obj, obj.get("slots", []) if
++                                      isinstance(obj.get("slots"), list) else [], state, rep)
++            for k in CENSUS_FIELDS + (AU,):
++                state["v2_step_I"][k] += st_I[k]
++            if "prefill" in obj:
++                st_P = parse_census(obj["prefill"], None, "", True)
++                if st_P is not None:
++                    for k in CENSUS_FIELDS + (AU,):
++                        state["v2_step_P"][k] += st_P[k]
+             step_frames.append(obj)
+             for r in obj.get("slots", []) if isinstance(obj.get("slots"), list) else []:
+                 if isinstance(r, dict) and is_uint(r.get("slot")) and is_uint(r.get("alloc_gen")):
+@@ -1084,12 +1324,28 @@
+     if unknown_records:
+         n_failed = sum(1 for r in unknown_records if r["outcome"] == "failed")
+         n_cancelled = sum(1 for r in unknown_records if r["outcome"] == "cancelled")
++        n_obs = sum(1 for r in unknown_records if r.get("observed"))
+         rep.unknown("unknown_record_counts",
+                     f"{run}: {len(unknown_records)} record(s) ({n_failed} failed, "
+-                    f"{n_cancelled} cancelled) keep reached/accepted/committed/verified_rows "
+-                    f"and delivery null; the tokens they may have committed and delivered are "
+-                    f"unknown and appear in no total")
++                    f"{n_cancelled} cancelled, {n_obs} with observed side effects) keep "
++                    f"verify-side reached/accepted/verified_rows and per-record delivery null; "
++                    f"observed supplies only the emit-loop facts actually recorded")
++    term_I = parse_census(terminal.get("interrupted"), None, "", True) \
++        if terminal is not None and "interrupted" in terminal else None
++    term_P = parse_census(terminal.get("prefill"), None, "", True) \
++        if terminal is not None and "prefill" in terminal else None
++    run_is_v2 = (state["v2_steps"] > 0 or "interrupted" in (terminal or {}) or
++                 "prefill" in (terminal or {}))
++    if term_I is not None and term_I["unknown"] > 0:
++        rep.unknown("unknown_callback_outcomes",
++                    f"{run}: interrupted.unknown={term_I['unknown']} callback(s) ran and threw; "
++                    f"their delivery outcome is not knowable and is not in accepted/refused")
++    if term_P is not None and term_P["unknown"] > 0:
++        rep.unknown("unknown_callback_outcomes",
++                    f"{run}: prefill.unknown={term_P['unknown']} callback(s) ran and threw; "
++                    f"their delivery outcome is not knowable")
+     steps_without_record = False
++    prefill_only_steps = False
+     counter_last_record = None
+     counter_terminal = None
+     callback_time_unaccounted = False
+@@ -1104,17 +1360,23 @@
+         counter_terminal = term_es if is_uint(term_es) else None
+         counter_last_record = last_es
+         if is_uint(term_es) and (last_es is None or term_es > last_es):
+-            steps_without_record = True
+-            how = ("no step record exists at all" if last_es is None
+-                   else f"the counter advanced from {last_es} to {term_es} after the last step record")
+-            rep.unknown("steps_without_telemetry_record",
+-                        f"{run}: the terminal reports engine_steps={term_es} while {how}; at "
+-                        f"least one engine step produced no telemetry record, so its commits, "
+-                        f"callbacks and delivery are unknown. v1 has no census category for such "
+-                        f"a step, and the counter's unit is the caller's, not a step count.")
++            pure_prefill_v2 = (
++                run_is_v2 and term_P is not None and term_P["streams"] > 0
++                and not step_frames and is_uint(terminal.get("steps"))
++                and terminal["steps"] == 0)
++            if pure_prefill_v2:
++                prefill_only_steps = True
++            else:
++                steps_without_record = True
++                how = ("no step record exists at all" if last_es is None
++                       else f"the counter advanced from {last_es} to {term_es} after the last step record")
++                rep.unknown("steps_without_telemetry_record",
++                            f"{run}: the terminal reports engine_steps={term_es} while {how}; at "
++                            f"least one engine step produced no telemetry record, so its commits, "
++                            f"callbacks and delivery are unknown. No v2 prefill census explains it.")
+         t_cb = frame_callback_ms(terminal)
+         step_cb = sum(frame_callback_ms(f) or 0.0 for f in step_frames)
+-        if is_num(t_cb) and t_cb > step_cb + 1e-9:
++        if is_num(t_cb) and t_cb > step_cb + 1e-9 and not prefill_only_steps:
+             callback_time_unaccounted = True
+             rep.unknown("callback_time_without_step_record",
+                         f"{run}: the terminal frame reports callback_ms={t_cb} while its step "
+@@ -1142,8 +1404,12 @@
+ 
+     return {"run": run, "frames": len(frames), "steps": len(step_frames),
+             "complete": complete, "terminal": terminal is not None,
++            "schema": "v2" if run_is_v2 else "v1",
++            "v2_steps": state["v2_steps"],
+             "unknown_records": len(unknown_records),
++            "unknown_records_observed": sum(1 for r in unknown_records if r.get("observed")),
+             "steps_without_telemetry_record": steps_without_record,
++            "prefill_only_steps": prefill_only_steps,
+             "engine_step_counter_last_record": counter_last_record,
+             "engine_step_counter_terminal": counter_terminal,
+             "callback_time_unaccounted": callback_time_unaccounted,
+@@ -1154,11 +1420,84 @@
+             "unverified_failed": unv_value("failed"),
+             "unverified_cancelled": unv_value("cancelled"),
+             "unverified_partial": unv_value("partial"),
+-            "delivery": tdel}
++            "delivery": tdel,
++            "interrupted_streams": term_I["streams"] if term_I is not None else None,
++            "prefill_streams": term_P["streams"] if term_P is not None else None,
++            "unknown_callbacks": ((term_I["unknown"] if term_I is not None else 0) +
++                                  (term_P["unknown"] if term_P is not None else 0))
++            if run_is_v2 else None,
++            "accepted_uncommitted": ((term_I[AU] if term_I is not None else 0) +
++                                     (term_P[AU] if term_P is not None else 0))
++            if run_is_v2 else None,
++            "v2_delivery_loss": bool(run_is_v2 and (
++                (term_I is not None and any(term_I[k] for k in ("refused", "suppressed", "unattempted"))) or
++                (term_P is not None and any(term_P[k] for k in ("refused", "suppressed", "unattempted")))))}
+ 
+ 
+ def cross_check_run(run, terminal, groups, step_frames, record_slots, record_gens,
+                     rep, state):
++    # --- v2 interrupted/prefill run totals vs step frames and records ---
++    term_I = parse_census(terminal.get("interrupted"), None, "", True) \
++        if "interrupted" in terminal else None
++    term_P = parse_census(terminal.get("prefill"), None, "", True) \
++        if "prefill" in terminal else None
++    step_I = zero_census()
++    step_P = zero_census()
++    any_step_v2 = False
++    for f in step_frames:
++        if "interrupted" in f:
++            any_step_v2 = True
++            b = parse_census(f["interrupted"], None, "", True)
++            if b:
++                for k in step_I:
++                    step_I[k] += b[k]
++        if "prefill" in f:
++            any_step_v2 = True
++            b = parse_census(f["prefill"], None, "", True)
++            if b:
++                for k in step_P:
++                    step_P[k] += b[k]
++    if term_I is None and any("interrupted" in f for f in step_frames):
++        rep.error("drain_interrupted_missing",
++                  f"{run}: step frames carry an interrupted census but the terminal has none")
++    if term_P is None and any("prefill" in f for f in step_frames):
++        rep.error("drain_prefill_missing",
++                  f"{run}: step frames carry a prefill census but the terminal has none")
++    if term_I is not None:
++        for k in step_I:
++            if term_I[k] != step_I[k]:
++                rep.error("run_interrupted",
++                          f"{run}: terminal interrupted.{k} {term_I[k]} != sum over "
++                          f"{len(step_frames)} step frames {step_I[k]}")
++    if term_P is not None:
++        for k in step_P:
++            if term_P[k] < step_P[k]:
++                rep.error("run_prefill",
++                          f"{run}: terminal prefill.{k} {term_P[k]} < sum over step frames "
++                          f"{step_P[k]}")
++        if term_P["streams"] > step_P["streams"]:
++            term_es = terminal.get("engine_steps")
++            last_es = max((f["engine_steps"] for f in step_frames
++                           if is_uint(f.get("engine_steps"))), default=None)
++            if not (is_uint(term_es) and (last_es is None or term_es > last_es)):
++                rep.error("prefill_without_step",
++                          f"{run}: terminal prefill.streams {term_P['streams']} exceeds step "
++                          f"frames {step_P['streams']} with no unrecorded prefill step")
++    if term_I is not None:
++        # a110 identity over completed + interrupted + prefill, MF8 form
++        tdel = state["delivery"].get(id(terminal)) or {}
++        total_comm = terminal.get("committed", 0) + term_I["committed"] + \
++            (term_P["committed"] if term_P is not None else 0)
++        total_au = term_I[AU] + (term_P[AU] if term_P is not None else 0)
++        att = {k: 0 for k in DELIVERY}
++        for k in DELIVERY:
++            att[k] = tdel.get(k, 0) + term_I[k] + (term_P[k] if term_P is not None else 0)
++        lhs = total_comm + total_au
++        rhs = att["accepted"] + att["refused"] + att["suppressed"] + att["unattempted"]
++        if is_uint(total_comm) and lhs != rhs:
++            rep.error("run_a110_identity",
++                      f"{run}: total_committed {total_comm}+accepted_uncommitted {total_au} "
++                      f"!= accepted+refused+suppressed+unattempted {rhs}")
+     if is_uint(terminal.get("steps")) and terminal["steps"] != len(step_frames):
+         rep.error("run_total",
+                   f"{run}: terminal steps {terminal['steps']} != {len(step_frames)} captured "
+@@ -1225,28 +1564,249 @@
+         agg_gens = {tuple(int(p) for p in o["key"].split(":")) for o in dets
+                     if o.get("kind") == "generation" and isinstance(o.get("key"), str)
+                     and len(o["key"].split(":")) == 2 and all(p.isdigit() for p in o["key"].split(":"))}
++    null_identity = 0
++    for obj in step_frames:
++        for r in obj.get("slots", []) if isinstance(obj.get("slots"), list) else []:
++            if isinstance(r, dict) and r.get("outcome") in ("failed", "cancelled") and (
++                    r.get("slot") is None or r.get("alloc_gen") is None):
++                null_identity += 1
+     if agg_slots != record_slots:
+-        rep.error("slot_identity",
+-                  f"{run}: aggregate slots {len(agg_slots)} != record slots {len(record_slots)}; "
+-                  f"missing {sorted(record_slots - agg_slots)[:8]} extra {sorted(agg_slots - record_slots)[:8]}")
++        missing = record_slots - agg_slots
++        extra = agg_slots - record_slots
++        if not missing and len(extra) <= null_identity:
++            rep.unknown("null_record_identity",
++                        f"{run}: {null_identity} record(s) publish null slot/alloc_gen; aggregate "
++                        f"internal slot key(s) {sorted(extra)[:8]} cannot be tied to a record")
++        else:
++            rep.error("slot_identity",
++                      f"{run}: aggregate slots {len(agg_slots)} != record slots {len(record_slots)}; "
++                      f"missing {sorted(missing)[:8]} extra {sorted(extra)[:8]}")
+     if terminal.get("generation_overflow"):
+         rep.gap("generation_identity",
+                 f"{run}: generation identity cross-check skipped, table overflowed")
+     elif agg_gens != record_gens:
+-        rep.error("generation_identity",
+-                  f"{run}: aggregate generations {len(agg_gens)} != record generations "
+-                  f"{len(record_gens)}; missing {sorted(record_gens - agg_gens)[:8]} "
+-                  f"extra {sorted(agg_gens - record_gens)[:8]}")
++        missing = record_gens - agg_gens
++        extra = agg_gens - record_gens
++        if not missing and len(extra) <= null_identity:
++            rep.unknown("null_record_identity",
++                        f"{run}: {null_identity} record(s) publish null slot/alloc_gen; aggregate "
++                        f"internal generation key(s) {sorted(extra)[:8]} cannot be tied to a record")
++        else:
++            rep.error("generation_identity",
++                      f"{run}: aggregate generations {len(agg_gens)} != record generations "
++                      f"{len(record_gens)}; missing {sorted(missing)[:8]} "
++                      f"extra {sorted(extra)[:8]}")
++
++
++def check_v2_snapshot(run, snap, frames, terminal, rep, compact):
++    """Validate v2 snapshot keys; return set consumed. No key ignored."""
++    run_v2 = any(o.get("schema") == SCHEMA_V2 for _, _, o in frames)
++    v2k = v2_snapshot_keys(snap)
++    consumed = set()
++    core_snap = set(("interrupted_", "prefill_"))
++    expected_zero_snap = {p + suf for p in ("interrupted_", "prefill_")
++                          for suf in CENSUS_FIELDS}
++    if not run_v2:
++        # An MF6/MF8 host always prints the zero v2 snapshot counters even on a
++        # v1 capture: accept only the complete all-zero block; anything else is
++        # a v2 fact on a v1 history and must be refused.
++        all_zero_block = (v2k == expected_zero_snap and
++                          all(is_uint(snap[k]) and snap[k] == 0 for k in v2k))
++        if all_zero_block:
++            consumed |= v2k | ({"slot_prefill"} if "slot_prefill" in snap else set())
++        if (v2k and not all_zero_block) or (
++                "slot_prefill" in snap and not (
++                    all_zero_block and isinstance(snap["slot_prefill"], list) and
++                    all(isinstance(e, dict) and all(v == 0 for v in e.values())
++                        for e in snap["slot_prefill"]))):
++            rep.error("v2_key_on_v1_snapshot",
++                      f"snapshot carries MF8 v2 key(s) "
++                      f"{sorted(v2k | ({'slot_prefill'} if 'slot_prefill' in snap else set()))}; "
++                      f"refusing instead of ignoring them")
++        return consumed
++    suffixes = set(CENSUS_FIELDS) | {AU}
++    tI = parse_census(terminal.get("interrupted"), None, "", True) \
++        if terminal is not None and isinstance(terminal.get("interrupted"), dict) else zero_census()
++    tP = parse_census(terminal.get("prefill"), None, "", True) \
++        if terminal is not None and isinstance(terminal.get("prefill"), dict) else zero_census()
++    if tI is None:
++        tI = zero_census()
++    if tP is None:
++        tP = zero_census()
++    for key in sorted(v2k):
++        consumed.add(key)
++        prefix = None
++        for pre in ("interrupted_", "prefill_"):
++            if key.startswith(pre):
++                prefix = pre
++                suf = key[len(pre):]
++                break
++        if prefix is None or suf not in suffixes:
++            rep.error("v2_snapshot_key",
++                      f"snapshot v2 key {key!r} is not a known interrupted_/prefill_ counter")
++            continue
++        if suf == AU:
++            tgt_census = tI if prefix == "interrupted_" else tP
++            # terminal census AU is legacy 0 when absent
++            want = tgt_census[AU]
++            if terminal is None:
++                continue
++        else:
++            tgt_census = tI if prefix == "interrupted_" else tP
++            want = tgt_census[suf]
++        v = snap[key]
++        if v is None:
++            rep.unknown("snapshot_v2_unknown",
++                        f"snapshot {key} is null: quantity unknown, never read as zero")
++            continue
++        if not is_uint(v):
++            rep.error("count_type", f"snapshot {key} is not a uint: {v!r}")
++            continue
++        if terminal is not None and v != want:
++            rep.error("snapshot_v2",
++                      f"snapshot {key} {v} != terminal {prefix[:-1]}.{suf} {want}")
++    if terminal is not None:
++        for pre, blk in (("interrupted_", tI), ("prefill_", tP)):
++            for suf in CENSUS_FIELDS:
++                key = pre + suf
++                if key not in snap:
++                    rep.error("snapshot_v2_missing",
++                              f"snapshot lacks v2 counter {key} on a v2 run")
++    if "slot_prefill" in snap:
++        consumed.add("slot_prefill")
++        sp = snap["slot_prefill"]
++        if not isinstance(sp, list) or len(sp) > MAX_SLOTS:
++            rep.error("snapshot_slot_prefill", "snapshot slot_prefill is not a bounded list")
++        else:
++            sums = {k: 0 for k in ("streams", "committed", "accepted", "unknown")}
++            ok = True
++            for i, e in enumerate(sp):
++                if not isinstance(e, dict) or set(e) != set(sums):
++                    rep.error("snapshot_slot_prefill",
++                              f"snapshot slot_prefill[{i}] keys {sorted(e) if isinstance(e, dict) else e!r} "
++                              f"!= {sorted(sums)}")
++                    ok = False
++                    continue
++                for k in sums:
++                    if not is_uint(e[k]):
++                        rep.error("count_type",
++                                  f"snapshot slot_prefill[{i}].{k} not uint: {e[k]!r}")
++                        ok = False
++                    else:
++                        sums[k] += e[k]
++            if ok:
++                inv = (terminal.get("invalid") if terminal is not None and
++                       isinstance(terminal.get("invalid"), dict) else {})
++                unmatched = inv.get("unmatched", inv.get("unmatched_completions", 0))
++                for k in sums:
++                    if sums[k] != tP[k]:
++                        if is_uint(unmatched) and unmatched > 0 and k in (
++                                "streams", "committed", "accepted", "unknown"):
++                            rep.unknown("prefill_slot_unattributed",
++                                        f"snapshot slot_prefill sum {k}={sums[k]} != terminal "
++                                        f"prefill.{k}={tP[k]}; invalid.unmatched={unmatched} "
++                                        f"discloses the unattributed prefill stream(s)")
++                        else:
++                            rep.error("snapshot_prefill_slot",
++                                      f"snapshot slot_prefill sum {k}={sums[k]} != "
++                                      f"terminal prefill.{k}={tP[k]}")
++    return consumed
++
++
++def check_compact_snapshot(run, snap, frames, terminal, state, rep):
++    consumed = check_v2_snapshot(run, snap, frames, terminal, rep, compact=True)
++    allowed = set(COMPACT_SNAPSHOT_KEYS) | consumed
++    for k, v in snap.items():
++        if k not in allowed:
++            rep.error("snapshot_key", f"snapshot key {k!r} is not a known compact snapshot field")
++    for k in ("diagnostics_ok", "final", "drain_ok", "final_complete"):
++        if k in snap and not isinstance(snap[k], bool):
++            rep.error("count_type", f"snapshot {k} is not a bool: {snap[k]!r}")
++    for k, v in snap.items():
++        if k in allowed and k not in consumed and k not in (
++                "diagnostics_ok", "final", "drain_ok", "final_complete"):
++            if not is_uint(v):
++                rep.error("count_type", f"snapshot {k} is not a uint: {v!r}")
++    if snap.get("diagnostics_ok") is not True:
++        rep.error("snapshot_not_ok", "snapshot diagnostics_ok is not true")
++    if snap.get("final") is not True:
++        rep.error("snapshot_final", "snapshot is not a terminal (final) publish")
++    if snap.get("drain_ok") is not True:
++        rep.error("snapshot_drain", "snapshot reports drain_ok not true")
++    if snap.get("final_complete") is not True:
++        rep.loss("snapshot_incomplete", "snapshot reports final_complete not true")
++    if "records_written" in snap:
++        if snap["records_written"] != state["captured"]:
++            rep.error("snapshot_frames",
++                      f"snapshot records_written {snap.get('records_written')} != captured "
++                      f"frames {state['captured']}")
++    else:
++        rep.gap("snapshot_ledger_absent",
++                "compact snapshot carries no records_written/bytes_written counters")
++    if "bytes_written" in snap and snap["bytes_written"] != state["captured_bytes"]:
++        rep.error("snapshot_bytes",
++                  f"snapshot bytes_written {snap.get('bytes_written')} != captured bytes "
++                  f"{state['captured_bytes']}")
++    if snap.get("frames_dropped") or snap.get("write_failures") or snap.get("unsubmitted_unknown_records"):
++        rep.loss("snapshot_drop",
++                 f"snapshot discloses drops frames_dropped={snap.get('frames_dropped')} "
++                 f"write_failures={snap.get('write_failures')} "
++                 f"unsubmitted_unknown_records={snap.get('unsubmitted_unknown_records')}")
++    if terminal is not None:
++        for sk, tk in (("steps", "steps"), ("failed_steps", "failed_steps"),
++                       ("committed", "committed"), ("drain_engine_steps", "engine_steps")):
++            if sk in snap:
++                sv, tv = snap.get(sk), terminal.get(tk)
++                if not is_uint(sv) or not is_uint(tv):
++                    rep.error("snapshot_total",
++                              f"snapshot {sk} {sv!r} and terminal {tk} {tv!r} must both be uint")
++                elif sv != tv:
++                    rep.error("snapshot_total", f"snapshot {sk} {sv} != terminal {tk} {tv}")
++        tdel = state["delivery"].get(id(terminal))
++        for k in DELIVERY:
++            sk = "delivery_" + k
++            if sk in snap:
++                sv = snap.get(sk)
++                tv = tdel.get(k) if isinstance(tdel, dict) else None
++                if not is_uint(sv) or not is_uint(tv):
++                    rep.error("snapshot_delivery",
++                              f"snapshot {sk} {sv!r} and terminal delivery.{k} {tv!r} must both be uint")
++                elif sv != tv:
++                    rep.error("snapshot_delivery",
++                              f"snapshot {sk} {sv} != terminal delivery.{k} {tv}")
++        t_cb = frame_callback_ms(terminal)
++        if is_uint(snap.get("callback_ns")) and is_num(t_cb):
++            if abs(snap["callback_ns"] - t_cb * 1e6) > 1000.0:
++                rep.error("snapshot_callback",
++                          f"snapshot callback_ns {snap['callback_ns']} != terminal callback_ms "
++                          f"{t_cb} ({t_cb * 1e6} ns)")
++        if snap.get("drain_ok") is not True or snap.get("final_complete") is not True:
++            pass  # already reported above
++    else:
++        sfr = [o for _, _, o in frames if o.get("event") == "step"]
++        if is_uint(snap.get("steps")) and snap["steps"] != len(sfr):
++            rep.error("snapshot_total",
++                      f"snapshot steps {snap['steps']} != {len(sfr)} captured step frame(s)")
++        for field in ("committed",):
++            if field in snap:
++                want = snap.get(field)
++                got = sum(f.get(field, 0) for f in sfr if is_uint(f.get(field)))
++                if is_uint(want) and want != got:
++                    rep.error("snapshot_total",
++                              f"snapshot {field} {want} != sum over step frames {got}")
+ 
+ 
+ def check_snapshot(run, snap, frames, terminal, state, rep):
+     """Out-of-band evidence: the producer's own final diagnostic snapshot."""
+-    if isinstance(snap, dict):
+-        v2 = v2_snapshot_keys(snap)
+-        if v2:
+-            rep.error("v2_key_on_v1_snapshot",
+-                      f"snapshot carries reader-unknown MF8 v2 key(s) {sorted(v2)}; "
+-                      f"refusing instead of ignoring them")
++    if not isinstance(snap, dict):
++        rep.error("snapshot_type", "snapshot is not an object")
++        return
++    run_v2 = any(o.get("schema") == SCHEMA_V2 for _, _, o in frames)
++    compact = "schema" not in snap and "diagnostics_ok" in snap
++    if compact:
++        check_compact_snapshot(run, snap, frames, terminal, state, rep)
++        return
++    consumed = check_v2_snapshot(run, snap, frames, terminal, rep, compact=False)
+     if snap.get("schema") != FINAL_SCHEMA:
+         rep.error("snapshot_schema", f"snapshot schema {snap.get('schema')!r} is not {FINAL_SCHEMA}")
+         return
+@@ -1257,6 +1817,8 @@
+     if snap.get("rank") != 0:
+         rep.error("snapshot_rank", f"snapshot rank {snap.get('rank')!r} != 0")
+     for key, v in snap.items():
++        if key in consumed or key == "slot_prefill":
++            continue
+         if key in SNAPSHOT_NONCOUNT:
+             if key in ("final", "drain_ok", "final_complete", "configured", "active", "failed") \
+                     and not isinstance(v, bool):
+@@ -1345,10 +1907,9 @@
+ def accounting(frames_by_run):
+     """Committed vs emitted vs refused vs callback, kept strictly separate.
+ 
+-    Every number here is measured over the step records that exist. A quantity
+-    the history cannot supply is reported as null, never as zero: a failed or
+-    cancelled record keeps its commits and delivery unknown, and an engine step
+-    that emitted no record contributes nothing to any total.
++    v1 numbers keep their exact v4 meaning. v2 adds the interrupted/prefill
++    censuses, accepted_uncommitted, unknown_callbacks and the drain total
++    committed + interrupted + prefill = total_committed. Unknown stays null.
+     """
+     out = {}
+     for run, frames in frames_by_run.items():
+@@ -1357,12 +1918,15 @@
+         for _, _, obj in frames:
+             if obj.get("event") == "drain":
+                 terminal = obj
++        is_v2 = any(o.get("schema") == SCHEMA_V2 or v2_frame_keys(o) for _, _, o in frames)
+         committed = 0
+         committed_known = True
+         delivered = collections.Counter()
+         delivery_known = True
+         step_cb = 0.0
+         unknown = []
++        failed_no_obs = 0
++        cancelled_n = 0
+         for obj in steps:
+             c = obj.get("committed")
+             if is_uint(c):
+@@ -1379,10 +1943,14 @@
+                 step_cb += float(obj["callback_ms"])
+             recs = obj.get("slots")
+             for r in recs if isinstance(recs, list) else []:
+-                if isinstance(r, dict) and r.get("outcome") in ("failed", "cancelled"):
++                if not isinstance(r, dict):
++                    continue
++                if r.get("outcome") in ("failed", "cancelled"):
+                     unknown.append(r)
+-        # The terminal frame carries the run-cumulative callback time; a run whose
+-        # only frame is the terminal must not report 0.0 for work it did measure.
++                    if r.get("outcome") == "cancelled":
++                        cancelled_n += 1
++                    elif not isinstance(r.get("observed"), dict):
++                        failed_no_obs += 1
+         t_cb = frame_callback_ms(terminal) if terminal is not None else None
+         if t_cb is not None:
+             callback_ms, cb_source = round(float(t_cb), 6), "terminal_frame"
+@@ -1390,35 +1958,114 @@
+             callback_ms, cb_source = round(step_cb, 6), "step_fold"
+         else:
+             callback_ms, cb_source = None, "absent"
+-        attributed = sum(delivered[k] for k in DELIVERY)
+         last_es = max((o["engine_steps"] for o in steps if is_uint(o.get("engine_steps"))),
+                       default=None)
+         term_es = terminal.get("engine_steps") if terminal is not None else None
+-        steps_without_record = bool(is_uint(term_es) and (last_es is None or term_es > last_es))
+-        recorded_unattributed = (max(0, committed - attributed)
+-                                 if committed_known and delivery_known else None)
+-        complete = (committed_known and delivery_known and not unknown
+-                    and not steps_without_record and callback_ms is not None)
++        raw_steps_without = bool(is_uint(term_es) and (last_es is None or term_es > last_es))
++
++        def census_of(term, key):
++            if term is not None and key in term:
++                b = parse_census(term[key], None, "", True)
++                if b is None:
++                    return None
++                return b
++            return zero_census()
++
++        I = census_of(terminal, "interrupted") if is_v2 else None
++        P = census_of(terminal, "prefill") if is_v2 else None
++        pure_prefill = bool(is_v2 and raw_steps_without and not steps and I is not None and
++                            P is not None and P["streams"] > 0 and terminal is not None and
++                            terminal.get("steps") == 0)
++        steps_without = raw_steps_without and not pure_prefill
++
++        completed_committed = committed if committed_known else None
++        if is_v2:
++            census_ok = terminal is not None and I is not None and P is not None
++            total_known = (census_ok and committed_known and cancelled_n == 0)
++            if total_known:
++                total_committed = committed + I["committed"] + P["committed"]
++            else:
++                total_committed = None
++            acc_comp = delivered["accepted"] if delivery_known else None
++            if delivery_known and census_ok:
++                accepted_total = delivered["accepted"] + I["accepted"] + P["accepted"]
++                refused_total = delivered["refused"] + I["refused"] + P["refused"]
++                suppressed_total = delivered["suppressed"] + I["suppressed"] + P["suppressed"]
++                unattempted_total = delivered["unattempted"] + I["unattempted"] + P["unattempted"]
++                callbacks_invoked = (delivered["accepted"] + delivered["refused"] +
++                                     I["accepted"] + I["refused"] + I["unknown"] +
++                                     P["accepted"] + P["refused"] + P["unknown"])
++                unknown_callbacks = I["unknown"] + P["unknown"]
++                au_total = I[AU] + P[AU]
++                attributed = (accepted_total + refused_total + suppressed_total +
++                              unattempted_total)
++                if total_committed is not None:
++                    unattributed_recorded = max(0, total_committed - (attributed - au_total))
++                else:
++                    unattributed_recorded = None
++            else:
++                accepted_total = refused_total = suppressed_total = unattempted_total = None
++                callbacks_invoked = unknown_callbacks = au_total = None
++                unattributed_recorded = None
++            accounting_complete = bool(
++                total_committed is not None and cancelled_n == 0 and failed_no_obs == 0
++                and unknown_callbacks == 0 and not steps_without and delivery_known
++                and callback_ms is not None)
++            run_total = total_committed
++            unattributed_unknown = unattributed_recorded if total_committed is not None else None
++        else:
++            attributed = sum(delivered[k] for k in DELIVERY)
++            unattributed_recorded = (max(0, committed - attributed)
++                                     if committed_known and delivery_known else None)
++            accounting_complete = (committed_known and delivery_known and not unknown
++                                   and not steps_without and callback_ms is not None)
++            total_committed = committed if accounting_complete else None
++            accepted_total = refused_total = suppressed_total = unattempted_total = None
++            callbacks_invoked = ((delivered["accepted"] + delivered["refused"])
++                                 if delivery_known and not unknown else None)
++            unknown_callbacks = None
++            au_total = None
++            run_total = committed if accounting_complete else None
++            unattributed_unknown = unattributed_recorded if not unknown else None
+         out[run] = {
++            "schema": "v2" if is_v2 else "v1",
+             "step_frames": len(steps),
+-            "scope": "all_recorded_steps" if complete else "recorded_steps_only",
+-            "accounting_complete": complete,
++            "scope": "all_recorded_steps" if accounting_complete else "recorded_steps_only",
++            "accounting_complete": accounting_complete,
+             "committed_tokens": committed if committed_known else None,
+-            "committed_tokens_run_total": committed if complete else None,
++            "completed_committed": completed_committed,
++            "interrupted_committed": I["committed"] if I is not None else None,
++            "prefill_committed": P["committed"] if P is not None else None,
++            "total_committed": total_committed,
++            "committed_tokens_run_total": run_total,
++            "interrupted_census": ({k: v for k, v in I.items() if not k.startswith("_")}
++                                   if I is not None else None),
++            "prefill_census": ({k: v for k, v in P.items() if not k.startswith("_")}
++                               if P is not None else None),
++            "accepted_uncommitted": au_total,
++            "unknown_callbacks": unknown_callbacks,
++            "callbacks_invoked": callbacks_invoked,
+             "emitted_tokens_delivery_accepted": delivered["accepted"] if delivery_known else None,
++            "delivery_accepted_total": accepted_total,
+             "refused_tokens": delivered["refused"] if delivery_known else None,
++            "delivery_refused_total": refused_total,
+             "suppressed_tokens": delivered["suppressed"] if delivery_known else None,
++            "delivery_suppressed_total": suppressed_total,
+             "unattempted_tokens": delivered["unattempted"] if delivery_known else None,
+-            "unattributed_commits_recorded": recorded_unattributed,
+-            "unattributed_commits_unknown": recorded_unattributed if not unknown else None,
++            "delivery_unattempted_total": unattempted_total,
++            "unattributed_commits_recorded": unattributed_recorded,
++            "unattributed_commits_unknown": unattributed_unknown,
+             "unknown_records": len(unknown),
++            "failed_without_observed": failed_no_obs if is_v2 else 0,
++            "cancelled_records": cancelled_n,
+             "unknown_record_outcomes": {
+                 "failed": sum(1 for r in unknown if r.get("outcome") == "failed"),
+                 "cancelled": sum(1 for r in unknown if r.get("outcome") == "cancelled"),
+             },
+             "unknown_fields": (["reached", "accepted", "committed", "verified_rows"]
+                                + list(RECORD_DELIVERY)) if unknown else [],
+-            "steps_without_telemetry_record": steps_without_record,
++            "steps_without_telemetry_record": steps_without,
++            "prefill_only_steps": pure_prefill,
+             "engine_step_counter_last_record": last_es,
+             "engine_step_counter_terminal": term_es if is_uint(term_es) else None,
+             "callback_ms": callback_ms,
+@@ -1471,6 +2118,22 @@
+             add("accounted_failure", f"{r['run']}: {r['failed_streams']} stream(s) failed")
+         if r.get("cancelled"):
+             add("accounted_failure", f"{r['run']}: {r['cancelled']} stream(s) cancelled")
++        if r.get("schema") == "v2":
++            if r.get("interrupted_streams"):
++                add("interrupted_streams",
++                    f"{r['run']}: {r['interrupted_streams']} stream(s) were interrupted; "
++                    f"matches disqualify even when every observed token was delivered")
++            if r.get("unknown_callbacks"):
++                add("unknown_callbacks",
++                    f"{r['run']}: {r['unknown_callbacks']} callback(s) ran and threw; "
++                    f"delivery outcome unknown")
++            if r.get("accepted_uncommitted"):
++                add("accepted_uncommitted",
++                    f"{r['run']}: {r['accepted_uncommitted']} accepted token(s) were never "
++                    f"committed to history")
++            if r.get("v2_delivery_loss"):
++                add("delivery_incomplete",
++                    f"{r['run']}: interrupted/prefill delivery had refused/suppressed/unattempted tokens")
+         if r.get("unverified_partial"):
+             add("unreached_planned_work",
+                 f"{r['run']}: {r['unverified_partial']} completed stream(s) left planned "

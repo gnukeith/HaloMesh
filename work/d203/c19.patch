@@ -1,0 +1,145 @@
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -1392,7 +1392,7 @@
+             split_request.selected = selected;
+             // Same predicate as index_queries: do not split a run whose index
+             // scoring uses the distributed path, including on the root engine.
+-            split_request.distributed = cr_u != 0u && dist_idx::eligible(
++            split_request.distributed = idx_src && cr_u != 0u && dist_idx::eligible(
+                 e.dist_index, root.cfg.world_size, root.cfg.rank, cnt, (p0 + cnt) / cr_u,
+                 layer > kCandidateLayer, graph || root.cp_capture(), is_prefill);
+             split_request.scratch_aligned = !(reinterpret_cast<uintptr_t>(e.tmp_bf16) & 3u);
+--- a/runtime/tests/extract_split_kv.py
++++ b/runtime/tests/extract_split_kv.py
+@@ -46,12 +46,12 @@
+ }}
+ namespace {{
+ hm_engine_status_t caller(const Lane &e, std::span<const Run> runs, const void *reserved,
+-                          bool force_multi, unsigned &planned, ops::SplitKvPlan &result) {{
++                          bool force_multi, unsigned &planned, ops::SplitKvPlan &result,
++                          int layer = 14, bool stable = false) {{
+     constexpr unsigned base = 0;
+-    constexpr int layer = 14;
+-    constexpr bool stable = false;
+     {between(layer, 'bool graph =', 'hm_context ctx =')}
+     {between(layer, 'int cr =', 'bool kv_src =')}
++    [[maybe_unused]] {between(layer, 'bool idx_src =', 'bool candidate_src =')}
+     {admission}
+     if (force_multi) multi = true;
+ {loop}
+--- a/runtime/tests/test_split_kv.cpp
++++ b/runtime/tests/test_split_kv.cpp
+@@ -30,8 +30,9 @@
+     const Slot *slot_seq[2] = {slots, slots + 1};
+     struct { uint32_t world_size = 3, rank = 0; } cfg;
+     bool dist_index = false;
++    bool capturing = false;
+     uint16_t *tmp_bf16 = nullptr;
+-    bool cp_capture() const { return false; }
++    bool cp_capture() const { return capturing; }
+ };
+ 
+ // Simulate lane zero. Record every gather, including an attempted overrun.
+@@ -112,6 +113,94 @@
+     CHECK(probe(root, nullptr, false, 1, runs));
+ }
+ 
++void check_caller_layers() {
++    alignas(4) uint16_t scratch[2]{};
++    Lane root{};
++    root.plan.slots.resize(2);
++    root.plan.slots[0].kind = 1;
++    root.tmp_bf16 = scratch;
++    const Run runs[] = {{0, 0, 4096, 405504, 0}};
++    constexpr uint32_t p0 = 405504, count = 4096;
++    const auto index_source = [](int layer) {
++        return layer == 2 || layer == 8 || layer == 14 || layer == 20 || layer == 24 ||
++               layer == 28 || layer == 32 || layer == 36;
++    };
++    const auto probe = [&](const Lane &lane, const void *reserved, int layer, bool stable,
++                           unsigned calls) {
++        unsigned planned = 0;
++        ops::SplitKvPlan p{};
++        CHECK(caller(lane, runs, reserved, false, planned, p, layer, stable) == HM_ENGINE_OK);
++        CHECK(planned == calls);
++        if (!p.use) {
++            CHECK(!p.layout.usable() && !p.layout.win_span && !p.layout.dense);
++            CHECK(!p.layout.split && !p.layout.slots);
++        }
++        return p.use;
++    };
++    const auto want_split = [&](int layer, uint32_t world, uint32_t rank, bool dist) {
++        return compress_ratio(layer) == 2 &&
++               !(index_source(layer) && dist && world == 3 && rank < 3 &&
++                 dist_idx::eligible(dist, world, rank, count, (p0 + count) / 2u,
++                                    layer > kCandidateLayer, false, true));
++    };
++    unsigned mismatches = 0, cases = 0;
++    for (uint32_t world : {1u, 2u, 3u})
++        for (uint32_t rank = 0; rank < 3; ++rank) {
++            if (rank >= world) continue;
++            Lane lane = root;
++            lane.cfg = {world, rank};
++            for (bool dist : {false, true}) {
++                lane.dist_index = dist;
++                for (int layer = 0; layer < kLayers; ++layer)
++                    CHECK(!probe(lane, &lane, layer, false, 0));
++                for (int layer = 0; layer < kLayers; ++layer) {
++                    const bool want = want_split(layer, world, rank, dist);
++                    const unsigned calls = compress_ratio(layer) == 0 ? 0u : 1u;
++                    const bool got = probe(lane, nullptr, layer, false, calls);
++                    ++cases;
++                    if (got != want) {
++                        ++mismatches;
++                        std::fprintf(stderr,
++                                     "guard mismatch world=%u rank=%u dist=%d layer=%d "
++                                     "got=%d want=%d\n",
++                                     world, rank, int(dist), layer, int(got), int(want));
++                    }
++                }
++            }
++        }
++    CHECK(mismatches == 0);
++    CHECK(cases == 40u * (1u + 2u + 3u) * 2u);
++    for (uint32_t world : {1u, 2u, 3u})
++        for (uint32_t rank = 0; rank < world; ++rank) {
++            Lane lane = root;
++            lane.cfg = {world, rank};
++            for (bool dist : {false, true}) {
++                lane.dist_index = dist;
++                for (int layer = 0; layer < kLayers; ++layer) {
++                    const bool want = want_split(layer, world, rank, dist);
++                    const unsigned calls = compress_ratio(layer) == 0 ? 0u : 1u;
++                    CHECK(probe(lane, nullptr, layer, true, calls) == want);
++                }
++            }
++        }
++    Lane captured = root;
++    captured.cfg = {3, 0};
++    captured.dist_index = true;
++    captured.capturing = true;
++    for (int layer : {2, 8, 14, 15}) CHECK(probe(captured, nullptr, layer, false, 1));
++    Lane owner = root;
++    owner.cfg = {3, 0};
++    owner.dist_index = true;
++    Lane second{};
++    second.owner = &owner;
++    second.plan.slots.resize(2);
++    second.plan.slots[0].kind = 1;
++    second.tmp_bf16 = scratch;
++    second.dist_index = true;
++    CHECK(!probe(second, nullptr, 14, false, 1));
++    CHECK(probe(second, nullptr, 15, false, 1));
++}
++
+ struct MeasuredPlan : ops::SplitKvPlan {
+     uint64_t batch_rows = 0, split_rows = 0;
+     explicit MeasuredPlan(ops::SplitKvRequest q) : SplitKvPlan(ops::split_kv_plan(q)) {
+@@ -363,6 +452,7 @@
+ int main() {
+     check_plan();
+     check_caller();
++    check_caller_layers();
+     check_build_guard();
+     const ops::SplitKv layout = ops::split_kv_plan(request(405504, 4096)).layout;
+     for (Pick mode : {kIdentity, kRandom, kReverse, kBoundary, kFuture})

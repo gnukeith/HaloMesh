@@ -1,0 +1,153 @@
+{
+ "frames": 929,
+ "events": {
+  "step": 40,
+  "periodic": 2,
+  "aggregate_detail": 883,
+  "aggregate_end": 3,
+  "drain": 1
+ },
+ "runs": [
+  {
+   "run": "6d66303030303032",
+   "frames": 929,
+   "steps": 40,
+   "complete": false,
+   "terminal": true,
+   "schema": "v1",
+   "v2_steps": 0,
+   "unknown_records": 0,
+   "unknown_records_observed": 0,
+   "steps_without_telemetry_record": false,
+   "prefill_only_steps": false,
+   "engine_step_counter_last_record": 320,
+   "engine_step_counter_terminal": 320,
+   "callback_time_unaccounted": false,
+   "detail_frames": 883,
+   "failed_steps": 0,
+   "failed_streams": 0,
+   "cancelled": 0,
+   "unverified_failed": 0,
+   "unverified_cancelled": 0,
+   "unverified_partial": 0,
+   "delivery": {
+    "accepted": 800,
+    "refused": 0,
+    "suppressed": 0,
+    "unattempted": 0,
+    "streams": 200,
+    "incomplete_streams": 0,
+    "ok": true
+   },
+   "interrupted_streams": null,
+   "prefill_streams": null,
+   "unknown_callbacks": null,
+   "accepted_uncommitted": null,
+   "v2_delivery_loss": false
+  }
+ ],
+ "findings": [
+  {
+   "severity": "ERROR",
+   "code": "invalid_json",
+   "message": "line 4: invalid JSON: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)"
+  },
+  {
+   "severity": "LOSS",
+   "code": "bytes_missing",
+   "message": "line 2: 127 bytes written before this frame are absent from the capture"
+  },
+  {
+   "severity": "GAP",
+   "code": "completeness_unproven",
+   "message": "6d66303030303032: history is not proven complete; run-level total and identity cross-checks are skipped"
+  },
+  {
+   "severity": "GAP",
+   "code": "no_out_of_band_evidence",
+   "message": "no --final-snapshot supplied: tail truncation and the last frame's own write outcome cannot be checked"
+  }
+ ],
+ "accounting": {
+  "6d66303030303032": {
+   "schema": "v1",
+   "step_frames": 40,
+   "scope": "all_recorded_steps",
+   "accounting_complete": true,
+   "committed_tokens": 800,
+   "completed_committed": 800,
+   "interrupted_committed": null,
+   "prefill_committed": null,
+   "total_committed": 800,
+   "committed_tokens_run_total": 800,
+   "interrupted_census": null,
+   "prefill_census": null,
+   "accepted_uncommitted": null,
+   "unknown_callbacks": null,
+   "callbacks_invoked": 800,
+   "emitted_tokens_delivery_accepted": 800,
+   "delivery_accepted_total": null,
+   "refused_tokens": 0,
+   "delivery_refused_total": null,
+   "suppressed_tokens": 0,
+   "delivery_suppressed_total": null,
+   "unattempted_tokens": 0,
+   "delivery_unattempted_total": null,
+   "unattributed_commits_recorded": 0,
+   "unattributed_commits_unknown": 0,
+   "unknown_records": 0,
+   "failed_without_observed": 0,
+   "cancelled_records": 0,
+   "unknown_record_outcomes": {
+    "failed": 0,
+    "cancelled": 0
+   },
+   "unknown_fields": [],
+   "steps_without_telemetry_record": false,
+   "prefill_only_steps": false,
+   "engine_step_counter_last_record": 320,
+   "engine_step_counter_terminal": 320,
+   "callback_ms": 0.0,
+   "callback_ms_source": "terminal_frame"
+  }
+ },
+ "validation_errors": 1,
+ "loss_findings": 1,
+ "unknown_findings": 0,
+ "gaps": 2,
+ "verdict": "errors",
+ "capture_validity": "invalid",
+ "task_success": null,
+ "eligibility": {
+  "performance_eligible": false,
+  "block_reasons": [
+   {
+    "code": "capture_invalid",
+    "message": "the history has structural errors and must not be used"
+   },
+   {
+    "code": "capture_incomplete",
+    "message": "frames or aggregates are missing or disclosed as dropped"
+   },
+   {
+    "code": "no_out_of_band_evidence",
+    "message": "no final snapshot: tail truncation and the last frame's own write outcome cannot be proven from the frames"
+   }
+  ],
+  "required_independent_record": [
+   "a per-record commit ledger for failed and cancelled records, or a matching independent client/engine record keyed by (run, step, slot, alloc_gen): the v1 frame keeps those counts null by design and no frame can supply them",
+   "a producer census category for a step that emits no telemetry record: v1 has none, so such a step's commits, callbacks and delivery are outside the schema",
+   "the producer's own final DiagnosticSnapshot (--final-snapshot): it closes tail truncation and the last frame's own write outcome"
+  ]
+ },
+ "cannot_be_proven_from_frames": [
+  "tail truncation: nothing in the frames discloses a frame lost after the last captured one; only out-of-band evidence (--final-snapshot) closes it",
+  "the last frame's own write outcome is absent from every frame, because each ledger snapshot is taken before that frame is written",
+  "frames carry no integrity tag: a mutated frame is detectable only through the byte/record ledger, never through its content",
+  "delivery.accepted means 'client callback returned 0', not 'client received the token'; client receipt is out of band",
+  "committed counts come from producer counters only; no independent target logit, activation, RNG or per-token client tape exists in this packet",
+  "an emission the producer never attempted cannot be distinguished from one that was attempted and lost, except through the attempted/written counters",
+  "a step that emitted no record and made no callback leaves no trace in v1: an unrecorded step is detectable only when the engine step counter advances past the last step record, or when callback time exists that no step record accounts for",
+  "clean telemetry is not task success: no frame carries task completion, client receipt or output content, and truncated output or reasoning-only caps cannot establish it"
+ ]
+}

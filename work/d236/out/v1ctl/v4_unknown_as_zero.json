@@ -1,0 +1,140 @@
+{
+ "frames": 11,
+ "events": {
+  "step": 10,
+  "drain": 1
+ },
+ "runs": [
+  {
+   "run": "6d66303030303034",
+   "frames": 11,
+   "steps": 10,
+   "complete": true,
+   "terminal": true,
+   "unknown_records": 10,
+   "steps_without_telemetry_record": false,
+   "engine_step_counter_last_record": 80,
+   "engine_step_counter_terminal": 80,
+   "callback_time_unaccounted": false,
+   "detail_frames": 0,
+   "failed_steps": 0,
+   "failed_streams": 4,
+   "cancelled": 6,
+   "unverified_failed": 4,
+   "unverified_cancelled": 6,
+   "unverified_partial": 0,
+   "delivery": {
+    "accepted": 9,
+    "refused": 0,
+    "suppressed": 0,
+    "unattempted": 0,
+    "streams": 3,
+    "incomplete_streams": 0,
+    "ok": true
+   }
+  }
+ ],
+ "findings": [
+  {
+   "severity": "ERROR",
+   "code": "unknown_as_value",
+   "message": "line 1: record 0 (failed) reports delivered_accepted=0; unknown must stay null"
+  },
+  {
+   "severity": "UNKNOWN",
+   "code": "unknown_record_counts",
+   "message": "6d66303030303034: 10 record(s) (4 failed, 6 cancelled) keep reached/accepted/committed/verified_rows and delivery null; the tokens they may have committed and delivered are unknown and appear in no total"
+  },
+  {
+   "severity": "GAP",
+   "code": "no_out_of_band_evidence",
+   "message": "no --final-snapshot supplied: tail truncation and the last frame's own write outcome cannot be checked"
+  }
+ ],
+ "accounting": {
+  "6d66303030303034": {
+   "step_frames": 10,
+   "scope": "recorded_steps_only",
+   "accounting_complete": false,
+   "committed_tokens": 9,
+   "committed_tokens_run_total": null,
+   "emitted_tokens_delivery_accepted": 9,
+   "refused_tokens": 0,
+   "suppressed_tokens": 0,
+   "unattempted_tokens": 0,
+   "unattributed_commits_recorded": 0,
+   "unattributed_commits_unknown": null,
+   "unknown_records": 10,
+   "unknown_record_outcomes": {
+    "failed": 4,
+    "cancelled": 6
+   },
+   "unknown_fields": [
+    "reached",
+    "accepted",
+    "committed",
+    "verified_rows",
+    "delivered_accepted",
+    "delivered_refused",
+    "delivered_suppressed",
+    "delivered_unattempted"
+   ],
+   "steps_without_telemetry_record": false,
+   "engine_step_counter_last_record": 80,
+   "engine_step_counter_terminal": 80,
+   "callback_ms": 0.0,
+   "callback_ms_source": "terminal_frame"
+  }
+ },
+ "validation_errors": 1,
+ "loss_findings": 0,
+ "unknown_findings": 1,
+ "gaps": 1,
+ "verdict": "errors",
+ "capture_validity": "invalid",
+ "task_success": null,
+ "eligibility": {
+  "performance_eligible": false,
+  "block_reasons": [
+   {
+    "code": "capture_invalid",
+    "message": "the history has structural errors and must not be used"
+   },
+   {
+    "code": "unknown_accounting",
+    "message": "at least one quantity this history reports cannot be established"
+   },
+   {
+    "code": "no_out_of_band_evidence",
+    "message": "no final snapshot: tail truncation and the last frame's own write outcome cannot be proven from the frames"
+   },
+   {
+    "code": "unknown_record_counts",
+    "message": "6d66303030303034: 10 record(s) with unknown commits and delivery"
+   },
+   {
+    "code": "accounted_failure",
+    "message": "6d66303030303034: 4 stream(s) failed"
+   },
+   {
+    "code": "accounted_failure",
+    "message": "6d66303030303034: 6 stream(s) cancelled"
+   }
+  ],
+  "required_independent_record": [
+   "a per-record commit ledger for failed and cancelled records, or a matching independent client/engine record keyed by (run, step, slot, alloc_gen): the v1 frame keeps those counts null by design and no frame can supply them",
+   "a producer census category for a step that emits no telemetry record: v1 has none, so such a step's commits, callbacks and delivery are outside the schema",
+   "the producer's own final DiagnosticSnapshot (--final-snapshot): it closes tail truncation and the last frame's own write outcome"
+  ]
+ },
+ "cannot_be_proven_from_frames": [
+  "tail truncation: nothing in the frames discloses a frame lost after the last captured one; only out-of-band evidence (--final-snapshot) closes it",
+  "the last frame's own write outcome is absent from every frame, because each ledger snapshot is taken before that frame is written",
+  "frames carry no integrity tag: a mutated frame is detectable only through the byte/record ledger, never through its content",
+  "delivery.accepted means 'client callback returned 0', not 'client received the token'; client receipt is out of band",
+  "committed counts come from producer counters only; no independent target logit, activation, RNG or per-token client tape exists in this packet",
+  "an emission the producer never attempted cannot be distinguished from one that was attempted and lost, except through the attempted/written counters",
+  "a step that emitted no record and made no callback leaves no trace in v1: an unrecorded step is detectable only when the engine step counter advances past the last step record, or when callback time exists that no step record accounts for",
+  "clean telemetry is not task success: no frame carries task completion, client receipt or output content, and truncated output or reasoning-only caps cannot establish it"
+ ]
+}

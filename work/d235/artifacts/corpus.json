@@ -1,0 +1,2737 @@
+{
+  "cases": [
+    {
+      "description": "zero arrivals in a complete 10s window",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "floor": 0,
+          "max_stall_ns": 10000000000,
+          "qualified": false,
+          "rate_ok": false,
+          "status": "fail"
+        }
+      },
+      "id": "arrivals_0",
+      "sessions": [
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "client_chunks": [],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "399 tokens at active start in [0,10s)",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "floor": 399,
+          "max_stall_ns": 10000000000,
+          "qualified": false,
+          "rate_ok": false,
+          "status": "fail",
+          "worst_start_ns": 0
+        }
+      },
+      "id": "arrivals_399",
+      "sessions": [
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              399
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "400 tokens at active start in [0,10s)",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "floor": 400,
+          "max_stall_ns": 10000000000,
+          "qualified": true,
+          "rate_ok": true,
+          "status": "pass",
+          "worst_start_ns": 0
+        }
+      },
+      "id": "arrivals_400",
+      "sessions": [
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              400
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "401 tokens at active start in [0,10s)",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "floor": 401,
+          "qualified": true,
+          "rate_ok": true,
+          "status": "pass",
+          "worst_start_ns": 0
+        }
+      },
+      "id": "arrivals_401",
+      "sessions": [
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              401
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "two chunks at the same timestamp total 400",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "floor": 400,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "qualified": true,
+          "rate_ok": true,
+          "status": "pass",
+          "worst_start_ns": 0
+        }
+      },
+      "id": "identical_timestamps",
+      "sessions": [
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              200
+            ],
+            [
+              0,
+              200
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "tokens at both legal window endpoints 0 and W-1",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "floor": 400,
+          "qualified": true,
+          "rate_ok": true,
+          "status": "pass",
+          "worst_start_ns": 0
+        }
+      },
+      "id": "left_right_inside_window",
+      "sessions": [
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              1
+            ],
+            [
+              9999999999,
+              399
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "active span 10s-1ns has no complete window; rate still true",
+      "expect": {
+        "s0": {
+          "censored": true,
+          "floor": null,
+          "max_stall_ns": 9999999999,
+          "qualified": false,
+          "rate_ok": true,
+          "status": "censored",
+          "worst_start_ns": null
+        }
+      },
+      "id": "span_10s_minus_1",
+      "sessions": [
+        {
+          "active_end_ns": 9999999999,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              400
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "token at W is excluded from [0,W); floor 399",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "delivered": 401,
+          "floor": 399,
+          "qualified": false,
+          "rate_ok": true,
+          "status": "fail",
+          "worst_start_ns": 0
+        }
+      },
+      "id": "window_right_open_399_401",
+      "sessions": [
+        {
+          "active_end_ns": 10000000001,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              1,
+              399
+            ],
+            [
+              10000000000,
+              2
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "right-limit start s=1 yields floor 399",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "delivered": 401,
+          "floor": 399,
+          "qualified": false,
+          "rate_ok": true,
+          "status": "fail",
+          "worst_start_ns": 1
+        }
+      },
+      "id": "span_10s_plus_1_right_limit",
+      "sessions": [
+        {
+          "active_end_ns": 10000000001,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              2
+            ],
+            [
+              1,
+              399
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "microsecond-representable right edge excluded; floor 400",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "delivered": 402,
+          "floor": 400,
+          "qualified": true,
+          "rate_ok": true,
+          "status": "pass",
+          "worst_start_ns": 0
+        }
+      },
+      "id": "us_window_right_open",
+      "sessions": [
+        {
+          "active_end_ns": 10000001000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              1
+            ],
+            [
+              1000,
+              399
+            ],
+            [
+              10000000000,
+              2
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "arrival at start-1ns is outside active interval",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "delivered": 399,
+          "floor": 399,
+          "qualified": false,
+          "rate_ok": false,
+          "status": "invalid"
+        }
+      },
+      "id": "before_active_start_invalid",
+      "sessions": [
+        {
+          "active_end_ns": 10000001000,
+          "active_start_ns": 1000,
+          "client_chunks": [
+            [
+              999,
+              1
+            ],
+            [
+              1000,
+              399
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "arrival at active_end-1ns counts in last window",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "floor": 400,
+          "qualified": true,
+          "rate_ok": true,
+          "status": "pass",
+          "worst_start_ns": 0
+        }
+      },
+      "id": "active_end_minus_1_counted",
+      "sessions": [
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              399
+            ],
+            [
+              9999999999,
+              1
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "arrival at active_end is outside [start,end)",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "end_edge_tokens": 1,
+          "floor": 400,
+          "qualified": false,
+          "rate_ok": true,
+          "status": "invalid"
+        }
+      },
+      "id": "active_end_exact_outside",
+      "sessions": [
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              400
+            ],
+            [
+              10000000000,
+              1
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "closed-end 200-token final chunk pads rate; strict still 26.67",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "delivered": 400,
+          "end_edge_tokens": 200,
+          "floor": 400,
+          "qualified": false,
+          "rate_ok": false,
+          "status": "invalid"
+        }
+      },
+      "id": "active_end_rate_padding",
+      "sessions": [
+        {
+          "active_end_ns": 15000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              7000000000,
+              400
+            ],
+            [
+              15000000000,
+              200
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "20s active with 5s uncovered pause; average 40 passes, floor 0 fails",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "floor": 0,
+          "qualified": false,
+          "rate_ok": true,
+          "status": "fail",
+          "worst_start_ns": 1
+        }
+      },
+      "id": "pause_without_release",
+      "sessions": [
+        {
+          "active_end_ns": 20000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              400
+            ],
+            [
+              15000000000,
+              400
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "one complete 10s window has 399 while average is 66.7",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "floor": 399,
+          "qualified": false,
+          "rate_ok": true,
+          "status": "fail",
+          "worst_start_ns": 1
+        }
+      },
+      "id": "missed_deadline_under_decode",
+      "sessions": [
+        {
+          "active_end_ns": 12000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              400
+            ],
+            [
+              10000000000,
+              399
+            ],
+            [
+              11000000000,
+              1
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "801 tokens at 10s; [0,10s) has zero, average 40.05 passes",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "floor": 0,
+          "initial_silence_ns": 10000000000,
+          "qualified": false,
+          "rate_ok": true,
+          "status": "fail",
+          "worst_start_ns": 0
+        }
+      },
+      "id": "initial_silence",
+      "sessions": [
+        {
+          "active_end_ns": 20000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              10000000000,
+              801
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "final token at W=end-1 raises right-limit window to 400",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "delivered": 402,
+          "floor": 400,
+          "qualified": true,
+          "rate_ok": true,
+          "status": "pass",
+          "worst_start_ns": 1
+        }
+      },
+      "id": "delayed_final_chunk_before_end",
+      "sessions": [
+        {
+          "active_end_ns": 10000000001,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              2
+            ],
+            [
+              1,
+              399
+            ],
+            [
+              10000000000,
+              1
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "final token at active_end cannot raise right-limit window",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "delivered": 401,
+          "end_edge_tokens": 1,
+          "floor": 399,
+          "qualified": false,
+          "rate_ok": true,
+          "status": "invalid",
+          "worst_start_ns": 1
+        }
+      },
+      "id": "delayed_final_chunk_at_end",
+      "sessions": [
+        {
+          "active_end_ns": 10000000001,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              2
+            ],
+            [
+              1,
+              399
+            ],
+            [
+              10000000001,
+              1
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "s0"
+        }
+      ]
+    },
+    {
+      "description": "cancel completion with numeric pass must not qualify",
+      "expect": {
+        "s0": {
+          "censored": true,
+          "floor": 400,
+          "qualified": false,
+          "rate_ok": true,
+          "status": "incomplete"
+        }
+      },
+      "id": "cancelled_partial",
+      "sessions": [
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              400
+            ]
+          ],
+          "complete": false,
+          "completion_status": "cancel",
+          "session": "s0",
+          "work_target": 1000
+        }
+      ]
+    },
+    {
+      "description": "length-capped completion cannot establish success",
+      "expect": {
+        "s0": {
+          "censored": true,
+          "floor": 400,
+          "qualified": false,
+          "rate_ok": true,
+          "status": "incomplete"
+        }
+      },
+      "id": "truncated_length",
+      "sessions": [
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              400
+            ]
+          ],
+          "complete": false,
+          "completion_status": "length",
+          "session": "s0",
+          "work_target": 1000
+        }
+      ]
+    },
+    {
+      "description": "missing completion is unknown, not success",
+      "expect": {
+        "s0": {
+          "censored": true,
+          "floor": 400,
+          "qualified": false,
+          "rate_ok": true,
+          "status": "incomplete"
+        }
+      },
+      "id": "truncated_missing_completion",
+      "sessions": [
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              400
+            ]
+          ],
+          "complete": false,
+          "completion_status": null,
+          "session": "s0",
+          "work_target": 1000
+        }
+      ]
+    },
+    {
+      "description": "one failing and one passing session at identical timestamps; never pooled",
+      "expect": {
+        "sess-fail": {
+          "censored": false,
+          "floor": 399,
+          "qualified": false,
+          "rate_ok": false,
+          "status": "fail"
+        },
+        "sess-pass": {
+          "censored": false,
+          "floor": 401,
+          "qualified": true,
+          "rate_ok": true,
+          "status": "pass"
+        }
+      },
+      "id": "disjoint_sessions",
+      "sessions": [
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              399
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "sess-fail"
+        },
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "client_chunks": [
+            [
+              0,
+              401
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "session": "sess-pass"
+        }
+      ]
+    },
+    {
+      "description": "engine commits and callbacks reach 400 at 0; client arrival only 399",
+      "domain_note": "delivery uses client_chunks only",
+      "expect": {
+        "s0": {
+          "censored": false,
+          "floor": 399,
+          "qualified": false,
+          "rate_ok": false,
+          "status": "fail"
+        }
+      },
+      "id": "domains_distinguished",
+      "sessions": [
+        {
+          "active_end_ns": 10000000000,
+          "active_start_ns": 0,
+          "callback_ticks": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "client_chunks": [
+            [
+              0,
+              399
+            ]
+          ],
+          "complete": true,
+          "completion_status": "ok",
+          "engine_ticks": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "session": "s0"
+        }
+      ]
+    }
+  ],
+  "expected_and_audited": [
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 0,
+          "delivered_closed_end": 0,
+          "delivered_strict_half_open": 0,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 10000000000,
+          "floor": 0,
+          "floor_ok": false,
+          "floor_threshold": 400,
+          "initial_silence_ns": 10000000000,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": null,
+          "p99_receipt_gap_ns": null,
+          "p99_with_edge_silence_ns": null,
+          "qualified": false,
+          "rate_den": 400000000000,
+          "rate_num": 0,
+          "rate_ok": false,
+          "rate_ok_closed_end": false,
+          "rate_ok_strict_half_open": false,
+          "session": "s0",
+          "span_ns": 10000000000,
+          "status": "fail",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 0,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "zero arrivals in a complete 10s window",
+      "id": "arrivals_0"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 399,
+          "delivered_closed_end": 399,
+          "delivered_strict_half_open": 399,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 10000000000,
+          "floor": 399,
+          "floor_ok": false,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 400000000000,
+          "rate_num": 399000000000,
+          "rate_ok": false,
+          "rate_ok_closed_end": false,
+          "rate_ok_strict_half_open": false,
+          "session": "s0",
+          "span_ns": 10000000000,
+          "status": "fail",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 399,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "399 tokens at active start in [0,10s)",
+      "id": "arrivals_399"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 400,
+          "delivered_closed_end": 400,
+          "delivered_strict_half_open": 400,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 10000000000,
+          "floor": 400,
+          "floor_ok": true,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": true,
+          "rate_den": 400000000000,
+          "rate_num": 400000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000000000,
+          "status": "pass",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 400,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "400 tokens at active start in [0,10s)",
+      "id": "arrivals_400"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 401,
+          "delivered_closed_end": 401,
+          "delivered_strict_half_open": 401,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 10000000000,
+          "floor": 401,
+          "floor_ok": true,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": true,
+          "rate_den": 400000000000,
+          "rate_num": 401000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000000000,
+          "status": "pass",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 401,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "401 tokens at active start in [0,10s)",
+      "id": "arrivals_401"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 400,
+          "delivered_closed_end": 400,
+          "delivered_strict_half_open": 400,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 10000000000,
+          "floor": 400,
+          "floor_ok": true,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": true,
+          "rate_den": 400000000000,
+          "rate_num": 400000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000000000,
+          "status": "pass",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 400,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "two chunks at the same timestamp total 400",
+      "id": "identical_timestamps"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 400,
+          "delivered_closed_end": 400,
+          "delivered_strict_half_open": 400,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 1,
+          "floor": 400,
+          "floor_ok": true,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 9999999999,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 9999999999,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": true,
+          "rate_den": 400000000000,
+          "rate_num": 400000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000000000,
+          "status": "pass",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 400,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "tokens at both legal window endpoints 0 and W-1",
+      "id": "left_right_inside_window"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 9999999999,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": true,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 400,
+          "delivered_closed_end": 400,
+          "delivered_strict_half_open": 400,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 9999999999,
+          "floor": null,
+          "floor_ok": null,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 9999999999,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 9999999999,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 399999999960,
+          "rate_num": 400000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 9999999999,
+          "status": "censored",
+          "unknowns": [
+            "no_complete_window_span_below_width"
+          ],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": null,
+          "worst_start_ns": null
+        }
+      },
+      "description": "active span 10s-1ns has no complete window; rate still true",
+      "id": "span_10s_minus_1"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000001,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 401,
+          "delivered_closed_end": 401,
+          "delivered_strict_half_open": 401,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 1,
+          "floor": 399,
+          "floor_ok": false,
+          "floor_threshold": 400,
+          "initial_silence_ns": 1,
+          "max_stall_ns": 9999999999,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 9999999999,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 400000000040,
+          "rate_num": 401000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000000001,
+          "status": "fail",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 399,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "token at W is excluded from [0,W); floor 399",
+      "id": "window_right_open_399_401"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000001,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 401,
+          "delivered_closed_end": 401,
+          "delivered_strict_half_open": 401,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 10000000000,
+          "floor": 399,
+          "floor_ok": false,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 400000000040,
+          "rate_num": 401000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000000001,
+          "status": "fail",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 399,
+          "worst_start_ns": 1
+        }
+      },
+      "description": "right-limit start s=1 yields floor 399",
+      "id": "span_10s_plus_1_right_limit"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000001000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 402,
+          "delivered_closed_end": 402,
+          "delivered_strict_half_open": 402,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 1000,
+          "floor": 400,
+          "floor_ok": true,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 9999999000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 9999999000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": true,
+          "rate_den": 400000040000,
+          "rate_num": 402000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000001000,
+          "status": "pass",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 400,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "microsecond-representable right edge excluded; floor 400",
+      "id": "us_window_right_open"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000001000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 1000,
+          "after_end_tokens": 0,
+          "before_start_tokens": 1,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 399,
+          "delivered_closed_end": 399,
+          "delivered_strict_half_open": 399,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [
+            "arrival_before_active_start"
+          ],
+          "final_silence_ns": 10000000000,
+          "floor": 399,
+          "floor_ok": false,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 400000000000,
+          "rate_num": 399000000000,
+          "rate_ok": false,
+          "rate_ok_closed_end": false,
+          "rate_ok_strict_half_open": false,
+          "session": "s0",
+          "span_ns": 10000000000,
+          "status": "invalid",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 399,
+          "worst_start_ns": 1000
+        }
+      },
+      "description": "arrival at start-1ns is outside active interval",
+      "id": "before_active_start_invalid"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 400,
+          "delivered_closed_end": 400,
+          "delivered_strict_half_open": 400,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 1,
+          "floor": 400,
+          "floor_ok": true,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 9999999999,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 9999999999,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": true,
+          "rate_den": 400000000000,
+          "rate_num": 400000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000000000,
+          "status": "pass",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 400,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "arrival at active_end-1ns counts in last window",
+      "id": "active_end_minus_1_counted"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 400,
+          "delivered_closed_end": 401,
+          "delivered_strict_half_open": 400,
+          "end_edge_tokens": 1,
+          "end_mode": "open",
+          "errors": [
+            "arrival_at_active_end_outside_half_open_active_interval"
+          ],
+          "final_silence_ns": 10000000000,
+          "floor": 400,
+          "floor_ok": true,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 400000000000,
+          "rate_num": 400000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000000000,
+          "status": "invalid",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 400,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "arrival at active_end is outside [start,end)",
+      "id": "active_end_exact_outside"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 15000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 400,
+          "delivered_closed_end": 600,
+          "delivered_strict_half_open": 400,
+          "end_edge_tokens": 200,
+          "end_mode": "open",
+          "errors": [
+            "arrival_at_active_end_outside_half_open_active_interval"
+          ],
+          "final_silence_ns": 8000000000,
+          "floor": 400,
+          "floor_ok": true,
+          "floor_threshold": 400,
+          "initial_silence_ns": 7000000000,
+          "max_stall_ns": 8000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 8000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 600000000000,
+          "rate_num": 400000000000,
+          "rate_ok": false,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": false,
+          "session": "s0",
+          "span_ns": 15000000000,
+          "status": "invalid",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 400,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "closed-end 200-token final chunk pads rate; strict still 26.67",
+      "id": "active_end_rate_padding"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 20000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 800,
+          "delivered_closed_end": 800,
+          "delivered_strict_half_open": 800,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 5000000000,
+          "floor": 0,
+          "floor_ok": false,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 15000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 15000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 800000000000,
+          "rate_num": 800000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 20000000000,
+          "status": "fail",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 0,
+          "worst_start_ns": 1
+        }
+      },
+      "description": "20s active with 5s uncovered pause; average 40 passes, floor 0 fails",
+      "id": "pause_without_release"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 12000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 800,
+          "delivered_closed_end": 800,
+          "delivered_strict_half_open": 800,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 1000000000,
+          "floor": 399,
+          "floor_ok": false,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 480000000000,
+          "rate_num": 800000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 12000000000,
+          "status": "fail",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 399,
+          "worst_start_ns": 1
+        }
+      },
+      "description": "one complete 10s window has 399 while average is 66.7",
+      "id": "missed_deadline_under_decode"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 20000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 801,
+          "delivered_closed_end": 801,
+          "delivered_strict_half_open": 801,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 10000000000,
+          "floor": 0,
+          "floor_ok": false,
+          "floor_threshold": 400,
+          "initial_silence_ns": 10000000000,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 800000000000,
+          "rate_num": 801000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 20000000000,
+          "status": "fail",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 0,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "801 tokens at 10s; [0,10s) has zero, average 40.05 passes",
+      "id": "initial_silence"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000001,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 402,
+          "delivered_closed_end": 402,
+          "delivered_strict_half_open": 402,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 1,
+          "floor": 400,
+          "floor_ok": true,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 9999999999,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 9999999999,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": true,
+          "rate_den": 400000000040,
+          "rate_num": 402000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000000001,
+          "status": "pass",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 400,
+          "worst_start_ns": 1
+        }
+      },
+      "description": "final token at W=end-1 raises right-limit window to 400",
+      "id": "delayed_final_chunk_before_end"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000001,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 401,
+          "delivered_closed_end": 402,
+          "delivered_strict_half_open": 401,
+          "end_edge_tokens": 1,
+          "end_mode": "open",
+          "errors": [
+            "arrival_at_active_end_outside_half_open_active_interval"
+          ],
+          "final_silence_ns": 10000000000,
+          "floor": 399,
+          "floor_ok": false,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 400000000040,
+          "rate_num": 401000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000000001,
+          "status": "invalid",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 399,
+          "worst_start_ns": 1
+        }
+      },
+      "description": "final token at active_end cannot raise right-limit window",
+      "id": "delayed_final_chunk_at_end"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": true,
+          "complete": false,
+          "completion_status": "cancel",
+          "delivered": 400,
+          "delivered_closed_end": 400,
+          "delivered_strict_half_open": 400,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 10000000000,
+          "floor": 400,
+          "floor_ok": true,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 400000000000,
+          "rate_num": 400000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000000000,
+          "status": "incomplete",
+          "unknowns": [
+            "completion_not_successful:cancel"
+          ],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 400,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "cancel completion with numeric pass must not qualify",
+      "id": "cancelled_partial"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": true,
+          "complete": false,
+          "completion_status": "length",
+          "delivered": 400,
+          "delivered_closed_end": 400,
+          "delivered_strict_half_open": 400,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 10000000000,
+          "floor": 400,
+          "floor_ok": true,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 400000000000,
+          "rate_num": 400000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000000000,
+          "status": "incomplete",
+          "unknowns": [
+            "completion_not_successful:length"
+          ],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 400,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "length-capped completion cannot establish success",
+      "id": "truncated_length"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": true,
+          "complete": false,
+          "completion_status": null,
+          "delivered": 400,
+          "delivered_closed_end": 400,
+          "delivered_strict_half_open": 400,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 10000000000,
+          "floor": 400,
+          "floor_ok": true,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 400000000000,
+          "rate_num": 400000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "s0",
+          "span_ns": 10000000000,
+          "status": "incomplete",
+          "unknowns": [
+            "completion_status_missing",
+            "completion_not_successful"
+          ],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 400,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "missing completion is unknown, not success",
+      "id": "truncated_missing_completion"
+    },
+    {
+      "audited": {
+        "sess-fail": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 399,
+          "delivered_closed_end": 399,
+          "delivered_strict_half_open": 399,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 10000000000,
+          "floor": 399,
+          "floor_ok": false,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 400000000000,
+          "rate_num": 399000000000,
+          "rate_ok": false,
+          "rate_ok_closed_end": false,
+          "rate_ok_strict_half_open": false,
+          "session": "sess-fail",
+          "span_ns": 10000000000,
+          "status": "fail",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 399,
+          "worst_start_ns": 0
+        },
+        "sess-pass": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 401,
+          "delivered_closed_end": 401,
+          "delivered_strict_half_open": 401,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 10000000000,
+          "floor": 401,
+          "floor_ok": true,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": true,
+          "rate_den": 400000000000,
+          "rate_num": 401000000000,
+          "rate_ok": true,
+          "rate_ok_closed_end": true,
+          "rate_ok_strict_half_open": true,
+          "session": "sess-pass",
+          "span_ns": 10000000000,
+          "status": "pass",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 401,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "one failing and one passing session at identical timestamps; never pooled",
+      "id": "disjoint_sessions"
+    },
+    {
+      "audited": {
+        "s0": {
+          "active_end_ns": 10000000000,
+          "active_policy": "[start,end)",
+          "active_start_ns": 0,
+          "after_end_tokens": 0,
+          "before_start_tokens": 0,
+          "censored": false,
+          "complete": true,
+          "completion_status": "ok",
+          "delivered": 399,
+          "delivered_closed_end": 399,
+          "delivered_strict_half_open": 399,
+          "end_edge_tokens": 0,
+          "end_mode": "open",
+          "errors": [],
+          "final_silence_ns": 10000000000,
+          "floor": 399,
+          "floor_ok": false,
+          "floor_threshold": 400,
+          "initial_silence_ns": 0,
+          "max_stall_ns": 10000000000,
+          "p99_inter_arrival_ns": 0,
+          "p99_receipt_gap_ns": 10000000000,
+          "p99_with_edge_silence_ns": 0,
+          "qualified": false,
+          "rate_den": 400000000000,
+          "rate_num": 399000000000,
+          "rate_ok": false,
+          "rate_ok_closed_end": false,
+          "rate_ok_strict_half_open": false,
+          "session": "s0",
+          "span_ns": 10000000000,
+          "status": "fail",
+          "unknowns": [],
+          "window_ns": 10000000000,
+          "window_policy": "[s,s+width)",
+          "worst_10s_tokens": 399,
+          "worst_start_ns": 0
+        }
+      },
+      "description": "engine commits and callbacks reach 400 at 0; client arrival only 399",
+      "id": "domains_distinguished"
+    }
+  ]
+}

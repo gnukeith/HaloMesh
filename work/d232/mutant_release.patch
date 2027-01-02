@@ -1,0 +1,13 @@
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -4066,9 +4066,7 @@
+         if !any_held {
+             return false;
+         }
+-        if rows_left && Self::cohort_finish_reserved(active) {
+-            return false;
+-        }
++        let _guard = rows_left && Self::cohort_finish_reserved(active);
+         for seq in active.iter_mut() {
+             if held(seq) {
+                 seq.prefill_done = true;

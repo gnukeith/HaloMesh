@@ -1,0 +1,193 @@
+{
+ "frames": 2,
+ "events": {
+  "step": 1,
+  "drain": 1
+ },
+ "runs": [
+  {
+   "run": "000000000000002a",
+   "frames": 2,
+   "steps": 1,
+   "complete": false,
+   "terminal": true,
+   "schema": "v2",
+   "v2_steps": 1,
+   "unknown_records": 3,
+   "unknown_records_observed": 1,
+   "steps_without_telemetry_record": false,
+   "prefill_only_steps": false,
+   "engine_step_counter_last_record": 0,
+   "engine_step_counter_terminal": 0,
+   "callback_time_unaccounted": false,
+   "detail_frames": 0,
+   "failed_steps": 1,
+   "failed_streams": 3,
+   "cancelled": 0,
+   "unverified_failed": 3,
+   "unverified_cancelled": 0,
+   "unverified_partial": 0,
+   "delivery": {
+    "accepted": 4,
+    "refused": 0,
+    "suppressed": 0,
+    "unattempted": 0,
+    "streams": 1,
+    "incomplete_streams": 0,
+    "ok": true
+   },
+   "interrupted_streams": 1,
+   "prefill_streams": null,
+   "unknown_callbacks": 1,
+   "accepted_uncommitted": 0,
+   "v2_delivery_loss": false
+  }
+ ],
+ "findings": [
+  {
+   "severity": "LOSS",
+   "code": "producer_drop",
+   "message": "line 2: producer discloses frames_dropped=1 write_failures=0"
+  },
+  {
+   "severity": "GAP",
+   "code": "completeness_unproven",
+   "message": "000000000000002a: history is not proven complete; run-level total and identity cross-checks are skipped"
+  },
+  {
+   "severity": "UNKNOWN",
+   "code": "unknown_record_counts",
+   "message": "000000000000002a: 3 record(s) (3 failed, 0 cancelled, 1 with observed side effects) keep verify-side reached/accepted/verified_rows and per-record delivery null; observed supplies only the emit-loop facts actually recorded"
+  },
+  {
+   "severity": "UNKNOWN",
+   "code": "unknown_callback_outcomes",
+   "message": "000000000000002a: interrupted.unknown=1 callback(s) ran and threw; their delivery outcome is not knowable and is not in accepted/refused"
+  }
+ ],
+ "accounting": {
+  "000000000000002a": {
+   "schema": "v2",
+   "step_frames": 1,
+   "scope": "recorded_steps_only",
+   "accounting_complete": false,
+   "committed_tokens": 4,
+   "completed_committed": 4,
+   "interrupted_committed": 2,
+   "prefill_committed": 0,
+   "total_committed": 6,
+   "committed_tokens_run_total": 6,
+   "interrupted_census": {
+    "streams": 1,
+    "committed": 2,
+    "accepted": 2,
+    "refused": 0,
+    "suppressed": 0,
+    "unattempted": 0,
+    "unknown": 1,
+    "accepted_uncommitted": 0
+   },
+   "prefill_census": {
+    "streams": 0,
+    "committed": 0,
+    "accepted": 0,
+    "refused": 0,
+    "suppressed": 0,
+    "unattempted": 0,
+    "unknown": 0,
+    "accepted_uncommitted": 0
+   },
+   "accepted_uncommitted": 0,
+   "unknown_callbacks": 1,
+   "callbacks_invoked": 7,
+   "emitted_tokens_delivery_accepted": 4,
+   "delivery_accepted_total": 6,
+   "refused_tokens": 0,
+   "delivery_refused_total": 0,
+   "suppressed_tokens": 0,
+   "delivery_suppressed_total": 0,
+   "unattempted_tokens": 0,
+   "delivery_unattempted_total": 0,
+   "unattributed_commits_recorded": 0,
+   "unattributed_commits_unknown": 0,
+   "unknown_records": 3,
+   "failed_without_observed": 2,
+   "cancelled_records": 0,
+   "unknown_record_outcomes": {
+    "failed": 3,
+    "cancelled": 0
+   },
+   "unknown_fields": [
+    "reached",
+    "accepted",
+    "committed",
+    "verified_rows",
+    "delivered_accepted",
+    "delivered_refused",
+    "delivered_suppressed",
+    "delivered_unattempted"
+   ],
+   "steps_without_telemetry_record": false,
+   "prefill_only_steps": false,
+   "engine_step_counter_last_record": 0,
+   "engine_step_counter_terminal": 0,
+   "callback_ms": 0.7,
+   "callback_ms_source": "terminal_frame"
+  }
+ },
+ "validation_errors": 0,
+ "loss_findings": 1,
+ "unknown_findings": 2,
+ "gaps": 1,
+ "verdict": "loss",
+ "capture_validity": "invalid",
+ "task_success": null,
+ "eligibility": {
+  "performance_eligible": false,
+  "block_reasons": [
+   {
+    "code": "capture_incomplete",
+    "message": "frames or aggregates are missing or disclosed as dropped"
+   },
+   {
+    "code": "unknown_accounting",
+    "message": "at least one quantity this history reports cannot be established"
+   },
+   {
+    "code": "unknown_record_counts",
+    "message": "000000000000002a: 3 record(s) with unknown commits and delivery"
+   },
+   {
+    "code": "accounted_failure",
+    "message": "000000000000002a: 1 step(s) ended with a non-zero status"
+   },
+   {
+    "code": "accounted_failure",
+    "message": "000000000000002a: 3 stream(s) failed"
+   },
+   {
+    "code": "interrupted_streams",
+    "message": "000000000000002a: 1 stream(s) were interrupted; matches disqualify even when every observed token was delivered"
+   },
+   {
+    "code": "unknown_callbacks",
+    "message": "000000000000002a: 1 callback(s) ran and threw; delivery outcome unknown"
+   }
+  ],
+  "required_independent_record": [
+   "a per-record commit ledger for failed and cancelled records, or a matching independent client/engine record keyed by (run, step, slot, alloc_gen): the v1 frame keeps those counts null by design and no frame can supply them",
+   "a producer census category for a step that emits no telemetry record: v1 has none, so such a step's commits, callbacks and delivery are outside the schema",
+   "the producer's own final DiagnosticSnapshot (--final-snapshot): it closes tail truncation and the last frame's own write outcome"
+  ]
+ },
+ "cannot_be_proven_from_frames": [
+  "tail truncation: nothing in the frames discloses a frame lost after the last captured one; only out-of-band evidence (--final-snapshot) closes it",
+  "the last frame's own write outcome is absent from every frame, because each ledger snapshot is taken before that frame is written",
+  "frames carry no integrity tag: a mutated frame is detectable only through the byte/record ledger, never through its content",
+  "delivery.accepted means 'client callback returned 0', not 'client received the token'; client receipt is out of band",
+  "committed counts come from producer counters only; no independent target logit, activation, RNG or per-token client tape exists in this packet",
+  "an emission the producer never attempted cannot be distinguished from one that was attempted and lost, except through the attempted/written counters",
+  "a step that emitted no record and made no callback leaves no trace in v1: an unrecorded step is detectable only when the engine step counter advances past the last step record, or when callback time exists that no step record accounts for",
+  "clean telemetry is not task success: no frame carries task completion, client receipt or output content, and truncated output or reasoning-only caps cannot establish it"
+ ]
+}
