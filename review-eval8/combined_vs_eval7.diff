@@ -1,0 +1,227 @@
+diff --git a/control-plane/src/prefix.rs b/control-plane/src/prefix.rs
+index fb91759..444a6be 100644
+--- a/control-plane/src/prefix.rs
++++ b/control-plane/src/prefix.rs
+@@ -1299,7 +1299,7 @@ impl PrefixCache {
+             return;
+         }
+         self.release_purge_token(owner, token);
+-        self.finished_purge.remove(&owner);
++        self.clear_finished_purge(owner, token);
+         self.fail_purge_generation(owner, token);
+         self.prune_purge_generations(owner);
+     }
+@@ -1310,7 +1310,7 @@ impl PrefixCache {
+         if !self.has_live_purge_token(owner, token) && !rollback_token {
+             return;
+         }
+-        self.finished_purge.remove(&owner);
++        self.clear_finished_purge(owner, token);
+         self.fail_purge_generation(owner, token);
+         self.prune_purge_generations(owner);
+     }
+diff --git a/kernels/runtime/src/engine.cpp b/kernels/runtime/src/engine.cpp
+index 5a7fd95..b5bcb8a 100644
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -287,6 +287,15 @@ void scrub_host_staging(Engine &e, bool dma_safe) {
+     explicit_bzero(e.plan.spec_drafts, sizeof(e.plan.spec_drafts));
+     e.plan.clear();
+     if (!dma_safe) return;
++    constexpr size_t stage_bytes = size_t(kMaxRows) * kTopK * sizeof(uint32_t);
++    if (e.host_gate_ids) explicit_bzero(e.host_gate_ids, stage_bytes);
++    if (e.host_gate_routes) explicit_bzero(e.host_gate_routes, stage_bytes);
++    if (e.host_job_rows) explicit_bzero(e.host_job_rows, stage_bytes);
++    if (e.host_job_routes) explicit_bzero(e.host_job_routes, stage_bytes);
++    if (e.attention_batches)
++        explicit_bzero(e.attention_batches, size_t(2) * kLayers * sizeof(AttentionBatch));
++    if (e.arg_host_buf)
++        explicit_bzero(e.arg_host_buf, size_t(kMaxRows) * 2 * sizeof(uint32_t));
+     scrub_host_vec(e.p_raw_buf, true);
+     scrub_host_vec(e.p_raw_batch_buf, true);
+     scrub_host_vec(e.gather_stage_buf, true);
+@@ -425,6 +434,16 @@ bool workspace_free(Engine &e) {
+     // scrub_vision owns both gather halves; keep lane_b alive until it runs.
+     const auto scrub = scrub_vision(e, 0);
+     report_cleanup(scrub);
++    if (scrub == hipSuccess && e.stream) {
++        auto s = static_cast<hipStream_t>(e.stream);
++        if (e.ws && e.ws_bytes)
++            report_cleanup(hipMemsetAsync(e.ws, 0, e.ws_bytes, s));
++        if (e.kv_pages && e.kv_page_slot_count)
++            report_cleanup(hipMemsetAsync(
++                e.kv_pages, 0,
++                (size_t(e.kv_page_slot_count) + unsigned(e.hip_graphs)) * HM_KV_PAGE_BYTES, s));
++        report_cleanup(hipStreamSynchronize(s));
++    }
+     if (e.lane_b && e.lane_b->stream)
+         report_cleanup(hipStreamDestroy(static_cast<hipStream_t>(e.lane_b->stream)));
+     e.lane_b.reset();
+@@ -2249,6 +2268,7 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_step_batch(hm_engine_t *e
+         if (validate_engine(eng) != HM_ENGINE_OK || !batch) return HM_ENGINE_E_INVALID;
+         return run_step(*eng, *batch, cb, cb_ctx);
+     } catch (...) {
++        if (eng) eng->fabric_fatal.store(true, std::memory_order_release);
+         return HM_ENGINE_E_CAPACITY;
+     }
+ }
+@@ -2318,7 +2338,7 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_attach_prefix_ex(
+         uint32_t matched = id == kNoPrefix ? 0 : eng->prefixes[id].token_end;
+         auto cuts = select_cuts(token_count,matched,{boundaries,boundary_count},eng->prefix_budget);
+         auto diff = eng->divergence(scope_hash,{tokens,token_count});
+-        eng->pending_prefix.emplace(seq_id, PrefixRequest{scope_hash,token_count/kWindow*kWindow,id,cuts});
++        eng->pending_prefix.emplace(seq_id, PrefixRequest{scope_hash,prefix_target(token_count),id,cuts});
+         *out_matched_tokens = matched;
+         if (first_diff) *first_diff = diff;
+         if (system_tools && boundary_count) *system_tools = boundaries[0]/kWindow;
+diff --git a/kernels/runtime/src/prefix.cpp b/kernels/runtime/src/prefix.cpp
+index 00e9c55..4ad9d0f 100644
+--- a/kernels/runtime/src/prefix.cpp
++++ b/kernels/runtime/src/prefix.cpp
+@@ -644,7 +644,9 @@ hm_engine_status_t purge_prefixes(Engine &e, uint64_t scope, ScopeOp op, bool la
+     } else {
+         for (unsigned id = 0; id < kPrefixSlots; ++id) {
+             if (!revoked_cp[id]) continue;
+-            scrub_host_vec(e.prefixes[id].tail, false);
++            auto &cp = e.prefixes[id];
++            scrub_host_vec(cp.tail, false);
++            explicit_bzero(cp.eng_hist, sizeof(cp.eng_hist));
+         }
+     }
+ 
+@@ -720,14 +722,18 @@ uint32_t reserve_prefix(Engine &e, const SeqState &s) {
+     }
+     auto id = reclaim(e, true);
+     if (id < kNoPrefix) {
+-        e.plan.pin(id);
++        const uint32_t token_end = s.history.end;
++        uint32_t first = std::max(s.history.begin, token_end - std::min(32768u, token_end));
++        std::vector<uint32_t> tail;
++        tail.reserve(token_end - first);
++        for (; first < token_end; ++first) tail.push_back(s.history.at(first));
+         auto &cp = e.prefixes[id];
++        scrub_host_vec(cp.tail, false);
++        cp.tail = std::move(tail);
+         cp.key = s.prefix;
+-        cp.token_end = s.history.end;
+-        uint32_t first = std::max(s.history.begin,cp.token_end-std::min(32768u,cp.token_end));
+-        cp.tail.reserve(cp.token_end-first);
+-        for (; first < cp.token_end; ++first) cp.tail.push_back(s.history.at(first));
++        cp.token_end = token_end;
+         std::copy_n(s.eng_hist, 3, cp.eng_hist);
++        e.plan.pin(id);
+     }
+     return id;
+ }
+diff --git a/kernels/runtime/src/runtime_internal.hpp b/kernels/runtime/src/runtime_internal.hpp
+index 1dba176..3e95416 100644
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -526,6 +526,9 @@ struct PrefixRequest {
+     PrefixCuts cuts{};
+     bool valid() const;
+ };
++inline uint32_t prefix_target(uint32_t count) {
++    return count > 1 ? ((count - 1) / kWindow) * kWindow : 0;
++}
+ PrefixCuts select_cuts(uint32_t count, uint32_t matched, std::span<const uint32_t> boundaries,
+                        double budget);
+ struct Captures {
+diff --git a/kernels/runtime/src/schedule.cpp b/kernels/runtime/src/schedule.cpp
+index 3b2f089..56ef62c 100644
+--- a/kernels/runtime/src/schedule.cpp
++++ b/kernels/runtime/src/schedule.cpp
+@@ -23,7 +23,7 @@ PrefixCuts select_cuts(uint32_t count, uint32_t matched, std::span<const uint32_
+     const unsigned baseline = work();
+     unsigned n = 0;
+     for (auto end : boundaries) {
+-        if (end <= matched || end >= count/kWindow*kWindow) continue;
++        if (end <= matched || end >= prefix_target(count)) continue;
+         cuts[n] = end;
+         if (work()-baseline > budget*baseline) cuts[n] = 0;
+         else if (++n == cuts.size()) break;
+diff --git a/kernels/runtime/src/snapshot.cpp b/kernels/runtime/src/snapshot.cpp
+index ec6616d..6b5ebd7 100644
+--- a/kernels/runtime/src/snapshot.cpp
++++ b/kernels/runtime/src/snapshot.cpp
+@@ -335,6 +335,9 @@ struct SnapshotStore {
+         uint16_t *dfly_global_kv = nullptr;
+         hipStream_t stream = nullptr;
+         hipEvent_t copied = nullptr;
++        // Retire records copied lazily; writer consumes it before the next job.
++        bool active_needs_record = false;
++        bool retire_recorded = false;
+         uint8_t *buffer = nullptr;
+         static constexpr size_t capacity = 32u<<20;
+         std::timed_mutex mutex;
+@@ -419,13 +422,15 @@ struct SnapshotStore {
+                         // shares this lock, never disk I/O, hashing or a GPU wait.
+                         std::lock_guard lock(mutex);
+                         if (generation[job.id] != job.generation) return false;
+-                        if (hipMemcpyAsync(host,dev+offset,bytes,hipMemcpyDeviceToHost,stream) != hipSuccess ||
+-                            hipEventRecord(copied,stream) != hipSuccess) {
++                        if (hipMemcpyAsync(host,dev+offset,bytes,hipMemcpyDeviceToHost,stream) != hipSuccess) {
+                             // Latch under the submission lock, then drain outside it in run().
+                             dma_failed = true;
+                             return false;
+                         }
+-                        active = job.id;
++                        if (active != job.id) {
++                            active = job.id;
++                            active_needs_record = true;
++                        }
+                     }
+                     offset += bytes;
+                     if (offset == size) { ++part; offset = 0; }
+@@ -444,6 +449,7 @@ struct SnapshotStore {
+                 ~DoneGuard() {
+                     std::lock_guard lock(c.mutex);
+                     c.active = kNoPrefix;
++                    c.active_needs_record = false;
+                     c.active_id = kNoPrefix;
+                     c.active_scope = 0;
+                     c.busy = false;
+@@ -483,15 +489,24 @@ struct SnapshotStore {
+                 }
+                 auto rc = hipStreamSynchronize(stream);
+                 if (rc != hipSuccess) dma_failed = true;
+-                scrub_host_vec(job.pages, false);
++                bool consume_event;
+                 bool cancelled;
+                 {
+                     std::lock_guard lock(mutex);
+                     active = kNoPrefix;
++                    active_needs_record = false;
+                     active_id = kNoPrefix;
+                     active_scope = 0;
+-                    busy = false;
+                     cancelled = generation[job.id] != job.generation;
++                    consume_event = retire_recorded;
++                    retire_recorded = false;
++                }
++                if (consume_event && (!copied || hipEventSynchronize(copied) != hipSuccess))
++                    dma_failed = true;
++                scrub_host_vec(job.pages, false);
++                {
++                    std::lock_guard lock(mutex);
++                    busy = false;
+                 }
+                 idle.notify_all();
+                 if ((!saved && !cancelled) || rc != hipSuccess)
+@@ -717,10 +732,16 @@ bool snapshot_retire(Engine &e, unsigned id) {
+     if (c.active == id) {
+         const auto status = hipStreamQuery(c.stream);
+         if (status != hipSuccess && status != hipErrorNotReady) return false;
++        if (c.active_needs_record) {
++            if (!c.stream || hipEventRecord(c.copied,c.stream) != hipSuccess) return false;
++            c.active_needs_record = false;
++            c.retire_recorded = true;
++        }
+         for (auto *lane : {&e,e.lane_b.get()})
+             if (lane && hipStreamWaitEvent(static_cast<hipStream_t>(lane->stream),c.copied,0) != hipSuccess)
+                 return false;
+         c.active = kNoPrefix;
++        c.active_needs_record = false;
+     }
+     return true;
+ }

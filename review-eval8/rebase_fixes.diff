@@ -1,0 +1,26 @@
+--- a/control-plane/src/prefix.rs
++++ b/control-plane/src/prefix.rs
+@@ -1362,8 +1362,11 @@
+         // neither double-releases nor strands overlapping holds.
+         self.reclaim_purged_owner(owner)?;
+         self.release_purge_token(owner, token);
+-        self.finished_purge.insert(owner, token);
+         let ok = self.ok_gen.entry(owner).or_insert(0);
++        // A stale older finish must not clobber a newer open rollback marker.
++        if token >= *ok || !self.finished_purge.contains_key(&owner) {
++            self.finished_purge.insert(owner, token);
++        }
+         *ok = (*ok).max(token);
+         if self
+             .failed_gen
+--- a/kernels/runtime/tests/fabric_parity.cpp
++++ b/kernels/runtime/tests/fabric_parity.cpp
+@@ -318,7 +318,7 @@
+                 auto cold = prefill(e,tokens,chunk,scope,++id,0);
+                 auto tail = tokens;
+                 if (!(length%kWindow)) tail.push_back(37);
+-                auto hot = prefill(e,tail,chunk,scope,++id,length/kWindow*kWindow);
++                auto hot = prefill(e,tail,chunk,scope,++id,(length-1)/kWindow*kWindow);
+                 if (!mode) {
+                     reference[0] = std::move(cold);
+                     reference[1] = std::move(hot);
