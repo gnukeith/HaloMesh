@@ -25,6 +25,16 @@
 #define HM_DRAFT_SOURCE_TEMPLATE 2u
 #define HM_DRAFT_SOURCE_POOL 3u
 
+/* Opt-in offline-only DF2TRC2 capture ABI (compiled out in default builds where
+ * HALOMESH_ENABLE_DF2_CAPTURE=OFF; every hm_engine_df2_* call fails closed with
+ * HM_ENGINE_E_INVALID on default or non-capture engines). */
+#define HM_DF2_CAPTURE_ABI_VERSION 1u
+#define HM_DF2_MODE_FEATURE_ONLY 1u
+#define HM_DF2_MODE_TEACHER 2u
+#define HM_DF2_SESSION_SYNTHETIC (1u << 0)
+#define HM_DF2_SESSION_FULL_HIDDEN (1u << 2)
+#define HM_DF2_SESSION_SAMPLED (1u << 3)
+
 typedef struct {
     const char *dev_name;
     const char *netdev;
@@ -68,10 +78,39 @@ typedef struct {
     uint32_t flags; /* bit0: enable_speculation */
 } hm_runtime_sample_params_t;
 
+typedef struct {
+    uint32_t abi_version; /* must equal HM_DF2_CAPTURE_ABI_VERSION (1) */
+    uint32_t seq_id;      /* single bound offline sequence ID (nonzero) */
+    uint32_t mode;        /* HM_DF2_MODE_FEATURE_ONLY or HM_DF2_MODE_TEACHER */
+    uint32_t teacher_k;   /* 0 for FEATURE_ONLY; 32..512 for TEACHER */
+    uint32_t flags;       /* HM_DF2_SESSION_* mask */
+    float sample_temp;    /* > 0 when HM_DF2_SESSION_SAMPLED, else 0 */
+    float sample_top_p;   /* (0, 1] when HM_DF2_SESSION_SAMPLED, else 0 */
+    int32_t sample_top_k; /* 0..129280 when HM_DF2_SESSION_SAMPLED, else 0 */
+} hm_df2_session_cfg_t;
+
+typedef struct {
+    uint32_t abi_version; /* must equal HM_DF2_CAPTURE_ABI_VERSION (1) */
+    uint32_t seq_id;      /* must match active bound offline seq_id */
+    const char *out_path; /* must end in .features.df2trc2 or .teacher.df2trc2 */
+} hm_df2_flush_req_t;
+
+typedef struct {
+    uint64_t bytes_written;
+    uint32_t committed_rows;
+    uint32_t prompt_rows;
+    uint32_t mode;
+    uint32_t teacher_k;
+    uint8_t sha256[32];
+} hm_df2_flush_out_t;
+
 HM_RUNTIME_ASSERT(sizeof(hm_runtime_link_cfg_t) == 40, "link cfg");
 HM_RUNTIME_ASSERT(sizeof(hm_runtime_fabric_config_t) == 136, "fabric cfg");
 HM_RUNTIME_ASSERT(sizeof(hm_runtime_image_t) == 32, "image");
 HM_RUNTIME_ASSERT(sizeof(hm_runtime_sample_params_t) == 40, "sample params");
+HM_RUNTIME_ASSERT(sizeof(hm_df2_session_cfg_t) == 32, "df2 session cfg");
+HM_RUNTIME_ASSERT(sizeof(hm_df2_flush_req_t) == 16, "df2 flush req");
+HM_RUNTIME_ASSERT(sizeof(hm_df2_flush_out_t) == 56, "df2 flush out");
 
 #ifdef __cplusplus
 extern "C" {
@@ -119,6 +158,14 @@ HM_RUNTIME_API hm_engine_status_t hm_engine_seed_drafts(
 HM_RUNTIME_API hm_engine_status_t hm_engine_set_text_mode(
     hm_engine_t *eng, uint32_t mode);
 HM_RUNTIME_API hm_engine_status_t hm_engine_run_worker_loop(hm_engine_t *eng);
+/* Offline-only DF2TRC2 capture session control (rank 0, capture-enabled builds only).
+ * Fails closed with HM_ENGINE_E_INVALID on default builds or engines without capture armed. */
+HM_RUNTIME_API hm_engine_status_t hm_engine_df2_begin_session(
+    hm_engine_t *eng, const hm_df2_session_cfg_t *cfg);
+HM_RUNTIME_API hm_engine_status_t hm_engine_df2_flush_session(
+    hm_engine_t *eng, const hm_df2_flush_req_t *req, hm_df2_flush_out_t *out);
+HM_RUNTIME_API hm_engine_status_t hm_engine_df2_abort_session(
+    hm_engine_t *eng, uint32_t seq_id);
 
 #ifdef __cplusplus
 }

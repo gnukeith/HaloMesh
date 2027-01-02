@@ -6,6 +6,9 @@
         hm_engine_connect_fabric;
         hm_engine_create;
         hm_engine_destroy;
+        hm_engine_df2_abort_session;
+        hm_engine_df2_begin_session;
+        hm_engine_df2_flush_session;
         hm_engine_free;
         hm_engine_load_shards;
         hm_engine_purge_scope;
