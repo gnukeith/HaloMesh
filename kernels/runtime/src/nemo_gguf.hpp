@@ -293,7 +293,14 @@ struct NemoArenaAccounting {
     uint32_t bind_count = 0;
     uint32_t expert_tables = 0;
 };
-bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out);
+bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out, bool solo = false);
+#if HM_NEMO_NANO
+// Preserve the cluster's three independent Q8 dot products, including the
+// shorter last slice. Only rearrange whole, unmodified blocks in host RAM.
+constexpr unsigned kSharedBlocks[3] = {43, 43, 42};
+static_assert(32 * (kSharedBlocks[0] + kSharedBlocks[1] + kSharedBlocks[2]) == kMoeF);
+void pack_shared_down_row(uint8_t *dst, const uint8_t *row, uint32_t y);
+#endif
 
 // Expert ownership: 171/171/170 contiguous experts; layers E have up/down.
 constexpr uint32_t kExpertBegin[3] = {0, 171, 342};

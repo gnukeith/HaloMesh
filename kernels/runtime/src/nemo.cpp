@@ -37,9 +37,9 @@ struct NemoWorkspaceLayout {
 #endif
     uint64_t off_f32_full = 0, off_f32_temp = 0, off_f32_local = 0;
     uint64_t off_gate_full = 0, off_f32_gate = 0, off_alpha = 0, off_beta = 0;
-    uint64_t off_qbuf = 0, off_mixed = 0, off_gdp_out = 0;
+    uint64_t off_qbuf = 0, off_mixed = 0, off_gdp_out = 0, off_expert_dest = 0;
     uint64_t off_routed = 0, off_expert_in = 0, off_expert_mid = 0, off_expert_down = 0;
-    uint64_t off_idx_w = 0, off_idx_topk = 0;
+    uint64_t off_expert_rows = 0, off_expert_w = 0, off_idx_w = 0, off_idx_topk = 0;
     uint64_t off_idx_scores = 0, off_row_pos = 0, off_row_slot = 0, off_row_tok = 0;
     uint64_t off_runs = 0, off_head_x = 0, off_head_local = 0, off_head_full = 0;
     uint64_t total = 0;
@@ -71,17 +71,20 @@ NemoWorkspaceLayout nemo_workspace_layout() {
     static_assert(nemo::kConvCh >= (nemo::kTopK + 1) * nemo::kLatent &&
                   nemo::kConvCh >= nemo::kDenseF);
     out.off_f32_local = take(rows * local_cols * 4);
-    out.off_gate_full = take(rows * nemo::kExperts * sizeof(float));
+    out.off_gate_full = take(rows * 512 * 4);
     out.off_f32_gate = take(rows * nemo::kGdpH * nemo::kGdpV * 4);
     out.off_alpha = take(rows * nemo::kGdpH * 4);
     out.off_beta = take(rows * nemo::kGdpH * nemo::kGdpR * 4);
     out.off_qbuf = take(rows * nemo::kAttnDim * 4);
     out.off_mixed = take(rows * nemo::kConvCh * 4);
     out.off_gdp_out = take(rows * nemo::kGdpH * nemo::kGdpV * 4);
+    out.off_expert_dest = take(sz_row);
     out.off_routed = take(rows * nemo::kLatent * 4);
     out.off_expert_in = take(rows * nemo::kLatent * 4);
     out.off_expert_mid = take(rows * nemo::kMoeF * 4);
     out.off_expert_down = take(rows * nemo::kLatent * 4);
+    out.off_expert_rows = take(sz_row);
+    out.off_expert_w = take(sz_row);
     out.off_idx_w = take(rows * nemo::kIdxHeads * 4);
     out.off_idx_topk = take(rows * 2048 * 4);
     out.off_idx_scores = take(32ull << 20);
@@ -269,6 +272,9 @@ hm_engine_status_t nemo_load_shards(Engine &e, const hm_load_shards_req_t &req,
     (void)close_fds;
     const auto &meta = model->meta;
     const uint32_t rank = e.cfg.rank;
+    const bool solo = HM_NEMO_NANO && e.cfg.world_size == 1;
+    if (rank >= 3 || (solo && (rank || e.fabric_ready || e.fabric.connected || e.fabric.rdma)))
+        return HM_ENGINE_E_PROTOCOL;
     // Bind table: 2-D/vector slices plus full replicas.
     struct Bind {
         const nemo::TensorMeta *t = nullptr;
@@ -286,7 +292,7 @@ hm_engine_status_t nemo_load_shards(Engine &e, const hm_load_shards_req_t &req,
     }
     auto plan_one = [&](const nemo::TensorMeta &t) {
         auto sit = split_map.find(t.name);
-        nemo::Split sp = sit == split_map.end() ? nemo::Split::Full : sit->second;
+        nemo::Split sp = solo || sit == split_map.end() ? nemo::Split::Full : sit->second;
         nemo::RankSlice rs = nemo::plan_slice(t, rank, sp);
         if (!rs.bytes) return false;
         bind_idx[t.name] = binds.size();
@@ -306,7 +312,7 @@ hm_engine_status_t nemo_load_shards(Engine &e, const hm_load_shards_req_t &req,
     std::vector<ExpSpec> exps;
     const auto &shapes = nemo::layer_shapes();
     model->expert_begin = nemo::kExpertBegin[rank];
-    model->expert_end = nemo::kExpertEnd[rank];
+    model->expert_end = solo ? nemo::kExperts : nemo::kExpertEnd[rank];
     const uint32_t nex = model->expert_end - model->expert_begin;
     uint64_t arena_cursor = 0;
     for (auto &b : binds) {
@@ -337,7 +343,7 @@ hm_engine_status_t nemo_load_shards(Engine &e, const hm_load_shards_req_t &req,
     }
     const uint64_t total = align_up(arena_cursor, 2u << 20);
     nemo::NemoArenaAccounting arena_accounting{};
-    if (!nemo::nemo_arena_accounting(rank, arena_accounting) ||
+    if (!nemo::nemo_arena_accounting(rank, arena_accounting, solo) ||
         arena_accounting.arena_bytes != total)
         return HM_ENGINE_E_PROTOCOL;
     if (!e.memory_budget_bytes) {
@@ -387,6 +393,24 @@ hm_engine_status_t nemo_load_shards(Engine &e, const hm_load_shards_req_t &req,
         const auto &t = *b.t;
         const auto &rs = b.rs;
         uint8_t *dst = model->arena_host + b.off;
+#if HM_NEMO_NANO
+        if (solo && t.name.ends_with(".ffn_down_shexp.weight")) {
+            constexpr size_t width = (nemo::kMoeF / 32) * 34;
+            constexpr unsigned chunk = 128;
+            static_assert(chunk * width <= nemo::kNemoLoadScratchBytes && nemo::kD % chunk == 0);
+            if (rs.bytes != width * nemo::kD || rs.rows != nemo::kD ||
+                rs.cols != nemo::kMoeF || t.dtype != nemo::kGgufQ8_0) return HM_ENGINE_E_LOAD;
+            scratch.resize(chunk * width);
+            for (unsigned y = 0; y < nemo::kD; y += chunk) {
+                if (!pread_full(fds[t.shard], scratch.data(), chunk * width, rs.src_off + y * width))
+                    return HM_ENGINE_E_LOAD;
+                for (unsigned j = 0; j < chunk; ++j)
+                    nemo::pack_shared_down_row(dst, scratch.data() + j * width, y + j);
+            }
+            nvme += rs.bytes;
+            continue;
+        }
+#endif
         if (b.split == nemo::Split::Full || rs.src_row_stride == 1) {
             if (!pread_full(fds[t.shard], dst, rs.bytes, rs.src_off)) return HM_ENGINE_E_LOAD;
             nvme += rs.bytes;
@@ -484,8 +508,9 @@ hm_engine_status_t nemo_load_shards(Engine &e, const hm_load_shards_req_t &req,
     model->head = get("output.weight");
 #if HM_NEMO_NANO
     // The embedding gather consumes precisely one block-aligned column slice.
-    if (model->embed.replicated || model->embed.cols != nemo::kD / 3 ||
-        model->embed.col_off != rank * model->embed.cols)
+    if (model->embed.replicated != solo || model->embed.cols != (solo ? nemo::kD : nemo::kD / 3) ||
+        model->embed.col_off != rank * model->embed.cols ||
+        model->head.replicated != solo || model->head.glob_rows != nemo::kV)
         return HM_ENGINE_E_LOAD;
 #endif
     model->out_norm = get("output_norm.weight");
@@ -614,20 +639,6 @@ bool NemoHost::group_routes(uint32_t rows, uint32_t begin, uint32_t end) {
     return true;
 }
 
-hm_engine_status_t NemoScratch::upload_routes(uint32_t count, void *stream) {
-    if (!count) return HM_ENGINE_OK;
-    if (count > NemoHost::kRoutes) return HM_ENGINE_E_CAPACITY;
-    constexpr size_t start = offsetof(NemoHost, expert_rows);
-    constexpr size_t pitch = sizeof(NemoHost::expert_rows);
-    static_assert(offsetof(NemoHost, expert_dest) == start + pitch &&
-                  offsetof(NemoHost, expert_weights) == start + 2 * pitch);
-    static_assert(sizeof(float) == sizeof(uint32_t) && 3 * nemo::kTopK <= nemo::kExperts);
-    const auto *src = reinterpret_cast<const uint8_t *>(host) + start;
-    return hipMemcpy2DAsync(gate_full, pitch, src, pitch, count * sizeof(uint32_t),
-                            3, hipMemcpyHostToDevice, static_cast<hipStream_t>(stream)) == hipSuccess
-        ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
-}
-
 hm_engine_status_t nemo_workspace_init(Engine &e) {
     if (!e.w.nemo || e.w.nemo->scratch_owner || e.stream || e.hip_graphs)
         return HM_ENGINE_E_PROTOCOL;
@@ -684,8 +695,10 @@ hm_engine_status_t nemo_workspace_init(Engine &e) {
     NEMO_SET(gate_full, float); NEMO_SET(f32_gate, float); NEMO_SET(alpha, float);
     NEMO_SET(beta, float); NEMO_SET(qbuf, float);
     NEMO_SET(mixed, float); NEMO_SET(gdp_out, float);
+    NEMO_SET(expert_dest, uint32_t);
     NEMO_SET(routed, float); NEMO_SET(expert_in, float); NEMO_SET(expert_mid, float);
     NEMO_SET(expert_down, float);
+    NEMO_SET(expert_rows, uint32_t); NEMO_SET(expert_w, float);
     NEMO_SET(idx_w, float);
     NEMO_SET(idx_topk, int32_t); NEMO_SET(idx_scores, float);
     NEMO_SET(row_pos, uint32_t); NEMO_SET(row_slot, uint32_t); NEMO_SET(row_tok, uint32_t);
@@ -1033,9 +1046,9 @@ static hm_engine_status_t nemo_ensure_pages(Engine &e, SeqState &s, uint32_t p0,
 }
 
 // ------------------------------ forward ---------------------------------
-hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_token_cb_t cb,
-                                        void *cb_ctx) {
-    if (!e.load_done || !e.fabric_ready) return HM_ENGINE_E_RDMA;
+template<bool Solo>
+static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_token_cb_t cb,
+                                       void *cb_ctx) {
     if (!e.w.nemo || !e.w.nemo->scratch_owner) return HM_ENGINE_E_LOAD;
     auto &w = *e.w.nemo;
     auto &ws = *w.scratch_owner;
@@ -1144,9 +1157,15 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
     hm_engine_status_t st = HM_ENGINE_OK;
 #if HM_NEMO_NANO
     // Keep the exact product of each signed byte and its binary16 scale.
-    ops::q8_embed(w.embed, ws.row_tok, ws.f32_local, rows);
-    st = nemo_gather(e, ws, ws.f32_local, w.embed.cols, 0, rows, nemo::kD, ws.x, nemo::kD);
-    if (st != HM_ENGINE_OK) return st;
+    if constexpr (Solo) {
+        ops::q8_embed(w.embed, ws.row_tok, ws.x, rows);
+        for (uint32_t i = 0; i < rows * nemo::kTopK; ++i)
+            host.route_map[i] = i * nemo::kLatent;
+    } else {
+        ops::q8_embed(w.embed, ws.row_tok, ws.f32_local, rows);
+        st = nemo_gather(e, ws, ws.f32_local, w.embed.cols, 0, rows, nemo::kD, ws.x, nemo::kD);
+        if (st != HM_ENGINE_OK) return st;
+    }
 #else
     // Embedding: local BF16 columns allgather, exact BF16->F32 cast, repeat streams.
     ops::fill_zero(ws.embed_bf16, size_t(rows) * nemo::kD * 2);
@@ -1176,20 +1195,23 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
             if (sh.rec_index < 0 || sh.rec_index >= nemo::kRecLayers)
                 return HM_ENGINE_E_PROTOCOL;
 #if HM_NEMO_NANO
-            st = nemo_gather_qkvg(e, ws, L, rows);
-            if (st != HM_ENGINE_OK) return st;
-#else
-            constexpr uint32_t kQN = nemo::kGdpH * nemo::kGdpD;
-            constexpr uint32_t kKN = nemo::kGdpR * kQN;
-            st = lin_f32x(e, ws, L.wq, ws.x, rows, ws.mixed, nemo::kConvCh, 0);
-            if (st != HM_ENGINE_OK) return st;
-            st = lin_f32x(e, ws, L.wk, ws.x, rows, ws.mixed, nemo::kConvCh, kQN);
-            if (st != HM_ENGINE_OK) return st;
-            st = lin_f32x(e, ws, L.wv, ws.x, rows, ws.mixed, nemo::kConvCh, kQN + kKN);
-            if (st != HM_ENGINE_OK) return st;
-            st = lin_f32x(e, ws, L.wg, ws.x, rows, ws.f32_gate, nemo::kGdpH * nemo::kGdpV, 0);
-            if (st != HM_ENGINE_OK) return st;
+            if constexpr (!Solo) {
+                st = nemo_gather_qkvg(e, ws, L, rows);
+                if (st != HM_ENGINE_OK) return st;
+            } else
 #endif
+            {
+                constexpr uint32_t kQN = nemo::kGdpH * nemo::kGdpD;
+                constexpr uint32_t kKN = nemo::kGdpR * kQN;
+                st = lin_f32x(e, ws, L.wq, ws.x, rows, ws.mixed, nemo::kConvCh, 0);
+                if (st != HM_ENGINE_OK) return st;
+                st = lin_f32x(e, ws, L.wk, ws.x, rows, ws.mixed, nemo::kConvCh, kQN);
+                if (st != HM_ENGINE_OK) return st;
+                st = lin_f32x(e, ws, L.wv, ws.x, rows, ws.mixed, nemo::kConvCh, kQN + kKN);
+                if (st != HM_ENGINE_OK) return st;
+                st = lin_f32x(e, ws, L.wg, ws.x, rows, ws.f32_gate, nemo::kGdpH * nemo::kGdpV, 0);
+                if (st != HM_ENGINE_OK) return st;
+            }
             st = lin_f32x(e, ws, L.alpha, ws.x, rows, ws.alpha, nemo::kGdpH, 0);
             if (st != HM_ENGINE_OK) return st;
             st = lin_f32x(e, ws, L.beta, ws.x, rows, ws.beta, nemo::kGdpH * nemo::kGdpR, 0);
@@ -1285,14 +1307,22 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
                 L.experts.size() != w.expert_end - w.expert_begin) return HM_ENGINE_E_PROTOCOL;
             st = lin_f32x(e, ws, L.latent_down, ws.shortcut, rows, ws.mixed, nemo::kLatent, 0);
             if (st != HM_ENGINE_OK) return st;
-            st = ws.upload_routes(host.offset[L.experts.size()], stream);
-            if (st != HM_ENGINE_OK) return st;
             float *local_slots = ws.mixed + size_t(rows) * nemo::kLatent;
             for (uint32_t ei = 0; ei < L.experts.size(); ++ei) {
                 const uint32_t off = host.offset[ei];
                 const uint32_t m = host.offset[ei + 1] - off;
                 if (!m) continue;
-                ops::gather_rows_f32(ws.mixed, nemo::kLatent, ws.expert_rows() + off, m, ws.expert_in);
+                const auto *ri = host.expert_rows + off;
+                const auto *rd = host.expert_dest + off;
+                const auto *rw = host.expert_weights + off;
+                if (hipMemcpyAsync(ws.expert_rows, ri, m * 4, hipMemcpyHostToDevice,
+                                   stream) != hipSuccess ||
+                    hipMemcpyAsync(ws.expert_dest, rd, m * 4, hipMemcpyHostToDevice,
+                                   stream) != hipSuccess ||
+                    hipMemcpyAsync(ws.expert_w, rw, m * 4, hipMemcpyHostToDevice,
+                                   stream) != hipSuccess)
+                    return HM_ENGINE_E_HIP;
+                ops::gather_rows_f32(ws.mixed, nemo::kLatent, ws.expert_rows, m, ws.expert_in);
                 const hm_weights upw = L.experts[ei].w1;
                 const hm_weights dnw = L.experts[ei].w2;
                 hm_status_t hs = m == 1
@@ -1308,23 +1338,53 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
                     : hm_mxfp4_gemm_wmma_f32(ctx, ws.expert_mid, dnw, ws.expert_down, HM_FP32,
                                              m, nemo::kLatent, nemo::kMoeF);
                 if (hs != HM_OK) return HM_ENGINE_E_HIP;
-                ops::store_weighted_slots(ws.expert_down, ws.expert_dest() + off, ws.expert_w() + off,
+                ops::store_weighted_slots(ws.expert_down, ws.expert_dest, ws.expert_w,
                                           local_slots, m, nemo::kLatent);
             }
-            st = nemo_ordered_route_reduce(e, ws, host.ids, rows);
-            if (st != HM_ENGINE_OK) return st;
+            if constexpr (Solo) {
+                // All expert outputs are already in row-major top-k order.
+                static_assert(nemo::kAttnDim >= nemo::kTopK);
+                const size_t bytes = size_t(rows) * nemo::kTopK * sizeof(uint32_t);
+                if (hipMemcpyAsync(ws.qbuf, host.route_map, bytes, hipMemcpyHostToDevice,
+                                   stream) != hipSuccess) return HM_ENGINE_E_HIP;
+                ops::ordered_route_sum(local_slots, reinterpret_cast<const uint32_t *>(ws.qbuf),
+                                       ws.routed, rows, nemo::kLatent);
+            } else {
+                st = nemo_ordered_route_reduce(e, ws, host.ids, rows);
+                if (st != HM_ENGINE_OK) return st;
+            }
             ops::rmsnorm_f32(ws.routed, pf(L.routed_norm), ws.mixed, rows, nemo::kLatent,
                              nemo::kRmsEps);
             st = lin_f32x(e, ws, L.latent_up, ws.mixed, rows, ws.f32_full, nemo::kD, 0);
             if (st != HM_ENGINE_OK) return st;
-            // Shared expert: row-split up local, col-split down local, allreduce sum.
-            ops::nemo_linear(ws.cur, L.sh_up.ptr,
-                               ws.f32_local, rows, L.sh_up.rows, L.sh_up.cols, L.sh_up.rows);
-            ops::relu2_f32_inplace(ws.f32_local, size_t(rows) * L.sh_up.rows);
-            ops::nemo_linear(ws.f32_local, L.sh_down.ptr,
-                               ws.f32_temp, rows, L.sh_down.rows, L.sh_down.cols, L.sh_down.rows);
-            st = allreduce_f32(e, ws.f32_temp, rows * nemo::kD);
-            if (st != HM_ENGINE_OK) return st;
+#if HM_NEMO_NANO
+            if constexpr (Solo) {
+                // Keep the three original dot-product lengths and (rank0 + rank1) + rank2.
+                static_assert(nemo::kAttnDim >= nemo::kD);
+                size_t col = 0;
+                for (uint32_t blocks : nemo::kSharedBlocks) {
+                    const uint32_t width = blocks * 32;
+                    auto *partial = col ? ws.qbuf : ws.f32_temp;
+                    const auto *up = L.sh_up.ptr + col * (nemo::kD / 32) * 34;
+                    const auto *down = L.sh_down.ptr + (col / 32) * nemo::kD * 34;
+                    ops::nemo_linear(ws.cur, up, ws.f32_local, rows, width, nemo::kD, width);
+                    ops::relu2_f32_inplace(ws.f32_local, size_t(rows) * width);
+                    ops::nemo_linear(ws.f32_local, down, partial, rows, nemo::kD, width, nemo::kD);
+                    if (col) ops::add_f32_inplace(ws.f32_temp, partial, size_t(rows) * nemo::kD);
+                    col += width;
+                }
+            } else
+#endif
+            {
+                // Shared expert: row-split up local, col-split down local, allreduce sum.
+                ops::nemo_linear(ws.cur, L.sh_up.ptr,
+                                   ws.f32_local, rows, L.sh_up.rows, L.sh_up.cols, L.sh_up.rows);
+                ops::relu2_f32_inplace(ws.f32_local, size_t(rows) * L.sh_up.rows);
+                ops::nemo_linear(ws.f32_local, L.sh_down.ptr,
+                                   ws.f32_temp, rows, L.sh_down.rows, L.sh_down.cols, L.sh_down.rows);
+                st = allreduce_f32(e, ws.f32_temp, rows * nemo::kD);
+                if (st != HM_ENGINE_OK) return st;
+            }
             ops::add_f32_inplace(ws.f32_full, ws.f32_temp, size_t(rows) * nemo::kD);
         }
         ops::hc_write(ws.streams, L.hc_ffn_mix.ptr, pf(L.hc_ffn_write), ws.f32_full, rows,
@@ -1343,14 +1403,18 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
     for (uint32_t e0 = 0; e0 < emitted; e0 += NemoHost::kHeadChunk) {
         const uint32_t cnt = std::min(NemoHost::kHeadChunk, emitted - e0);
         const auto *rid = host.emit + e0;
-        if (hipMemcpyAsync(ws.expert_rows(), rid, cnt * 4, hipMemcpyHostToDevice, stream) != hipSuccess)
+        if (hipMemcpyAsync(ws.expert_rows, rid, cnt * 4, hipMemcpyHostToDevice, stream) != hipSuccess)
             return HM_ENGINE_E_HIP;
-        ops::gather_rows_f32(ws.x, nemo::kD, ws.expert_rows(), cnt, ws.head_x);
-        ops::nemo_linear(ws.head_x, head_w.ptr,
-                           ws.head_local, cnt, head_w.rows, head_w.cols, head_w.rows);
-        st = nemo_gather(e, ws, ws.head_local, head_w.rows, 0, cnt, head_w.glob_rows, ws.head_full,
-                         head_w.glob_rows);
-        if (st != HM_ENGINE_OK) return st;
+        ops::gather_rows_f32(ws.x, nemo::kD, ws.expert_rows, cnt, ws.head_x);
+        if constexpr (Solo) {
+            ops::nemo_linear(ws.head_x, head_w.ptr, ws.head_full, cnt, nemo::kV, nemo::kD, nemo::kV);
+        } else {
+            ops::nemo_linear(ws.head_x, head_w.ptr,
+                               ws.head_local, cnt, head_w.rows, head_w.cols, head_w.rows);
+            st = nemo_gather(e, ws, ws.head_local, head_w.rows, 0, cnt, head_w.glob_rows, ws.head_full,
+                             head_w.glob_rows);
+            if (st != HM_ENGINE_OK) return st;
+        }
         if (hipMemcpyAsync(head_h, ws.head_full, size_t(cnt) * nemo::kV * 4,
                            hipMemcpyDeviceToHost, stream) != hipSuccess)
             return HM_ENGINE_E_HIP;
@@ -1378,5 +1442,28 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
     if (st != HM_ENGINE_OK) return st;
     return sink.status;
 }
+
+hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_token_cb_t cb,
+                                        void *cb_ctx) {
+    if (!e.load_done || !e.fabric_ready) return HM_ENGINE_E_RDMA;
+    if (e.cfg.world_size == 1) return HM_ENGINE_E_PROTOCOL;
+    return execute_nemo<false>(e, input, cb, cb_ctx);
+}
+
+#if HM_NEMO_NANO
+// Explicit single-device qualification only. A failed cluster cannot enter here.
+hm_engine_status_t nemo_solo_step(Engine &e, const StepPlan &plan, hm_token_cb_t cb, void *ctx) {
+    if (!e.load_done || !e.w.nemo || !e.w.nemo->scratch_owner || !e.stream ||
+        e.cfg.world_size != 1 || e.cfg.rank || e.fabric_ready || e.fabric_fatal ||
+        e.fabric.connected || e.fabric.rdma || e.w.nemo->expert_begin ||
+        e.w.nemo->expert_end != nemo::kExperts || !e.w.nemo->embed.replicated ||
+        !e.w.nemo->head.replicated || plan.slots.size() != 1 || plan.rows.empty() ||
+        !plan.step_id || plan.step_id != e.last_step_id + 1) return HM_ENGINE_E_PROTOCOL;
+    auto status = execute_nemo<true>(e, plan, cb, ctx);
+    if (status == HM_ENGINE_OK) e.last_step_id = plan.step_id;
+    else e.fabric_fatal = true;
+    return status;
+}
+#endif
 
 } // namespace hmrt

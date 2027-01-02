@@ -347,6 +347,33 @@ void check_slicing() {
           "a replicated 1-D vector is one row of kExperts F32");
 }
 
+void check_solo() {
+    nemo::NemoArenaAccounting one{}, bad{};
+    check(nemo::nemo_arena_accounting(0, one, true) &&
+              !nemo::nemo_arena_accounting(1, bad, true) &&
+              one.expert_tables == 2 * nemo::kMoeLayers * nemo::kExperts &&
+              one.arena_bytes > (49ull << 30) && one.arena_bytes < (50ull << 30),
+          "single GPU holds the full Nano and all routed experts");
+    constexpr size_t width = (nemo::kMoeF / 32) * 34;
+    std::vector<uint8_t> packed(width * nemo::kD + 2, 0xfd);
+    uint8_t row[width];
+    for (unsigned y = 0; y < nemo::kD; ++y) {
+        for (size_t b = 0; b < width; ++b) row[b] = uint8_t(13 * b + y);
+        nemo::pack_shared_down_row(packed.data() + 1, row, y);
+    }
+    bool exact = packed.front() == 0xfd && packed.back() == 0xfd;
+    size_t block = 0;
+    for (size_t n : {43u, 43u, 42u}) {
+        for (unsigned y = 0; y < nemo::kD; ++y) {
+            const auto *p = packed.data() + 1 + (block * nemo::kD + y * n) * 34;
+            for (size_t b = 0; b < n * 34; ++b)
+                exact &= p[b] == uint8_t(13 * (block * 34 + b) + y);
+        }
+        block += n;
+    }
+    check(exact && block == 128, "solo shared down preserves all three exact cluster partitions");
+}
+
 void check_accounting() {
     for (uint32_t r = 0; r < 3; ++r) {
         nemo::NemoArenaAccounting acc{};
@@ -635,6 +662,7 @@ int main(int argc, char **argv) {
     check_schema();
     check_slicing();
     check_accounting();
+    check_solo();
 
     std::array<std::string, nemo::kParts> paths;
     std::string manifest;
