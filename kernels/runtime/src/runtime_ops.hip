@@ -5665,8 +5665,6 @@ bool nemo_linear(const float *x, const uint8_t *w, float *y, uint32_t m, uint32_
         x += size_t(grouped) * k;
         y += size_t(grouped) * y_stride;
     }
-    // Three simultaneous emissions can reuse the same Q8 shard per wave.
-    if (m == 3) return tile.operator()<3>();
     if (!tile.operator()<4>() || !tile.operator()<2>()) return false;
     if (!m) return true;
 #endif
