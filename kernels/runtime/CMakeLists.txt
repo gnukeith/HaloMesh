@@ -57,6 +57,7 @@ add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o"
     COMMAND "${HIPCC}" --offload-arch=${TARGET_GPU_ARCH} -std=c++20 -O3 -DNDEBUG
             -Wall -Wextra -Werror -fPIC -fvisibility=hidden
+            -fno-fast-math -ffp-contract=off
             -I${ROOT}/include -I${KERNEL_INC} -I${TRANSPORT_INC}
             -MMD -MF "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.d"
             -c "${ROOT}/src/runtime_ops.hip"
@@ -118,8 +119,15 @@ set_target_properties(test_runtime PROPERTIES OUTPUT_NAME runtime_tests)
 add_custom_command(TARGET test_runtime POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E create_symlink "$<TARGET_FILE_NAME:test_runtime>"
             "$<TARGET_FILE_DIR:test_runtime>/test_runtime")
+
+add_executable(vision_exact tests/vision_exact.cpp)
+target_include_directories(vision_exact PRIVATE "${ROOT}/src")
+target_compile_options(vision_exact PRIVATE -Wall -Wextra -Werror
+    -fno-fast-math -ffp-contract=off)
+target_compile_features(vision_exact PRIVATE cxx_std_20)
 enable_testing()
 add_test(NAME runtime_tests COMMAND test_runtime)
+add_test(NAME vision_exact COMMAND vision_exact)
 
 if(NOT CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_CURRENT_BINARY_DIR AND
    NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/.gitignore")

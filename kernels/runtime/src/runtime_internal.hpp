@@ -726,7 +726,7 @@ struct ModelWeights {
         size_t bytes = 0;
         bool host_malloc = false, registered = false;
         void release();
-    } dfly_arena, dfly_side;
+    } dfly_arena, dfly_side, vision_arena;
     TensorRef embed, head, norm, markov_embed, markov_head, mtp_main_proj, mtp_main_proj_scale,
         mtp_main_norm, mtp_norm, confidence_proj;
     uint32_t head_rows = 0, head_off = 0;
@@ -1377,6 +1377,7 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
 hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_config_t &cfg);
 void engine_release_fabric(Engine &e);
 hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_load_shards_out_t *out);
+void release_vision_shard(ModelWeights &w);
 bool replicated_decode(const ModelWeights &w);
 struct WorkspaceBytes {
     size_t arena = 0, private_lane = 0, grouped = 0, staging = 0, pages = 0;

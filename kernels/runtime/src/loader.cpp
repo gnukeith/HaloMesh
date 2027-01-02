@@ -1,4 +1,5 @@
 #include "runtime_internal.hpp"
+#include "vision_shard.hpp"
 
 #include <openssl/sha.h>
 #include <hip/hip_runtime.h>
@@ -1700,6 +1701,7 @@ static hm_engine_status_t load_fail(Engine &e, hm_load_shards_out_t *out, hm_eng
     ModelWeights &w = e.w;
     release_arena(w.arena_host, w.arena_host_malloc, w.arena_registered, w.arena_bytes);
     release_arena(w.side_host, w.side_host_malloc, w.side_registered, w.side_bytes);
+    w.vision_arena.release();
     w.dfly_arena.release();
     w.dfly_side.release();
     w.dfly.reset();
@@ -1822,31 +1824,34 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
             idx.tensors.push_back(std::move(t));
         }
     }
-    uint64_t bases[4] = {0, 0, 0, 0};
-    uint64_t total = 0;
-    auto align2m = [](uint64_t x) { return (x + (2u << 20) - 1) & ~uint64_t((2u << 20) - 1); };
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < 3; ++k)
         if (idx.section_sizes[k] > (uint64_t(1) << 40)) return HM_ENGINE_E_CAPACITY;
-        bases[k] = total;
-        total = align2m(total + idx.section_sizes[k]);
-    }
-    if (total == 0) return load_fail(e, out, HM_ENGINE_E_LOAD, 1, 0, 0);
+    const LoadArenaLayout layout = load_arena_layout(idx.section_sizes);
+    const uint64_t bases[2] = {layout.base[0], layout.base[1]};
+    const uint64_t total = layout.main_arena_bytes;
+    if (layout.resident_total_bytes == 0) return load_fail(e, out, HM_ENGINE_E_LOAD, 1, 0, 0);
     ModelWeights &w = e.w;
-    if (!alloc_arena(size_t(total), &w.arena_host, &w.arena_dev, &w.arena_host_malloc,
-                     &w.arena_registered))
+    if (total && !alloc_arena(size_t(total), &w.arena_host, &w.arena_dev,
+                              &w.arena_host_malloc, &w.arena_registered))
         return load_fail(e, out, HM_ENGINE_E_HIP, 2, 0, 0);
     w.arena_bytes = size_t(total);
-    auto allocate = [&](ModelWeights::Arena &a, size_t n) {
-        a.bytes = align2m(n);
+    auto allocate = [](ModelWeights::Arena &a, size_t n) {
+        a.bytes = arena_align_2m(n);
         return !n || alloc_arena(a.bytes, &a.host, &a.dev, &a.host_malloc, &a.registered);
     };
+    if (!allocate(w.vision_arena, idx.section_sizes[2]))
+        return load_fail(e, out, HM_ENGINE_E_HIP, 2, 2, 0);
     if (!allocate(w.dfly_arena, idx.section_sizes[3]))
         return load_fail(e, out, HM_ENGINE_E_HIP, 2, 3, 0);
-    uint8_t *host[4], *dev[4];
-    for (int k = 0; k < 3; ++k) {
+    uint8_t *host[4] = {nullptr, nullptr, nullptr, nullptr};
+    uint8_t *dev[4] = {nullptr, nullptr, nullptr, nullptr};
+    for (int k = 0; k < 2; ++k) {
+        if (!idx.section_sizes[k]) continue;
         host[k] = w.arena_host + bases[k];
         dev[k] = w.arena_dev + bases[k];
     }
+    host[2] = w.vision_arena.host;
+    dev[2] = w.vision_arena.dev;
     host[3] = w.dfly_arena.host;
     dev[3] = w.dfly_arena.dev;
     struct FdGuard {
@@ -1962,7 +1967,7 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
     }
     uint64_t side[2] = {};
     for (const auto &t : idx.tensors) side[t.section == 3] += tensor_side_bytes(t);
-    w.side_bytes = align2m(side[0]);
+    w.side_bytes = arena_align_2m(side[0]);
     if ((side[0] && !alloc_arena(w.side_bytes, &w.side_host, &w.side_dev,
                                  &w.side_host_malloc, &w.side_registered)) ||
         !allocate(w.dfly_side, side[1]))
@@ -1988,7 +1993,8 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
     e.load_done = true;
     double elapsed = mono_ns() - t0;
     w.meta.nvme_read_bytes = nvme_bytes;
-    w.meta.resident_bytes = total + w.side_bytes + w.dfly_arena.bytes + w.dfly_side.bytes;
+    w.meta.resident_bytes = layout.resident_total_bytes + w.side_bytes + w.dfly_arena.bytes +
+                            w.dfly_side.bytes;
     if (out) {
         out->resident_bytes = w.meta.resident_bytes;
         out->nvme_read_bytes = nvme_bytes;
@@ -2003,6 +2009,10 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
         out->pad_token_id = kPadId;
     }
     return HM_ENGINE_OK;
+}
+
+void release_vision_shard(ModelWeights &w) {
+    (void)release_vision_shard_arena(w);
 }
 
 } // namespace hmrt
