@@ -1,6 +1,7 @@
 #include "halomesh_transport.h"
 #include "reduce3.hpp"
 #include "rdma_runtime.hpp"
+#include "worker_command.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -662,10 +663,11 @@ hm_transport_status_t post_striped_region(
     return HM_TRANSPORT_OK;
 }
 
+template <int Batch = 32>
 hm_transport_status_t process_link_completions(hm_rdma_engine_t *engine, uint32_t link_index) {
     LinkRuntime &link = engine->links[link_index];
-    struct ibv_wc wc[32];
-    int n = ibv_poll_cq(link.cq, 32, wc);
+    struct ibv_wc wc[Batch];
+    int n = ibv_poll_cq(link.cq, Batch, wc);
     if (n < 0) {
         return set_fatal(engine, HM_TRANSPORT_E_RDMA_QP);
     }
@@ -774,6 +776,55 @@ hm_transport_status_t wait_links(
         }
         ++spins;
         cpu_relax();
+    }
+}
+
+// Keep the eager sends and original poll loop until only rank zero is missing
+// and both signaled writes have retired. Then a command may be followed by
+// plan DATA on lane zero and early collective DATA on the other worker's CQ.
+template <typename Pred>
+hm_transport_status_t wait_worker_command(
+    hm_rdma_engine_t *engine, uint64_t start, uint64_t deadline, uint32_t length,
+    uint32_t step_command, Pred ready) {
+    constexpr uint64_t spin_ns = 50000, sleep_ns = 100000;
+    const uint32_t root = engine->peer_link[0];
+    const uint64_t seq = engine->next_inline_seq;
+    const auto &command = engine->links[root];
+    const auto &peer = engine->links[1 - root];
+    const uint64_t spin_end = sat_add(start, spin_ns);
+    auto st = wait_links(engine, deadline, [&] {
+        if (ready()) return true;
+        if (command.inline_state.mailbox_ready[seq & 1] ||
+            !hm_rdma_inline_ready(&peer.inline_state, seq, length)) return false;
+        for (const auto &link : engine->links) {
+            const auto &lane = link.lanes[0];
+            if (lane.completed_wr_total != lane.posted_wr_total) return false;
+        }
+        return now_ns() >= spin_end;
+    });
+    if (st != HM_TRANSPORT_OK || ready()) return st;
+    for (;;) {
+        const uint64_t now = now_ns();
+        if (now >= deadline) return set_fatal(engine, HM_TRANSPORT_E_RDMA_TIMEOUT);
+        const uint64_t wake = std::min(deadline, sat_add(now, sleep_ns));
+        const timespec ts{time_t(wake / 1000000000), long(wake % 1000000000)};
+        int err = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
+        if (err && err != EINTR) return set_fatal(engine, HM_TRANSPORT_E_FATAL);
+        st = engine_health(engine);
+        if (st != HM_TRANSPORT_OK) return st;
+        st = process_link_completions<1>(engine, root);
+        if (st != HM_TRANSPORT_OK) return st;
+        if (now_ns() >= deadline) return set_fatal(engine, HM_TRANSPORT_E_RDMA_TIMEOUT);
+        if (command.inline_state.mailbox_ready[seq & 1]) {
+            // Leave both queues at the step boundary until broadcast publishes
+            // its receive plan. Other commands still drain both CQs for errors.
+            auto *record = command.inline_rx + (seq & 1) * HM_RDMA_INLINE_MAX_BYTES;
+            if (ready() && !std::memcmp(record, &step_command, sizeof(step_command)))
+                return engine_health(engine);
+            return wait_links(engine, deadline, ready);
+        }
+        st = process_link_completions(engine, 1 - root);
+        if (st != HM_TRANSPORT_OK) return st;
     }
 }
 
@@ -2046,11 +2097,10 @@ hm_transport_status_t hm_rdma_rx_begin(
         rx->tile_count = 1;
     } else if (params->mode == HM_RDMA_MODE_ENGRAM_GATHER) {
         if (params->wire_bytes == 0) {
-            /* Zero-length peer slice in an allgather: no DATA is expected, but
-             * the sequence still advances so later seq16 unfolding stays valid. */
-            rx->data_lanes = 1;
-            rx->data_expected_mask = 0;
-            rx->data_expected_bytes = 0;
+            // A peer with no slice sends a readiness tag to the credit buffer.
+            rx->data_expected_mask = 1ULL << kReadyChunk;
+            rx->data_chunk_len[kReadyChunk] = kCreditStride;
+            rx->data_expected_bytes = kCreditStride;
         } else if (hm_rdma_stripe_eligible(
                 params->wire_bytes, params->qps, params->rows,
                 params->stripe_min_bytes)) {
@@ -2133,33 +2183,24 @@ hm_transport_status_t hm_rdma_rx_accept(
     uint8_t op = 0, slot = 0, chunk = 0;
     uint16_t seq16 = 0;
     hm_rdma_tag_decode(tag, &op, &slot, &chunk, &seq16);
-    uint64_t seq = 0;
-    if (rx->last_tag_seq < 0) {
-        if (seq16 != 0) {
+    // Unfold against the current plan, not the last completion. Independent
+    // queues may deliver a stripe of N+1 before the last stripe of N.
+    uint64_t seq = rx->expected_seq;
+    if (rx->last_tag_seq < 0 && seq != 0) {
+        return HM_TRANSPORT_E_RDMA_PROTOCOL;
+    }
+    if (seq16 != static_cast<uint16_t>(seq)) {
+        if (!rx->in_flight || seq16 != static_cast<uint16_t>(seq + 1)) {
             return HM_TRANSPORT_E_RDMA_PROTOCOL;
         }
-        seq = 0;
-        rx->last_tag_seq = 0;
-    } else {
-        /*
-         * Multi-QP striping has no cross-QP ordering: an early DATA packet for
-         * expected_seq + 1 on lane 0 can arrive before lagging lanes of
-         * expected_seq finish draining from the shared CQ. Unfold seq16
-         * against expected_seq (only expected_seq and expected_seq + 1 are
-         * valid in-flight window values) instead of monotonically against
-         * last_tag_seq, which wrongly wraps expected_seq by +65536.
-         */
-        uint64_t base = rx->expected_seq;
-        if (seq16 == static_cast<uint16_t>(base & 0xffffu)) {
-            seq = base;
-        } else if (seq16 == static_cast<uint16_t>((base + 1) & 0xffffu)) {
-            seq = base + 1;
-        } else {
-            return HM_TRANSPORT_E_RDMA_PROTOCOL;
+        // Before the first completion, only a queue unused by sequence 0
+        // can deliver sequence 1. A single queue preserves send order.
+        if (rx->last_tag_seq < 0) {
+            const bool used = rx->data_lanes == 1 ? lane == 0
+                                                  : (rx->data_expected_mask & (1ULL << lane)) != 0;
+            if (used) return HM_TRANSPORT_E_RDMA_PROTOCOL;
         }
-        if (static_cast<int64_t>(seq) > rx->last_tag_seq) {
-            rx->last_tag_seq = static_cast<int64_t>(seq);
-        }
+        ++seq;
     }
     if (slot >= rx->slots || static_cast<uint64_t>(slot) != (seq % rx->slots)) {
         return HM_TRANSPORT_E_RDMA_TAG_MISMATCH;
@@ -2178,17 +2219,16 @@ hm_transport_status_t hm_rdma_rx_accept(
         if (rx->last_credit_seq < 0 && seq != 0) {
             return HM_TRANSPORT_E_RDMA_PROTOCOL;
         }
+        rx->last_tag_seq = std::max<int64_t>(rx->last_tag_seq, static_cast<int64_t>(seq));
         rx->last_credit_seq = static_cast<int64_t>(seq);
         return HM_TRANSPORT_OK;
     }
     if (op != HM_RDMA_TAG_OP_DATA && op != HM_RDMA_TAG_OP_PHASE2) {
         return HM_TRANSPORT_E_RDMA_PROTOCOL;
     }
-    if (seq < rx->expected_seq || seq > rx->expected_seq + 1) {
-        return HM_TRANSPORT_E_RDMA_PROTOCOL;
-    }
-    if (seq > rx->expected_seq) {
-        /* Buffer early next-sequence DATA until rx_begin publishes its plan. */
+    if (!rx->in_flight || seq > rx->expected_seq) {
+        // A peer can start sequence 0 while we still drain inline commands.
+        // Validate buffered DATA against the plan at rx_begin, before use.
         if (op != HM_RDMA_TAG_OP_DATA || chunk >= HM_RDMA_MAX_TILES) {
             return HM_TRANSPORT_E_RDMA_PROTOCOL;
         }
@@ -2210,11 +2250,9 @@ hm_transport_status_t hm_rdma_rx_accept(
         rx->early_bytes += byte_len;
         rx->early_chunk_len[chunk] = byte_len;
         rx->early_chunk_lane[chunk] = lane;
+        rx->last_tag_seq = std::max<int64_t>(rx->last_tag_seq, static_cast<int64_t>(seq));
         rx->last_rx_seq = std::max<int64_t>(rx->last_rx_seq, static_cast<int64_t>(seq));
         return HM_TRANSPORT_OK;
-    }
-    if (!rx->in_flight) {
-        return HM_TRANSPORT_E_RDMA_PROTOCOL;
     }
     hm_rdma_rx_slot_t &s = rx->slot[slot];
     if (s.seq != seq || !s.validated) {
@@ -2238,6 +2276,7 @@ hm_transport_status_t hm_rdma_rx_accept(
     if (st != HM_TRANSPORT_OK) {
         return st;
     }
+    rx->last_tag_seq = std::max<int64_t>(rx->last_tag_seq, static_cast<int64_t>(seq));
     rx->last_rx_seq = std::max<int64_t>(rx->last_rx_seq, static_cast<int64_t>(seq));
     return HM_TRANSPORT_OK;
 }
@@ -3975,8 +4014,12 @@ hm_transport_status_t hm_rdma_engine_allreduce(
     }
 }
 
-hm_transport_status_t hm_rdma_engine_exchange_inline(
-    hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *exchange, uint64_t timeout_ns) {
+}  // extern "C"
+
+template <bool IdleWorker>
+static hm_transport_status_t exchange_inline(
+    hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *exchange, uint64_t timeout_ns,
+    uint32_t step_command = 0) {
     if (engine == nullptr || exchange == nullptr || exchange->length == 0 ||
         exchange->length > HM_RDMA_INLINE_MAX_BYTES) {
         return HM_TRANSPORT_E_INVALID;
@@ -3999,8 +4042,15 @@ hm_transport_status_t hm_rdma_engine_exchange_inline(
             }
         }
         uint64_t seq = engine->next_inline_seq;
-        uint64_t deadline = sat_add(now_ns(), timeout_ns == 0 ? engine->cfg.collective_timeout_ns
-                                                               : timeout_ns);
+        const uint64_t start = now_ns();
+        uint64_t deadline = sat_add(start, timeout_ns == 0 ? engine->cfg.collective_timeout_ns
+                                                          : timeout_ns);
+        if constexpr (IdleWorker) {
+            if (engine->cfg.node_id == 0 || engine->peer_link[0] >= HM_RDMA_LINKS ||
+                exchange->length < sizeof(step_command))
+                return HM_TRANSPORT_E_INVALID;
+            if (start == UINT64_MAX) return set_fatal(engine, HM_TRANSPORT_E_RDMA_TIMEOUT);
+        }
         uint64_t mailbox_off = (seq & 1u) * HM_RDMA_INLINE_MAX_BYTES;
         for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
             LinkRuntime &link = engine->links[i];
@@ -4014,7 +4064,7 @@ hm_transport_status_t hm_rdma_engine_exchange_inline(
                 return st;
             }
         }
-        hm_transport_status_t wst = wait_links(engine, deadline, [&]() -> bool {
+        auto ready = [&]() -> bool {
             for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
                 if (!hm_rdma_inline_ready(
                         &engine->links[i].inline_state, seq, exchange->length)) {
@@ -4022,7 +4072,10 @@ hm_transport_status_t hm_rdma_engine_exchange_inline(
                 }
             }
             return true;
-        });
+        };
+        auto wst = IdleWorker
+            ? wait_worker_command(engine, start, deadline, exchange->length, step_command, ready)
+            : wait_links(engine, deadline, ready);
         if (wst != HM_TRANSPORT_OK) {
             return wst;
         }
@@ -4041,6 +4094,19 @@ hm_transport_status_t hm_rdma_engine_exchange_inline(
     } catch (...) {
         return set_fatal(engine, HM_TRANSPORT_E_FATAL);
     }
+}
+
+extern "C" {
+
+hm_transport_status_t hm_rdma_engine_exchange_inline(
+    hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *exchange, uint64_t timeout_ns) {
+    return exchange_inline<false>(engine, exchange, timeout_ns);
+}
+
+hm_transport_status_t hm_rdma_exchange_idle_worker(
+    hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *exchange, uint64_t timeout_ns,
+    uint32_t step_command) {
+    return exchange_inline<true>(engine, exchange, timeout_ns, step_command);
 }
 
 hm_transport_status_t hm_rdma_engine_control_step(
@@ -4303,6 +4369,12 @@ hm_transport_status_t hm_rdma_allreduce_signal(
     return st;
 }
 
+static hm_transport_status_t exchange_byte_slices(
+    hm_rdma_engine_t *engine,
+    const size_t rank_offsets[HM_RDMA_WORLD_SIZE],
+    const size_t rank_bytes[HM_RDMA_WORLD_SIZE],
+    const void *local_src, void *full_dst, uint64_t total_bytes, uint32_t root_rank);
+
 hm_transport_status_t hm_rdma_broadcast_bytes(
     hm_rdma_engine_t *engine,
     uint32_t slot,
@@ -4310,224 +4382,21 @@ hm_transport_status_t hm_rdma_broadcast_bytes(
     void *buf,
     size_t nbytes) {
     if (engine == nullptr || root_rank >= HM_RDMA_WORLD_SIZE ||
+        engine->cfg.node_id >= HM_RDMA_WORLD_SIZE ||
         slot >= engine->cfg.slots) {
         return HM_TRANSPORT_E_INVALID;
     }
-    if (nbytes > engine->cfg.max_payload_bytes || nbytes > UINT32_MAX) {
+    if (nbytes > engine->cfg.max_payload_bytes || nbytes > engine->slot_stride ||
+        nbytes > UINT32_MAX) {
         return HM_TRANSPORT_E_CAPACITY;
     }
     if (nbytes > 0 && buf == nullptr) {
         return HM_TRANSPORT_E_INVALID;
     }
-    ApiBusyGuard guard(engine);
-    if (!guard.locked) {
-        return HM_TRANSPORT_E_INVALID;
-    }
-    try {
-        hm_transport_status_t health = hm_rdma_engine_health(engine);
-        if (health != HM_TRANSPORT_OK) {
-            return health;
-        }
-        if (engine->in_flight) {
-            return HM_TRANSPORT_E_INVALID;
-        }
-        if (nbytes == 0) {
-            return HM_TRANSPORT_OK;
-        }
-        const uint32_t slots = engine->cfg.slots;
-        const uint32_t qps = engine->cfg.qps_per_peer;
-        const uint32_t local_rank = engine->cfg.node_id;
-        const uint64_t seq = engine->next_seq;
-        const uint32_t wire_slot = static_cast<uint32_t>(seq % slots);
-        const uint64_t deadline = sat_add(now_ns(), engine->cfg.collective_timeout_ns);
-        uint64_t spins = 0;
-        for (;;) {
-            bool ready = true;
-            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
-                if (!hm_rdma_ring_slot_reusable(
-                        seq, slots, engine->links[i].rx.last_rx_seq)) {
-                    ready = false;
-                }
-                for (uint32_t l = 0; l < engine->links[i].qps; ++l) {
-                    const LaneRuntime &lane = engine->links[i].lanes[l];
-                    uint64_t prev_wr = lane.tx_last_wr[wire_slot];
-                    uint64_t prev_out = lane.out_last_wr[wire_slot];
-                    if ((prev_wr != 0 && lane.completed_wr_total < prev_wr) ||
-                        (prev_out != 0 && lane.completed_wr_total < prev_out)) {
-                        ready = false;
-                    }
-                }
-            }
-            if (ready) break;
-            hm_transport_status_t pst = poll_all_links(engine);
-            if (pst != HM_TRANSPORT_OK) {
-                return pst;
-            }
-            if ((spins & 63u) == 0 && now_ns() >= deadline) {
-                return set_fatal(engine, HM_TRANSPORT_E_CREDIT_TIMEOUT);
-            }
-            ++spins;
-            cpu_relax();
-        }
-        uint32_t rx_link_index = HM_RDMA_LINKS;
-        if (local_rank == root_rank) {
-            /* Root never receives broadcast DATA, but it must still publish the
-             * receive plan for this sequence. Otherwise expected_seq lags one
-             * behind, and early DATA for the next collective is rejected as a
-             * protocol error. */
-            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
-                LinkRuntime &link = engine->links[i];
-                hm_rdma_rx_begin_params_t rp{};
-                rp.seq = seq;
-                rp.mode = HM_RDMA_MODE_ENGRAM_GATHER;
-                rp.wire_bytes = static_cast<uint64_t>(nbytes);
-                rp.tile_count = 1;
-                rp.local_rank = local_rank;
-                rp.peer_id = link.cfg.peer_id;
-                rp.qps = qps;
-                rp.rows = 0;
-                rp.stripe_min_bytes = engine->cfg.stripe_min_bytes;
-                rp.tile_plan = nullptr;
-                hm_transport_status_t bst = hm_rdma_rx_begin(&link.rx, &rp);
-                if (bst != HM_TRANSPORT_OK) {
-                    return set_fatal(engine, bst);
-                }
-                // Root expects no DATA for its own broadcast, but the seq16
-                // window must be initialized so an early next-sequence packet
-                // is accepted and buffered instead of failing seq=0 checks.
-                if (link.rx.last_tag_seq < static_cast<int64_t>(seq)) {
-                    link.rx.last_tag_seq = static_cast<int64_t>(seq);
-                }
-                link.rx.last_rx_seq = std::max<int64_t>(
-                    link.rx.last_rx_seq, static_cast<int64_t>(seq));
-            }
-            uint8_t *tx = tx_slot_ptr(engine, wire_slot);
-            if (nbytes < engine->tx_dirty[wire_slot]) {
-                std::memset(tx + nbytes, 0,
-                            static_cast<size_t>(engine->tx_dirty[wire_slot] - nbytes));
-            }
-            engine->tx_dirty[wire_slot] = nbytes;
-            std::memcpy(tx, buf, nbytes);
-            uint64_t stripe_min = engine->cfg.stripe_min_bytes;
-            bool striped =
-                hm_rdma_stripe_eligible(static_cast<uint64_t>(nbytes), qps, 0, stripe_min) != 0;
-            hm_rdma_stripe_plan_t stripe;
-            std::memset(&stripe, 0, sizeof(stripe));
-            if (striped) {
-                hm_transport_status_t sst = hm_rdma_stripe_plan(
-                    static_cast<uint64_t>(nbytes), qps, &stripe);
-                if (sst != HM_TRANSPORT_OK) {
-                    return set_fatal(engine, sst);
-                }
-            }
-            for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
-                LinkRuntime &link = engine->links[i];
-                uint64_t remote =
-                    link.peer.rx_base +
-                    static_cast<uint64_t>(wire_slot) * link.peer.slot_stride;
-                hm_transport_status_t st;
-                if (striped) {
-                    st = post_striped_region(
-                        engine, link, tx, link.mr_tx->lkey, remote,
-                        link.peer.rkey_rx_slot[wire_slot], stripe, HM_RDMA_TAG_OP_DATA,
-                        static_cast<uint8_t>(wire_slot), seq, false);
-                    if (st != HM_TRANSPORT_OK) return st;
-                    for (uint32_t l = 0; l < stripe.lanes; ++l) {
-                        if ((stripe.active_mask & (1u << l)) != 0) {
-                            link.lanes[l].tx_last_wr[wire_slot] =
-                                link.lanes[l].posted_wr_total;
-                        }
-                    }
-                } else {
-                    st = post_single_wr_to_lane(
-                        engine, link, 0, tx, link.mr_tx->lkey,
-                        static_cast<uint32_t>(nbytes), remote,
-                        link.peer.rkey_rx_slot[wire_slot], HM_RDMA_TAG_OP_DATA,
-                        static_cast<uint8_t>(wire_slot),
-                        static_cast<uint8_t>(root_rank), seq, false);
-                    if (st != HM_TRANSPORT_OK) return st;
-                    link.lanes[0].tx_last_wr[wire_slot] =
-                        link.lanes[0].posted_wr_total;
-                }
-            }
-            hm_transport_status_t wst = wait_links(engine, deadline, [&]() -> bool {
-                for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
-                    const LinkRuntime &link = engine->links[i];
-                    for (uint32_t l = 0; l < link.qps; ++l) {
-                        const LaneRuntime &lane = link.lanes[l];
-                        if (lane.tx_last_wr[wire_slot] != 0 &&
-                            lane.completed_wr_total < lane.tx_last_wr[wire_slot]) {
-                            return false;
-                        }
-                    }
-                }
-                return true;
-            });
-            if (wst != HM_TRANSPORT_OK) {
-                return wst;
-            }
-            engine->next_seq = seq + 1;
-            return HM_TRANSPORT_OK;
-        }
-        rx_link_index = engine->peer_link[root_rank];
-        if (rx_link_index >= HM_RDMA_LINKS) {
-            return set_fatal(engine, HM_TRANSPORT_E_RDMA_PROTOCOL);
-        }
-        for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
-            LinkRuntime &link = engine->links[i];
-            hm_rdma_rx_begin_params_t rp{};
-            rp.seq = seq;
-            rp.mode = HM_RDMA_MODE_ENGRAM_GATHER;
-            rp.wire_bytes = static_cast<uint64_t>(nbytes);
-            rp.tile_count = 1;
-            rp.local_rank = local_rank;
-            rp.peer_id = link.cfg.peer_id;
-            rp.qps = qps;
-            rp.rows = 0;
-            rp.stripe_min_bytes = engine->cfg.stripe_min_bytes;
-            rp.tile_plan = nullptr;
-            hm_transport_status_t bst = hm_rdma_rx_begin(&link.rx, &rp);
-            if (bst != HM_TRANSPORT_OK) {
-                return set_fatal(engine, bst);
-            }
-            // Non-root peers send nothing for a broadcast sequence, so seed the
-            // seq16 window for early DATA of the following collective.
-            if (link.rx.last_tag_seq < static_cast<int64_t>(seq)) {
-                link.rx.last_tag_seq = static_cast<int64_t>(seq);
-            }
-            if (i != rx_link_index) {
-                link.rx.last_rx_seq = std::max<int64_t>(
-                    link.rx.last_rx_seq, static_cast<int64_t>(seq));
-            }
-        }
-        {
-            LinkRuntime &rx_link = engine->links[rx_link_index];
-            uint64_t &dirty = rx_link.rx_dirty[wire_slot];
-            if (nbytes < dirty) {
-                std::memset(rx_slot_ptr(engine, rx_link_index, wire_slot) + nbytes, 0,
-                            static_cast<size_t>(dirty - nbytes));
-            }
-            dirty = nbytes;
-        }
-        hm_transport_status_t wst = wait_links(engine, deadline, [&]() -> bool {
-            const hm_rdma_rx_slot_t &rs =
-                engine->links[rx_link_index].rx.slot[wire_slot];
-            return rs.seq == seq && rs.data_done;
-        });
-        if (wst != HM_TRANSPORT_OK) {
-            return wst;
-        }
-        const hm_rdma_rx_slot_t &rs =
-            engine->links[rx_link_index].rx.slot[wire_slot];
-        if (rs.seq != seq || !rs.data_done || rs.data_bytes != nbytes) {
-            return set_fatal(engine, HM_TRANSPORT_E_RDMA_TAG_MISMATCH);
-        }
-        std::memcpy(buf, rx_slot_ptr(engine, rx_link_index, wire_slot), nbytes);
-        engine->next_seq = seq + 1;
-        return HM_TRANSPORT_OK;
-    } catch (...) {
-        return set_fatal(engine, HM_TRANSPORT_E_FATAL);
-    }
+    size_t offsets[HM_RDMA_WORLD_SIZE]{};
+    size_t lengths[HM_RDMA_WORLD_SIZE]{};
+    lengths[root_rank] = nbytes;
+    return exchange_byte_slices(engine, offsets, lengths, buf, buf, nbytes, root_rank);
 }
 
 hm_transport_status_t hm_rdma_allgather_bytes(
@@ -4579,7 +4448,6 @@ hm_transport_status_t hm_rdma_allgather_bytes(
             }
         }
     }
-    const size_t own_len = rank_bytes[local_rank];
     uint64_t total_bytes = 0;
     for (uint32_t r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
         total_bytes += rank_bytes[r];
@@ -4587,6 +4455,15 @@ hm_transport_status_t hm_rdma_allgather_bytes(
     if (total_bytes > max_payload) {
         return HM_TRANSPORT_E_CAPACITY;
     }
+    return exchange_byte_slices(engine, rank_offsets, rank_bytes, local_src,
+                                full_dst, total_bytes, HM_RDMA_WORLD_SIZE);
+}
+
+static hm_transport_status_t exchange_byte_slices(
+    hm_rdma_engine_t *engine,
+    const size_t rank_offsets[HM_RDMA_WORLD_SIZE],
+    const size_t rank_bytes[HM_RDMA_WORLD_SIZE],
+    const void *local_src, void *full_dst, uint64_t total_bytes, uint32_t root_rank) {
     ApiBusyGuard guard(engine);
     if (!guard.locked) {
         return HM_TRANSPORT_E_INVALID;
@@ -4602,6 +4479,14 @@ hm_transport_status_t hm_rdma_allgather_bytes(
         if (total_bytes == 0) {
             return HM_TRANSPORT_OK;
         }
+        const uint32_t local_rank = engine->cfg.node_id;
+        if (root_rank < HM_RDMA_WORLD_SIZE && local_rank != root_rank) {
+            const auto i = engine->peer_link[root_rank];
+            if (i >= HM_RDMA_LINKS || engine->links[i].cfg.peer_id != root_rank) {
+                return set_fatal(engine, HM_TRANSPORT_E_RDMA_PROTOCOL);
+            }
+        }
+        const size_t own_len = rank_bytes[local_rank];
         const uint32_t slots = engine->cfg.slots;
         const uint32_t qps = engine->cfg.qps_per_peer;
         const uint64_t seq = engine->next_seq;
@@ -4613,15 +4498,13 @@ hm_transport_status_t hm_rdma_allgather_bytes(
             bool ready = true;
             for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
                 LinkRuntime &link = engine->links[i];
-                const uint32_t peer = link.cfg.peer_id;
-                if (rank_bytes[peer] > 0 &&
-                    !hm_rdma_ring_slot_reusable(
-                        seq, slots, link.rx.last_rx_seq)) {
+                if (!hm_rdma_ring_slot_reusable(seq, slots, link.rx.last_rx_seq)) {
                     ready = false;
                 }
                 for (uint32_t l = 0; l < link.qps; ++l) {
                     const LaneRuntime &lane = link.lanes[l];
-                    uint64_t prev_wr = lane.tx_last_wr[wire_slot];
+                    uint64_t prev_wr = std::max(
+                        lane.tx_last_wr[wire_slot], lane.out_last_wr[wire_slot]);
                     if (prev_wr != 0 && lane.completed_wr_total < prev_wr) {
                         ready = false;
                     }
@@ -4658,29 +4541,20 @@ hm_transport_status_t hm_rdma_allgather_bytes(
             if (bst != HM_TRANSPORT_OK) {
                 return set_fatal(engine, bst);
             }
-            if (rank_bytes[peer] == 0) {
-                // No DATA arrives from this peer; account the slot so later
-                // ring reuse checks and seq16 unfolding do not wait on a
-                // sequence that never sent.
-                link.rx.last_rx_seq = std::max<int64_t>(
-                    link.rx.last_rx_seq, static_cast<int64_t>(seq));
-                if (link.rx.last_tag_seq < static_cast<int64_t>(seq)) {
-                    link.rx.last_tag_seq = static_cast<int64_t>(seq);
-                }
-            }
         }
         uint8_t *tx = tx_slot_ptr(engine, wire_slot);
-        if (own_len < engine->tx_dirty[wire_slot]) {
-            std::memset(tx + own_len, 0,
-                        static_cast<size_t>(engine->tx_dirty[wire_slot] - own_len));
-        }
-        engine->tx_dirty[wire_slot] = own_len;
         if (own_len > 0) {
+            auto &dirty = engine->tx_dirty[wire_slot];
+            if (own_len < dirty) {
+                std::memset(tx + own_len, 0, static_cast<size_t>(dirty - own_len));
+            }
+            dirty = own_len;
             std::memcpy(tx, local_src, own_len);
         }
         for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
             LinkRuntime &link = engine->links[i];
             const uint32_t peer = link.cfg.peer_id;
+            if (rank_bytes[peer] == 0) continue;
             uint64_t &rx_dirty = link.rx_dirty[wire_slot];
             if (rank_bytes[peer] < rx_dirty) {
                 std::memset(
@@ -4742,12 +4616,30 @@ hm_transport_status_t hm_rdma_allgather_bytes(
                         link.lanes[0].posted_wr_total;
                 }
             }
+        } else {
+            // Entering sequence N proves this rank finished reading N-1. Without
+            // this message a sender can wrap the ring over an unread slice.
+            for (auto &link : engine->links) {
+                auto st = post_single_wr_to_lane(
+                    engine, link, 0, link.credit_src, link.mr_credit_src->lkey,
+                    kCreditStride, link.peer.credit_base, link.peer.rkey_credit,
+                    HM_RDMA_TAG_OP_DATA, static_cast<uint8_t>(wire_slot),
+                    kReadyChunk, seq, true);
+                if (st != HM_TRANSPORT_OK) return st;
+                // Readiness sends consume SQ entries even with inline data.
+                link.lanes[0].tx_last_wr[wire_slot] = link.lanes[0].posted_wr_total;
+            }
         }
         hm_transport_status_t wst = wait_links(engine, deadline, [&]() -> bool {
             for (uint32_t i = 0; i < HM_RDMA_LINKS; ++i) {
                 const LinkRuntime &link = engine->links[i];
-                if (rank_bytes[link.cfg.peer_id] == 0) {
-                    continue;
+                if (local_rank == root_rank) {
+                    for (uint32_t l = 0; l < link.qps; ++l) {
+                        const LaneRuntime &lane = link.lanes[l];
+                        if (lane.completed_wr_total < lane.tx_last_wr[wire_slot]) {
+                            return false;
+                        }
+                    }
                 }
                 const hm_rdma_rx_slot_t &rs = link.rx.slot[wire_slot];
                 if (rs.seq != seq || !rs.data_done) {

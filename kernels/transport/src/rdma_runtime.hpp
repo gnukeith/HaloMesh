@@ -10,6 +10,9 @@
 namespace hm_transport {
 
 constexpr uint32_t kCreditStride = 8;
+// Gather payloads use a rank or lane as the DATA chunk. This value is neither.
+constexpr uint8_t kReadyChunk = HM_RDMA_MAX_LANES;
+static_assert(kReadyChunk >= HM_RDMA_WORLD_SIZE && kReadyChunk < HM_RDMA_MAX_TILES);
 constexpr uint32_t kMaxRecvDepth = 256;
 
 struct OutputSlots {
@@ -18,8 +21,8 @@ struct OutputSlots {
 };
 
 // The public V2.1 codec and caller-owned structs retain their original sizes.
-// Only this longer, authenticated V2.2 frame is accepted by engine bootstrap.
-constexpr uint32_t kBootstrapVersion = 0x00020002u;
+// V2.3 requires participation from every rank in a nonempty byte collective.
+constexpr uint32_t kBootstrapVersion = 0x00020003u;
 using BootstrapFrame = std::array<uint8_t, HM_RDMA_HELLO_BYTES + 8 + 4 * HM_RDMA_MAX_SLOTS>;
 struct BootstrapHello {
     hm_rdma_hello_t header{};
