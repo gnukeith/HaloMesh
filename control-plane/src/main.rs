@@ -537,7 +537,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             suffix_max_k,
             fairness_lead_cap,
             model_arch: tokenizer.arch(),
-            native_kv_pool_bytes: kv_pool_bytes,
             ..SchedulerConfig::default()
         },
     ));

@@ -111,6 +111,19 @@ int main() {
         hm_bf16_gemm_bf16(c, x, w + 1, y, 1, 1, 32) != HM_INVALID_ARGUMENT)
         fail("invalid BF16 projection accepted");
     alignas(16) uint8_t data[32]{};
+    alignas(16) float input[32]{};
+    hm_weights matrices[10];
+    for (auto &mat : matrices) mat = {data, data};
+    auto routed = [&](unsigned g, unsigned stride, unsigned k) {
+        return hm_mxfp4_routed_gemv_f32(c, input, matrices, out, g, 1, k, stride);
+    };
+    if (routed(0, 0, 32) != HM_INVALID_ARGUMENT || routed(11, 0, 32) != HM_INVALID_ARGUMENT ||
+        routed(10, 1, 32) != HM_INVALID_ARGUMENT || routed(10, 0, 31) != HM_INVALID_ARGUMENT)
+        fail("invalid routed GEMV shape accepted");
+    matrices[9].scales = nullptr;
+    if (routed(10, 32, 32) != HM_INVALID_ARGUMENT) fail("missing last expert scale accepted");
+    matrices[9] = {data + 1, data};
+    if (routed(10, 0, 32) != HM_INVALID_ARGUMENT) fail("misaligned last expert accepted");
     auto grouped = [&](unsigned g, unsigned n, unsigned k) {
         return hm_fp8_ue8m0_grouped_gemv_bf16(c, x, {data, data}, y, g, n, k);
     };

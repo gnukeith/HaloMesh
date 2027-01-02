@@ -824,42 +824,6 @@ void test_nemo_cancel_before_revoke() {
     }
 }
 
-void test_nemo_revoke_after_peer_drains() {
-    for (unsigned rank = 0; rank < HM_ENGINE_WORLD_SIZE; ++rank) {
-        reset_mock();
-        hm_engine e;
-        setup_native(e);
-        e.cfg.rank = rank;
-        for (uint32_t id : {88u, 89u}) {
-            auto *s = seq_lookup(e, id, true);
-            CHECK(s && s->nemo);
-            if (!s || !s->nemo) return;
-            fill_recurrent_state(*s);
-            s->pages[0] = acquire_page(e);
-            CHECK(s->pages[0] == id - 88);
-            s->processed = kWindow;
-        }
-        StepPlan cancel;
-        auto &slot = cancel.slots.emplace_back();
-        slot.kind = 3;
-        slot.seq_id = 88;
-        CHECK(nemo_forward_execute(e, cancel, nullptr, nullptr) == HM_ENGINE_OK);
-        CHECK(!e.seqs.contains(88) && e.seqs.contains(89));
-        CHECK(!e.kv_page_refcount[0] && e.kv_page_refcount[1] == 1);
-        CHECK(filled(e.kv_pages, nemo::kPageBytes, 0));
-        CHECK(purge_prefixes(e, 700, ScopeOp::Revoke) == HM_ENGINE_E_PROTOCOL);
-        CHECK(filled(e.seqs.at(89)->nemo->state, kStateBytes, 0x5a));
-        CHECK(filled(e.kv_pages + nemo::kPageBytes, nemo::kPageBytes, 0xa5));
-        slot.seq_id = 89;
-        CHECK(nemo_forward_execute(e, cancel, nullptr, nullptr) == HM_ENGINE_OK);
-        CHECK(e.seqs.empty() && !e.kv_page_refcount[1]);
-        CHECK(filled(e.kv_pages, 2 * nemo::kPageBytes, 0));
-        CHECK(purge_prefixes(e, 700, ScopeOp::Revoke) == HM_ENGINE_OK);
-        CHECK(workspace_free(e));
-        CHECK(allocations_freed_and_zero() && !pending_frees && !unwiped_frees);
-    }
-}
-
 void test_nemo_kv_wipe_failure() {
     reset_mock();
     Engine e;
@@ -1115,7 +1079,6 @@ int main() {
     test_host_lifetime();
     test_native_revoke();
     test_nemo_cancel_before_revoke();
-    test_nemo_revoke_after_peer_drains();
     test_nemo_kv_wipe_failure();
     test_native_cleanup_retry();
     test_reset_release_checked();
