@@ -1,0 +1,1277 @@
+diff --git a/control-plane/src/ffi.rs b/control-plane/src/ffi.rs
+index 60b330f3ad43c81520ef7f996168f76c5c93b32b..bf5d00bcadf9a67dc50986d1875bb34214da9e48 100644
+--- a/control-plane/src/ffi.rs
++++ b/control-plane/src/ffi.rs
+@@ -20,7 +20,10 @@ use tokio::sync::Notify;
+ 
+ use crate::keys::{AuthContext, KeyStore};
+ use crate::prefix::IMAGE_TOKEN_ID;
+-use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, MAX_SUFFIX_K};
++use crate::scheduler::{
++    AdmissionLease, BlockingSink, DecodeWindow, FabricGate, MAX_SUFFIX_K, MIXED_FIXED_US,
++    MIXED_GAP, MixedBudget,
++};
+ use crate::session::{
+     DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_ttl,
+ };
+@@ -2265,7 +2268,13 @@ fn concurrent_suffix_limit(match_len: usize, wide: bool) -> usize {
+     }
+ }
+ 
++const COLD_PREFILL: usize = 409_600;
++const SHORT_PREFILL: usize = 1_024;
++
+ struct ActiveSeq {
++    progress_at: Instant,
++    window: DecodeWindow,
++    tool_reserved: bool,
+     job: Job,
+     seq_id: u32,
+     scope: SpecScope,
+@@ -2496,7 +2505,7 @@ enum StepTiming {
+     None,
+     Decode,
+     Prefill { tokens: usize },
+-    MixedPrefill { tokens: usize },
++    MixedPrefill { tokens: usize, adaptive: bool },
+ }
+ 
+ fn shared_aligned_prefix_tokens(a: &[u32], b: &[u32]) -> usize {
+@@ -2514,6 +2523,22 @@ struct EmaState {
+     decode_step_us: u64,
+ }
+ 
++impl EmaState {
++    fn observe_mixed(&mut self, elapsed_us: u64, tokens: usize, adaptive: bool) {
++        // Avoid charging the same fixed mixed cost again in every row.
++        let elapsed_us = if adaptive {
++            elapsed_us.saturating_sub(MIXED_FIXED_US)
++        } else {
++            elapsed_us
++        };
++        let marginal_us = elapsed_us.saturating_sub(self.decode_step_us);
++        if marginal_us > 0 {
++            let sample = (marginal_us / tokens as u64).clamp(MIN_PREFILL_US_PER_TOK, 20_000);
++            self.prefill_us_per_tok = ema_update_integer(self.prefill_us_per_tok, sample);
++        }
++    }
++}
++
+ impl Default for EmaState {
+     fn default() -> Self {
+         Self {
+@@ -2690,13 +2715,8 @@ impl EngineWorker {
+                     ema.prefill_us_per_tok = ema_update_integer(ema.prefill_us_per_tok, sample);
+                 }
+             }
+-            StepTiming::MixedPrefill { tokens } if tokens >= 16 => {
+-                let marginal_us = elapsed_us.saturating_sub(ema.decode_step_us);
+-                if marginal_us > 0 {
+-                    let sample =
+-                        (marginal_us / tokens as u64).clamp(MIN_PREFILL_US_PER_TOK, 20_000);
+-                    ema.prefill_us_per_tok = ema_update_integer(ema.prefill_us_per_tok, sample);
+-                }
++            StepTiming::MixedPrefill { tokens, adaptive } if tokens >= 16 => {
++                ema.observe_mixed(elapsed_us, tokens, adaptive);
+             }
+             StepTiming::Prefill { .. } | StepTiming::MixedPrefill { .. } => {}
+         }
+@@ -3707,6 +3727,12 @@ impl EngineWorker {
+                 gen_start.saturating_sub(1)
+             };
+             active.push(ActiveSeq {
++                progress_at: job
++                    .lease
++                    .as_ref()
++                    .map_or_else(Instant::now, |lease| lease.admitted_at),
++                window: DecodeWindow::default(),
++                tool_reserved: true,
+                 job,
+                 seq_id,
+                 scope,
+@@ -3928,21 +3954,27 @@ impl EngineWorker {
+     /// Pick the next prefill sequence. Any in-progress YOCO sequence must
+     /// finish solo first; otherwise finish started prefills during pure
+     /// prefill (avoiding round-robin TTFT inflation) and rotate during mixed.
+-    fn choose_prefill(active: &[ActiveSeq], cursor: u32, has_decode: bool) -> Option<usize> {
++    fn choose_prefill(
++        active: &[ActiveSeq],
++        cursor: u32,
++        has_decode: bool,
++        cold: Option<usize>,
++    ) -> Option<usize> {
++        let prioritize_short = cold.is_some_and(|i| active[i].prefill_offset > 0);
+         active
+             .iter()
+             .enumerate()
+             .filter(|(_, seq)| !seq.prefill_done && seq.terminal.is_none())
+             .min_by_key(|&(index, seq)| {
+                 let remaining = seq.total.saturating_sub(seq.prefill_offset);
+-                let pure_priority = if has_decode {
+-                    (false, 0usize)
++                let priority = if has_decode {
++                    (prioritize_short && seq.total > SHORT_PREFILL, 0usize)
+                 } else {
+                     (seq.prefill_offset == 0, remaining)
+                 };
+                 (
+                     !seq.prefill_yoco,
+-                    pure_priority,
++                    priority,
+                     seq.seq_id < cursor,
+                     seq.seq_id,
+                     index,
+@@ -3951,6 +3983,55 @@ impl EngineWorker {
+             .map(|(index, _)| index)
+     }
+ 
++    fn oldest_cold(active: &[ActiveSeq]) -> Option<usize> {
++        active
++            .iter()
++            .enumerate()
++            .filter(|(_, seq)| {
++                seq.total >= COLD_PREFILL && !seq.prefill_done && seq.terminal.is_none()
++            })
++            .min_by_key(|(_, seq)| seq.progress_at)
++            .map(|(i, _)| i)
++    }
++
++    fn adaptive_chunk(
++        active: &[ActiveSeq],
++        decodes: &[usize],
++        cold: usize,
++        chosen: usize,
++        now: Instant,
++        budget: MixedBudget,
++    ) -> Option<(usize, usize)> {
++        let age = now.duration_since(active[cold].progress_at);
++        let grant = |index: usize| {
++            let seq = &active[index];
++            let remaining = seq.total.saturating_sub(seq.prefill_offset);
++            let cap = budget
++                .cap
++                .min(seq.job.request.prefill_chunk as usize)
++                .min(remaining);
++            if cap < remaining.min(HM_MIXED_PREFILL_CHUNK_MIN) {
++                return None;
++            }
++            MixedBudget { cap, ..budget }
++                .grant(
++                    decodes.iter().map(|&i| &active[i].window),
++                    now,
++                    age,
++                    index == cold && active[cold].tool_reserved,
++                    index != cold,
++                )
++                .map(|rows| (index, rows))
++        };
++        if chosen != cold
++            && active[cold].prefill_offset > 0
++            && let Some(other) = grant(chosen)
++        {
++            return Some(other);
++        }
++        grant(cold)
++    }
++
+     /// One lockstep step carrying both a prefill chunk and active decodes:
+     /// slot 0 prefills, slots `1..1+n_decode` decode, and any remaining slots
+     /// piggyback pending cancellations. Every input token travels in the
+@@ -3962,7 +4043,8 @@ impl EngineWorker {
+         pending_cancels: &mut Vec<PendingCancel>,
+         cursor: &mut u32,
+     ) {
+-        let Some(chosen) = Self::choose_prefill(active, *cursor, true) else {
++        let cold = Self::oldest_cold(active);
++        let Some(chosen) = Self::choose_prefill(active, *cursor, true, cold) else {
+             return;
+         };
+         let Some(stage) = self.ext.stage_prefill_tokens else {
+@@ -3982,10 +4064,46 @@ impl EngineWorker {
+         }
+         self.decode_indices
+             .sort_by_key(|&index| (active[index].cohort, index));
+-        let n_decodes = self.decode_indices.len();
+-        for slot_index in 0..n_decodes {
++        let n_decode = self.decode_indices.len();
++        let cold = cold.filter(|_| !active[chosen].prefill_yoco);
++        let (chosen, chunk) = if let Some(cold) = cold {
++            for &i in &self.decode_indices {
++                active[i].window.begin_step(self.next_step_id);
++            }
++            let budget = MixedBudget {
++                decode: Duration::from_micros(self.ema.decode_step_us),
++                row: Duration::from_micros(self.ema.prefill_us_per_tok),
++                step: Duration::from_micros(self.latency_budget.step_budget_us()),
++                cap: self.latency_budget.max_chunk,
++            };
++            let Some(grant) = Self::adaptive_chunk(
++                active,
++                &self.decode_indices,
++                cold,
++                chosen,
++                Instant::now(),
++                budget,
++            ) else {
++                active[cold].terminal = Some(Err(BackendError::Rejected(
++                    "mixed prefill cannot meet decode or progress deadline".to_owned(),
++                )));
++                self.decode_indices.clear();
++                return;
++            };
++            grant
++        } else {
++            let seq = &active[chosen];
++            let remaining = seq.total.saturating_sub(seq.prefill_offset);
++            // Keep ring room for every decode slot token in the same staging call.
++            let ring_cap = HM_STEP_PREFILL_RING_TOKENS.saturating_sub(n_decode).max(1);
++            let cap = self
++                .budget_chunk(remaining.min(ring_cap))
++                .min((seq.job.request.prefill_chunk as usize).max(1));
++            (chosen, remaining.min(cap).max(1))
++        };
++        for slot_index in 0..n_decode {
+             let seq_index = self.decode_indices[slot_index];
+-            self.seed_drafts_for(&active[seq_index], n_decodes, false);
++            self.seed_drafts_for(&active[seq_index], n_decode, false);
+         }
+         let seq_id = active[chosen].seq_id;
+         *cursor = seq_id.wrapping_add(1).max(1);
+@@ -3993,15 +4111,6 @@ impl EngineWorker {
+         let prefix_tokens = active[chosen].prefix_tokens;
+         let total = active[chosen].total;
+         let offset = active[chosen].prefill_offset;
+-        let request_cap = active[chosen].job.request.prefill_chunk as usize;
+-        let n_decode = self.decode_indices.len();
+-        // Keep ring room for every decode slot token in the same staging call.
+-        let ring_cap = HM_STEP_PREFILL_RING_TOKENS.saturating_sub(n_decode).max(1);
+-        let remaining = total.saturating_sub(offset);
+-        let chunk_cap = self
+-            .budget_chunk(remaining.min(ring_cap))
+-            .min(request_cap.max(1));
+-        let chunk = remaining.min(chunk_cap).max(1);
+         let step_id = match self.peek_step_id() {
+             Ok(step_id) => step_id,
+             Err(err) => {
+@@ -4110,7 +4219,10 @@ impl EngineWorker {
+             &self.broken,
+             &mut self.next_step_id,
+             &mut self.ema,
+-            StepTiming::MixedPrefill { tokens: chunk },
++            StepTiming::MixedPrefill {
++                tokens: chunk,
++                adaptive: cold.is_some(),
++            },
+             batch_token_callback,
+             ctx_ptr,
+         );
+@@ -4122,6 +4234,15 @@ impl EngineWorker {
+             return;
+         }
+         self.complete_staged_cancels();
++        let mut on_time = true;
++        if let Some(cold) = cold {
++            let now = Instant::now();
++            on_time = now.duration_since(active[cold].progress_at) <= MIXED_GAP;
++            active[chosen].progress_at = now;
++            if chosen != cold {
++                active[cold].tool_reserved = false;
++            }
++        }
+         active[chosen].prefill_offset = offset + chunk;
+         if last {
+             active[chosen].prefill_done = true;
+@@ -4137,6 +4258,20 @@ impl EngineWorker {
+                 true,
+             );
+             self.commit_slot_emitted(&mut active[seq_index], 1 + slot_index);
++            if cold.is_some() && active[seq_index].terminal.is_none() {
++                on_time &= active[seq_index].window.record(
++                    Instant::now(),
++                    self.sink_ctx.seqs[1 + slot_index].step_count,
++                );
++            }
++        }
++        if let Some(cold) = cold
++            && !on_time
++            && !matches!(active[cold].terminal, Some(Err(_)))
++        {
++            active[cold].terminal = Some(Err(BackendError::Rejected(
++                "mixed prefill exceeded decode or progress deadline".to_owned(),
++            )));
+         }
+         self.decode_indices.clear();
+     }
+@@ -4150,7 +4285,7 @@ impl EngineWorker {
+         let has_decode = active
+             .iter()
+             .any(|seq| seq.prefill_done && seq.terminal.is_none());
+-        let Some(chosen) = Self::choose_prefill(active, *cursor, has_decode) else {
++        let Some(chosen) = Self::choose_prefill(active, *cursor, has_decode, None) else {
+             return;
+         };
+         let seq_id = active[chosen].seq_id;
+@@ -6024,6 +6159,687 @@ impl Backend for MockBackend {
+ mod tests {
+     use super::*;
+ 
++    fn adaptive_seq(id: u32, total: usize) -> ActiveSeq {
++        let job = Job {
++            request: Arc::new(BatchRequest {
++                user_id: id,
++                scope_hash: u64::from(id),
++                model: "test".to_owned(),
++                model_id: 1,
++                tokenizer_hash: [0u8; 32],
++                input_tokens: vec![1; total],
++                max_tokens: 4,
++                sampling: SamplingParams::default(),
++                armor_enabled: false,
++                prefix: None,
++                seed: None,
++                cancel: Arc::new(AtomicBool::new(false)),
++                prefill_chunk: 512,
++                images: Vec::new(),
++                session: None,
++                template: None,
++                prefix_boundaries: Vec::new(),
++                system_tools_page: None,
++            }),
++            sink: Arc::new(StringSink::default()),
++            lease: None,
++            prefix_tokens: 0,
++            total,
++            gate: None,
++            completion: None,
++        };
++        ActiveSeq {
++            progress_at: Instant::now(),
++            window: DecodeWindow::default(),
++            tool_reserved: true,
++            cancel: job.request.cancel.clone(),
++            job,
++            seq_id: id,
++            scope: SpecScope {
++                user_id: id,
++                model_id: 1,
++                tokenizer_hash: [0; 32],
++            },
++            cohort: 0,
++            emitted_base: 0,
++            prefix_tokens: 0,
++            expanded_extra: 0,
++            total,
++            gen_start: total as u32,
++            input_len: total,
++            max_tokens: 4,
++            prefill_offset: 0,
++            prefill_done: false,
++            prefill_mixed: false,
++            prefill_yoco: false,
++            resumed: false,
++            last_token_id: 0,
++            last_pos: 0,
++            next_index: 0,
++            count: 0,
++            touched_engine: false,
++            terminal: None,
++            terminal_seq: 0,
++            session_key: None,
++            park_on_finish: false,
++            session_hasher: None,
++            tail: Vec::new(),
++            template: None,
++        }
++    }
++
++    fn mixed_pick(active: &[ActiveSeq], cursor: u32) -> Option<usize> {
++        EngineWorker::choose_prefill(active, cursor, true, EngineWorker::oldest_cold(active))
++    }
++
++    #[test]
++    fn adaptive_short_return_preempts_cold_but_cancellation_removes_it() {
++        let mut active = [adaptive_seq(1, 409_600), adaptive_seq(2, 33)];
++        active[0].prefill_offset = 16;
++        assert_eq!(mixed_pick(&active, 1), Some(1));
++        active[1].terminal = Some(Err(BackendError::Cancelled));
++        assert_eq!(mixed_pick(&active, 1), Some(0));
++        active[0].terminal = Some(Err(BackendError::Cancelled));
++        assert_eq!(mixed_pick(&active, 1), None);
++        assert_eq!(mixed_pick(&[], 1), None);
++    }
++
++    #[test]
++    fn adaptive_bypasses_pure_batches_and_preserves_yoco_and_cursor() {
++        let mut active = [adaptive_seq(1, 409_600), adaptive_seq(2, 1024)];
++        active[0].prefill_offset = 512;
++        assert_eq!(
++            EngineWorker::choose_prefill(&active, 2, false, None),
++            Some(0)
++        );
++        assert_eq!(mixed_pick(&active, 1), Some(1));
++        active[1].total = 1025;
++        assert_eq!(mixed_pick(&active, 1), Some(0));
++        assert_eq!(mixed_pick(&active, 2), Some(1));
++        active[0].prefill_yoco = true;
++        assert_eq!(mixed_pick(&active, 2), Some(0));
++        active[0].prefill_done = true;
++        active[1].prefill_done = true;
++        assert_eq!(mixed_pick(&active, 1), None);
++        assert_eq!(EngineWorker::oldest_cold(&active), None);
++    }
++
++    #[test]
++    fn adaptive_mixed_arrivals_keep_cold_live() {
++        let mut active = vec![adaptive_seq(1, 409_600), adaptive_seq(2, 33)];
++        for id in 3..=10 {
++            let mut seq = adaptive_seq(id, 1);
++            seq.prefill_done = true;
++            active.push(seq);
++        }
++        let start = Instant::now();
++        active[0].progress_at = start;
++        let ms = Duration::from_millis;
++        for n in [2, 8] {
++            let decodes: Vec<_> = (2..2 + n).collect();
++            let plan = |active: &[ActiveSeq], at| {
++                EngineWorker::adaptive_chunk(
++                    active,
++                    &decodes,
++                    0,
++                    1,
++                    at,
++                    MixedBudget {
++                        decode: ms(10),
++                        row: Duration::from_micros(250),
++                        step: ms(250),
++                        cap: 512,
++                    },
++                )
++            };
++            active[0].prefill_offset = 0;
++            assert_eq!(plan(&active, start), Some((0, 52 - n)));
++            active[0].prefill_offset = 16;
++            assert_eq!(plan(&active, start + ms(1)), Some((1, 33)));
++            assert_eq!(plan(&active, start + ms(225)), Some((0, 52 - n)));
++            assert_eq!(plan(&active, start + ms(250)), None);
++            active[0].prefill_offset = 409_599;
++            assert_eq!(plan(&active, start + ms(225)), Some((0, 1)));
++            active[0].prefill_offset = 0;
++            Arc::get_mut(&mut active[0].job.request)
++                .unwrap()
++                .prefill_chunk = 15;
++            assert_eq!(plan(&active, start), None);
++            Arc::get_mut(&mut active[0].job.request)
++                .unwrap()
++                .prefill_chunk = 512;
++        }
++    }
++
++    #[test]
++    fn adaptive_full_cold_trace_protects_every_expiry() {
++        let ms = Duration::from_millis;
++        let row = Duration::from_micros(250);
++        for (n, decode) in [(2, ms(10)), (8, ms(16))] {
++            for (warm, tail) in [
++                (false, 33),
++                (true, 33),
++                (true, 512),
++                (false, 512),
++                (true, 1024),
++                (false, 1024),
++            ] {
++                let mut active = vec![adaptive_seq(1, 409_600), adaptive_seq(2, tail)];
++                let decodes: Vec<_> = (2..2 + n).collect();
++                let start = Instant::now() + ms(10_000);
++                let mut now = start;
++                let mut events = VecDeque::new();
++                for i in (0..400).rev() {
++                    events.push_back(start - decode * i);
++                }
++                for &i in &decodes {
++                    let mut seq = adaptive_seq(i as u32 + 1, 1);
++                    seq.prefill_done = true;
++                    if warm {
++                        for &at in &events {
++                            seq.window.record(at, 1);
++                        }
++                    }
++                    active.push(seq);
++                }
++                let offer = start - decode + Duration::from_nanos(1);
++                active[0].progress_at = offer;
++                let tool = offer + ms(1000);
++                let mut cursor = 1;
++                let mut ema = EmaState {
++                    decode_step_us: decode.as_micros() as u64,
++                    prefill_us_per_tok: 250,
++                };
++                let mut smallest = 512;
++                let mut largest = 0;
++                while active[0].prefill_offset < 409_600 {
++                    let choice = if now < tool {
++                        0
++                    } else {
++                        mixed_pick(&active, cursor).unwrap()
++                    };
++                    let (index, chunk) = EngineWorker::adaptive_chunk(
++                        &active,
++                        &decodes,
++                        0,
++                        choice,
++                        now,
++                        MixedBudget {
++                            decode,
++                            row: Duration::from_micros(ema.prefill_us_per_tok),
++                            step: ms(250),
++                            cap: 512,
++                        },
++                    )
++                    .expect("feasible grant");
++                    let elapsed = decode + ms(2) + row * chunk as u32;
++                    if chunk >= 16 {
++                        ema.observe_mixed(elapsed.as_micros() as u64, chunk, true);
++                    }
++                    now += elapsed;
++                    let expiry = events.pop_front().unwrap();
++                    assert!(
++                        now - expiry <= ms(10_000),
++                        "n={n} warm={warm} tail={tail} elapsed={:?} len={:?}",
++                        now - start,
++                        now - expiry
++                    );
++                    events.push_back(now);
++                    assert!(now - active[0].progress_at <= ms(250));
++                    if index == 0 {
++                        assert!(chunk >= 16 || active[0].prefill_offset + chunk == 409_600);
++                        active[0].progress_at = now;
++                        smallest = smallest.min(chunk);
++                        largest = largest.max(chunk);
++                    } else {
++                        active[0].tool_reserved = false;
++                        assert!(
++                            now - tool < ms(500),
++                            "n={n} warm={warm} tail={tail} at {:?} rows={}+{chunk}",
++                            now - tool,
++                            active[index].prefill_offset
++                        );
++                        if tail == 33 {
++                            assert!(now - tool < ms(250));
++                        }
++                    }
++                    active[index].prefill_offset += chunk;
++                    active[index].prefill_done =
++                        active[index].prefill_offset == active[index].total;
++                    cursor = active[index].seq_id + 1;
++                    for &i in &decodes {
++                        assert!(active[i].window.record(now, 1));
++                    }
++                }
++                assert!(active[0].prefill_done && active[1].prefill_done);
++                assert!(smallest < largest && largest <= 512);
++            }
++        }
++    }
++
++    #[test]
++    fn multimodal_parked_return_preempts_409600_cold_in_mixed_batch() {
++        use crate::session::session_state_hash;
++
++        #[derive(Debug, PartialEq, Eq)]
++        struct PrefillRecord {
++            seq_id: u32,
++            pos: u32,
++            token_count: u16,
++            flags: u8,
++            total_prompt_tokens: u32,
++            staged: Vec<u32>,
++        }
++
++        struct CombinedMock {
++            mm_scope: u64,
++            mm_history_end: u32,
++            mm_last_token_id: u32,
++            vision_key: [u8; 32],
++            staged: Vec<u32>,
++            prefills: Vec<PrefillRecord>,
++            draft_seeds: Vec<(u32, u32, u32)>,
++            emitted_counts: HashMap<u32, u32>,
++        }
++
++        unsafe extern "C" fn mock_get_parked(
++            ctx: *mut c_void,
++            seq_id: u32,
++            out_state: *mut HmRuntimeParkedState,
++            out_images: *mut HmRuntimeParkedImage,
++            max_images: u32,
++        ) -> c_int {
++            if seq_id != 77 || max_images < 1 {
++                return -1;
++            }
++            // SAFETY: test-local `CombinedMock` lives across `admit_pending`.
++            let mock = unsafe { &*ctx.cast::<CombinedMock>() };
++            unsafe {
++                *out_state = HmRuntimeParkedState {
++                    scope_hash: mock.mm_scope,
++                    flags: HM_PARKED_FLAG_HAS_IMAGES,
++                    image_count: 1,
++                    next_image: 1,
++                    processed: mock.mm_history_end - 1,
++                    history_end: mock.mm_history_end,
++                    emitted: 9,
++                    last_token_id: mock.mm_last_token_id,
++                    reserved0: 0,
++                };
++                *out_images = HmRuntimeParkedImage {
++                    scope_hash: mock.mm_scope,
++                    image_index: 0,
++                    policy: 1,
++                    n_llm_h: 16,
++                    n_llm_w: 16,
++                    encoded: 1,
++                    reserved0: 0,
++                    vision_key: mock.vision_key,
++                };
++            }
++            0
++        }
++
++        unsafe extern "C" fn mock_stage(
++            ctx: *mut c_void,
++            _ring_slot: u32,
++            tokens: *const u32,
++            count: u32,
++        ) -> c_int {
++            // SAFETY: test-local `CombinedMock` lives across `run_mixed_batch`.
++            let mock = unsafe { &mut *ctx.cast::<CombinedMock>() };
++            let slice = unsafe { std::slice::from_raw_parts(tokens, count as usize) };
++            mock.staged.clear();
++            mock.staged.extend_from_slice(slice);
++            0
++        }
++
++        unsafe extern "C" fn mock_seed(
++            ctx: *mut c_void,
++            seq_id: u32,
++            _tokens: *const u32,
++            count: u32,
++            source: u32,
++        ) -> c_int {
++            // SAFETY: test-local `CombinedMock` lives across `run_mixed_batch`.
++            let mock = unsafe { &mut *ctx.cast::<CombinedMock>() };
++            mock.draft_seeds.push((seq_id, count, source));
++            0
++        }
++
++        unsafe extern "C" fn mock_step(
++            ctx: *mut c_void,
++            batch: *const HmStepBatch,
++            cb: HmTokenCb,
++            cb_ctx: *mut c_void,
++        ) -> c_int {
++            // SAFETY: test-local `CombinedMock` lives across `run_mixed_batch`.
++            let mock = unsafe { &mut *ctx.cast::<CombinedMock>() };
++            let batch = unsafe { &*batch };
++            for i in 0..batch.n_slots as usize {
++                let slot = batch.slots[i];
++                if slot.kind == HM_STEP_KIND_PREFILL {
++                    let start = slot.token_offset as usize;
++                    let end = start + slot.token_count as usize;
++                    mock.prefills.push(PrefillRecord {
++                        seq_id: slot.seq_id,
++                        pos: slot.pos,
++                        token_count: slot.token_count,
++                        flags: slot.flags,
++                        total_prompt_tokens: slot.total_prompt_tokens,
++                        staged: mock.staged[start..end].to_vec(),
++                    });
++                }
++                if slot.flags & HM_STEP_FLAG_EMIT != 0 {
++                    let index = mock.emitted_counts.entry(slot.seq_id).or_insert(0);
++                    let event = HmTokenEvent {
++                        seq_id: slot.seq_id,
++                        token_id: 900 + i as u32,
++                        index: *index,
++                        flags: 0,
++                        step_id: batch.step_id,
++                        text: std::ptr::null(),
++                        text_len: 0,
++                        slot_index: i as u32,
++                    };
++                    *index += 1;
++                    // SAFETY: `cb_ctx` and `event` remain live for this synchronous callback.
++                    if unsafe { cb(cb_ctx, &event) } != 0 {
++                        return -1;
++                    }
++                }
++            }
++            0
++        }
++
++        let mm_scope = 0x5555u64;
++        let prefix_len = 409_294usize;
++        let ext_len = 33usize;
++        let extra = 273usize;
++        let history_end = prefix_len + extra;
++        let mut t2: Vec<u32> = (0..prefix_len as u32).map(|i| 10 + (i % 500)).collect();
++        t2[12] = IMAGE_TOKEN_ID;
++        t2.extend(8_000..8_000 + ext_len as u32);
++        let img_bytes = vec![0xcd; 16];
++        let blake3_digest = *blake3::hash(&img_bytes).as_bytes();
++        let sha256_digest = sha256_bytes(&img_bytes);
++        let meta_digest = image_meta_digest("image/png", Some("high"));
++        let vision_key = [0x42u8; 32];
++        let mut mock = CombinedMock {
++            mm_scope,
++            mm_history_end: history_end as u32,
++            mm_last_token_id: t2[prefix_len - 1],
++            vision_key,
++            staged: Vec::new(),
++            prefills: Vec::new(),
++            draft_seeds: Vec::new(),
++            emitted_counts: HashMap::from([(77, 9)]),
++        };
++
++        let spec_scope = SpecScope {
++            user_id: 200,
++            model_id: 1,
++            tokenizer_hash: [0u8; 32],
++        };
++        let mut spec = SuffixSpeculator::new(crate::speculation::SpecConfig::default());
++        let anchor: Vec<u32> = (10..18).collect();
++        let mut indexed = anchor.clone();
++        indexed.extend(100..132);
++        spec.commit_tokens(spec_scope, &indexed);
++        let speculator = Arc::new(Mutex::new(spec));
++
++        let mut worker = EngineWorker::new(WorkerConfig {
++            engine: EngineHandle {
++                ctx: (&mut mock as *mut CombinedMock).cast::<c_void>(),
++                step_batch: mock_step,
++            },
++            ext: FfiExtensions {
++                stage_prefill_tokens: Some(mock_stage),
++                seed_drafts: Some(mock_seed),
++                ..FfiExtensions::default()
++            },
++            attach_prefix_ex: None,
++            set_seq_images_scoped: None,
++            get_parked_state: Some(mock_get_parked),
++            purge_scope: None,
++            engine_health: None,
++            eos_token_id: 0,
++            spec_enabled: true,
++            prefix_cache_enabled: false,
++            mixed_batch_enabled: true,
++            max_batch_seqs: 8,
++            latency_budget: LatencyBudget {
++                step_budget_ms: 250.0,
++                min_chunk: HM_MIXED_PREFILL_CHUNK_MIN,
++                max_chunk: HM_MIXED_PREFILL_CHUNK_MAX,
++            },
++            solo_prefill_chunk: 512,
++            text_mode: false,
++            broken: Arc::new(AtomicBool::new(false)),
++            queue: JobQueue::new(),
++            fabric_gate: Arc::new(FabricGate::new()),
++            speculator: Some(speculator),
++            session_max_parked: 16,
++            session_ttl: Duration::from_secs(60),
++        });
++        worker.ema = EmaState {
++            decode_step_us: 10_000,
++            prefill_us_per_tok: 250,
++        };
++
++        let key = SessionKey::new(7, 1, [0x11; 32], [0x33; 16]);
++        worker.parked.insert(
++            key,
++            ParkedSeq {
++                scope_hash: mm_scope,
++                owner_key_id: None,
++                armor_enabled: true,
++                seq_id: 77,
++                last_pos: (history_end - 1) as u32,
++                total_len: prefix_len,
++                expanded_extra: extra,
++                history_end,
++                emitted_total: 9,
++                state_hash: session_state_hash(mm_scope, &t2[..prefix_len]),
++                images: vec![ParkedImageMeta {
++                    token_pos: 12,
++                    byte_len: img_bytes.len(),
++                    blake3_digest,
++                    sha256_digest,
++                    meta_digest,
++                    vision_key,
++                    image_index: 0,
++                    vision_policy: 1,
++                    n_llm_h: 16,
++                    n_llm_w: 16,
++                }],
++                lease: None,
++                last_used: Instant::now(),
++            },
++        );
++
++        let cold_job = Job {
++            request: Arc::new(BatchRequest {
++                user_id: 1,
++                scope_hash: 0x1111,
++                model: "test".to_owned(),
++                model_id: 1,
++                tokenizer_hash: [0u8; 32],
++                input_tokens: vec![3; COLD_PREFILL],
++                max_tokens: 16,
++                sampling: SamplingParams::default(),
++                armor_enabled: false,
++                prefix: None,
++                seed: None,
++                cancel: Arc::new(AtomicBool::new(false)),
++                prefill_chunk: 512,
++                images: Vec::new(),
++                session: None,
++                template: None,
++                prefix_boundaries: Vec::new(),
++                system_tools_page: None,
++            }),
++            sink: Arc::new(StringSink::default()),
++            lease: None,
++            prefix_tokens: 0,
++            total: COLD_PREFILL,
++            gate: None,
++            completion: None,
++        };
++        let mm_job = Job {
++            request: Arc::new(BatchRequest {
++                user_id: 7,
++                scope_hash: mm_scope,
++                model: "test".to_owned(),
++                model_id: 1,
++                tokenizer_hash: [0x11; 32],
++                input_tokens: t2.clone(),
++                max_tokens: 16,
++                sampling: SamplingParams::default(),
++                armor_enabled: true,
++                prefix: None,
++                seed: None,
++                cancel: Arc::new(AtomicBool::new(false)),
++                prefill_chunk: 512,
++                images: vec![ImageRecord {
++                    digest: blake3_digest,
++                    media_type: "image/png".to_owned(),
++                    data: img_bytes,
++                    detail: Some("high".to_owned()),
++                }],
++                session: Some(SessionRequest {
++                    key,
++                    park_on_finish: true,
++                }),
++                template: None,
++                prefix_boundaries: Vec::new(),
++                system_tools_page: None,
++            }),
++            sink: Arc::new(StringSink::default()),
++            lease: None,
++            prefix_tokens: 0,
++            total: t2.len(),
++            gate: None,
++            completion: None,
++        };
++        let mid_job = Job {
++            request: Arc::new(BatchRequest {
++                user_id: 2,
++                scope_hash: 0x2222,
++                model: "test".to_owned(),
++                model_id: 1,
++                tokenizer_hash: [0u8; 32],
++                input_tokens: vec![4; 2_000],
++                max_tokens: 16,
++                sampling: SamplingParams::default(),
++                armor_enabled: false,
++                prefix: None,
++                seed: None,
++                cancel: Arc::new(AtomicBool::new(false)),
++                prefill_chunk: 512,
++                images: Vec::new(),
++                session: None,
++                template: None,
++                prefix_boundaries: Vec::new(),
++                system_tools_page: None,
++            }),
++            sink: Arc::new(StringSink::default()),
++            lease: None,
++            prefix_tokens: 0,
++            total: 2_000,
++            gate: None,
++            completion: None,
++        };
++        assert!(worker.queue.push(cold_job).is_ok());
++        assert!(worker.queue.push(mid_job).is_ok());
++        assert!(worker.queue.push(mm_job).is_ok());
++
++        let mut active = Vec::new();
++        let mut pending_cancels = Vec::new();
++        worker.admit_pending(&mut active, &mut pending_cancels);
++        assert_eq!(active.len(), 3);
++        let cold_id = active[0].seq_id;
++        assert!(!active[0].resumed);
++        assert_eq!(active[0].total, COLD_PREFILL);
++        assert!(!active[1].resumed);
++        assert_eq!(active[1].total, 2_000);
++        let mm = &active[2];
++        assert!(mm.resumed);
++        assert_eq!(mm.seq_id, 77);
++        assert_eq!(mm.prefix_tokens, prefix_len);
++        assert_eq!(mm.expanded_extra, extra);
++        assert_eq!(mm.total, ext_len);
++        assert_eq!(mm.gen_start, 409_600);
++        assert!(worker.orphan_cancels.is_empty());
++        let expected_hash = session_state_hash(mm_scope, &t2);
++        let mm_hasher = mm.session_hasher.as_ref().expect("mm hasher");
++        assert_eq!(mm_hasher.len(), t2.len() as u64);
++        assert_eq!(mm_hasher.hash(), expected_hash);
++
++        for id in [200u32, 201u32] {
++            let mut dec = adaptive_seq(id, 1);
++            dec.prefill_done = true;
++            dec.max_tokens = 16;
++            dec.scope = spec_scope;
++            dec.tail = anchor.clone();
++            active.push(dec);
++        }
++
++        let mut cursor = 1;
++        worker.run_mixed_batch(&mut active, &mut pending_cancels, &mut cursor);
++        assert_eq!(active[0].prefill_offset, 50);
++        assert!(active[0].terminal.is_none());
++        assert_eq!(active[1].prefill_offset, 0);
++        assert_eq!(active[2].prefill_offset, 0);
++
++        worker.run_mixed_batch(&mut active, &mut pending_cancels, &mut cursor);
++        assert!(active[2].prefill_done);
++        assert_eq!(active[2].last_pos, 409_600);
++        assert!(!active[0].tool_reserved);
++        assert!(active[0].terminal.is_none());
++        assert_eq!(active[0].prefill_offset, 50);
++        assert_eq!(active[1].prefill_offset, 0);
++        assert_eq!(
++            active[2].session_hasher.as_ref().expect("mm hasher").len(),
++            (t2.len() + 1) as u64
++        );
++
++        worker.run_mixed_batch(&mut active, &mut pending_cancels, &mut cursor);
++        let step3_chunk = active[0].prefill_offset - 50;
++        assert!((16..=49).contains(&step3_chunk));
++        assert!(active[0].terminal.is_none());
++
++        drop(worker);
++        assert_eq!(mock.prefills.len(), 3);
++        assert_eq!(mock.prefills[0].seq_id, cold_id);
++        assert_eq!(mock.prefills[0].pos, 0);
++        assert_eq!(mock.prefills[0].token_count, 50);
++        assert_eq!(mock.prefills[0].flags, HM_STEP_FLAG_FIRST_PREFILL);
++        assert_eq!(mock.prefills[0].total_prompt_tokens, COLD_PREFILL as u32);
++        assert_eq!(
++            mock.prefills[1],
++            PrefillRecord {
++                seq_id: 77,
++                pos: history_end as u32,
++                token_count: 33,
++                flags: HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT,
++                total_prompt_tokens: 0,
++                staged: t2[prefix_len..].to_vec(),
++            }
++        );
++        assert_eq!(mock.prefills[2].seq_id, cold_id);
++        assert_eq!(mock.prefills[2].pos, 50);
++        assert_eq!(mock.prefills[2].token_count, step3_chunk as u16);
++        assert_eq!(mock.prefills[2].flags, 0);
++        assert_eq!(
++            mock.draft_seeds,
++            vec![
++                (200, 8, HM_DRAFT_SOURCE_SUFFIX),
++                (201, 8, HM_DRAFT_SOURCE_SUFFIX),
++            ]
++        );
++    }
++
+     #[test]
+     fn latency_budget_clamps_and_defaults_to_abi_safe_values() {
+         let default = LatencyBudget::default();
+diff --git a/control-plane/src/scheduler.rs b/control-plane/src/scheduler.rs
+index 54ff66283ddcac1249d088412649303b9994e5a0..8d46c53eb2c9a30ec0d3a91f8852b815a2c0620a 100644
+--- a/control-plane/src/scheduler.rs
++++ b/control-plane/src/scheduler.rs
+@@ -648,9 +648,153 @@ impl DrrPlanner {
+     }
+ }
+ 
++// Provisional fixed dispatch allowance from the fast scheduling model.
++pub(crate) const MIXED_FIXED_US: u64 = 2_000;
++const FLOOR: usize = 400;
++const WINDOW: Duration = Duration::from_secs(10);
++pub(crate) const MIXED_GAP: Duration = Duration::from_millis(250);
++
++#[derive(Default)]
++pub(crate) struct DecodeWindow {
++    step: u64,
++    times: VecDeque<Instant>,
++}
++
++impl DecodeWindow {
++    pub(crate) fn begin_step(&mut self, step: u64) {
++        if self.step.checked_add(1) != Some(step) {
++            self.times.clear();
++        }
++        if self.times.capacity() == 0 {
++            self.times.reserve_exact(FLOOR);
++        }
++        self.step = step;
++    }
++
++    pub(crate) fn record(&mut self, at: Instant, count: u64) -> bool {
++        let on_time = (self.times.len() < FLOOR || at.duration_since(self.times[0]) <= WINDOW)
++            && self
++                .times
++                .back()
++                .is_none_or(|&last| at.duration_since(last) <= MIXED_GAP);
++        let count = count.min(FLOOR as u64) as usize;
++        let expired = (self.times.len() + count).saturating_sub(FLOOR);
++        self.times.drain(..expired);
++        self.times.extend(std::iter::repeat_n(at, count));
++        on_time
++    }
++
++    fn slack(
++        &self,
++        now: Instant,
++        minimum: Duration,
++        reserve: Duration,
++        interrupt: bool,
++    ) -> Duration {
++        // Pace cold work at 25 ms until the ring fills. An interruption
++        // still owes every observed replacement and the next cold grant.
++        let missing = FLOOR - self.times.len();
++        let mut limit = if missing == 0 || (interrupt && !self.times.is_empty()) {
++            MIXED_GAP
++        } else {
++            WINDOW / FLOOR as u32
++        };
++        if let Some(&last) = self.times.back() {
++            limit = limit.saturating_sub(now.duration_since(last));
++        }
++        // Bound the first 400 commits as well as every subsequent expiry.
++        // Charge the full startup slice before the first observed timestamp.
++        let deadline = |elapsed: Duration, j: u32| {
++            let left = WINDOW.saturating_sub(elapsed);
++            // One 1,024-row return can occupy two full 512-row grants.
++            left.saturating_sub(minimum.saturating_mul(j))
++                .saturating_sub(reserve.saturating_mul(j.min(2)))
++        };
++        if missing > 0
++            && let Some(&first) = self.times.front()
++        {
++            let elapsed = now
++                .duration_since(first)
++                .saturating_add(WINDOW / FLOOR as u32);
++            limit = limit.min(deadline(elapsed, (missing - 1) as u32));
++        }
++        // Replace each occurrence by its expiry, including ties. The next
++        // step replaces one token, then j further minimum steps must fit.
++        for (i, &at) in self.times.iter().enumerate() {
++            limit = limit.min(deadline(now.duration_since(at), (missing + i) as u32));
++        }
++        limit
++    }
++}
++
++pub(crate) struct MixedBudget {
++    pub decode: Duration,
++    pub row: Duration,
++    pub step: Duration,
++    pub cap: usize,
++}
++
++impl MixedBudget {
++    pub(crate) fn grant<'a>(
++        &self,
++        histories: impl ExactSizeIterator<Item = &'a DecodeWindow>,
++        now: Instant,
++        age: Duration,
++        reserve: bool,
++        other: bool,
++    ) -> Option<usize> {
++        use crate::ffi::{
++            HM_MIXED_PREFILL_CHUNK_MAX, HM_MIXED_PREFILL_CHUNK_MIN, HM_STEP_PREFILL_RING_TOKENS,
++        };
++        let n = histories.len();
++        let cap = self
++            .cap
++            .min(HM_MIXED_PREFILL_CHUNK_MAX)
++            .min(HM_STEP_PREFILL_RING_TOKENS.saturating_sub(n));
++        if n == 0 || cap == 0 || self.row.is_zero() {
++            return None;
++        }
++        // The decode EMA can predate the current cohort. Allow an extra
++        // marginal row per decoder until measured upper bounds exist.
++        let fixed = self
++            .decode
++            .saturating_add(Duration::from_micros(MIXED_FIXED_US))
++            .saturating_add(self.row.saturating_mul(n as u32));
++        let cost = |rows: usize| fixed.saturating_add(self.row.saturating_mul(rows as u32));
++        let minimum = cost(HM_MIXED_PREFILL_CHUNK_MIN);
++        let tool = if reserve {
++            cost(HM_MIXED_PREFILL_CHUNK_MAX).min(self.step)
++        } else {
++            minimum
++        };
++        let extra = tool.saturating_sub(minimum);
++        if minimum
++            .saturating_mul(FLOOR as u32)
++            .saturating_add(extra.saturating_mul(2))
++            > WINDOW
++            || minimum.saturating_add(tool) > MIXED_GAP
++        {
++            return None;
++        }
++        let mut limit = self.step.min(MIXED_GAP.saturating_sub(age));
++        if other {
++            limit = limit.saturating_sub(minimum);
++        } else if reserve {
++            limit = limit.min(MIXED_GAP - tool);
++        }
++        for history in histories {
++            limit = limit.min(history.slack(now, minimum, extra, other));
++        }
++        let rows = (limit.saturating_sub(fixed).as_nanos() / self.row.as_nanos()).min(cap as u128)
++            as usize;
++        (rows >= cap.min(HM_MIXED_PREFILL_CHUNK_MIN)).then_some(rows)
++    }
++}
++
+ /// Shared admission reservation released when a request completes, fails, or
+ /// its parked session is evicted/revoked.
+ pub struct AdmissionLease {
++    pub(crate) admitted_at: Instant,
+     running: Arc<Mutex<u32>>,
+     budget: Arc<Mutex<MemoryBudget>>,
+     kv_bytes: Mutex<Option<u64>>,
+@@ -671,6 +815,7 @@ impl AdmissionLease {
+             running,
+             budget,
+             kv_bytes: Mutex::new(None),
++            admitted_at: Instant::now(),
+             running_held: AtomicBool::new(true),
+         }
+     }
+@@ -1208,6 +1353,109 @@ impl Scheduler {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn adaptive_deadlines_include_ties_and_future_replacements() {
++        let start = Instant::now();
++        let ms = Duration::from_millis;
++        let mut window = DecodeWindow::default();
++        window.record(start, 2);
++        window.record(start + ms(9_900), 398);
++        let now = start + ms(9_940);
++        assert_eq!(window.slack(now, ms(16), ms(24), false), ms(20));
++        assert_eq!(
++            window.slack(now + Duration::from_nanos(1), ms(16), ms(24), false),
++            ms(20) - Duration::from_nanos(1)
++        );
++        window.record(now, 1);
++        assert_eq!(window.slack(now, ms(16), ms(24), false), ms(60));
++        window.record(now, u64::MAX);
++        assert_eq!(window.slack(now, ms(16), ms(24), false), ms(250));
++        assert_eq!(
++            window.slack(now + ms(251), ms(16), ms(24), false),
++            Duration::ZERO
++        );
++    }
++
++    #[test]
++    fn adaptive_detects_late_replacement_even_after_a_burst() {
++        let at = Instant::now();
++        for late in [false, true] {
++            let mut history = DecodeWindow::default();
++            history.record(at, 1);
++            history.record(at + Duration::from_millis(9_990), 399);
++            assert_eq!(
++                history.record(
++                    at + Duration::from_secs(10) + Duration::from_nanos(u64::from(late)),
++                    2
++                ),
++                !late
++            );
++        }
++    }
++
++    #[test]
++    fn adaptive_grant_obeys_slowest_stream_and_cold_deadline() {
++        let ms = Duration::from_millis;
++        let start = Instant::now();
++        let now = start + ms(9_975);
++        let mut slow = DecodeWindow::default();
++        slow.record(start, 1);
++        slow.record(now, 399);
++        let mut fast = DecodeWindow::default();
++        fast.record(now, 400);
++        let budget = MixedBudget {
++            decode: ms(10),
++            row: Duration::from_micros(250),
++            step: ms(250),
++            cap: 512,
++        };
++        let grant = |age, other| budget.grant([&fast, &slow].into_iter(), now, age, false, other);
++        assert_eq!(grant(ms(0), false), Some(50));
++        assert_eq!(grant(ms(225), false), Some(50));
++        assert_eq!(grant(ms(236), false), None);
++        assert_eq!(grant(ms(225), true), None);
++        assert_eq!(
++            budget.grant([&fast; 8].into_iter(), now, ms(0), true, false),
++            Some(376)
++        );
++        assert_eq!(
++            budget.grant([&fast; 2].into_iter(), now, ms(0), false, false),
++            Some(512)
++        );
++        assert_eq!(budget.grant([].into_iter(), now, ms(0), false, false), None);
++    }
++
++    #[test]
++    fn adaptive_history_resets_after_a_pure_step_and_rejects_overflow() {
++        let now = Instant::now();
++        let ms = Duration::from_millis;
++        let mut history = DecodeWindow::default();
++        assert_eq!(history.times.capacity(), 0);
++        history.begin_step(1);
++        assert!(history.times.capacity() >= 400);
++        history.record(now, 400);
++        history.begin_step(2);
++        assert_eq!(history.slack(now, ms(16), Duration::ZERO, false), ms(250));
++        history.begin_step(4);
++        assert_eq!(history.slack(now, ms(16), Duration::ZERO, false), ms(25));
++        let budget = MixedBudget {
++            decode: ms(10),
++            row: Duration::from_micros(250),
++            step: ms(250),
++            cap: usize::MAX,
++        };
++        let grant =
++            |b: MixedBudget| b.grant([&history; 2].into_iter(), now, Duration::ZERO, true, false);
++        for row in [Duration::ZERO, Duration::MAX] {
++            assert_eq!(grant(MixedBudget { row, ..budget }), None);
++        }
++        for decode in [ms(44), Duration::MAX] {
++            assert_eq!(grant(MixedBudget { decode, ..budget }), None);
++        }
++        assert_eq!(grant(MixedBudget { cap: 0, ..budget }), None);
++        assert_eq!(grant(budget), Some(50));
++    }
++
+     #[test]
+     fn burst_guard_releases_even_when_fabric_state_was_poisoned() {
+         let gate = FabricGate::new();

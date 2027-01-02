@@ -1,0 +1,1694 @@
+diff --git a/kernels/runtime/src/dspine2.cpp b/kernels/runtime/src/dspine2.cpp
+index 91a0742..8f5a6d9 100644
+--- a/kernels/runtime/src/dspine2.cpp
++++ b/kernels/runtime/src/dspine2.cpp
+@@ -31,24 +31,24 @@ inline uint64_t dspine2_mix64(uint64_t x) {
+ 
+ hm_engine_status_t dspine2_allgather_topk(Engine &e, const uint32_t *dev_ids,
+                                           const float *dev_vals, uint32_t rows, uint32_t k,
+-                                          std::vector<uint32_t> &merged_ids,
+-                                          std::vector<float> &merged_vals, bool ordered = true,
+-                                          bool already_synced = false) {
++                                          uint32_t *merged_ids, float *merged_vals,
++                                          bool ordered = true, bool already_synced = false) {
+     const size_t n = size_t(rows) * k;
+     const size_t per_rank_bytes = n * (sizeof(uint32_t) + sizeof(float));
++    if (n > kDspine2MaxP1 || !e.dspine2_pkt_local_pin || !merged_ids || !merged_vals)
++        return HM_ENGINE_E_CAPACITY;
+     if (!already_synced) {
+-        if (e.dspine2_pkt_local.size() < per_rank_bytes) e.dspine2_pkt_local.resize(per_rank_bytes);
+         auto stream = static_cast<hipStream_t>(e.stream);
+-        if (hipMemcpyAsync(e.dspine2_pkt_local.data(), dev_ids, n * sizeof(uint32_t),
++        if (hipMemcpyAsync(e.dspine2_pkt_local_pin, dev_ids, n * sizeof(uint32_t),
+                            hipMemcpyDeviceToHost, stream) != hipSuccess ||
+-            hipMemcpyAsync(e.dspine2_pkt_local.data() + n * sizeof(uint32_t), dev_vals,
++            hipMemcpyAsync(e.dspine2_pkt_local_pin + n * sizeof(uint32_t), dev_vals,
+                            n * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+             !sync_producer(e, uint32_t(n)))
+             return HM_ENGINE_E_HIP;
+     }
+     if (e.dspine2_pkt_all.size() < per_rank_bytes * 3u)
+         e.dspine2_pkt_all.resize(per_rank_bytes * 3u);
+-    auto st = allgather_equal_bytes(e, e.dspine2_pkt_local.data(), per_rank_bytes,
++    auto st = allgather_equal_bytes(e, e.dspine2_pkt_local_pin, per_rank_bytes,
+                                     e.dspine2_pkt_all.data());
+     if (st != HM_ENGINE_OK) return st;
+ 
+@@ -60,10 +60,8 @@ hm_engine_status_t dspine2_allgather_topk(Engine &e, const uint32_t *dev_ids,
+         std::memcpy(e.dspine2_rank_vals.data() + size_t(r) * n, src + n * sizeof(uint32_t),
+                     n * sizeof(float));
+     }
+-    if (merged_ids.size() < n) merged_ids.resize(n);
+-    if (merged_vals.size() < n) merged_vals.resize(n);
+     dspine2_merge_topk(e.dspine2_rank_ids.data(), e.dspine2_rank_vals.data(), rows, k, k,
+-                       merged_ids.data(), merged_vals.data(), ordered);
++                       merged_ids, merged_vals, ordered);
+     return HM_ENGINE_OK;
+ }
+ 
+@@ -237,18 +235,20 @@ hm_engine_status_t dspine2_spine_hop(Engine &e, const Dspine2Batch &batch, uint3
+     st = dspine2_allgather_topk(e, e.tmp_u32,
+                                 reinterpret_cast<const float *>(e.tmp_u32 +
+                                                                 size_t(snd_rows) * kDspine2TopM),
+-                                snd_rows, kDspine2TopM, e.dspine2_merged_ids, e.dspine2_merged_vals);
++                                snd_rows, kDspine2TopM, e.dspine2_merged_ids_pin,
++                                e.dspine2_merged_vals_pin);
+     if (st != HM_ENGINE_OK) return st;
+ 
+     // Upload merged Top-16 (core indices 0..8191 + scores) and build soft embeddings locally.
+     const size_t top16_n = size_t(snd_rows) * kDspine2TopM;
+     for (size_t i = 0; i < top16_n; ++i) {
+-        if (e.dspine2_merged_ids[i] >= kDspine2CoreK || !std::isfinite(e.dspine2_merged_vals[i]))
++        if (e.dspine2_merged_ids_pin[i] >= kDspine2CoreK ||
++            !std::isfinite(e.dspine2_merged_vals_pin[i]))
+             return HM_ENGINE_E_HIP;
+     }
+-    if (hipMemcpyAsync(e.tmp_u32, e.dspine2_merged_ids.data(), top16_n * sizeof(uint32_t),
++    if (hipMemcpyAsync(e.tmp_u32, e.dspine2_merged_ids_pin, top16_n * sizeof(uint32_t),
+                        hipMemcpyHostToDevice, stream) != hipSuccess ||
+-        hipMemcpyAsync(e.tmp_u32 + top16_n, e.dspine2_merged_vals.data(), top16_n * sizeof(float),
++        hipMemcpyAsync(e.tmp_u32 + top16_n, e.dspine2_merged_vals_pin, top16_n * sizeof(float),
+                        hipMemcpyHostToDevice, stream) != hipSuccess)
+         return HM_ENGINE_E_HIP;
+ 
+@@ -437,6 +437,155 @@ void dspine2_update_greedy_active(uint32_t bs, const Dspine2Batch &batch, uint32
+     }
+ }
+ 
++double dspine2_stream_min_cum_prob(double base_min_cum_prob, uint32_t active_streams) {
++    if (!(base_min_cum_prob > 0.0) || !std::isfinite(base_min_cum_prob)) return 0.0;
++    const double clamped_base = std::min(base_min_cum_prob, 1.0);
++    if (active_streams <= 1u) return clamped_base;
++    // Calibrated intra-sequence MoE persistence (U_seq(8) = 25.00 on 384 experts, top-6)
++    // and shared/expert byte ratio matching SuffixStats::trim.
++    constexpr double kAlphaIntra = 0.5303;
++    constexpr double kSharedExpertsEq = 14505089344.0 / (double(kLayers) * 18800640.0);
++    constexpr double kStepP = (double(kTopK) * (1.0 - kAlphaIntra)) / double(kExperts);
++    auto u_batch = [](uint32_t s, double m) {
++        const double u_seq =
++            double(kExperts) - (double(kExperts) - double(kTopK)) * std::pow(1.0 - kStepP, m - 1.0);
++        return double(kExperts) * (1.0 - std::pow(1.0 - u_seq / double(kExperts), double(s)));
++    };
++    auto theta = [&](uint32_t s) {
++        const double u1 = u_batch(s, 4.0);
++        const double u2 = u_batch(s, 5.0);
++        return (u2 - u1) / (kSharedExpertsEq + u2);
++    };
++    // Saturate monotonically past peak marginal expert cost so larger batches never
++    // loosen stopping relative to smaller batches (compute/KV still grows with M).
++    const double t1 = theta(1u);
++    double best = t1;
++    const uint32_t lim = std::min<uint32_t>(active_streams, kDspine2Slots);
++    for (uint32_t s = 2u; s <= lim; ++s) best = std::max(best, theta(s));
++    return std::min(1.0, clamped_base * (best / t1));
++}
++
++hm_engine_status_t dspine2_hybrid_suffix_extend(Engine &e, const Dspine2Batch &batch, bool greedy,
++                                                const Dspine2HybridBudget *budget) {
++    if (!e.suffix_limit) return HM_ENGINE_OK;
++    if (!batch.size || batch.size > kDspine2Slots) return HM_ENGINE_E_INVALID;
++    const uint32_t bs = batch.size;
++    uint32_t cur_rows = 0;
++    for (uint32_t b = 0; b < bs; ++b) {
++        const auto &seq = *e.slot_seq[batch.slots[b].slot];
++        if (!seq.pending_draft_count || seq.pending_draft_count > batch.slots[b].count ||
++            batch.slots[b].count > kDspine2Block)
++            return HM_ENGINE_E_PROTOCOL;
++        cur_rows += 1u + seq.pending_draft_count;
++    }
++    const uint32_t local_room =
++        cur_rows < kDspine2HybridMaxRows ? kDspine2HybridMaxRows - cur_rows : 0u;
++    uint32_t shared_room = local_room;
++    if (budget) shared_room = std::min({shared_room, budget->hybrid_room, budget->global_room});
++    const uint32_t min_match = greedy ? std::max<uint32_t>(4u, e.suffix_min)
++                                      : std::max<uint32_t>(6u, e.suffix_min);
++
++    struct HybridAgree {
++        uint32_t status;
++        uint8_t ext_lens[kDspine2Slots];
++        uint64_t digest;
++    };
++    static_assert(sizeof(HybridAgree) <= HM_RDMA_INLINE_MAX_BYTES);
++    static_assert(kDspine2Block <= kDspine2HybridMaxDrafts);
++
++    uint32_t ext_toks[kDspine2Slots][kDspine2HybridMaxDrafts]{};
++    struct WipeGuard {
++        uint32_t (*toks)[kDspine2HybridMaxDrafts];
++        size_t bytes;
++        ~WipeGuard() { explicit_bzero(toks, bytes); }
++    } wipe{ext_toks, sizeof(ext_toks)};
++
++    HybridAgree local{};
++    std::memset(&local, 0, sizeof(local));
++    local.status = uint32_t(HM_ENGINE_OK);
++    local.digest = 14695981039346656037ULL;
++    auto fnv_u32 = [&](uint32_t v) {
++        local.digest ^= uint64_t(v);
++        local.digest *= 1099511628211ULL;
++    };
++    for (uint32_t b = 0; b < bs; ++b) {
++        const auto &seq = *e.slot_seq[batch.slots[b].slot];
++        const uint32_t k_ds = seq.pending_draft_count;
++        uint32_t max_rem = seq.processed < uint32_t(HM_CONTEXT_MAX) - 1u
++                               ? uint32_t(HM_CONTEXT_MAX) - seq.processed - 1u
++                               : 0u;
++        if (seq.sp.max_tokens) {
++            if (seq.emitted >= seq.sp.max_tokens) max_rem = 0u;
++            else max_rem = std::min(max_rem, seq.sp.max_tokens - seq.emitted - 1u);
++        }
++        const uint32_t seq_room = max_rem > k_ds ? max_rem - k_ds : 0u;
++        const uint32_t caller_room =
++            (budget && budget->has_slot_max_drafts)
++                ? (budget->slot_max_drafts[b] > k_ds ? budget->slot_max_drafts[b] - k_ds : 0u)
++                : seq_room;
++        const uint32_t max_ext = std::min({e.suffix_limit, seq_room, caller_room, shared_room,
++                                           kDspine2HybridMaxDrafts - k_ds});
++        uint32_t k_ext = 0;
++        if (max_ext) {
++            k_ext = ngram_draft_extended(seq.history, batch.slots[b].anchor, seq.pending_drafts,
++                                         k_ds, ext_toks[b], max_ext, min_match);
++            if (k_ext > max_ext) {
++                local.status = uint32_t(HM_ENGINE_E_PROTOCOL);
++                break;
++            }
++            shared_room -= k_ext;
++        }
++        local.ext_lens[b] = uint8_t(k_ext);
++        fnv_u32(b);
++        fnv_u32(k_ext);
++        for (uint32_t m = 0; m < k_ext; ++m) fnv_u32(ext_toks[b][m]);
++    }
++
++    if (e.fabric.connected) {
++        hm_rdma_inline_exchange_t ex{};
++        ex.length = uint32_t(sizeof(local));
++        std::memcpy(ex.local, &local, sizeof(local));
++        auto st = exchange_inline(e, ex, 0);
++        if (st != HM_ENGINE_OK) return st;
++        uint32_t codes[3] = {local.status, 0u, 0u};
++        bool mismatch = false;
++        for (int p = 0; p < 2; ++p) {
++            HybridAgree peer{};
++            std::memcpy(&peer, ex.peer[p], sizeof(peer));
++            codes[p + 1] = peer.status;
++            if (local.status == uint32_t(HM_ENGINE_OK) && peer.status == uint32_t(HM_ENGINE_OK) &&
++                (std::memcmp(peer.ext_lens, local.ext_lens, sizeof(local.ext_lens)) != 0 ||
++                 peer.digest != local.digest))
++                mismatch = true;
++        }
++        std::sort(codes, codes + 3);
++        for (uint32_t c : codes)
++            if (c != uint32_t(HM_ENGINE_OK)) return hm_engine_status_t(c);
++        if (mismatch) return HM_ENGINE_E_PROTOCOL;
++    } else if (local.status != uint32_t(HM_ENGINE_OK)) {
++        return hm_engine_status_t(local.status);
++    }
++
++    for (uint32_t b = 0; b < bs; ++b) {
++        const uint32_t k_ext = local.ext_lens[b];
++        if (!k_ext) continue;
++        auto &seq = *e.slot_seq[batch.slots[b].slot];
++        const uint32_t k_ds = seq.pending_draft_count;
++        if (!greedy) {
++            seq.pending_q_sparse.resize(k_ds + k_ext);
++            for (uint32_t m = 0; m < k_ext; ++m) {
++                auto &sq = seq.pending_q_sparse[k_ds + m];
++                sq.count = 1u;
++                sq.ids[0] = ext_toks[b][m];
++                sq.probs[0] = 1.0;
++            }
++        }
++        for (uint32_t m = 0; m < k_ext; ++m) seq.pending_drafts[k_ds + m] = ext_toks[b][m];
++        seq.pending_draft_count = k_ds + k_ext;
++    }
++    return HM_ENGINE_OK;
++}
++
+ hm_engine_status_t dspine2_agree_error_and_payload(Engine &e, hm_engine_status_t local_st,
+                                                    const void *local_payload, uint32_t payload_bytes,
+                                                    void *owner_payload, uint32_t owner_rank) {
+@@ -768,22 +917,39 @@ hm_engine_status_t dspine2_init_caches(Engine &e) {
+         }
+     }
+ 
+-    // Pre-reserve host scratch and compute Core-8192 digest before the preflight barrier
+-    // so any single-rank bad_alloc is exchanged cleanly as HM_ENGINE_E_CAPACITY without stranding.
++    // Allocate one page-aligned pinned coherent slab for all DSpine2 H2D/D2H transfers
++    // and pre-reserve CPU-only staging before the preflight barrier.
+     uint8_t core_digest[32]{};
++    if (local_st == HM_ENGINE_OK) {
++        if (!e.dspine2_host_stage) {
++            void *stage = nullptr;
++            if (hipHostMalloc(&stage, kDspine2HostStageBytes, hipHostMallocCoherent) != hipSuccess ||
++                !stage) {
++                local_st = HM_ENGINE_E_HIP;
++            } else {
++                e.dspine2_host_stage = static_cast<uint8_t *>(stage);
++                e.dspine2_host_stage_bytes = kDspine2HostStageBytes;
++                uint8_t *cur = e.dspine2_host_stage;
++                e.dspine2_pkt_local_pin = cur;
++                cur += kDspine2PktBytes;
++                e.dspine2_merged_ids_pin = reinterpret_cast<uint32_t *>(cur);
++                cur += kDspine2IdsBytes;
++                e.dspine2_merged_vals_pin = reinterpret_cast<float *>(cur);
++                cur += kDspine2ValsBytes;
++                e.dspine2_step_ids_pin = reinterpret_cast<uint32_t *>(cur);
++                cur += kDspine2TailIdsBytes;
++                e.dspine2_compact_ids_pin = reinterpret_cast<uint32_t *>(cur);
++                cur += kDspine2TailIdsBytes;
++                e.dspine2_step_scores_pin = reinterpret_cast<float *>(cur);
++                explicit_bzero(e.dspine2_host_stage, kDspine2HostStageBytes);
++            }
++        }
++    }
+     if (local_st == HM_ENGINE_OK) {
+         try {
+-            const size_t max_p1 = size_t(kDspine2Slots) * kDspine2Block * kDspine2Pass1TopK;
+-            const size_t max_pkt = max_p1 * (sizeof(uint32_t) + sizeof(float));
+-            e.dspine2_pkt_local.reserve(max_pkt);
+-            e.dspine2_pkt_all.reserve(max_pkt * 3u);
+-            e.dspine2_rank_ids.reserve(max_p1 * 3u);
+-            e.dspine2_rank_vals.reserve(max_p1 * 3u);
+-            e.dspine2_merged_ids.reserve(max_p1);
+-            e.dspine2_merged_vals.reserve(max_p1);
+-            e.dspine2_step_ids.reserve(size_t(kDspine2Slots) * (kDspine2Block - 1u) *
+-                                       kDspine2Pass1TopK);
+-            e.dspine2_step_scores.reserve(size_t(kDspine2Slots) * kDspine2Pass1TopK);
++            e.dspine2_pkt_all.reserve(kDspine2PktBytes * 3u);
++            e.dspine2_rank_ids.reserve(kDspine2MaxP1 * 3u);
++            e.dspine2_rank_vals.reserve(kDspine2MaxP1 * 3u);
+             blake3_digest(reinterpret_cast<const uint8_t *>(core_u32.data()),
+                           core_u32.size() * sizeof(uint32_t), core_digest);
+         } catch (const std::bad_alloc &) {
+@@ -1079,10 +1245,13 @@ hm_engine_status_t dspine2_save_predecessor(Engine &e, SeqState &s, uint32_t fir
+ }
+ 
+ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, bool greedy,
+-                                       uint64_t step) {
++                                       uint64_t step, uint32_t active_streams,
++                                       Dspine2DraftBudget *budget) {
+     if (!e.w.dspine2 || !batch.size || batch.size > kDspine2Slots) return HM_ENGINE_E_INVALID;
+     const auto &d = *e.w.dspine2;
+-    if (!d.tail_gu_e_cache || !d.tail_gu_h || !d.core_head_bal || !d.core_embed_rep)
++    if (!d.tail_gu_e_cache || !d.tail_gu_h || !d.core_head_bal || !d.core_embed_rep ||
++        !e.dspine2_pkt_local_pin || !e.dspine2_merged_ids_pin || !e.dspine2_merged_vals_pin ||
++        !e.dspine2_step_ids_pin || !e.dspine2_compact_ids_pin || !e.dspine2_step_scores_pin)
+         return HM_ENGINE_E_LOAD;
+     ops::set_ctx(e.stream, e.device_error);
+     hm_context ctx = dctx(e);
+@@ -1318,11 +1487,10 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
+                             e.dspine2_cand_ids, e.dspine2_cand_vals);
+ 
+     const size_t p1_n = size_t(rows) * k_cand;
+-    const size_t p1_bytes = p1_n * (sizeof(uint32_t) + sizeof(float));
+-    if (e.dspine2_pkt_local.size() < p1_bytes) e.dspine2_pkt_local.resize(p1_bytes);
+-    if (hipMemcpyAsync(e.dspine2_pkt_local.data(), e.dspine2_cand_ids, p1_n * sizeof(uint32_t),
++    if (p1_n > kDspine2MaxP1) return HM_ENGINE_E_CAPACITY;
++    if (hipMemcpyAsync(e.dspine2_pkt_local_pin, e.dspine2_cand_ids, p1_n * sizeof(uint32_t),
+                        hipMemcpyDeviceToHost, stream) != hipSuccess ||
+-        hipMemcpyAsync(e.dspine2_pkt_local.data() + p1_n * sizeof(uint32_t), e.dspine2_cand_vals,
++        hipMemcpyAsync(e.dspine2_pkt_local_pin + p1_n * sizeof(uint32_t), e.dspine2_cand_vals,
+                        p1_n * sizeof(float), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+         !sync_producer(e, uint32_t(p1_n)))
+         return HM_ENGINE_E_HIP;
+@@ -1349,8 +1517,11 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
+         }
+     }
+ 
++    // Pass-1 consumers (prefix length stopping, candidate packing, and slot-0 selection
++    // with Rank-0 agreement) do not require global sorted output; keep exact winner-set
++    // and (val desc, id asc) boundary tie-breaking inside dspine2_merge_topk(..., false).
+     st = dspine2_allgather_topk(e, e.dspine2_cand_ids, e.dspine2_cand_vals, rows, k_cand,
+-                                e.dspine2_merged_ids, e.dspine2_merged_vals, !greedy, true);
++                                e.dspine2_merged_ids_pin, e.dspine2_merged_vals_pin, false, true);
+     if (st != HM_ENGINE_OK) return st;
+ 
+     // Slot 0 selection directly from Pass-1 (tail_protect_slot0 = true).
+@@ -1358,12 +1529,16 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
+     // any random draw so target verification shape M(h) is 100% independent of sampled tokens.
+     // All 3 ranks adopt Rank 0's stopping decision via inline RDMA agreement so host libm
+     // ULP differences can never diverge collective control flow or compacted plans.
+-    const double min_cum_prob = double(e.dspine2_min_cum_prob);
++    // Scale min_cum_prob with total active decode streams using the concave MoE Dinkelbach ratio.
++    const uint32_t dinkelbach_streams =
++        active_streams ? active_streams : (budget && budget->active_streams ? budget->active_streams : bs);
++    const double min_cum_prob =
++        dspine2_stream_min_cum_prob(double(e.dspine2_min_cum_prob), dinkelbach_streams);
+     uint8_t target_k[kDspine2Slots]{};
+     for (uint32_t b = 0; b < bs; ++b) target_k[b] = uint8_t(batch.slots[b].count);
+     if (!greedy && min_cum_prob > 0.0) {
+         hm_engine_status_t p1_st = dspine2_pass1_prefix_lengths(
+-            e, batch, e.dspine2_merged_ids.data(), e.dspine2_merged_vals.data(), k_cand,
++            e, batch, e.dspine2_merged_ids_pin, e.dspine2_merged_vals_pin, k_cand,
+             min_cum_prob, target_k);
+         uint8_t agreed_k[kDspine2Slots]{};
+         st = dspine2_agree_error_and_payload(e, p1_st, target_k, kDspine2Slots, agreed_k);
+@@ -1405,8 +1580,8 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
+         const size_t s0_off = size_t(b) * kDspine2Block * k_cand;
+         uint32_t tok0 = 0;
+         double p0 = 1.0;
+-        st = dspine2_select_token(e, seq, e.dspine2_merged_ids.data() + s0_off,
+-                                  e.dspine2_merged_vals.data() + s0_off, k_cand, greedy, step, 0,
++        st = dspine2_select_token(e, seq, e.dspine2_merged_ids_pin + s0_off,
++                                  e.dspine2_merged_vals_pin + s0_off, k_cand, greedy, step, 0,
+                                   greedy ? nullptr : &seq.pending_q_sparse[0], &tok0,
+                                   (greedy && min_cum_prob > 0.0) ? &p0 : nullptr);
+         if (st != HM_ENGINE_OK) {
+@@ -1439,15 +1614,44 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
+         }
+     }
+ 
+-    if (eff_max_count <= 1u || !active_mask) return HM_ENGINE_OK;
++    auto finish_hybrid = [&]() -> hm_engine_status_t {
++        if (!budget) return dspine2_hybrid_suffix_extend(e, batch, greedy, nullptr);
++        uint32_t old_group_rows = 0, cur_rows = 0;
++        Dspine2HybridBudget hb{};
++        hb.has_slot_max_drafts = budget->has_slot_limits;
++        for (uint32_t b = 0; b < bs; ++b) {
++            const auto slot_idx = batch.slots[b].slot;
++            const auto &seq = *e.slot_seq[slot_idx];
++            if (seq.pending_draft_count > batch.slots[b].count ||
++                batch.slots[b].count > kDspine2Block ||
++                (budget->has_slot_limits && slot_idx >= kMaxSeqSlots))
++                return HM_ENGINE_E_PROTOCOL;
++            old_group_rows += 1u + batch.slots[b].count;
++            cur_rows += 1u + seq.pending_draft_count;
++            if (budget->has_slot_limits) hb.slot_max_drafts[b] = budget->slot_max_drafts[slot_idx];
++        }
++        const uint32_t freed = old_group_rows - cur_rows;
++        const uint32_t committed = budget->hybrid_used + cur_rows + budget->hybrid_reserved;
++        hb.global_room = budget->global_room + freed;
++        hb.hybrid_room =
++            committed < kDspine2HybridMaxRows ? kDspine2HybridMaxRows - committed : 0u;
++        const hm_engine_status_t hst = dspine2_hybrid_suffix_extend(e, batch, greedy, &hb);
++        if (hst != HM_ENGINE_OK) return hst;
++        uint32_t new_group_rows = 0;
++        for (uint32_t b = 0; b < bs; ++b)
++            new_group_rows += 1u + e.slot_seq[batch.slots[b].slot]->pending_draft_count;
++        if (new_group_rows > budget->global_room + old_group_rows) return HM_ENGINE_E_PROTOCOL;
++        budget->global_room = (budget->global_room + old_group_rows) - new_group_rows;
++        budget->hybrid_used += new_group_rows;
++        return HM_ENGINE_OK;
++    };
++
++    if (eff_max_count <= 1u || !active_mask) return finish_hybrid();
+ 
+     if (eff_max_count > kDspine2Block) return HM_ENGINE_E_PROTOCOL;
+     const size_t tail_id_count = size_t(eff_max_count - 1u) * bs * k_cand;
+-    if (e.dspine2_step_ids.size() < tail_id_count) e.dspine2_step_ids.resize(tail_id_count);
+-    if (e.dspine2_step_scores.size() < size_t(bs) * k_cand)
+-        e.dspine2_step_scores.resize(size_t(bs) * k_cand);
+-    // Compact rank-owned candidate entries into pre-reserved dspine2_rank_ids
+-    // (dead after Pass-1 merge) so every GPU wave scores a real owned row.
++    if (tail_id_count > kDspine2MaxTail || size_t(bs) * k_cand > kDspine2MaxScores)
++        return HM_ENGINE_E_CAPACITY;
+     static_assert(kDspine2Pass1TopK <= 1024u && kDspine2Slots <= 16u);
+     constexpr uint32_t kMaxF32ReduceElems = uint32_t(kRdmaMaxPayload / 4u);
+     const bool compact_cand =
+@@ -1458,23 +1662,21 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
+     std::array<uint32_t, kDspine2Block> step_compact_off{}, step_compact_cnt{};
+     std::array<bool, kDspine2Block> step_has_invalid{};
+     uint32_t compact_total = 0;
+-    if (compact_cand && e.dspine2_rank_ids.size() < tail_id_count)
+-        e.dspine2_rank_ids.resize(tail_id_count);
+-    // Bulk-upload active tail candidate-ID rows once instead of separate H2D transfers.
++    // Bulk-upload active tail candidate-ID rows once from pinned coherent staging.
+     for (uint32_t j = 1u; j < eff_max_count; ++j) {
+         step_compact_off[j - 1u] = compact_total;
+         for (uint32_t b = 0; b < bs; ++b) {
+             const size_t src_off = (size_t(b) * kDspine2Block + j) * k_cand;
+             const size_t dst_off = (size_t(j - 1u) * bs + b) * k_cand;
+-            const uint32_t *ids = e.dspine2_merged_ids.data() + src_off;
+-            std::memcpy(e.dspine2_step_ids.data() + dst_off, ids, k_cand * sizeof(uint32_t));
++            const uint32_t *ids = e.dspine2_merged_ids_pin + src_off;
++            std::memcpy(e.dspine2_step_ids_pin + dst_off, ids, k_cand * sizeof(uint32_t));
+             if (compact_cand && j < target_k[b]) {
+                 for (uint32_t c = 0; c < k_cand; ++c) {
+                     const uint32_t gid = ids[c];
+                     if (gid >= uint32_t(kVocab)) {
+                         step_has_invalid[j - 1u] = true;
+                     } else if (gid >= e.w.head_off && gid < e.w.head_off + e.w.head_rows) {
+-                        e.dspine2_rank_ids[compact_total++] =
++                        e.dspine2_compact_ids_pin[compact_total++] =
+                             (gid - e.w.head_off) | (c << 16) | (b << 26);
+                     }
+                 }
+@@ -1484,11 +1686,11 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
+     }
+     if (compact_cand) {
+         if (compact_total &&
+-            hipMemcpyAsync(e.dspine2_cand_ids, e.dspine2_rank_ids.data(),
++            hipMemcpyAsync(e.dspine2_cand_ids, e.dspine2_compact_ids_pin,
+                            size_t(compact_total) * sizeof(uint32_t), hipMemcpyHostToDevice,
+                            stream) != hipSuccess)
+             return HM_ENGINE_E_HIP;
+-    } else if (hipMemcpyAsync(e.dspine2_cand_ids, e.dspine2_step_ids.data(),
++    } else if (hipMemcpyAsync(e.dspine2_cand_ids, e.dspine2_step_ids_pin,
+                               tail_id_count * sizeof(uint32_t), hipMemcpyHostToDevice, stream) !=
+                hipSuccess) {
+         return HM_ENGINE_E_HIP;
+@@ -1533,7 +1735,7 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
+             float *tx = static_cast<float *>(score_red.slot.tx);
+             std::memset(tx, 0, size_t(bs) * k_cand * sizeof(float));
+             if (step_has_invalid[j - 1u]) {
+-                const uint32_t *sids = e.dspine2_step_ids.data() + step_id_off;
++                const uint32_t *sids = e.dspine2_step_ids_pin + step_id_off;
+                 for (uint32_t b = 0; b < bs; ++b) {
+                     if (j >= target_k[b]) continue;
+                     for (uint32_t c = 0; c < k_cand; ++c) {
+@@ -1552,7 +1754,7 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
+                                                score_red.dest(e.dspine2_cand_vals));
+         }
+         if (st != HM_ENGINE_OK) return st;
+-        st = score_red.finish(e, e.dspine2_cand_vals, e.dspine2_step_scores.data());
++        st = score_red.finish(e, e.dspine2_cand_vals, e.dspine2_step_scores_pin);
+         if (st != HM_ENGINE_OK) return st;
+ 
+         const uint32_t ran_mask = active_mask;
+@@ -1563,8 +1765,8 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
+             auto &seq = *e.slot_seq[batch.slots[b].slot];
+             uint32_t tok = 0;
+             double pj = 1.0;
+-            st = dspine2_select_token(e, seq, e.dspine2_step_ids.data() + step_id_off + size_t(b) * k_cand,
+-                                      e.dspine2_step_scores.data() + size_t(b) * k_cand, k_cand,
++            st = dspine2_select_token(e, seq, e.dspine2_step_ids_pin + step_id_off + size_t(b) * k_cand,
++                                      e.dspine2_step_scores_pin + size_t(b) * k_cand, k_cand,
+                                       greedy, step, j, greedy ? nullptr : &seq.pending_q_sparse[j],
+                                       &tok, (greedy && min_cum_prob > 0.0) ? &pj : nullptr);
+             if (st != HM_ENGINE_OK) {
+@@ -1607,7 +1809,7 @@ hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, boo
+         }
+         active_mask = agreed.active_mask;
+     }
+-    return HM_ENGINE_OK;
++    return finish_hybrid();
+ }
+ 
+ } // namespace hmrt
+diff --git a/kernels/runtime/src/engine.cpp b/kernels/runtime/src/engine.cpp
+index 02f7f04..f03727c 100644
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -300,11 +300,8 @@ void scrub_host_staging(Engine &e, bool dma_safe) {
+     scrub_host_vec(e.p_raw_buf, true);
+     scrub_host_vec(e.p_raw_batch_buf, true);
+     scrub_host_vec(e.gather_stage_buf, true);
+-    scrub_host_vec(e.dspine2_pkt_local, true);
+-    scrub_host_vec(e.dspine2_merged_ids, true);
+-    scrub_host_vec(e.dspine2_merged_vals, true);
+-    scrub_host_vec(e.dspine2_step_ids, true);
+-    scrub_host_vec(e.dspine2_step_scores, true);
++    if (e.dspine2_host_stage && e.dspine2_host_stage_bytes)
++        explicit_bzero(e.dspine2_host_stage, e.dspine2_host_stage_bytes);
+ }
+ 
+ // Teardown must not block forever on a held GPU producer event or transport
+@@ -546,6 +543,19 @@ bool workspace_free(Engine &e) {
+     e.device_error_mirror = nullptr;
+     if (e.attention_batches) { report_cleanup(hipHostFree(e.attention_batches)); e.attention_batches = nullptr; }
+     if (e.arg_host_buf) { report_cleanup(hipHostFree(e.arg_host_buf)); e.arg_host_buf = nullptr; }
++    if (e.dspine2_host_stage) {
++        if (e.dspine2_host_stage_bytes)
++            explicit_bzero(e.dspine2_host_stage, e.dspine2_host_stage_bytes);
++        report_cleanup(hipHostFree(e.dspine2_host_stage));
++        e.dspine2_host_stage = nullptr;
++        e.dspine2_host_stage_bytes = 0;
++        e.dspine2_pkt_local_pin = nullptr;
++        e.dspine2_merged_ids_pin = nullptr;
++        e.dspine2_merged_vals_pin = nullptr;
++        e.dspine2_step_ids_pin = nullptr;
++        e.dspine2_compact_ids_pin = nullptr;
++        e.dspine2_step_scores_pin = nullptr;
++    }
+     if (e.kv_pages) { report_cleanup(hipFree(e.kv_pages)); e.kv_pages = nullptr; }
+     if (e.vision_upload) {
+         report_cleanup(hipHostFree(e.vision_upload));
+diff --git a/kernels/runtime/src/forward.cpp b/kernels/runtime/src/forward.cpp
+index c946bda..5d4232c 100644
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -602,11 +602,13 @@ static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base
+                                 candidates ? e.cand_ids+(base+row)*kCandidateBlocks : nullptr);
+         return HM_ENGINE_OK;
+     }
++    if (!count) return HM_ENGINE_OK;
+     const unsigned cap = index_chunk_rows(n,compact,cr);
+     if (!cap) return HM_ENGINE_E_CAPACITY;
++    const unsigned step = index_chunk_step(count,cap);
+     auto ctx = ctx_of(e);
+-    for (unsigned off = 0; off < count; off += cap) {
+-        const unsigned m = std::min(cap,count-off), first = row+off;
++    for (unsigned off = 0; off < count; off += step) {
++        const unsigned m = std::min(step,count-off), first = row+off;
+         if (batch) ops::multi_tables(e,batch,first,m,stride,false);
+         else ops::table_fill_rows(e.seq_page_table_tmp,e.page_table_dev+slot*kPageTableStride,
+                                   m,stride,stride);
+@@ -2439,10 +2441,8 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
+     if (rows == 0) return HM_ENGINE_OK;
+     /* Device row metadata: stage into disjoint pinned arg_host_buf tail when
+      * rows <= kAttnBatchRows so decode/verify avoid 5 pageable stack H2Ds. */
+-    constexpr size_t kDecodeMetaOff = (sizeof(DecodeState) + 15u) & ~size_t(15u);
+     static_assert(sizeof(DecodeState) <= 128u);
+-    static_assert(kDecodeMetaOff + size_t(kAttnBatchRows) * 14u <=
+-                  size_t(kMaxRows) * 2u * sizeof(uint32_t));
++    static_assert(sizeof(DecodeState) <= kDecodeMetaOff);
+     std::array<uint32_t,kMaxRows> pos_stack, tok_stack, erow_stack;
+     std::array<uint8_t,kMaxRows> kind_stack, valid_stack;
+     const bool pinned_meta = e.arg_host_buf && rows <= kAttnBatchRows;
+diff --git a/kernels/runtime/src/prefix.cpp b/kernels/runtime/src/prefix.cpp
+index 4ad9d0f..c335555 100644
+--- a/kernels/runtime/src/prefix.cpp
++++ b/kernels/runtime/src/prefix.cpp
+@@ -598,9 +598,7 @@ hm_engine_status_t purge_prefixes(Engine &e, uint64_t scope, ScopeOp op, bool la
+         e.host_job_routes || e.attention_batches || e.arg_host_buf ||
+         e.prefetch.has_dma_buffers() ||
+         e.p_raw_buf.capacity() || e.p_raw_batch_buf.capacity() || e.gather_stage_buf.capacity() ||
+-        e.dspine2_pkt_local.capacity() || e.dspine2_merged_ids.capacity() ||
+-        e.dspine2_merged_vals.capacity() || e.dspine2_step_ids.capacity() ||
+-        e.dspine2_step_scores.capacity()) {
++        e.dspine2_host_stage) {
+         if (hipStreamSynchronize(stream) != hipSuccess) {
+             stream_synced = false;
+             if (hip_status == HM_ENGINE_OK) hip_status = HM_ENGINE_E_HIP;
+@@ -618,6 +616,8 @@ hm_engine_status_t purge_prefixes(Engine &e, uint64_t scope, ScopeOp op, bool la
+             explicit_bzero(e.attention_batches, size_t(2) * kLayers * sizeof(AttentionBatch));
+         if (e.arg_host_buf)
+             explicit_bzero(e.arg_host_buf, size_t(kMaxRows) * 2 * sizeof(uint32_t));
++        if (e.dspine2_host_stage && e.dspine2_host_stage_bytes)
++            explicit_bzero(e.dspine2_host_stage, e.dspine2_host_stage_bytes);
+     }
+ 
+     // Release revoked checkpoint pages ONLY after GPU wipe + stream fence succeed.
+diff --git a/kernels/runtime/src/runtime_internal.hpp b/kernels/runtime/src/runtime_internal.hpp
+index be73244..df371fe 100644
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -82,6 +82,20 @@ constexpr uint32_t kDspine2SparseTopK = 768;
+ constexpr uint32_t kDspine2Pass1TopK = 1024;
+ constexpr uint32_t kDspine2MaskToken = 128799;
+ constexpr uint32_t kDspine2Slots = 16;
++constexpr uint32_t kDspine2HybridMaxRows = 16;
++constexpr uint32_t kDspine2HybridMaxDrafts = kDspine2HybridMaxRows - 1;
++constexpr size_t kDspine2MaxP1 = size_t(kDspine2Slots) * kDspine2Block * kDspine2Pass1TopK;
++constexpr size_t kDspine2MaxTail = size_t(kDspine2Slots) * (kDspine2Block - 1u) * kDspine2Pass1TopK;
++constexpr size_t kDspine2MaxScores = size_t(kDspine2Slots) * kDspine2Pass1TopK;
++constexpr size_t kDspine2PktBytes = kDspine2MaxP1 * (sizeof(uint32_t) + sizeof(float));
++constexpr size_t kDspine2IdsBytes = kDspine2MaxP1 * sizeof(uint32_t);
++constexpr size_t kDspine2ValsBytes = kDspine2MaxP1 * sizeof(float);
++constexpr size_t kDspine2TailIdsBytes = kDspine2MaxTail * sizeof(uint32_t);
++constexpr size_t kDspine2ScoresBytes = kDspine2MaxScores * sizeof(float);
++constexpr size_t kDspine2HostStageBytes =
++    kDspine2PktBytes + kDspine2IdsBytes + kDspine2ValsBytes +
++    2u * kDspine2TailIdsBytes + kDspine2ScoresBytes;
++static_assert(kDspine2HostStageBytes % 4096u == 0u);
+ constexpr uint32_t kDspine2ContextWidth = kWindow + kDspine2SparseTopK + kDspine2Block;
+ constexpr float kDspine2BridgeEps = 1e-6f;
+ constexpr uint32_t kMaxDraftBlock = 8;
+@@ -93,6 +107,18 @@ constexpr int kMaxRows = HM_STEP_PREFILL_RING_TOKENS;
+ constexpr int kMaxSeqSlots = HM_STEP_MAX_SLOTS;
+ constexpr uint32_t kAttnBatchRows = kMaxRows / 2; // largest collective is 4096 x 5120 FP32
+ constexpr uint32_t kSpecBatchRows = 576;
++/* arg_host_buf holds kMaxRows * 2 uint32_t (65,536 B):
++ *   [0, 128)         DecodeState H2D staging
++ *   [0, 4,608)       greedy head readback for <= kSpecBatchRows (8 B/row)
++ *   [8,192, 65,536)  pinned row metadata for <= kAttnBatchRows (14 B/row)
++ *   [32,768, 65,536) post-sync sharded verify h_in/h_out (disjoint for <= 1,755 rows) */
++constexpr size_t kDecodeMetaOff = 8192u;
++static_assert(kDecodeMetaOff >= size_t(kSpecBatchRows) * 8u);
++static_assert(kDecodeMetaOff % alignof(uint32_t) == 0u);
++static_assert(kDecodeMetaOff + size_t(kSpecBatchRows) * 14u <=
++              size_t(kMaxRows) * sizeof(uint32_t));
++static_assert(kDecodeMetaOff + size_t(kAttnBatchRows) * 14u <=
++              size_t(kMaxRows) * 2u * sizeof(uint32_t));
+ constexpr uint32_t kSpecMaxDrafts = 512;
+ constexpr uint32_t kSpecMaxRows = kSpecMaxDrafts + 1;
+ /* Adaptive multi-sequence drafting throttles on accepted drafts, not emitted
+@@ -253,6 +279,11 @@ inline uint32_t index_chunk_rows(uint32_t n, bool compact, unsigned cr = 1) {
+     return uint32_t(std::min<size_t>({kAttnBatchRows,kSeqPageTableTmpBytes/(4*index_stride(n,cr)),
+                                       kIndexLogitsBytes/(width*4),kIndexScratchBytes/scratch}));
+ }
++inline unsigned index_chunk_step(unsigned count, unsigned cap) {
++    if (!count || !cap) return 0;
++    const unsigned n_chunks = 1u + (count - 1u) / cap;
++    return 1u + (count - 1u) / n_chunks;
++}
+ constexpr size_t kSpecSnapWinBytes = size_t(kLayers) * kWindow * kWindowBytes;
+ constexpr size_t kJournalBytes = size_t(kLayers) * kSpecBatchRows * kWindowBytes;
+ constexpr size_t kSpecSnapCompBytes = size_t(3) * 4 * kKVDim * 4;
+@@ -1379,9 +1410,18 @@ struct Engine {
+     std::vector<float> gather_stage_buf;
+     std::vector<double> p_probs_buf, residual_buf;
+     /* Pre-allocated host scratch for zero-alloc DSpine2 Top-K & tail exchanges. */
+-    std::vector<uint8_t> dspine2_pkt_local, dspine2_pkt_all;
+-    std::vector<uint32_t> dspine2_rank_ids, dspine2_merged_ids, dspine2_step_ids;
+-    std::vector<float> dspine2_rank_vals, dspine2_merged_vals, dspine2_step_scores;
++    std::vector<uint8_t> dspine2_pkt_all;
++    std::vector<uint32_t> dspine2_rank_ids;
++    std::vector<float> dspine2_rank_vals;
++    /* Single page-aligned pinned coherent slab backing all DSpine2 H2D/D2H transfers. */
++    uint8_t *dspine2_host_stage = nullptr;
++    size_t dspine2_host_stage_bytes = 0;
++    uint8_t *dspine2_pkt_local_pin = nullptr;
++    uint32_t *dspine2_merged_ids_pin = nullptr;
++    float *dspine2_merged_vals_pin = nullptr;
++    uint32_t *dspine2_step_ids_pin = nullptr;
++    uint32_t *dspine2_compact_ids_pin = nullptr;
++    float *dspine2_step_scores_pin = nullptr;
+     uint16_t *h_bf16_b = nullptr;
+     uint16_t *kv_full = nullptr;
+     uint16_t *qr_full = nullptr;
+@@ -1991,12 +2031,30 @@ hm_engine_status_t readback_args(Engine &e, uint32_t rows);
+ bool apply_external_seed(Engine &e, SeqState &seq, unsigned limit);
+ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests,
+                                unsigned active, DraftBatch &batch, uint64_t defer_step = 0);
++struct Dspine2HybridBudget {
++    uint32_t global_room = kSpecBatchRows;
++    uint32_t hybrid_room = kDspine2HybridMaxRows;
++    uint32_t slot_max_drafts[kDspine2Slots]{};
++    bool has_slot_max_drafts = false;
++};
++struct Dspine2DraftBudget {
++    uint32_t global_room = kSpecBatchRows;
++    uint32_t hybrid_used = 0;
++    uint32_t hybrid_reserved = 0;
++    uint32_t active_streams = 0;
++    uint32_t slot_max_drafts[kMaxSeqSlots]{};
++    bool has_slot_limits = false;
++};
+ using DraftRunner = hm_engine_status_t(Engine &, const DraftBatch &, uint64_t);
+ DraftRunner run_drafts;
++hm_engine_status_t run_drafts_budgeted(Engine &e, const DraftBatch &batch, uint64_t step,
++                                       Dspine2DraftBudget &budget);
+ DsparkBatch dspark_backbone(const Engine &e, const DsparkBatch &head, unsigned *indices);
+ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run = run_drafts);
+ hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool greedy, uint64_t step);
+-hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, bool greedy, uint64_t step);
++hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, bool greedy,
++                                       uint64_t step, uint32_t active_streams = 0,
++                                       Dspine2DraftBudget *budget = nullptr);
+ hm_engine_status_t dspine2_select_token(Engine &e, SeqState &seq, const uint32_t *cand_ids,
+                                         const float *cand_scores, uint32_t k_cand, bool greedy,
+                                         uint64_t step_id, uint32_t depth,
+@@ -2009,6 +2067,9 @@ hm_engine_status_t dspine2_pass1_prefix_lengths(Engine &e, const Dspine2Batch &b
+ void dspine2_update_greedy_active(uint32_t bs, const Dspine2Batch &batch, uint32_t j,
+                                   const double *step_probs, double min_cum_prob, double *cum_prob,
+                                   uint32_t &active_mask);
++double dspine2_stream_min_cum_prob(double base_min_cum_prob, uint32_t active_streams);
++hm_engine_status_t dspine2_hybrid_suffix_extend(Engine &e, const Dspine2Batch &batch, bool greedy,
++                                                const Dspine2HybridBudget *budget = nullptr);
+ hm_engine_status_t dspine2_agree_error_and_payload(Engine &e, hm_engine_status_t local_st,
+                                                    const void *local_payload,
+                                                    uint32_t payload_bytes, void *owner_payload,
+@@ -2019,6 +2080,8 @@ void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32
+ hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
+                                  unsigned active, uint64_t step);
+ uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, uint32_t minimum);
++uint32_t ngram_draft_extended(const TokenHistory &h, uint32_t anchor, const uint32_t *drafts,
++                              uint32_t k_ds, uint32_t *out_ext, uint32_t max_ext, uint32_t minimum);
+ hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb_t cb, void *ctx);
+ hm_engine_status_t run_worker(Engine &e);
+ void seq_reset(Engine &e, SeqState &s);
+@@ -2491,7 +2554,7 @@ hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uin
+ 
+ inline bool use_cyclic_spec_verify(const Engine &e, uint32_t g) {
+     const unsigned me = e.cfg.rank;
+-    return g >= 1u && g <= 12u && e.fabric.connected && e.fabric.rdma &&
++    return g >= 1u && g <= 18u && e.fabric.connected && e.fabric.rdma &&
+            me < HM_RDMA_WORLD_SIZE &&
+            unsigned(e.fabric.peer_link[(me + 1) % 3]) < HM_RDMA_LINKS &&
+            unsigned(e.fabric.peer_link[(me + 2) % 3]) < HM_RDMA_LINKS &&
+@@ -2508,10 +2571,15 @@ hm_engine_status_t cyclic_verify_exchange(Engine &e, uint32_t r0, uint32_t g, ui
+         uint32_t flags; // bit 0: accepted, bit 1: error
+     };
+     static_assert(sizeof(RowDecision) == 8);
++    RowDecision local_dec[6]{};
++    static_assert(sizeof(local_dec) <= HM_RDMA_INLINE_MAX_BYTES);
++    static_assert(HM_RDMA_WORLD_SIZE * (sizeof(local_dec) / sizeof(RowDecision)) >= 18u);
++    static_assert(kDspine2HybridMaxRows <= 18u);
++    static_assert(18u <= kMaxBatchLogitsRows);
++    if (!g || g > 18u) return HM_ENGINE_E_PROTOCOL;
+     const unsigned me = e.cfg.rank;
+     const uint32_t max_owned = (g + 2u) / 3u;
+     const uint32_t first_j = (me + 3u - (r0 % 3u)) % 3u;
+-    RowDecision local_dec[4]{};
+     for (uint32_t j = first_j; j < g; j += 3u) {
+         uint32_t tok = 0;
+         bool acc = false;
+diff --git a/kernels/runtime/src/spec.cpp b/kernels/runtime/src/spec.cpp
+index 3ebeeff..70b9030 100644
+--- a/kernels/runtime/src/spec.cpp
++++ b/kernels/runtime/src/spec.cpp
+@@ -997,6 +997,84 @@ uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, ui
+     return count;
+ }
+ 
++uint32_t ngram_draft_extended(const TokenHistory &h, uint32_t anchor, const uint32_t *drafts,
++                              uint32_t k_ds, uint32_t *out_ext, uint32_t max_ext, uint32_t minimum) {
++    if (!max_ext || !k_ds || k_ds > kDspine2Block || !drafts || !out_ext ||
++        h.previous.empty() || h.latest.empty() || h.end <= h.begin || h.end - h.begin < 5u)
++        return 0;
++    const uint32_t min_probe = std::max<uint32_t>(4u, minimum);
++    const bool has_anchor = (h.at(h.end - 1u) == anchor);
++    uint32_t ext[1u + kDspine2Block];
++    uint32_t ext_len = 0;
++    if (!has_anchor) {
++        if (anchor >= uint32_t(kVocab)) return 0;
++        ext[ext_len++] = anchor;
++    }
++    for (uint32_t i = 0; i < k_ds; ++i) {
++        if (drafts[i] >= uint32_t(kVocab)) return 0;
++        ext[ext_len++] = drafts[i];
++    }
++    auto v_at = [&](uint32_t pos) -> uint32_t {
++        return pos < h.end ? h.at(pos) : ext[pos - h.end];
++    };
++    const uint32_t v_end = h.end + ext_len;
++    const uint32_t first = std::max(h.begin, h.end > h.capacity ? h.end - h.capacity : 0u);
++    if (v_end - first < min_probe) return 0;
++
++    uint32_t best_eff = 0, best_cont = 0, best_avail = 0;
++    constexpr uint64_t p_mul = 131071ULL;
++    // Probe from the end of the DSpine2 block backward. Mid-block hits extend
++    // only when history agrees verbatim with the remaining drafted tokens so
++    // d[0..k_ds-1] and their pending_q_sparse entries remain untouched.
++    for (int j = int(k_ds) - 1; j >= 0; --j) {
++        const uint32_t d_pos = h.end + (has_anchor ? uint32_t(j + 1) : uint32_t(j + 2));
++        if (d_pos - first < 4u) continue;
++        const uint32_t overlap = v_end - d_pos;
++        uint64_t key = 0;
++        for (uint32_t t = 0; t < 4u; ++t) key = key * p_mul + v_at(d_pos - 4u + t);
++        uint32_t p = h.latest[mix64(key) % h.capacity];
++        for (int probe = 0; probe < 64; ++probe) {
++            if (p < first + 4u) break;
++            if (p < h.end && h.end - p >= 6u && h.end - p > overlap) {
++                bool agreed = true;
++                for (uint32_t m = 0; m < overlap; ++m) {
++                    if (h.at(p + m) != ext[d_pos - h.end + m]) {
++                        agreed = false;
++                        break;
++                    }
++                }
++                if (agreed) {
++                    uint32_t n = 0;
++                    while (n < 12u && p - first > n && d_pos - first > n &&
++                           h.at(p - 1u - n) == v_at(d_pos - 1u - n))
++                        ++n;
++                    const uint32_t eff_n = n + overlap;
++                    const uint32_t cont = p + overlap;
++                    const uint32_t avail = h.end - cont;
++                    if (n >= 4u && eff_n >= min_probe &&
++                        (eff_n > best_eff || (eff_n == best_eff && avail > best_avail))) {
++                        best_eff = eff_n;
++                        best_cont = cont;
++                        best_avail = avail;
++                        if (best_eff >= 12u && best_avail >= max_ext) break;
++                    }
++                }
++            }
++            p = h.previous[(p - 1u) % h.capacity];
++        }
++        if (best_eff >= 12u && best_avail >= max_ext) break;
++    }
++    if (!best_eff) return 0;
++    const uint32_t cap = best_eff >= 10u ? kSpecMaxDrafts : best_eff >= 6u ? 48u : 24u;
++    const uint32_t count = std::min({max_ext, cap, best_avail});
++    for (uint32_t m = 0; m < count; ++m) {
++        const uint32_t tok = h.at(best_cont + m);
++        if (tok >= uint32_t(kVocab)) return m;
++        out_ext[m] = tok;
++    }
++    return count;
++}
++
+ bool apply_external_seed(Engine &e, SeqState &s, unsigned limit) {
+     if (!limit) return false;
+     auto it = e.seeds.find(s.seq_id);
+@@ -1129,6 +1207,15 @@ hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> reques
+     DraftBatch batch;
+     auto st = plan_drafts(e, requests, active, batch, e.suffix_limit ? step : 0);
+     if (st != HM_ENGINE_OK || !batch.size) return st;
++    if (e.w.dspine2) {
++        Dspine2DraftBudget local_budget{};
++        local_budget.active_streams = active ? active : batch.size;
++        uint32_t total_rows = 0;
++        for (unsigned i = 0; i < batch.size; ++i) total_rows += 1u + batch.slots[i].count;
++        local_budget.global_room = total_rows < kSpecBatchRows ? kSpecBatchRows - total_rows : 0u;
++        local_budget.hybrid_reserved = total_rows;
++        return run_drafts_budgeted(e, batch, step, local_budget);
++    }
+     return run_drafts(e, batch, step);
+ }
+ 
+@@ -1139,9 +1226,11 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
+     struct Work { SeqState *seq; unsigned base; } pending[kSpecSlots];
+     uint32_t slot_new_count[HM_STEP_MAX_SLOTS] = {};
+     unsigned n = 0, base = 0;
++    uint32_t active_decodes = 0;
+     for (unsigned i = 0; i < plan.slots.size(); ++i) {
+         auto &slot = plan.slots[i];
+         slot_new_count[i] = slot.token_count;
++        if (!slot.kind) ++active_decodes;
+         unsigned first = base;
+         if (slot.token_count > plan.rows.size() - base) return HM_ENGINE_E_PROTOCOL;
+         base += slot.token_count;
+@@ -1152,6 +1241,7 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
+         auto *s = seq_lookup(e, slot.seq_id, false);
+         if (!plan.spec_verify || plan.spec_replay ||
+             !(slot.sp.flags & 1u) || !s || unsigned(s->slot) >= e.slot_seq.size() ||
++            unsigned(s->slot) >= kMaxSeqSlots ||
+             e.slot_seq[s->slot] != s || s->seq_id != slot.seq_id || s->processed != slot.pos ||
+             s->finished || s->suffix_hit || s->pending_draft_count || !s->pending_q_probs.empty() ||
+             s->pending_q_sharded || !s->pending_q_sparse.empty() || !s->offer.step ||
+@@ -1165,6 +1255,7 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
+     }
+     if (base != plan.rows.size()) return HM_ENGINE_E_PROTOCOL;
+     if (!n) return HM_ENGINE_OK;
++    if (base > kSpecBatchRows) return HM_ENGINE_E_PROTOCOL;
+ 
+     // Delayed sequences keep their original proposal RNG step. Gather each
+     // step once even when the new plan interleaves owners from several steps.
+@@ -1175,7 +1266,37 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
+     DraftRequest requests[kSpecSlots];
+     DraftQuota quotas[kSpecSlots];
+     auto meta = [&](Work w) -> SlotMeta & { return plan.slots[plan.rows[w.base].slot_index]; };
+-    bool any_shortened = false;
++    auto slot_max_allowed = [&](const SlotMeta &slot, const SeqState &s,
++                                uint32_t granted) -> uint32_t {
++        const uint32_t ctx_rem = slot.pos < uint32_t(HM_CONTEXT_MAX)
++                                     ? uint32_t(HM_CONTEXT_MAX) - slot.pos
++                                     : 0u;
++        const uint32_t out_rem = slot.sp.max_tokens == 0
++                                     ? kSpecMaxRows
++                                     : (s.emitted < slot.sp.max_tokens
++                                            ? slot.sp.max_tokens - s.emitted
++                                            : 0u);
++        const uint32_t slot_max_tokens =
++            std::min({kSpecMaxRows, ctx_rem, out_rem,
++                      std::max<uint32_t>(granted + 1u, kDspine2HybridMaxRows)});
++        return e.w.dspine2 ? (slot_max_tokens > 1u ? slot_max_tokens - 1u : 0u) : granted;
++    };
++    // Share global kSpecBatchRows and kDspine2HybridMaxRows headroom across all offer steps
++    // and greedy/sampled subgroups. Capture per-slot limits from live slot.sp before
++    // overwriting w.seq->sp with w.seq->offer.sp.
++    Dspine2DraftBudget budget{};
++    budget.global_room = kSpecBatchRows - base;
++    budget.hybrid_used = 0u;
++    budget.hybrid_reserved = 0u;
++    budget.active_streams = active_decodes;
++    budget.has_slot_limits = true;
++    for (unsigned k = 0; k < n; ++k) {
++        const auto &slot = meta(pending[k]);
++        budget.hybrid_reserved += slot.token_count;
++        budget.slot_max_drafts[pending[k].seq->slot] =
++            slot_max_allowed(slot, *pending[k].seq, slot.token_count - 1u);
++    }
++    bool any_resized = false, any_grown = false;
+     for (unsigned begin = 0; begin < n;) {
+         auto step = pending[begin].seq->offer.step;
+         unsigned size = 0;
+@@ -1188,7 +1309,8 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
+         }
+         DraftBatch batch;
+         pack_drafts({requests, size}, quotas, batch, bool(e.w.dspine2));
+-        auto st = run(e, batch, step);
++        auto st = (&run == &run_drafts) ? run_drafts_budgeted(e, batch, step, budget)
++                                        : run(e, batch, step);
+         for (auto w : std::span(pending + begin, size)) w.seq->sp = meta(w).sp;
+         if (st != HM_ENGINE_OK) return st;
+         for (unsigned i = 0; i < size; ++i) {
+@@ -1196,9 +1318,10 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
+             const uint32_t slot_idx = plan.rows[w.base].slot_index;
+             auto &slot = plan.slots[slot_idx];
+             auto &s = *w.seq;
++            const uint32_t max_allowed = slot_max_allowed(slot, s, quotas[i].granted);
+             const bool count_ok = e.w.dspine2
+                                       ? (s.pending_draft_count >= 1u &&
+-                                         s.pending_draft_count <= quotas[i].granted)
++                                         s.pending_draft_count <= max_allowed)
+                                       : (s.pending_draft_count == quotas[i].granted);
+             const uint32_t actual_tokens = s.pending_draft_count + 1u;
+             if (!count_ok ||
+@@ -1207,48 +1330,109 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
+                                  s.sharded_q_count(), uint32_t(s.pending_q_sparse.size())) ==
+                     SpecVerifyMode::Missing)
+                 return HM_ENGINE_E_PROTOCOL;
+-            for (unsigned j = 1; j < actual_tokens; ++j) {
+-                auto token = s.pending_drafts[j - 1];
+-                if (token >= kVocab) return HM_ENGINE_E_PROTOCOL;
+-                plan.spec_drafts[w.base + j - 1] = plan.rows[w.base + j].token_id = token;
+-            }
++            for (unsigned j = 1; j < actual_tokens; ++j)
++                if (s.pending_drafts[j - 1] >= kVocab) return HM_ENGINE_E_PROTOCOL;
++            const uint32_t in_place_tokens = std::min<uint32_t>(actual_tokens, slot.token_count);
++            for (unsigned j = 1; j < in_place_tokens; ++j)
++                plan.spec_drafts[w.base + j - 1] = plan.rows[w.base + j].token_id =
++                    s.pending_drafts[j - 1];
+             slot_new_count[slot_idx] = actual_tokens;
+-            if (actual_tokens < slot.token_count) any_shortened = true;
++            if (actual_tokens != slot.token_count) {
++                any_resized = true;
++                if (actual_tokens > slot.token_count) any_grown = true;
++            }
+             slot.deferred = false;
+             s.offer = {};
+         }
+         begin += size;
+     }
+-    if (any_shortened) {
+-        if (plan.rows.size() > kSpecCompMaxRows) return HM_ENGINE_E_PROTOCOL;
+-        uint32_t new_drafts[kSpecCompMaxRows] = {};
+-        uint32_t old_base = 0, new_base = 0;
++    if (any_resized) {
++        static_assert(kSpecMaxRows <= kSpecBatchRows);
++        uint32_t new_total = 0;
+         for (unsigned i = 0; i < plan.slots.size(); ++i) {
+-            auto &slot = plan.slots[i];
+-            const uint32_t old_count = slot.token_count;
+-            const uint32_t new_count = slot_new_count[i];
+-            for (uint32_t j = 0; j < new_count; ++j) {
+-                plan.rows[new_base + j] = plan.rows[old_base + j];
+-                if (!slot.kind && j > 0u)
+-                    new_drafts[new_base + j - 1u] = plan.spec_drafts[old_base + j - 1u];
++            if (slot_new_count[i] > kSpecBatchRows - new_total) return HM_ENGINE_E_PROTOCOL;
++            new_total += slot_new_count[i];
++        }
++        if (plan.rows.size() > kSpecBatchRows ||
++            (plan.slots.size() == 1u && new_total > kSpecMaxRows))
++            return HM_ENGINE_E_PROTOCOL;
++        uint32_t new_drafts[kSpecCompMaxRows] = {};
++        if (!any_grown) {
++            uint32_t old_base = 0, new_base = 0;
++            for (unsigned i = 0; i < plan.slots.size(); ++i) {
++                auto &slot = plan.slots[i];
++                const uint32_t old_count = slot.token_count;
++                const uint32_t new_count = slot_new_count[i];
++                for (uint32_t j = 0; j < new_count; ++j) {
++                    plan.rows[new_base + j] = plan.rows[old_base + j];
++                    if (!slot.kind && j > 0u)
++                        new_drafts[new_base + j - 1u] = plan.spec_drafts[old_base + j - 1u];
++                }
++                slot.token_count = new_count;
++                old_base += old_count;
++                new_base += new_count;
++            }
++            plan.rows.resize(new_base);
++        } else {
++            std::array<RowPlan, kSpecBatchRows> new_rows{};
++            struct WipeGuard {
++                RowPlan *rows;
++                size_t rows_bytes;
++                uint32_t *drafts;
++                size_t drafts_bytes;
++                ~WipeGuard() {
++                    explicit_bzero(rows, rows_bytes);
++                    explicit_bzero(drafts, drafts_bytes);
++                }
++            } wipe{new_rows.data(), sizeof(new_rows), new_drafts, sizeof(new_drafts)};
++            uint32_t old_base = 0, new_base = 0;
++            for (unsigned i = 0; i < plan.slots.size(); ++i) {
++                auto &slot = plan.slots[i];
++                const uint32_t old_count = slot.token_count;
++                const uint32_t new_count = slot_new_count[i];
++                const uint32_t copy_n = std::min(old_count, new_count);
++                for (uint32_t j = 0; j < copy_n; ++j) {
++                    new_rows[new_base + j] = plan.rows[old_base + j];
++                    if (!slot.kind && j > 0u)
++                        new_drafts[new_base + j - 1u] = plan.spec_drafts[old_base + j - 1u];
++                }
++                if (new_count > old_count) {
++                    auto *s = seq_lookup(e, slot.seq_id, false);
++                    if (!s || slot.kind || s->pending_draft_count != new_count - 1u)
++                        return HM_ENGINE_E_PROTOCOL;
++                    for (uint32_t j = old_count; j < new_count; ++j) {
++                        const uint32_t tok = s->pending_drafts[j - 1u];
++                        if (tok >= uint32_t(kVocab)) return HM_ENGINE_E_PROTOCOL;
++                        new_rows[new_base + j] = {slot.seq_id, slot.pos + j, tok, 0u, i,
++                                                  UINT32_MAX, 3u};
++                        new_drafts[new_base + j - 1u] = tok;
++                    }
++                }
++                slot.token_count = new_count;
++                old_base += old_count;
++                new_base += new_count;
+             }
+-            slot.token_count = new_count;
+-            old_base += old_count;
+-            new_base += new_count;
++            plan.rows.assign(new_rows.data(), new_rows.data() + new_base);
++            std::copy_n(new_drafts, kSpecCompMaxRows, plan.spec_drafts);
++            return HM_ENGINE_OK;
+         }
+-        plan.rows.resize(new_base);
+         std::copy_n(new_drafts, kSpecCompMaxRows, plan.spec_drafts);
++        explicit_bzero(new_drafts, sizeof(new_drafts));
+     }
+     return HM_ENGINE_OK;
+ }
+ 
+-hm_engine_status_t run_drafts(Engine &e, const DraftBatch &batch, uint64_t step) {
+-    hm_engine_status_t st;
++hm_engine_status_t run_drafts_budgeted(Engine &e, const DraftBatch &batch, uint64_t step,
++                                       Dspine2DraftBudget &budget) {
+     if (e.w.dspine2) {
++        const uint32_t active = budget.active_streams ? budget.active_streams : batch.size;
+         for (bool greedy : {true, false}) {
+             Dspine2Batch group;
++            uint32_t group_rows = 0;
+             for (unsigned i = 0; i < batch.size; ++i) {
+                 const auto &s = batch.slots[i];
++                if (s.slot >= e.slot_seq.size() || !e.slot_seq[s.slot])
++                    return HM_ENGINE_E_PROTOCOL;
+                 auto &seq = *e.slot_seq[s.slot];
+                 if (spec_greedy(seq.sp) != greedy) continue;
+                 bool prev = s.pos && seq.dfly_prev_valid;
+@@ -1257,19 +1441,41 @@ hm_engine_status_t run_drafts(Engine &e, const DraftBatch &batch, uint64_t step)
+                 if (!group.add(s, prev ? seq.dfly_prev_x_norm : nullptr,
+                                prev ? seq.dfly_prev_topk : nullptr))
+                     return HM_ENGINE_E_PROTOCOL;
++                group_rows += 1u + s.count;
+                 if (group.size == kDspine2Slots) {
+-                    st = dspine2_draft_batch(e, group, greedy, step);
++                    if (budget.hybrid_reserved < group_rows) return HM_ENGINE_E_PROTOCOL;
++                    budget.hybrid_reserved -= group_rows;
++                    hm_engine_status_t st =
++                        dspine2_draft_batch(e, group, greedy, step, active, &budget);
+                     if (st != HM_ENGINE_OK) return st;
+                     group = {};
++                    group_rows = 0;
+                 }
+             }
+             if (group.size) {
+-                st = dspine2_draft_batch(e, group, greedy, step);
++                if (budget.hybrid_reserved < group_rows) return HM_ENGINE_E_PROTOCOL;
++                budget.hybrid_reserved -= group_rows;
++                hm_engine_status_t st =
++                    dspine2_draft_batch(e, group, greedy, step, active, &budget);
+                 if (st != HM_ENGINE_OK) return st;
+             }
+         }
+         return HM_ENGINE_OK;
+     }
++    return run_drafts(e, batch, step);
++}
++
++hm_engine_status_t run_drafts(Engine &e, const DraftBatch &batch, uint64_t step) {
++    hm_engine_status_t st;
++    if (e.w.dspine2) {
++        Dspine2DraftBudget local_budget{};
++        local_budget.active_streams = batch.size;
++        uint32_t total_rows = 0;
++        for (unsigned i = 0; i < batch.size; ++i) total_rows += 1u + batch.slots[i].count;
++        local_budget.global_room = total_rows < kSpecBatchRows ? kSpecBatchRows - total_rows : 0u;
++        local_budget.hybrid_reserved = total_rows;
++        return run_drafts_budgeted(e, batch, step, local_budget);
++    }
+     if (!e.w.dfly) {
+         for (unsigned first = 0; first < batch.size; first += kDsparkSlots) {
+             DsparkBatch group;
+diff --git a/kernels/runtime/tests/test_runtime.cpp b/kernels/runtime/tests/test_runtime.cpp
+index bb4a629..317f95d 100644
+--- a/kernels/runtime/tests/test_runtime.cpp
++++ b/kernels/runtime/tests/test_runtime.cpp
+@@ -7666,26 +7666,28 @@ static void test_dspine2_early_stop_and_resolve_compact() {
+ 
+             struct RowDec { uint32_t tok, flags; };
+             auto run_cyclic_case = [](uint32_t g, uint32_t r0, uint32_t count,
+-                                      const RowDec auth[3], const std::vector<uint32_t> &want_emit,
+-                                      bool want_stop) {
++                                      std::span<const RowDec> auth,
++                                      const std::vector<uint32_t> &want_emit, bool want_stop) {
++                CHECK(auth.size() >= g && g <= 18u);
+                 for (unsigned r = 0; r < 3u; ++r) {
+                     Engine er;
+                     er.cfg.rank = r;
+                     struct CycCtx {
+                         unsigned rank;
+                         uint32_t r0, g;
+-                        RowDec auth[3];
+-                    } cctx{r, r0, g, {auth[0], auth[1], auth[2]}};
++                        std::span<const RowDec> auth;
++                    } cctx{r, r0, g, auth};
+                     InlinePeers peers{};
+                     peers.rank = r;
+                     peers.custom_ctx = &cctx;
+                     peers.custom = +[](void *raw, hm_rdma_inline_exchange_t *ex, uint64_t) {
+                         auto *c = static_cast<CycCtx *>(raw);
+                         CHECK(ex->length == ((c->g + 2u) / 3u) * sizeof(RowDec));
++                        CHECK(ex->length <= 48u && ex->length <= HM_RDMA_INLINE_MAX_BYTES);
+                         for (unsigned p = 0; p < 3u; ++p) {
+                             if (p == c->rank) continue;
+                             unsigned link = unsigned(p > c->rank ? p - 1u : p);
+-                            RowDec peer_dec[4]{};
++                            RowDec peer_dec[6]{};
+                             for (uint32_t j = 0; j < c->g; ++j)
+                                 if ((c->r0 + j) % 3u == p) peer_dec[j / 3u] = c->auth[j];
+                             std::memcpy(ex->peer[link], peer_dec, ex->length);
+@@ -7698,7 +7700,7 @@ static void test_dspine2_early_stop_and_resolve_compact() {
+                         er.fabric.peer_link[p] = p == r ? -1 : int(peers.link(p));
+                     CHECK(use_cyclic_spec_verify(er, g));
+                     CHECK(!use_cyclic_spec_verify(er, 0u));
+-                    CHECK(!use_cyclic_spec_verify(er, 13u));
++                    CHECK(!use_cyclic_spec_verify(er, 19u));
+ 
+                     std::vector<uint32_t> emitted;
+                     bool stop = false;
+@@ -7712,7 +7714,7 @@ static void test_dspine2_early_stop_and_resolve_compact() {
+                         out_acc = (auth[j].flags & 1u) != 0u;
+                         return (auth[j].flags & 2u) ? HM_ENGINE_E_PROTOCOL : HM_ENGINE_OK;
+                     };
+-                    CHECK(cyclic_verify_exchange(er, r0, g, count, 16u, 0u, verify_fn, emitted,
++                    CHECK(cyclic_verify_exchange(er, r0, g, count, 18u, 0u, verify_fn, emitted,
+                                                  stop) == HM_ENGINE_OK);
+                     uint32_t expected_calls = 0;
+                     for (uint32_t j = 0; j < g; ++j)
+@@ -7737,6 +7739,24 @@ static void test_dspine2_early_stop_and_resolve_compact() {
+             // Non-zero r0 = 1, g = 2: Rank 1 owns r=1, Rank 2 owns r=2, Rank 0 owns 0 rows.
+             const RowDec g2_r1[3] = {{444u, 1u}, {555u, 0u}, {}};
+             run_cyclic_case(2u, 1u, 3u, g2_r1, {444u, 555u}, false);
++            // Candidate B v3: g = 13..18 all stay on cyclic_verify_exchange across 3 ranks.
++            for (uint32_t g : {13u, 14u, 15u, 16u, 17u, 18u}) {
++                std::vector<RowDec> all_acc(g);
++                std::vector<uint32_t> want_all(g);
++                for (uint32_t j = 0; j < g; ++j) {
++                    all_acc[j] = {1000u + j, j + 1u < g ? 1u : 0u};
++                    want_all[j] = 1000u + j;
++                }
++                run_cyclic_case(g, 0u, g, all_acc, want_all, false);
++                std::vector<RowDec> all_cont = all_acc;
++                all_cont[g - 1u].flags = 1u;
++                run_cyclic_case(g, 1u, g + 1u, all_cont, want_all, false);
++                // Reject at row 12 (rank 0 for r0=0) to confirm high-row rejection stops cleanly.
++                std::vector<RowDec> rej12 = all_acc;
++                rej12[12u].flags = 0u;
++                std::vector<uint32_t> want_rej(want_all.begin(), want_all.begin() + 13u);
++                run_cyclic_case(g, 0u, g, rej12, want_rej, g > 13u);
++            }
+         }
+     }
+ }
+@@ -7756,8 +7776,79 @@ static void test_cand_a_v2_regressions() {
+     CHECK(decode_sparse_width(1) == kWindow + kIndexTopK);
+     CHECK(decode_sparse_width(2) == kWindow + kIndexTopK);
+ 
+-    // 2. Rollback reads StepPlan rows directly (never clobbered by arg_host_buf head readback)
+-    //    for rows in {17, 18, 64, 2409}.
++    // 2. Balanced index_queries chunking (0 extra VRAM, avoids tiny select_pass tails).
++    auto collect_chunks = [](unsigned count, unsigned cap) {
++        std::vector<unsigned> out;
++        const unsigned step = index_chunk_step(count, cap);
++        CHECK(step && step <= cap);
++        for (unsigned off = 0; off < count; off += step)
++            out.push_back(std::min(step, count - off));
++        return out;
++    };
++    CHECK(index_chunk_step(0u, 63u) == 0u);
++    CHECK(index_chunk_step(64u, 0u) == 0u);
++    CHECK(collect_chunks(64u, 63u) == (std::vector<unsigned>{32u, 32u}));
++    CHECK(collect_chunks(72u, 63u) == (std::vector<unsigned>{36u, 36u}));
++    CHECK(collect_chunks(128u, 63u) == (std::vector<unsigned>{43u, 43u, 42u}));
++    CHECK(collect_chunks(128u, 127u) == (std::vector<unsigned>{64u, 64u}));
++    CHECK(collect_chunks(63u, 63u) == (std::vector<unsigned>{63u}));
++    CHECK(collect_chunks(1u, 63u) == (std::vector<unsigned>{1u}));
++    CHECK(collect_chunks(96u, 63u) == (std::vector<unsigned>{48u, 48u}));
++    CHECK(collect_chunks(127u, 63u) == (std::vector<unsigned>{43u, 43u, 41u}));
++    CHECK(collect_chunks(129u, 63u) == (std::vector<unsigned>{43u, 43u, 43u}));
++    CHECK(index_chunk_rows(409609u, false, 1u) == 81u);
++    CHECK(collect_chunks(96u, index_chunk_rows(409609u, false, 1u)) ==
++          (std::vector<unsigned>{48u, 48u}));
++    CHECK(collect_chunks(128u, index_chunk_rows(409609u, false, 1u)) ==
++          (std::vector<unsigned>{64u, 64u}));
++    CHECK(index_chunk_rows(524297u, false, 1u) == 63u);
++    CHECK(collect_chunks(64u, index_chunk_rows(524297u, false, 1u)) ==
++          (std::vector<unsigned>{32u, 32u}));
++    CHECK(collect_chunks(72u, index_chunk_rows(524297u, false, 1u)) ==
++          (std::vector<unsigned>{36u, 36u}));
++    CHECK(collect_chunks(128u, index_chunk_rows(524297u, false, 1u)) ==
++          (std::vector<unsigned>{43u, 43u, 42u}));
++    CHECK(index_chunk_rows(262152u, false, 2u) == 127u);
++    CHECK(collect_chunks(128u, index_chunk_rows(262152u, false, 2u)) ==
++          (std::vector<unsigned>{64u, 64u}));
++    CHECK(index_chunk_rows(524297u, true, 1u) == 127u);
++    CHECK(collect_chunks(128u, index_chunk_rows(524297u, true, 1u)) ==
++          (std::vector<unsigned>{64u, 64u}));
++
++    // 3. kDecodeMetaOff non-overlap with 8 * kSpecBatchRows greedy readback and h_in.
++    static_assert(kDecodeMetaOff == 8192u);
++    static_assert(sizeof(DecodeState) <= 128u && sizeof(DecodeState) <= kDecodeMetaOff);
++    static_assert(size_t(kSpecBatchRows) * 8u <= kDecodeMetaOff);
++    static_assert(kDecodeMetaOff + size_t(kSpecBatchRows) * 14u <=
++                  size_t(kMaxRows) * sizeof(uint32_t));
++    static_assert(kDecodeMetaOff + size_t(kAttnBatchRows) * 14u <=
++                  size_t(kMaxRows) * 2u * sizeof(uint32_t));
++    {
++        std::array<uint32_t, kMaxRows * 2u> arg_buf{};
++        auto *bytes = reinterpret_cast<uint8_t *>(arg_buf.data());
++        auto *meta = bytes + kDecodeMetaOff;
++        auto *pos = reinterpret_cast<uint32_t *>(meta);
++        auto *tok = pos + kSpecBatchRows;
++        auto *erow = tok + kSpecBatchRows;
++        auto *kind = reinterpret_cast<uint8_t *>(erow + kSpecBatchRows);
++        auto *valid = kind + kSpecBatchRows;
++        for (uint32_t r = 0; r < kSpecBatchRows; ++r) {
++            pos[r] = 100u + r;
++            tok[r] = (r % 1024u) + 1u;
++            erow[r] = r;
++            kind[r] = uint8_t(r % 3u);
++            valid[r] = uint8_t(kind[r] == 0u ? 1u : 0u);
++        }
++        std::fill_n(arg_buf.data(), size_t(kSpecBatchRows) * 2u, 0x7f800000u);
++        std::fill_n(arg_buf.data() + kMaxRows, size_t(kMaxRows), 0xdeadbeefu);
++        for (uint32_t r = 0; r < kSpecBatchRows; ++r) {
++            CHECK(pos[r] == 100u + r && tok[r] == (r % 1024u) + 1u && erow[r] == r);
++            CHECK(kind[r] == uint8_t(r % 3u) && valid[r] == uint8_t(kind[r] == 0u ? 1u : 0u));
++        }
++    }
++
++    // 4. Rollback reads StepPlan rows directly (never clobbered by arg_host_buf head readback
++    //    or post-sync h_in/h_out staging) for rows in {17, 18, 64, 2409}.
+     std::vector<uint32_t> tok_map(kVocab, 0u);
+     for (uint32_t id = 0; id < 2048; ++id) tok_map[id] = 100u + id * 3u;
+     for (uint32_t rows : {17u, 18u, 64u, 2409u}) {
+@@ -7767,8 +7858,30 @@ static void test_cand_a_v2_regressions() {
+             plan.rows[r].token_id = (r % 1024u) + 1u;
+             plan.rows[r].kind = (r % 7u == 0u) ? 1u : 0u;
+         }
+-        std::vector<uint32_t> poisoned_tok(rows, 0x7f800000u);
+-        std::vector<uint8_t> poisoned_valid(rows, 1u);
++        std::array<uint32_t, kMaxRows * 2u> arg_buf{};
++        auto *meta = reinterpret_cast<uint8_t *>(arg_buf.data()) + kDecodeMetaOff;
++        auto *m_pos = reinterpret_cast<uint32_t *>(meta);
++        auto *m_tok = m_pos + rows;
++        auto *m_erow = m_tok + rows;
++        auto *m_kind = reinterpret_cast<uint8_t *>(m_erow + rows);
++        auto *m_valid = m_kind + rows;
++        for (uint32_t r = 0; r < rows; ++r) {
++            m_pos[r] = r;
++            m_tok[r] = plan.rows[r].token_id;
++            m_erow[r] = 0u;
++            m_kind[r] = uint8_t(plan.rows[r].kind);
++            m_valid[r] = uint8_t(plan.rows[r].kind == 0u ? 1u : 0u);
++        }
++        std::fill_n(arg_buf.data(), size_t(rows) * 2u, 0x7f800000u);
++        std::fill_n(arg_buf.data() + kMaxRows, size_t(kMaxRows), 0xdeadbeefu);
++        if (rows <= kSpecBatchRows) {
++            for (uint32_t r = 0; r < rows; ++r) {
++                CHECK(m_tok[r] == plan.rows[r].token_id);
++                CHECK(m_valid[r] == uint8_t(plan.rows[r].kind == 0u ? 1u : 0u));
++            }
++        }
++        // Full-buffer poison verifies rollback relies solely on plan.rows even at rows=2409.
++        arg_buf.fill(0x7f800000u);
+         const int64_t snap_hist[3] = {5, 6, 7};
+         int64_t got_hist[3] = {0, 0, 0};
+         int64_t want_hist[3] = {5, 6, 7};
+@@ -7784,10 +7897,388 @@ static void test_cand_a_v2_regressions() {
+         for (uint32_t r = 0; r < valid_rows; ++r)
+             eng_hist_step(want_hist, engram_comp_id(rb_tok[r], rb_valid[r] != 0, tok_map.data()));
+         for (int i = 0; i < 3; ++i) CHECK(got_hist[i] == want_hist[i]);
+-        CHECK(poisoned_tok[0] >= uint32_t(kVocab) && poisoned_valid[0] == 1u);
+     }
+ 
+-    // 3. SuffixStats observe / trim / scrub reset.
++    // 5. Candidate B hybrid fusion: ngram_draft_extended, one-hot residual TV <= 1.4e-16,
++    //    exact greedy parity across all split points, and stream-scaled Dinkelbach stopping.
++    {
++        TokenHistory h;
++        for (uint32_t t = 10u; t <= 23u; ++t) h.append(t, true);
++        for (uint32_t t = 100u; t < 112u; ++t) h.append(t, true);
++        h.append(10u, true);
++        const uint32_t d_ok[4] = {11u, 12u, 13u, 14u};
++        const uint32_t d_bad[4] = {11u, 12u, 999u, 14u};
++        const uint32_t d_four[3] = {11u, 12u, 13u};
++        const uint32_t d_six[5] = {11u, 12u, 13u, 14u, 15u};
++        uint32_t ext[16]{};
++        CHECK(ngram_draft_extended(h, 10u, d_ok, 4u, ext, 8u, 4u) == 8u);
++        for (uint32_t m = 0; m < 8u; ++m) CHECK(ext[m] == 15u + m);
++        CHECK(ngram_draft_extended(h, 10u, d_bad, 4u, ext, 8u, 4u) == 0u);
++        CHECK(ngram_draft_extended(h, 10u, d_four, 3u, ext, 8u, 6u) == 0u);
++        CHECK(ngram_draft_extended(h, 10u, d_six, 5u, ext, 8u, 6u) == 8u);
++        h.scrub();
++        CHECK(ngram_draft_extended(h, 10u, d_ok, 4u, ext, 8u, 4u) == 0u);
++
++        auto tv_one_hot = [](const std::vector<double> &p, uint32_t d) {
++            const double p_acc = std::min(1.0, p[d]);
++            const double p_rej = 1.0 - p_acc;
++            std::vector<double> res = p;
++            res[d] = std::max(0.0, res[d] - 1.0);
++            const double z = std::accumulate(res.begin(), res.end(), 0.0);
++            double tv = 0.0;
++            for (size_t t = 0; t < p.size(); ++t) {
++                const double emitted = (t == d ? p_acc : 0.0) +
++                                       (p_rej > 0.0 && z > 0.0 ? p_rej * (res[t] / z) : 0.0);
++                tv += std::fabs(emitted - p[t]);
++            }
++            return 0.5 * tv;
++        };
++        const std::vector<double> p_t = {0.34, 0.22, 0.16, 0.11, 0.07, 0.05, 0.03, 0.02};
++        for (uint32_t d : {0u, 2u, 7u}) CHECK(tv_one_hot(p_t, d) <= 1.4e-16);
++        for (double pd : {0.0, 1e-12, 0.01, 0.5, 0.999999, 1.0}) {
++            const std::vector<double> pb = {pd, (1.0 - pd) * 0.6, (1.0 - pd) * 0.4};
++            CHECK(tv_one_hot(pb, 0u) <= 1.4e-16);
++        }
++
++        const std::array<uint32_t, 8> drafts = {10u, 20u, 30u, 40u, 50u, 60u, 70u, 80u};
++        for (uint32_t r = 0; r <= 8u; ++r) {
++            std::array<uint32_t, 9> target{};
++            for (uint32_t i = 0; i < 9u; ++i)
++                target[i] = i < r ? drafts[i] : (900u + i);
++            std::vector<uint32_t> oracle(target.begin(), target.begin() + long(r + 1u));
++            std::vector<uint32_t> emitted;
++            for (uint32_t i = 0; i < 9u; ++i) {
++                emitted.push_back(target[i]);
++                if (i < 8u && target[i] != drafts[i]) break;
++            }
++            CHECK(emitted == oracle);
++        }
++
++        CHECK(dspine2_stream_min_cum_prob(0.0, 4u) == 0.0);
++        CHECK(dspine2_stream_min_cum_prob(-0.5, 2u) == 0.0);
++        CHECK(dspine2_stream_min_cum_prob(NAN, 2u) == 0.0);
++        CHECK(dspine2_stream_min_cum_prob(1.5, 1u) == 1.0);
++        CHECK(dspine2_stream_min_cum_prob(0.30, 1u) == 0.30);
++        double prev = 0.0;
++        for (uint32_t s = 1u; s <= 16u; ++s) {
++            const double th = dspine2_stream_min_cum_prob(0.30, s);
++            CHECK(th >= prev && th <= 1.0);
++            prev = th;
++        }
++        auto sim_k = [](double th) -> uint32_t {
++            double cum = 1.0;
++            uint32_t k = 0u;
++            for (uint32_t j = 1u; j <= 8u; ++j) {
++                k = j;
++                cum *= 0.68 * std::pow(0.99, double(j - 1u));
++                if (cum < th) break;
++            }
++            return k;
++        };
++        CHECK(sim_k(dspine2_stream_min_cum_prob(0.30, 1u)) == 4u);
++        CHECK(sim_k(dspine2_stream_min_cum_prob(0.30, 2u)) == 3u);
++        CHECK(sim_k(dspine2_stream_min_cum_prob(0.30, 4u)) == 2u);
++        CHECK(sim_k(dspine2_stream_min_cum_prob(0.30, 8u)) == 2u);
++
++        // Candidate B v3 regressions: direct dspine2_hybrid_suffix_extend and resolve_drafts
++        // (with any_grown = true) covering Findings 1-4.
++        auto seed_match_history = [](TokenHistory &hist) {
++            for (uint32_t t = 10u; t <= 30u; ++t) hist.append(t, true);
++            for (uint32_t t = 100u; t < 112u; ++t) hist.append(t, true);
++            hist.append(10u, true);
++        };
++        auto init_ds_seq = [&](SeqState &seq, uint32_t sid, uint32_t slot, uint32_t pos,
++                               uint32_t emitted, uint32_t max_tokens, uint32_t k_ds, bool greedy) {
++            seq.seq_id = sid;
++            seq.slot = int(slot);
++            seq.processed = pos;
++            seq.emitted = emitted;
++            seq.sp = {};
++            seq.sp.flags = 1u;
++            seq.sp.temperature = greedy ? 0.f : 0.7f;
++            seq.sp.top_k = greedy ? 0u : 32u;
++            seq.sp.max_tokens = max_tokens;
++            seq.pending_draft_count = k_ds;
++            for (uint32_t j = 0; j < k_ds; ++j) seq.pending_drafts[j] = 11u + j;
++            seq.pending_q_deterministic = greedy;
++            seq.pending_q_sparse.clear();
++            if (!greedy) {
++                seq.pending_q_sparse.resize(k_ds);
++                for (uint32_t j = 0; j < k_ds; ++j) {
++                    seq.pending_q_sparse[j].count = 1u;
++                    seq.pending_q_sparse[j].ids[0] = 11u + j;
++                    seq.pending_q_sparse[j].probs[0] = 1.0;
++                }
++            }
++            seed_match_history(seq.history);
++        };
++
++        // 5a & 5b: Direct dspine2_hybrid_suffix_extend global_room = 0 (576 rows) and = 2 (574 rows).
++        {
++            Engine he;
++            he.suffix_limit = 128u;
++            he.suffix_min = 4u;
++            he.slot_seq.resize(kMaxSeqSlots, nullptr);
++            SeqState s;
++            init_ds_seq(s, 70u, 3u, 100u, 50u, 0u, 4u, true);
++            he.slot_seq[3u] = &s;
++            Dspine2Batch db{};
++            db.size = 1u;
++            db.slots[0] = {4u, 10u, 3u, 100u, nullptr, nullptr};
++
++            Dspine2HybridBudget hb_zero{};
++            hb_zero.global_room = 0u;
++            hb_zero.hybrid_room = kDspine2HybridMaxRows - 5u;
++            CHECK(dspine2_hybrid_suffix_extend(he, db, true, &hb_zero) == HM_ENGINE_OK);
++            CHECK(s.pending_draft_count == 4u);
++
++            Dspine2HybridBudget hb_two{};
++            hb_two.global_room = 2u;
++            hb_two.hybrid_room = kDspine2HybridMaxRows - 5u;
++            CHECK(dspine2_hybrid_suffix_extend(he, db, true, &hb_two) == HM_ENGINE_OK);
++            CHECK(s.pending_draft_count == 6u);
++            CHECK(s.pending_drafts[4] == 15u && s.pending_drafts[5] == 16u);
++        }
++
++        // 5c: Lowered caller max_tokens overrides stale offer.sp.max_tokens = 0.
++        {
++            Engine he;
++            he.suffix_limit = 128u;
++            he.suffix_min = 4u;
++            he.slot_seq.resize(kMaxSeqSlots, nullptr);
++            SeqState s;
++            init_ds_seq(s, 71u, 4u, 100u, 50u, 0u, 4u, true);
++            he.slot_seq[4u] = &s;
++            Dspine2Batch db{};
++            db.size = 1u;
++            db.slots[0] = {4u, 10u, 4u, 100u, nullptr, nullptr};
++            Dspine2HybridBudget hb{};
++            hb.global_room = 100u;
++            hb.hybrid_room = kDspine2HybridMaxRows - 5u;
++            hb.has_slot_max_drafts = true;
++            hb.slot_max_drafts[0] = 4u; // live sp.max_tokens = 55, emitted = 50 -> max_allowed = 4
++            CHECK(dspine2_hybrid_suffix_extend(he, db, true, &hb) == HM_ENGINE_OK);
++            CHECK(s.pending_draft_count == 4u);
++            hb.slot_max_drafts[0] = 6u; // live sp.max_tokens = 57 -> at most 2 ext drafts
++            CHECK(dspine2_hybrid_suffix_extend(he, db, true, &hb) == HM_ENGINE_OK);
++            CHECK(s.pending_draft_count == 6u);
++        }
++
++        // 5d: Mixed greedy + sampled batches share ONE 16-row hybrid_room budget.
++        {
++            Engine he;
++            he.suffix_limit = 128u;
++            he.suffix_min = 4u;
++            he.slot_seq.resize(kMaxSeqSlots, nullptr);
++            SeqState sg, ss;
++            init_ds_seq(sg, 72u, 5u, 100u, 50u, 0u, 6u, true);
++            init_ds_seq(ss, 73u, 6u, 100u, 50u, 0u, 6u, false);
++            he.slot_seq[5u] = &sg;
++            he.slot_seq[6u] = &ss;
++            Dspine2Batch dg{}, ds{};
++            dg.size = 1u;
++            dg.slots[0] = {6u, 10u, 5u, 100u, nullptr, nullptr};
++            ds.size = 1u;
++            ds.slots[0] = {6u, 10u, 6u, 100u, nullptr, nullptr};
++            // Reserve 7 rows for each slot (14 base rows), leaving 2 shared hybrid rows total.
++            uint32_t hybrid_rem = kDspine2HybridMaxRows - (7u + 7u);
++            Dspine2HybridBudget hbg{};
++            hbg.global_room = 500u;
++            hbg.hybrid_room = hybrid_rem;
++            CHECK(dspine2_hybrid_suffix_extend(he, dg, true, &hbg) == HM_ENGINE_OK);
++            const uint32_t g_ext = sg.pending_draft_count - 6u;
++            CHECK(g_ext == 2u);
++            hybrid_rem -= g_ext;
++            Dspine2HybridBudget hbs{};
++            hbs.global_room = 500u - g_ext;
++            hbs.hybrid_room = hybrid_rem;
++            CHECK(dspine2_hybrid_suffix_extend(he, ds, false, &hbs) == HM_ENGINE_OK);
++            const uint32_t s_ext = ss.pending_draft_count - 6u;
++            CHECK(s_ext == 0u);
++            CHECK((1u + sg.pending_draft_count) + (1u + ss.pending_draft_count) <=
++                  kDspine2HybridMaxRows);
++            CHECK(ss.pending_q_sparse.size() == ss.pending_draft_count);
++            CHECK(dspine2_stream_min_cum_prob(0.30, 2u) >
++                  dspine2_stream_min_cum_prob(0.30, 1u));
++        }
++
++        // 5e: Direct resolve_drafts with any_grown = true (576-row mixed batch stays 576,
++        //     574-row mixed batch grows to 576, 577-row overshoot fails HM_ENGINE_E_PROTOCOL,
++        //     and lowered slot.sp.max_tokens after offer rejects overshoot).
++        auto make_mixed_plan = [](Engine &re, SeqState &s_suf, SeqState &s_def,
++                                  uint32_t prefill_n, uint32_t suf_drafts, uint32_t def_drafts,
++                                  uint32_t def_live_max_tokens, StepPlan &plan) {
++            plan = {};
++            plan.step_id = 10u;
++            plan.flags = kPrefillRing;
++            plan.spec_verify = true;
++            re.slot_seq.assign(kMaxSeqSlots, nullptr);
++            re.seqs.clear();
++
++            s_suf = {};
++            s_suf.seq_id = 80u;
++            s_suf.slot = 10;
++            s_suf.processed = 100u;
++            s_suf.emitted = 50u;
++            s_suf.sp.flags = 1u;
++            re.slot_seq[10] = re.seqs[80u] = &s_suf;
++
++            s_def = {};
++            s_def.seq_id = 81u;
++            s_def.slot = 11;
++            s_def.processed = 100u;
++            s_def.emitted = 50u;
++            s_def.sp.flags = 1u;
++            s_def.sp.temperature = 0.f;
++            s_def.sp.max_tokens = def_live_max_tokens;
++            s_def.offer = {5u, 10u, def_drafts, {}};
++            s_def.offer.sp.flags = 1u;
++            s_def.offer.sp.temperature = 0.f;
++            s_def.offer.sp.max_tokens = 0u;
++            re.slot_seq[11] = re.seqs[81u] = &s_def;
++
++            SlotMeta sm_pre{};
++            sm_pre.seq_id = 79u;
++            sm_pre.pos = 0u;
++            sm_pre.token_count = prefill_n;
++            sm_pre.kind = 1u;
++            sm_pre.flags = 1u;
++            plan.slots.push_back(sm_pre);
++            for (uint32_t j = 0; j < prefill_n; ++j)
++                plan.rows.push_back({79u, j, 5u, 0u, 0u, UINT32_MAX,
++                                     j + 1u == prefill_n ? 3u : 1u});
++
++            SlotMeta sm_suf{};
++            sm_suf.seq_id = 80u;
++            sm_suf.pos = 100u;
++            sm_suf.token_count = 1u + suf_drafts;
++            sm_suf.kind = 0u;
++            sm_suf.draft_source = HM_DRAFT_SOURCE_SUFFIX;
++            sm_suf.sp.flags = 1u;
++            plan.slots.push_back(sm_suf);
++            plan.rows.push_back({80u, 100u, 7u, 0u, 1u, UINT32_MAX, 3u});
++            for (uint32_t j = 1u; j <= suf_drafts; ++j) {
++                plan.rows.push_back({80u, 100u + j, 200u + j, 0u, 1u, UINT32_MAX, 3u});
++                plan.spec_drafts[prefill_n + j - 1u] = 200u + j;
++            }
++
++            SlotMeta sm_def{};
++            sm_def.seq_id = 81u;
++            sm_def.pos = 100u;
++            sm_def.token_count = 1u + def_drafts;
++            sm_def.kind = 0u;
++            sm_def.deferred = true;
++            sm_def.sp = s_def.sp;
++            plan.slots.push_back(sm_def);
++            plan.rows.push_back({81u, 100u, 10u, 0u, 2u, UINT32_MAX, 3u});
++            for (uint32_t j = 1u; j <= def_drafts; ++j)
++                plan.rows.push_back({81u, 100u + j, 0u, 0u, 2u, UINT32_MAX, 3u});
++            CHECK(valid_spec_batch(plan));
++        };
++        {
++            Engine re;
++            re.w.dspine2 = std::make_unique<ModelWeights::Dspine2W>();
++            re.suffix_limit = 128u;
++            re.suffix_min = 4u;
++            SeqState s_suf, s_def;
++            StepPlan p574, p576, p_max;
++
++            // 512 + 59 + 3 = 574; runner grows deferred slot 3 -> 5 (total 576, any_grown = true).
++            make_mixed_plan(re, s_suf, s_def, 512u, 58u, 2u, 0u, p574);
++            auto grow_to_4 = +[](Engine &eng, const DraftBatch &batch, uint64_t) {
++                auto &seq = *eng.slot_seq[batch.slots[0].slot];
++                for (uint32_t j = 0; j < 4u; ++j) seq.pending_drafts[j] = 11u + j;
++                seq.pending_draft_count = 4u;
++                seq.pending_q_deterministic = true;
++                return HM_ENGINE_OK;
++            };
++            CHECK(resolve_drafts(re, p574, *grow_to_4) == HM_ENGINE_OK);
++            CHECK(p574.rows.size() == kSpecBatchRows && p574.slots[2].token_count == 5u);
++            CHECK(valid_spec_batch(p574));
++            CHECK(p574.spec_drafts[571u] == 11u && p574.spec_drafts[574u] == 14u);
++
++            // 512 + 61 + 3 = 576; growing deferred slot to 5 (total 578) fails HM_ENGINE_E_PROTOCOL.
++            make_mixed_plan(re, s_suf, s_def, 512u, 60u, 2u, 0u, p576);
++            CHECK(resolve_drafts(re, p576, *grow_to_4) == HM_ENGINE_E_PROTOCOL);
++
++            // Lowered live max_tokens = 54 (emitted = 50 -> max_allowed = 3); returning 4 fails.
++            make_mixed_plan(re, s_suf, s_def, 512u, 50u, 2u, 54u, p_max);
++            CHECK(resolve_drafts(re, p_max, *grow_to_4) == HM_ENGINE_E_PROTOCOL);
++
++            // Same lowered max_tokens = 54; returning 3 succeeds (any_grown = true, 2 -> 3 drafts).
++            make_mixed_plan(re, s_suf, s_def, 512u, 50u, 2u, 54u, p_max);
++            auto grow_to_3 = +[](Engine &eng, const DraftBatch &batch, uint64_t) {
++                auto &seq = *eng.slot_seq[batch.slots[0].slot];
++                for (uint32_t j = 0; j < 3u; ++j) seq.pending_drafts[j] = 11u + j;
++                seq.pending_draft_count = 3u;
++                seq.pending_q_deterministic = true;
++                return HM_ENGINE_OK;
++            };
++            CHECK(resolve_drafts(re, p_max, *grow_to_3) == HM_ENGINE_OK);
++            CHECK(p_max.slots[2].token_count == 4u && valid_spec_batch(p_max));
++
++            // Multi-slot shift: deferred slot 1 grows 3 -> 6 rows, shifting trailing suffix slot 2.
++            {
++                StepPlan ps;
++                ps.step_id = 10u;
++                ps.spec_verify = true;
++                re.slot_seq.assign(kMaxSeqSlots, nullptr);
++                re.seqs.clear();
++                SeqState sa, sb;
++                sa = {};
++                sa.seq_id = 90u; sa.slot = 12; sa.processed = 100u; sa.emitted = 50u;
++                sa.sp.flags = 1u;
++                sa.sp.temperature = 0.f;
++                sa.offer = {5u, 10u, 2u, {}};
++                sa.offer.sp.flags = 1u;
++                sa.offer.sp.temperature = 0.f;
++                sb = {};
++                sb.seq_id = 91u; sb.slot = 13; sb.processed = 100u; sb.emitted = 50u;
++                sb.sp.flags = 1u;
++                sb.sp.temperature = 0.f;
++                re.slot_seq[12] = re.seqs[90u] = &sa;
++                re.slot_seq[13] = re.seqs[91u] = &sb;
++                SlotMeta sma{};
++                sma.seq_id = 90u; sma.pos = 100u; sma.token_count = 3u; sma.deferred = true;
++                sma.sp.flags = 1u;
++                sma.sp.temperature = 0.f;
++                SlotMeta smb{};
++                smb.seq_id = 91u; smb.pos = 100u; smb.token_count = 5u;
++                smb.draft_source = HM_DRAFT_SOURCE_SUFFIX;
++                smb.sp.flags = 1u;
++                smb.sp.temperature = 0.f;
++                ps.slots = {sma, smb};
++                ps.rows = {
++                    {90u, 100u, 10u, 0u, 0u, UINT32_MAX, 3u},
++                    {90u, 101u, 0u, 0u, 0u, UINT32_MAX, 3u},
++                    {90u, 102u, 0u, 0u, 0u, UINT32_MAX, 3u},
++                    {91u, 100u, 20u, 0u, 1u, UINT32_MAX, 3u},
++                    {91u, 101u, 21u, 0u, 1u, UINT32_MAX, 3u},
++                    {91u, 102u, 22u, 0u, 1u, UINT32_MAX, 3u},
++                    {91u, 103u, 23u, 0u, 1u, UINT32_MAX, 3u},
++                    {91u, 104u, 24u, 0u, 1u, UINT32_MAX, 3u},
++                };
++                ps.spec_drafts[3] = 21u; ps.spec_drafts[4] = 22u;
++                ps.spec_drafts[5] = 23u; ps.spec_drafts[6] = 24u;
++                CHECK(valid_spec_batch(ps));
++                auto grow_to_5 = +[](Engine &eng, const DraftBatch &batch, uint64_t) {
++                    auto &seq = *eng.slot_seq[batch.slots[0].slot];
++                    for (uint32_t j = 0; j < 5u; ++j) seq.pending_drafts[j] = 31u + j;
++                    seq.pending_draft_count = 5u;
++                    seq.pending_q_deterministic = true;
++                    return HM_ENGINE_OK;
++                };
++                CHECK(resolve_drafts(re, ps, *grow_to_5) == HM_ENGINE_OK);
++                CHECK(valid_spec_batch(ps) && ps.rows.size() == 11u);
++                CHECK(ps.slots[0].token_count == 6u && ps.slots[1].token_count == 5u);
++                CHECK(ps.spec_drafts[0] == 31u && ps.spec_drafts[4] == 35u);
++                CHECK(ps.spec_drafts[6] == 21u && ps.spec_drafts[9] == 24u);
++                CHECK(ps.rows[6].seq_id == 91u && ps.rows[6].token_id == 20u);
++            }
++        }
++    }
++
++    // 6. SuffixStats observe / trim / scrub reset.
+     SuffixStats st{};
+     CHECK(st.trim(16u, 1u) == 16u);
+     for (int i = 0; i < 8; ++i) st.observe(16u, 2u);

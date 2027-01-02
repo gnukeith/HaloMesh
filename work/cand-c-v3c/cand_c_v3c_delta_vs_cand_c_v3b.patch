@@ -1,0 +1,448 @@
+diff --git a/control-plane/src/ffi.rs b/control-plane/src/ffi.rs
+index b6dde34210a7d65fe398395d519ebb5e5c54d29d..bed357f79c96e7e97c4e976a6799fd9000fb1fc5 100644
+--- a/control-plane/src/ffi.rs
++++ b/control-plane/src/ffi.rs
+@@ -3235,7 +3235,8 @@ impl EngineWorker {
+                 && seq.touched_engine
+                 && seq.park_on_finish
+                 && seq.session_key.is_some()
+-                && seq.job.authorized();
++                && seq.job.authorized()
++                && !seq.cancel.load(Ordering::Acquire);
+             let result = match result {
+                 Ok(outcome) if should_park => {
+                     if let Some(cancel) = self.park_seq(seq, outcome) {
+@@ -3957,6 +3958,11 @@ impl EngineWorker {
+                 true,
+             );
+             self.commit_slot_emitted(&mut active[seq_index], slot_index);
++            if active[seq_index].terminal.is_none() {
++                active[seq_index]
++                    .window
++                    .record_if_active(step_id, Instant::now(), step_tokens);
++            }
+         }
+         if min_step_tokens != u64::MAX {
+             self.ema.observe_decode_tokens(min_step_tokens);
+@@ -6860,6 +6866,105 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn adaptive_pure_decode_yield_recovers_window() {
++        let mut mock = AdaptiveMock {
++            decode_tokens_per_step: 1,
++            step_delay: Duration::ZERO,
++            prefill_chunks: Vec::new(),
++            last_step_kind: None,
++            emitted: HashMap::new(),
++        };
++        let mut worker = adaptive_worker(&mut mock, 250.0, HM_MIXED_PREFILL_CHUNK_MAX);
++        worker.ema.decode_step_us = 10_000;
++        worker.ema.prefill_us_per_tok = 250;
++        let now = Instant::now();
++        let mut d1 = adaptive_decoder(2);
++        let mut d2 = adaptive_decoder(3);
++        d1.window.record(now - Duration::from_millis(9_995), 1);
++        d1.window.record(now, 399);
++        d2.window.record(now - Duration::from_millis(9_995), 1);
++        d2.window.record(now, 399);
++        let mut cold = adaptive_seq(1, COLD_PREFILL);
++        cold.max_tokens = 1;
++        let mut active = vec![cold, d1, d2];
++        let mut cancels = Vec::new();
++        let mut cursor = 1;
++        let mut pure_decode_steps = 0usize;
++        let mut mixed_chunks = Vec::new();
++        for _ in 0..10 {
++            let before = mock.prefill_chunks.len();
++            worker.run_mixed_batch(&mut active, &mut cancels, &mut cursor);
++            if mock.prefill_chunks.len() == before {
++                pure_decode_steps += 1;
++            } else {
++                mixed_chunks.push(mock.prefill_chunks[before].1);
++            }
++        }
++        let total_cold_tokens: usize = mixed_chunks.iter().sum();
++        assert_eq!(
++            pure_decode_steps, 1,
++            "expected a single pure-decode yield to evict the expired token; got pure={pure_decode_steps}, chunks={mixed_chunks:?}"
++        );
++        assert!(
++            total_cold_tokens > 1_000,
++            "expected DecodeWindow recovery and fast cold progress; got pure={pure_decode_steps}, chunks={mixed_chunks:?}, total={total_cold_tokens}"
++        );
++    }
++
++    #[test]
++    fn drain_terminals_does_not_park_cancelled_terminal_seq() {
++        let mut mock = AdaptiveMock {
++            decode_tokens_per_step: 1,
++            step_delay: Duration::ZERO,
++            prefill_chunks: Vec::new(),
++            last_step_kind: None,
++            emitted: HashMap::new(),
++        };
++        let mut worker = adaptive_worker(&mut mock, 250.0, HM_MIXED_PREFILL_CHUNK_MAX);
++        let ok = BatchResult {
++            input_tokens: 8,
++            output_tokens: 1,
++            finish_reason: FinishReason::Length,
++            cache_hit_tokens: 0,
++            output_text: String::new(),
++        };
++
++        let mut cancelled = adaptive_seq(1, 8);
++        cancelled.touched_engine = true;
++        cancelled.park_on_finish = true;
++        cancelled.session_key = Some(SessionKey::new(7, 1, [0u8; 32], [0xb2; 16]));
++        cancelled.cancel.store(true, Ordering::Release);
++        cancelled.terminal = Some(Ok(ok.clone()));
++        let mut active = vec![cancelled];
++        let mut pending_cancels = Vec::new();
++        worker.drain_terminals(&mut active, &mut pending_cancels);
++        assert!(
++            worker.parked.is_empty(),
++            "cancelled seq with terminal Ok must never park"
++        );
++        assert_eq!(
++            pending_cancels.len(),
++            1,
++            "cancelled touched seq must enqueue cancel"
++        );
++
++        let mut live = adaptive_seq(2, 8);
++        live.touched_engine = true;
++        live.park_on_finish = true;
++        live.session_key = Some(SessionKey::new(7, 1, [0u8; 32], [0xb3; 16]));
++        live.terminal = Some(Ok(ok));
++        let mut active_live = vec![live];
++        let mut pending_live = Vec::new();
++        worker.drain_terminals(&mut active_live, &mut pending_live);
++        assert_eq!(
++            worker.parked.len(),
++            1,
++            "uncancelled seq with terminal Ok must still park"
++        );
++        assert!(pending_live.is_empty());
++    }
++
+     #[test]
+     fn multimodal_parked_return_preempts_409600_cold_in_mixed_batch() {
+         use crate::session::session_state_hash;
+diff --git a/control-plane/src/http.rs b/control-plane/src/http.rs
+index 0d57d9c1ea2e34eb72e577857b9dd7c33bd879b8..e91fed954b34edd4596fbafcd5adb0e070e0d5a5 100644
+--- a/control-plane/src/http.rs
++++ b/control-plane/src/http.rs
+@@ -1256,7 +1256,8 @@ async fn chat_completions(
+                 on_complete,
+             )
+             .map_err(map_scheduler_error)?;
+-        let mut session_guard = SessionDiscardGuard::new(session_key, &state.scheduler);
++        let mut session_guard =
++            SessionDiscardGuard::new(session_key, &state.scheduler, cancel.clone());
+         let joined = tokio::time::timeout(state.config.backend_timeout, rx)
+             .await
+             .map_err(|_| {
+@@ -1531,11 +1532,16 @@ async fn chat_completions(
+ struct SessionDiscardGuard<'a> {
+     key: Option<SessionKey>,
+     scheduler: &'a Scheduler,
++    cancel: Arc<AtomicBool>,
+ }
+ 
+ impl<'a> SessionDiscardGuard<'a> {
+-    fn new(key: Option<SessionKey>, scheduler: &'a Scheduler) -> Self {
+-        Self { key, scheduler }
++    fn new(key: Option<SessionKey>, scheduler: &'a Scheduler, cancel: Arc<AtomicBool>) -> Self {
++        Self {
++            key,
++            scheduler,
++            cancel,
++        }
+     }
+ 
+     fn disarm(&mut self) {
+@@ -1546,6 +1552,9 @@ impl<'a> SessionDiscardGuard<'a> {
+ impl Drop for SessionDiscardGuard<'_> {
+     fn drop(&mut self) {
+         if let Some(key) = self.key.take() {
++            // Set cancel before enqueueing DiscardSession so release-acquire
++            // ordering on the worker queue prevents parking an unvetted seq.
++            self.cancel.store(true, Ordering::Release);
+             self.scheduler.discard_parked_session(key);
+         }
+     }
+@@ -4944,4 +4953,146 @@ mod tests {
+             "vetted non-streaming response must keep session parked"
+         );
+     }
++
++    #[tokio::test]
++    async fn non_stream_disconnect_during_generation_discards_without_parking() {
++        struct DisconnectMock {
++            entered: Arc<tokio::sync::Notify>,
++            release: Arc<(Mutex<bool>, std::sync::Condvar)>,
++            blocked_once: AtomicBool,
++            cancels: Arc<Mutex<Vec<u32>>>,
++            emitted: Mutex<HashMap<u32, u32>>,
++        }
++
++        struct ReleaseOnDrop(Arc<(Mutex<bool>, std::sync::Condvar)>);
++        impl Drop for ReleaseOnDrop {
++            fn drop(&mut self) {
++                let (mu, cv) = self.0.as_ref();
++                *mu.lock().unwrap_or_else(|e| e.into_inner()) = true;
++                cv.notify_all();
++            }
++        }
++
++        extern "C" fn disconnect_mock_step(
++            ctx: *mut std::ffi::c_void,
++            batch: *const crate::ffi::HmStepBatch,
++            cb: crate::ffi::HmTokenCb,
++            cb_ctx: *mut std::ffi::c_void,
++        ) -> std::ffi::c_int {
++            // SAFETY: test keeps `Box<DisconnectMock>` alive until after `state` joins worker.
++            let mock = unsafe { &*ctx.cast::<DisconnectMock>() };
++            // SAFETY: `EngineWorker` provides an initialized batch for this call.
++            let batch = unsafe { &*batch };
++            for i in 0..batch.n_slots as usize {
++                let slot = &batch.slots[i];
++                if slot.kind == crate::ffi::HM_STEP_KIND_CANCEL {
++                    mock.cancels.lock().expect("cancels lock").push(slot.seq_id);
++                    continue;
++                }
++                if slot.kind == crate::ffi::HM_STEP_KIND_PREFILL
++                    && !mock.blocked_once.swap(true, Ordering::AcqRel)
++                {
++                    mock.entered.notify_one();
++                    let (mu, cv) = mock.release.as_ref();
++                    let guard = mu.lock().expect("release lock");
++                    drop(cv.wait_while(guard, |go| !*go).expect("wait release"));
++                }
++                if slot.flags & crate::ffi::HM_STEP_FLAG_EMIT == 0 {
++                    continue;
++                }
++                let mut emitted = mock.emitted.lock().expect("emitted lock");
++                let next = emitted.entry(slot.seq_id).or_insert(0);
++                let index = *next;
++                *next += 1;
++                drop(emitted);
++                let ev = crate::ffi::HmTokenEvent {
++                    seq_id: slot.seq_id,
++                    token_id: 1,
++                    index,
++                    flags: 0,
++                    step_id: batch.step_id,
++                    text: std::ptr::null(),
++                    text_len: 0,
++                    slot_index: i as u32,
++                };
++                // SAFETY: `ev` lives for the synchronous callback invocation.
++                let rc = unsafe { cb(cb_ctx, &ev) };
++                if rc != 0 {
++                    return rc;
++                }
++            }
++            0
++        }
++
++        let entered = Arc::new(tokio::sync::Notify::new());
++        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
++        let cancels = Arc::new(Mutex::new(Vec::new()));
++        let mock = Box::new(DisconnectMock {
++            entered: entered.clone(),
++            release: release.clone(),
++            blocked_once: AtomicBool::new(false),
++            cancels: cancels.clone(),
++            emitted: Mutex::new(HashMap::new()),
++        });
++        let mock_ptr = std::ptr::from_ref(mock.as_ref())
++            .cast_mut()
++            .cast::<std::ffi::c_void>();
++        // SAFETY: `mock` is declared before `state`, so `state` (and its worker) drops first.
++        let backend: Arc<dyn crate::ffi::Backend> =
++            Arc::new(unsafe { crate::ffi::FfiBackend::new(mock_ptr, disconnect_mock_step) });
++        let (dir, _unused_key, mut state) =
++            make_shutdown_test_state("non-stream-disconnect-ffi", backend, Duration::from_secs(5));
++        let _release_guard = ReleaseOnDrop(release.clone());
++        let raw_key = state
++            .keys
++            .add_key(Some(8), true, false)
++            .expect("armor key")
++            .raw_key;
++        state.armor = Arc::new(StubArmor {
++            outcome: Mutex::new(Some(Ok(ArmorVerdict::Allow))),
++            cancel_on_inspect: None,
++        });
++        let body = r#"{"model":"halomesh-test","stream":false,"thinking_mode":"chat","max_tokens":1,"messages":[{"role":"user","content":"hello"}]}"#;
++        let req1 = Request::builder()
++            .method("POST")
++            .uri("/v1/chat/completions")
++            .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
++            .header(header::CONTENT_TYPE, "application/json")
++            .header(SESSION_HEADER, "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1")
++            .body(Body::from(body))
++            .expect("req1");
++        let state_t1 = state.clone();
++        let task1 = tokio::spawn(async move {
++            let _ = chat_completions(State(state_t1), req1).await;
++        });
++        tokio::time::timeout(Duration::from_secs(5), entered.notified())
++            .await
++            .expect("turn 1 must enter mock_step");
++        task1.abort();
++        let _ = task1.await;
++        {
++            let (mu, cv) = release.as_ref();
++            *mu.lock().expect("release lock") = true;
++            cv.notify_all();
++        }
++        // Flush the worker thread with a second non-session request so Turn 1's
++        // DiscardSession and drain_terminals finish before checking cancels.
++        let req2 = Request::builder()
++            .method("POST")
++            .uri("/v1/chat/completions")
++            .header(header::AUTHORIZATION, format!("Bearer {raw_key}"))
++            .header(header::CONTENT_TYPE, "application/json")
++            .body(Body::from(body))
++            .expect("req2");
++        let resp2 = chat_completions(State(state), req2)
++            .await
++            .expect("probe ok");
++        assert_eq!(resp2.status(), StatusCode::OK);
++        let _ = std::fs::remove_dir_all(&dir);
++        assert_eq!(
++            *cancels.lock().expect("cancels lock"),
++            vec![1, 2],
++            "disconnected Turn 1 must be cancelled instead of parked"
++        );
++    }
+ }
+diff --git a/control-plane/src/scheduler.rs b/control-plane/src/scheduler.rs
+index 7439cfda9b5a6a5302c7958566bbb20070d5ac2b..904f0a944bbcb807a775cd1c35c6732f90c6b64f 100644
+--- a/control-plane/src/scheduler.rs
++++ b/control-plane/src/scheduler.rs
+@@ -684,6 +684,12 @@ impl DecodeWindow {
+         on_time
+     }
+ 
++    pub(crate) fn record_if_active(&mut self, step: u64, at: Instant, count: u64) {
++        if self.step == step {
++            self.record(at, count);
++        }
++    }
++
+     fn slack(
+         &self,
+         now: Instant,
+@@ -796,18 +802,21 @@ impl MixedBudget {
+         use crate::ffi::{HM_MIXED_PREFILL_CHUNK_MAX, HM_MIXED_PREFILL_CHUNK_MIN};
+         let (cap, fixed, minimum, tok_x100) = self.fixed_and_min(histories.len())?;
+         let cost = |rows: usize| fixed.saturating_add(self.row.saturating_mul(rows as u32));
+-        // Cap the tool reservation so a large step_budget never causes
+-        // `minimum + tool > MIXED_GAP` false rejection.
++        let min_steps = (FLOOR as u64).saturating_mul(100).div_ceil(tok_x100) as u32;
++        // Cap the tool reservation against both MIXED_GAP and the remaining
++        // 10s window headroom so `can_fit_minimum` and `grant` agree.
++        let window_tool_cap =
++            minimum.saturating_add(WINDOW.saturating_sub(minimum.saturating_mul(min_steps)) / 2);
+         let tool = if reserve {
+             cost(HM_MIXED_PREFILL_CHUNK_MAX)
+                 .min(self.step)
+                 .min(MIXED_GAP.saturating_sub(minimum))
++                .min(window_tool_cap)
+                 .max(minimum)
+         } else {
+             minimum
+         };
+         let extra = tool.saturating_sub(minimum);
+-        let min_steps = (FLOOR as u64).saturating_mul(100).div_ceil(tok_x100) as u32;
+         if minimum
+             .saturating_mul(min_steps)
+             .saturating_add(extra.saturating_mul(2))
+@@ -1504,6 +1513,83 @@ mod tests {
+         assert_eq!(grant(budget), Some(50));
+     }
+ 
++    #[test]
++    fn adaptive_can_fit_minimum_matches_grant_window_cap() {
++        let now = Instant::now();
++        let ms = Duration::from_millis;
++        let us = Duration::from_micros;
++        let mut fast = DecodeWindow::default();
++        fast.record(now, 400);
++        let dead_zone_cases = [
++            (ms(18), us(250), ms(250), 100u64, Some(16)),
++            (ms(16), us(350), ms(250), 100u64, None),
++            (ms(18_100 / 1000) + us(100), us(250), ms(120), 100u64, None),
++        ];
++        for (decode, row, step, decode_tok_per_step_x100, expected_exact) in dead_zone_cases {
++            let budget = MixedBudget {
++                decode,
++                row,
++                step,
++                cap: 512,
++                decode_tok_per_step_x100,
++            };
++            assert!(
++                budget.can_fit_minimum(2),
++                "expected feasible minimum for {decode:?}/{row:?}/{step:?}/{decode_tok_per_step_x100}"
++            );
++            let granted =
++                budget.grant([&fast, &fast].into_iter(), now, Duration::ZERO, true, false);
++            assert!(
++                granted.is_some(),
++                "dead-zone rejected feasible budget {decode:?}/{row:?}/{step:?}/{decode_tok_per_step_x100}"
++            );
++            if let Some(expected) = expected_exact {
++                assert_eq!(granted, Some(expected));
++            }
++        }
++        // At 4 tok/step, steps_for(399) = 100; 91ms/350us gives minimum = 99.3ms,
++        // so 100 future steps + the current step require 10.0293s > 10s even with reserve=false.
++        let dspine_infeasible_slack = MixedBudget {
++            decode: ms(91),
++            row: us(350),
++            step: ms(250),
++            cap: 512,
++            decode_tok_per_step_x100: 400,
++        };
++        assert_eq!(
++            dspine_infeasible_slack.grant(
++                [&fast, &fast].into_iter(),
++                now,
++                Duration::ZERO,
++                false,
++                false
++            ),
++            None
++        );
++        for infeasible in [
++            MixedBudget {
++                decode: ms(25),
++                row: us(250),
++                step: ms(250),
++                cap: 512,
++                decode_tok_per_step_x100: 100,
++            },
++            MixedBudget {
++                decode: ms(130),
++                row: us(250),
++                step: ms(250),
++                cap: 512,
++                decode_tok_per_step_x100: 400,
++            },
++        ] {
++            assert!(!infeasible.can_fit_minimum(2));
++            assert_eq!(
++                infeasible.grant([&fast, &fast].into_iter(), now, Duration::ZERO, true, false),
++                None
++            );
++        }
++    }
++
+     #[test]
+     fn burst_guard_releases_even_when_fabric_state_was_poisoned() {
+         let gate = FabricGate::new();

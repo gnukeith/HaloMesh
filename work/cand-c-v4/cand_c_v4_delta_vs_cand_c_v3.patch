@@ -1,0 +1,1726 @@
+diff --git a/kernels/runtime/src/collectives.cpp b/kernels/runtime/src/collectives.cpp
+index 554ce2ee779c334ffca401f9318ac7f747b05478..b6e411d48ac6cd6613d2c9b30c808e2315284ece 100644
+--- a/kernels/runtime/src/collectives.cpp
++++ b/kernels/runtime/src/collectives.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime_internal.hpp"
++#include "dist_index.hpp"
+ #include "worker_command.hpp"
+ #include <chrono>
+ #include <cmath>
+@@ -580,6 +581,91 @@ hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t lo
+     return gather_columns(e,local,1,local_rows,row_off,total_rows,full,ShardSplit::Rows);
+ }
+ 
++static_assert(dist_idx::kDefaultWireCapBytes == kGatherBytes);
++static_assert(dist_idx::kDefaultWireCapBytes <= kRdmaMaxPayload);
++static_assert(dist_idx::kMaxContext == HM_CONTEXT_MAX);
++static_assert(dist_idx::kMaxBatchRows == kMaxRows);
++static_assert(dist_idx::kTopTokens == HM_TOP_TOKENS);
++static_assert(dist_idx::kTopBlocks == HM_TOP_BLOCKS);
++static_assert(dist_idx::kDeviceErrInvalidArg == HM_INVALID_ARGUMENT);
++static_assert(dist_idx::kDeviceErrNonfinite == HM_NONFINITE);
++static_assert(HM_OK == 0);
++
++static hm_engine_status_t post_host_gather(Engine &lane, const RawGather &g,
++                                           PipeSignals **out_sig, uint64_t *out_ticket) {
++    auto &e = lane.owner ? *lane.owner : lane;
++    auto &pipe = *lane.pipe;
++    auto &w = e.worker;
++    return pipe.turns.submit(lane.owner != nullptr, [&] {
++        auto fail = [&](hm_engine_status_t status) {
++            e.fabric_fatal.store(true, std::memory_order_release);
++            return status;
++        };
++        auto st = drain_pipe(e);
++        if (st != HM_ENGINE_OK) return fail(st);
++        if (e.fabric_fatal.load(std::memory_order_acquire)) return HM_ENGINE_E_RDMA;
++        if (!e.fabric_slots || e.fabric_slots > std::size(pipe.reads) ||
++            !w.thread.joinable() || lane.ticket >= HM_RDMA_SIGNAL_ERROR - 1)
++            return fail(HM_ENGINE_E_PROTOCOL);
++        auto &old = pipe.reads[pipe.cursor++ % e.fabric_slots];
++        if (old.consumed && !wait_ready(old.consumed, old.ticket, &e.fabric_fatal))
++            return fail(HM_ENGINE_E_HIP);
++        const auto ticket = ++lane.ticket;
++        auto &f = *lane.signals;
++        __atomic_store_n(&f.produced, ticket, __ATOMIC_RELEASE);
++        w.job = {&f, ticket, g.bytes[e.cfg.rank], g};
++        w.state.store(Worker::Async);
++        w.state.notify_one();
++        old = {};
++        *out_sig = &f;
++        *out_ticket = ticket;
++        return HM_ENGINE_OK;
++    });
++}
++
++hm_engine_status_t allgather_index_chunk(Engine &lane,
++                                         const size_t offsets[HM_RDMA_WORLD_SIZE],
++                                         const size_t bytes[HM_RDMA_WORLD_SIZE],
++                                         uint8_t *wire_buf) {
++    auto &root = lane.owner ? *lane.owner : lane;
++    if (!wire_buf || !root.fabric.connected || !root.fabric.rdma ||
++        root.cfg.rank >= HM_RDMA_WORLD_SIZE)
++        return HM_ENGINE_E_RDMA;
++    size_t total = 0;
++    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
++        if (!bytes[r] || (offsets[r] % sizeof(uint32_t)) || (bytes[r] % sizeof(uint32_t)) ||
++            offsets[r] > kGatherBytes || bytes[r] > kGatherBytes - offsets[r] ||
++            bytes[r] > kGatherBytes - total)
++            return HM_ENGINE_E_PROTOCOL;
++        total += bytes[r];
++    }
++    for (unsigned a = 0; a < HM_RDMA_WORLD_SIZE; ++a)
++        for (unsigned b = a + 1u; b < HM_RDMA_WORLD_SIZE; ++b)
++            if (offsets[a] < offsets[b] + bytes[b] && offsets[b] < offsets[a] + bytes[a])
++                return HM_ENGINE_E_PROTOCOL;
++    RawGather g{};
++    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
++        g.offsets[r] = offsets[r];
++        g.bytes[r] = bytes[r];
++    }
++    g.buffer = wire_buf;
++    if (!lane.pipe) {
++        auto st = gather_bytes(root, g);
++        if (st != HM_ENGINE_OK) root.fabric_fatal.store(true, std::memory_order_release);
++        return st;
++    }
++    PipeSignals *sig = nullptr;
++    uint64_t ticket = 0;
++    auto st = post_host_gather(lane, g, &sig, &ticket);
++    if (st != HM_ENGINE_OK) return st;
++    if (!wait_ready(&sig->done, ticket, &root.fabric_fatal, &root.worker.stop_requested) ||
++        !valid_signal(__atomic_load_n(&sig->done, __ATOMIC_ACQUIRE), ticket)) {
++        root.fabric_fatal.store(true, std::memory_order_release);
++        return HM_ENGINE_E_RDMA;
++    }
++    return HM_ENGINE_OK;
++}
++
+ hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_t per_rank_bytes,
+                                          void *dst_3x) {
+     if (!e.fabric.connected || !e.fabric.rdma || !local_src || !dst_3x || !per_rank_bytes ||
+diff --git a/kernels/runtime/src/dist_index.hpp b/kernels/runtime/src/dist_index.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f9ea96564d2549df2790964cf868ea52edbf09a
+--- /dev/null
++++ b/kernels/runtime/src/dist_index.hpp
+@@ -0,0 +1,282 @@
++#ifndef HM_RUNTIME_DIST_INDEX_HPP
++#define HM_RUNTIME_DIST_INDEX_HPP
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++
++namespace hmrt::dist_idx {
++
++// Exact 3-way rank-distributed ownership contract for dense index layers
++// (DeepSeek layers 2, 8, 14 half-rate and layer 20 full-rate with candidate blocks).
++// Compact layers (24, 28, 32, 36) consume layer 20's gathered candidate blocks locally.
++constexpr uint32_t kWorldSize = 3u;
++constexpr uint32_t kTopTokens = 512u;
++constexpr uint32_t kTopBlocks = 2048u;
++constexpr uint32_t kPad = UINT32_MAX;
++constexpr uint32_t kMaxContext = 1048576u;
++constexpr uint32_t kMaxBatchRows = 8192u;
++constexpr uint32_t kPageTokens = 128u;
++
++// A31 DeepSeek crossover minima (strictly profitable across MF/MS/HF/HS at 400K and 512K).
++constexpr uint32_t kDecodeMinRows = 3u;
++constexpr uint32_t kPrefillMinRows = 4u;
++
++// Wire status bits (distinct from hm_status_t enum; mapped explicitly below).
++constexpr uint32_t kStatusNonfinite = 1u;
++constexpr uint32_t kStatusBadPage = 2u;
++constexpr uint32_t kStatusProtocol = 4u;
++constexpr uint32_t kStatusMask = kStatusNonfinite | kStatusBadPage | kStatusProtocol;
++
++// Matching hm_status_t values in halomesh_kernels.h (static_asserted in collectives.cpp).
++constexpr uint32_t kDeviceErrInvalidArg = 1u;
++constexpr uint32_t kDeviceErrNonfinite = 3u;
++
++constexpr size_t kHalfIdWords = kTopTokens;
++constexpr size_t kLayer20IdWords = kTopTokens + kTopBlocks;
++constexpr size_t kHalfStrideWords = 1u + kHalfIdWords;       // 513 words = 2052 B/row
++constexpr size_t kLayer20StrideWords = 1u + kLayer20IdWords; // 2561 words = 10244 B/row
++
++// Default RDMA coherent staging cap matches kGatherBytes (4096 * 1280 * 2 = 10 MiB).
++constexpr size_t kDefaultWireCapBytes = 4096u * 1280u * 2u;
++
++constexpr size_t id_words(bool candidates) {
++    return candidates ? kLayer20IdWords : kHalfIdWords;
++}
++constexpr size_t stride_words(bool candidates) {
++    return candidates ? kLayer20StrideWords : kHalfStrideWords;
++}
++constexpr size_t stride_bytes(bool candidates) {
++    return stride_words(candidates) * sizeof(uint32_t);
++}
++
++// Balanced chunk cap per rank so all 3 ranks transmit simultaneously in each sub-exchange
++// without exceeding wire_cap_bytes.
++constexpr uint32_t per_rank_cap(bool candidates, size_t wire_cap_bytes = kDefaultWireCapBytes) {
++    const size_t sb = stride_bytes(candidates);
++    const size_t max_total_rows = wire_cap_bytes / sb;
++    const size_t cap = max_total_rows / kWorldSize;
++    return cap > UINT32_MAX ? UINT32_MAX : static_cast<uint32_t>(cap);
++}
++
++constexpr size_t kHalfPeerSlotWords = size_t(per_rank_cap(false)) * kHalfIdWords;
++constexpr size_t kLayer20PeerSlotWords = size_t(per_rank_cap(true)) * kLayer20IdWords;
++constexpr size_t kPeerSlotWords =
++    kLayer20PeerSlotWords > kHalfPeerSlotWords ? kLayer20PeerSlotWords : kHalfPeerSlotWords;
++constexpr size_t kHostScratchWords = 2u * kPeerSlotWords;
++
++static_assert(per_rank_cap(false) == 1703u);
++static_assert(per_rank_cap(true) == 341u);
++static_assert(size_t(per_rank_cap(false)) * kWorldSize * stride_bytes(false) <=
++              kDefaultWireCapBytes);
++static_assert(size_t(per_rank_cap(true)) * kWorldSize * stride_bytes(true) <=
++              kDefaultWireCapBytes);
++
++// Exact row ownership partition matching a31::boundary: rank i owns [boundary(R, i), boundary(R, i+1)).
++constexpr uint32_t boundary(uint32_t rows, uint32_t i) {
++    const uint32_t rem = rows % kWorldSize;
++    return (rows / kWorldSize) * i + (i < rem ? i : rem);
++}
++
++constexpr bool eligible(bool enabled, uint32_t world_size, uint32_t rank,
++                        uint32_t total_rows, uint32_t n_groups,
++                        bool compact, bool in_graph, bool is_prefill) {
++    const uint32_t min_rows = is_prefill ? kPrefillMinRows : kDecodeMinRows;
++    return enabled && world_size == kWorldSize && rank < kWorldSize &&
++           !compact && !in_graph && n_groups > kTopTokens &&
++           total_rows >= min_rows && total_rows <= kMaxBatchRows;
++}
++
++constexpr uint32_t chunk_count(uint32_t total_rows, bool candidates,
++                               size_t wire_cap_bytes = kDefaultWireCapBytes) {
++    if (!total_rows || total_rows > kMaxBatchRows) return 0u;
++    const uint32_t cap = per_rank_cap(candidates, wire_cap_bytes);
++    if (!cap) return 0u;
++    const uint32_t max_owner = boundary(total_rows, 1u) - boundary(total_rows, 0u);
++    return (max_owner + cap - 1u) / cap;
++}
++
++struct ChunkPlan {
++    uint32_t row_lo[kWorldSize]{};
++    uint32_t row_hi[kWorldSize]{};
++    uint32_t row_count[kWorldSize]{};
++    size_t byte_offsets[kWorldSize]{};
++    size_t byte_lengths[kWorldSize]{};
++    size_t total_bytes = 0;
++};
++
++inline bool build_chunk_plan(uint32_t total_rows, bool candidates, uint32_t chunk_idx,
++                             size_t wire_cap_bytes, ChunkPlan &out) {
++    out = {};
++    const uint32_t n_chunks = chunk_count(total_rows, candidates, wire_cap_bytes);
++    if (!n_chunks || chunk_idx >= n_chunks) return false;
++    const uint32_t cap = per_rank_cap(candidates, wire_cap_bytes);
++    const size_t sb = stride_bytes(candidates);
++    const size_t off_rows = size_t(chunk_idx) * cap;
++    size_t cursor = 0;
++    for (uint32_t r = 0; r < kWorldSize; ++r) {
++        const uint32_t b0 = boundary(total_rows, r);
++        const uint32_t b1 = boundary(total_rows, r + 1u);
++        const uint32_t owned = b1 - b0;
++        const uint32_t lo = off_rows < owned ? uint32_t(b0 + off_rows) : b1;
++        const uint32_t hi = off_rows + cap < owned ? uint32_t(b0 + off_rows + cap) : b1;
++        const uint32_t cnt = hi - lo;
++        // Empty trailing slice still sends one u32 status word so errors propagate.
++        const size_t len = cnt ? size_t(cnt) * sb : sizeof(uint32_t);
++        if (cnt && len / sb != cnt) return false;
++        if (len > wire_cap_bytes || cursor > wire_cap_bytes - len) return false;
++        out.row_lo[r] = lo;
++        out.row_hi[r] = hi;
++        out.row_count[r] = cnt;
++        out.byte_offsets[r] = cursor;
++        out.byte_lengths[r] = len;
++        cursor += len;
++    }
++    out.total_bytes = cursor;
++    return true;
++}
++
++constexpr uint32_t map_device_error(uint32_t raw_err, bool &fatal) {
++    fatal = false;
++    if (raw_err == 0u) return 0u;
++    if (raw_err == kDeviceErrNonfinite) return kStatusNonfinite;
++    if (raw_err == kDeviceErrInvalidArg) return kStatusBadPage;
++    fatal = true;
++    return kStatusProtocol;
++}
++
++inline bool pages_valid_for_row(const uint32_t *pages, size_t table_stride,
++                                uint32_t page_count, uint32_t len, uint32_t cr) {
++    if ((cr != 1u && cr != 2u) || len > kMaxContext / cr) return false;
++    if (!len) return true;
++    if (!pages || !page_count) return false;
++    const uint32_t need = ((len - 1u) * cr) / kPageTokens + 1u;
++    if (need > table_stride) return false;
++    for (uint32_t p = 0; p < need; ++p)
++        if (pages[p] >= page_count) return false;
++    return true;
++}
++
++inline bool pack_frame(bool candidates, uint32_t status, uint32_t row_count,
++                       const uint32_t *tokens, const uint32_t *blocks,
++                       uint32_t *out_words, size_t out_cap_words) {
++    if (!out_words) return false;
++    if (!row_count) {
++        if (out_cap_words < 1u) return false;
++        out_words[0] = status;
++        return true;
++    }
++    const size_t sw = stride_words(candidates);
++    if (row_count > SIZE_MAX / sw || out_cap_words < size_t(row_count) * sw) return false;
++    if (!status && (!tokens || (candidates && !blocks))) return false;
++    for (uint32_t i = 0; i < row_count; ++i) {
++        uint32_t *dst = out_words + size_t(i) * sw;
++        dst[0] = status;
++        if (status) {
++            std::fill(dst + 1u, dst + sw, kPad);
++            continue;
++        }
++        std::memcpy(dst + 1u, tokens + size_t(i) * kTopTokens, kTopTokens * sizeof(uint32_t));
++        if (candidates) {
++            std::memcpy(dst + 1u + kTopTokens, blocks + size_t(i) * kTopBlocks,
++                        kTopBlocks * sizeof(uint32_t));
++        }
++    }
++    return true;
++}
++
++inline bool validate_id_list(const uint32_t *ids, uint32_t cap, uint32_t valid_count) {
++    for (uint32_t i = 0; i < cap; ++i) {
++        if (i >= valid_count) {
++            if (ids[i] != kPad) return false;
++        } else if (ids[i] >= valid_count || (i && ids[i - 1u] >= ids[i])) {
++            return false;
++        }
++    }
++    return true;
++}
++
++struct PeerOut {
++    uint32_t rank = 0;
++    uint32_t row_lo = 0;
++    uint32_t row_count = 0;
++    uint32_t *tokens = nullptr; // capacity >= row_count * kTopTokens
++    uint32_t *blocks = nullptr; // capacity >= row_count * kTopBlocks when candidates
++};
++
++// Validate all three rank slices (status bits, bounds, strict ascending order,
++// padding, and layer-20 newest-block pin). Copies peer slices only when the
++// entire chunk returns status 0.
++inline uint32_t validate_chunk_frames(bool candidates, uint32_t local_rank,
++                                      const uint32_t *lengths, const ChunkPlan &plan,
++                                      const uint8_t *wire_buf, size_t wire_cap_bytes,
++                                      PeerOut peers[2]) {
++    if (!lengths || !wire_buf || local_rank >= kWorldSize) return kStatusProtocol;
++    const size_t sw = stride_words(candidates);
++    const size_t sb = sw * sizeof(uint32_t);
++    uint32_t status = 0;
++    for (uint32_t r = 0; r < kWorldSize; ++r) {
++        const size_t off = plan.byte_offsets[r];
++        const size_t len_bytes = plan.byte_lengths[r];
++        const uint32_t cnt = plan.row_count[r];
++        const size_t expected = cnt ? size_t(cnt) * sb : sizeof(uint32_t);
++        if (cnt && expected / sb != cnt) return kStatusProtocol;
++        if (len_bytes != expected || (off % sizeof(uint32_t)) != 0 ||
++            off > wire_cap_bytes || len_bytes > wire_cap_bytes - off)
++            return kStatusProtocol;
++        if (cnt && plan.row_hi[r] - plan.row_lo[r] != cnt) return kStatusProtocol;
++        if (!cnt) {
++            uint32_t word = 0;
++            std::memcpy(&word, wire_buf + off, sizeof(word));
++            status |= word;
++            continue;
++        }
++        const uint8_t *base = wire_buf + off;
++        for (uint32_t i = 0; i < cnt; ++i) {
++            const uint8_t *row_ptr = base + size_t(i) * sb;
++            uint32_t row_status = 0;
++            std::memcpy(&row_status, row_ptr, sizeof(row_status));
++            status |= row_status;
++            if (row_status) continue;
++            const uint32_t len = lengths[plan.row_lo[r] + i];
++            if (len > kMaxContext) return kStatusProtocol;
++            const auto *toks = reinterpret_cast<const uint32_t *>(row_ptr + sizeof(uint32_t));
++            if (!validate_id_list(toks, kTopTokens, len)) status |= kStatusProtocol;
++            if (candidates) {
++                const auto *blks = toks + kTopTokens;
++                const uint32_t n_blocks = (len + 7u) / 8u;
++                if (!validate_id_list(blks, kTopBlocks, n_blocks)) status |= kStatusProtocol;
++                else if (len && blks[std::min(kTopBlocks, n_blocks) - 1u] != (len - 1u) / 8u)
++                    status |= kStatusProtocol;
++            }
++        }
++    }
++    if (status & ~kStatusMask) return status | kStatusProtocol;
++    if (status) return status;
++    unsigned p = 0;
++    for (uint32_t r = 0; r < kWorldSize; ++r) {
++        if (r == local_rank) continue;
++        PeerOut &dst = peers[p++];
++        dst.rank = r;
++        dst.row_lo = plan.row_lo[r];
++        dst.row_count = plan.row_count[r];
++        if (!dst.row_count) continue;
++        if (!dst.tokens || (candidates && !dst.blocks)) return kStatusProtocol;
++        const uint8_t *base = wire_buf + plan.byte_offsets[r];
++        for (uint32_t i = 0; i < dst.row_count; ++i) {
++            const uint8_t *src = base + size_t(i) * sb + sizeof(uint32_t);
++            std::memcpy(dst.tokens + size_t(i) * kTopTokens, src, kTopTokens * sizeof(uint32_t));
++            if (candidates) {
++                std::memcpy(dst.blocks + size_t(i) * kTopBlocks,
++                            src + kTopTokens * sizeof(uint32_t),
++                            kTopBlocks * sizeof(uint32_t));
++            }
++        }
++    }
++    return 0u;
++}
++
++} // namespace hmrt::dist_idx
++
++#endif
+diff --git a/kernels/runtime/src/engine.cpp b/kernels/runtime/src/engine.cpp
+index f2088f984db867cc9ef7b8dc4bb53650046a4521..6a1d74b82ce1b0b4cebda42f73828cb080625a28 100644
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime_internal.hpp"
++#include "dist_index.hpp"
+ #include "snapshot.hpp"
+ 
+ #include <hip/hip_runtime.h>
+@@ -118,6 +119,19 @@ void DecodeGraph::reset() {
+     exec = tx = nullptr;
+ }
+ 
++hm_engine_status_t DecodeGraph::reset_checked() {
++    hm_engine_status_t status = HM_ENGINE_OK;
++    if (exec) {
++        const hipError_t rc = hipGraphExecDestroy(static_cast<hipGraphExec_t>(exec));
++        if (rc != hipSuccess) {
++            report_cleanup(rc);
++            status = HM_ENGINE_E_HIP;
++        }
++    }
++    exec = tx = nullptr;
++    return status;
++}
++
+ void report_cleanup(int status) {
+     if (status != hipSuccess)
+         std::fprintf(stderr,"halomesh_runtime: HIP cleanup failed: %s\n",
+@@ -307,6 +321,8 @@ void scrub_host_staging(Engine &e, bool dma_safe) {
+     scrub_host_vec(e.p_raw_buf, true);
+     scrub_host_vec(e.p_raw_batch_buf, true);
+     scrub_host_vec(e.gather_stage_buf, true);
++    scrub_host_vec(e.dist_idx_buf, true);
++    if (e.lane_b) scrub_host_vec(e.lane_b->dist_idx_buf, true);
+     if (e.dspine2_host_stage && e.dspine2_host_stage_bytes)
+         explicit_bzero(e.dspine2_host_stage, e.dspine2_host_stage_bytes);
+ }
+@@ -503,6 +519,11 @@ bool workspace_free(Engine &e) {
+     e.graphs.clear();
+     for (auto &graph : e.long_attn_graphs) graph.reset();
+     e.long_attn_graphs.clear();
++    if (e.mr_ffn_graphs) {
++        (void)e.mr_ffn_graphs->destroy_all(
++            [](DecodeGraph &g) { return g.reset_checked() == HM_ENGINE_OK; });
++        e.mr_ffn_graphs.reset();
++    }
+     std::fill_n(e.warmed,std::size(kDecodeRows),false);
+     std::fill_n(e.ffn_warmed,std::size(kDecodeRows),false);
+     std::fill_n(e.long_attn_warmed,std::size(kDecodeRows),false);
+@@ -633,6 +654,7 @@ static void *coherent_alloc(size_t bytes, void *);
+ static hm_engine_status_t init_lanes(Engine &e) {
+     e.gather_buf = static_cast<uint8_t *>(coherent_alloc(kGatherBytes*(1+unsigned(e.pingpong)),nullptr));
+     if (!e.gather_buf) return HM_ENGINE_E_HIP;
++    if (e.dist_index) e.dist_idx_buf.assign(dist_idx::kHostScratchWords, 0u);
+     if (!e.pingpong) return HM_ENGINE_OK;
+     auto &b = *(e.lane_b = std::make_unique<Engine>());
+     b.owner = &e;
+@@ -642,8 +664,10 @@ static hm_engine_status_t init_lanes(Engine &e) {
+     b.pair_qkv = e.pair_qkv;
+     b.kv_unpack_reuse = e.kv_unpack_reuse;
+     b.tier1_fusions = e.tier1_fusions;
++    b.dist_index = e.dist_index;
+     b.grouped_min = e.grouped_min;
+     b.gather_buf = e.gather_buf+kGatherBytes;
++    if (b.dist_index) b.dist_idx_buf.assign(dist_idx::kHostScratchWords, 0u);
+     b.slot_seq.resize(kMaxSeqSlots);
+     hipStream_t stream;
+     if (hipStreamCreateWithFlags(&stream,hipStreamNonBlocking) != hipSuccess) return HM_ENGINE_E_HIP;
+@@ -1017,7 +1041,7 @@ bool runtime_options(Engine &e) {
+         return r.ec == std::errc{} && r.ptr == end && x >= lo && x <= hi;
+     };
+     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
+-    uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0;
++    uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0, mr_ffn = 0, dist_idx_opt = 0;
+     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
+         !number("HALOMESH_VISION_WMMA_ATTN",e.vision_wmma,0,1) ||
+         !number("HALOMESH_VISION_SLICE_LAYERS",e.vision_slice,0,32) ||
+@@ -1027,9 +1051,11 @@ bool runtime_options(Engine &e) {
+         !number("HALOMESH_V16_PAIR_QKV", pair, 0, 1) ||
+         !number("HALOMESH_CP_GRAPH", cp, 0, 1) ||
+         !number("HALOMESH_TIER1_FUSIONS", tier1, 0, 1) ||
++        !number("HALOMESH_DIST_INDEX", dist_idx_opt, 0, 1) ||
+         !number("HALOMESH_RDMA_ZEROCOPY", zero, 0, 1) ||
+         !number("HALOMESH_GPU_SPIN_SYNC", spin, 0, 1) ||
+         !number("HALOMESH_HIP_GRAPHS", graphs, 0, 1) ||
++        !number("HALOMESH_MULTIRUN_FFN_GRAPHS", mr_ffn, 0, 1) ||
+         !number("HALOMESH_BATCH_SPEC_ADAPTIVE", adaptive, 0, 1) ||
+         !number("HALOMESH_PREFILL_PINGPONG", ping, 0, 1) ||
+         !number("HALOMESH_PREFILL_PINGPONG_MIN", e.pingpong_min, 1, kMaxRows) ||
+@@ -1068,7 +1094,9 @@ bool runtime_options(Engine &e) {
+     e.pair_qkv = pair;
+     e.cp_graph = cp;
+     e.tier1_fusions = tier1;
++    e.dist_index = dist_idx_opt;
+     e.hip_graphs = graphs;
++    e.multirun_ffn_graphs = mr_ffn;
+     e.adaptive = adaptive;
+     e.gpu_spin_sync = spin;
+     e.rdma_zero_copy = zero;
+@@ -1092,11 +1120,12 @@ static uint32_t fabric_readiness_signature(const Engine &e) {
+                          unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
+                          e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
+                          e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
+-                         uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), kInlinePicks,
++                         uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), uint32_t(e.dist_index), kInlinePicks,
+                          e.suffix_limit, e.suffix_min, e.dspark_k, e.dspine2_k, dspine2_prob_bits,
+                          e.spec_max_active, e.spec_multi_k, e.shortlist,
+                          e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
+-                         kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
++                         kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs),
++                         uint32_t(e.multirun_ffn_graphs), uint32_t(e.adaptive),
+                          uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync)})
+         signature = (signature ^ opt) * 16777619u;
+     return signature;
+@@ -1163,6 +1192,12 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
+     } else if (e.hip_graphs) {
+         e.graphs.resize(std::size(kDecodeRows)*2*kLayers*rc.slots);
+         e.long_attn_graphs.resize(std::size(kDecodeRows)*kLayers*rc.slots);
++        if (e.multirun_ffn_graphs) {
++            if (e.mr_ffn_epoch == UINT64_MAX) return HM_ENGINE_E_PROTOCOL;
++            e.mr_ffn_graphs = std::make_unique<MrFfnTable<DecodeGraph>>(
++                MrFfnEpoch{++e.mr_ffn_epoch, rc.slots});
++            if (!e.mr_ffn_graphs->enabled()) return HM_ENGINE_E_INVALID;
++        }
+     }
+     rc.max_payload_bytes = uint32_t(kRdmaMaxPayload);
+     rc.qps_per_peer = cfg.qps_per_peer;
+@@ -1935,6 +1970,8 @@ static hm_engine_status_t merge_purge_status(hm_engine_status_t cur, hm_engine_s
+ // Run between steps, in the same slot order on every rank. Even an I/O
+ // failure participates in the acknowledgement so a peer cannot serve stale data.
+ static hm_engine_status_t purge_rank(Engine &e, uint64_t scope, ScopeOp op) {
++    // Disable multi-run FFN graph admission immediately; a failed purge must never re-enable it.
++    if (e.mr_ffn_graphs) e.mr_ffn_graphs->disable_admission();
+     const bool strict = op == ScopeOp::Revoke;
+     hm_engine_status_t local_st = HM_ENGINE_OK;
+     const bool worker_idle =
+@@ -2055,6 +2092,33 @@ static hm_engine_status_t purge_rank(Engine &e, uint64_t scope, ScopeOp op) {
+     } catch (...) {
+         local_st = merge_purge_status(local_st, HM_ENGINE_E_LOAD);
+     }
++    if (e.mr_ffn_graphs) {
++        const bool can_retire = can_touch_gpu && snapshot_drained && lane_b_synced;
++        bool synced = main_stream_synced;
++        const bool has_execs = e.mr_ffn_graphs->executable_count() > 0;
++        if (can_retire && !synced && has_execs) {
++            if (hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) == hipSuccess)
++                synced = true;
++            else
++                local_st = merge_purge_status(local_st, HM_ENGINE_E_HIP);
++        }
++        if (can_retire && (synced || !has_execs)) {
++            if (e.mr_ffn_epoch == UINT64_MAX) {
++                local_st = merge_purge_status(local_st, HM_ENGINE_E_PROTOCOL);
++            } else {
++                const uint64_t next_epoch = e.mr_ffn_epoch + 1u;
++                const bool ok = e.mr_ffn_graphs->invalidate_after_fence(
++                    MrFfnEpoch{next_epoch, e.fabric_slots},
++                    [](DecodeGraph &g) { return g.reset_checked() == HM_ENGINE_OK; });
++                if (ok) {
++                    e.mr_ffn_epoch = next_epoch;
++                    if (local_st != HM_ENGINE_OK) e.mr_ffn_graphs->disable_admission();
++                } else {
++                    local_st = merge_purge_status(local_st, HM_ENGINE_E_HIP);
++                }
++            }
++        }
++    }
+     try {
+         if (e.snapshot_files && !e.snapshot_files->purge(scope))
+             local_st = merge_purge_status(local_st, HM_ENGINE_E_LOAD);
+diff --git a/kernels/runtime/src/forward.cpp b/kernels/runtime/src/forward.cpp
+index 5d4232ccf54c666fc98ca02134adda0002c0b24d..19a2549d102bd0a55020c176e96baef1f0fce5e1 100644
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -1,8 +1,10 @@
+ #include "runtime_internal.hpp"
++#include "dist_index.hpp"
+ 
+ #include <hip/hip_runtime.h>
+ #include <algorithm>
+ #include <cmath>
++#include <cstdio>
+ #include <cstring>
+ #include <optional>
+ #include <vector>
+@@ -593,60 +595,225 @@ static hm_engine_status_t project_compressor(Engine &e, const ModelWeights::Laye
+     return st == HM_ENGINE_OK ? project(l.comp_wgate,e.comp_gate_f32,e.tmp_f32) : st;
+ }
+ 
+-static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base, unsigned row,
+-        unsigned count, unsigned n, const AttentionBatch *batch, unsigned slot = 0) {
+-    const bool compact = layer > kCandidateLayer, candidates = layer == kCandidateLayer;
+-    const unsigned cr = compress_ratio(layer), stride = index_stride(n,cr);
+-    if (n <= kIndexTopK) {
+-        ops::fill_identity_topk(e.row_pos_dev+base+row,cr,count,e.topk_pos+(base+row)*kIndexTopK,
+-                                candidates ? e.cand_ids+(base+row)*kCandidateBlocks : nullptr);
+-        return HM_ENGINE_OK;
+-    }
++static hm_engine_status_t index_queries_chunk(Engine &e, hm_context ctx, unsigned layer,
++        unsigned base, unsigned row_first, unsigned count, unsigned n,
++        unsigned stride, bool compact, bool candidates, unsigned cap,
++        const AttentionBatch *batch, unsigned slot) {
+     if (!count) return HM_ENGINE_OK;
+-    const unsigned cap = index_chunk_rows(n,compact,cr);
+-    if (!cap) return HM_ENGINE_E_CAPACITY;
+-    const unsigned step = index_chunk_step(count,cap);
+-    auto ctx = ctx_of(e);
++    const unsigned step = index_chunk_step(count, cap);
++    if (!step) return HM_ENGINE_E_CAPACITY;
+     for (unsigned off = 0; off < count; off += step) {
+-        const unsigned m = std::min(step,count-off), first = row+off;
+-        if (batch) ops::multi_tables(e,batch,first,m,stride,false);
+-        else ops::table_fill_rows(e.seq_page_table_tmp,e.page_table_dev+slot*kPageTableStride,
+-                                  m,stride,stride);
++        const unsigned m = std::min(step, count - off), first = row_first + off;
++        if (batch) ops::multi_tables(e, batch, first, m, stride, false);
++        else ops::table_fill_rows(e.seq_page_table_tmp, e.page_table_dev + slot * kPageTableStride,
++                                  m, stride, stride);
+         hm_index ip{};
+-        ip.q = reinterpret_cast<const uint8_t *>(e.index_q_packed)+size_t(first)*32*68;
+-        ip.weights = e.index_weights+first*kIndexHeads;
+-        ip.lengths = e.index_lengths+first;
++        ip.q = reinterpret_cast<const uint8_t *>(e.index_q_packed) + size_t(first) * 32 * 68;
++        ip.weights = e.index_weights + first * kIndexHeads;
++        ip.lengths = e.index_lengths + first;
+         ip.logits = e.index_logits;
+         ip.m = m;
+         ip.n = n;
+-        ip.pages = {e.kv_pages,e.seq_page_table_tmp,stride,e.kv_page_slot_count,
++        ip.pages = {e.kv_pages, e.seq_page_table_tmp, stride, e.kv_page_slot_count,
+                     uint32_t(index_source_enum(layer))};
+-        ip.candidate_ids = compact ? e.cand_ids+(base+first)*kCandidateBlocks : nullptr;
++        ip.candidate_ids = compact ? e.cand_ids + (base + first) * kCandidateBlocks : nullptr;
+         hm_selection sel{};
+         sel.logits = ip.logits;
+         sel.lengths = ip.lengths;
+         sel.candidate_ids = ip.candidate_ids;
+-        sel.positions = reinterpret_cast<int32_t *>(e.topk_pos+(base+first)*kIndexTopK);
++        sel.positions = reinterpret_cast<int32_t *>(e.topk_pos + (base + first) * kIndexTopK);
+         sel.m = m;
+         sel.n = n;
+         sel.scratch = e.index_scratch;
+         sel.scratch_bytes = e.index_scratch_bytes;
+         if (compact) {
+-            if (hm_index_iu8(ctx,ip) != HM_OK || hm_select_tiled(ctx,sel) != HM_OK)
++            if (hm_index_iu8(ctx, ip) != HM_OK || hm_select_tiled(ctx, sel) != HM_OK)
+                 return HM_ENGINE_E_HIP;
+         } else {
+-            size_t blocks = size_t(m)*((n+7)/8);
+-            if (blocks*5 > e.tmp_f32_bytes) return HM_ENGINE_E_CAPACITY;
++            size_t blocks = size_t(m) * ((n + 7) / 8);
++            if (blocks * 5 > e.tmp_f32_bytes) return HM_ENGINE_E_CAPACITY;
+             auto *maxima = reinterpret_cast<uint32_t *>(e.tmp_f32);
+-            if (candidates) sel.block_ids = e.cand_ids+(base+first)*kCandidateBlocks;
+-            else sel.blocks = reinterpret_cast<uint8_t *>(maxima+blocks);
+-            if (hm_index_iu8_with_maxima(ctx,ip,maxima) != HM_OK ||
+-                hm_select_tiled_with_maxima(ctx,sel,maxima) != HM_OK) return HM_ENGINE_E_HIP;
++            if (candidates) sel.block_ids = e.cand_ids + (base + first) * kCandidateBlocks;
++            else sel.blocks = reinterpret_cast<uint8_t *>(maxima + blocks);
++            if (hm_index_iu8_with_maxima(ctx, ip, maxima) != HM_OK ||
++                hm_select_tiled_with_maxima(ctx, sel, maxima) != HM_OK) return HM_ENGINE_E_HIP;
+         }
+     }
+     return HM_ENGINE_OK;
+ }
+ 
++static hm_engine_status_t index_queries_dist(Engine &e, unsigned layer, unsigned base,
++        unsigned row, unsigned count, unsigned n, unsigned cr, unsigned stride,
++        bool candidates, unsigned cap, const AttentionBatch *batch, unsigned slot) {
++    auto &root = e.owner ? *e.owner : e;
++    const auto &plan = root.plan;
++    if (!e.gather_buf || e.dist_idx_buf.size() < dist_idx::kHostScratchWords)
++        return HM_ENGINE_E_CAPACITY;
++    if (root.cfg.world_size != dist_idx::kWorldSize || root.cfg.rank >= dist_idx::kWorldSize ||
++        (cr != 1u && cr != 2u) || size_t(base) + row + count > plan.rows.size())
++        return HM_ENGINE_E_PROTOCOL;
++    auto stream = static_cast<hipStream_t>(e.stream);
++    std::array<uint32_t, kMaxRows> lengths{};
++    for (uint32_t i = 0; i < count; ++i) {
++        const uint32_t pos = plan.rows[base + row + i].abs_pos;
++        if (pos >= HM_CONTEXT_MAX) return HM_ENGINE_E_PROTOCOL;
++        const uint32_t len = (pos + 1u) / cr;
++        if (len > n || len > HM_CONTEXT_MAX / cr) return HM_ENGINE_E_PROTOCOL;
++        lengths[i] = len;
++    }
++    // Every rank validates reachable local page mappings for ALL rows, including non-owned rows.
++    uint32_t local_status = 0;
++    std::array<uint32_t, kMaxSeqSlots> max_len{};
++    std::array<bool, kMaxSeqSlots> touched{};
++    if (batch) {
++        for (unsigned bi = 0; bi < batch->size; ++bi) {
++            const auto &a = batch->entries[bi];
++            const uint32_t lo = std::max<uint32_t>(a.row, row);
++            const uint32_t hi = std::min<uint32_t>(a.row + a.count, row + count);
++            if (lo >= hi) continue;
++            if (a.slot >= uint32_t(kMaxSeqSlots) || !e.slot_seq[a.slot])
++                return HM_ENGINE_E_PROTOCOL;
++            touched[a.slot] = true;
++            max_len[a.slot] = std::max(max_len[a.slot], lengths[hi - 1u - row]);
++        }
++    } else {
++        if (slot >= uint32_t(kMaxSeqSlots) || !e.slot_seq[slot]) return HM_ENGINE_E_PROTOCOL;
++        touched[slot] = true;
++        max_len[slot] = lengths[count - 1u];
++    }
++    for (unsigned s = 0; s < uint32_t(kMaxSeqSlots); ++s) {
++        if (!touched[s]) continue;
++        const auto &pages = e.slot_seq[s]->pages;
++        if (!dist_idx::pages_valid_for_row(pages.data(), pages.size(), e.kv_page_slot_count,
++                                           max_len[s], cr))
++            local_status |= dist_idx::kStatusBadPage;
++    }
++    const uint32_t me = root.cfg.rank;
++    const uint32_t own_lo = dist_idx::boundary(count, me);
++    const uint32_t own_hi = dist_idx::boundary(count, me + 1u);
++    auto ctx = ctx_of(e);
++    if (!local_status) {
++        auto st = index_queries_chunk(e, ctx, layer, base, row + own_lo, own_hi - own_lo,
++                                      n, stride, false, candidates, cap, batch, slot);
++        if (st != HM_ENGINE_OK) {
++            root.fabric_fatal.store(true, std::memory_order_release);
++            return st;
++        }
++    }
++    // Sync before reading sticky device_error (never cleared here) and before reusing gather_buf.
++    uint32_t raw_err = 0;
++    if (e.device_error &&
++        hipMemcpyAsync(&raw_err, e.device_error, sizeof(raw_err), hipMemcpyDeviceToHost, stream) !=
++            hipSuccess) {
++        root.fabric_fatal.store(true, std::memory_order_release);
++        return HM_ENGINE_E_HIP;
++    }
++    if (hipStreamSynchronize(stream) != hipSuccess) {
++        root.fabric_fatal.store(true, std::memory_order_release);
++        return HM_ENGINE_E_HIP;
++    }
++    bool fatal_gpu_err = false;
++    local_status |= dist_idx::map_device_error(raw_err, fatal_gpu_err);
++    const uint32_t n_chunks = dist_idx::chunk_count(count, candidates, kGatherBytes);
++    if (!n_chunks) return HM_ENGINE_E_CAPACITY;
++    for (uint32_t c = 0; c < n_chunks; ++c) {
++        dist_idx::ChunkPlan cp{};
++        if (!dist_idx::build_chunk_plan(count, candidates, c, kGatherBytes, cp))
++            return HM_ENGINE_E_PROTOCOL;
++        const uint32_t my_rows = cp.row_count[me];
++        uint32_t *tok_src = nullptr, *blk_src = nullptr;
++        if (!local_status && my_rows) {
++            tok_src = e.dist_idx_buf.data();
++            const size_t src_off = size_t(base) + row + cp.row_lo[me];
++            if (hipMemcpyAsync(tok_src, e.topk_pos + src_off * kIndexTopK,
++                               size_t(my_rows) * kIndexTopK * sizeof(uint32_t),
++                               hipMemcpyDeviceToHost, stream) != hipSuccess) {
++                root.fabric_fatal.store(true, std::memory_order_release);
++                return HM_ENGINE_E_HIP;
++            }
++            if (candidates) {
++                blk_src = tok_src + size_t(my_rows) * kIndexTopK;
++                if (hipMemcpyAsync(blk_src, e.cand_ids + src_off * kCandidateBlocks,
++                                   size_t(my_rows) * kCandidateBlocks * sizeof(uint32_t),
++                                   hipMemcpyDeviceToHost, stream) != hipSuccess) {
++                    root.fabric_fatal.store(true, std::memory_order_release);
++                    return HM_ENGINE_E_HIP;
++                }
++            }
++            if (hipStreamSynchronize(stream) != hipSuccess) {
++                root.fabric_fatal.store(true, std::memory_order_release);
++                return HM_ENGINE_E_HIP;
++            }
++        }
++        auto *local_frame = reinterpret_cast<uint32_t *>(e.gather_buf + cp.byte_offsets[me]);
++        if (!dist_idx::pack_frame(candidates, local_status, my_rows, tok_src, blk_src,
++                                  local_frame, cp.byte_lengths[me] / sizeof(uint32_t)))
++            return HM_ENGINE_E_PROTOCOL;
++        auto st = allgather_index_chunk(e, cp.byte_offsets, cp.byte_lengths, e.gather_buf);
++        if (st != HM_ENGINE_OK) return st;
++        dist_idx::PeerOut peers[2]{};
++        for (unsigned p = 0; p < 2u; ++p) {
++            uint32_t *slot_ptr = e.dist_idx_buf.data() + size_t(p) * dist_idx::kPeerSlotWords;
++            peers[p].tokens = slot_ptr;
++            peers[p].blocks = candidates ? slot_ptr + size_t(dist_idx::per_rank_cap(true)) * kIndexTopK
++                                         : nullptr;
++        }
++        const uint32_t gstat = dist_idx::validate_chunk_frames(
++            candidates, me, lengths.data(), cp, e.gather_buf, kGatherBytes, peers);
++        if (gstat) {
++            std::fprintf(stderr,
++                         "halomesh_runtime: dist_index failed layer=%u chunk=%u/%u status=0x%x "
++                         "local=0x%x raw_err=%u\n",
++                         layer, c, n_chunks, gstat, local_status, raw_err);
++            if (fatal_gpu_err || (gstat & dist_idx::kStatusProtocol))
++                root.fabric_fatal.store(true, std::memory_order_release);
++            return HM_ENGINE_E_HIP;
++        }
++        for (unsigned p = 0; p < 2u; ++p) {
++            if (!peers[p].row_count) continue;
++            const size_t dst_off = size_t(base) + row + peers[p].row_lo;
++            if (hipMemcpyAsync(e.topk_pos + dst_off * kIndexTopK, peers[p].tokens,
++                               size_t(peers[p].row_count) * kIndexTopK * sizeof(uint32_t),
++                               hipMemcpyHostToDevice, stream) != hipSuccess ||
++                (candidates &&
++                 hipMemcpyAsync(e.cand_ids + dst_off * kCandidateBlocks, peers[p].blocks,
++                                size_t(peers[p].row_count) * kCandidateBlocks * sizeof(uint32_t),
++                                hipMemcpyHostToDevice, stream) != hipSuccess)) {
++                root.fabric_fatal.store(true, std::memory_order_release);
++                return HM_ENGINE_E_HIP;
++            }
++        }
++        if (c + 1u < n_chunks && hipStreamSynchronize(stream) != hipSuccess) {
++            root.fabric_fatal.store(true, std::memory_order_release);
++            return HM_ENGINE_E_HIP;
++        }
++    }
++    return HM_ENGINE_OK;
++}
++
++static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base, unsigned row,
++        unsigned count, unsigned n, const AttentionBatch *batch, unsigned slot = 0,
++        bool in_graph = false, bool is_prefill = false) {
++    const bool compact = layer > kCandidateLayer, candidates = layer == kCandidateLayer;
++    const unsigned cr = compress_ratio(layer), stride = index_stride(n,cr);
++    if (n <= kIndexTopK) {
++        ops::fill_identity_topk(e.row_pos_dev+base+row,cr,count,e.topk_pos+(base+row)*kIndexTopK,
++                                candidates ? e.cand_ids+(base+row)*kCandidateBlocks : nullptr);
++        return HM_ENGINE_OK;
++    }
++    if (!count) return HM_ENGINE_OK;
++    const unsigned cap = index_chunk_rows(n,compact,cr);
++    if (!cap) return HM_ENGINE_E_CAPACITY;
++    const auto &root = e.owner ? *e.owner : e;
++    if (dist_idx::eligible(e.dist_index, root.cfg.world_size, root.cfg.rank,
++                           count, n, compact, in_graph || root.cp_capture(), is_prefill)) {
++        return index_queries_dist(e, layer, base, row, count, n, cr, stride,
++                                  candidates, cap, batch, slot);
++    }
++    return index_queries_chunk(e, ctx_of(e), layer, base, row, count, n, stride,
++                               compact, candidates, cap, batch, slot);
++}
++
+ // Finish every source page before scoring the layer. A query indexes only its
+ // own causal prefix, even when a neighbouring sequence has a longer history.
+ static hm_engine_status_t compress_batch(Engine &e, const ModelWeights::LayerW &l,
+@@ -908,7 +1075,11 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+             if (st != HM_ENGINE_OK) return st;
+         }
+         if (idx_src) {
+-            st = index_queries(e,layer,base,0,rows,batch.max_groups,desc);
++            const auto &plan = (e.owner ? e.owner : &e)->plan;
++            const bool any_prefill = std::any_of(runs.begin(), runs.end(), [&](const Run &r) {
++                return plan.slots[r.slot_index].kind == 1;
++            });
++            st = index_queries(e,layer,base,0,rows,batch.max_groups,desc,0,graph,any_prefill);
+             if (st != HM_ENGINE_OK) return st;
+             if (int stage = ext_draft_pick_stage(e.weights(), layer); stage >= 0)
+                 ops::multi_picks(e,desc,unsigned(stage),base);
+@@ -1062,7 +1233,9 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
+             continue;
+         }
+         if (idx_src) {
+-            st = index_queries(e,layer,base,r0,cnt,(p0+cnt)/cr,nullptr,slot);
++            const auto &plan = (e.owner ? e.owner : &e)->plan;
++            const bool is_prefill = plan.slots[run.slot_index].kind == 1;
++            st = index_queries(e,layer,base,r0,cnt,(p0+cnt)/cr,nullptr,slot,graph,is_prefill);
+             if (st != HM_ENGINE_OK) return st;
+         }
+         if (int stage_i = ext_draft_pick_stage(e.weights(), layer); stage_i >= 0) {
+@@ -1417,6 +1590,162 @@ static int graph_shape(const Engine &e, unsigned rows, std::span<const Run> runs
+     return decode_shape(rows, runs.front().p0);
+ }
+ 
++struct MrFfnStepState {
++    bool admitted = false;
++    uint32_t rows = 0;
++    bool verify = false;
++    std::array<uint32_t, kMrFfnMaxRuns> counts{};
++    std::array<MrFfnKey, kLayers> pending_warm{};
++    uint32_t pending_warm_count = 0;
++};
++
++static MrFfnLayerInfo mr_ffn_layer_info(const ModelWeights::LayerW &l) {
++    return MrFfnLayerInfo{
++        .hc_ffn_rows = l.hc_ffn_fn.rows,
++        .experts_count = l.experts_count,
++        .moe_topk = l.moe_topk,
++        .hc_ffn_replicated = l.hc_ffn_fn.replicated,
++        .gate_replicated = l.gate_w.replicated,
++        .gate_is_fp8 = l.gate_w.dtype == DType::F8,
++        .has_experts_dev = l.experts_dev != nullptr,
++        .has_gate_bias = l.gate_bias_all != nullptr,
++    };
++}
++
++static MrFfnBatch build_mr_ffn_batch(const Engine &e, uint32_t rows, std::span<const Run> runs,
++                                     const PromptPartition &parts, const YocoPlan &yoco,
++                                     bool dual) {
++    MrFfnBatch b{};
++    b.runs = uint32_t(runs.size());
++    b.slots = uint32_t(e.plan.slots.size());
++    b.rows = rows;
++    b.base = 0u;
++    b.live = rows;
++    b.original = rows;
++    b.offset = 0u;
++    b.context = HM_CONTEXT_MAX;
++    b.grouped_min = e.grouped_min;
++    b.valid_plan = e.plan.rows.size() == rows && e.mr_ffn_graphs != nullptr;
++    b.hip_graphs = e.hip_graphs;
++    b.multirun_ffn_graphs = e.multirun_ffn_graphs && e.mr_ffn_graphs &&
++                            e.mr_ffn_graphs->enabled();
++    b.replicated = replicated_decode(e.owner ? e.owner->w : e.w);
++    b.verify = e.plan.spec_verify != 0;
++    b.cp = e.cp_graph;
++    b.pipe = e.pipe != nullptr;
++    b.dual = dual;
++    b.ordered = parts.ordered || parts.cut != rows;
++    b.yoco = yoco.active();
++    b.image = e.plan.n_image_rows != 0;
++    b.spec_replay = e.plan.spec_replay != 0;
++    b.tier1_requested = e.tier1_fusions;
++    b.tier1_compiled = HM_TIER1_EAGER_FUSIONS != 0;
++    if (rows <= kMrFfnMaxRuns * kMrFfnMaxRunRows && rows <= e.plan.rows.size()) {
++        for (uint32_t r = 0; r < rows; ++r)
++            if (e.plan.rows[r].kind != 0u) {
++                b.any_nonzero_row_kind = true;
++                break;
++            }
++    }
++    if (runs.size() <= kMrFfnMaxRuns && e.plan.slots.size() == runs.size()) {
++        for (size_t i = 0; i < runs.size(); ++i) {
++            const auto &r = runs[i];
++            const auto &sm = e.plan.slots[i];
++            const bool slot_ok = r.seqslot >= 0 && size_t(r.seqslot) < e.slot_seq.size() &&
++                                 e.slot_seq[r.seqslot] != nullptr;
++            const SeqState *seq = slot_ok ? e.slot_seq[r.seqslot] : nullptr;
++            b.run[i] = MrFfnRun{
++                .plan_slot = r.slot_index,
++                .row = r.row0,
++                .count = r.count,
++                .pos = r.p0,
++                .seq_id = sm.seq_id,
++                .seqslot = r.seqslot,
++                .kind = sm.kind,
++                .active = seq != nullptr && seq->active && seq->seq_id == sm.seq_id &&
++                          seq->slot == r.seqslot,
++                .deferred = sm.deferred,
++                .has_capture = seq != nullptr && seq->captures.size != 0u,
++                .pos_matches_processed = seq != nullptr && seq->processed == r.p0,
++                .prefix_target = sm.prefix.target,
++                .prefix_id = sm.prefix.id,
++            };
++        }
++    }
++    return b;
++}
++
++static hm_engine_status_t run_mr_ffn_stage(Engine &e, MrFfnStepState &mr_ffn,
++                                           const ModelWeights::LayerW &L, int layer, uint32_t n,
++                                           bool normalized, const uint16_t *cur,
++                                           OutputReduction &reduction, auto &&launch) {
++    if (cur != e.h_bf16 && cur != e.h_bf16_b) return HM_ENGINE_E_PROTOCOL;
++    const auto &slot = reduction.slot;
++    if (slot.slot >= e.fabric_slots || !slot.tx) return HM_ENGINE_E_PROTOCOL;
++    const MrFfnStage stage{
++        .layer = uint32_t(layer),
++        .slot = slot.slot,
++        .tx = reinterpret_cast<uintptr_t>(slot.tx),
++        .ffn = true,
++        .engram_in_stage = false,
++        .normalized = normalized,
++        .buffer_b = cur == e.h_bf16_b,
++        .buffer_valid = true,
++        .tier1 = e.tier1_fusions,
++        .u2 = L.experts_u2_dev != nullptr,
++        .mapped = e.rdma_zero_copy,
++    };
++    MrFfnKey key{};
++    if (make_mr_ffn_key_from_counts(e.mr_ffn_graphs->epoch(), mr_ffn.counts, n, mr_ffn.verify,
++                                    stage, mr_ffn_layer_info(L), key) != MrFfnDenyReason::Ok)
++        return HM_ENGINE_E_PROTOCOL;
++    auto destroy_exec = [](DecodeGraph &g) { return g.reset_checked() == HM_ENGINE_OK; };
++    const auto res = e.mr_ffn_graphs->lookup(key);
++    switch (res.action) {
++    case MrFfnLookup::Hit: {
++        if (!res.exec || !res.exec->exec || res.exec->tx != slot.tx) return HM_ENGINE_E_PROTOCOL;
++        const auto st = res.exec->replay(e.stream);
++        if (st != HM_ENGINE_OK) {
++            if (!e.mr_ffn_graphs->record_replay_failure(key, destroy_exec))
++                e.mr_ffn_graphs->disable_admission();
++        }
++        return st;
++    }
++    case MrFfnLookup::Capture: {
++        if (!res.exec) return HM_ENGINE_E_PROTOCOL;
++        auto &g = *res.exec;
++        g.tx = slot.tx;
++        hm_engine_status_t st = g.begin(e.stream);
++        if (st == HM_ENGINE_OK) st = g.end(e.stream, launch(&reduction));
++        if (st != HM_ENGINE_OK) {
++            if (!e.mr_ffn_graphs->abort_capture(key, destroy_exec))
++                e.mr_ffn_graphs->disable_admission();
++            return st;
++        }
++        st = g.replay(e.stream);
++        if (st != HM_ENGINE_OK) {
++            if (!e.mr_ffn_graphs->record_replay_failure(key, destroy_exec))
++                e.mr_ffn_graphs->disable_admission();
++            return st;
++        }
++        return e.mr_ffn_graphs->publish_capture(key) ? HM_ENGINE_OK : HM_ENGINE_E_PROTOCOL;
++    }
++    case MrFfnLookup::MissCold: {
++        const hm_engine_status_t st = launch(&reduction);
++        if (st == HM_ENGINE_OK && mr_ffn.pending_warm_count < kLayers)
++            mr_ffn.pending_warm[mr_ffn.pending_warm_count++] = key;
++        return st;
++    }
++    case MrFfnLookup::MissConflict:
++    case MrFfnLookup::Disabled:
++        return launch(&reduction);
++    case MrFfnLookup::TxMismatch:
++    case MrFfnLookup::Invalid:
++        return HM_ENGINE_E_PROTOCOL;
++    }
++    return HM_ENGINE_E_PROTOCOL;
++}
++
+ struct TargetBatch {
+     unsigned start, count;
+     uint16_t *cur, *next;
+@@ -1439,7 +1768,7 @@ struct TargetBatch {
+ // while persistent state, HC mixes and the output head retain step row indices.
+ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const YocoPlan &yoco,
+         EngramPrefetch::Job &prefetch, int shape, int layer, bool ffn,
+-        bool long_graph = false) {
++        bool long_graph = false, MrFfnStepState *mr_ffn = nullptr) {
+     auto &w = e.weights();
+     auto &L = w.layers[layer];
+     auto ctx = ctx_of(e);
+@@ -1529,8 +1858,20 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
+         hm_engine_status_t st;
+         const bool stage_long_attn = long_graph && !ffn && !is_index_source(layer);
+         const int stage_shape = (long_graph && !ffn && is_index_source(layer)) ? -1 : shape;
+-        if (stage_shape < 0) {
++        const bool stage_mr_ffn = stage_shape < 0 && ffn && mr_ffn && mr_ffn->admitted &&
++                                  !e.cp_capture() && base == 0 && batch.start == 0 &&
++                                  n == batch.count && n == mr_ffn->rows;
++        if (stage_shape < 0 && !stage_mr_ffn) {
+             st = launch(nullptr);
++        } else if (stage_mr_ffn) {
++            if (source.original != n || source.offset != 0) return HM_ENGINE_E_PROTOCOL;
++            OutputReduction reduction;
++            st = reduction.begin(e, n * kHidden, true);
++            if (st != HM_ENGINE_OK) return st;
++            st = run_mr_ffn_stage(e, *mr_ffn, L, layer, n, batch.normalized, cur, reduction,
++                                  launch);
++            if (st != HM_ENGINE_OK) return st;
++            st = reduction.finish(e, e.moe_f32, e.ffn_out_x, direct);
+         } else {
+             // acquire waits for the previous post reader. No transport call,
+             // host wait or Engram I/O is permitted inside the capture.
+@@ -1716,11 +2057,35 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
+         if (hipMemcpyAsync(e.decode,e.arg_host_buf,sizeof(d),hipMemcpyHostToDevice,
+                            static_cast<hipStream_t>(e.stream)) != hipSuccess) return HM_ENGINE_E_HIP;
+     }
++    MrFfnStepState mr_ffn{};
++    if (shape < 0 && !long_graph && e.mr_ffn_graphs) {
++        auto batch = build_mr_ffn_batch(e, rows, runs, parts, yoco, dual);
++        auto reason = check_mr_ffn_batch(batch);
++        if (reason == MrFfnDenyReason::Ok) {
++            const auto &layers = e.weights().layers;
++            if (layers.size() < kLayers) reason = MrFfnDenyReason::BadLayer;
++            else {
++                for (int l = 0; l < kLayers; ++l) {
++                    reason = check_mr_ffn_layer(mr_ffn_layer_info(layers[l]));
++                    if (reason != MrFfnDenyReason::Ok) break;
++                }
++            }
++        }
++        if (reason == MrFfnDenyReason::Ok) {
++            mr_ffn.admitted = true;
++            mr_ffn.rows = rows;
++            mr_ffn.verify = e.plan.spec_verify != 0;
++            for (size_t i = 0; i < runs.size(); ++i) mr_ffn.counts[i] = runs[i].count;
++        } else {
++            e.mr_ffn_graphs->record_deny(reason);
++        }
++    }
+     PrefillSchedule schedule{rows,parts.cut < rows ? 2u : 1u};
+     TargetBatch batches[] = {{e,runs,0,parts.cut},{e,runs,parts.cut,rows-parts.cut}};
+     auto execute = [&] {
+         return schedule.execute([&](int layer, bool ffn, unsigned b) {
+-            return target_stage(e,batches[b],yoco,prefetch,shape,layer,ffn,long_graph);
++            return target_stage(e,batches[b],yoco,prefetch,shape,layer,ffn,long_graph,
++                                mr_ffn.admitted ? &mr_ffn : nullptr);
+         });
+     };
+     if (shape >= 0 && !long_graph && e.cp_graph) {
+@@ -1768,6 +2133,16 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
+     }
+     status = execute();
+     if (status != HM_ENGINE_OK) return status;
++    if (mr_ffn.pending_warm_count > 0) {
++        status = drain_reduction(e);
++        if (status != HM_ENGINE_OK) return status;
++        if (hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) != hipSuccess)
++            return HM_ENGINE_E_HIP;
++        status = check_device_error(e);
++        if (status != HM_ENGINE_OK) return status;
++        for (uint32_t i = 0; i < mr_ffn.pending_warm_count; ++i)
++            (void)e.mr_ffn_graphs->warm_after_fence(mr_ffn.pending_warm[i]);
++    }
+     if (shape >= 0) {
+         e.ffn_warmed[shape] = true;
+         if (long_graph) e.long_attn_warmed[shape] = true;
+diff --git a/kernels/runtime/src/multirun_ffn_graph.hpp b/kernels/runtime/src/multirun_ffn_graph.hpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c1aa2a33a7e8bca0cd60e8f9641d881e0c42110
+--- /dev/null
++++ b/kernels/runtime/src/multirun_ffn_graph.hpp
+@@ -0,0 +1,496 @@
++#ifndef HM_MULTIRUN_FFN_GRAPH_HPP
++#define HM_MULTIRUN_FFN_GRAPH_HPP
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <tuple>
++#include <vector>
++
++namespace hmrt {
++
++inline constexpr uint32_t kMrFfnLayers = 40u;
++inline constexpr uint32_t kMrFfnMaxFabricSlots = 64u;
++inline constexpr uint32_t kMrFfnMaxSeqSlots = 256u;
++inline constexpr uint32_t kMrFfnContextMax = 1048576u;
++inline constexpr uint32_t kMrFfnMaxRuns = 8u;
++inline constexpr uint32_t kMrFfnMaxRunRows = 9u;
++inline constexpr uint32_t kMrFfnGroupedMin = 65u;
++inline constexpr uint32_t kMrFfnMaxRows = 64u;
++inline constexpr uint32_t kMrFfnExperts = 384u;
++inline constexpr uint32_t kMrFfnTopK = 6u;
++inline constexpr uint32_t kMrFfnNoPrefix = UINT32_MAX;
++
++enum class MrFfnMoeMode : uint8_t {
++    Fused,
++    Separate,
++    Grouped,
++};
++
++// Full multi-run spans with grouped_min == 65.
++constexpr MrFfnMoeMode mr_ffn_moe_mode(uint32_t rows, bool tier1, bool u2) {
++    if (rows >= kMrFfnGroupedMin) return MrFfnMoeMode::Grouped;
++    return rows >= 2u && rows <= 16u && (tier1 || !u2)
++               ? MrFfnMoeMode::Fused
++               : MrFfnMoeMode::Separate;
++}
++
++enum class MrFfnDenyReason : uint8_t {
++    Ok = 0,
++    Disabled,
++    CpOn,
++    PipeOn,
++    YocoActive,
++    DualOrOrdered,
++    InvalidPlan,
++    ImageRows,
++    SpecReplay,
++    NotReplicated,
++    Tier1Mismatch,
++    BadGroupedMin,
++    GroupedPath,
++    BadRuns,
++    BadRows,
++    VerifyMismatch,
++    NonContiguous,
++    BadSlot,
++    DuplicateSlotOrSeq,
++    ActiveCapture,
++    PrefixAttached,
++    ContextOverflow,
++    BadLayer,
++    BadEpoch,
++    BadTx,
++    BadBuffer,
++    NotFfnStage,
++    EngramInStage,
++};
++
++struct MrFfnRun {
++    uint32_t plan_slot = 0;
++    uint32_t row = 0;
++    uint32_t count = 0;
++    uint32_t pos = 0;
++    uint32_t seq_id = 0;
++    int seqslot = -1;
++    uint8_t kind = 0;
++    bool active = false;
++    bool deferred = false;
++    bool has_capture = false;
++    bool pos_matches_processed = false;
++    uint32_t prefix_target = 0;
++    uint32_t prefix_id = kMrFfnNoPrefix;
++};
++
++struct MrFfnBatch {
++    uint32_t runs = 0;
++    uint32_t slots = 0;
++    uint32_t rows = 0;
++    uint32_t base = 0;
++    uint32_t live = 0;
++    uint32_t original = 0;
++    uint32_t offset = 0;
++    uint32_t context = kMrFfnContextMax;
++    uint32_t grouped_min = kMrFfnGroupedMin;
++    bool valid_plan = false;
++    bool hip_graphs = false;
++    bool multirun_ffn_graphs = false;
++    bool replicated = false;
++    bool verify = false;
++    bool cp = false;
++    bool pipe = false;
++    bool dual = false;
++    bool ordered = false;
++    bool yoco = false;
++    bool image = false;
++    bool any_nonzero_row_kind = false;
++    bool spec_replay = false;
++    bool tier1_requested = false;
++    bool tier1_compiled = false;
++    std::array<MrFfnRun, kMrFfnMaxRuns> run{};
++};
++
++struct MrFfnLayerInfo {
++    uint32_t hc_ffn_rows = 0;
++    uint32_t experts_count = 0;
++    uint32_t moe_topk = 0;
++    bool hc_ffn_replicated = false;
++    bool gate_replicated = false;
++    bool gate_is_fp8 = false;
++    bool has_experts_dev = false;
++    bool has_gate_bias = false;
++};
++
++struct MrFfnEpoch {
++    uint64_t generation = 0;
++    uint32_t fabric_slots = 0;
++};
++
++struct MrFfnStage {
++    uint32_t layer = 0;
++    uint32_t slot = 0;
++    uintptr_t tx = 0;
++    bool ffn = false;
++    bool engram_in_stage = false;
++    bool normalized = false;
++    bool buffer_b = false;
++    bool buffer_valid = false;
++    bool tier1 = false;
++    bool u2 = false;
++    bool mapped = false;
++};
++
++constexpr MrFfnDenyReason check_mr_ffn_layer(const MrFfnLayerInfo &l) {
++    if (!l.hc_ffn_replicated || l.hc_ffn_rows != 24u || !l.gate_replicated || l.gate_is_fp8 ||
++        l.experts_count != kMrFfnExperts || l.moe_topk != kMrFfnTopK || !l.has_experts_dev ||
++        !l.has_gate_bias)
++        return MrFfnDenyReason::BadLayer;
++    return MrFfnDenyReason::Ok;
++}
++
++inline MrFfnDenyReason check_mr_ffn_batch(const MrFfnBatch &b) {
++    if (!b.hip_graphs || !b.multirun_ffn_graphs) return MrFfnDenyReason::Disabled;
++    if (b.cp) return MrFfnDenyReason::CpOn;
++    if (b.pipe) return MrFfnDenyReason::PipeOn;
++    if (b.yoco) return MrFfnDenyReason::YocoActive;
++    if (b.dual || b.ordered) return MrFfnDenyReason::DualOrOrdered;
++    if (!b.valid_plan) return MrFfnDenyReason::InvalidPlan;
++    if (b.image || b.any_nonzero_row_kind) return MrFfnDenyReason::ImageRows;
++    if (b.spec_replay) return MrFfnDenyReason::SpecReplay;
++    if (!b.replicated) return MrFfnDenyReason::NotReplicated;
++    if (b.tier1_requested && !b.tier1_compiled) return MrFfnDenyReason::Tier1Mismatch;
++    if (b.grouped_min != kMrFfnGroupedMin) return MrFfnDenyReason::BadGroupedMin;
++    if (b.runs != b.slots || (b.runs != 2u && b.runs != 4u && b.runs != 8u))
++        return MrFfnDenyReason::BadRuns;
++    if (b.base != 0u || b.offset != 0u || b.live != b.rows || b.original != b.rows)
++        return MrFfnDenyReason::NonContiguous;
++    if (b.rows < 2u || b.rows > kMrFfnMaxRuns * kMrFfnMaxRunRows) return MrFfnDenyReason::BadRows;
++    // Grouped MoE routing calls hipMemsetAsync; keep it eager until memset capture is qualified.
++    if (b.rows >= b.grouped_min) return MrFfnDenyReason::GroupedPath;
++    if (b.context == 0u || b.context > kMrFfnContextMax) return MrFfnDenyReason::ContextOverflow;
++    uint32_t expected_row = 0u;
++    for (uint32_t i = 0u; i < b.runs; ++i) {
++        const auto &r = b.run[i];
++        if (r.plan_slot != i || r.row != expected_row) return MrFfnDenyReason::NonContiguous;
++        if (r.kind != 0u) return MrFfnDenyReason::ImageRows;
++        if (r.deferred || !r.pos_matches_processed) return MrFfnDenyReason::InvalidPlan;
++        if (r.has_capture) return MrFfnDenyReason::ActiveCapture;
++        if (r.prefix_target != 0u || r.prefix_id != kMrFfnNoPrefix)
++            return MrFfnDenyReason::PrefixAttached;
++        if (!r.active || r.seqslot < 0 || uint32_t(r.seqslot) >= kMrFfnMaxSeqSlots)
++            return MrFfnDenyReason::BadSlot;
++        if (r.count == 0u || r.count > kMrFfnMaxRunRows) return MrFfnDenyReason::BadRows;
++        if (!b.verify && r.count > 1u) return MrFfnDenyReason::VerifyMismatch;
++        if (r.pos >= b.context || r.count > b.context - r.pos)
++            return MrFfnDenyReason::ContextOverflow;
++        for (uint32_t j = 0u; j < i; ++j) {
++            if (b.run[j].seqslot == r.seqslot || b.run[j].seq_id == r.seq_id)
++                return MrFfnDenyReason::DuplicateSlotOrSeq;
++        }
++        expected_row += r.count;
++    }
++    if (expected_row != b.rows) return MrFfnDenyReason::BadRows;
++    return MrFfnDenyReason::Ok;
++}
++
++class MrFfnKey {
++    template <class> friend class MrFfnTable;
++    friend MrFfnDenyReason make_mr_ffn_key(MrFfnEpoch, const MrFfnBatch &, const MrFfnStage &,
++                                           const MrFfnLayerInfo &, MrFfnKey &);
++    friend MrFfnDenyReason make_mr_ffn_key_from_counts(MrFfnEpoch, const std::array<uint32_t, kMrFfnMaxRuns> &,
++                                                       uint32_t, bool, const MrFfnStage &,
++                                                       const MrFfnLayerInfo &, MrFfnKey &);
++
++    MrFfnEpoch epoch_{};
++    uint32_t layer_ = 0;
++    uint32_t slot_ = 0;
++    uintptr_t tx_ = 0;
++    bool normalized_ = false;
++    bool buffer_b_ = false;
++    bool tier1_ = false;
++    bool u2_ = false;
++    bool mapped_ = false;
++    bool verify_ = false;
++    std::array<uint32_t, kMrFfnMaxRuns> counts_{};
++
++    auto fields() const {
++        return std::tie(epoch_.generation, epoch_.fabric_slots, layer_, slot_, tx_, normalized_,
++                        buffer_b_, tier1_, u2_, mapped_, verify_, counts_);
++    }
++
++    auto shape_fields_no_tx() const {
++        return std::tie(epoch_.generation, epoch_.fabric_slots, layer_, slot_, normalized_,
++                        buffer_b_, tier1_, u2_, mapped_, verify_, counts_);
++    }
++
++public:
++    MrFfnKey() = default;
++    bool operator==(const MrFfnKey &other) const { return fields() == other.fields(); }
++    bool same_shape_except_tx(const MrFfnKey &other) const {
++        return shape_fields_no_tx() == other.shape_fields_no_tx();
++    }
++    uint64_t generation() const { return epoch_.generation; }
++    uint32_t fabric_slots() const { return epoch_.fabric_slots; }
++    uint32_t layer() const { return layer_; }
++    uint32_t slot() const { return slot_; }
++    uintptr_t tx() const { return tx_; }
++};
++
++inline MrFfnDenyReason check_mr_ffn_stage_common(MrFfnEpoch epoch, const MrFfnStage &s,
++                                                 const MrFfnLayerInfo &l) {
++    if (!epoch.generation || !epoch.fabric_slots || epoch.fabric_slots > kMrFfnMaxFabricSlots)
++        return MrFfnDenyReason::BadEpoch;
++    if (!s.ffn) return MrFfnDenyReason::NotFfnStage;
++    if (s.engram_in_stage) return MrFfnDenyReason::EngramInStage;
++    if (!s.buffer_valid) return MrFfnDenyReason::BadBuffer;
++    if (s.layer >= kMrFfnLayers) return MrFfnDenyReason::BadLayer;
++    if (s.slot >= epoch.fabric_slots) return MrFfnDenyReason::BadSlot;
++    if (!s.tx) return MrFfnDenyReason::BadTx;
++    return check_mr_ffn_layer(l);
++}
++
++inline MrFfnDenyReason make_mr_ffn_key_from_counts(
++    MrFfnEpoch epoch, const std::array<uint32_t, kMrFfnMaxRuns> &counts, uint32_t rows, bool verify,
++    const MrFfnStage &s, const MrFfnLayerInfo &l, MrFfnKey &out) {
++    const auto st = check_mr_ffn_stage_common(epoch, s, l);
++    if (st != MrFfnDenyReason::Ok) return st;
++    if (rows < 2u || rows > kMrFfnMaxRuns * kMrFfnMaxRunRows) return MrFfnDenyReason::BadRows;
++    if (rows >= kMrFfnGroupedMin) return MrFfnDenyReason::GroupedPath;
++    uint32_t runs = 0u, sum = 0u;
++    bool seen_zero = false;
++    std::array<uint32_t, kMrFfnMaxRuns> canon{};
++    for (uint32_t i = 0u; i < kMrFfnMaxRuns; ++i) {
++        const uint32_t c = counts[i];
++        if (c == 0u) {
++            seen_zero = true;
++            continue;
++        }
++        if (seen_zero) return MrFfnDenyReason::NonContiguous;
++        if (c > kMrFfnMaxRunRows) return MrFfnDenyReason::BadRows;
++        if (!verify && c > 1u) return MrFfnDenyReason::VerifyMismatch;
++        canon[i] = c;
++        sum += c;
++        ++runs;
++    }
++    if (runs != 2u && runs != 4u && runs != 8u) return MrFfnDenyReason::BadRuns;
++    if (sum != rows) return MrFfnDenyReason::BadRows;
++    MrFfnKey k{};
++    k.epoch_ = epoch;
++    k.layer_ = s.layer;
++    k.slot_ = s.slot;
++    k.tx_ = s.tx;
++    k.normalized_ = s.normalized;
++    k.buffer_b_ = s.buffer_b;
++    k.tier1_ = s.tier1;
++    k.u2_ = s.u2;
++    k.mapped_ = s.mapped;
++    k.verify_ = verify;
++    k.counts_ = canon;
++    out = k;
++    return MrFfnDenyReason::Ok;
++}
++
++inline MrFfnDenyReason make_mr_ffn_key(MrFfnEpoch epoch, const MrFfnBatch &b, const MrFfnStage &s,
++                                       const MrFfnLayerInfo &l, MrFfnKey &out) {
++    const auto bs = check_mr_ffn_batch(b);
++    if (bs != MrFfnDenyReason::Ok) return bs;
++    if (s.tier1 != b.tier1_requested) return MrFfnDenyReason::Tier1Mismatch;
++    std::array<uint32_t, kMrFfnMaxRuns> counts{};
++    for (uint32_t i = 0u; i < b.runs; ++i) counts[i] = b.run[i].count;
++    return make_mr_ffn_key_from_counts(epoch, counts, b.rows, b.verify, s, l, out);
++}
++
++enum class MrFfnLookup : uint8_t {
++    Disabled,
++    Invalid,
++    TxMismatch,
++    MissCold,
++    MissConflict,
++    Capture,
++    Hit,
++};
++
++struct MrFfnStats {
++    uint64_t hits = 0;
++    uint64_t captures = 0;
++    uint64_t miss_disabled = 0;
++    uint64_t miss_ineligible = 0;
++    uint64_t miss_grouped = 0;
++    uint64_t miss_cold = 0;
++    uint64_t miss_conflict = 0;
++    uint64_t proto_tx_mismatch = 0;
++    uint64_t capture_failures = 0;
++    uint64_t replay_failures = 0;
++    uint64_t purges = 0;
++};
++
++// Bounded table: one executable cell per (fabric_slot, layer), FFN stages only.
++// Shape conflicts never evict or destroy executables during an unfenced step.
++template <class Exec>
++class MrFfnTable {
++    enum class State : uint8_t { Empty, Warm, Capturing, Ready };
++    struct Cell {
++        MrFfnKey key{};
++        Exec exec{};
++        State state = State::Empty;
++    };
++
++    MrFfnEpoch epoch_{};
++    std::vector<Cell> cells_{};
++    std::size_t exec_count_ = 0;
++    bool enabled_ = false;
++    MrFfnStats stats_{};
++
++    Cell *cell_for(const MrFfnKey &k) {
++        if (k.epoch_.generation != epoch_.generation ||
++            k.epoch_.fabric_slots != epoch_.fabric_slots ||
++            k.slot_ >= epoch_.fabric_slots || k.layer_ >= kMrFfnLayers || !k.tx_)
++            return nullptr;
++        const std::size_t idx = std::size_t(k.slot_) * kMrFfnLayers + k.layer_;
++        return idx < cells_.size() ? &cells_[idx] : nullptr;
++    }
++
++public:
++    struct LookupResult {
++        MrFfnLookup action = MrFfnLookup::Disabled;
++        Exec *exec = nullptr;
++    };
++
++    explicit MrFfnTable(MrFfnEpoch epoch) : epoch_(epoch) {
++        if (!epoch.generation || !epoch.fabric_slots || epoch.fabric_slots > kMrFfnMaxFabricSlots)
++            return;
++        cells_.resize(std::size_t(epoch.fabric_slots) * kMrFfnLayers);
++        enabled_ = true;
++    }
++
++    MrFfnTable(const MrFfnTable &) = delete;
++    MrFfnTable &operator=(const MrFfnTable &) = delete;
++
++    bool enabled() const { return enabled_; }
++    MrFfnEpoch epoch() const { return epoch_; }
++    std::size_t capacity() const { return cells_.size(); }
++    std::size_t executable_count() const { return exec_count_; }
++    const MrFfnStats &stats() const { return stats_; }
++
++    void disable_admission() { enabled_ = false; }
++
++    void record_deny(MrFfnDenyReason reason) {
++        if (reason == MrFfnDenyReason::Disabled) ++stats_.miss_disabled;
++        else if (reason == MrFfnDenyReason::GroupedPath) ++stats_.miss_grouped;
++        else if (reason != MrFfnDenyReason::Ok) ++stats_.miss_ineligible;
++    }
++
++    LookupResult lookup(const MrFfnKey &k) {
++        if (!enabled_) {
++            ++stats_.miss_disabled;
++            return {MrFfnLookup::Disabled, nullptr};
++        }
++        Cell *c = cell_for(k);
++        if (!c) {
++            ++stats_.miss_ineligible;
++            return {MrFfnLookup::Invalid, nullptr};
++        }
++        if (c->state == State::Empty) {
++            ++stats_.miss_cold;
++            return {MrFfnLookup::MissCold, nullptr};
++        }
++        if (c->state == State::Capturing) return {MrFfnLookup::Invalid, nullptr};
++        if (c->key == k) {
++            if (c->state == State::Warm) {
++                c->state = State::Capturing;
++                return {MrFfnLookup::Capture, &c->exec};
++            }
++            ++stats_.hits;
++            return {MrFfnLookup::Hit, &c->exec};
++        }
++        if (c->key.same_shape_except_tx(k)) {
++            ++stats_.proto_tx_mismatch;
++            return {MrFfnLookup::TxMismatch, nullptr};
++        }
++        ++stats_.miss_conflict;
++        return {MrFfnLookup::MissConflict, nullptr};
++    }
++
++    bool warm_after_fence(const MrFfnKey &k) {
++        if (!enabled_) return false;
++        Cell *c = cell_for(k);
++        if (!c || c->state != State::Empty) return false;
++        c->key = k;
++        c->state = State::Warm;
++        return true;
++    }
++
++    bool publish_capture(const MrFfnKey &k) {
++        Cell *c = cell_for(k);
++        if (!c || c->state != State::Capturing || !(c->key == k)) return false;
++        c->state = State::Ready;
++        ++exec_count_;
++        ++stats_.captures;
++        return true;
++    }
++
++    template <class DestroyFn>
++    bool abort_capture(const MrFfnKey &k, DestroyFn destroy_fn) {
++        Cell *c = cell_for(k);
++        if (!c || c->state != State::Capturing || !(c->key == k)) return false;
++        ++stats_.capture_failures;
++        const bool ok = destroy_fn(c->exec);
++        c->key = {};
++        c->state = State::Empty;
++        if (!ok) enabled_ = false;
++        return ok;
++    }
++
++    template <class DestroyFn>
++    bool record_replay_failure(const MrFfnKey &k, DestroyFn destroy_fn) {
++        Cell *c = cell_for(k);
++        if (!c || !(c->key == k) ||
++            (c->state != State::Capturing && c->state != State::Ready))
++            return false;
++        ++stats_.replay_failures;
++        const bool was_ready = c->state == State::Ready;
++        const bool ok = destroy_fn(c->exec);
++        if (was_ready && exec_count_ > 0) --exec_count_;
++        c->key = {};
++        c->state = State::Empty;
++        if (!ok) enabled_ = false;
++        return ok;
++    }
++
++    // Caller must fence all GPU streams reading these executables first.
++    template <class DestroyFn>
++    bool destroy_all(DestroyFn destroy_fn) {
++        enabled_ = false;
++        bool all_ok = true;
++        for (auto &c : cells_) {
++            if (c.state == State::Capturing || c.state == State::Ready) {
++                if (!destroy_fn(c.exec)) all_ok = false;
++            }
++            c.key = {};
++            c.state = State::Empty;
++        }
++        exec_count_ = 0;
++        return all_ok;
++    }
++
++    // Caller must fence all GPU streams first. Leaves admission disabled on any failure.
++    template <class DestroyFn>
++    bool invalidate_after_fence(MrFfnEpoch next, DestroyFn destroy_fn) {
++        ++stats_.purges;
++        const bool destroy_ok = destroy_all(destroy_fn);
++        if (!destroy_ok || next.generation <= epoch_.generation ||
++            next.fabric_slots != epoch_.fabric_slots || !next.fabric_slots ||
++            next.fabric_slots > kMrFfnMaxFabricSlots) {
++            enabled_ = false;
++            return false;
++        }
++        epoch_ = next;
++        enabled_ = true;
++        return true;
++    }
++};
++
++} // namespace hmrt
++
++#endif // HM_MULTIRUN_FFN_GRAPH_HPP
+diff --git a/kernels/runtime/src/prefix.cpp b/kernels/runtime/src/prefix.cpp
+index c33555595fbe7536d9b1ab0a983e95171ef00c83..062f2ea9ab6099030cf0478d14ed5153f48a09f9 100644
+--- a/kernels/runtime/src/prefix.cpp
++++ b/kernels/runtime/src/prefix.cpp
+@@ -598,6 +598,8 @@ hm_engine_status_t purge_prefixes(Engine &e, uint64_t scope, ScopeOp op, bool la
+         e.host_job_routes || e.attention_batches || e.arg_host_buf ||
+         e.prefetch.has_dma_buffers() ||
+         e.p_raw_buf.capacity() || e.p_raw_batch_buf.capacity() || e.gather_stage_buf.capacity() ||
++        e.dist_idx_buf.capacity() || (e.lane_b && e.lane_b->dist_idx_buf.capacity()) ||
++        (e.mr_ffn_graphs && e.mr_ffn_graphs->executable_count()) ||
+         e.dspine2_host_stage) {
+         if (hipStreamSynchronize(stream) != hipSuccess) {
+             stream_synced = false;
+diff --git a/kernels/runtime/src/runtime_internal.hpp b/kernels/runtime/src/runtime_internal.hpp
+index 96751813509a356e9bd66694684c191545f78b07..a51d286753ec725b5f58bd0876c3c6ef4a122b15 100644
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -6,6 +6,7 @@
+ #include "halomesh_hmidx.h"
+ #include "halomesh_transport.h"
+ #include "pipeline.hpp"
++#include "multirun_ffn_graph.hpp"
+ #include "../../hip/packed.hpp"
+ 
+ #include <algorithm>
+@@ -1268,6 +1269,7 @@ struct DecodeGraph {
+     hm_engine_status_t end(void *stream, hm_engine_status_t status);
+     hm_engine_status_t replay(void *stream);
+     void reset();
++    hm_engine_status_t reset_checked();
+ };
+ 
+ // Each captured position has its own HSA signals. They are reset only after
+@@ -1423,6 +1425,7 @@ struct Engine {
+     std::vector<float> p_raw_buf;
+     std::vector<float> p_raw_batch_buf;
+     std::vector<float> gather_stage_buf;
++    std::vector<uint32_t> dist_idx_buf;
+     std::vector<double> p_probs_buf, residual_buf;
+     /* Pre-allocated host scratch for zero-alloc DSpine2 Top-K & tail exchanges. */
+     std::vector<uint8_t> dspine2_pkt_all;
+@@ -1550,6 +1553,7 @@ struct Engine {
+     uint32_t shortlist = 4096, grouped_min = 65;
+     uint32_t pingpong_min = 256;
+     bool yoco_skip = true, pair_qkv = true, cp_graph = false, tier1_fusions = false;
++    bool dist_index = false;
+     bool pingpong = true, rdma_zero_copy = true;
+     std::unique_ptr<CpProgram> cp;
+     bool cp_capture() const { return cp && cp->capturing; }
+@@ -1563,10 +1567,23 @@ struct Engine {
+     bool warmed[std::size(kDecodeRows)]{};
+     bool ffn_warmed[std::size(kDecodeRows)]{};
+     bool long_attn_warmed[std::size(kDecodeRows)]{};
++    bool multirun_ffn_graphs = false;
++    uint64_t mr_ffn_epoch = 0;
++    std::unique_ptr<MrFfnTable<DecodeGraph>> mr_ffn_graphs;
+     uint64_t last_rng_seq = 0;
+     uint64_t boot_ns = 0;
+ };
+ 
++static_assert(kMrFfnLayers == kLayers);
++static_assert(kMrFfnMaxFabricSlots == HM_RDMA_MAX_SLOTS);
++static_assert(kMrFfnMaxSeqSlots == kMaxSeqSlots);
++static_assert(kMrFfnContextMax == HM_CONTEXT_MAX);
++static_assert(kMrFfnMaxRows == kDedupChunkRows);
++static_assert(kMrFfnMaxRows <= kSpecBatchRows && kMrFfnMaxRows <= kAttnBatchRows &&
++              kMrFfnMaxRows <= kMaxRows);
++static_assert(kMrFfnExperts == kExperts && kMrFfnTopK == kTopK);
++static_assert(size_t(kMrFfnMaxRows) * kHidden * sizeof(float) <= kRdmaMaxPayload);
++
+ struct IndexTensor {
+     std::string name;
+     DType dtype = DType::OTHER;
+@@ -2553,6 +2570,10 @@ hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t lo
+                                       float *full);
+ hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_t per_rank_bytes,
+                                          void *dst_3x);
++hm_engine_status_t allgather_index_chunk(Engine &lane,
++                                         const size_t offsets[HM_RDMA_WORLD_SIZE],
++                                         const size_t bytes[HM_RDMA_WORLD_SIZE],
++                                         uint8_t *wire_buf);
+ hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0);
+ hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count);
+ hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
+diff --git a/kernels/runtime/tests/test_runtime.cpp b/kernels/runtime/tests/test_runtime.cpp
+index 03390f54566685acdf638667d063b3ffe754922b..1cf56f1e6217a2dd4c312dfe9316edd214ad65b0 100644
+--- a/kernels/runtime/tests/test_runtime.cpp
++++ b/kernels/runtime/tests/test_runtime.cpp
+@@ -4272,7 +4272,8 @@ static void test_switches() {
+     const std::optional<std::string> saved_t1 = old_t1 ? std::optional<std::string>(old_t1) : std::nullopt;
+     CHECK(unsetenv("HALOMESH_TIER1_FUSIONS") == 0);
+     for (auto name : {"HALOMESH_HIP_GRAPHS", "HALOMESH_BATCH_SPEC_ADAPTIVE", "HALOMESH_GPU_SPIN_SYNC",
+-                      "HALOMESH_CP_GRAPH", "HALOMESH_YOCO_SKIP", "HALOMESH_V16_PAIR_QKV"}) {
++                      "HALOMESH_CP_GRAPH", "HALOMESH_MULTIRUN_FFN_GRAPHS", "HALOMESH_DIST_INDEX",
++                      "HALOMESH_YOCO_SKIP", "HALOMESH_V16_PAIR_QKV"}) {
+         const char *old = std::getenv(name);
+         const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
+         Engine e;
+@@ -4282,13 +4283,19 @@ static void test_switches() {
+         }
+         auto enabled = [&] {
+             if (std::string_view(name) == "HALOMESH_CP_GRAPH") return e.cp_graph;
++            if (std::string_view(name) == "HALOMESH_MULTIRUN_FFN_GRAPHS")
++                return e.multirun_ffn_graphs;
++            if (std::string_view(name) == "HALOMESH_DIST_INDEX") return e.dist_index;
+             if (std::string_view(name) == "HALOMESH_YOCO_SKIP") return e.yoco_skip;
+             if (std::string_view(name) == "HALOMESH_V16_PAIR_QKV") return e.pair_qkv;
+             return std::string_view(name) == "HALOMESH_HIP_GRAPHS" ?
+             e.hip_graphs : std::string_view(name) == "HALOMESH_GPU_SPIN_SYNC" ? e.gpu_spin_sync : e.adaptive; };
+         CHECK(setenv(name, "1", 1) == 0 && runtime_options(e) && enabled());
+         CHECK(setenv(name, "0", 1) == 0 && runtime_options(e) && !enabled());
+-        CHECK(unsetenv(name) == 0 && runtime_options(e) && enabled() == (std::string_view(name) != "HALOMESH_CP_GRAPH"));
++        const bool default_on = std::string_view(name) != "HALOMESH_CP_GRAPH" &&
++                                std::string_view(name) != "HALOMESH_MULTIRUN_FFN_GRAPHS" &&
++                                std::string_view(name) != "HALOMESH_DIST_INDEX";
++        CHECK(unsetenv(name) == 0 && runtime_options(e) && enabled() == default_on);
+         if (saved) CHECK(setenv(name, saved->c_str(), 1) == 0);
+     }
+     if (saved_t1) CHECK(setenv("HALOMESH_TIER1_FUSIONS", saved_t1->c_str(), 1) == 0);

@@ -1,0 +1,503 @@
+diff --git a/kernels/runtime/src/engine.cpp b/kernels/runtime/src/engine.cpp
+index 8160fdf..d4d08c7 100644
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -360,6 +360,27 @@ static void drop_sequences(Engine &e) {
+     }
+ }
+ 
++static void emit_mr_ffn_telemetry(const Engine &e) {
++    if (!e.decode_telemetry) return;
++    const MrFfnStats s = e.mr_ffn_graphs ? e.mr_ffn_graphs->stats() : MrFfnStats{};
++    const uint32_t shapes = e.mr_ffn_graphs ? e.mr_ffn_graphs->distinct_shapes() : 0u;
++    const std::size_t execs = e.mr_ffn_graphs ? e.mr_ffn_graphs->executable_count() : 0u;
++    std::fprintf(
++        stderr,
++        "[halomesh-telem] steps=%llu mr_ffn_mode=%u hits=%llu captures=%llu "
++        "miss_cold=%llu miss_conflict=%llu miss_inelig=%llu miss_grouped=%llu "
++        "shapes=%u execs=%zu\n",
++        static_cast<unsigned long long>(e.step_counter),
++        static_cast<unsigned>(e.multirun_ffn_graphs),
++        static_cast<unsigned long long>(s.hits),
++        static_cast<unsigned long long>(s.captures),
++        static_cast<unsigned long long>(s.miss_cold),
++        static_cast<unsigned long long>(s.miss_conflict),
++        static_cast<unsigned long long>(s.miss_ineligible),
++        static_cast<unsigned long long>(s.miss_grouped),
++        shapes, execs);
++}
++
+ bool workspace_free(Engine &e) {
+     // Always poison signals and cancel EngramPrefetch before waiting on workers
+     // so CpProgram::progress cannot circular-wait even when !fabric_fatal.
+@@ -519,6 +540,7 @@ bool workspace_free(Engine &e) {
+     e.graphs.clear();
+     for (auto &graph : e.long_attn_graphs) graph.reset();
+     e.long_attn_graphs.clear();
++    emit_mr_ffn_telemetry(e);
+     if (e.mr_ffn_graphs) {
+         (void)e.mr_ffn_graphs->destroy_all(
+             [](DecodeGraph &g) { return g.reset_checked() == HM_ENGINE_OK; });
+@@ -1055,7 +1077,9 @@ bool runtime_options(Engine &e) {
+         !number("HALOMESH_RDMA_ZEROCOPY", zero, 0, 1) ||
+         !number("HALOMESH_GPU_SPIN_SYNC", spin, 0, 1) ||
+         !number("HALOMESH_HIP_GRAPHS", graphs, 0, 1) ||
+-        !number("HALOMESH_MULTIRUN_FFN_GRAPHS", mr_ffn, 0, 1) ||
++        !parse_mr_ffn_mode(std::getenv("HALOMESH_MULTIRUN_FFN_GRAPHS"), mr_ffn) ||
++        !dspine2_save_batch::parse_bool_flag(std::getenv("HALOMESH_DECODE_TELEMETRY"),
++                                             e.decode_telemetry) ||
+         !number("HALOMESH_BATCH_SPEC_ADAPTIVE", adaptive, 0, 1) ||
+         !number("HALOMESH_PREFILL_PINGPONG", ping, 0, 1) ||
+         !number("HALOMESH_PREFILL_PINGPONG_MIN", e.pingpong_min, 1, kMaxRows) ||
+@@ -1198,8 +1222,10 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
+         e.long_attn_graphs.resize(std::size(kDecodeRows)*kLayers*rc.slots);
+         if (e.multirun_ffn_graphs) {
+             if (e.mr_ffn_epoch == UINT64_MAX) return HM_ENGINE_E_PROTOCOL;
++            const MrFfnMode mr_mode = e.multirun_ffn_graphs == 2u ? MrFfnMode::RowKeyed
++                                                                 : MrFfnMode::Legacy;
+             e.mr_ffn_graphs = std::make_unique<MrFfnTable<DecodeGraph>>(
+-                MrFfnEpoch{++e.mr_ffn_epoch, rc.slots});
++                MrFfnEpoch{++e.mr_ffn_epoch, rc.slots}, mr_mode);
+             if (!e.mr_ffn_graphs->enabled()) return HM_ENGINE_E_INVALID;
+         }
+     }
+@@ -1936,6 +1962,8 @@ hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb
+         return st;
+     }
+     e.last_step_id = batch.step_id;
++    ++e.step_counter;
++    if (e.decode_telemetry && (e.step_counter % 256u) == 0u) emit_mr_ffn_telemetry(e);
+     return HM_ENGINE_OK;
+ }
+ 
+@@ -2305,6 +2333,8 @@ hm_engine_status_t run_worker(Engine &e) {
+             return st;
+         }
+         e.last_step_id = plan.step_id;
++        ++e.step_counter;
++        if (e.decode_telemetry && (e.step_counter % 256u) == 0u) emit_mr_ffn_telemetry(e);
+     }
+ }
+ 
+diff --git a/kernels/runtime/src/forward.cpp b/kernels/runtime/src/forward.cpp
+index 485d35d..e894d6c 100644
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -1627,7 +1627,7 @@ static MrFfnBatch build_mr_ffn_batch(const Engine &e, uint32_t rows, std::span<c
+     b.grouped_min = e.grouped_min;
+     b.valid_plan = e.plan.rows.size() == rows && e.mr_ffn_graphs != nullptr;
+     b.hip_graphs = e.hip_graphs;
+-    b.multirun_ffn_graphs = e.multirun_ffn_graphs && e.mr_ffn_graphs &&
++    b.multirun_ffn_graphs = e.multirun_ffn_graphs != 0u && e.mr_ffn_graphs &&
+                             e.mr_ffn_graphs->enabled();
+     b.replicated = replicated_decode(e.owner ? e.owner->w : e.w);
+     b.verify = e.plan.spec_verify != 0;
+@@ -1696,8 +1696,13 @@ static hm_engine_status_t run_mr_ffn_stage(Engine &e, MrFfnStepState &mr_ffn,
+         .mapped = e.rdma_zero_copy,
+     };
+     MrFfnKey key{};
+-    if (make_mr_ffn_key_from_counts(e.mr_ffn_graphs->epoch(), mr_ffn.counts, n, mr_ffn.verify,
+-                                    stage, mr_ffn_layer_info(L), key) != MrFfnDenyReason::Ok)
++    const MrFfnDenyReason key_reason =
++        e.mr_ffn_graphs->mode() == MrFfnMode::RowKeyed
++            ? make_mr_ffn_key_from_rows(e.mr_ffn_graphs->epoch(), n, stage, mr_ffn_layer_info(L),
++                                        key)
++            : make_mr_ffn_key_from_counts(e.mr_ffn_graphs->epoch(), mr_ffn.counts, n,
++                                          mr_ffn.verify, stage, mr_ffn_layer_info(L), key);
++    if (key_reason != MrFfnDenyReason::Ok)
+         return HM_ENGINE_E_PROTOCOL;
+     auto destroy_exec = [](DecodeGraph &g) { return g.reset_checked() == HM_ENGINE_OK; };
+     const auto res = e.mr_ffn_graphs->lookup(key);
+@@ -2060,7 +2065,7 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
+     MrFfnStepState mr_ffn{};
+     if (shape < 0 && !long_graph && e.mr_ffn_graphs) {
+         auto batch = build_mr_ffn_batch(e, rows, runs, parts, yoco, dual);
+-        auto reason = check_mr_ffn_batch(batch);
++        auto reason = check_mr_ffn_batch(batch, e.mr_ffn_graphs->mode());
+         if (reason == MrFfnDenyReason::Ok) {
+             const auto &layers = e.weights().layers;
+             if (layers.size() < kLayers) reason = MrFfnDenyReason::BadLayer;
+diff --git a/kernels/runtime/src/multirun_ffn_graph.hpp b/kernels/runtime/src/multirun_ffn_graph.hpp
+index 4c1aa2a..fe3f0e9 100644
+--- a/kernels/runtime/src/multirun_ffn_graph.hpp
++++ b/kernels/runtime/src/multirun_ffn_graph.hpp
+@@ -1,6 +1,7 @@
+ #ifndef HM_MULTIRUN_FFN_GRAPH_HPP
+ #define HM_MULTIRUN_FFN_GRAPH_HPP
+ 
++#include <algorithm>
+ #include <array>
+ #include <cstddef>
+ #include <cstdint>
+@@ -18,10 +19,34 @@ inline constexpr uint32_t kMrFfnMaxRuns = 8u;
+ inline constexpr uint32_t kMrFfnMaxRunRows = 9u;
+ inline constexpr uint32_t kMrFfnGroupedMin = 65u;
+ inline constexpr uint32_t kMrFfnMaxRows = 64u;
++inline constexpr uint32_t kMrFfnMaxRowShapes = 24u;
+ inline constexpr uint32_t kMrFfnExperts = 384u;
+ inline constexpr uint32_t kMrFfnTopK = 6u;
+ inline constexpr uint32_t kMrFfnNoPrefix = UINT32_MAX;
+ 
++static_assert(kMrFfnMaxRowShapes > 0u && kMrFfnMaxRowShapes <= 127u);
++static_assert(std::size_t(kMrFfnMaxFabricSlots) * kMrFfnLayers * kMrFfnMaxRowShapes <
++              std::numeric_limits<std::size_t>::max() / 2u);
++
++enum class MrFfnMode : uint8_t {
++    Off = 0,
++    Legacy = 1,
++    RowKeyed = 2,
++};
++
++// Strict allowlist parser for HALOMESH_MULTIRUN_FFN_GRAPHS (unset -> 0, "0", "1", "2").
++inline bool parse_mr_ffn_mode(const char *value, uint32_t &out) {
++    if (!value) {
++        out = 0u;
++        return true;
++    }
++    if (value[0] >= '0' && value[0] <= '2' && value[1] == '\0') {
++        out = static_cast<uint32_t>(value[0] - '0');
++        return true;
++    }
++    return false;
++}
++
+ enum class MrFfnMoeMode : uint8_t {
+     Fused,
+     Separate,
+@@ -149,8 +174,10 @@ constexpr MrFfnDenyReason check_mr_ffn_layer(const MrFfnLayerInfo &l) {
+     return MrFfnDenyReason::Ok;
+ }
+ 
+-inline MrFfnDenyReason check_mr_ffn_batch(const MrFfnBatch &b) {
+-    if (!b.hip_graphs || !b.multirun_ffn_graphs) return MrFfnDenyReason::Disabled;
++inline MrFfnDenyReason check_mr_ffn_batch(const MrFfnBatch &b,
++                                          MrFfnMode mode = MrFfnMode::Legacy) {
++    if (mode == MrFfnMode::Off || !b.hip_graphs || !b.multirun_ffn_graphs)
++        return MrFfnDenyReason::Disabled;
+     if (b.cp) return MrFfnDenyReason::CpOn;
+     if (b.pipe) return MrFfnDenyReason::PipeOn;
+     if (b.yoco) return MrFfnDenyReason::YocoActive;
+@@ -161,8 +188,10 @@ inline MrFfnDenyReason check_mr_ffn_batch(const MrFfnBatch &b) {
+     if (!b.replicated) return MrFfnDenyReason::NotReplicated;
+     if (b.tier1_requested && !b.tier1_compiled) return MrFfnDenyReason::Tier1Mismatch;
+     if (b.grouped_min != kMrFfnGroupedMin) return MrFfnDenyReason::BadGroupedMin;
+-    if (b.runs != b.slots || (b.runs != 2u && b.runs != 4u && b.runs != 8u))
+-        return MrFfnDenyReason::BadRuns;
++    const bool runs_ok = mode == MrFfnMode::RowKeyed
++                             ? (b.runs >= 2u && b.runs <= kMrFfnMaxRuns)
++                             : (b.runs == 2u || b.runs == 4u || b.runs == 8u);
++    if (b.runs != b.slots || !runs_ok) return MrFfnDenyReason::BadRuns;
+     if (b.base != 0u || b.offset != 0u || b.live != b.rows || b.original != b.rows)
+         return MrFfnDenyReason::NonContiguous;
+     if (b.rows < 2u || b.rows > kMrFfnMaxRuns * kMrFfnMaxRunRows) return MrFfnDenyReason::BadRows;
+@@ -197,10 +226,12 @@ inline MrFfnDenyReason check_mr_ffn_batch(const MrFfnBatch &b) {
+ class MrFfnKey {
+     template <class> friend class MrFfnTable;
+     friend MrFfnDenyReason make_mr_ffn_key(MrFfnEpoch, const MrFfnBatch &, const MrFfnStage &,
+-                                           const MrFfnLayerInfo &, MrFfnKey &);
++                                           const MrFfnLayerInfo &, MrFfnKey &, MrFfnMode);
+     friend MrFfnDenyReason make_mr_ffn_key_from_counts(MrFfnEpoch, const std::array<uint32_t, kMrFfnMaxRuns> &,
+                                                        uint32_t, bool, const MrFfnStage &,
+                                                        const MrFfnLayerInfo &, MrFfnKey &);
++    friend MrFfnDenyReason make_mr_ffn_key_from_rows(MrFfnEpoch, uint32_t, const MrFfnStage &,
++                                                     const MrFfnLayerInfo &, MrFfnKey &);
+ 
+     MrFfnEpoch epoch_{};
+     uint32_t layer_ = 0;
+@@ -212,16 +243,18 @@ class MrFfnKey {
+     bool u2_ = false;
+     bool mapped_ = false;
+     bool verify_ = false;
++    bool row_keyed_ = false;
++    uint32_t rows_ = 0;
+     std::array<uint32_t, kMrFfnMaxRuns> counts_{};
+ 
+     auto fields() const {
+         return std::tie(epoch_.generation, epoch_.fabric_slots, layer_, slot_, tx_, normalized_,
+-                        buffer_b_, tier1_, u2_, mapped_, verify_, counts_);
++                        buffer_b_, tier1_, u2_, mapped_, verify_, row_keyed_, rows_, counts_);
+     }
+ 
+     auto shape_fields_no_tx() const {
+         return std::tie(epoch_.generation, epoch_.fabric_slots, layer_, slot_, normalized_,
+-                        buffer_b_, tier1_, u2_, mapped_, verify_, counts_);
++                        buffer_b_, tier1_, u2_, mapped_, verify_, row_keyed_, rows_, counts_);
+     }
+ 
+ public:
+@@ -235,6 +268,8 @@ public:
+     uint32_t layer() const { return layer_; }
+     uint32_t slot() const { return slot_; }
+     uintptr_t tx() const { return tx_; }
++    bool row_keyed() const { return row_keyed_; }
++    uint32_t rows() const { return rows_; }
+ };
+ 
+ inline MrFfnDenyReason check_mr_ffn_stage_common(MrFfnEpoch epoch, const MrFfnStage &s,
+@@ -291,11 +326,36 @@ inline MrFfnDenyReason make_mr_ffn_key_from_counts(
+     return MrFfnDenyReason::Ok;
+ }
+ 
++inline MrFfnDenyReason make_mr_ffn_key_from_rows(MrFfnEpoch epoch, uint32_t rows,
++                                                 const MrFfnStage &s, const MrFfnLayerInfo &l,
++                                                 MrFfnKey &out) {
++    const auto st = check_mr_ffn_stage_common(epoch, s, l);
++    if (st != MrFfnDenyReason::Ok) return st;
++    if (rows < 2u || rows > kMrFfnMaxRuns * kMrFfnMaxRunRows) return MrFfnDenyReason::BadRows;
++    if (rows >= kMrFfnGroupedMin) return MrFfnDenyReason::GroupedPath;
++    MrFfnKey k{};
++    k.epoch_ = epoch;
++    k.layer_ = s.layer;
++    k.slot_ = s.slot;
++    k.tx_ = s.tx;
++    k.normalized_ = s.normalized;
++    k.buffer_b_ = s.buffer_b;
++    k.tier1_ = s.tier1;
++    k.u2_ = s.u2;
++    k.mapped_ = s.mapped;
++    k.row_keyed_ = true;
++    k.rows_ = rows;
++    out = k;
++    return MrFfnDenyReason::Ok;
++}
++
+ inline MrFfnDenyReason make_mr_ffn_key(MrFfnEpoch epoch, const MrFfnBatch &b, const MrFfnStage &s,
+-                                       const MrFfnLayerInfo &l, MrFfnKey &out) {
+-    const auto bs = check_mr_ffn_batch(b);
++                                       const MrFfnLayerInfo &l, MrFfnKey &out,
++                                       MrFfnMode mode = MrFfnMode::Legacy) {
++    const auto bs = check_mr_ffn_batch(b, mode);
+     if (bs != MrFfnDenyReason::Ok) return bs;
+     if (s.tier1 != b.tier1_requested) return MrFfnDenyReason::Tier1Mismatch;
++    if (mode == MrFfnMode::RowKeyed) return make_mr_ffn_key_from_rows(epoch, b.rows, s, l, out);
+     std::array<uint32_t, kMrFfnMaxRuns> counts{};
+     for (uint32_t i = 0u; i < b.runs; ++i) counts[i] = b.run[i].count;
+     return make_mr_ffn_key_from_counts(epoch, counts, b.rows, b.verify, s, l, out);
+@@ -325,7 +385,9 @@ struct MrFfnStats {
+     uint64_t purges = 0;
+ };
+ 
+-// Bounded table: one executable cell per (fabric_slot, layer), FFN stages only.
++// Bounded table for FFN stages only.
++// Legacy mode holds one executable cell per (fabric_slot, layer).
++// RowKeyed mode indexes up to max_shapes_ distinct canonical row counts (<= kMrFfnMaxRowShapes).
+ // Shape conflicts never evict or destroy executables during an unfenced step.
+ template <class Exec>
+ class MrFfnTable {
+@@ -337,17 +399,33 @@ class MrFfnTable {
+     };
+ 
+     MrFfnEpoch epoch_{};
++    MrFfnMode mode_ = MrFfnMode::Legacy;
++    uint32_t max_shapes_ = 1u;
++    uint32_t shape_count_ = 0u;
++    std::array<int8_t, kMrFfnGroupedMin> shape_index_{};
+     std::vector<Cell> cells_{};
+     std::size_t exec_count_ = 0;
+     bool enabled_ = false;
+     MrFfnStats stats_{};
+ 
+-    Cell *cell_for(const MrFfnKey &k) {
++    bool key_matches_table(const MrFfnKey &k) const {
+         if (k.epoch_.generation != epoch_.generation ||
+             k.epoch_.fabric_slots != epoch_.fabric_slots ||
+             k.slot_ >= epoch_.fabric_slots || k.layer_ >= kMrFfnLayers || !k.tx_)
+-            return nullptr;
+-        const std::size_t idx = std::size_t(k.slot_) * kMrFfnLayers + k.layer_;
++            return false;
++        if (mode_ == MrFfnMode::RowKeyed)
++            return k.row_keyed_ && k.rows_ >= 2u && k.rows_ < kMrFfnGroupedMin;
++        return mode_ == MrFfnMode::Legacy && !k.row_keyed_;
++    }
++
++    Cell *cell_for(const MrFfnKey &k) {
++        if (!key_matches_table(k)) return nullptr;
++        std::size_t idx = std::size_t(k.slot_) * kMrFfnLayers + k.layer_;
++        if (mode_ == MrFfnMode::RowKeyed) {
++            const int8_t shape_slot = shape_index_[k.rows_];
++            if (shape_slot < 0) return nullptr;
++            idx = idx * max_shapes_ + std::size_t(shape_slot);
++        }
+         return idx < cells_.size() ? &cells_[idx] : nullptr;
+     }
+ 
+@@ -357,10 +435,20 @@ public:
+         Exec *exec = nullptr;
+     };
+ 
+-    explicit MrFfnTable(MrFfnEpoch epoch) : epoch_(epoch) {
+-        if (!epoch.generation || !epoch.fabric_slots || epoch.fabric_slots > kMrFfnMaxFabricSlots)
++    explicit MrFfnTable(MrFfnEpoch epoch, MrFfnMode mode = MrFfnMode::Legacy,
++                        uint32_t max_row_shapes = kMrFfnMaxRowShapes)
++        : epoch_(epoch), mode_(mode) {
++        shape_index_.fill(-1);
++        if (mode_ == MrFfnMode::Off || !epoch.generation || !epoch.fabric_slots ||
++            epoch.fabric_slots > kMrFfnMaxFabricSlots)
+             return;
+-        cells_.resize(std::size_t(epoch.fabric_slots) * kMrFfnLayers);
++        if (mode_ == MrFfnMode::RowKeyed) {
++            if (!max_row_shapes || max_row_shapes > kMrFfnMaxRowShapes) return;
++            max_shapes_ = max_row_shapes;
++        } else {
++            max_shapes_ = 1u;
++        }
++        cells_.resize(std::size_t(epoch.fabric_slots) * kMrFfnLayers * max_shapes_);
+         enabled_ = true;
+     }
+ 
+@@ -368,11 +456,27 @@ public:
+     MrFfnTable &operator=(const MrFfnTable &) = delete;
+ 
+     bool enabled() const { return enabled_; }
++    MrFfnMode mode() const { return mode_; }
+     MrFfnEpoch epoch() const { return epoch_; }
++    uint32_t max_shapes() const { return max_shapes_; }
+     std::size_t capacity() const { return cells_.size(); }
+     std::size_t executable_count() const { return exec_count_; }
+     const MrFfnStats &stats() const { return stats_; }
+ 
++    // Called only off the hot path (telemetry / tests).
++    uint32_t distinct_shapes() const {
++        if (mode_ == MrFfnMode::RowKeyed) return shape_count_;
++        if (mode_ == MrFfnMode::Off) return 0u;
++        using LegacyShape = std::pair<bool, std::array<uint32_t, kMrFfnMaxRuns>>;
++        std::vector<LegacyShape> seen;
++        for (const auto &c : cells_) {
++            if (c.state == State::Empty) continue;
++            LegacyShape s{c.key.verify_, c.key.counts_};
++            if (std::find(seen.begin(), seen.end(), s) == seen.end()) seen.push_back(s);
++        }
++        return static_cast<uint32_t>(seen.size());
++    }
++
+     void disable_admission() { enabled_ = false; }
+ 
+     void record_deny(MrFfnDenyReason reason) {
+@@ -386,6 +490,18 @@ public:
+             ++stats_.miss_disabled;
+             return {MrFfnLookup::Disabled, nullptr};
+         }
++        if (!key_matches_table(k)) {
++            ++stats_.miss_ineligible;
++            return {MrFfnLookup::Invalid, nullptr};
++        }
++        if (mode_ == MrFfnMode::RowKeyed && shape_index_[k.rows_] < 0) {
++            if (shape_count_ < max_shapes_) {
++                ++stats_.miss_cold;
++                return {MrFfnLookup::MissCold, nullptr};
++            }
++            ++stats_.miss_conflict;
++            return {MrFfnLookup::MissConflict, nullptr};
++        }
+         Cell *c = cell_for(k);
+         if (!c) {
+             ++stats_.miss_ineligible;
+@@ -413,7 +529,11 @@ public:
+     }
+ 
+     bool warm_after_fence(const MrFfnKey &k) {
+-        if (!enabled_) return false;
++        if (!enabled_ || !key_matches_table(k)) return false;
++        if (mode_ == MrFfnMode::RowKeyed && shape_index_[k.rows_] < 0) {
++            if (shape_count_ >= max_shapes_) return false;
++            shape_index_[k.rows_] = static_cast<int8_t>(shape_count_++);
++        }
+         Cell *c = cell_for(k);
+         if (!c || c->state != State::Empty) return false;
+         c->key = k;
+@@ -471,6 +591,8 @@ public:
+             c.state = State::Empty;
+         }
+         exec_count_ = 0;
++        shape_index_.fill(-1);
++        shape_count_ = 0u;
+         return all_ok;
+     }
+ 
+diff --git a/kernels/runtime/src/runtime_internal.hpp b/kernels/runtime/src/runtime_internal.hpp
+index f5bce64..8be434f 100644
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -1527,7 +1527,8 @@ struct Engine {
+     bool warmed[std::size(kDecodeRows)]{};
+     bool ffn_warmed[std::size(kDecodeRows)]{};
+     bool long_attn_warmed[std::size(kDecodeRows)]{};
+-    bool multirun_ffn_graphs = false;
++    uint32_t multirun_ffn_graphs = 0;
++    bool decode_telemetry = false;
+     uint64_t mr_ffn_epoch = 0;
+     std::unique_ptr<MrFfnTable<DecodeGraph>> mr_ffn_graphs;
+     uint64_t last_rng_seq = 0;
+@@ -1535,6 +1536,7 @@ struct Engine {
+ };
+ 
+ static_assert(kMrFfnLayers == kLayers);
++static_assert(kMrFfnMaxRowShapes <= 32u);
+ static_assert(kMrFfnMaxFabricSlots == HM_RDMA_MAX_SLOTS);
+ static_assert(kMrFfnMaxSeqSlots == kMaxSeqSlots);
+ static_assert(kMrFfnContextMax == HM_CONTEXT_MAX);
+diff --git a/kernels/runtime/tests/test_runtime.cpp b/kernels/runtime/tests/test_runtime.cpp
+index 00512d6..2a79e08 100644
+--- a/kernels/runtime/tests/test_runtime.cpp
++++ b/kernels/runtime/tests/test_runtime.cpp
+@@ -4273,7 +4273,7 @@ static void test_switches() {
+     const std::optional<std::string> saved_t1 = old_t1 ? std::optional<std::string>(old_t1) : std::nullopt;
+     CHECK(unsetenv("HALOMESH_TIER1_FUSIONS") == 0);
+     for (auto name : {"HALOMESH_HIP_GRAPHS", "HALOMESH_BATCH_SPEC_ADAPTIVE", "HALOMESH_GPU_SPIN_SYNC",
+-                      "HALOMESH_CP_GRAPH", "HALOMESH_MULTIRUN_FFN_GRAPHS", "HALOMESH_DIST_INDEX",
++                      "HALOMESH_CP_GRAPH", "HALOMESH_DIST_INDEX",
+                       "HALOMESH_YOCO_SKIP", "HALOMESH_V16_PAIR_QKV"}) {
+         const char *old = std::getenv(name);
+         const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
+@@ -4284,8 +4284,6 @@ static void test_switches() {
+         }
+         auto enabled = [&] {
+             if (std::string_view(name) == "HALOMESH_CP_GRAPH") return e.cp_graph;
+-            if (std::string_view(name) == "HALOMESH_MULTIRUN_FFN_GRAPHS")
+-                return e.multirun_ffn_graphs;
+             if (std::string_view(name) == "HALOMESH_DIST_INDEX") return e.dist_index;
+             if (std::string_view(name) == "HALOMESH_YOCO_SKIP") return e.yoco_skip;
+             if (std::string_view(name) == "HALOMESH_V16_PAIR_QKV") return e.pair_qkv;
+@@ -4294,11 +4292,41 @@ static void test_switches() {
+         CHECK(setenv(name, "1", 1) == 0 && runtime_options(e) && enabled());
+         CHECK(setenv(name, "0", 1) == 0 && runtime_options(e) && !enabled());
+         const bool default_on = std::string_view(name) != "HALOMESH_CP_GRAPH" &&
+-                                std::string_view(name) != "HALOMESH_MULTIRUN_FFN_GRAPHS" &&
+                                 std::string_view(name) != "HALOMESH_DIST_INDEX";
+         CHECK(unsetenv(name) == 0 && runtime_options(e) && enabled() == default_on);
+         if (saved) CHECK(setenv(name, saved->c_str(), 1) == 0);
+     }
++    {
++        const char *name = "HALOMESH_MULTIRUN_FFN_GRAPHS";
++        const char *old = std::getenv(name);
++        const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
++        Engine e;
++        for (auto bad : {"", "3", "-1", "01", "02", "+1", "true", "0x1", "1 "}) {
++            CHECK(setenv(name, bad, 1) == 0);
++            CHECK(!runtime_options(e));
++        }
++        CHECK(unsetenv(name) == 0 && runtime_options(e) && e.multirun_ffn_graphs == 0u);
++        CHECK(setenv(name, "0", 1) == 0 && runtime_options(e) && e.multirun_ffn_graphs == 0u);
++        CHECK(setenv(name, "1", 1) == 0 && runtime_options(e) && e.multirun_ffn_graphs == 1u);
++        CHECK(setenv(name, "2", 1) == 0 && runtime_options(e) && e.multirun_ffn_graphs == 2u);
++        if (saved) CHECK(setenv(name, saved->c_str(), 1) == 0);
++        else CHECK(unsetenv(name) == 0);
++    }
++    {
++        const char *name = "HALOMESH_DECODE_TELEMETRY";
++        const char *old = std::getenv(name);
++        const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
++        Engine e;
++        for (auto bad : {"", "2", "-1", "01", "+1", "true", "0x1", "1 "}) {
++            CHECK(setenv(name, bad, 1) == 0);
++            CHECK(!runtime_options(e));
++        }
++        CHECK(unsetenv(name) == 0 && runtime_options(e) && !e.decode_telemetry);
++        CHECK(setenv(name, "0", 1) == 0 && runtime_options(e) && !e.decode_telemetry);
++        CHECK(setenv(name, "1", 1) == 0 && runtime_options(e) && e.decode_telemetry);
++        if (saved) CHECK(setenv(name, saved->c_str(), 1) == 0);
++        else CHECK(unsetenv(name) == 0);
++    }
+     if (saved_t1) CHECK(setenv("HALOMESH_TIER1_FUSIONS", saved_t1->c_str(), 1) == 0);
+     for (uint32_t g : {512u, 2828u, 5657u, 16384u, 32767u}) {
+         CHECK(!dist_idx::eligible(true, 3u, 0u, 32u, g, false, false, false));

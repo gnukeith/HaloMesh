@@ -1,0 +1,1035 @@
+diff --git a/control-plane/src/ffi.rs b/control-plane/src/ffi.rs
+index bed357f79c96e7e97c4e976a6799fd9000fb1fc5..da3c16dc3a85b807e9aba9c65fd3bc368ea6e427 100644
+--- a/control-plane/src/ffi.rs
++++ b/control-plane/src/ffi.rs
+@@ -1889,6 +1889,7 @@ pub struct FfiBackend {
+     spec_enabled: bool,
+     prefix_cache_enabled: bool,
+     mixed_batch_enabled: bool,
++    adaptive_mixed_all: bool,
+     max_batch_seqs: usize,
+     latency_budget: LatencyBudget,
+     solo_prefill_chunk: usize,
+@@ -1972,6 +1973,7 @@ impl FfiBackend {
+             spec_enabled: false,
+             prefix_cache_enabled: true,
+             mixed_batch_enabled: false,
++            adaptive_mixed_all: false,
+             max_batch_seqs: DEFAULT_MAX_BATCH_SEQS,
+             latency_budget: LatencyBudget::default(),
+             solo_prefill_chunk: DEFAULT_SOLO_PREFILL_CHUNK,
+@@ -2063,6 +2065,11 @@ impl FfiBackend {
+         self
+     }
+ 
++    pub fn with_adaptive_mixed_all(mut self, adaptive_mixed_all: bool) -> Self {
++        self.adaptive_mixed_all = adaptive_mixed_all;
++        self
++    }
++
+     pub fn with_max_batch_seqs(mut self, max_batch_seqs: usize) -> Self {
+         self.max_batch_seqs = max_batch_seqs.clamp(1, HM_MAX_BATCH_SEQS);
+         self
+@@ -2140,6 +2147,7 @@ impl FfiBackend {
+             spec_enabled: self.spec_enabled,
+             prefix_cache_enabled: self.prefix_cache_enabled,
+             mixed_batch_enabled: self.mixed_batch_enabled,
++            adaptive_mixed_all: self.adaptive_mixed_all,
+             max_batch_seqs: self.max_batch_seqs,
+             latency_budget: self.latency_budget,
+             solo_prefill_chunk: self.solo_prefill_chunk,
+@@ -2247,6 +2255,7 @@ struct WorkerConfig {
+     spec_enabled: bool,
+     prefix_cache_enabled: bool,
+     mixed_batch_enabled: bool,
++    adaptive_mixed_all: bool,
+     max_batch_seqs: usize,
+     latency_budget: LatencyBudget,
+     solo_prefill_chunk: usize,
+@@ -2270,6 +2279,7 @@ fn concurrent_suffix_limit(match_len: usize, wide: bool) -> usize {
+ 
+ const COLD_PREFILL: usize = 409_600;
+ const SHORT_PREFILL: usize = 1_024;
++const ADAPTIVE_STARVATION_GAP: Duration = Duration::from_secs(10);
+ 
+ struct ActiveSeq {
+     progress_at: Instant,
+@@ -2610,6 +2620,7 @@ struct EngineWorker {
+     spec_enabled: bool,
+     prefix_cache_enabled: bool,
+     mixed_batch_enabled: bool,
++    adaptive_mixed_all: bool,
+     max_batch_seqs: usize,
+     latency_budget: LatencyBudget,
+     solo_prefill_chunk: usize,
+@@ -2647,6 +2658,7 @@ impl EngineWorker {
+             spec_enabled: config.spec_enabled,
+             prefix_cache_enabled: config.prefix_cache_enabled,
+             mixed_batch_enabled: config.mixed_batch_enabled,
++            adaptive_mixed_all: config.adaptive_mixed_all,
+             max_batch_seqs: config.max_batch_seqs,
+             latency_budget: config.latency_budget.clamped(),
+             solo_prefill_chunk: config.solo_prefill_chunk,
+@@ -3978,6 +3990,7 @@ impl EngineWorker {
+         cursor: u32,
+         has_decode: bool,
+         cold: Option<usize>,
++        adaptive_mixed_all: bool,
+     ) -> Option<usize> {
+         let prioritize_short = cold.is_some_and(|i| active[i].prefill_offset > 0);
+         active
+@@ -3987,9 +4000,26 @@ impl EngineWorker {
+             .min_by_key(|&(index, seq)| {
+                 let remaining = seq.total.saturating_sub(seq.prefill_offset);
+                 let priority = if has_decode {
+-                    (prioritize_short && seq.total > SHORT_PREFILL, 0usize)
++                    if adaptive_mixed_all {
++                        let non_short = seq.total >= SHORT_PREFILL;
++                        (
++                            prioritize_short && non_short,
++                            if non_short {
++                                usize::from(Some(index) != cold)
++                            } else {
++                                0
++                            },
++                            remaining,
++                        )
++                    } else {
++                        (
++                            prioritize_short && seq.total > SHORT_PREFILL,
++                            0usize,
++                            0usize,
++                        )
++                    }
+                 } else {
+-                    (seq.prefill_offset == 0, remaining)
++                    (seq.prefill_offset == 0, 0usize, remaining)
+                 };
+                 (
+                     !seq.prefill_yoco,
+@@ -4013,6 +4043,55 @@ impl EngineWorker {
+             .map(|(i, _)| i)
+     }
+ 
++    fn select_adaptive_primary(
++        active: &[ActiveSeq],
++        now: Instant,
++        adaptive_mixed_all: bool,
++    ) -> Option<(usize, bool)> {
++        if !adaptive_mixed_all {
++            return Self::oldest_cold(active).map(|i| (i, false));
++        }
++        active
++            .iter()
++            .enumerate()
++            .filter(|(_, seq)| {
++                seq.total >= SHORT_PREFILL && !seq.prefill_done && seq.terminal.is_none()
++            })
++            .map(|(index, seq)| {
++                let starved =
++                    now.saturating_duration_since(seq.progress_at) >= ADAPTIVE_STARVATION_GAP;
++                let remaining = seq.total.saturating_sub(seq.prefill_offset);
++                (index, seq, starved, remaining)
++            })
++            .min_by_key(|&(index, seq, starved, remaining)| {
++                (
++                    !starved,
++                    starved.then_some(seq.progress_at),
++                    remaining,
++                    seq.prefill_offset == 0,
++                    seq.progress_at,
++                    seq.seq_id,
++                    index,
++                )
++            })
++            .map(|(index, _, starved, _)| (index, starved))
++    }
++
++    fn adaptive_fallback_cap(
++        ema: &EmaState,
++        step_budget_us: u64,
++        max_chunk: usize,
++        n_decode: usize,
++    ) -> usize {
++        let fixed_us = ema
++            .decode_step_us
++            .saturating_add(MIXED_FIXED_US)
++            .saturating_add(ema.prefill_us_per_tok.saturating_mul(n_decode as u64));
++        let fit = step_budget_us.saturating_sub(fixed_us) / ema.prefill_us_per_tok.max(1);
++        let floor = HM_MIXED_PREFILL_CHUNK_MIN.min(max_chunk) as u64;
++        fit.min(max_chunk as u64).max(floor) as usize
++    }
++
+     fn adaptive_chunk(
+         active: &[ActiveSeq],
+         decodes: &[usize],
+@@ -4021,7 +4100,7 @@ impl EngineWorker {
+         now: Instant,
+         budget: MixedBudget,
+     ) -> Option<(usize, usize)> {
+-        let age = now.duration_since(active[cold].progress_at);
++        let age = now.saturating_duration_since(active[cold].progress_at);
+         let grant = |index: usize| {
+             let seq = &active[index];
+             let remaining = seq.total.saturating_sub(seq.prefill_offset);
+@@ -4062,8 +4141,13 @@ impl EngineWorker {
+         pending_cancels: &mut Vec<PendingCancel>,
+         cursor: &mut u32,
+     ) {
+-        let cold = Self::oldest_cold(active);
+-        let Some(chosen) = Self::choose_prefill(active, *cursor, true, cold) else {
++        let now = Instant::now();
++        let primary = Self::select_adaptive_primary(active, now, self.adaptive_mixed_all);
++        let cold = primary.map(|(i, _)| i);
++        let starved = primary.is_some_and(|(_, s)| s);
++        let Some(chosen) =
++            Self::choose_prefill(active, *cursor, true, cold, self.adaptive_mixed_all)
++        else {
+             return;
+         };
+         let Some(stage) = self.ext.stage_prefill_tokens else {
+@@ -4086,10 +4170,10 @@ impl EngineWorker {
+         let n_decode = self.decode_indices.len();
+         let cold = cold.filter(|_| !active[chosen].prefill_yoco);
+         let (chosen, chunk) = if let Some(cold) = cold {
+-            let now = Instant::now();
+             // Refresh the progress clock on first entry into mixed mode so queue
+-            // waits or solo prefill time > 250 ms never appear stalled.
+-            if !active[cold].prefill_mixed {
++            // waits or solo prefill time > 250 ms never appear stalled. Skip when
++            // already starved so a queued waiter cannot lose its age before running.
++            if !active[cold].prefill_mixed && !starved {
+                 active[cold].progress_at = now;
+                 active[cold].prefill_mixed = true;
+             }
+@@ -4108,7 +4192,7 @@ impl EngineWorker {
+             {
+                 grant
+             } else {
+-                let age = now.duration_since(active[cold].progress_at);
++                let age = now.saturating_duration_since(active[cold].progress_at);
+                 let cold_rem = active[cold]
+                     .total
+                     .saturating_sub(active[cold].prefill_offset);
+@@ -4126,9 +4210,19 @@ impl EngineWorker {
+                 let seq = &active[target];
+                 let remaining = seq.total.saturating_sub(seq.prefill_offset);
+                 let ring_cap = HM_STEP_PREFILL_RING_TOKENS.saturating_sub(n_decode).max(1);
+-                let cap = self
+-                    .budget_chunk(remaining.min(ring_cap))
+-                    .min((seq.job.request.prefill_chunk as usize).max(1));
++                let cap = if target != cold && self.adaptive_mixed_all {
++                    Self::adaptive_fallback_cap(
++                        &self.ema,
++                        self.latency_budget.step_budget_us(),
++                        self.latency_budget.max_chunk,
++                        n_decode,
++                    )
++                    .min(remaining.min(ring_cap))
++                    .min((seq.job.request.prefill_chunk as usize).max(1))
++                } else {
++                    self.budget_chunk(remaining.min(ring_cap))
++                        .min((seq.job.request.prefill_chunk as usize).max(1))
++                };
+                 let chunk = if target == cold {
+                     remaining.min(cap).clamp(1, HM_MIXED_PREFILL_CHUNK_MIN)
+                 } else {
+@@ -4324,7 +4418,7 @@ impl EngineWorker {
+         let has_decode = active
+             .iter()
+             .any(|seq| seq.prefill_done && seq.terminal.is_none());
+-        let Some(chosen) = Self::choose_prefill(active, *cursor, has_decode, None) else {
++        let Some(chosen) = Self::choose_prefill(active, *cursor, has_decode, None, false) else {
+             return;
+         };
+         let seq_id = active[chosen].seq_id;
+@@ -5144,6 +5238,7 @@ pub struct LiveRuntimeConfig {
+     pub verify_shards: bool,
+     pub spec_enabled: bool,
+     pub mixed_batch: bool,
++    pub adaptive_mixed_all: bool,
+     pub max_batch_seqs: usize,
+     pub latency_budget: LatencyBudget,
+     pub solo_prefill_chunk: usize,
+@@ -5337,6 +5432,7 @@ impl LiveRuntimeBackend {
+                 .with_spec_enabled(config.spec_enabled)
+                 .with_prefix_cache(prefix_cache_enabled)
+                 .with_mixed_batch(config.mixed_batch)
++                .with_adaptive_mixed_all(config.adaptive_mixed_all)
+                 .with_max_batch_seqs(config.max_batch_seqs)
+                 .with_latency_budget(config.latency_budget)
+                 .with_solo_prefill_chunk(config.solo_prefill_chunk)
+@@ -6269,7 +6365,703 @@ mod tests {
+     }
+ 
+     fn mixed_pick(active: &[ActiveSeq], cursor: u32) -> Option<usize> {
+-        EngineWorker::choose_prefill(active, cursor, true, EngineWorker::oldest_cold(active))
++        EngineWorker::choose_prefill(
++            active,
++            cursor,
++            true,
++            EngineWorker::oldest_cold(active),
++            false,
++        )
++    }
++
++    #[test]
++    fn adaptive_mixed_all_eligibility_and_short_priority() {
++        let now = Instant::now();
++        let mut active = [
++            adaptive_seq(1, 5_680),
++            adaptive_seq(2, 1_024),
++            adaptive_seq(3, 1_023),
++            adaptive_seq(4, 33),
++        ];
++        // Default (=0) ignores prompts below 409,600 tokens.
++        assert_eq!(
++            EngineWorker::select_adaptive_primary(&active[..2], now, false),
++            None
++        );
++        // Opt-in (=1) includes >= 1,024 and excludes < 1,024.
++        assert_eq!(
++            EngineWorker::select_adaptive_primary(&active[2..], now, true),
++            None
++        );
++        assert_eq!(
++            EngineWorker::select_adaptive_primary(&active[1..3], now, true),
++            Some((0, false))
++        );
++        assert_eq!(
++            EngineWorker::select_adaptive_primary(&active[..1], now, true),
++            Some((0, false))
++        );
++        // Once the active edit has started, < 1,024 short tool returns preempt it
++        // in shortest-remaining order, and cancellation falls back to the edit.
++        active[0].prefill_offset = 16;
++        let cold = EngineWorker::select_adaptive_primary(&active, now, true).map(|(i, _)| i);
++        assert_eq!(
++            EngineWorker::choose_prefill(&active, 1, true, cold, true),
++            Some(3)
++        );
++        active[3].terminal = Some(Err(BackendError::Cancelled));
++        assert_eq!(
++            EngineWorker::choose_prefill(&active, 1, true, cold, true),
++            Some(2)
++        );
++        active[2].terminal = Some(Err(BackendError::Cancelled));
++        assert_eq!(
++            EngineWorker::choose_prefill(&active, 1, true, cold, true),
++            Some(1)
++        );
++        active[1].terminal = Some(Err(BackendError::Cancelled));
++        assert_eq!(
++            EngineWorker::choose_prefill(&active, 1, true, cold, true),
++            Some(0)
++        );
++        // YOCO always preempts even short returns.
++        active[3].terminal = None;
++        active[0].prefill_yoco = true;
++        assert_eq!(
++            EngineWorker::choose_prefill(&active, 1, true, cold, true),
++            Some(0)
++        );
++    }
++
++    #[test]
++    fn adaptive_mixed_all_srpt_and_bounded_starvation() {
++        let base = Instant::now();
++        let mut active = vec![
++            adaptive_seq(1, 5_680),
++            adaptive_seq(2, 5_680),
++            adaptive_seq(3, 5_680),
++            adaptive_seq(4, 5_680),
++        ];
++        for seq in &mut active {
++            seq.progress_at = base;
++        }
++        // Equal lengths tie-break deterministically to seq 1, then stay on seq 1
++        // even after others cross MIXED_GAP (250ms) so no convoy forms.
++        assert_eq!(
++            EngineWorker::select_adaptive_primary(&active, base, true),
++            Some((0, false))
++        );
++        active[0].prefill_offset = 16;
++        active[0].progress_at = base + Duration::from_millis(400);
++        assert_eq!(
++            EngineWorker::select_adaptive_primary(&active, base + Duration::from_millis(400), true),
++            Some((0, false))
++        );
++        // A shorter incoming edit preempts a longer remaining edit (SRPT).
++        let mut short_edit = adaptive_seq(5, 1_500);
++        short_edit.progress_at = base + Duration::from_millis(500);
++        active.push(short_edit);
++        assert_eq!(
++            EngineWorker::select_adaptive_primary(&active, base + Duration::from_millis(500), true),
++            Some((4, false))
++        );
++        // Once seq 1 has fewer tokens left than seq 5, seq 1 wins again.
++        active[0].prefill_offset = 4_680;
++        assert_eq!(
++            EngineWorker::select_adaptive_primary(&active, base + Duration::from_millis(600), true),
++            Some((0, false))
++        );
++        // Starvation boundary: 9,999ms stays SRPT, 10,000ms boosts oldest waiter.
++        let mut cold_long = adaptive_seq(6, COLD_PREFILL);
++        cold_long.progress_at = base;
++        active.push(cold_long);
++        active[1].progress_at = base + Duration::from_millis(100);
++        active[2].progress_at = base + Duration::from_millis(200);
++        active[3].progress_at = base + Duration::from_millis(300);
++        assert_eq!(
++            EngineWorker::select_adaptive_primary(
++                &active,
++                base + Duration::from_millis(9_999),
++                true
++            ),
++            Some((0, false))
++        );
++        assert_eq!(
++            EngineWorker::select_adaptive_primary(
++                &active,
++                base + Duration::from_millis(10_000),
++                true
++            ),
++            Some((5, true))
++        );
++    }
++
++    #[test]
++    fn adaptive_mixed_all_live_s248_trace_improves_floor_gap_and_first_edit() {
++        #[derive(Debug)]
++        struct TraceResult {
++            first_edit_ms: f64,
++            last_edit_ms: f64,
++            max_gap_ms: f64,
++            worst_10s_tokens: usize,
++            duration_ms: f64,
++            total_steps: usize,
++        }
++
++        fn simulate_s248(
++            adaptive_mixed_all: bool,
++            n_edits: usize,
++            n_decodes: usize,
++            decode: Duration,
++            row: Duration,
++            tok_per_step: u64,
++            prompt_len: usize,
++        ) -> TraceResult {
++            let ms = Duration::from_millis;
++            let start = Instant::now();
++            let mut now = start;
++            let mut active = Vec::new();
++            for i in 0..n_edits {
++                let mut edit = adaptive_seq(i as u32 + 1, prompt_len);
++                edit.progress_at = start;
++                active.push(edit);
++            }
++            for i in 0..n_decodes {
++                let mut dec = adaptive_decoder((n_edits + i + 1) as u32);
++                dec.window.begin_step(1);
++                active.push(dec);
++            }
++            let decodes: Vec<usize> = (n_edits..n_edits + n_decodes).collect();
++            let mut step_id = 1u64;
++            let mut cursor = 1u32;
++            let mut ema = EmaState {
++                decode_step_us: decode.as_micros() as u64,
++                prefill_us_per_tok: row.as_micros() as u64,
++                decode_tok_per_step_x100: tok_per_step * 100,
++            };
++            let legacy_budget = LatencyBudget {
++                step_budget_ms: 250.0,
++                min_chunk: 128,
++                max_chunk: HM_MIXED_PREFILL_CHUNK_MAX,
++            };
++            let mut finish_ms: Vec<f64> = Vec::new();
++            let mut decode_events: Vec<Vec<(Duration, u64)>> = vec![Vec::new(); n_decodes];
++            let mut last_decode_at = start;
++            let mut max_gap = Duration::ZERO;
++            let mut total_steps = 0usize;
++
++            while active[..n_edits].iter().any(|s| !s.prefill_done) {
++                step_id += 1;
++                total_steps += 1;
++                let primary =
++                    EngineWorker::select_adaptive_primary(&active, now, adaptive_mixed_all);
++                let cold = primary.map(|(i, _)| i);
++                let starved = primary.is_some_and(|(_, s)| s);
++                let chosen =
++                    EngineWorker::choose_prefill(&active, cursor, true, cold, adaptive_mixed_all)
++                        .expect("unfinished edit");
++                let budget = MixedBudget {
++                    decode,
++                    row,
++                    step: ms(250),
++                    cap: HM_MIXED_PREFILL_CHUNK_MAX,
++                    decode_tok_per_step_x100: ema.decode_tok_per_step_x100,
++                };
++                let (target, chunk) = if let Some(cold) = cold {
++                    if !active[cold].prefill_mixed && !starved {
++                        active[cold].progress_at = now;
++                        active[cold].prefill_mixed = true;
++                    }
++                    for &i in &decodes {
++                        active[i].window.begin_step(step_id);
++                    }
++                    if let Some(grant) =
++                        EngineWorker::adaptive_chunk(&active, &decodes, cold, chosen, now, budget)
++                    {
++                        grant
++                    } else {
++                        let age = now.saturating_duration_since(active[cold].progress_at);
++                        let cold_rem = active[cold]
++                            .total
++                            .saturating_sub(active[cold].prefill_offset);
++                        let req_ok = active[cold].job.request.prefill_chunk as usize
++                            >= cold_rem.min(HM_MIXED_PREFILL_CHUNK_MIN);
++                        if age < MIXED_GAP && req_ok && budget.can_fit_minimum(n_decodes) {
++                            let elapsed = decode;
++                            now += elapsed;
++                            max_gap = max_gap.max(now.duration_since(last_decode_at));
++                            last_decode_at = now;
++                            for (slot, &i) in decodes.iter().enumerate() {
++                                active[i]
++                                    .window
++                                    .record_if_active(step_id, now, tok_per_step);
++                                decode_events[slot].push((now - start, tok_per_step));
++                            }
++                            continue;
++                        }
++                        let target = if age >= MIXED_GAP { cold } else { chosen };
++                        let remaining = active[target]
++                            .total
++                            .saturating_sub(active[target].prefill_offset);
++                        let ring_cap = HM_STEP_PREFILL_RING_TOKENS.saturating_sub(n_decodes).max(1);
++                        let cap = if target != cold && adaptive_mixed_all {
++                            EngineWorker::adaptive_fallback_cap(
++                                &ema,
++                                250_000,
++                                HM_MIXED_PREFILL_CHUNK_MAX,
++                                n_decodes,
++                            )
++                            .min(remaining.min(ring_cap))
++                        } else {
++                            mixed_chunk_for_budget(legacy_budget, &ema, remaining.min(ring_cap))
++                        };
++                        let chunk = if target == cold {
++                            remaining.min(cap).clamp(1, HM_MIXED_PREFILL_CHUNK_MIN)
++                        } else {
++                            remaining.min(cap).max(1)
++                        };
++                        (target, chunk)
++                    }
++                } else {
++                    let remaining = active[chosen]
++                        .total
++                        .saturating_sub(active[chosen].prefill_offset);
++                    let ring_cap = HM_STEP_PREFILL_RING_TOKENS.saturating_sub(n_decodes).max(1);
++                    let cap = mixed_chunk_for_budget(legacy_budget, &ema, remaining.min(ring_cap));
++                    (chosen, remaining.min(cap).max(1))
++                };
++                let elapsed = decode
++                    + Duration::from_micros(MIXED_FIXED_US)
++                    + row * (n_decodes + chunk) as u32;
++                if chunk >= 16 {
++                    ema.observe_mixed(elapsed.as_micros() as u64, chunk, cold.is_some());
++                }
++                now += elapsed;
++                cursor = active[target].seq_id.wrapping_add(1).max(1);
++                active[target].progress_at = now;
++                active[target].prefill_mixed = true;
++                active[target].prefill_offset += chunk;
++                if active[target].prefill_offset == active[target].total {
++                    active[target].prefill_done = true;
++                    finish_ms.push((now - start).as_secs_f64() * 1000.0);
++                }
++                max_gap = max_gap.max(now.duration_since(last_decode_at));
++                last_decode_at = now;
++                for (slot, &i) in decodes.iter().enumerate() {
++                    if cold.is_some() {
++                        active[i].window.record(now, tok_per_step);
++                    }
++                    decode_events[slot].push((now - start, tok_per_step));
++                }
++                assert!(total_steps < 5_000, "simulation failed to terminate");
++            }
++
++            let mut worst_10s = usize::MAX;
++            let total_dur = now - start;
++            if total_dur >= Duration::from_secs(10) {
++                for evs in &decode_events {
++                    let mut left = 0usize;
++                    let mut sum = 0u64;
++                    for right in 0..evs.len() {
++                        sum += evs[right].1;
++                        while evs[right].0.saturating_sub(evs[left].0) > Duration::from_secs(10) {
++                            sum -= evs[left].1;
++                            left += 1;
++                        }
++                        if evs[right].0 >= Duration::from_secs(10) {
++                            worst_10s = worst_10s.min(sum as usize);
++                        }
++                    }
++                }
++            } else {
++                worst_10s = decode_events
++                    .iter()
++                    .map(|evs| evs.iter().map(|(_, c)| *c).sum::<u64>() as usize)
++                    .min()
++                    .unwrap_or(0);
++            }
++            TraceResult {
++                first_edit_ms: finish_ms[0],
++                last_edit_ms: *finish_ms.last().unwrap(),
++                max_gap_ms: max_gap.as_secs_f64() * 1000.0,
++                worst_10s_tokens: worst_10s,
++                duration_ms: total_dur.as_secs_f64() * 1000.0,
++                total_steps,
++            }
++        }
++
++        // Regime 1: Startup / DSpine2 EMA (70.4ms / 1390us) and mid-rate EMA (38ms / 800us)
++        // across S=2 (1+1), S=4 (2+2), and S=8 (4+4) with 5,680-token edits.
++        for (decode_us, row_us) in [(70_400u64, 1_390u64), (38_000, 800)] {
++            for (n_edits, n_decodes) in [(1usize, 1usize), (2, 2), (4, 4)] {
++                let off = simulate_s248(
++                    false,
++                    n_edits,
++                    n_decodes,
++                    Duration::from_micros(decode_us),
++                    Duration::from_micros(row_us),
++                    1,
++                    5_680,
++                );
++                let on = simulate_s248(
++                    true,
++                    n_edits,
++                    n_decodes,
++                    Duration::from_micros(decode_us),
++                    Duration::from_micros(row_us),
++                    1,
++                    5_680,
++                );
++                assert!(
++                    off.max_gap_ms > 250.0,
++                    "baseline should exceed 250ms at {decode_us}/{row_us} S={}",
++                    n_edits + n_decodes
++                );
++                assert!(
++                    on.max_gap_ms <= 250.0,
++                    "adaptive must stay <=250ms gap: {on:?}"
++                );
++                assert!(
++                    on.worst_10s_tokens > off.worst_10s_tokens * 2,
++                    "adaptive rolling-10s floor must >2x baseline: off={off:?} on={on:?}"
++                );
++                if n_edits >= 2 {
++                    // Baseline round-robin clusters all edit TTFTs together; SRPT separates them.
++                    assert!(
++                        off.first_edit_ms > off.last_edit_ms * 0.90,
++                        "baseline should convoy: {off:?}"
++                    );
++                    assert!(
++                        on.first_edit_ms < on.last_edit_ms * (1.0 / n_edits as f64 + 0.15),
++                        "adaptive SRPT must break convoy: {on:?}"
++                    );
++                }
++                assert!(on.total_steps > 0);
++            }
++        }
++
++        // Regime 2: Feasible EMA (10ms / 250us, 1 tok/step) meets full 400-tok/10s floor.
++        let fast_on = simulate_s248(
++            true,
++            4,
++            4,
++            Duration::from_millis(10),
++            Duration::from_micros(250),
++            1,
++            5_680,
++        );
++        assert!(
++            fast_on.max_gap_ms <= 250.0,
++            "fast adaptive gap: {fast_on:?}"
++        );
++        assert!(
++            fast_on.worst_10s_tokens >= 390,
++            "fast adaptive floor should hold ~40 tok/s: {fast_on:?}"
++        );
++        assert!(
++            fast_on.first_edit_ms < fast_on.last_edit_ms * 0.40,
++            "fast adaptive SRPT must break S=8 convoy: {fast_on:?}"
++        );
++
++        // Regime 3: Multi-token feasible EMA (30ms / 250us, 4 tok/step) at S=4.
++        let spec_on = simulate_s248(
++            true,
++            2,
++            2,
++            Duration::from_millis(30),
++            Duration::from_micros(250),
++            4,
++            5_680,
++        );
++        let spec_tok_s =
++            spec_on.worst_10s_tokens as f64 / (spec_on.duration_ms.min(10_000.0) / 1000.0);
++        assert!(
++            spec_on.max_gap_ms <= 250.0,
++            "spec adaptive gap: {spec_on:?}"
++        );
++        assert!(
++            spec_tok_s >= 40.0,
++            "spec adaptive floor should hold >=40 tok/s: {spec_tok_s:.2} ({spec_on:?})"
++        );
++        assert!(
++            spec_on.first_edit_ms < spec_on.last_edit_ms * 0.65,
++            "spec adaptive SRPT must break S=4 convoy: {spec_on:?}"
++        );
++
++        // Verify fallback cap boundaries (zero row EMA, zero headroom, max_chunk < 16).
++        let zero_row = EmaState {
++            decode_step_us: 10_000,
++            prefill_us_per_tok: 0,
++            decode_tok_per_step_x100: 100,
++        };
++        assert_eq!(
++            EngineWorker::adaptive_fallback_cap(&zero_row, 250_000, 512, 4),
++            512
++        );
++        let over_budget = EmaState {
++            decode_step_us: 300_000,
++            prefill_us_per_tok: 1_390,
++            decode_tok_per_step_x100: 100,
++        };
++        assert_eq!(
++            EngineWorker::adaptive_fallback_cap(&over_budget, 250_000, 512, 4),
++            HM_MIXED_PREFILL_CHUNK_MIN
++        );
++        assert_eq!(
++            EngineWorker::adaptive_fallback_cap(&over_budget, 250_000, 8, 4),
++            8
++        );
++    }
++
++    #[test]
++    fn adaptive_mixed_all_409600_gets_bounded_heartbeat_under_edit_stream() {
++        let start = Instant::now();
++        let mut now = start;
++        let mut long_cold = adaptive_seq(1, COLD_PREFILL);
++        long_cold.progress_at = start;
++        long_cold.prefill_mixed = true;
++        let mut active = vec![long_cold];
++        let mut next_id = 2u32;
++        let mut edit = adaptive_seq(next_id, 5_680);
++        edit.progress_at = start;
++        active.push(edit);
++        next_id += 1;
++
++        let step_ms = Duration::from_millis(100);
++        let mut long_heartbeats = 0usize;
++        let mut completed_edits = 0usize;
++        for _ in 0..450 {
++            let (idx, starved) =
++                EngineWorker::select_adaptive_primary(&active, now, true).expect("active work");
++            if idx == 0 {
++                assert!(starved, "409,600 cold should only interrupt when starved");
++                long_heartbeats += 1;
++            }
++            active[idx].prefill_offset = (active[idx].prefill_offset + 16).min(active[idx].total);
++            active[idx].progress_at = now;
++            if active[idx].prefill_offset == active[idx].total {
++                active[idx].prefill_done = true;
++                completed_edits += 1;
++                let mut replacement = adaptive_seq(next_id, 5_680);
++                replacement.progress_at = now;
++                active.push(replacement);
++                next_id += 1;
++            }
++            now += step_ms;
++        }
++        assert!(completed_edits >= 1);
++        assert!(
++            long_heartbeats >= 4,
++            "expected >=4 heartbeats over 45s of continuous edits, got {long_heartbeats}"
++        );
++    }
++
++    #[test]
++    fn adaptive_mixed_all_pure_decode_yield_recovers_window() {
++        let mut mock = AdaptiveMock {
++            decode_tokens_per_step: 1,
++            step_delay: Duration::ZERO,
++            prefill_chunks: Vec::new(),
++            last_step_kind: None,
++            emitted: HashMap::new(),
++        };
++        let mut worker = adaptive_worker(&mut mock, 250.0, HM_MIXED_PREFILL_CHUNK_MAX);
++        worker.adaptive_mixed_all = true;
++        worker.ema.decode_step_us = 10_000;
++        worker.ema.prefill_us_per_tok = 250;
++        let now = Instant::now();
++        let mut d1 = adaptive_decoder(2);
++        let mut d2 = adaptive_decoder(3);
++        d1.window.record(now - Duration::from_millis(9_995), 1);
++        d1.window.record(now, 399);
++        d2.window.record(now - Duration::from_millis(9_995), 1);
++        d2.window.record(now, 399);
++        let mut edit = adaptive_seq(1, 5_680);
++        edit.max_tokens = 1;
++        let mut active = vec![edit, d1, d2];
++        let mut cancels = Vec::new();
++        let mut cursor = 1;
++        let mut pure_decode_steps = 0usize;
++        let mut mixed_chunks = Vec::new();
++        for _ in 0..10 {
++            let before = mock.prefill_chunks.len();
++            worker.run_mixed_batch(&mut active, &mut cancels, &mut cursor);
++            if mock.prefill_chunks.len() == before {
++                pure_decode_steps += 1;
++            } else {
++                mixed_chunks.push(mock.prefill_chunks[before].1);
++            }
++        }
++        let total_tokens: usize = mixed_chunks.iter().sum();
++        assert_eq!(pure_decode_steps, 1);
++        assert!(
++            total_tokens > 1_000,
++            "expected DecodeWindow recovery on 5,680-token edit; chunks={mixed_chunks:?}"
++        );
++    }
++
++    #[test]
++    fn adaptive_mixed_all_run_mixed_batch_default_off_and_opt_in() {
++        // Default FfiBackend has adaptive_mixed_all = false.
++        let mut backend_mock = AdaptiveMock {
++            decode_tokens_per_step: 1,
++            step_delay: Duration::ZERO,
++            prefill_chunks: Vec::new(),
++            last_step_kind: None,
++            emitted: HashMap::new(),
++        };
++        let backend_ptr = (&mut backend_mock as *mut AdaptiveMock).cast::<c_void>();
++        // SAFETY: `backend_mock` outlives `backend` in this scope.
++        let backend = unsafe { FfiBackend::new(backend_ptr, adaptive_mock_step) };
++        assert!(!backend.adaptive_mixed_all);
++        let backend = backend.with_adaptive_mixed_all(true);
++        assert!(backend.adaptive_mixed_all);
++
++        // Baseline (=0): 5,680-token edits get 129-row chunks and round-robin across seq 1..=4.
++        let mut mock_off = AdaptiveMock {
++            decode_tokens_per_step: 1,
++            step_delay: Duration::ZERO,
++            prefill_chunks: Vec::new(),
++            last_step_kind: None,
++            emitted: HashMap::new(),
++        };
++        let mut worker_off = adaptive_worker(&mut mock_off, 250.0, HM_MIXED_PREFILL_CHUNK_MAX);
++        worker_off.latency_budget.min_chunk = 128;
++        let mut active_off = vec![
++            adaptive_seq(1, 5_680),
++            adaptive_seq(2, 5_680),
++            adaptive_seq(3, 5_680),
++            adaptive_seq(4, 5_680),
++            adaptive_decoder(5),
++            adaptive_decoder(6),
++            adaptive_decoder(7),
++            adaptive_decoder(8),
++        ];
++        let mut cancels = Vec::new();
++        let mut cursor = 1;
++        for _ in 0..4 {
++            worker_off.ema.decode_step_us = 70_400;
++            worker_off.ema.prefill_us_per_tok = 1_390;
++            worker_off.run_mixed_batch(&mut active_off, &mut cancels, &mut cursor);
++        }
++        assert_eq!(
++            mock_off.prefill_chunks,
++            vec![(1, 129), (2, 129), (3, 129), (4, 129)]
++        );
++
++        // Opt-in (=1): bounded 16-row chunks, stays on seq 1 (no round-robin convoy),
++        // completes all 4 edits with exact tokens and FinishReason::Length.
++        let mut mock_on = AdaptiveMock {
++            decode_tokens_per_step: 1,
++            step_delay: Duration::ZERO,
++            prefill_chunks: Vec::new(),
++            last_step_kind: None,
++            emitted: HashMap::new(),
++        };
++        let mut worker_on = adaptive_worker(&mut mock_on, 250.0, HM_MIXED_PREFILL_CHUNK_MAX);
++        worker_on.adaptive_mixed_all = true;
++        worker_on.latency_budget.min_chunk = 128;
++        let mut active_on = vec![
++            adaptive_seq(1, 5_680),
++            adaptive_seq(2, 5_680),
++            adaptive_seq(3, 5_680),
++            adaptive_seq(4, 5_680),
++            adaptive_decoder(5),
++            adaptive_decoder(6),
++            adaptive_decoder(7),
++            adaptive_decoder(8),
++        ];
++        for seq in &mut active_on[..4] {
++            seq.max_tokens = 1;
++        }
++        let mut cursor = 1;
++        let mut steps = 0usize;
++        while active_on[..4].iter().any(|s| !s.prefill_done) {
++            worker_on.ema.decode_step_us = 70_400;
++            worker_on.ema.prefill_us_per_tok = 1_390;
++            worker_on.run_mixed_batch(&mut active_on, &mut cancels, &mut cursor);
++            steps += 1;
++            assert!(steps <= 2_000, "adaptive_mixed_all failed to complete");
++        }
++        assert_eq!(
++            mock_on.prefill_chunks[..4],
++            [(1, 16), (1, 16), (1, 16), (1, 16)]
++        );
++        for seq in &active_on[..4] {
++            assert_eq!(seq.prefill_offset, 5_680);
++            assert!(matches!(
++                seq.terminal,
++                Some(Ok(ref res)) if res.finish_reason == FinishReason::Length
++            ));
++        }
++
++        // Infeasible short tool-return (1,000 tokens < 1,024) preempts started edit
++        // and caps its chunk by step_budget (123 rows -> 248.93ms <= 250ms, not 128!).
++        let mut mock_short = AdaptiveMock {
++            decode_tokens_per_step: 1,
++            step_delay: Duration::ZERO,
++            prefill_chunks: Vec::new(),
++            last_step_kind: None,
++            emitted: HashMap::new(),
++        };
++        let mut worker_short = adaptive_worker(&mut mock_short, 250.0, HM_MIXED_PREFILL_CHUNK_MAX);
++        worker_short.adaptive_mixed_all = true;
++        worker_short.latency_budget.min_chunk = 128;
++        worker_short.ema.decode_step_us = 70_400;
++        worker_short.ema.prefill_us_per_tok = 1_390;
++        let mut edit = adaptive_seq(1, 5_680);
++        edit.prefill_offset = 16;
++        edit.prefill_mixed = true;
++        let tool = adaptive_seq(2, 1_000);
++        let mut active_short = vec![
++            edit,
++            tool,
++            adaptive_decoder(3),
++            adaptive_decoder(4),
++            adaptive_decoder(5),
++            adaptive_decoder(6),
++        ];
++        let mut cursor = 1;
++        worker_short.run_mixed_batch(&mut active_short, &mut cancels, &mut cursor);
++        assert_eq!(mock_short.prefill_chunks, vec![(2, 123)]);
++    }
++
++    #[test]
++    fn adaptive_mixed_all_starved_unmixed_keeps_age_until_progress() {
++        let mut mock = AdaptiveMock {
++            decode_tokens_per_step: 1,
++            step_delay: Duration::ZERO,
++            prefill_chunks: Vec::new(),
++            last_step_kind: None,
++            emitted: HashMap::new(),
++        };
++        let mut worker = adaptive_worker(&mut mock, 250.0, HM_MIXED_PREFILL_CHUNK_MAX);
++        worker.adaptive_mixed_all = true;
++        worker.ema.decode_step_us = 10_000;
++        worker.ema.prefill_us_per_tok = 250;
++        let now = Instant::now();
++        let starved_at = now - Duration::from_secs(11);
++        let mut active_edit = adaptive_seq(1, 5_680);
++        active_edit.prefill_offset = 16;
++        active_edit.prefill_mixed = true;
++        active_edit.progress_at = now;
++        let mut waiter = adaptive_seq(2, 5_680);
++        waiter.progress_at = starved_at;
++        let mut d1 = adaptive_decoder(3);
++        let mut d2 = adaptive_decoder(4);
++        d1.window.record(now - Duration::from_millis(9_995), 1);
++        d1.window.record(now, 399);
++        d2.window.record(now - Duration::from_millis(9_995), 1);
++        d2.window.record(now, 399);
++        let mut active = vec![active_edit, waiter, d1, d2];
++        let mut cancels = Vec::new();
++        let mut cursor = 1;
++        // Waiter is starved (>=10s >= 250ms MIXED_GAP), so it must advance right away
++        // instead of losing its wait age to a prefill_mixed progress_at reset.
++        worker.run_mixed_batch(&mut active, &mut cancels, &mut cursor);
++        assert_eq!(mock.prefill_chunks, vec![(2, 16)]);
++        assert!(active[1].prefill_offset == 16);
++        assert!(active[1].progress_at > starved_at);
+     }
+ 
+     #[test]
+@@ -6289,7 +7081,7 @@ mod tests {
+         let mut active = [adaptive_seq(1, 409_600), adaptive_seq(2, 1024)];
+         active[0].prefill_offset = 512;
+         assert_eq!(
+-            EngineWorker::choose_prefill(&active, 2, false, None),
++            EngineWorker::choose_prefill(&active, 2, false, None, false),
+             Some(0)
+         );
+         assert_eq!(mixed_pick(&active, 1), Some(1));
+@@ -6552,6 +7344,7 @@ mod tests {
+             spec_enabled: false,
+             prefix_cache_enabled: false,
+             mixed_batch_enabled: true,
++            adaptive_mixed_all: false,
+             max_batch_seqs: 8,
+             latency_budget: LatencyBudget {
+                 step_budget_ms,
+@@ -7155,6 +7948,7 @@ mod tests {
+             spec_enabled: true,
+             prefix_cache_enabled: false,
+             mixed_batch_enabled: true,
++            adaptive_mixed_all: false,
+             max_batch_seqs: 8,
+             latency_budget: LatencyBudget {
+                 step_budget_ms: 250.0,
+@@ -11436,6 +12230,7 @@ mod tests {
+                 spec_enabled: false,
+                 prefix_cache_enabled: false,
+                 mixed_batch_enabled: false,
++                adaptive_mixed_all: false,
+                 max_batch_seqs: 8,
+                 latency_budget: LatencyBudget::default(),
+                 solo_prefill_chunk: 64,
+@@ -11696,6 +12491,7 @@ mod tests {
+                 spec_enabled: false,
+                 prefix_cache_enabled: false,
+                 mixed_batch_enabled: false,
++                adaptive_mixed_all: false,
+                 max_batch_seqs: 8,
+                 latency_budget: LatencyBudget::default(),
+                 solo_prefill_chunk: 64,
+@@ -11837,6 +12633,7 @@ mod tests {
+                 spec_enabled: false,
+                 prefix_cache_enabled: false,
+                 mixed_batch_enabled: false,
++                adaptive_mixed_all: false,
+                 max_batch_seqs: 8,
+                 latency_budget: LatencyBudget::default(),
+                 solo_prefill_chunk: 64,
+diff --git a/control-plane/src/main.rs b/control-plane/src/main.rs
+index d2c2b3fd7d6aa6133aa45a191138eae3a146e682..caeb13d7e10a6840dddeff2ff7cb41cfa119c071 100644
+--- a/control-plane/src/main.rs
++++ b/control-plane/src/main.rs
+@@ -293,6 +293,7 @@ fn build_backend(tokenizer_path: &str) -> Result<Arc<dyn Backend>, Box<dyn Error
+     // Mixed batching is the default; the worker only takes the mixed path when
+     // the loaded runtime exposes `hm_engine_stage_prefill_tokens`.
+     let mixed_batch = parse_bool_env("HALOMESH_MIXED_BATCH")?.unwrap_or(true);
++    let adaptive_mixed_all = parse_bool_env("HALOMESH_ADAPTIVE_MIXED_ALL")?.unwrap_or(false);
+     let max_batch_seqs = parse_max_batch_seqs_env()?;
+     let latency_budget = parse_latency_budget_env()?;
+     let solo_prefill_chunk = parse_solo_prefill_chunk_env()?;
+@@ -324,6 +325,7 @@ fn build_backend(tokenizer_path: &str) -> Result<Arc<dyn Backend>, Box<dyn Error
+         verify_shards,
+         spec_enabled,
+         mixed_batch,
++        adaptive_mixed_all,
+         max_batch_seqs,
+         latency_budget,
+         solo_prefill_chunk,

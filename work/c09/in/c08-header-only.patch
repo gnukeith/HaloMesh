@@ -1,0 +1,27 @@
+--- a/runtime/src/dist_index.hpp
++++ b/runtime/src/dist_index.hpp
+@@ -189,6 +189,24 @@
+     return true;
+ }
+ 
++// Direct frame production: the device has already scattered this rank's IDs into
++// the mapped wire frame at the published stride, so only the per-row status word
++// is left for the host. Byte-identical to pack_frame(..., status = 0, ...) and to
++// its empty-slice branch, without reading any ID.
++inline bool stamp_frame_status(bool candidates, uint32_t row_count, uint32_t *frame,
++                               size_t frame_words) {
++    if (!frame) return false;
++    if (!row_count) {
++        if (frame_words < 1u) return false;
++        frame[0] = 0u;
++        return true;
++    }
++    const size_t sw = stride_words(candidates);
++    if (row_count > SIZE_MAX / sw || frame_words < size_t(row_count) * sw) return false;
++    for (uint32_t i = 0; i < row_count; ++i) frame[size_t(i) * sw] = 0u;
++    return true;
++}
++
+ inline bool validate_id_list(const uint32_t *ids, uint32_t cap, uint32_t valid_count) {
+     for (uint32_t i = 0; i < cap; ++i) {
+         if (i >= valid_count) {

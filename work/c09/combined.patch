@@ -1,0 +1,366 @@
+--- a/runtime/src/dist_index.hpp
++++ b/runtime/src/dist_index.hpp
+@@ -69,6 +69,14 @@
+     kLayer20PeerSlotWords > kHalfPeerSlotWords ? kLayer20PeerSlotWords : kHalfPeerSlotWords;
+ constexpr size_t kHostScratchWords = 2u * kPeerSlotWords;
+ 
++// A dead chunk keeps the full-frame chunk cap out of the wire but still has to
++// validate its own candidate blocks, so it stages them in slices that fit the
++// second peer slot. The token slice never exceeds the first one.
++constexpr uint32_t kBlockStageRows = uint32_t(kPeerSlotWords / kTopBlocks);
++static_assert(kBlockStageRows >= per_rank_cap(true));
++static_assert(size_t(kBlockStageRows) * kTopBlocks <= kPeerSlotWords);
++static_assert(per_rank_cap(false) * kHalfIdWords <= kPeerSlotWords);
++
+ static_assert(per_rank_cap(false) == 1703u);
+ static_assert(per_rank_cap(true) == 341u);
+ static_assert(size_t(per_rank_cap(false)) * kWorldSize * stride_bytes(false) <=
+@@ -189,6 +197,24 @@
+     return true;
+ }
+ 
++// Direct frame production: the device has already scattered this rank's IDs into
++// the mapped wire frame at the published stride, so only the per-row status word
++// is left for the host. Byte-identical to pack_frame(..., status = 0, ...) and to
++// its empty-slice branch, without reading any ID.
++inline bool stamp_frame_status(bool candidates, uint32_t row_count, uint32_t *frame,
++                               size_t frame_words) {
++    if (!frame) return false;
++    if (!row_count) {
++        if (frame_words < 1u) return false;
++        frame[0] = 0u;
++        return true;
++    }
++    const size_t sw = stride_words(candidates);
++    if (row_count > SIZE_MAX / sw || frame_words < size_t(row_count) * sw) return false;
++    for (uint32_t i = 0; i < row_count; ++i) frame[size_t(i) * sw] = 0u;
++    return true;
++}
++
+ inline bool validate_id_list(const uint32_t *ids, uint32_t cap, uint32_t valid_count) {
+     for (uint32_t i = 0; i < cap; ++i) {
+         if (i >= valid_count) {
+@@ -200,6 +226,15 @@
+     return true;
+ }
+ 
++// Layer-20 candidate blocks: strictly ascending, in range, padded, and the
++// newest block pinned last. The wire validator and the local dead-chunk check
++// share it so both reject exactly the same lists.
++inline bool validate_block_list(const uint32_t *blocks, uint32_t len) {
++    const uint32_t n_blocks = (len + 7u) / 8u;
++    if (!validate_id_list(blocks, kTopBlocks, n_blocks)) return false;
++    return !len || blocks[std::min(kTopBlocks, n_blocks) - 1u] == (len - 1u) / 8u;
++}
++
+ struct PeerOut {
+     uint32_t rank = 0;
+     uint32_t row_lo = 0;
+@@ -246,13 +281,8 @@
+             if (len > kMaxContext) return kStatusProtocol;
+             const auto *toks = reinterpret_cast<const uint32_t *>(row_ptr + sizeof(uint32_t));
+             if (!validate_id_list(toks, kTopTokens, len)) status |= kStatusProtocol;
+-            if (candidates) {
+-                const auto *blks = toks + kTopTokens;
+-                const uint32_t n_blocks = (len + 7u) / 8u;
+-                if (!validate_id_list(blks, kTopBlocks, n_blocks)) status |= kStatusProtocol;
+-                else if (len && blks[std::min(kTopBlocks, n_blocks) - 1u] != (len - 1u) / 8u)
+-                    status |= kStatusProtocol;
+-            }
++            if (candidates && !validate_block_list(toks + kTopTokens, len))
++                status |= kStatusProtocol;
+         }
+     }
+     if (status & ~kStatusMask) return status | kStatusProtocol;
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -58,6 +58,7 @@
+ constexpr int kIndexDim = 128;
+ constexpr int kIndexTopK = 512;
+ constexpr int kCandidateLayer = 20;
++constexpr int kCompactIndexLayer = 24; // first layer that reads layer 20's candidate blocks
+ constexpr int kCandidateBlocks = 2048;
+ constexpr int kCandidateBlock = 8;
+ constexpr int kEngramLayers[2] = {1, 14};
+@@ -1758,6 +1759,9 @@
+         return page > distance ? page-distance : 0;
+     }
+     Spans spans(unsigned layer, unsigned base, unsigned count) const;
++    // True when no compact layer will index step rows [row, row+count), so the
++    // candidate blocks layer 20 writes for them have no reader this step.
++    bool late_dead(unsigned row, unsigned count) const;
+     Spans seeds(unsigned rows) const;
+     Spans seed_padding(Span block) const;
+ private:
+@@ -1955,7 +1959,7 @@
+                                       std::span<const Run> runs,
+                                       uint32_t base, const uint16_t **direct,
+                                       OutputReduction *reserved, ProjectionSlice slice = {}, bool second = false,
+-                                      bool long_attn = false);
++                                      bool long_attn = false, const YocoPlan *yoco = nullptr);
+ 
+ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_config_t &cfg);
+ bool engine_release_fabric(Engine &e);
+--- a/runtime/src/schedule.cpp
++++ b/runtime/src/schedule.cpp
+@@ -52,6 +52,18 @@
+             std::swap(endpoints[j],endpoints[j-1]);
+ }
+ 
++// A compact layer indexes only its non-kv_only part, and begin() shrinks as the
++// layer rises, so layer 24's cone [begin(24,E), E) contains the cones of 28, 32
++// and 36. A row outside every cone is never handed to index_queries again this
++// step, so nothing can read the candidate blocks layer 20 wrote for it.
++bool YocoPlan::late_dead(unsigned row, unsigned count) const {
++    if (!active() || !count) return false;
++    const unsigned lo = p0 + row, hi = lo + count;
++    for (unsigned i = 0; i < size; ++i)
++        if (hi > begin(kCompactIndexLayer, endpoints[i]) && lo < endpoints[i]) return false;
++    return true;
++}
++
+ void YocoPlan::Spans::add(unsigned first, unsigned stop, bool kv_only) {
+     if (stop <= first) return;
+     if (used) {
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -709,7 +709,8 @@
+ 
+ static hm_engine_status_t index_queries_dist(Engine &e, unsigned layer, unsigned base,
+         unsigned row, unsigned count, unsigned n, unsigned cr, unsigned stride,
+-        bool candidates, unsigned cap, const AttentionBatch *batch, unsigned slot) {
++        bool candidates, unsigned cap, const AttentionBatch *batch, unsigned slot,
++        const YocoPlan *yoco) {
+     auto &root = e.owner ? *e.owner : e;
+     const auto &plan = root.plan;
+     if (!e.gather_buf || e.dist_idx_buf.size() < dist_idx::kHostScratchWords)
+@@ -753,6 +754,12 @@
+                                            max_len[s], cr))
+             local_status |= dist_idx::kStatusBadPage;
+     }
++    // Only a single-run batch can be compared against one step YocoPlan, and only
++    // when that plan proves no compact layer reads these rows. Every rank derives
++    // the mode from the broadcast plan, so all three post identical offsets and
++    // lengths. Local generation and validation of the blocks are unchanged.
++    const bool wire_blocks = candidates &&
++                             !(yoco && !batch && yoco->late_dead(base + row, count));
+     const uint32_t me = root.cfg.rank;
+     const uint32_t own_lo = dist_idx::boundary(count, me);
+     const uint32_t own_hi = dist_idx::boundary(count, me + 1u);
+@@ -765,7 +772,42 @@
+             return st;
+         }
+     }
+-    // Sync before reading sticky device_error (never cleared here) and before reusing gather_buf.
++    // Direct frame production: scatter this rank's own IDs straight into the mapped
++    // wire frame at the published stride. No host staging, no CPU repack. The copy
++    // engine writes only the ID payload; the per-row status word is stamped by the
++    // host after the publication fence, so the two never touch the frame together.
++    // The stride and the block payload both follow wire_blocks, never candidates: a
++    // dead chunk still has candidates == true but publishes a half-stride frame.
++    auto produce = [&](const dist_idx::ChunkPlan &p) {
++        const uint32_t rows = p.row_count[me];
++        if (local_status || !rows) return true;
++        const size_t src_off = size_t(base) + row + p.row_lo[me];
++        const size_t sb = dist_idx::stride_bytes(wire_blocks);
++        auto *frame = reinterpret_cast<uint32_t *>(e.gather_buf + p.byte_offsets[me]);
++        return hipMemcpy2DAsync(frame + 1, sb, e.topk_pos + src_off * kIndexTopK,
++                                kIndexTopK * sizeof(uint32_t), kIndexTopK * sizeof(uint32_t),
++                                rows, hipMemcpyDeviceToDevice, stream) == hipSuccess &&
++               (!wire_blocks ||
++                hipMemcpy2DAsync(frame + 1 + kIndexTopK, sb,
++                                 e.cand_ids + src_off * kCandidateBlocks,
++                                 kCandidateBlocks * sizeof(uint32_t),
++                                 kCandidateBlocks * sizeof(uint32_t), rows,
++                                 hipMemcpyDeviceToDevice, stream) == hipSuccess);
++    };
++    const uint32_t n_chunks = dist_idx::chunk_count(count, wire_blocks, kGatherBytes);
++    dist_idx::ChunkPlan cp{};
++    if (n_chunks && !dist_idx::build_chunk_plan(count, wire_blocks, 0, kGatherBytes, cp))
++        return HM_ENGINE_E_PROTOCOL;
++    if (!produce(cp)) {
++        root.fabric_fatal.store(true, std::memory_order_release);
++        return HM_ENGINE_E_HIP;
++    }
++    // Publication fence for round 0. It still precedes the read of sticky device_error
++    // (never cleared here), and it retires the previous call's peer uploads before this
++    // call's validation rewrites the peer slots. It is no longer a "before reusing
++    // gather_buf" barrier: round 0's ID payload is written into gather_buf by the copy
++    // engine *before* this fence, and this fence is what makes that write visible to
++    // the host before it stamps the per-row status words.
+     uint32_t raw_err = 0;
+     if (e.device_error &&
+         hipMemcpyAsync(&raw_err, e.device_error, sizeof(raw_err), hipMemcpyDeviceToHost, stream) !=
+@@ -779,52 +821,72 @@
+     }
+     bool fatal_gpu_err = false;
+     local_status |= dist_idx::map_device_error(raw_err, fatal_gpu_err);
+-    const uint32_t n_chunks = dist_idx::chunk_count(count, candidates, kGatherBytes);
+     if (!n_chunks) return HM_ENGINE_E_CAPACITY;
++    // A dead chunk's blocks never reach the wire, so validate_chunk_frames cannot
++    // discover a violation in them. It is folded into the frame status word instead,
++    // which is what every rank reads. Kept out of local_status so the failure line's
++    // local= field stays exactly what the pristine code printed.
++    uint32_t dead_status = 0;
+     for (uint32_t c = 0; c < n_chunks; ++c) {
+-        dist_idx::ChunkPlan cp{};
+-        if (!dist_idx::build_chunk_plan(count, candidates, c, kGatherBytes, cp))
+-            return HM_ENGINE_E_PROTOCOL;
+-        const uint32_t my_rows = cp.row_count[me];
+-        uint32_t *tok_src = nullptr, *blk_src = nullptr;
+-        if (!local_status && my_rows) {
+-            tok_src = e.dist_idx_buf.data();
+-            const size_t src_off = size_t(base) + row + cp.row_lo[me];
+-            if (hipMemcpyAsync(tok_src, e.topk_pos + src_off * kIndexTopK,
+-                               size_t(my_rows) * kIndexTopK * sizeof(uint32_t),
+-                               hipMemcpyDeviceToHost, stream) != hipSuccess) {
++        if (c) {
++            if (!dist_idx::build_chunk_plan(count, wire_blocks, c, kGatherBytes, cp))
++                return HM_ENGINE_E_PROTOCOL;
++            if (!produce(cp)) {
+                 root.fabric_fatal.store(true, std::memory_order_release);
+                 return HM_ENGINE_E_HIP;
+             }
+-            if (candidates) {
+-                blk_src = tok_src + size_t(my_rows) * kIndexTopK;
+-                if (hipMemcpyAsync(blk_src, e.cand_ids + src_off * kCandidateBlocks,
+-                                   size_t(my_rows) * kCandidateBlocks * sizeof(uint32_t),
+-                                   hipMemcpyDeviceToHost, stream) != hipSuccess) {
+-                    root.fabric_fatal.store(true, std::memory_order_release);
+-                    return HM_ENGINE_E_HIP;
+-                }
+-            }
++            // Publication fence. It also retires the previous round's peer uploads
++            // before this round's validation rewrites the peer slots.
+             if (hipStreamSynchronize(stream) != hipSuccess) {
+                 root.fabric_fatal.store(true, std::memory_order_release);
+                 return HM_ENGINE_E_HIP;
+             }
+         }
++        const uint32_t my_rows = cp.row_count[me];
++        if (candidates && !wire_blocks && !local_status && my_rows) {
++            // Dead chunk: the blocks stay off the wire, so validate them here in
++            // slices that fit the second peer slot and fold any violation into
++            // the frame status word. Every rank still sees every rank's status.
++            // This runs after the publication fence, so the previous round's peer
++            // uploads out of this slot have already retired.
++            uint32_t *stage = e.dist_idx_buf.data() + dist_idx::kPeerSlotWords;
++            const size_t src_off = size_t(base) + row + cp.row_lo[me];
++            for (uint32_t done = 0; done < my_rows && !dead_status;) {
++                const uint32_t m = std::min(dist_idx::kBlockStageRows, my_rows - done);
++                if (hipMemcpyAsync(stage, e.cand_ids + (src_off + done) * kCandidateBlocks,
++                                   size_t(m) * kCandidateBlocks * sizeof(uint32_t),
++                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
++                    hipStreamSynchronize(stream) != hipSuccess) {
++                    root.fabric_fatal.store(true, std::memory_order_release);
++                    return HM_ENGINE_E_HIP;
++                }
++                for (uint32_t i = 0; i < m && !dead_status; ++i)
++                    if (!dist_idx::validate_block_list(stage + size_t(i) * kCandidateBlocks,
++                                                      lengths[cp.row_lo[me] + done + i]))
++                        dead_status |= dist_idx::kStatusProtocol;
++                done += m;
++            }
++        }
+         auto *local_frame = reinterpret_cast<uint32_t *>(e.gather_buf + cp.byte_offsets[me]);
+-        if (!dist_idx::pack_frame(candidates, local_status, my_rows, tok_src, blk_src,
+-                                  local_frame, cp.byte_lengths[me] / sizeof(uint32_t)))
+-            return HM_ENGINE_E_PROTOCOL;
++        const size_t frame_words = cp.byte_lengths[me] / sizeof(uint32_t);
++        const uint32_t frame_status = local_status | dead_status;
++        // A nonzero status pads the whole frame and reads no ID, exactly as before.
++        const bool framed = frame_status
++            ? dist_idx::pack_frame(wire_blocks, frame_status, my_rows, nullptr, nullptr,
++                                   local_frame, frame_words)
++            : dist_idx::stamp_frame_status(wire_blocks, my_rows, local_frame, frame_words);
++        if (!framed) return HM_ENGINE_E_PROTOCOL;
+         auto st = allgather_index_chunk(e, cp.byte_offsets, cp.byte_lengths, e.gather_buf);
+         if (st != HM_ENGINE_OK) return st;
+         dist_idx::PeerOut peers[2]{};
+         for (unsigned p = 0; p < 2u; ++p) {
+             uint32_t *slot_ptr = e.dist_idx_buf.data() + size_t(p) * dist_idx::kPeerSlotWords;
+             peers[p].tokens = slot_ptr;
+-            peers[p].blocks = candidates ? slot_ptr + size_t(dist_idx::per_rank_cap(true)) * kIndexTopK
+-                                         : nullptr;
++            peers[p].blocks = wire_blocks ? slot_ptr + size_t(dist_idx::per_rank_cap(true)) * kIndexTopK
++                                          : nullptr;
+         }
+         const uint32_t gstat = dist_idx::validate_chunk_frames(
+-            candidates, me, lengths.data(), cp, e.gather_buf, kGatherBytes, peers);
++            wire_blocks, me, lengths.data(), cp, e.gather_buf, kGatherBytes, peers);
+         if (gstat) {
+             std::fprintf(stderr,
+                          "halomesh_runtime: dist_index failed layer=%u chunk=%u/%u status=0x%x "
+@@ -840,7 +902,7 @@
+             if (hipMemcpyAsync(e.topk_pos + dst_off * kIndexTopK, peers[p].tokens,
+                                size_t(peers[p].row_count) * kIndexTopK * sizeof(uint32_t),
+                                hipMemcpyHostToDevice, stream) != hipSuccess ||
+-                (candidates &&
++                (wire_blocks &&
+                  hipMemcpyAsync(e.cand_ids + dst_off * kCandidateBlocks, peers[p].blocks,
+                                 size_t(peers[p].row_count) * kCandidateBlocks * sizeof(uint32_t),
+                                 hipMemcpyHostToDevice, stream) != hipSuccess)) {
+@@ -848,17 +910,13 @@
+                 return HM_ENGINE_E_HIP;
+             }
+         }
+-        if (c + 1u < n_chunks && hipStreamSynchronize(stream) != hipSuccess) {
+-            root.fabric_fatal.store(true, std::memory_order_release);
+-            return HM_ENGINE_E_HIP;
+-        }
+     }
+     return HM_ENGINE_OK;
+ }
+ 
+ static hm_engine_status_t index_queries(Engine &e, unsigned layer, unsigned base, unsigned row,
+         unsigned count, unsigned n, const AttentionBatch *batch, unsigned slot = 0,
+-        bool in_graph = false, bool is_prefill = false) {
++        bool in_graph = false, bool is_prefill = false, const YocoPlan *yoco = nullptr) {
+     const bool compact = layer > kCandidateLayer, candidates = layer == kCandidateLayer;
+     const unsigned cr = compress_ratio(layer), stride = index_stride(n,cr);
+     if (n <= kIndexTopK) {
+@@ -873,7 +931,7 @@
+     if (dist_idx::eligible(e.dist_index, root.cfg.world_size, root.cfg.rank,
+                            count, n, compact, in_graph || root.cp_capture(), is_prefill)) {
+         return index_queries_dist(e, layer, base, row, count, n, cr, stride,
+-                                  candidates, cap, batch, slot);
++                                  candidates, cap, batch, slot, yoco);
+     }
+     return index_queries_chunk(e, ctx_of(e), layer, base, row, count, n, stride,
+                                compact, candidates, cap, batch, slot);
+@@ -993,7 +1051,7 @@
+                                       std::span<const Run> runs,
+                                       uint32_t base, const uint16_t **direct,
+                                       OutputReduction *reserved, ProjectionSlice slice, bool second,
+-                                      bool long_attn) {
++                                      bool long_attn, const YocoPlan *yoco) {
+     if (!slice.original) slice.original = rows;
+     bool graph = reserved != nullptr;
+     hm_context ctx = ctx_of(e);
+@@ -1144,7 +1202,7 @@
+             const bool any_prefill = std::any_of(runs.begin(), runs.end(), [&](const Run &r) {
+                 return plan.slots[r.slot_index].kind == 1;
+             });
+-            st = index_queries(e,layer,base,0,rows,batch.max_groups,desc,0,graph,any_prefill);
++            st = index_queries(e,layer,base,0,rows,batch.max_groups,desc,0,graph,any_prefill,yoco);
+             if (st != HM_ENGINE_OK) return st;
+             if (int stage = ext_draft_pick_stage(e.weights(), layer); stage >= 0)
+                 ops::multi_picks(e,desc,unsigned(stage),base);
+@@ -1300,7 +1358,7 @@
+         if (idx_src) {
+             const auto &plan = (e.owner ? e.owner : &e)->plan;
+             const bool is_prefill = plan.slots[run.slot_index].kind == 1;
+-            st = index_queries(e,layer,base,r0,cnt,(p0+cnt)/cr,nullptr,slot,graph,is_prefill);
++            st = index_queries(e,layer,base,r0,cnt,(p0+cnt)/cr,nullptr,slot,graph,is_prefill,yoco);
+             if (st != HM_ENGINE_OK) return st;
+         }
+         if (int stage_i = ext_draft_pick_stage(e.weights(), layer); stage_i >= 0) {
+@@ -1923,7 +1981,7 @@
+             return ffn ? do_ffn(e,L,n,x,base,direct,reserved,source)
+                        : do_attention_layer(e,L,layer,n,x,runs,base,direct,reserved,source,
+                                             !e.pipe && batch.start && e.plan.slots.size() == 1,
+-                                            long_attn);
++                                            long_attn,&yoco);
+         };
+         hm_engine_status_t st;
+         const bool stage_long_attn = long_graph && !ffn && !is_index_source(layer);

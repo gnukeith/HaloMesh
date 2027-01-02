@@ -1,0 +1,1153 @@
+diff --git a/kernels/hip/index.hip b/kernels/hip/index.hip
+index 70e115e..0b7ba9e 100644
+--- a/kernels/hip/index.hip
++++ b/kernels/hip/index.hip
+@@ -91,14 +91,9 @@ __global__ __attribute__((amdgpu_waves_per_eu(10))) void index_iu8(hm_index p, u
+ // A 64-key slice never crosses a physical page (64 or 128 source rows).
+ // Keep the expanded signed IU8 fragments in LDS, shared by all query rows.
+ // Each pair of waves owns 16 columns and the original two groups of heads.
+-template <unsigned Rows, bool Compact, bool Emit, unsigned MinWaves>
+-__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(MinWaves)))
+-void index_tile(hm_index p, auto... outputs) {
+-    // Omit the unused maxima argument on full compact tiles so the error
+-    // pointer loads together with the tail of the descriptor.
+-    static_assert(sizeof...(outputs) == (Compact && Rows == 16 ? 1 : 2));
+-    unsigned *targets[]{outputs...};
+-    unsigned *err = targets[sizeof...(outputs) - 1];
++template <unsigned Rows, bool Compact, bool Emit>
++__device__ __forceinline__ void index_tile_legacy(hm_index p, unsigned *targets[],
++                                                  unsigned *err) {
+     static_assert(!Compact || !Emit);
+     constexpr unsigned chunks = Compact ? 8 : 1, span = 64 / chunks;
+     unsigned width = score_width(p.n, Compact);
+@@ -230,6 +225,223 @@ void index_tile(hm_index p, auto... outputs) {
+     }
+ }
+ 
++// Dense 16-row tiles keep key fragments and their key scales in VGPRs across
++// all rows, prefetch the next active row's query while the current row's WMMAs
++// run, fuse logits and block maxima into the row pass, and fold the 0.25f
++// un-scaling into the stored query scales. The shared partial buffer is
++// double-buffered by query slot so one barrier per row covers both the group
++// handoff and the next query slot.
++template <bool Emit>
++__device__ __forceinline__ void index_tile16_v2(hm_index p, unsigned *targets[],
++                                                unsigned *err) {
++    unsigned width = p.n;
++    unsigned t = threadIdx.x, lane = t % 16, half = t / 16 % 2, group = t / 32 % 2;
++    unsigned first = blockIdx.y * 16, start = blockIdx.x * 64, rows = min(16u, p.m - first);
++    unsigned col = t / 64 * 16 + lane;
++    unsigned h = t % 32, j = t / 32, k = t / 4, b = t % 4;
++    unsigned qg = h / 16, qhalf = h % 2, qi = (h % 16) / 2;
++    __shared__ const uint8_t *base[16];
++    __shared__ unsigned lengths[16];
++    __shared__ Bytes key[8][64], query[2][8][32];
++    __shared__ float ks[4][64];
++    __shared__ __align__(16) float qs[2][4][2][2][8];
++    __shared__ __align__(16) float weights[2][2][2][8];
++    __shared__ float partial[2][64];
++    if (t < rows) {
++        unsigned row = first + t, len = p.lengths[row];
++        if (len > p.n && !start) reject(err, HM_INVALID_ARGUMENT);
++        len = min(len, p.n);
++        lengths[t] = start < len ? min(64u, len - start) : 0;
++        const uint8_t *ptr = nullptr;
++        if (lengths[t]) {
++            if (p.keys)
++                ptr = p.keys + size_t(start) * HM_KEY_BYTES;
++            else {
++                PageRow page;
++                if (locate(p.pages, row, start, page))
++                    ptr = p.pages.data + page.key;
++                else {
++                    reject(err, HM_INVALID_ARGUMENT);
++                    lengths[t] = 0;
++                }
++            }
++        }
++        base[t] = ptr;
++    }
++    sync_lds();
++    // Inactive rows skip all query and key reads but still emit their masked
++    // logits and maxima.
++    if (group == 1 && !half) {
++        unsigned pos = start + col;
++        for (unsigned r = 0; r < rows; ++r) {
++            if (base[r] || pos >= width) continue;
++            p.logits[size_t(first + r) * width + pos] = -INFINITY;
++            if constexpr (Emit) {
++                if (!(col % 8)) {
++                    unsigned len = min(p.lengths[first + r], p.n);
++                    targets[0][size_t(first + r) * ((width + 7) / 8) + pos / 8] =
++                        emitted_key(0, pos / 8, len);
++                }
++            }
++        }
++    }
++    unsigned r = 0;
++    while (r < rows && !base[r]) ++r;
++    if (r < rows) {
++        const uint8_t *cached = base[r];
++        unsigned cached_len = min(64u, p.n - start);
++        if (k < cached_len) {
++            auto *v = base[r] + k * HM_KEY_BYTES;
++            key[2 * b][k] = fragment(v + b * 16);
++            key[2 * b + 1][k] = fragment(v + b * 16 + 8);
++            ks[b][k] = scale(v[64 + b]);
++        } else {
++            key[2 * b][k] = key[2 * b + 1][k] = {};
++            ks[b][k] = 0;
++        }
++        auto *q = p.q + ((first + r) * 32 + h) * HM_KEY_BYTES;
++        query[0][j][h] = fragment(q + j * 8);
++        if (j < 4) qs[0][j][qg][qhalf][qi] = scale(q[64 + j]) * 0.25f;
++        if (!j) weights[0][qg][qhalf][qi] = p.weights[(first + r) * 32 + h];
++        sync_lds();
++        Bytes key_reg[8];
++        float ks_reg[4];
++#pragma unroll
++        for (unsigned f = 0; f < 8; ++f) key_reg[f] = key[f][col];
++#pragma unroll
++        for (unsigned kb = 0; kb < 4; ++kb) ks_reg[kb] = ks[kb][col];
++        unsigned slot = 0;
++        for (;;) {
++            unsigned r_next = r + 1;
++            while (r_next < rows && !base[r_next]) ++r_next;
++            uint32_t qr0 = 0, qr1 = 0, qr2 = 0, qr3 = 0, qs_raw = 0;
++            float w_raw = 0;
++            if (r_next < rows) {
++                auto *q_next = p.q + ((first + r_next) * 32 + h) * HM_KEY_BYTES;
++                qr0 = load<uint16_t>(q_next + j * 8);
++                qr1 = load<uint16_t>(q_next + j * 8 + 2);
++                qr2 = load<uint16_t>(q_next + j * 8 + 4);
++                qr3 = load<uint16_t>(q_next + j * 8 + 6);
++                if (j < 4) qs_raw = load<uint8_t>(q_next + 64 + j);
++                if (!j) w_raw = p.weights[(first + r_next) * 32 + h];
++            }
++            unsigned head = group * 16;
++            float sum[8]{};
++#pragma unroll
++            for (unsigned g = 0; g < 4; ++g) {
++                Dot d{};
++#pragma unroll
++                for (unsigned f = 2 * g; f < 2 * g + 2; ++f)
++                    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
++                        true, query[slot][f][head + lane], true, key_reg[f], d, false);
++                float ksb = ks_reg[g];
++                float4 qlo = load<float4>(&qs[slot][g][group][half][0]);
++                sum[0] += float(d[0]) * qlo.x * ksb;
++                sum[1] += float(d[1]) * qlo.y * ksb;
++                sum[2] += float(d[2]) * qlo.z * ksb;
++                sum[3] += float(d[3]) * qlo.w * ksb;
++                float4 qhi = load<float4>(&qs[slot][g][group][half][4]);
++                sum[4] += float(d[4]) * qhi.x * ksb;
++                sum[5] += float(d[5]) * qhi.y * ksb;
++                sum[6] += float(d[6]) * qhi.z * ksb;
++                sum[7] += float(d[7]) * qhi.w * ksb;
++            }
++            float total = 0;
++            bool invalid = false;
++            float4 wlo = load<float4>(&weights[slot][group][half][0]);
++            invalid |= !isfinite(sum[0]);
++            total += fmaxf(sum[0], 0.f) * wlo.x;
++            invalid |= !isfinite(sum[1]);
++            total += fmaxf(sum[1], 0.f) * wlo.y;
++            invalid |= !isfinite(sum[2]);
++            total += fmaxf(sum[2], 0.f) * wlo.z;
++            invalid |= !isfinite(sum[3]);
++            total += fmaxf(sum[3], 0.f) * wlo.w;
++            float4 whi = load<float4>(&weights[slot][group][half][4]);
++            invalid |= !isfinite(sum[4]);
++            total += fmaxf(sum[4], 0.f) * whi.x;
++            invalid |= !isfinite(sum[5]);
++            total += fmaxf(sum[5], 0.f) * whi.y;
++            invalid |= !isfinite(sum[6]);
++            total += fmaxf(sum[6], 0.f) * whi.z;
++            invalid |= !isfinite(sum[7]);
++            total += fmaxf(sum[7], 0.f) * whi.w;
++            if (invalid && col < lengths[r]) reject(err);
++            total += exchange<16>(total);
++            if (!half && group == 0) partial[slot][col] = total;
++            if (r_next < rows) {
++                Bytes packed;
++                packed[0] = index_bytes(qr0);
++                packed[1] = index_bytes(qr1);
++                packed[2] = index_bytes(qr2);
++                packed[3] = index_bytes(qr3);
++                query[slot ^ 1][j][h] = packed;
++                if (j < 4) qs[slot ^ 1][j][qg][qhalf][qi] = scale(qs_raw) * 0.25f;
++                if (!j) weights[slot ^ 1][qg][qhalf][qi] = w_raw;
++            }
++            sync_lds();
++            if (group == 1 && !half) {
++                unsigned pos = start + col;
++                float out = -INFINITY;
++                if (pos < width && col < lengths[r]) {
++                    out = total + partial[slot][col];
++                    if (!isfinite(out)) reject(err);
++                }
++                if (pos < width) p.logits[size_t(first + r) * width + pos] = out;
++                if constexpr (Emit) {
++                    unsigned high = score_key(out);
++                    high = max(high, exchange<4>(high));
++                    high = max(high, exchange<2>(high));
++                    high = max(high, exchange<1>(high));
++                    if (!(col % 8) && pos < width) {
++                        unsigned len = min(p.lengths[first + r], p.n);
++                        targets[0][size_t(first + r) * ((width + 7) / 8) + pos / 8] =
++                            emitted_key(high, pos / 8, len);
++                    }
++                }
++            }
++            if (r_next >= rows) break;
++            auto *src = base[r_next];
++            unsigned count = min(64u, p.n - start);
++            if (src != cached || count > cached_len) {
++                if (k < count) {
++                    auto *v = src + k * HM_KEY_BYTES;
++                    key[2 * b][k] = fragment(v + b * 16);
++                    key[2 * b + 1][k] = fragment(v + b * 16 + 8);
++                    ks[b][k] = scale(v[64 + b]);
++                } else {
++                    key[2 * b][k] = key[2 * b + 1][k] = {};
++                    ks[b][k] = 0;
++                }
++                cached = src;
++                cached_len = count;
++                sync_lds();
++#pragma unroll
++                for (unsigned f = 0; f < 8; ++f) key_reg[f] = key[f][col];
++#pragma unroll
++                for (unsigned kb = 0; kb < 4; ++kb) ks_reg[kb] = ks[kb][col];
++            }
++            slot ^= 1;
++            r = r_next;
++        }
++    }
++}
++
++template <unsigned Rows, bool Compact, bool Emit, unsigned MinWaves>
++__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(MinWaves)))
++void index_tile(hm_index p, auto... outputs) {
++    // Omit the unused maxima argument on full compact tiles so the error
++    // pointer loads together with the tail of the descriptor.
++    static_assert(sizeof...(outputs) == (Compact && Rows == 16 ? 1 : 2));
++    unsigned *targets[]{outputs...};
++    unsigned *err = targets[sizeof...(outputs) - 1];
++    static_assert(!Compact || !Emit);
++    if constexpr (Rows == 16 && !Compact)
++        index_tile16_v2<Emit>(p, targets, err);
++    else
++        index_tile_legacy<Rows, Compact, Emit>(p, targets, err);
++}
++
+ // Per row: cutoff prefix, remaining rank, 256 bins per tile. Reuse bins
+ // for per-tile winner/tie counts after the last digit. For block selection
+ // cache one key per eight scores behind the (smaller) block histogram.
+diff --git a/kernels/hip/linear.hip b/kernels/hip/linear.hip
+index b7ebbad..a585af3 100644
+--- a/kernels/hip/linear.hip
++++ b/kernels/hip/linear.hip
+@@ -1539,6 +1539,37 @@ __device__ __forceinline__ void grouped_dot(Acc &total, Fragment lo, Fragment hi
+     for (unsigned i = 0; i < 8; ++i) total[i] = fmaf(scaled[i], sw, total[i]);
+ }
+ 
++// Keep the K32 rounding and scale order explicit for one 32-row column pair.
++template <bool Shared, class W>
++__device__ __forceinline__ void grouped_columns2(Acc &r0, Acc &r1, Fragment lo, Fragment hi,
++                                                 const Acc &sx, const W &w, unsigned c0,
++                                                 unsigned c1, unsigned slot) {
++    Acc p0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lo, w.data.get(c0, 0), Acc{});
++    p0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(hi, w.data.get(c0, 1), p0);
++    Acc p1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(lo, w.data.get(c1, 0), Acc{});
++    p1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(hi, w.data.get(c1, 1), p1);
++    float sw0 = w.scale[W::scale_row(c0, slot)];
++    float sw1 = w.scale[W::scale_row(c1, slot)];
++    if constexpr (!Shared) {
++#pragma unroll
++        for (unsigned i = 0; i < 8; ++i) {
++            p0[i] = __builtin_rintf(p0[i]);
++            p1[i] = __builtin_rintf(p1[i]);
++        }
++    }
++    Acc s0, s1;
++#pragma unroll
++    for (unsigned i = 0; i < 8; ++i) {
++        s0[i] = p0[i] * sx[i];
++        s1[i] = p1[i] * sx[i];
++    }
++#pragma unroll
++    for (unsigned i = 0; i < 8; ++i) {
++        r0[i] = fmaf(s0[i], sw0, r0[i]);
++        r1[i] = fmaf(s1[i], sw1, r1[i]);
++    }
++}
++
+ template <unsigned Rows, Panel Layout>
+ constexpr unsigned grouped_threads = Rows <= 32 && Layout != Panel::padded ? 128 : 256;
+ 
+@@ -1597,20 +1628,54 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
+     };
+     using A = ActTile;
+     using W = std::conditional_t<Layout == Panel::padded, Tile<bn>, CompactTile<bn, loaders>>;
++    // Routed BM64 cannot hold two depth-4 weight planes in three resident
++    // groups (128 KiB WGP LDS). Reuse one panel for W1 then W3 behind
++    // barriers that retire every read before the next write.
++    constexpr bool phased_weights = First && !Shared && Layout == Panel::padded && Rows == 64;
++    static_assert(!phased_weights || (columns == 2 && depth == 4 && projections == 2));
++    constexpr unsigned planes = phased_weights ? 1 : projections;
+     __shared__ A a[depth];
+-    __shared__ W weights[projections][depth];
++    __shared__ W weights[planes][depth];
+     Acc result[projections][columns]{};
+     WeightLoad next_w[projections][loads];
+-    auto fetch_panel = [&](unsigned z) {
++    auto fetch_plane = [&](unsigned q, unsigned z) {
+         if constexpr (workers > bn * loaders)
+             if (t >= bn * loaders) return;
++        auto matrix = q ? w.w3 : (First ? w.w1 : w.w2);
++#pragma unroll
++        for (unsigned i = 0; i < loads; ++i)
++            next_w[q][i] = fetch_weight<Shared, loaders>(
++                matrix, start + weight_row + i * (workers / loaders), n, blocks, z);
++    };
++    auto fetch_panel = [&](unsigned z) {
+ #pragma unroll
+-        for (unsigned q = 0; q < projections; ++q) {
+-            auto matrix = q ? w.w3 : (First ? w.w1 : w.w2);
++        for (unsigned q = 0; q < projections; ++q) fetch_plane(q, z);
++    };
++    auto stage_plane = [&](unsigned q, unsigned plane, unsigned z) {
++        if (workers <= bn * loaders || t < bn * loaders) {
++#pragma unroll
++            for (unsigned i = 0; i < loads; ++i) {
++                unsigned c = weight_row + i * (workers / loaders);
++                auto v = next_w[q][i];
++                if constexpr (requires { w.w1.scales.codes; }) {
++                    auto &matrix = q ? w.w3 : (First ? w.w1 : w.w2);
++                    unsigned b = z + WeightPanel<false, loaders>(t).block;
++                    size_t index = size_t(start + c) * blocks + b;
++                    if (start + c < n && b < blocks)
++                        v.code = unpack_scale2(matrix.scales, index, v.code);
++                }
++                stage_weight<Shared, !Shared>(weights[plane], c, v, err);
++            }
++        }
++        __builtin_amdgcn_sched_barrier(0);
++    };
++    auto stage_activations = [&](const Eight *next_x, const float *next_scale) {
++        if (row < Rows) {
+ #pragma unroll
+-            for (unsigned i = 0; i < loads; ++i)
+-                next_w[q][i] = fetch_weight<Shared, loaders>(
+-                    matrix, start + weight_row + i * (workers / loaders), n, blocks, z);
++            for (unsigned b = 0; b < depth; ++b) {
++                a[b].data.put_strip(row, strip, next_x[b]);
++                if (!strip) a[b].scale[row & 1][row >> 1] = next_scale[b];
++            }
+         }
+     };
+     fetch_panel(0);
+@@ -1627,86 +1692,60 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
+             next_scale[b] = valid ? scales[i] : 0.f;
+         }
+         if (z) sync_lds();
+-#pragma unroll
+-        for (unsigned q = 0; q < projections; ++q) {
+-            if (workers <= bn * loaders || t < bn * loaders) {
+-#pragma unroll
+-                for (unsigned i = 0; i < loads; ++i) {
+-                    unsigned c = weight_row + i * (workers / loaders);
+-                    auto v = next_w[q][i];
+-                    if constexpr (requires { w.w1.scales.codes; }) {
+-                        auto &matrix = q ? w.w3 : (First ? w.w1 : w.w2);
+-                        unsigned b = z + WeightPanel<false, loaders>(t).block;
+-                        size_t index = size_t(start + c) * blocks + b;
+-                        if (start + c < n && b < blocks)
+-                            v.code = unpack_scale2(matrix.scales, index, v.code);
++        if constexpr (phased_weights) {
++            auto phase = [&]<unsigned Q>() {
++                stage_plane(Q, 0, z);
++                if constexpr (!Q) stage_activations(next_x, next_scale);
++                sync_lds();
++                if (z + depth < blocks) fetch_plane(Q, z + depth);
++                if (active_wave && base < tile.rows && col < n) {
++#pragma unroll
++                    for (unsigned b = 0; b < depth; ++b) {
++                        if (z + b >= blocks) break;
++                        auto lo = a[b].data.get(base + lane, 0);
++                        auto hi = a[b].data.get(base + lane, 1);
++                        const float *sp = &a[b].scale[half][base >> 1];
++                        float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
++                        Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
++                        grouped_columns2<Shared>(result[Q][0], result[Q][1], lo, hi, sx,
++                                                 weights[0][b], bc + lane, bc + 16 + lane, b);
+                     }
+-                    stage_weight<Shared, !Shared>(weights[q], c, v, err);
+                 }
+-            }
+-            __builtin_amdgcn_sched_barrier(0);
+-        }
+-        if (row < Rows) {
++            };
++            phase.template operator()<0>();
++            sync_lds(); // retire every W1 read before W3 reuses the panel
++            phase.template operator()<1>();
++        } else {
+ #pragma unroll
+-            for (unsigned b = 0; b < depth; ++b) {
+-                a[b].data.put_strip(row, strip, next_x[b]);
+-                if (!strip) a[b].scale[row & 1][row >> 1] = next_scale[b];
+-            }
+-        }
+-        sync_lds();
+-        if (z + depth < blocks) fetch_panel(z + depth);
+-        if (!active_wave || base >= tile.rows || col >= n) continue;
++            for (unsigned q = 0; q < projections; ++q) stage_plane(q, q, z);
++            stage_activations(next_x, next_scale);
++            sync_lds();
++            if (z + depth < blocks) fetch_panel(z + depth);
++            if (!active_wave || base >= tile.rows || col >= n) continue;
+ #pragma unroll
+-        for (unsigned b = 0; b < depth; ++b) {
+-            if (z + b >= blocks) break;
+-            auto lo = a[b].data.get(base + lane, 0);
+-            auto hi = a[b].data.get(base + lane, 1);
+-            const float *sp = &a[b].scale[half][base >> 1];
+-            float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
+-            Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
+-            if constexpr (columns == 2) {
+-#pragma unroll
+-                for (unsigned q = 0; q < projections; ++q) {
+-                    unsigned c0 = bc + lane, c1 = bc + 16 + lane;
+-                    Acc p0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+-                        lo, weights[q][b].data.get(c0, 0), Acc{});
+-                    p0 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+-                        hi, weights[q][b].data.get(c0, 1), p0);
+-                    Acc p1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+-                        lo, weights[q][b].data.get(c1, 0), Acc{});
+-                    p1 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+-                        hi, weights[q][b].data.get(c1, 1), p1);
+-                    float sw0 = weights[q][b].scale[W::scale_row(c0, b)];
+-                    float sw1 = weights[q][b].scale[W::scale_row(c1, b)];
+-                    if constexpr (!Shared) {
+-#pragma unroll
+-                        for (unsigned i = 0; i < 8; ++i) {
+-                            p0[i] = __builtin_rintf(p0[i]);
+-                            p1[i] = __builtin_rintf(p1[i]);
++            for (unsigned b = 0; b < depth; ++b) {
++                if (z + b >= blocks) break;
++                auto lo = a[b].data.get(base + lane, 0);
++                auto hi = a[b].data.get(base + lane, 1);
++                const float *sp = &a[b].scale[half][base >> 1];
++                float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
++                Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
++                if constexpr (columns == 2) {
++#pragma unroll
++                    for (unsigned q = 0; q < projections; ++q)
++                        grouped_columns2<Shared>(result[q][0], result[q][1], lo, hi, sx,
++                                                 weights[q][b], bc + lane, bc + 16 + lane, b);
++                } else {
++#pragma unroll
++                    for (unsigned q = 0; q < projections; ++q)
++#pragma unroll
++                        for (unsigned j = 0; j < columns; ++j) {
++                            if constexpr (wide_n && columns == 4)
++                                if (j == 2) __builtin_amdgcn_sched_barrier(0);
++                            grouped_dot<Shared>(result[q][j], lo, hi, sx, weights[q][b],
++                                                bc + 16 * j + lane, b);
+                         }
+-                    }
+-                    Acc s0, s1;
+-#pragma unroll
+-                    for (unsigned i = 0; i < 8; ++i) {
+-                        s0[i] = p0[i] * sx[i];
+-                        s1[i] = p1[i] * sx[i];
+-                    }
+-#pragma unroll
+-                    for (unsigned i = 0; i < 8; ++i) {
+-                        result[q][0][i] = fmaf(s0[i], sw0, result[q][0][i]);
+-                        result[q][1][i] = fmaf(s1[i], sw1, result[q][1][i]);
+-                    }
+                 }
+-            } else {
+-#pragma unroll
+-                for (unsigned q = 0; q < projections; ++q)
+-#pragma unroll
+-                    for (unsigned j = 0; j < columns; ++j) {
+-                        if constexpr (wide_n && columns == 4)
+-                            if (j == 2) __builtin_amdgcn_sched_barrier(0);
+-                        grouped_dot<Shared>(result[q][j], lo, hi, sx, weights[q][b],
+-                                            bc + 16 * j + lane, b);
+-                    }
+             }
+         }
+     }
+diff --git a/kernels/runtime/src/collectives.cpp b/kernels/runtime/src/collectives.cpp
+index b6e411d..f04847d 100644
+--- a/kernels/runtime/src/collectives.cpp
++++ b/kernels/runtime/src/collectives.cpp
+@@ -1,5 +1,6 @@
+ #include "runtime_internal.hpp"
+ #include "dist_index.hpp"
++#include "engram_allgather.hpp"
+ #include "worker_command.hpp"
+ #include <chrono>
+ #include <cmath>
+@@ -590,6 +591,11 @@ static_assert(dist_idx::kTopBlocks == HM_TOP_BLOCKS);
+ static_assert(dist_idx::kDeviceErrInvalidArg == HM_INVALID_ARGUMENT);
+ static_assert(dist_idx::kDeviceErrNonfinite == HM_NONFINITE);
+ static_assert(HM_OK == 0);
++static_assert(engram_ag::kWorldSize == HM_RDMA_WORLD_SIZE);
++static_assert(engram_ag::kMaxChunkRows == kEngramChunkRows);
++static_assert(engram_ag::kWorldSize * engram_ag::kWkvChunkBytes <= kGatherBytes);
++static_assert(engram_ag::kEmbedAllMaxBytes == kEngramEmbedAllBytes);
++static_assert(engram_ag::kPartialF32MaxBytes == kEngramPartialF32Bytes);
+ 
+ static hm_engine_status_t post_host_gather(Engine &lane, const RawGather &g,
+                                            PipeSignals **out_sig, uint64_t *out_ticket) {
+@@ -666,6 +672,51 @@ hm_engine_status_t allgather_index_chunk(Engine &lane,
+     return HM_ENGINE_OK;
+ }
+ 
++hm_engine_status_t gather_engram_wkv_chunk(Engine &e, size_t len) {
++    if (e.pipe || !e.fabric.connected || !e.fabric.rdma || !e.gather_buf ||
++        e.cfg.rank >= HM_RDMA_WORLD_SIZE || !len || len > kGatherBytes / HM_RDMA_WORLD_SIZE)
++        return HM_ENGINE_E_PROTOCOL;
++    RawGather g{};
++    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
++        g.offsets[r] = size_t(r) * len;
++        g.bytes[r] = len;
++    }
++    g.buffer = e.gather_buf;
++    return gather_bytes(e, g);
++}
++
++hm_engine_status_t allgather_engram_embed(Engine &e, const uint16_t *local_dev, uint32_t rows,
++                                          uint16_t *full_dev) {
++    engram_ag::EmbedGatherPlan plan{};
++    if (!e.gather_buf || !local_dev || !full_dev || e.cfg.rank >= HM_RDMA_WORLD_SIZE ||
++        !engram_ag::build_embed_gather_plan(rows, kEngramChunkRows, kGatherBytes, plan))
++        return HM_ENGINE_E_PROTOCOL;
++    RawGather g{};
++    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
++        g.offsets[r] = plan.offsets[r];
++        g.bytes[r] = plan.bytes[r];
++    }
++    g.buffer = e.gather_buf;
++    const unsigned r = e.cfg.rank;
++    auto stream = static_cast<hipStream_t>(e.stream);
++    hm_engine_status_t st;
++    if (e.pipe) {
++        st = post_transfer(e, local_dev, nullptr, g.bytes[r], 0, 0, 0, g);
++    } else {
++        if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
++        if (hipMemcpyAsync(g.buffer + g.offsets[r], local_dev, g.bytes[r],
++                           hipMemcpyDeviceToDevice, stream) != hipSuccess ||
++            !sync_producer(e, rows * engram_ag::kEmbedDim))
++            return HM_ENGINE_E_HIP;
++        st = gather_bytes(e, g);
++    }
++    if (st != HM_ENGINE_OK) return st;
++    return hipMemcpyAsync(full_dev, g.buffer, plan.total_bytes, hipMemcpyDeviceToDevice, stream) ==
++                   hipSuccess
++               ? HM_ENGINE_OK
++               : HM_ENGINE_E_HIP;
++}
++
+ hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_t per_rank_bytes,
+                                          void *dst_3x) {
+     if (!e.fabric.connected || !e.fabric.rdma || !local_src || !dst_3x || !per_rank_bytes ||
+diff --git a/kernels/runtime/src/engine.cpp b/kernels/runtime/src/engine.cpp
+index d4d08c7..53a54e5 100644
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -1,6 +1,7 @@
+ #include "runtime_internal.hpp"
+ #include "dist_index.hpp"
+ #include "dspine2_save_batch.hpp"
++#include "engram_allgather.hpp"
+ #include "snapshot.hpp"
+ 
+ #include <hip/hip_runtime.h>
+@@ -629,6 +630,16 @@ bool workspace_free(Engine &e) {
+         if (e.eng_tier1[i]) { hm_engram_cache_destroy(e.eng_tier1[i]); e.eng_tier1[i] = nullptr; }
+         if (e.eng_tier0[i]) { hm_engram_tier0_destroy(e.eng_tier0[i]); e.eng_tier0[i] = nullptr; }
+         if (e.eng_reader[i]) { hm_engram_reader_close(e.eng_reader[i]); e.eng_reader[i] = nullptr; }
++        for (int p = 0; p < 2; ++p) {
++            if (e.eng_wkv_peer_w[i][p]) {
++                report_cleanup(hipFree(e.eng_wkv_peer_w[i][p]));
++                e.eng_wkv_peer_w[i][p] = nullptr;
++            }
++            if (e.eng_wkv_peer_s[i][p]) {
++                report_cleanup(hipFree(e.eng_wkv_peer_s[i][p]));
++                e.eng_wkv_peer_s[i][p] = nullptr;
++            }
++        }
+     }
+     if (e.w.vision_full_dev) { report_cleanup(hipFree(e.w.vision_full_dev)); e.w.vision_full_dev = nullptr; }
+     if (e.w.patch_w_padded) { report_cleanup(hipFree(e.w.patch_w_padded)); e.w.patch_w_padded = nullptr; }
+@@ -687,6 +698,8 @@ static hm_engine_status_t init_lanes(Engine &e) {
+     b.kv_unpack_reuse = e.kv_unpack_reuse;
+     b.tier1_fusions = e.tier1_fusions;
+     b.dist_index = e.dist_index;
++    b.engram_allgather_embed = e.engram_allgather_embed;
++    b.engram_allgather_min_rows = e.engram_allgather_min_rows;
+     b.grouped_min = e.grouped_min;
+     b.gather_buf = e.gather_buf+kGatherBytes;
+     if (b.dist_index) b.dist_idx_buf.assign(dist_idx::kHostScratchWords, 0u);
+@@ -1007,6 +1020,75 @@ EngramPolicy engram_policy(const ModelWeights &w, unsigned rank, uint64_t budget
+     return policy;
+ }
+ 
++static hm_engine_status_t exchange_wkv_tensor(Engine &e, const uint8_t *local_dev,
++                                              size_t total_bytes, uint8_t *peer_dst[2]) {
++    auto stream = static_cast<hipStream_t>(e.stream);
++    const uint32_t me = e.cfg.rank;
++    const uint32_t n_chunks = engram_ag::wkv_chunk_count(total_bytes, engram_ag::kWkvChunkBytes);
++    if (!n_chunks) return HM_ENGINE_E_INVALID;
++    for (uint32_t c = 0; c < n_chunks; ++c) {
++        engram_ag::ChunkSlice slice{};
++        if (!engram_ag::wkv_chunk_slice(total_bytes, c, engram_ag::kWkvChunkBytes,
++                                        kGatherBytes, slice))
++            return HM_ENGINE_E_PROTOCOL;
++        if (hipMemcpyAsync(e.gather_buf + size_t(me) * slice.len, local_dev + slice.offset,
++                           slice.len, hipMemcpyDeviceToDevice, stream) != hipSuccess ||
++            hipStreamSynchronize(stream) != hipSuccess)
++            return HM_ENGINE_E_HIP;
++        auto st = gather_engram_wkv_chunk(e, slice.len);
++        if (st != HM_ENGINE_OK) return st;
++        for (uint32_t p = 0; p < 2u; ++p) {
++            const uint32_t r = engram_ag::peer_rank_from_slot(me, p);
++            if (r >= HM_RDMA_WORLD_SIZE) return HM_ENGINE_E_PROTOCOL;
++            if (hipMemcpyAsync(peer_dst[p] + slice.offset, e.gather_buf + size_t(r) * slice.len,
++                               slice.len, hipMemcpyDeviceToDevice, stream) != hipSuccess)
++                return HM_ENGINE_E_HIP;
++        }
++    }
++    return hipStreamSynchronize(stream) == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
++}
++
++static hm_engine_status_t setup_engram_wkv_peers(Engine &e) {
++    if (!e.engram_allgather_embed) return HM_ENGINE_OK;
++    if (e.cfg.world_size != HM_RDMA_WORLD_SIZE || e.cfg.rank >= HM_RDMA_WORLD_SIZE ||
++        e.w.layers.size() <= size_t(kEngramLayers[1]))
++        return HM_ENGINE_E_INVALID;
++    if (!e.gather_buf || !e.eng_embed_all || !e.eng_partial_f32 ||
++        (e.lane_b && (!e.lane_b->gather_buf || !e.lane_b->eng_embed_all ||
++                      !e.lane_b->eng_partial_f32)))
++        return HM_ENGINE_E_HIP;
++    for (unsigned li = 0; li < engram_ag::kLayers; ++li) {
++        const auto &L = e.w.layers[kEngramLayers[li]];
++        if (!L.has_engram || !L.engram_wkv.ptr || !L.engram_wkv_scale.ptr ||
++            L.engram_wkv.dtype != DType::F8 || L.engram_wkv.rows != engram_ag::kKvDim ||
++            L.engram_wkv.cols != engram_ag::kEmbedDim ||
++            L.engram_wkv.bytes != engram_ag::kWkvWeightBytes ||
++            L.engram_wkv_scale.dtype != DType::E8M0 ||
++            L.engram_wkv_scale.rows != engram_ag::kScaleRows ||
++            L.engram_wkv_scale.cols != engram_ag::kScaleCols ||
++            L.engram_wkv_scale.bytes != engram_ag::kWkvScaleBytes)
++            return HM_ENGINE_E_LOAD;
++        for (unsigned p = 0; p < 2u; ++p) {
++            void *pw = nullptr, *ps = nullptr;
++            if (hipMalloc(&pw, engram_ag::kWkvWeightBytes) != hipSuccess ||
++                hipMalloc(&ps, engram_ag::kWkvScaleBytes) != hipSuccess) {
++                if (pw) report_cleanup(hipFree(pw));
++                if (ps) report_cleanup(hipFree(ps));
++                return HM_ENGINE_E_HIP;
++            }
++            e.eng_wkv_peer_w[li][p] = static_cast<uint8_t *>(pw);
++            e.eng_wkv_peer_s[li][p] = static_cast<uint8_t *>(ps);
++        }
++        auto st = exchange_wkv_tensor(e, L.engram_wkv.ptr, engram_ag::kWkvWeightBytes,
++                                      e.eng_wkv_peer_w[li]);
++        if (st != HM_ENGINE_OK) return st;
++        st = exchange_wkv_tensor(e, L.engram_wkv_scale.ptr, engram_ag::kWkvScaleBytes,
++                                 e.eng_wkv_peer_s[li]);
++        if (st != HM_ENGINE_OK) return st;
++    }
++    return HM_ENGINE_OK;
++}
++
+ static hm_engine_status_t setup_engram(Engine &e, const hm_runtime_fabric_config_t &cfg) {
+     if (!cfg.engram_token_map_path || !cfg.engram_layer1_path || !cfg.engram_layer14_path)
+         return HM_ENGINE_E_INVALID;
+@@ -1064,6 +1146,7 @@ bool runtime_options(Engine &e) {
+     };
+     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
+     uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0, mr_ffn = 0, dist_idx_opt = 0;
++    uint32_t eng_ag = 0, eng_ag_min = engram_ag::kDefaultMinRows;
+     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
+         !number("HALOMESH_VISION_WMMA_ATTN",e.vision_wmma,0,1) ||
+         !number("HALOMESH_VISION_SLICE_LAYERS",e.vision_slice,0,32) ||
+@@ -1074,6 +1157,8 @@ bool runtime_options(Engine &e) {
+         !number("HALOMESH_CP_GRAPH", cp, 0, 1) ||
+         !number("HALOMESH_TIER1_FUSIONS", tier1, 0, 1) ||
+         !number("HALOMESH_DIST_INDEX", dist_idx_opt, 0, 1) ||
++        !number("HALOMESH_ENGRAM_ALLGATHER_EMBED", eng_ag, 0, 1) ||
++        !number("HALOMESH_ENGRAM_ALLGATHER_MIN_ROWS", eng_ag_min, 1, kMaxRows) ||
+         !number("HALOMESH_RDMA_ZEROCOPY", zero, 0, 1) ||
+         !number("HALOMESH_GPU_SPIN_SYNC", spin, 0, 1) ||
+         !number("HALOMESH_HIP_GRAPHS", graphs, 0, 1) ||
+@@ -1122,6 +1207,8 @@ bool runtime_options(Engine &e) {
+     e.cp_graph = cp;
+     e.tier1_fusions = tier1;
+     e.dist_index = dist_idx_opt;
++    e.engram_allgather_embed = eng_ag;
++    e.engram_allgather_min_rows = eng_ag_min;
+     e.hip_graphs = graphs;
+     e.multirun_ffn_graphs = mr_ffn;
+     e.adaptive = adaptive;
+@@ -1135,6 +1222,7 @@ bool runtime_options(Engine &e) {
+ static uint32_t fabric_preflight_mode(const Engine &e) {
+     return uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
+            (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2) |
++           (uint32_t(e.engram_allgather_embed) << 3) |
+            (7u << 16); /* Stage-3 rev 7: versioned kCmdRevoke admin scrub protocol */
+ }
+ 
+@@ -1147,7 +1235,8 @@ static uint32_t fabric_readiness_signature(const Engine &e) {
+                          unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
+                          e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
+                          e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
+-                         uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), uint32_t(e.dist_index), kInlinePicks,
++                         uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), uint32_t(e.dist_index),
++                         uint32_t(e.engram_allgather_embed), e.engram_allgather_min_rows, kInlinePicks,
+                          e.suffix_limit, e.suffix_min, e.dspark_k, e.dspine2_k, dspine2_prob_bits,
+                          uint32_t(e.dspine2_batch_save),
+                          e.spec_max_active, e.spec_multi_k, e.shortlist,
+@@ -1322,6 +1411,11 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
+         std::fprintf(stderr, "halomesh_runtime: setup_engram failed: %d\n", int(st));
+         return st;
+     }
++    st = setup_engram_wkv_peers(e);
++    if (st != HM_ENGINE_OK) {
++        std::fprintf(stderr, "halomesh_runtime: setup_engram_wkv_peers failed: %d\n", int(st));
++        return st;
++    }
+     /* Startup readiness barrier: verify all 3 ranks completed setup with matching QPs and geometry. */
+     {
+         hm_rdma_inline_exchange_t ex{};
+diff --git a/kernels/runtime/src/engram_allgather.hpp b/kernels/runtime/src/engram_allgather.hpp
+new file mode 100644
+index 0000000..ae5ee06
+--- /dev/null
++++ b/kernels/runtime/src/engram_allgather.hpp
+@@ -0,0 +1,157 @@
++#ifndef HM_RUNTIME_ENGRAM_ALLGATHER_HPP
++#define HM_RUNTIME_ENGRAM_ALLGATHER_HPP
++
++#include <cstddef>
++#include <cstdint>
++
++#ifdef __HIPCC__
++#define HM_AG_HD __host__ __device__ __forceinline__
++#else
++#define HM_AG_HD inline
++#endif
++
++namespace hmrt::engram_ag {
++
++constexpr uint32_t kWorldSize = 3u;
++constexpr uint32_t kLayers = 2u;
++constexpr uint32_t kEmbedDim = 2048u;
++constexpr uint32_t kKvDim = 25600u;
++constexpr uint32_t kScaleRows = 800u;
++constexpr uint32_t kScaleCols = 64u;
++constexpr uint32_t kMaxChunkRows = 256u;
++constexpr uint32_t kDefaultMinRows = 64u;
++
++constexpr size_t kWkvWeightBytes = size_t(kKvDim) * size_t(kEmbedDim);
++constexpr size_t kWkvScaleBytes = size_t(kScaleRows) * size_t(kScaleCols);
++// 3 * 3 MiB = 9 MiB fits strictly inside the 10 MiB registered gather_buf
++// with zero extra host bounce allocation.
++constexpr size_t kWkvChunkBytes = 3u * 1024u * 1024u;
++constexpr size_t kEmbedRowBytes = size_t(kEmbedDim) * sizeof(uint16_t);
++constexpr size_t kEmbedAllMaxBytes = size_t(kWorldSize) * size_t(kMaxChunkRows) * kEmbedRowBytes;
++constexpr size_t kPartialF32MaxBytes = size_t(kMaxChunkRows) * size_t(kKvDim) * sizeof(float);
++
++static_assert(kWkvWeightBytes == 52428800u);
++static_assert(kWkvScaleBytes == 51200u);
++static_assert(kEmbedRowBytes == 4096u);
++static_assert(kEmbedAllMaxBytes == 3145728u);
++static_assert(kPartialF32MaxBytes == 26214400u);
++static_assert(kEmbedAllMaxBytes % 256u == 0u);
++static_assert(kPartialF32MaxBytes % 256u == 0u);
++
++// Maps peer global rank != local_rank into compact slot index {0, 1} in ascending rank order.
++HM_AG_HD uint32_t peer_slot(uint32_t local_rank, uint32_t peer_rank) {
++    if (local_rank >= kWorldSize || peer_rank >= kWorldSize || peer_rank == local_rank)
++        return UINT32_MAX;
++    return peer_rank < local_rank ? peer_rank : peer_rank - 1u;
++}
++
++HM_AG_HD uint32_t peer_rank_from_slot(uint32_t local_rank, uint32_t slot) {
++    if (local_rank >= kWorldSize || slot >= kWorldSize - 1u) return UINT32_MAX;
++    return slot < local_rank ? slot : slot + 1u;
++}
++
++HM_AG_HD bool eligible(bool ready, uint32_t min_rows, uint32_t world_size, uint32_t rank,
++                       uint32_t rows, uint32_t max_chunk_rows, bool cp_capture) {
++    return ready && !cp_capture && world_size == kWorldSize && rank < kWorldSize &&
++           min_rows > 0u && rows >= min_rows && rows <= max_chunk_rows;
++}
++
++HM_AG_HD uint32_t f32_bits(float x) {
++    return __builtin_bit_cast(uint32_t, x);
++}
++
++HM_AG_HD float bits_f32(uint32_t u) {
++    return __builtin_bit_cast(float, u);
++}
++
++// Matches kernels/transport/src/reduce3.hpp rank_add() on x86-64 vaddps bit-for-bit:
++//   - If a is NaN (sNaN or qNaN), return quieted a (first NaN wins even if b is NaN).
++//   - Else if b is NaN, return quieted b.
++//   - Else if (+Inf + -Inf) or (-Inf + +Inf), return x86 default indefinite NaN (0xffc00000).
++//   - Else return IEEE-754 RNE (a + b).
++HM_AG_HD float rank_add_f32(float a, float b) {
++    const uint32_t ua = f32_bits(a);
++    const uint32_t ub = f32_bits(b);
++    if (__builtin_expect(((ua & 0x7f800000u) == 0x7f800000u) ||
++                             ((ub & 0x7f800000u) == 0x7f800000u),
++                         0)) {
++        if ((ua & 0x7fffffffu) > 0x7f800000u) return bits_f32(ua | 0x00400000u);
++        if ((ub & 0x7fffffffu) > 0x7f800000u) return bits_f32(ub | 0x00400000u);
++        if ((ua & 0x7fffffffu) == 0x7f800000u && (ua ^ ub) == 0x80000000u)
++            return bits_f32(0xffc00000u);
++    }
++    return a + b;
++}
++
++// Matches hm_rdma_f32_to_bf16_rne() in rdma_fabric.cpp and pack_rne() in reduce3.hpp bit-for-bit:
++// NaNs keep sign and upper payload bits with quiet bit 0x0040 forced on.
++HM_AG_HD uint16_t f32_to_bf16_rne_rdma(float value) {
++    uint32_t u = f32_bits(value);
++    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u) {
++        return static_cast<uint16_t>((u >> 16) | 0x0040u);
++    }
++    const uint32_t lsb = (u >> 16) & 1u;
++    u += 0x7fffu + lsb;
++    return static_cast<uint16_t>(u >> 16);
++}
++
++HM_AG_HD uint16_t sum3_to_bf16(float y0, float y1, float y2) {
++    return f32_to_bf16_rne_rdma(rank_add_f32(rank_add_f32(y0, y1), y2));
++}
++
++struct ChunkSlice {
++    size_t offset = 0;
++    size_t len = 0;
++};
++
++constexpr uint32_t wkv_chunk_count(size_t total_bytes, size_t max_chunk_bytes = kWkvChunkBytes) {
++    if (!total_bytes || !max_chunk_bytes) return 0u;
++    const size_t q = total_bytes / max_chunk_bytes;
++    const size_t rem = total_bytes % max_chunk_bytes;
++    const size_t n = q + (rem ? 1u : 0u);
++    return n > UINT32_MAX ? 0u : static_cast<uint32_t>(n);
++}
++
++inline bool wkv_chunk_slice(size_t total_bytes, uint32_t chunk_idx, size_t max_chunk_bytes,
++                            size_t gather_cap_bytes, ChunkSlice &out) {
++    out = {};
++    if (!total_bytes || !max_chunk_bytes || max_chunk_bytes > gather_cap_bytes / kWorldSize)
++        return false;
++    const uint32_t n_chunks = wkv_chunk_count(total_bytes, max_chunk_bytes);
++    if (!n_chunks || chunk_idx >= n_chunks) return false;
++    const size_t off = size_t(chunk_idx) * max_chunk_bytes;
++    if (off >= total_bytes) return false;
++    const size_t rem = total_bytes - off;
++    out.offset = off;
++    out.len = rem < max_chunk_bytes ? rem : max_chunk_bytes;
++    return out.len > 0u && out.len <= gather_cap_bytes / kWorldSize;
++}
++
++struct EmbedGatherPlan {
++    size_t offsets[kWorldSize]{};
++    size_t bytes[kWorldSize]{};
++    size_t slice_bytes = 0;
++    size_t total_bytes = 0;
++};
++
++inline bool build_embed_gather_plan(uint32_t rows, uint32_t max_chunk_rows,
++                                    size_t gather_cap_bytes, EmbedGatherPlan &out) {
++    out = {};
++    if (!rows || rows > max_chunk_rows) return false;
++    if (size_t(rows) > SIZE_MAX / kEmbedRowBytes) return false;
++    const size_t slice = size_t(rows) * kEmbedRowBytes;
++    if (slice > gather_cap_bytes / kWorldSize) return false;
++    out.slice_bytes = slice;
++    out.total_bytes = slice * kWorldSize;
++    for (uint32_t r = 0; r < kWorldSize; ++r) {
++        out.offsets[r] = size_t(r) * slice;
++        out.bytes[r] = slice;
++    }
++    return true;
++}
++
++} // namespace hmrt::engram_ag
++
++#undef HM_AG_HD
++
++#endif
+diff --git a/kernels/runtime/src/forward.cpp b/kernels/runtime/src/forward.cpp
+index e894d6c..b41e0e9 100644
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -1,5 +1,6 @@
+ #include "runtime_internal.hpp"
+ #include "dist_index.hpp"
++#include "engram_allgather.hpp"
+ 
+ #include <hip/hip_runtime.h>
+ #include <algorithm>
+@@ -373,6 +374,16 @@ hm_engine_status_t apply_engram(Engine &e, int layer_idx, const TensorRef &wkv,
+     if (!prefetch.mapped[layer_idx] || uint64_t(base)+rows > kMaxRows) return HM_ENGINE_E_INVALID;
+     const auto *all_payloads = prefetch.mapped[layer_idx]+size_t(base)*8*HM_ENGRAM_ROW_SLOT_BYTES;
+     const uint32_t chunk = kEngramChunkRows;
++    const auto &root = e.owner ? *e.owner : e;
++    const bool ag_ready = root.engram_allgather_embed &&
++                          root.cfg.world_size == HM_RDMA_WORLD_SIZE &&
++                          root.cfg.rank < HM_RDMA_WORLD_SIZE &&
++                          e.gather_buf && e.eng_embed_all && e.eng_partial_f32 &&
++                          root.eng_wkv_peer_w[layer_idx][0] &&
++                          root.eng_wkv_peer_w[layer_idx][1] &&
++                          root.eng_wkv_peer_s[layer_idx][0] &&
++                          root.eng_wkv_peer_s[layer_idx][1];
++    if (root.engram_allgather_embed && !e.cp_capture() && !ag_ready) return HM_ENGINE_E_LOAD;
+     const bool overlap = rows > chunk && e.pingpong && !e.pipe;
+     const auto source = prompt_shape(e,base,rows,{rows});
+     unsigned previous = 0;
+@@ -383,6 +394,60 @@ hm_engine_status_t apply_engram(Engine &e, int layer_idx, const TensorRef &wkv,
+     for (uint32_t r0 = 0, cnt; r0 < rows; r0 += cnt) {
+         const auto tile = source.tile(r0,chunk);
+         cnt = std::min(tile.original-tile.offset,rows-r0);
++        const bool use_ag = engram_ag::eligible(
++            ag_ready, root.engram_allgather_min_rows, root.cfg.world_size,
++            root.cfg.rank, cnt, chunk, e.cp_capture());
++        if (use_ag) {
++            if (previous) {
++                auto status = drain_reduction(e);
++                if (status != HM_ENGINE_OK) return status;
++                gate(r0-previous,previous);
++                previous = 0;
++            }
++            if (!prefetch.wait(layer_idx,base+r0+cnt)) return HM_ENGINE_E_LOAD;
++            ops::dequant_engram_rows(all_payloads+size_t(r0)*8*HM_ENGRAM_ROW_SLOT_BYTES,
++                                     e.eng_embed,cnt);
++            auto status = allgather_engram_embed(e,e.eng_embed,cnt,e.eng_embed_all);
++            if (status != HM_ENGINE_OK) return status;
++            const unsigned me = root.cfg.rank;
++            hm_weights rank_w[HM_RDMA_WORLD_SIZE]{};
++            for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
++                if (r == me) {
++                    rank_w[r] = {wkv.ptr, wkv_scale.ptr};
++                } else {
++                    const unsigned slot = engram_ag::peer_slot(me, r);
++                    if (slot >= 2u) return HM_ENGINE_E_INVALID;
++                    rank_w[r] = {root.eng_wkv_peer_w[layer_idx][slot],
++                                 root.eng_wkv_peer_s[layer_idx][slot]};
++                }
++            }
++            hm_context ctx = ctx_of(e);
++            const size_t slice_elems = size_t(cnt) * engram_ag::kEmbedDim;
++            const uint32_t out_elems = cnt * engram_ag::kKvDim;
++            const unsigned launch = tile.launch(cnt,true);
++            auto run_rank_gemm = [&](unsigned r, float *dst) -> hm_engine_status_t {
++                const uint16_t *xr = e.eng_embed_all + size_t(r) * slice_elems;
++                auto project = [&](const uint16_t *x, unsigned n, float *out) {
++                    return hm_fp8_ue8m0_gemm_wmma_bf16(ctx,x,rank_w[r],out,HM_FP32,n,
++                                                       engram_ag::kKvDim,engram_ag::kEmbedDim) == HM_OK
++                        ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
++                };
++                return launch == cnt
++                    ? project(xr,cnt,dst)
++                    : padded_projection(e,xr,dst,cnt,launch,engram_ag::kEmbedDim,
++                                        engram_ag::kKvDim,project);
++            };
++            status = run_rank_gemm(0u, e.tmp_f32);
++            if (status != HM_ENGINE_OK) return status;
++            status = run_rank_gemm(1u, e.eng_partial_f32);
++            if (status != HM_ENGINE_OK) return status;
++            ops::engram_accum_f32(e.tmp_f32, e.eng_partial_f32, out_elems);
++            status = run_rank_gemm(2u, e.eng_partial_f32);
++            if (status != HM_ENGINE_OK) return status;
++            ops::engram_sum_to_bf16(e.tmp_f32, e.eng_partial_f32, e.eng_kv_bf16, out_elems);
++            gate(r0,cnt);
++            continue;
++        }
+         if (e.cp_capture()) {
+             const uint64_t *guard = nullptr;
+             auto status = e.cp->wait_engram(e,layer_idx,&guard);
+diff --git a/kernels/runtime/src/prefix.cpp b/kernels/runtime/src/prefix.cpp
+index 062f2ea..ec9be3f 100644
+--- a/kernels/runtime/src/prefix.cpp
++++ b/kernels/runtime/src/prefix.cpp
+@@ -585,6 +585,10 @@ hm_engine_status_t purge_prefixes(Engine &e, uint64_t scope, ScopeOp op, bool la
+                 uniq(lane->hc_counters, 256, other ? other->hc_counters : nullptr);
+                 uniq(lane->eng_embed, kEngramEmbedBytes, other ? other->eng_embed : nullptr);
+                 uniq(lane->eng_kv_bf16, kEngramKvBytes, other ? other->eng_kv_bf16 : nullptr);
++                uniq(lane->eng_embed_all, kEngramEmbedAllBytes,
++                     other ? other->eng_embed_all : nullptr);
++                uniq(lane->eng_partial_f32, kEngramPartialF32Bytes,
++                     other ? other->eng_partial_f32 : nullptr);
+             };
+             scrub_lane_scratch(&e, nullptr);
+             scrub_lane_scratch(e.lane_b.get(), &e);
+diff --git a/kernels/runtime/src/runtime_internal.hpp b/kernels/runtime/src/runtime_internal.hpp
+index 8be434f..7bf6e40 100644
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -243,13 +243,17 @@ constexpr size_t kEngramLandingBytes = 2u*2u*kEngramLayerBytes; // two jobs, two
+ constexpr size_t kEngramReserve = 256u << 20;
+ constexpr size_t kTier1BytesPerRow = 384;
+ constexpr size_t kEngramEmbedBytes = size_t(kEngramChunkRows) * 2048u * 2u;
++constexpr size_t kEngramEmbedAllBytes = 3u * kEngramEmbedBytes;
+ constexpr size_t kEngramKvBytes = size_t(kEngramChunkRows) * 25600u * 2u;
++constexpr size_t kEngramPartialF32Bytes = size_t(kEngramChunkRows) * 25600u * sizeof(float);
+ constexpr size_t kAttnKvBytes =
+     size_t(std::max(kAttnBatchWidth,kSpecSlots*(kWindow+kMtpBlock))) * kHeadDim * 2u;
+ constexpr size_t kAttnIdxBytes = size_t(kAttnBatchWidth) * 4u;
+ constexpr size_t kAttnIdxBatchBytes = size_t(kAttnBatchRows) * (kWindow + kIndexTopK) * 4u;
+ static_assert(2*kEngramKvBytes <= kTmpF32Bytes && 2*kEngramKvBytes <= kRdmaMaxPayload,
+               "Engram FP32 chunk must fit both tmp_f32 and one RDMA collective");
++static_assert(kEngramEmbedAllBytes <= kGatherBytes && kEngramPartialF32Bytes <= kTmpF32Bytes,
++              "Engram allgather scratch must fit gather_buf and tmp_f32");
+ static_assert(size_t(kAttnLongRowBatch) * uint32_t(kWindow + kIndexTopK) * kHeadDim * 2u <=
+                   kTmpBf16Bytes,
+               "long-context attention KV batch must fit tmp_bf16");
+@@ -1497,6 +1501,10 @@ struct Engine {
+     hm_engram_tier0_t *eng_tier0[2] = {nullptr, nullptr};
+     hm_engram_cache_t *eng_tier1[2] = {nullptr, nullptr};
+     uint16_t *eng_embed = nullptr;  /* [kEngramChunkRows*2048] bf16 */
++    uint16_t *eng_embed_all = nullptr; /* [3*kEngramChunkRows*2048] bf16 when opt-in enabled */
++    float *eng_partial_f32 = nullptr;  /* [kEngramChunkRows*25600] fp32 when opt-in enabled */
++    uint8_t *eng_wkv_peer_w[2][2] = {}; /* replicated peer FP8 wkv weights (root only) */
++    uint8_t *eng_wkv_peer_s[2][2] = {}; /* replicated peer UE8M0 wkv scales (root only) */
+ 
+     /* token ring staging */
+     std::vector<uint32_t> token_ring[4];
+@@ -1514,6 +1522,8 @@ struct Engine {
+     uint32_t pingpong_min = 256;
+     bool yoco_skip = true, pair_qkv = true, cp_graph = false, tier1_fusions = false;
+     bool dist_index = false;
++    bool engram_allgather_embed = false;
++    uint32_t engram_allgather_min_rows = 64u;
+     bool pingpong = true, rdma_zero_copy = true;
+     std::unique_ptr<CpProgram> cp;
+     bool cp_capture() const { return cp && cp->capturing; }
+@@ -2273,6 +2283,8 @@ bool cp_transfer(const CpBuffers *slot, const uint64_t *guard, const void *src,
+                  unsigned bytes);
+ void engram_gate(const uint16_t *x, const uint16_t *kv, const uint16_t *qw, const uint16_t *kw,
+                  const uint8_t *mask, uint32_t rows, uint16_t *out);
++void engram_accum_f32(float *y01, const float *y2, uint32_t n);
++void engram_sum_to_bf16(const float *y01, const float *y2, uint16_t *out, uint32_t n);
+ #if defined(__HIP__)
+ __attribute__((host, device))
+ #endif
+@@ -2543,6 +2555,9 @@ hm_engine_status_t allgather_index_chunk(Engine &lane,
+                                          const size_t offsets[HM_RDMA_WORLD_SIZE],
+                                          const size_t bytes[HM_RDMA_WORLD_SIZE],
+                                          uint8_t *wire_buf);
++hm_engine_status_t allgather_engram_embed(Engine &e, const uint16_t *local_dev, uint32_t rows,
++                                          uint16_t *full_dev);
++hm_engine_status_t gather_engram_wkv_chunk(Engine &e, size_t len);
+ hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0);
+ hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count);
+ hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
+diff --git a/kernels/runtime/src/runtime_ops.hip b/kernels/runtime/src/runtime_ops.hip
+index 60d75c6..6decdb0 100644
+--- a/kernels/runtime/src/runtime_ops.hip
++++ b/kernels/runtime/src/runtime_ops.hip
+@@ -1,6 +1,7 @@
+ #include "../../hip/common.hpp"
+ #include "../../hip/hc.hpp"
+ #include "runtime_internal.hpp"
++#include "engram_allgather.hpp"
+ #include "vision_order.hpp"
+ #include "vision_v1b.hpp"
+ 
+@@ -774,6 +775,40 @@ __global__ void k_engram_gate(const uint16_t *x, const uint16_t *kv, const uint1
+     for (uint32_t d = threadIdx.x; d < kHidden; d += blockDim.x)
+         o[d] = bf16(expand(xr[d]) + g * expand(val[d]));
+ }
++__global__ void k_engram_accum_f32_v4(float4 *y01, const float4 *y2, uint32_t n4) {
++    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n4) return;
++    float4 a = y01[i];
++    float4 b = y2[i];
++    a.x = engram_ag::rank_add_f32(a.x, b.x);
++    a.y = engram_ag::rank_add_f32(a.y, b.y);
++    a.z = engram_ag::rank_add_f32(a.z, b.z);
++    a.w = engram_ag::rank_add_f32(a.w, b.w);
++    y01[i] = a;
++}
++__global__ void k_engram_accum_f32(float *y01, const float *y2, uint32_t n) {
++    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    y01[i] = engram_ag::rank_add_f32(y01[i], y2[i]);
++}
++__global__ void k_engram_sum_to_bf16_v4(const float4 *y01, const float4 *y2,
++                                        uint2 *out, uint32_t n4) {
++    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n4) return;
++    float4 a = y01[i];
++    float4 b = y2[i];
++    const uint32_t b0 = engram_ag::f32_to_bf16_rne_rdma(engram_ag::rank_add_f32(a.x, b.x));
++    const uint32_t b1 = engram_ag::f32_to_bf16_rne_rdma(engram_ag::rank_add_f32(a.y, b.y));
++    const uint32_t b2 = engram_ag::f32_to_bf16_rne_rdma(engram_ag::rank_add_f32(a.z, b.z));
++    const uint32_t b3 = engram_ag::f32_to_bf16_rne_rdma(engram_ag::rank_add_f32(a.w, b.w));
++    out[i] = uint2{b0 | (b1 << 16), b2 | (b3 << 16)};
++}
++__global__ void k_engram_sum_to_bf16(const float *y01, const float *y2,
++                                     uint16_t *out, uint32_t n) {
++    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= n) return;
++    out[i] = engram_ag::f32_to_bf16_rne_rdma(engram_ag::rank_add_f32(y01[i], y2[i]));
++}
+ __global__ void k_compress_step(const float *kv, const float *gate, uint32_t rows,
+                                 uint32_t start_pos, float *state_kv, float *state_gate,
+                                 float *kv_pairs, float *gate_pairs, const DecodeState *decode,
+@@ -5156,6 +5191,28 @@ void engram_gate(const uint16_t *x, const uint16_t *kv, const uint16_t *qw, cons
+                  const uint8_t *mask, uint32_t rows, uint16_t *out) {
+     if (rows) k_engram_gate<<<rows * 4, 256, 0, g_stream>>>(x, kv, qw, kw, mask, out);
+ }
++void engram_accum_f32(float *y01, const float *y2, uint32_t n) {
++    if (!n) return;
++    if (((uintptr_t(y01) | uintptr_t(y2)) & 15u) == 0u && (n & 3u) == 0u) {
++        const uint32_t n4 = n >> 2;
++        k_engram_accum_f32_v4<<<(n4 + 255u) / 256u, 256, 0, g_stream>>>(
++            reinterpret_cast<float4 *>(y01), reinterpret_cast<const float4 *>(y2), n4);
++        return;
++    }
++    k_engram_accum_f32<<<(n + 255u) / 256u, 256, 0, g_stream>>>(y01, y2, n);
++}
++void engram_sum_to_bf16(const float *y01, const float *y2, uint16_t *out, uint32_t n) {
++    if (!n) return;
++    if (((uintptr_t(y01) | uintptr_t(y2)) & 15u) == 0u && (uintptr_t(out) & 7u) == 0u &&
++        (n & 3u) == 0u) {
++        const uint32_t n4 = n >> 2;
++        k_engram_sum_to_bf16_v4<<<(n4 + 255u) / 256u, 256, 0, g_stream>>>(
++            reinterpret_cast<const float4 *>(y01), reinterpret_cast<const float4 *>(y2),
++            reinterpret_cast<uint2 *>(out), n4);
++        return;
++    }
++    k_engram_sum_to_bf16<<<(n + 255u) / 256u, 256, 0, g_stream>>>(y01, y2, out, n);
++}
+ void compression_step(const float *kv_cur, const float *gate_cur, uint32_t rows,
+                       uint32_t start_pos, float *state_kv, float *state_gate, float *kv_pairs,
+                       float *gate_pairs, const DecodeState *decode, unsigned compressor) {
+diff --git a/kernels/runtime/src/workspace.cpp b/kernels/runtime/src/workspace.cpp
+index 012c15e..02e3804 100644
+--- a/kernels/runtime/src/workspace.cpp
++++ b/kernels/runtime/src/workspace.cpp
+@@ -109,6 +109,8 @@ WorkspaceBytes workspace_layout(Engine &e) {
+     scratch(&Engine::hc_counters,256);
+     scratch(&Engine::eng_embed,kEngramEmbedBytes);
+     scratch(&Engine::eng_kv_bf16,kEngramKvBytes);
++    scratch(&Engine::eng_embed_all,e.engram_allgather_embed ? kEngramEmbedAllBytes : 0);
++    scratch(&Engine::eng_partial_f32,e.engram_allgather_embed ? kEngramPartialF32Bytes : 0);
+     constexpr size_t biases = kLayers*kExperts+kMtpLayers*kMtpExperts;
+     region(&Engine::gate_bias_buf,biases*4);
+     region(&Engine::gate_bias_vl_buf,biases*4);

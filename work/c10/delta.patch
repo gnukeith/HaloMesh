@@ -1,0 +1,83 @@
+--- /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/c09/candidate/runtime/src/dist_index.hpp	2026-12-30 10:11:10.930809956 +0000
++++ src/dist_index.hpp	2026-12-30 10:24:26.293154860 +0000
+@@ -84,6 +84,47 @@
+ static_assert(size_t(per_rank_cap(true)) * kWorldSize * stride_bytes(true) <=
+               kDefaultWireCapBytes);
+ 
++// Wire identity of the layer-20 frame contract. Two ranks may exchange dist-index
++// frames only if they agree on the stride, the per-rank chunk cap and therefore the
++// round count for the same (rows, dead-block) decision. A build that can publish a
++// half-stride dead-block frame must never be paired with one that cannot: every
++// expectation in validate_chunk_frames comes from the receiver's own plan, so
++// nothing downstream can tell the two apart.
++//
++// The identity is a digest of the contract itself, never a hand-bumped counter. Two
++// independent wire changes that both claim "version 8" therefore stay
++// distinguishable, which one shared version field cannot guarantee.
++constexpr uint32_t kWireTagLayer20 = 0x484D4C32u; // "HML2": domain separation
++constexpr uint32_t kWireCapDeadBlocks = 1u;        // may publish half-stride dead-block frames
++
++constexpr uint32_t wire_caps() { return kWireCapDeadBlocks; }
++
++constexpr uint32_t wire_digest(uint32_t caps = wire_caps(), uint32_t world = kWorldSize,
++                               uint32_t top_tokens = kTopTokens, uint32_t top_blocks = kTopBlocks,
++                               uint32_t half_stride = uint32_t(kHalfStrideWords),
++                               uint32_t full_stride = uint32_t(kLayer20StrideWords),
++                               uint32_t half_cap = per_rank_cap(false),
++                               uint32_t full_cap = per_rank_cap(true),
++                               uint32_t status_mask = kStatusMask) {
++    const uint32_t fields[] = {kWireTagLayer20, caps, world, top_tokens, top_blocks,
++                               half_stride, full_stride, half_cap, full_cap, status_mask};
++    uint32_t h = 2166136261u;
++    for (uint32_t f : fields)
++        for (unsigned b = 0; b < 4u; ++b) // explicit little-endian bytes: host independent
++            h = (h ^ ((f >> (8u * b)) & 0xffu)) * 16777619u;
++    return h;
++}
++
++// Published in the fabric preflight word, in bits a build that predates this field
++// leaves at zero. Never 0, so such a build can never match.
++constexpr unsigned kWireIdentityBits = 12u;
++constexpr uint32_t wire_identity(uint32_t digest = wire_digest()) {
++    return digest % ((1u << kWireIdentityBits) - 1u) + 1u;
++}
++constexpr uint32_t wire_identity_without_dead_blocks() { return wire_identity(wire_digest(0u)); }
++static_assert(wire_identity() >= 1u && wire_identity() < (1u << kWireIdentityBits));
++static_assert(wire_identity() != wire_identity_without_dead_blocks());
++
+ // Exact row ownership partition matching a31::boundary: rank i owns [boundary(R, i), boundary(R, i+1)).
+ constexpr uint32_t boundary(uint32_t rows, uint32_t i) {
+     const uint32_t rem = rows % kWorldSize;
+--- /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/c09/candidate/runtime/src/engine.cpp	2026-12-30 10:11:10.929337701 +0000
++++ src/engine.cpp	2026-12-30 10:24:32.107248071 +0000
+@@ -1219,10 +1219,19 @@
+     return true;
+ }
+ 
++// Bits 4..15 carry the layer-20 dist-index wire identity, published unconditionally
++// so the barrier discriminates whatever e.dist_index is set to. A build that predates
++// the field leaves those bits at zero and can never match. The field must stay clear
++// of the option bits and of the Stage-3 revoke version.
++static_assert((dist_idx::wire_identity() << 4) != 0u);
++static_assert(((dist_idx::wire_identity() << 4) & (0xfu | (7u << 16))) == 0u);
++static_assert(((dist_idx::wire_identity() << 4) | (7u << 16)) < (1u << 24));
++
+ static uint32_t fabric_preflight_mode(const Engine &e) {
+     return uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
+            (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2) |
+            (uint32_t(e.engram_allgather_embed) << 3) |
++           (dist_idx::wire_identity() << 4) |
+            (7u << 16); /* Stage-3 rev 7: versioned kCmdRevoke admin scrub protocol */
+ }
+ 
+@@ -1368,6 +1377,10 @@
+         hm_rdma_inline_exchange_t ex{};
+         const uint32_t mode_bits = fabric_preflight_mode(e);
+         uint32_t pre[2] = {kCmdReady, mode_bits};
++        // The record must stay exactly 8 bytes: hm_rdma_inline_ready compares the
++        // peer's sent length with the local expected length, so a length change turns
++        // a deterministic rejection here into a 30 s wait_links timeout on both sides.
++        static_assert(sizeof(pre) == 8u && sizeof(pre) <= HM_RDMA_INLINE_MAX_BYTES);
+         ex.length = sizeof(pre);
+         std::memcpy(ex.local, pre, sizeof(pre));
+         st = exchange_inline(e, ex, 30000000000ULL);
