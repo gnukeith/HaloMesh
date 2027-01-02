@@ -1338,21 +1338,6 @@ static hm_engine_status_t nemo_body(Engine &e, std::span<const RunH> runs) {
         if (sh.moe)
             ops::hc_read_norm(ws.streams, pf(L.hc_moe_read), pf(L.pre_exp_norm), ws.shortcut,
                                rows, nemo::kD, nemo::kRmsEps);
-        // Nano owns the whole body. Read the shortcut gate before queuing
-        // attention so the CPU can select experts while the GPU runs it.
-        const bool early_gate = HM_NEMO_NANO && rows > 1;
-        auto read_gate = [&]() -> hm_engine_status_t {
-            auto status = lin_f32w(e, ws, L.gate, ws.shortcut, rows, ws.gate_full);
-            if (status != HM_ENGINE_OK) return status;
-            if (hipMemcpyAsync(gate_h, ws.gate_full, size_t(rows) * nemo::kExperts * sizeof(float),
-                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                !sync_producer(e, rows * nemo::kExperts)) return HM_ENGINE_E_HIP;
-            return HM_ENGINE_OK;
-        };
-        if (early_gate && sh.moe && L.has_ffn) {
-            st = read_gate();
-            if (st != HM_ENGINE_OK) return st;
-        }
         if (sh.recurrent) {
             if (sh.rec_index < 0 || sh.rec_index >= nemo::kRecLayers)
                 return HM_ENGINE_E_PROTOCOL;
@@ -1442,10 +1427,13 @@ static hm_engine_status_t nemo_body(Engine &e, std::span<const RunH> runs) {
             st = lin_f32x(e, ws, L.dense_down, ws.mixed, rows, ws.f32_full, nemo::kD, 0);
             if (st != HM_ENGINE_OK) return st;
         } else {
-            if (!early_gate) {
-                st = read_gate();
-                if (st != HM_ENGINE_OK) return st;
-            }
+            // Router on pre-attention shortcut.
+            st = lin_f32w(e, ws, L.gate, ws.shortcut, rows, ws.gate_full);
+            if (st != HM_ENGINE_OK) return st;
+            if (hipMemcpyAsync(gate_h, ws.gate_full, size_t(rows) * 512 * 4,
+                               hipMemcpyDeviceToHost, stream) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+            if (!sync_producer(e, rows * 512)) return HM_ENGINE_E_HIP;
             const float *bias = static_cast<const float *>(nemo::host_view(
                 w.arena_host, w.arena_dev, w.arena_bytes, L.gate_bias_host_off,
                 size_t(nemo::kExperts) * sizeof(float), L.gate_bias.ptr));
