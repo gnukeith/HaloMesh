@@ -779,43 +779,6 @@ void test_stream_flush_and_options(hm_audio_worker_t *worker) {
     CHECK(std::strstr(err, "fallback") != nullptr);
 }
 
-void test_stream_refill(hm_audio_worker_t *worker) {
-    char err[256]{};
-    constexpr size_t rate = HM_AUDIO_SAMPLE_RATE;
-    std::vector<float> pcm(70 * rate);
-    for (size_t i = 0; i < pcm.size(); i += 2 * rate)
-        std::fill_n(pcm.data() + i, rate, 0.25f);
-
-    for (size_t packet : {pcm.size(), size_t(997)}) {
-        char language[] = "fr";
-        hm_audio_options_t tx{language, HM_AUDIO_CLEAN};
-        hm_audio_stream_options_t options{};
-        options.options = &tx;
-        hm_audio_stream_t *stream = nullptr;
-        ChunkLog log;
-        const auto &pieces = log.pieces;
-        CHECK(hm_audio_stream_begin_ex(worker, &options, record_chunk, &log, &stream, err,
-                                       sizeof(err)) == HM_AUDIO_OK);
-        language[0] = 'x';
-        for (size_t pos = 0; pos < pcm.size(); pos += packet) {
-            const size_t n = std::min(packet, pcm.size() - pos);
-            CHECK(hm_audio_stream_push(stream, pcm.data() + pos, n, err, sizeof(err)) == HM_AUDIO_OK);
-        }
-        CHECK(pieces.size() == 35 && pieces[0] == "F101:fr:1");
-        std::string expected = pieces[0];
-        for (size_t i = 1; i < pieces.size(); ++i) {
-            // Each following utterance starts with 650 ms left after the 350 ms endpoint.
-            CHECK(pieces[i] == "F166:fr:1");
-            expected += " " + pieces[i];
-        }
-        char out[512]{};
-        size_t used = 0;
-        CHECK(hm_audio_stream_finish(stream, out, sizeof(out), &used, err, sizeof(err)) == HM_AUDIO_OK);
-        CHECK(used == expected.size() && expected == out && pieces.size() == 35);
-        hm_audio_stream_free(stream);
-    }
-}
-
 void test_streaming() {
     FakeModel fm = make_fake_model();
     hm_audio_config_t acfg{};
@@ -827,7 +790,6 @@ void test_streaming() {
     CHECK(hm_audio_worker_open(&acfg, &worker, err, sizeof(err)) == HM_AUDIO_OK);
     CHECK(worker != nullptr);
     test_stream_vad(worker);
-    test_stream_refill(worker);
     test_stream_continuous_cap(worker);
     test_stream_legacy_parity(worker);
     test_stream_flush_and_options(worker);

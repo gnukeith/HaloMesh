@@ -3,6 +3,7 @@
 #include "selection.hpp"
 #include "variants.hpp"
 #include <algorithm>
+#include <hip/hip_cooperative_groups.h>
 namespace {
 using namespace hm;
 using Bytes = int __attribute__((ext_vector_type(4)));
@@ -263,21 +264,29 @@ __global__ void block_maxima(Selection s) {
 
 // Each wave owns consecutive groups of 32 positions. Short rows keep
 // keys in VGPRs across all four digits. Items=0 streams a longer range.
-template <unsigned Threads, unsigned Items, bool Blocks, bool Combined = false>
+template <unsigned Threads, unsigned Items, bool Blocks, bool Combined = false, bool Striped = false>
 __global__ __launch_bounds__(Threads) void select_local(Selection s, unsigned *err) {
     constexpr unsigned waves = Threads / 32;
     static_assert(Threads * Items <= 16384 && Threads >= 256);
     static_assert(Items || (Combined && waves * HM_TOP_BLOCKS < 65536));
+    static_assert(!Striped || (Combined && Threads == 256));
     unsigned t = threadIdx.x, wave = t / 32, lane = t % 32, r = blockIdx.y;
-    bool blocks = Blocks || (Combined && blockIdx.x >= 1);
+    bool blocks = Blocks || (Combined && blockIdx.x >= (Striped ? s.tiles : 1));
+    unsigned stripe = 0, stripes = 1, first = 0;
+    if constexpr (Striped) {
+        first = blocks ? s.tiles : 0;
+        stripe = blockIdx.x - first;
+        stripes = blocks ? gridDim.x - first : s.tiles;
+    }
     if constexpr (Combined) {
         if (blocks) {
             s.width = (s.p.n + 7) / 8;
             s.limit = HM_TOP_BLOCKS;
         }
     }
-    unsigned items = Items ? Items : (s.width + Threads - 1) / Threads;
-    unsigned start = wave * items * 32 + lane, len = s.p.lengths[r];
+    unsigned threads = Threads * stripes;
+    unsigned items = Items ? Items : (s.width + threads - 1) / threads;
+    unsigned start = (stripe * waves + wave) * items * 32 + lane, len = s.p.lengths[r];
     if (!t && len > s.p.n) reject(err, HM_INVALID_ARGUMENT);
     constexpr unsigned cached_items = Items ? Items : 1;
     unsigned keys[cached_items];
@@ -300,24 +309,44 @@ __global__ __launch_bounds__(Threads) void select_local(Selection s, unsigned *e
         for (unsigned j = 0; j < Items; ++j) keys[j] = read(start + j * 32);
     }
     auto key = [&](unsigned j) {
-        if constexpr (Items) return keys[j];
+        if constexpr (Items) {
+            unsigned k = keys[j];
+            // Keep predicate lifetimes local to a single histogram
+            // update or ballot on the longest fully unrolled strip.
+            if constexpr (Items == 64) asm volatile("" : "+v"(k) : : "memory");
+            return k;
+        }
         return read(start + j * 32);
     };
     __shared__ unsigned bins[waves][256], totals[waves], cutoff_key, remaining;
     unsigned prefix = 0, rank = s.width > s.limit ? s.limit : 0;
-    for (int shift = 24; shift >= 0 && rank; shift -= 8) {
+    for (int shift = 24; shift >= 0 && (Striped || rank); shift -= 8) {
         for (unsigned b = lane; b < 256; b += 32) bins[wave][b] = 0;
         sync_lds();
+        if (rank) {
 #pragma unroll cached_items
-        for (unsigned j = 0; j < items; ++j) {
-            unsigned k = key(j);
-            if (matches(k, prefix, shift)) atomicAdd(&bins[wave][(k >> shift) & 255], 1u);
+            for (unsigned j = 0; j < items; ++j) {
+                unsigned k = key(j);
+                if (matches(k, prefix, shift)) atomicAdd(&bins[wave][(k >> shift) & 255], 1u);
+            }
         }
         sync_lds();
         unsigned suffix = 0, own = 0;
         if (t < 256) {
 #pragma unroll
             for (unsigned w = 0; w < waves; ++w) own += bins[w][t];
+            if constexpr (Striped) {
+                // Alternate histogram slots so the next digit can start
+                // while another workgroup still reads the previous one.
+                unsigned slot = (shift / 8) % 2;
+                auto *hist = s.state() + (slot * gridDim.x + first) * 256;
+                hist[stripe * 256 + t] = own;
+                cooperative_groups::this_grid().sync();
+                // Completed rankings must still join every grid barrier.
+                if (!rank) continue;
+                own = 0;
+                for (unsigned i = 0; i < stripes; ++i) own += hist[i * 256 + t];
+            }
             suffix = scan_wave<true>(own, lane);
             if (!lane) totals[wave] = suffix;
         }
@@ -359,8 +388,22 @@ __global__ __launch_bounds__(Threads) void select_local(Selection s, unsigned *e
     sync_lds();
     unsigned prior = 0;
     for (unsigned w = 0; w < wave; ++w) prior += totals[w];
+    if constexpr (Striped) {
+        // The last digit reads slot zero. Reuse slot one for the number
+        // of winners and ties in each contiguous strip, in position order.
+        auto *counts = s.state() + gridDim.x * 256 + first;
+        if (t == Threads - 32) counts[stripe] = prior + count;
+        cooperative_groups::this_grid().sync();
+        unsigned above = 0, ties = 0;
+        for (unsigned i = 0; i < stripe; ++i) {
+            unsigned total = counts[i];
+            above += total & 65535;
+            ties += total >> 16;
+        }
+        prior += wave_winners(above, ties, rank);
+    }
     unsigned dst = kept_before(prior, rank), seen = prior >> 16, lower = (1u << lane) - 1;
-    if (wave == waves - 1) {
+    if (wave == waves - 1 && stripe + 1 == stripes) {
         for (unsigned i = kept_before(prior + count, rank) + lane; i < s.limit; i += 32) {
             if (blocks) {
                 if (s.p.block_ids) s.p.block_ids[size_t(r) * HM_TOP_BLOCKS + i] = UINT32_MAX;
@@ -577,19 +620,17 @@ hm_status_t launch_index(hm_context c, hm_index p, unsigned *maxima, unsigned ro
     return waves10 ? launch.template operator()<8, 10>() : launch.template operator()<8, 1>();
 }
 
-unsigned query_tile(unsigned m, bool compact) {
-    if (!compact) return m <= 4 ? 4 : m <= 8 ? 8 : 16;
+unsigned query_tile(unsigned m) {
     return m <= 4 ? 4 : m < 16 ? 8 : 16;
 }
 } // namespace
 
 hm_status_t hm_index_iu8(hm_context c, hm_index p) {
-    return launch_index(c, p, nullptr, p.m == 1 ? 1 : query_tile(p.m, p.candidate_ids != nullptr),
-                        true);
+    return launch_index(c, p, nullptr, p.m == 1 ? 1 : query_tile(p.m), true);
 }
 hm_status_t hm_index_iu8_with_maxima(hm_context c, hm_index p, unsigned *maxima) {
     if (!aligned(maxima, 4)) return HM_INVALID_ARGUMENT;
-    return launch_index(c, p, maxima, query_tile(p.m, p.candidate_ids != nullptr), true);
+    return launch_index(c, p, maxima, query_tile(p.m), true);
 }
 hm_status_t hm::bench::index_rows(hm_context c, hm_index p, unsigned rows, bool waves10) {
     if (rows != 1 && rows != 4 && rows != 8) return HM_INVALID_ARGUMENT;
@@ -617,20 +658,30 @@ static hm_status_t select_scores(hm_context c, hm_selection p, const unsigned *m
             overlaps(maxima, size, p.blocks, blocks) ||
             overlaps(maxima, size, p.block_ids, size_t(p.m) * HM_TOP_BLOCKS * sizeof(unsigned)))
             return HM_INVALID_ARGUMENT;
-        // With emitted peaks the two rankings are independent. Always dispatch
-        // non-cooperative kernels so concurrent HIP streams (DualPipe prefill)
-        // can never deadlock the gfx1151 cooperative queue against LDS-heavy
-        // kernels. Streaming select_local<512, 0> wins up to 40K or when rows
-        // already fill the WGPs; tiled select_pass wins for small-batch >= 64K.
-        if (combined && (p.n <= 40960u || 2u * p.m >= HM_TARGET_WGPS)) {
+        // With emitted peaks the two rankings are independent. Long
+        // rows share the resident grid when the batch is small.
+        if (combined) {
             Selection s{p, p.n, 0, 0, HM_TOP_TOKENS, maxima};
             dim3 rows(2, p.m);
             if (p.n <= 4096)
                 select_local<256, 16, false, true><<<rows, 256, 0, stream(c)>>>(s, c.device_error);
             else if (p.n <= 16384)
                 select_local<512, 32, false, true><<<rows, 512, 0, stream(c)>>>(s, c.device_error);
-            else
+            else {
+                auto grid = selection_grid(p.m, p.n, HM_TARGET_WGPS);
+                if (grid.tokens > 1) {
+                    s.tiles = grid.tokens;
+                    s.stride = row_words(p.n, false);
+                    void *args[] = {&s, &c.device_error};
+                    auto kernel = grid.items == 16 ? select_local<256, 16, false, true, true>
+                                : grid.items == 64 ? select_local<256, 64, false, true, true>
+                                                   : select_local<256, 0, false, true, true>;
+                    dim3 groups(grid.tokens + grid.blocks, p.m);
+                    return hipLaunchCooperativeKernel(kernel, groups, dim3(256), args, 0, stream(c))
+                                   == hipSuccess ? HM_OK : HM_HIP_ERROR;
+                }
                 select_local<512, 0, false, true><<<rows, 512, 0, stream(c)>>>(s, c.device_error);
+            }
             return launched();
         }
     }

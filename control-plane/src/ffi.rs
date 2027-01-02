@@ -92,9 +92,7 @@ pub const HM_ARMOR_MAX_CHOICE_CALLS: usize = 16;
 pub const HM_ARMOR_MAX_TOKENS: usize = 2048;
 pub const DEFAULT_MAX_BATCH_SEQS: usize = 64;
 pub const HM_MAX_BATCH_SEQS: usize = HM_STEP_MAX_SLOTS;
-const HM_ENGINE_E_HIP: c_int = 2;
 const HM_ENGINE_E_RDMA: c_int = 4;
-const HM_ENGINE_E_NONFINITE: c_int = 10;
 const HM_ARMOR_OK: c_int = 0;
 const HM_ARMOR_ERR_TIMEOUT: c_int = -3;
 const HM_ARMOR_ERR_OVER_TOKEN_BUDGET: c_int = -9;
@@ -111,10 +109,7 @@ const AUDIO_TEXT_CAP: usize = 64 * 1024;
 const ARMOR_REASON_CAP: usize = 192;
 
 fn status_is_fatal(status: c_int) -> bool {
-    status <= -4
-        || status == HM_ENGINE_E_HIP
-        || status == HM_ENGINE_E_RDMA
-        || status == HM_ENGINE_E_NONFINITE
+    status <= -4 || status == HM_ENGINE_E_RDMA
 }
 
 /// One slot of one lockstep step (48 bytes, pointer-free).
@@ -510,7 +505,6 @@ pub type HmSeedDraftsFn = unsafe extern "C" fn(
     source: u32,
 ) -> c_int;
 pub type HmSetTextModeFn = unsafe extern "C" fn(engine: *mut c_void, mode: u32) -> c_int;
-pub type HmEngineHealthFn = unsafe extern "C" fn(engine: *const c_void) -> c_int;
 pub type HmArmorOpenFn = unsafe extern "C" fn(
     cfg: *const HmArmorConfig,
     out: *mut *mut c_void,
@@ -605,9 +599,6 @@ pub struct TokenRing {
     pub done: AtomicBool,
     pub overflow: AtomicBool,
     pub result: Mutex<Option<Result<BatchResult, BackendError>>>,
-    created_at: std::time::Instant,
-    first_emit_ns: AtomicU64,
-    last_emit_ns: AtomicU64,
 }
 
 // SAFETY: slots/texts are disjoint by head/tail ownership and release/acquire
@@ -652,24 +643,11 @@ impl TokenRing {
             done: AtomicBool::new(false),
             overflow: AtomicBool::new(false),
             result: Mutex::new(None),
-            created_at: std::time::Instant::now(),
-            first_emit_ns: AtomicU64::new(0),
-            last_emit_ns: AtomicU64::new(0),
         })
     }
 
     pub fn has_text_storage(&self) -> bool {
         self.texts.is_some()
-    }
-
-    pub fn first_emit_at(&self) -> Option<std::time::Instant> {
-        let ns = self.first_emit_ns.load(Ordering::Acquire);
-        (ns > 0).then(|| self.created_at + std::time::Duration::from_nanos(ns))
-    }
-
-    pub fn last_emit_at(&self) -> Option<std::time::Instant> {
-        let ns = self.last_emit_ns.load(Ordering::Acquire);
-        (ns > 0).then(|| self.created_at + std::time::Duration::from_nanos(ns))
     }
 
     fn push_raw(&self, slot: TokenSlot, text: Option<&str>) -> bool {
@@ -700,11 +678,6 @@ impl TokenRing {
                 cell.bytes[..text_bytes.len()].copy_from_slice(text_bytes);
             }
         }
-        let stamp = (self.created_at.elapsed().as_nanos().min(u64::MAX as u128) as u64).max(1);
-        let _ = self
-            .first_emit_ns
-            .compare_exchange(0, stamp, Ordering::Release, Ordering::Relaxed);
-        self.last_emit_ns.store(stamp, Ordering::Release);
         self.head.store(head.wrapping_add(1), Ordering::Release);
         true
     }
@@ -1042,7 +1015,6 @@ pub struct StringSink {
     pub token_ids: Mutex<Vec<u32>>,
     pub tokens: AtomicU64,
     pub first_emit_at: Mutex<Option<std::time::Instant>>,
-    pub last_emit_at: Mutex<Option<std::time::Instant>>,
 }
 
 impl Default for StringSink {
@@ -1052,7 +1024,6 @@ impl Default for StringSink {
             token_ids: Mutex::new(Vec::new()),
             tokens: AtomicU64::new(0),
             first_emit_at: Mutex::new(None),
-            last_emit_at: Mutex::new(None),
         }
     }
 }
@@ -1069,17 +1040,13 @@ impl TokenSink for StringSink {
         } else {
             return false;
         }
-        let now = std::time::Instant::now();
-        if let Ok(mut first) = self.first_emit_at.lock()
-            && first.is_none()
-        {
-            *first = Some(now);
-        }
-        if let Ok(mut last) = self.last_emit_at.lock() {
-            *last = Some(now);
-        }
         if !text.is_empty() {
             self.tokens.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut first) = self.first_emit_at.lock()
+                && first.is_none()
+            {
+                *first = Some(std::time::Instant::now());
+            }
         }
         true
     }
@@ -1245,27 +1212,12 @@ impl JobQueue {
         Ok(())
     }
 
-    fn pop_matching<F>(&self, mut allow: F) -> Option<Job>
-    where
-        F: FnMut(&Job) -> bool,
-    {
-        let mut state = self.lock();
-        let idx = state
-            .pending
-            .iter()
-            .position(|job| job.request.cancel.load(Ordering::Acquire) || allow(job))?;
-        state.pending.remove(idx)
+    fn pop(&self) -> Option<Job> {
+        self.lock().pending.pop_front()
     }
 
-    fn has_matching<F>(&self, mut allow: F) -> bool
-    where
-        F: FnMut(&Job) -> bool,
-    {
-        let state = self.lock();
-        state
-            .pending
-            .iter()
-            .any(|job| job.request.cancel.load(Ordering::Acquire) || allow(job))
+    fn is_empty(&self) -> bool {
+        self.lock().pending.is_empty()
     }
 
     fn pop_control(&self) -> Option<QueueControl> {
@@ -1292,11 +1244,6 @@ impl JobQueue {
     /// Close the queue (Drop) and wake the worker.
     fn shutdown(&self) {
         self.lock().closed = true;
-        self.cv.notify_all();
-    }
-
-    fn wake(&self) {
-        let _guard = self.lock();
         self.cv.notify_all();
     }
 
@@ -1523,7 +1470,6 @@ pub struct FfiBackend {
     attach_prefix_ex: Option<AttachPrefixExFn>,
     set_seq_images_scoped: Option<HmSetSeqImagesScopedFn>,
     purge_scope: Option<HmPurgeScopeFn>,
-    engine_health: Option<HmEngineHealthFn>,
     destroy: Option<HmEngineDestroyFn>,
     eos_token_id: u32,
     spec_enabled: bool,
@@ -1586,7 +1532,6 @@ impl FfiBackend {
             attach_prefix_ex: None,
             set_seq_images_scoped: None,
             purge_scope: None,
-            engine_health: None,
             destroy: None,
             eos_token_id: 0,
             spec_enabled: false,
@@ -1635,12 +1580,6 @@ impl FfiBackend {
     /// Register the optional rank-zero tenant scope purge symbol (called on key revocation).
     pub fn with_purge_scope(mut self, purge_scope: HmPurgeScopeFn) -> Self {
         self.purge_scope = Some(purge_scope);
-        self
-    }
-
-    /// Register the optional lock-free fabric/GPU health probe symbol.
-    pub fn with_engine_health(mut self, engine_health: HmEngineHealthFn) -> Self {
-        self.engine_health = Some(engine_health);
         self
     }
 
@@ -1734,7 +1673,6 @@ impl FfiBackend {
             attach_prefix_ex: self.attach_prefix_ex,
             set_seq_images_scoped: self.set_seq_images_scoped,
             purge_scope: self.purge_scope,
-            engine_health: self.engine_health,
             eos_token_id: self.eos_token_id,
             spec_enabled: self.spec_enabled,
             prefix_cache_enabled: self.prefix_cache_enabled,
@@ -1839,7 +1777,6 @@ struct WorkerConfig {
     attach_prefix_ex: Option<AttachPrefixExFn>,
     set_seq_images_scoped: Option<HmSetSeqImagesScopedFn>,
     purge_scope: Option<HmPurgeScopeFn>,
-    engine_health: Option<HmEngineHealthFn>,
     eos_token_id: u32,
     spec_enabled: bool,
     prefix_cache_enabled: bool,
@@ -1873,9 +1810,6 @@ struct ActiveSeq {
     /// True once this sequence has prefilled inside a mixed batch; it must
     /// keep using the latency-budgeted path afterward.
     prefill_mixed: bool,
-    /// True once an earlier solo chunk opted into YOCO late-layer skip and
-    /// left remaining prompt tokens (`pruned_target != 0` in the runtime).
-    prefill_yoco: bool,
     resumed: bool,
     last_token_id: u32,
     last_pos: u32,
@@ -1970,16 +1904,6 @@ enum StepTiming {
     MixedPrefill { tokens: usize },
 }
 
-fn shared_aligned_prefix_tokens(a: &[u32], b: &[u32]) -> usize {
-    let gran = HM_LIVE_PREFIX_GRANULARITY as usize;
-    let limit = a.len().min(b.len()).saturating_sub(1) / gran * gran;
-    let mut matched = 0usize;
-    while matched + gran <= limit && a[matched..matched + gran] == b[matched..matched + gran] {
-        matched += gran;
-    }
-    matched
-}
-
 struct EmaState {
     prefill_us_per_tok: u64,
     decode_step_us: u64,
@@ -2027,7 +1951,6 @@ struct EngineWorker {
     attach_prefix_ex: Option<AttachPrefixExFn>,
     set_seq_images_scoped: Option<HmSetSeqImagesScopedFn>,
     purge_scope: Option<HmPurgeScopeFn>,
-    engine_health: Option<HmEngineHealthFn>,
     eos_token_id: u32,
     spec_enabled: bool,
     prefix_cache_enabled: bool,
@@ -2063,7 +1986,6 @@ impl EngineWorker {
             attach_prefix_ex: config.attach_prefix_ex,
             set_seq_images_scoped: config.set_seq_images_scoped,
             purge_scope: config.purge_scope,
-            engine_health: config.engine_health,
             eos_token_id: config.eos_token_id,
             spec_enabled: config.spec_enabled,
             prefix_cache_enabled: config.prefix_cache_enabled,
@@ -2104,7 +2026,6 @@ impl EngineWorker {
     #[allow(clippy::too_many_arguments)]
     fn call_engine_step(
         engine: &EngineHandle,
-        engine_health: Option<HmEngineHealthFn>,
         batch: &HmStepBatch,
         fabric_gate: &FabricGate,
         broken: &AtomicBool,
@@ -2122,11 +2043,7 @@ impl EngineWorker {
         let status =
             unsafe { (engine.step_batch)(engine.ctx, batch as *const HmStepBatch, cb, cb_ctx) };
         if status != 0 {
-            let health_fatal = engine_health.is_some_and(|health| {
-                // SAFETY: `engine.ctx` is live and `hm_engine_health` is lock-free.
-                unsafe { health(engine.ctx.cast_const()) != 0 }
-            });
-            if status_is_fatal(status) || health_fatal {
+            if status_is_fatal(status) {
                 broken.store(true, Ordering::Release);
             }
             return Err(status);
@@ -2434,7 +2351,6 @@ impl EngineWorker {
             self.batch.batch.n_slots = chunk.len() as u32;
             let status = Self::call_engine_step(
                 &self.engine,
-                self.engine_health,
                 &self.batch.batch,
                 &self.fabric_gate,
                 &self.broken,
@@ -2531,26 +2447,20 @@ impl EngineWorker {
             return;
         };
         let mut max_k = guard.config().max_spec.clamp(1, MAX_SUFFIX_K as usize);
+        if active_decodes >= 2 {
+            max_k = max_k.min(32);
+        }
         let mut drafts: Vec<u32>;
         let source;
         if let Some(template) = &seq.template
             && let Some(draft) = template.match_tail(&seq.tail)
             && !draft.is_empty()
         {
-            if active_decodes >= 2 {
-                max_k = max_k.min(32);
-            }
             drafts = draft.to_vec();
             source = HM_DRAFT_SOURCE_TEMPLATE;
         } else if let Some(plan) = guard.query(seq.scope, &seq.tail) {
             if plan.draft_tokens.is_empty() {
                 return;
-            }
-            if active_decodes >= 2 {
-                if plan.match_len < 6 {
-                    return;
-                }
-                max_k = max_k.min(if plan.match_len < 10 { 8 } else { 32 });
             }
             drafts = plan.draft_tokens;
             source = HM_DRAFT_SOURCE_SUFFIX;
@@ -2573,36 +2483,6 @@ impl EngineWorker {
         }
     }
 
-    fn should_defer_for_live_prefix(&self, active: &[ActiveSeq], job: &Job) -> bool {
-        if !self.prefix_cache_enabled
-            || (self.ext.attach_prefix.is_none() && self.attach_prefix_ex.is_none())
-        {
-            return false;
-        }
-        let req = &job.request;
-        if req.scope_hash == 0
-            || !req.images.is_empty()
-            || req.input_tokens.len() < HM_LIVE_PREFIX_MIN_TOKENS
-        {
-            return false;
-        }
-        active.iter().any(|seq| {
-            !seq.prefill_done
-                && seq.terminal.is_none()
-                && seq.job.request.scope_hash == req.scope_hash
-                && seq.job.request.images.is_empty()
-                && seq.input_len >= HM_LIVE_PREFIX_MIN_TOKENS
-                && shared_aligned_prefix_tokens(&seq.job.request.input_tokens, &req.input_tokens)
-                    > seq.prefix_tokens
-        })
-    }
-
-    fn has_active_yoco_prefill(active: &[ActiveSeq]) -> bool {
-        active
-            .iter()
-            .any(|seq| seq.prefill_yoco && !seq.prefill_done && seq.terminal.is_none())
-    }
-
     fn admit_pending(
         &mut self,
         active: &mut Vec<ActiveSeq>,
@@ -2616,11 +2496,7 @@ impl EngineWorker {
             if !pending_cancels.is_empty() {
                 break;
             }
-            let yoco_busy = Self::has_active_yoco_prefill(active);
-            let Some(mut job) = self
-                .queue
-                .pop_matching(|job| !yoco_busy && !self.should_defer_for_live_prefix(active, job))
-            else {
+            let Some(mut job) = self.queue.pop() else {
                 break;
             };
             let request = job.request.clone();
@@ -2803,12 +2679,7 @@ impl EngineWorker {
                 && let Ok(mut guard) = speculator.lock()
             {
                 let cap = guard.config().capacity_tokens.max(1);
-                let tail_start = input_len.saturating_sub(cap);
-                let start = if guard.posting_key_count(&scope) == 0 {
-                    tail_start
-                } else {
-                    prefix_tokens.max(tail_start)
-                };
+                let start = prefix_tokens.max(input_len.saturating_sub(cap));
                 if start < input_len {
                     guard.commit_tokens(scope, &request.input_tokens[start..]);
                 }
@@ -2850,7 +2721,6 @@ impl EngineWorker {
                 prefill_offset: 0,
                 prefill_done: false,
                 prefill_mixed: false,
-                prefill_yoco: false,
                 resumed,
                 last_token_id,
                 last_pos,
@@ -2903,7 +2773,6 @@ impl EngineWorker {
             self.batch.batch.n_slots = chunk.len() as u32;
             let _ = Self::call_engine_step(
                 &self.engine,
-                self.engine_health,
                 &self.batch.batch,
                 &self.fabric_gate,
                 &self.broken,
@@ -3011,7 +2880,6 @@ impl EngineWorker {
         let ctx_ptr = std::ptr::addr_of_mut!(self.sink_ctx).cast::<c_void>();
         let status = Self::call_engine_step(
             &self.engine,
-            self.engine_health,
             &self.batch.batch,
             &self.fabric_gate,
             &self.broken,
@@ -3040,29 +2908,14 @@ impl EngineWorker {
         self.decode_indices.clear();
     }
 
-    /// Pick the next prefill sequence. Any in-progress YOCO sequence must
-    /// finish solo first; otherwise finish started prefills during pure
-    /// prefill (avoiding round-robin TTFT inflation) and rotate during mixed.
-    fn choose_prefill(active: &[ActiveSeq], cursor: u32, has_decode: bool) -> Option<usize> {
+    /// Pick the next prefill sequence in rotating `seq_id` order.
+    fn choose_prefill(active: &[ActiveSeq], cursor: u32) -> Option<usize> {
         active
             .iter()
             .enumerate()
             .filter(|(_, seq)| !seq.prefill_done && seq.terminal.is_none())
-            .min_by_key(|&(index, seq)| {
-                let remaining = seq.total.saturating_sub(seq.prefill_offset);
-                let pure_priority = if has_decode {
-                    (false, 0usize)
-                } else {
-                    (seq.prefill_offset == 0, remaining)
-                };
-                (
-                    !seq.prefill_yoco,
-                    pure_priority,
-                    seq.seq_id < cursor,
-                    seq.seq_id,
-                    index,
-                )
-            })
+            .map(|(index, seq)| (index, seq.seq_id))
+            .min_by_key(|&(index, seq_id)| (seq_id < cursor, seq_id, index))
             .map(|(index, _)| index)
     }
 
@@ -3077,7 +2930,7 @@ impl EngineWorker {
         pending_cancels: &mut Vec<PendingCancel>,
         cursor: &mut u32,
     ) {
-        let Some(chosen) = Self::choose_prefill(active, *cursor, true) else {
+        let Some(chosen) = Self::choose_prefill(active, *cursor) else {
             return;
         };
         let Some(stage) = self.ext.stage_prefill_tokens else {
@@ -3206,7 +3059,6 @@ impl EngineWorker {
         let ctx_ptr = std::ptr::addr_of_mut!(self.sink_ctx).cast::<c_void>();
         let status = Self::call_engine_step(
             &self.engine,
-            self.engine_health,
             &self.batch.batch,
             &self.fabric_gate,
             &self.broken,
@@ -3227,7 +3079,6 @@ impl EngineWorker {
         active[chosen].prefill_offset = offset + chunk;
         if last {
             active[chosen].prefill_done = true;
-            active[chosen].prefill_yoco = false;
         }
         Self::apply_track(&mut active[chosen], &self.sink_ctx.seqs[0], false);
         self.commit_slot_emitted(&mut active[chosen], 0);
@@ -3249,10 +3100,7 @@ impl EngineWorker {
         pending_cancels: &mut Vec<PendingCancel>,
         cursor: &mut u32,
     ) {
-        let has_decode = active
-            .iter()
-            .any(|seq| seq.prefill_done && seq.terminal.is_none());
-        let Some(chosen) = Self::choose_prefill(active, *cursor, has_decode) else {
+        let Some(chosen) = Self::choose_prefill(active, *cursor) else {
             return;
         };
         let seq_id = active[chosen].seq_id;
@@ -3263,28 +3111,26 @@ impl EngineWorker {
         let request_cap = active[chosen].job.request.prefill_chunk as usize;
         let use_ring = self.ext.stage_prefill_tokens.is_some();
         let remaining = total.saturating_sub(offset);
+        let has_decode = active
+            .iter()
+            .any(|seq| seq.prefill_done && seq.terminal.is_none());
         // When no decodes are active and this sequence has not entered
         // mixed-chunked prefill, feed full ring chunks instead of throttling
         // to the decode-mixed latency budget. Enable YOCO late-layer skip for
-        // solo prompts (including when only deferred same-scope waiters are
-        // queued behind this prefill) or when the prompt finishes in one step.
+        // true solo prompts or when the remaining prompt finishes in one step.
         let full_chunk = !has_decode && !active[chosen].prefill_mixed && use_ring;
-        if has_decode {
+        let can_yoco = full_chunk
+            && active[chosen].job.request.images.is_empty()
+            && pending_cancels.is_empty()
+            && active[chosen].terminal.is_none()
+            && (!active[chosen].resumed || remaining > HM_LIVE_PREFIX_GRANULARITY as usize)
+            && ((active.len() == 1 && self.queue.is_empty())
+                || remaining <= self.solo_prefill_chunk);
+        if !can_yoco {
             active[chosen].prefill_mixed = true;
         }
-        let has_other_ready = self
-            .queue
-            .has_matching(|job| !self.should_defer_for_live_prefix(active, job));
-        let can_yoco = active[chosen].prefill_yoco
-            || (full_chunk
-                && active[chosen].job.request.images.is_empty()
-                && pending_cancels.is_empty()
-                && active[chosen].terminal.is_none()
-                && (!active[chosen].resumed || remaining > HM_LIVE_PREFIX_GRANULARITY as usize)
-                && ((active.len() == 1 && !has_other_ready)
-                    || remaining <= self.solo_prefill_chunk));
         let chunk_cap = if use_ring {
-            if full_chunk || active[chosen].prefill_yoco {
+            if full_chunk {
                 if self.solo_prefill_chunk > HM_PREFILL_RING_CHUNK_SOLO
                     && remaining > HM_PREFILL_RING_CHUNK_SOLO
                     && remaining < HM_PREFILL_RING_CHUNK_SOLO + HM_PREFILL_RING_CHUNK_SOLO / 2
@@ -3367,15 +3213,12 @@ impl EngineWorker {
             self.batch.batch.n_inline_tokens = chunk as u32;
             self.batch.batch.inline_tokens[..chunk].copy_from_slice(&tail[offset..offset + chunk]);
         }
-        if !can_yoco {
-            self.pack_staged_cancels(pending_cancels);
-        }
+        self.pack_staged_cancels(pending_cancels);
         self.sink_ctx
             .prepare(step_id, std::iter::once(&active[chosen]));
         let ctx_ptr = std::ptr::addr_of_mut!(self.sink_ctx).cast::<c_void>();
         let status = Self::call_engine_step(
             &self.engine,
-            self.engine_health,
             &self.batch.batch,
             &self.fabric_gate,
             &self.broken,
@@ -3395,9 +3238,6 @@ impl EngineWorker {
         active[chosen].prefill_offset = offset + chunk;
         if last {
             active[chosen].prefill_done = true;
-            active[chosen].prefill_yoco = false;
-        } else if can_yoco {
-            active[chosen].prefill_yoco = true;
         }
         Self::apply_track(&mut active[chosen], &self.sink_ctx.seqs[0], false);
         self.commit_slot_emitted(&mut active[chosen], 0);
@@ -3524,19 +3364,7 @@ impl EngineWorker {
 
 impl Backend for FfiBackend {
     fn is_available(&self) -> bool {
-        if self.broken.load(Ordering::Acquire) {
-            return false;
-        }
-        if let Some(health) = self.engine_health {
-            // SAFETY: `self.ctx` is live for the lifetime of `FfiBackend` and
-            // `hm_engine_health` only performs lock-free atomic reads.
-            if unsafe { health(self.ctx.cast_const()) } != 0 {
-                self.broken.store(true, Ordering::Release);
-                self.queue.wake();
-                return false;
-            }
-        }
-        true
+        !self.broken.load(Ordering::Acquire)
     }
 
     fn supports_prefix_cache(&self) -> bool {
@@ -3855,7 +3683,6 @@ impl LiveRuntimeBackend {
         let set_seq_images_scoped: Option<HmSetSeqImagesScopedFn> =
             lib.optional_symbol(c"hm_engine_set_seq_images_scoped")?;
         let purge_scope: Option<HmPurgeScopeFn> = lib.optional_symbol(c"hm_engine_purge_scope")?;
-        let engine_health: Option<HmEngineHealthFn> = lib.optional_symbol(c"hm_engine_health")?;
         let prefix_cache_enabled = ext.attach_prefix.is_some() || attach_prefix_ex.is_some();
         let token_id_mode = ext.set_text_mode.is_some();
         if config.fabric.links.len() > 2 {
@@ -4021,9 +3848,6 @@ impl LiveRuntimeBackend {
         }
         if let Some(purge_scope) = purge_scope {
             inner = inner.with_purge_scope(purge_scope);
-        }
-        if let Some(engine_health) = engine_health {
-            inner = inner.with_engine_health(engine_health);
         }
         Ok(Self { inner, _lib: lib })
     }
@@ -5117,142 +4941,5 @@ mod tests {
         assert_eq!(state.scoped_calls[0].1, 0xAAAA_1111_2222_3333);
         assert_eq!(state.scoped_calls[1].1, 0xBBBB_4444_5555_6666);
         assert_eq!(state.purged_scopes, vec![0xAAAA_1111_2222_3333]);
-    }
-
-    #[test]
-    fn hip_error_status_immediately_marks_backend_broken() {
-        unsafe extern "C" fn mock_hip_fail(
-            _ctx: *mut c_void,
-            _batch: *const HmStepBatch,
-            _cb: HmTokenCb,
-            _cb_ctx: *mut c_void,
-        ) -> c_int {
-            2 // HM_ENGINE_E_HIP
-        }
-
-        struct NoopSink;
-        impl TokenSink for NoopSink {
-            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
-                true
-            }
-        }
-
-        let backend = unsafe { FfiBackend::new(std::ptr::null_mut(), mock_hip_fail) };
-        assert!(backend.is_available());
-        let ticket = DispatchTicket { _private: () };
-        let req = BatchRequest {
-            user_id: 1,
-            scope_hash: 1,
-            model: "test".to_owned(),
-            model_id: 1,
-            tokenizer_hash: [0u8; 32],
-            input_tokens: vec![1, 2, 3],
-            max_tokens: 4,
-            sampling: SamplingParams::default(),
-            armor_enabled: false,
-            prefix: None,
-            seed: None,
-            cancel: Arc::new(AtomicBool::new(false)),
-            prefill_chunk: 64,
-            images: Vec::new(),
-            session: None,
-            template: None,
-            prefix_boundaries: Vec::new(),
-            system_tools_page: None,
-        };
-        let err = backend
-            .submit_batch(&ticket, &req, &NoopSink)
-            .expect_err("HM_ENGINE_E_HIP must reject the request");
-        assert!(matches!(err, BackendError::Rejected(_)));
-        assert!(
-            !backend.is_available(),
-            "HM_ENGINE_E_HIP must immediately mark the backend unavailable (fatal)"
-        );
-    }
-
-    #[test]
-    fn engine_health_failure_marks_idle_backend_broken() {
-        unsafe extern "C" fn mock_ok(
-            _ctx: *mut c_void,
-            _batch: *const HmStepBatch,
-            _cb: HmTokenCb,
-            _cb_ctx: *mut c_void,
-        ) -> c_int {
-            0
-        }
-        unsafe extern "C" fn mock_health(ctx: *const c_void) -> c_int {
-            let healthy = unsafe { &*(ctx as *const AtomicBool) };
-            if healthy.load(Ordering::Acquire) {
-                0
-            } else {
-                HM_ENGINE_E_RDMA
-            }
-        }
-
-        let healthy = Box::new(AtomicBool::new(true));
-        let ctx_ptr = (&*healthy as *const AtomicBool).cast_mut().cast::<c_void>();
-        let backend = unsafe { FfiBackend::new(ctx_ptr, mock_ok) }.with_engine_health(mock_health);
-        assert!(backend.is_available());
-        healthy.store(false, Ordering::Release);
-        assert!(
-            !backend.is_available(),
-            "idle fabric fault from hm_engine_health must flip is_available() false"
-        );
-    }
-
-    #[test]
-    fn status_is_fatal_covers_hip_rdma_nonfinite() {
-        assert!(status_is_fatal(HM_ENGINE_E_HIP));
-        assert!(status_is_fatal(HM_ENGINE_E_RDMA));
-        assert!(status_is_fatal(HM_ENGINE_E_NONFINITE));
-        assert!(status_is_fatal(-4));
-        assert!(!status_is_fatal(0));
-        assert!(!status_is_fatal(1)); // HM_ENGINE_E_INVALID
-        assert!(!status_is_fatal(7)); // HM_ENGINE_E_CAPACITY
-    }
-
-    #[test]
-    fn token_id_sinks_record_producer_first_and_last_timestamps() {
-        let sink = StringSink::default();
-        assert!(sink.first_emit_at.lock().unwrap().is_none());
-        assert!(sink.last_emit_at.lock().unwrap().is_none());
-        assert!(sink.emit(42, "", 0, 0));
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        assert!(sink.emit(43, "", 1, 0));
-        let first = sink.first_emit_at.lock().unwrap().expect("first emit");
-        let last = sink.last_emit_at.lock().unwrap().expect("last emit");
-        assert!(last >= first + std::time::Duration::from_millis(4));
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        assert_eq!(
-            sink.last_emit_at.lock().unwrap().unwrap(),
-            last,
-            "post-generation work must not advance last_emit_at"
-        );
-
-        let ring = TokenRing::new();
-        assert!(ring.first_emit_at().is_none());
-        assert!(ring.last_emit_at().is_none());
-        assert!(ring.push_slot(TokenSlot {
-            seq_id: 1,
-            token_id: 100,
-            index: 0,
-            flags: 0,
-        }));
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        assert!(ring.push_slot(TokenSlot {
-            seq_id: 1,
-            token_id: 101,
-            index: 1,
-            flags: 0,
-        }));
-        let r_first = ring.first_emit_at().expect("ring first");
-        let r_last = ring.last_emit_at().expect("ring last");
-        assert!(r_last >= r_first + std::time::Duration::from_millis(4));
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        assert_eq!(
-            ring.last_emit_at().unwrap(),
-            r_last,
-            "consumer drain lag or Armor latency must not shift ring last_emit_at"
-        );
     }
 }

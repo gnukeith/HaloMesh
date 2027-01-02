@@ -135,7 +135,7 @@ template<class F> void visit(int fd, F fn) {
 
 SnapshotFiles::SnapshotFiles(const char *path, const Engine &e, dev_t device) {
     base.rank = e.cfg.rank;
-    base.flags = (e.w.dfly ? 1u : e.w.dspine2 ? 8u : 4u) | (e.yoco_skip ? 2u : 0u);
+    base.flags = (e.w.dfly ? 1u : 4u) | (e.yoco_skip ? 2u : 0u);
     base.model_manifest_sha256 = e.manifest;
     struct Layout {
         PrefixDigest index, draft, token_map;
@@ -144,7 +144,7 @@ SnapshotFiles::SnapshotFiles(const char *path, const Engine &e, dev_t device) {
              base.flags,e.dfly_kv_page_cap,e.shortlist,unsigned(e.pair_qkv),1};
     if (e.engram_token_map) layout.token_map = digest(e.engram_token_map,kVocab*sizeof(uint32_t));
     base.index_config_sha256 = digest(&layout,sizeof(layout));
-    base.prefix_state_bytes = prefix_bytes(e.w.has_ext_draft());
+    base.prefix_state_bytes = prefix_bytes(bool(e.w.dfly));
     base.pages_offset = base.state_offset+base.prefix_state_bytes;
     root = open_root(path,device);
 }
@@ -218,7 +218,7 @@ bool SnapshotFiles::load(PrefixKey key, unsigned tokens, uint64_t budget, Snapsh
     expected.payload_sha256 = h.payload_sha256;
     if (std::memcmp(&h,&expected,sizeof(h)) || h.file_bytes > budget ||
         uint64_t(st.st_size) != h.file_bytes) return false;
-    for (unsigned i = (base.flags & (1u | 8u)) ? h.pages_count : 0; i < kPageTableStride; ++i)
+    for (unsigned i = (base.flags&1) ? h.pages_count : 0; i < kPageTableStride; ++i)
         if (meta.exact(i)) return false;
     bytes = h.file_bytes;
     return body(file.fd,false,h,meta,stage,push);

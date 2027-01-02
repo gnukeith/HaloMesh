@@ -25,24 +25,6 @@ fn format_milli(value_x1000: u64) -> String {
     format!("{}.{:03}", value_x1000 / 1000, value_x1000 % 1000)
 }
 
-/// Compute post-TTFT decode throughput in milli-tokens/sec from exact nanosecond
-/// producer timestamps. Returns `None` for single-token or zero-duration completions.
-pub fn compute_decode_tps_x1000(
-    output_tokens: u64,
-    first_emit: std::time::Instant,
-    last_emit: std::time::Instant,
-) -> Option<u64> {
-    if output_tokens <= 1 {
-        return None;
-    }
-    let decode_ns = last_emit.saturating_duration_since(first_emit).as_nanos();
-    if decode_ns == 0 {
-        return None;
-    }
-    let num = u128::from(output_tokens - 1).saturating_mul(1_000_000_000_000u128);
-    Some((num / decode_ns).min(u128::from(u64::MAX)) as u64)
-}
-
 fn escape_prometheus_label(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
@@ -84,7 +66,6 @@ pub struct MetricsSnapshot {
     pub requests: u64,
     pub ttft_ms: RangeMetric,
     pub tok_per_sec_x1000: RangeMetric,
-    pub decode_tok_per_sec_x1000: RangeMetric,
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_hit_tokens: u64,
@@ -104,56 +85,22 @@ pub struct Record<'a> {
     pub output_tokens: u64,
     pub ttft_ms: u64,
     pub tok_per_sec_x1000: u64,
-    pub decode_tok_per_sec_x1000: Option<u64>,
     pub cache_hit_tokens: u64,
     pub armor_opt_out: bool,
 }
 
-#[derive(Default)]
-struct RangeAccum {
-    min: u64,
-    max: u64,
-    sum: u128,
-    samples: u64,
-}
-
-impl RangeAccum {
-    fn record(&mut self, value: u64) {
-        if self.samples == 0 {
-            self.min = value;
-            self.max = value;
-        } else {
-            self.min = self.min.min(value);
-            self.max = self.max.max(value);
-        }
-        self.sum += u128::from(value);
-        self.samples += 1;
-    }
-
-    fn snapshot(&self) -> RangeMetric {
-        if self.samples == 0 {
-            return RangeMetric::default();
-        }
-        RangeMetric {
-            min: self.min,
-            avg: (self.sum / u128::from(self.samples)) as u64,
-            max: self.max,
-            samples: self.samples,
-        }
-    }
-}
-
-#[derive(Default)]
-struct ScalarRanges {
-    ttft: RangeAccum,
-    tps: RangeAccum,
-    decode_tps: RangeAccum,
-}
-
-/// Request counters and coherent per-request range metrics.
+/// Atomic scalar counters. Min starts at `u64::MAX`; snapshot maps an empty
+/// sample set to zero instead of exposing the sentinel.
 pub struct Metrics {
     requests: AtomicU64,
-    ranges: Mutex<ScalarRanges>,
+    ttft_min: AtomicU64,
+    ttft_max: AtomicU64,
+    ttft_sum: AtomicU64,
+    ttft_count: AtomicU64,
+    tps_min: AtomicU64,
+    tps_max: AtomicU64,
+    tps_sum: AtomicU64,
+    tps_count: AtomicU64,
     input_tokens: AtomicU64,
     output_tokens: AtomicU64,
     cache_hit_tokens: AtomicU64,
@@ -177,7 +124,14 @@ impl Metrics {
     pub fn new() -> Self {
         Self {
             requests: AtomicU64::new(0),
-            ranges: Mutex::new(ScalarRanges::default()),
+            ttft_min: AtomicU64::new(u64::MAX),
+            ttft_max: AtomicU64::new(0),
+            ttft_sum: AtomicU64::new(0),
+            ttft_count: AtomicU64::new(0),
+            tps_min: AtomicU64::new(u64::MAX),
+            tps_max: AtomicU64::new(0),
+            tps_sum: AtomicU64::new(0),
+            tps_count: AtomicU64::new(0),
             input_tokens: AtomicU64::new(0),
             output_tokens: AtomicU64::new(0),
             cache_hit_tokens: AtomicU64::new(0),
@@ -192,6 +146,26 @@ impl Metrics {
         }
     }
 
+    fn update_min(slot: &AtomicU64, value: u64) {
+        let mut current = slot.load(Ordering::Relaxed);
+        while value < current {
+            match slot.compare_exchange_weak(current, value, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn update_max(slot: &AtomicU64, value: u64) {
+        let mut current = slot.load(Ordering::Relaxed);
+        while value > current {
+            match slot.compare_exchange_weak(current, value, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     pub fn record(&self, event: Record<'_>) {
         let Record {
             user_id,
@@ -200,18 +174,18 @@ impl Metrics {
             output_tokens,
             ttft_ms,
             tok_per_sec_x1000,
-            decode_tok_per_sec_x1000,
             cache_hit_tokens,
             armor_opt_out,
         } = event;
         self.requests.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut ranges) = self.ranges.lock() {
-            ranges.ttft.record(ttft_ms);
-            ranges.tps.record(tok_per_sec_x1000);
-            if let Some(decode_tps) = decode_tok_per_sec_x1000 {
-                ranges.decode_tps.record(decode_tps);
-            }
-        }
+        Self::update_min(&self.ttft_min, ttft_ms);
+        Self::update_max(&self.ttft_max, ttft_ms);
+        self.ttft_sum.fetch_add(ttft_ms, Ordering::Relaxed);
+        self.ttft_count.fetch_add(1, Ordering::Relaxed);
+        Self::update_min(&self.tps_min, tok_per_sec_x1000);
+        Self::update_max(&self.tps_max, tok_per_sec_x1000);
+        self.tps_sum.fetch_add(tok_per_sec_x1000, Ordering::Relaxed);
+        self.tps_count.fetch_add(1, Ordering::Relaxed);
         self.input_tokens.fetch_add(input_tokens, Ordering::Relaxed);
         self.output_tokens
             .fetch_add(output_tokens, Ordering::Relaxed);
@@ -262,12 +236,20 @@ impl Metrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    fn range(min: &AtomicU64, max: &AtomicU64, sum: &AtomicU64, count: &AtomicU64) -> RangeMetric {
+        let samples = count.load(Ordering::Relaxed);
+        if samples == 0 {
+            return RangeMetric::default();
+        }
+        RangeMetric {
+            min: min.load(Ordering::Relaxed),
+            avg: sum.load(Ordering::Relaxed) / samples,
+            max: max.load(Ordering::Relaxed),
+            samples,
+        }
+    }
+
     pub fn snapshot(&self) -> MetricsSnapshot {
-        let (ttft_ms, tok_per_sec_x1000, decode_tok_per_sec_x1000) = self
-            .ranges
-            .lock()
-            .map(|r| (r.ttft.snapshot(), r.tps.snapshot(), r.decode_tps.snapshot()))
-            .unwrap_or_default();
         let per_user = self
             .per_user
             .lock()
@@ -281,9 +263,18 @@ impl Metrics {
         let prefix_hit_count = self.prefix_hit_ratio_milli_count.load(Ordering::Relaxed);
         MetricsSnapshot {
             requests: self.requests.load(Ordering::Relaxed),
-            ttft_ms,
-            tok_per_sec_x1000,
-            decode_tok_per_sec_x1000,
+            ttft_ms: Self::range(
+                &self.ttft_min,
+                &self.ttft_max,
+                &self.ttft_sum,
+                &self.ttft_count,
+            ),
+            tok_per_sec_x1000: Self::range(
+                &self.tps_min,
+                &self.tps_max,
+                &self.tps_sum,
+                &self.tps_count,
+            ),
             input_tokens: self.input_tokens.load(Ordering::Relaxed),
             output_tokens: self.output_tokens.load(Ordering::Relaxed),
             cache_hit_tokens: self.cache_hit_tokens.load(Ordering::Relaxed),
@@ -324,21 +315,6 @@ impl Metrics {
             out,
             "halomesh_tokens_per_second_max {}",
             format_milli(snap.tok_per_sec_x1000.max)
-        );
-        let _ = writeln!(
-            out,
-            "halomesh_decode_tokens_per_second_min {}",
-            format_milli(snap.decode_tok_per_sec_x1000.min)
-        );
-        let _ = writeln!(
-            out,
-            "halomesh_decode_tokens_per_second_avg {}",
-            format_milli(snap.decode_tok_per_sec_x1000.avg)
-        );
-        let _ = writeln!(
-            out,
-            "halomesh_decode_tokens_per_second_max {}",
-            format_milli(snap.decode_tok_per_sec_x1000.max)
         );
         let _ = writeln!(out, "halomesh_input_tokens_total {}", snap.input_tokens);
         let _ = writeln!(out, "halomesh_output_tokens_total {}", snap.output_tokens);
@@ -400,69 +376,5 @@ impl Metrics {
             );
         }
         out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decode_tps_skips_none_and_tracks_range() {
-        let metrics = Metrics::new();
-        metrics.record(Record {
-            user_id: 1,
-            model: "test-model",
-            input_tokens: 100,
-            output_tokens: 1,
-            ttft_ms: 500,
-            tok_per_sec_x1000: 2_000,
-            decode_tok_per_sec_x1000: None,
-            cache_hit_tokens: 0,
-            armor_opt_out: false,
-        });
-        let snap = metrics.snapshot();
-        assert_eq!(snap.decode_tok_per_sec_x1000.samples, 0);
-        assert_eq!(snap.decode_tok_per_sec_x1000.min, 0);
-
-        metrics.record(Record {
-            user_id: 1,
-            model: "test-model",
-            input_tokens: 100,
-            output_tokens: 51,
-            ttft_ms: 500,
-            tok_per_sec_x1000: 34_000,
-            decode_tok_per_sec_x1000: Some(50_000),
-            cache_hit_tokens: 0,
-            armor_opt_out: false,
-        });
-        metrics.record(Record {
-            user_id: 1,
-            model: "test-model",
-            input_tokens: 100,
-            output_tokens: 71,
-            ttft_ms: 500,
-            tok_per_sec_x1000: 40_000,
-            decode_tok_per_sec_x1000: Some(70_000),
-            cache_hit_tokens: 0,
-            armor_opt_out: false,
-        });
-        let snap = metrics.snapshot();
-        assert_eq!(snap.decode_tok_per_sec_x1000.samples, 2);
-        assert_eq!(snap.decode_tok_per_sec_x1000.min, 50_000);
-        assert_eq!(snap.decode_tok_per_sec_x1000.avg, 60_000);
-        assert_eq!(snap.decode_tok_per_sec_x1000.max, 70_000);
-        let prom = metrics.render_prometheus();
-        assert!(prom.contains("halomesh_decode_tokens_per_second_min 50.000\n"));
-        assert!(prom.contains("halomesh_decode_tokens_per_second_avg 60.000\n"));
-        assert!(prom.contains("halomesh_decode_tokens_per_second_max 70.000\n"));
-
-        let t0 = std::time::Instant::now();
-        assert_eq!(compute_decode_tps_x1000(1, t0, t0), None);
-        assert_eq!(compute_decode_tps_x1000(4, t0, t0), None);
-        let t19 = t0 + std::time::Duration::from_micros(1_900);
-        assert_eq!(compute_decode_tps_x1000(2, t0, t19), Some(526_315));
-        let t100 = t0 + std::time::Duration::from_millis(100);
-        assert_eq!(compute_decode_tps_x1000(11, t0, t100), Some(100_000));
     }
 }

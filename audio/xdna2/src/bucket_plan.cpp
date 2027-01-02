@@ -224,8 +224,7 @@ bool DramPacer::validate_power_request(uint32_t power_mode, uint32_t active_cols
 
 bool load_and_verify_aot_manifest(const std::string &aot_dir, AotManifest &out, std::string &err) {
     if (aot_dir.empty()) {
-        err = "AOT artifact directory is empty; refusing CPU/GPU fallback. Build pure BF16 "
-              "xclbin/switches with pinned "
+        err = "AOT artifact directory is empty; build pure BF16 xclbin/switches with pinned "
               "FastFlowLM 1.0.17 MIT / XRT 2.25.0 / ngdxzy/mlir-aie@4143812c / Peano";
         return false;
     }

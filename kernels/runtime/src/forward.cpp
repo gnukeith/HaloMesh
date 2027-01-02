@@ -88,20 +88,6 @@ hm_engine_status_t linear_bf16_to_f32(Engine &e, const uint16_t *x, const Tensor
     return st == HM_OK ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 }
 
-hm_engine_status_t linear_bf16_to_f32_cached(Engine &e, const uint16_t *x, const TensorRef &w,
-                                             uint32_t rows, float *out) {
-    if (!rows) return HM_ENGINE_OK;
-    hm_context ctx = ctx_of(e);
-    uint32_t n = w.rows, k = w.cols;
-    if (w.is_zip3) {
-        auto status = hm_zip3_gemm_cached(ctx, x, w.zip3, out, rows, n, k);
-        return status == HM_OK ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
-    }
-    auto status = hm_bf16_gemm_cached(ctx, x, reinterpret_cast<const hm_bf16 *>(w.ptr), out, rows,
-                                      n, k);
-    return status == HM_OK ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
-}
-
 
 hm_engine_status_t project_hc(Engine &e, const uint16_t *cur, const TensorRef &fn, unsigned rows,
                               unsigned original) {
@@ -692,12 +678,6 @@ static hm_engine_status_t do_late_kv_prologue(Engine &e, const ModelWeights::Lay
     return HM_ENGINE_OK;
 }
 
-static inline int ext_draft_pick_stage(const ModelWeights &w, int layer) {
-    if (w.dfly && (layer == 28 || layer == 32 || layer == 36)) return (layer - 28) / 4;
-    if (w.dspine2 && (layer == 36 || layer == 32)) return layer == 36 ? 0 : 1;
-    return -1;
-}
-
 hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int layer,
                                       uint32_t rows, const uint16_t *x_norm,
                                       std::span<const Run> runs,
@@ -851,8 +831,8 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
         if (idx_src) {
             st = index_queries(e,layer,base,0,rows,batch.max_groups,desc);
             if (st != HM_ENGINE_OK) return st;
-            if (int stage = ext_draft_pick_stage(e.weights(), layer); stage >= 0)
-                ops::multi_picks(e,desc,unsigned(stage),base);
+            if (e.weights().dfly && (layer == 28 || layer == 32 || layer == 36))
+                ops::multi_picks(e,desc,(layer-28)/4,base);
         }
     }
     if (!multi) for (const Run &run : runs) {
@@ -980,7 +960,7 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
         if (graph) {
             // All short-context keys are in identity order. Mask unused columns
             // with -1 exactly as in the final partial tile of eager attention.
-            int stage = ext_draft_pick_stage(e.weights(), layer);
+            int stage = e.weights().dfly && (layer == 28 || layer == 32 || layer == 36) ? (layer-28)/4 : -1;
             ops::decode_gather(e,layer,src,cnt,stage,e.kv_unpack_reuse && layer > 2 && !idx_src);
             hm_attention pa{};
             pa.q = e.q_buf;
@@ -1001,8 +981,8 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
             st = index_queries(e,layer,base,r0,cnt,(p0+cnt)/cr,nullptr,slot);
             if (st != HM_ENGINE_OK) return st;
         }
-        if (int stage_i = ext_draft_pick_stage(e.weights(), layer); stage_i >= 0) {
-            const uint32_t stage = uint32_t(stage_i);
+        if (e.weights().dfly && (layer == 28 || layer == 32 || layer == 36)) {
+            const uint32_t stage = (layer - 28) / 4;
             for (auto [end,id] : seq->captures) {
                 if (end <= p0 || end > p0+cnt) continue;
                 if (!copy_prefix(id,kPrefixDraftOffset+kHidden*2+stage*kIndexTopK*4,
@@ -1060,14 +1040,10 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
             pa.n = total_width;
             pa.layer = layer;
             pa.tree_start = 0;
-            // A shared bank has one stride for the whole run. Merge complete
-            // tiles only: even boundaries preserve the WMMA row pairs, and
-            // long_attention_rows still chooses the original small-tail kernel.
-            const unsigned bulk = e.pipe ? cnt - cnt % kAttnLongRowBatch : 0;
+            // Keep the old 32/64-row launches and small tail reduction
+            // geometry even when the whole long run fits the shared bank.
             for (unsigned off = 0; off < cnt;) {
-                if (total_width <= 2*kAttnBatchRows) pa.m = cnt;
-                else if (off < bulk) pa.m = bulk;
-                else pa.m = long_attention_rows(p0+off,cnt-off,cr);
+                pa.m = total_width <= 2*kAttnBatchRows ? cnt : long_attention_rows(p0+off,cnt-off,cr);
                 if (hm_sparse_mla(ctx, pa) != HM_OK) return HM_ENGINE_E_HIP;
                 off += pa.m;
                 pa.q = e.q_buf+size_t(r0+off)*local_heads*kHeadDim;
@@ -1266,7 +1242,7 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
             // The fused schedule takes raw routed weights and the text bias.
             // Tier-1 opt-in extends F5 to U2 dedup and M=1 persistent MoE.
             const bool fused_dedup = (e.tier1_fusions || !L.experts_u2_dev) &&
-                                     !e.plan.n_image_rows && rows >= 2 && slice.original <= 16;
+                                     !e.plan.n_image_rows && rows >= 2 && slice.original <= 8;
             const bool fused_m1 = e.tier1_fusions && !e.plan.n_image_rows &&
                                   rows == 1 && slice.original == 1;
             if (!fused_dedup && !fused_m1)
@@ -1421,19 +1397,12 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
         const uint16_t *result = nullptr;
         auto **direct = &result;
         auto launch = [&](OutputReduction *reserved) -> hm_engine_status_t {
-            if (!ffn) {
-                if (w.dspine2 && (layer == 21 || layer >= 37)) {
-                    unsigned aux_slot = layer == 21 ? 0u : unsigned(layer - 36);
-                    ops::hc_mean(cur, n, e.main_hidden + size_t(base) * kDspine2AuxLayers * kHidden,
-                                 aux_slot * kHidden, kDspine2AuxLayers * kHidden);
-                } else if (!w.has_ext_draft() && layer >= 37) {
-                    ops::hc_mean(cur, n, e.main_hidden + size_t(base) * kMtpLayers * kHidden,
-                                 unsigned(layer - 37) * kHidden, kMtpLayers * kHidden);
-                }
-            }
+            if (!ffn && !w.dfly && layer >= 37)
+                ops::hc_mean(cur,n,e.main_hidden+size_t(base)*kMtpLayers*kHidden,
+                             unsigned(layer-37)*kHidden,kMtpLayers*kHidden);
             auto &fn = ffn ? L.hc_ffn_fn : L.hc_attn_fn;
             const bool fuse_hc_sink = e.tier1_fusions && fn.replicated && fn.rows == 24u &&
-                                      n <= 16u && source.original <= 16u &&
+                                      n <= 8u && source.original <= 8u &&
                                       !(n == 1u && source.original > 1u);
             hm_engine_status_t st;
             if (fuse_hc_sink) {
@@ -1529,8 +1498,10 @@ static hm_engine_status_t dual_prefill(Engine &e, TargetBatch (&batches)[2], con
     auto start = static_cast<hipEvent_t>(e.split_start), done = static_cast<hipEvent_t>(e.split_done);
     if (hipEventRecord(start,a_stream) != hipSuccess ||
         hipStreamWaitEvent(b_stream,start,0) != hipSuccess) return HM_ENGINE_E_HIP;
-    // Retire any mapped collective results once, before either lane acquires.
-    if (auto rst = retire_all_consumed(e); rst != HM_ENGINE_OK) return rst;
+    // Retire the embedding's mapped result once, before either lane acquires.
+    if (e.consuming && hipEventSynchronize(static_cast<hipEvent_t>(e.consumed)) != hipSuccess)
+        return HM_ENGINE_E_HIP;
+    e.consuming = false;
     PipeState pipe;
     struct PipeBinding {
         Engine &a, &b;
@@ -1808,390 +1779,6 @@ struct HeadProjection {
     }
 };
 
-struct ShardedVerifyResult {
-    bool handled = false;
-    uint32_t count = 0;
-    uint32_t tokens[kMaxDraftBlock + 1]{};
-};
-
-static hm_engine_status_t verify_sharded_unfiltered_batch(
-    Engine &e, const StepPlan &plan, std::span<const Run> runs, const HeadRows &head,
-    HeadProjection &projection, ShardedVerifyResult results[HM_STEP_MAX_SLOTS]) {
-    constexpr uint32_t kMaxShardedRuns = kSpecQSlabRows;
-    constexpr uint32_t kMaxShardedRows = 2u * kSpecQSlabRows;
-    if (!e.spec_q_logits || !e.w.head_rows || e.w.head_rows > kSpecQMaxHeadRows || e.cfg.rank >= 3)
-        return HM_ENGINE_OK;
-
-    struct QRun {
-        const Run *run;
-        SeqState *seq;
-        uint32_t first_head;
-        uint32_t vrow_base;
-        uint32_t remaining;
-        float inv_t_p;
-    };
-    struct VRow {
-        uint32_t head_row;
-        uint32_t chunk_first;
-        uint32_t draft_tok;
-        float inv_t_p;
-    };
-    QRun qruns[kMaxShardedRuns];
-    VRow vrows[kMaxShardedRows];
-    uint32_t n_qruns = 0, n_vrows = 0;
-
-    for (const auto &run : runs) {
-        if (plan.slots[run.slot_index].kind == 1 || run.count <= 1u) continue;
-        SeqState *s = e.slot_seq[run.seqslot];
-        if (!s || !s->pending_q_sharded || s->pending_q_deterministic || !spec_unfiltered(s->sp))
-            continue;
-        if (run.count > kMaxDraftBlock + 1u || s->pending_q_sharded_count < run.count - 1u) continue;
-        if (s->sp.max_tokens != 0 && s->emitted >= s->sp.max_tokens) continue;
-        if (n_qruns >= kMaxShardedRuns || n_vrows + run.count > kMaxShardedRows) continue;
-        const uint32_t first = head.offset[run.slot_index];
-        if (first == UINT32_MAX || first + run.count > head.size) return HM_ENGINE_E_PROTOCOL;
-        const float inv_t_p = spec_inv_temp(s->sp.temperature);
-        const uint32_t rem = s->sp.max_tokens ? (s->sp.max_tokens - s->emitted) : UINT32_MAX;
-        qruns[n_qruns++] = {&run, s, first, n_vrows, rem, inv_t_p};
-        const auto *drafts = plan.spec_drafts + run.row0;
-        for (uint32_t r = 0; r < run.count; ++r) {
-            uint32_t dtok = UINT32_MAX;
-            if (r + 1u < run.count) {
-                dtok = drafts[r];
-                if (dtok >= kVocab) return HM_ENGINE_E_PROTOCOL;
-            }
-            auto chunk = head_chunk(first + r, head.size, e.w.head_rows);
-            if (!chunk.count) return HM_ENGINE_E_CAPACITY;
-            vrows[n_vrows++] = {first + r, chunk.first, dtok, inv_t_p};
-        }
-    }
-    if (!n_qruns) return HM_ENGINE_OK;
-
-    static_assert(size_t(kMaxShardedRows) * sizeof(ops::SoftmaxStatsParams) <=
-                  4096u * sizeof(uint32_t));
-    static_assert(size_t(kMaxShardedRows) * 3u * sizeof(float) <= 4096u * sizeof(uint32_t));
-    static_assert(size_t(kMaxShardedRuns) * sizeof(ops::ResidualRowParams) <=
-                  4096u * sizeof(uint32_t));
-    static_assert(size_t(kMaxShardedRuns) * sizeof(ops::SampleShardParams) <=
-                  4096u * sizeof(uint32_t));
-
-    auto stream = static_cast<hipStream_t>(e.stream);
-    auto *h_in = reinterpret_cast<uint8_t *>(e.arg_host_buf + kMaxRows);
-    auto *h_out = reinterpret_cast<uint8_t *>(e.arg_host_buf + kMaxRows + 4096);
-    auto *d_in = reinterpret_cast<uint8_t *>(e.tmp_u32 + 16384);
-    auto *d_out = reinterpret_cast<uint8_t *>(e.tmp_u32 + 32768);
-
-    ShardedSoftmaxGlobal row_stats[kMaxShardedRows];
-    for (uint32_t g0 = 0; g0 < n_vrows;) {
-        uint32_t g1 = g0 + 1u;
-        while (g1 < n_vrows && vrows[g1].chunk_first == vrows[g0].chunk_first) ++g1;
-        const uint32_t g_cnt = g1 - g0;
-        const float *chunk_ptr = nullptr;
-        auto st = projection.load(vrows[g0].head_row, chunk_ptr);
-        if (st != HM_ENGINE_OK) return st;
-
-        auto *h_sp = reinterpret_cast<ops::SoftmaxStatsParams *>(h_in);
-        uint32_t g_drafts[kMaxShardedRows];
-        for (uint32_t i = 0; i < g_cnt; ++i) {
-            const auto &vr = vrows[g0 + i];
-            h_sp[i] = {vr.head_row - projection.current.first, UINT32_MAX, vr.draft_tok,
-                       vr.inv_t_p};
-            g_drafts[i] = vr.draft_tok;
-        }
-        auto *d_sp = reinterpret_cast<ops::SoftmaxStatsParams *>(d_in);
-        auto *d_max = reinterpret_cast<float *>(d_out);
-        auto *d_sum = d_max + g_cnt;
-        auto *d_dl = d_sum + g_cnt;
-        if (hipMemcpyAsync(d_sp, h_sp, size_t(g_cnt) * sizeof(ops::SoftmaxStatsParams),
-                           hipMemcpyHostToDevice, stream) != hipSuccess)
-            return HM_ENGINE_E_HIP;
-        ops::logits_verify_stats(e.index_logits, d_sp, g_cnt, e.w.head_rows, e.w.head_off, d_max,
-                                 d_sum, d_dl);
-        if (hipGetLastError() != hipSuccess ||
-            hipMemcpyAsync(h_out, d_max, size_t(g_cnt) * 3u * sizeof(float),
-                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
-            !sync_producer(e, g_cnt))
-            return HM_ENGINE_E_HIP;
-        const auto *h_max = reinterpret_cast<const float *>(h_out);
-        const auto *h_sum = h_max + g_cnt;
-        const auto *h_dl = h_sum + g_cnt;
-        st = exchange_softmax_stats(e, h_max, h_sum, h_dl, g_drafts, g_cnt, row_stats + g0);
-        if (st != HM_ENGINE_OK) return st;
-        g0 = g1;
-    }
-
-    struct ResidualTask {
-        uint32_t slot_index;
-        uint32_t head_row;
-        uint32_t chunk_first;
-        uint16_t slab_row;
-        float inv_t_p, max_p, inv_z_p;
-        float inv_t_q, max_q, inv_z_q;
-        float p_temp, q_temp;
-        double u_res;
-    };
-    struct BonusTask {
-        uint32_t slot_index;
-        uint32_t head_row;
-        uint32_t chunk_first;
-        float inv_t_p;
-        float local_max_me;
-        int owner;
-        float local_target;
-    };
-    ResidualTask res_tasks[kMaxShardedRuns];
-    BonusTask bonus_tasks[kMaxShardedRuns];
-    uint32_t n_res = 0, n_bonus = 0;
-    const int me = int(e.cfg.rank);
-
-    for (uint32_t qi = 0; qi < n_qruns; ++qi) {
-        const auto &qr = qruns[qi];
-        const auto &run = *qr.run;
-        auto *s = qr.seq;
-        const auto &sp = s->sp;
-        const auto *drafts = plan.spec_drafts + run.row0;
-        auto &out = results[run.slot_index];
-        out.handled = true;
-        out.count = 0;
-        for (uint32_t r = 0; r < run.count; ++r) {
-            if (out.count >= qr.remaining) break;
-            Rng vrng(mix64(sp.seed ^ (plan.step_id * 0x9e3779b97f4a7c15ULL) ^
-                           (uint64_t(s->seq_id) << 32) ^ uint64_t(s->emitted + r) ^
-                           0xD1B54A32D192ED03ULL));
-            const auto &ps = row_stats[qr.vrow_base + r];
-            const auto &vr = vrows[qr.vrow_base + r];
-            if (r + 1u < run.count) {
-                const uint32_t d = drafts[r];
-                const auto &dq = s->pending_q_sharded_rows[r];
-                if (dq.slab_row >= kSpecQSlabRows || !(dq.q_d > 0.0 && dq.q_d <= 1.0) ||
-                    !(dq.sum_q > 0.0))
-                    return HM_ENGINE_E_PROTOCOL;
-                const double p_d =
-                    std::isfinite(ps.draft_logit)
-                        ? std::exp(double(ps.draft_logit) * double(qr.inv_t_p) - double(ps.max_v)) /
-                              ps.sum_v
-                        : 0.0;
-                const double u = vrng.uniform01();
-                if (u * dq.q_d < p_d) {
-                    out.tokens[out.count++] = d;
-                    if (sp.eos_token_id != 0 && d == sp.eos_token_id) break;
-                    continue;
-                }
-                res_tasks[n_res++] = {run.slot_index,
-                                      vr.head_row,
-                                      vr.chunk_first,
-                                      dq.slab_row,
-                                      qr.inv_t_p,
-                                      ps.max_v,
-                                      float(1.0 / ps.sum_v),
-                                      spec_inv_temp(s->pending_q_temp),
-                                      dq.max_q,
-                                      float(1.0 / dq.sum_q),
-                                      sp.temperature,
-                                      s->pending_q_temp,
-                                      vrng.uniform01()};
-                break;
-            }
-            int owner = 0;
-            float local_target = 0.f;
-            select_sharded_owner(ps.w, ps.local_sum, vrng.uniform01(), owner, local_target);
-            bonus_tasks[n_bonus++] = {run.slot_index, vr.head_row,         vr.chunk_first,
-                                      qr.inv_t_p,     ps.local_max[me],    owner,
-                                      local_target};
-        }
-    }
-
-    for (uint32_t r0 = 0; r0 < n_res;) {
-        uint32_t r1 = r0 + 1u;
-        while (r1 < n_res && res_tasks[r1].chunk_first == res_tasks[r0].chunk_first) ++r1;
-        const uint32_t r_cnt = r1 - r0;
-        const float *chunk_ptr = nullptr;
-        auto st = projection.load(res_tasks[r0].head_row, chunk_ptr);
-        if (st != HM_ENGINE_OK) return st;
-
-        auto *h_rp = reinterpret_cast<ops::ResidualRowParams *>(h_in);
-        for (uint32_t i = 0; i < r_cnt; ++i) {
-            const auto &rt = res_tasks[r0 + i];
-            h_rp[i] = {rt.head_row - projection.current.first,
-                       uint32_t(rt.slab_row),
-                       rt.inv_t_p,
-                       rt.max_p,
-                       rt.inv_z_p,
-                       rt.inv_t_q,
-                       rt.max_q,
-                       rt.inv_z_q,
-                       0.f,
-                       0u};
-        }
-        auto *d_rp = reinterpret_cast<ops::ResidualRowParams *>(d_in);
-        auto *d_rsum = reinterpret_cast<float *>(d_out);
-        if (hipMemcpyAsync(d_rp, h_rp, size_t(r_cnt) * sizeof(ops::ResidualRowParams),
-                           hipMemcpyHostToDevice, stream) != hipSuccess)
-            return HM_ENGINE_E_HIP;
-        ops::logits_residual_sum(e.index_logits, e.spec_q_logits, d_rp, r_cnt, e.w.head_rows,
-                                 kSpecQMaxHeadRows, d_rsum);
-        if (hipGetLastError() != hipSuccess ||
-            hipMemcpyAsync(h_out, d_rsum, size_t(r_cnt) * sizeof(float),
-                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
-            !sync_producer(e, r_cnt))
-            return HM_ENGINE_E_HIP;
-
-        float r_sums[kMaxShardedRuns][3];
-        st = exchange_residual_sums(e, reinterpret_cast<const float *>(h_out), r_cnt, r_sums);
-        if (st != HM_ENGINE_OK) return st;
-
-        uint32_t gpu_idx[kMaxShardedRuns], cpu_idx[kMaxShardedRuns];
-        int owners[kMaxShardedRuns];
-        uint32_t owned_pos[kMaxShardedRuns];
-        uint32_t n_gpu = 0, n_cpu = 0, owned_count = 0;
-        auto *h_srp = reinterpret_cast<ops::ResidualRowParams *>(h_in);
-        for (uint32_t i = 0; i < r_cnt; ++i) {
-            const double w[3] = {double(r_sums[i][0]), double(r_sums[i][1]), double(r_sums[i][2])};
-            const double total = w[0] + w[1] + w[2];
-            if (total > 0.0 && std::isfinite(total)) {
-                float local_target = 0.f;
-                int owner = 0;
-                select_sharded_owner(w, r_sums[i], res_tasks[r0 + i].u_res, owner, local_target);
-                const uint32_t gi = n_gpu++;
-                gpu_idx[gi] = r0 + i;
-                owners[gi] = owner;
-                if (owner == me) {
-                    const auto &rt = res_tasks[r0 + i];
-                    owned_pos[owned_count] = gi;
-                    h_srp[owned_count++] = {rt.head_row - projection.current.first,
-                                            uint32_t(rt.slab_row),
-                                            rt.inv_t_p,
-                                            rt.max_p,
-                                            rt.inv_z_p,
-                                            rt.inv_t_q,
-                                            rt.max_q,
-                                            rt.inv_z_q,
-                                            local_target,
-                                            0u};
-                }
-            } else {
-                cpu_idx[n_cpu++] = r0 + i;
-            }
-        }
-        if (n_gpu > 0) {
-            uint32_t local_toks[kMaxShardedRuns]{};
-            if (owned_count > 0) {
-                auto *d_srp = reinterpret_cast<ops::ResidualRowParams *>(d_in);
-                auto *d_tok = reinterpret_cast<uint32_t *>(d_out);
-                if (hipMemcpyAsync(d_srp, h_srp,
-                                   size_t(owned_count) * sizeof(ops::ResidualRowParams),
-                                   hipMemcpyHostToDevice, stream) != hipSuccess)
-                    return HM_ENGINE_E_HIP;
-                ops::logits_sample_residual(e.index_logits, e.spec_q_logits, d_srp, owned_count,
-                                            e.w.head_rows, kSpecQMaxHeadRows, e.w.head_off, d_tok);
-                if (hipGetLastError() != hipSuccess ||
-                    hipMemcpyAsync(h_out, d_tok, size_t(owned_count) * sizeof(uint32_t),
-                                   hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                    !sync_producer(e, owned_count))
-                    return HM_ENGINE_E_HIP;
-                const auto *rtok = reinterpret_cast<const uint32_t *>(h_out);
-                for (uint32_t m = 0; m < owned_count; ++m) local_toks[owned_pos[m]] = rtok[m];
-            }
-            uint32_t out_toks[kMaxShardedRuns]{};
-            st = exchange_sharded_samples(e, owners, local_toks, nullptr, false, n_gpu, out_toks,
-                                          nullptr);
-            if (st != HM_ENGINE_OK) return st;
-            for (uint32_t gi = 0; gi < n_gpu; ++gi) {
-                auto &out = results[res_tasks[gpu_idx[gi]].slot_index];
-                out.tokens[out.count++] = out_toks[gi];
-            }
-        }
-        for (uint32_t ci = 0; ci < n_cpu; ++ci) {
-            const auto &rt = res_tasks[cpu_idx[ci]];
-            const float *pl = nullptr;
-            st = projection.load(rt.head_row, pl);
-            if (st != HM_ENGINE_OK) return st;
-            st = gather_full_logits(e, pl, e.w.head_rows, e.w.head_off, e.p_raw_buf.data());
-            if (st != HM_ENGINE_OK) return st;
-            build_distribution(e.p_raw_buf.data(), kVocab, rt.p_temp, 0u, 1.f, e.p_probs_buf);
-            st = gather_full_logits(e, e.spec_q_logits + size_t(rt.slab_row) * kSpecQMaxHeadRows,
-                                    e.w.head_rows, e.w.head_off, e.p_raw_buf.data());
-            if (st != HM_ENGINE_OK) return st;
-            std::vector<double> q_probs;
-            build_distribution(e.p_raw_buf.data(), kVocab, rt.q_temp, 0u, 1.f, q_probs);
-            double z = 0.0;
-            for (int t = 0; t < kVocab; ++t) {
-                double rv = e.p_probs_buf[size_t(t)] > q_probs[size_t(t)]
-                                ? e.p_probs_buf[size_t(t)] - q_probs[size_t(t)]
-                                : 0.0;
-                e.residual_buf[size_t(t)] = rv;
-                z += rv;
-            }
-            if (!(z > 0.0) || !std::isfinite(z)) return HM_ENGINE_E_PROTOCOL;
-            double u = rt.u_res * z, acc = 0.0;
-            uint32_t picked = 0, last = 0;
-            bool found = false;
-            for (int t = 0; t < kVocab; ++t) {
-                double rv = e.residual_buf[size_t(t)];
-                if (rv > 0.0) last = uint32_t(t);
-                acc += rv;
-                if (!found && u < acc) {
-                    picked = uint32_t(t);
-                    found = true;
-                }
-            }
-            auto &out = results[rt.slot_index];
-            out.tokens[out.count++] = found ? picked : last;
-        }
-        r0 = r1;
-    }
-
-    for (uint32_t b0 = 0; b0 < n_bonus;) {
-        uint32_t b1 = b0 + 1u;
-        while (b1 < n_bonus && bonus_tasks[b1].chunk_first == bonus_tasks[b0].chunk_first) ++b1;
-        const uint32_t b_cnt = b1 - b0;
-        const float *chunk_ptr = nullptr;
-        auto st = projection.load(bonus_tasks[b0].head_row, chunk_ptr);
-        if (st != HM_ENGINE_OK) return st;
-
-        int owners[kMaxShardedRuns];
-        uint32_t owned_pos[kMaxShardedRuns];
-        uint32_t owned_count = 0;
-        auto *h_samp = reinterpret_cast<ops::SampleShardParams *>(h_in);
-        for (uint32_t i = 0; i < b_cnt; ++i) {
-            const auto &bt = bonus_tasks[b0 + i];
-            owners[i] = bt.owner;
-            if (bt.owner == me) {
-                owned_pos[owned_count] = i;
-                h_samp[owned_count++] = {bt.head_row - projection.current.first, bt.inv_t_p,
-                                         bt.local_max_me, bt.local_target};
-            }
-        }
-        uint32_t local_toks[kMaxShardedRuns]{};
-        if (owned_count > 0) {
-            auto *d_samp = reinterpret_cast<ops::SampleShardParams *>(d_in);
-            auto *d_tok = reinterpret_cast<uint32_t *>(d_out);
-            if (hipMemcpyAsync(d_samp, h_samp, size_t(owned_count) * sizeof(ops::SampleShardParams),
-                               hipMemcpyHostToDevice, stream) != hipSuccess)
-                return HM_ENGINE_E_HIP;
-            ops::logits_sample_shard(e.index_logits, d_samp, owned_count, e.w.head_rows,
-                                     e.w.head_off, d_tok, nullptr);
-            if (hipGetLastError() != hipSuccess ||
-                hipMemcpyAsync(h_out, d_tok, size_t(owned_count) * sizeof(uint32_t),
-                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                !sync_producer(e, owned_count))
-                return HM_ENGINE_E_HIP;
-            const auto *rtok = reinterpret_cast<const uint32_t *>(h_out);
-            for (uint32_t m = 0; m < owned_count; ++m) local_toks[owned_pos[m]] = rtok[m];
-        }
-        uint32_t out_toks[kMaxShardedRuns]{};
-        st = exchange_sharded_samples(e, owners, local_toks, nullptr, false, b_cnt, out_toks,
-                                      nullptr);
-        if (st != HM_ENGINE_OK) return st;
-        for (uint32_t i = 0; i < b_cnt; ++i) {
-            auto &out = results[bonus_tasks[b0 + i].slot_index];
-            out.tokens[out.count++] = out_toks[i];
-        }
-        b0 = b1;
-    }
-    return HM_ENGINE_OK;
-}
-
 // Keep rank-local histories in lockstep even after a client stops accepting
 // callbacks. The public slot number belongs to the plan, never the KV pool.
 void TokenSink::emit(SeqState &s, unsigned slot, uint32_t token) {
@@ -2236,8 +1823,6 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     if (plan.spec_verify && e.suffix_limit) {
         auto st = resolve_drafts(e, plan);
         if (st != HM_ENGINE_OK) return st;
-        rows = uint32_t(plan.rows.size());
-        if (!rows || rows > uint32_t(kMaxRows)) return HM_ENGINE_E_PROTOCOL;
     }
     /* Resolve active sequences and cancel slots in deterministic plan order. */
     for (const auto &sm : plan.slots) {
@@ -2264,12 +1849,10 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         s->external_source = sm.kind == 1 ? sm.draft_source : 0;
         if (plan.spec_verify) {
             s->pending_q_deterministic = sm.draft_source != 0;
-            if (sm.draft_source != 0) spec_q_release(e, *s);
             s->pending_draft_count = 0;
         } else if (!plan.spec_replay) {
             s->pending_draft_count = 0;
             s->pending_q_probs.clear();
-            spec_q_release(e, *s);
             s->pending_q_deterministic = false;
         }
         s->pending_q_deterministic |= learned_one_hot;
@@ -2404,15 +1987,12 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     if (yoco.active())
         first_seq.pruned_target = runs.front().p0+rows < plan.slots[0].total_prompt_tokens ?
                                   plan.slots[0].total_prompt_tokens : 0;
-    const bool dspine2_pre_save = bool(e.w.dspine2) && plan.spec_verify;
-    if (e.w.dfly || dspine2_pre_save) {
+    if (e.w.dfly) {
         for (const auto &run : runs) {
             if (plan.spec_verify && !plan.slots[run.slot_index].kind) continue;
             for (auto frame : yoco.spans(kLayers-1,run.row0,run.count)) {
                 if (frame.kv_only) continue;
-                st = e.w.dspine2
-                         ? dspine2_save_predecessor(e, *e.slot_seq[run.seqslot], frame.first, frame.count)
-                         : save_predecessor(e, *e.slot_seq[run.seqslot], frame.first, frame.count);
+                st = save_predecessor(e,*e.slot_seq[run.seqslot],frame.first,frame.count);
                 if (st != HM_ENGINE_OK) return st;
             }
         }
@@ -2422,11 +2002,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     bool spec_any = false;
     for (const auto &sm : plan.slots)
         if (sm.kind != 3 && (sm.sp.flags & 1u)) spec_any = true;
-    if (!plan.spec_verify && !e.w.has_ext_draft() && (spec_any || cache_prefill) && rows > 0) {
+    if (!plan.spec_verify && (spec_any || cache_prefill) && rows > 0) {
         for (auto span : yoco.seeds(rows)) {
             // An unaligned chunk can round a seed block into dead rows.
             // Preserve the original GEMM shape without reading stale taps.
-            if (yoco.active())
+            if (yoco.active() && !e.w.dfly)
                 for (auto gap : yoco.seed_padding(span)) {
                     constexpr unsigned stride = kMtpLayers*kHidden;
                     ops::fill_zero(e.main_hidden+size_t(gap.first)*stride,size_t(gap.count)*stride*2);
@@ -2435,15 +2015,14 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             if (st != HM_ENGINE_OK) return st;
         }
     }
-    if (plan.spec_verify && !e.w.has_ext_draft() && (spec_any || cache_prefill)) {
+    if (plan.spec_verify && !e.w.dfly && (spec_any || cache_prefill)) {
         for (const auto &run : runs) {
             if (plan.slots[run.slot_index].kind != 1) continue;
             st = mtp_seed(e, run.count, row_seqslot, run.row0);
             if (st != HM_ENGINE_OK) return st;
         }
     }
-    const bool defer_dspine2_capture = bool(e.w.dspine2) && !dspine2_pre_save;
-    if (cache_prefill && !defer_dspine2_capture) {
+    if (cache_prefill) {
         for (const auto &run : runs) {
             auto &seq = *e.slot_seq[run.seqslot];
             for (auto [end,id] : seq.captures) {
@@ -2463,10 +2042,9 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     }
     TokenSink sink{e,cb,cb_ctx};
     DraftRequest requests[kSpecSlots];
-    unsigned pending = 0, prefill_ready = 0;
+    unsigned pending = 0;
     auto finish = [&]() {
-        const unsigned next_active = std::min(kSpecSlots, decodes + prefill_ready);
-        auto status = propose_batch(e, {requests,pending}, next_active, plan.step_id);
+        auto status = propose_batch(e, {requests,pending}, decodes, plan.step_id);
         if (status != HM_ENGINE_OK) return status;
         status = check_device_error(e);
         return status != HM_ENGINE_OK ? status : sink.status;
@@ -2479,9 +2057,6 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     if (st != HM_ENGINE_OK) return st;
     if (plan.spec_verify) {
         if (!multi && head.size != rows) return HM_ENGINE_E_PROTOCOL;
-        ShardedVerifyResult sharded_results[HM_STEP_MAX_SLOTS]{};
-        st = verify_sharded_unfiltered_batch(e, plan, runs, head, projection, sharded_results);
-        if (st != HM_ENGINE_OK) return st;
         for (const auto &run : runs) {
             auto &snap = snapshots[run.slot_index];
             auto *s = e.slot_seq[run.seqslot];
@@ -2496,8 +2071,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             auto &emitted_tokens = e.emitted_buf;
             emitted_tokens.clear();
             SpecVerifyMode vmode = spec_verify_mode(
-                sp, s->pending_q_deterministic, s->pending_q_probs.size(), prefill ? 1 : count,
-                s->sharded_q_count(), uint32_t(s->pending_q_sparse.size()));
+                sp, s->pending_q_deterministic, s->pending_q_probs.size(), prefill ? 1 : count);
             if (vmode == SpecVerifyMode::Missing) return HM_ENGINE_E_PROTOCOL;
             bool greedy = vmode == SpecVerifyMode::Greedy;
             uint32_t remaining = UINT32_MAX;
@@ -2527,145 +2101,48 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                         return projection.sample(first+r,*s,s->emitted+r,token);
                     });
                 if (st != HM_ENGINE_OK) return st;
-            } else if (sharded_results[run.slot_index].handled) {
-                const auto &sr = sharded_results[run.slot_index];
-                emitted_tokens.assign(sr.tokens, sr.tokens + sr.count);
             } else {
-                if (s->pending_q_sharded && s->pending_q_probs.size() < size_t(count - 1) * kVocab) {
-                    s->pending_q_probs.clear();
-                    s->pending_q_probs.reserve(size_t(count - 1) * kVocab);
-                    for (uint32_t qr = 0; qr + 1 < count; ++qr) {
-                        uint16_t slab = s->pending_q_sharded_rows[qr].slab_row;
-                        if (slab >= kSpecQSlabRows || !e.spec_q_logits) return HM_ENGINE_E_PROTOCOL;
-                        st = gather_full_logits(e, e.spec_q_logits + size_t(slab) * kSpecQMaxHeadRows,
-                                                e.w.head_rows, e.w.head_off, e.p_raw_buf.data());
-                        if (st != HM_ENGINE_OK) return st;
-                        build_distribution(e.p_raw_buf.data(), kVocab, s->pending_q_temp, 0u, 1.f,
-                                           e.p_probs_buf);
-                        s->pending_q_probs.insert(s->pending_q_probs.end(), e.p_probs_buf.begin(),
-                                                  e.p_probs_buf.end());
-                    }
-                }
+                auto &p_raw = e.p_raw_buf;
                 auto &p_probs = e.p_probs_buf;
                 auto &residual = e.residual_buf;
-                const uint32_t want = std::min<uint32_t>(count, remaining);
-                uint32_t r0 = 0;
-                bool stop = false;
-                while (r0 < want && !stop) {
+                for (uint32_t r = 0; r < count; ++r) {
+                    if (emitted_tokens.size() >= remaining) break;
                     const float *logits;
-                    st = projection.load(first+r0,logits);
+                    st = projection.load(first+r,logits);
                     if (st != HM_ENGINE_OK) return st;
-                    const uint32_t avail = projection.current.count -
-                        ((first+r0) - projection.current.first);
-                    const uint32_t g = std::min<uint32_t>(
-                        {want-r0, avail, kMaxBatchLogitsRows});
-                    auto &batch = e.p_raw_batch_buf;
-                    if (batch.size() < size_t(g)*kVocab) batch.resize(size_t(g)*kVocab);
-                    auto verify_one_row = [&](uint32_t j, uint32_t &out_tok,
-                                              bool &out_accepted) -> hm_engine_status_t {
-                        const uint32_t r = r0 + j;
-                        const float *p_raw = batch.data() + size_t(j) * kVocab;
-                        build_distribution(p_raw, kVocab, sp.temperature, sp.top_k, sp.top_p,
-                                           p_probs);
-                        Rng vrng(mix64(sp.seed ^ (plan.step_id * 0x9e3779b97f4a7c15ULL) ^
-                                       (uint64_t(s->seq_id) << 32) ^ uint64_t(s->emitted + r) ^
-                                       0xD1B54A32D192ED03ULL));
-                        if (r + 1 < count) {
-                            uint32_t d = drafts[r];
-                            if (d >= kVocab) return HM_ENGINE_E_PROTOCOL;
-                            if (!s->pending_q_sparse.empty()) {
-                                if (r >= s->pending_q_sparse.size()) return HM_ENGINE_E_PROTOCOL;
-                                const auto &sq = s->pending_q_sparse[r];
-                                double qd = 0.0;
-                                for (uint32_t ci = 0; ci < sq.count; ++ci) {
-                                    if (sq.ids[ci] == d) { qd = sq.probs[ci]; break; }
-                                }
-                                if (!(qd > 0.0 && qd <= 1.0)) return HM_ENGINE_E_PROTOCOL;
-                                double u = vrng.uniform01();
-                                if (u * qd < p_probs[d]) {
-                                    out_tok = d;
-                                    out_accepted = true;
-                                    return HM_ENGINE_OK;
-                                }
-                                std::copy(p_probs.begin(), p_probs.end(), residual.begin());
-                                for (uint32_t ci = 0; ci < sq.count; ++ci) {
-                                    uint32_t tid = sq.ids[ci];
-                                    if (tid < uint32_t(kVocab)) {
-                                        double rv = residual[tid] - sq.probs[ci];
-                                        residual[tid] = rv > 0.0 ? rv : 0.0;
-                                    }
-                                }
-                                double z = 0.0;
-                                for (int t = 0; t < kVocab; ++t) z += residual[t];
-                                if (!(z > 0.0) || !std::isfinite(z)) return HM_ENGINE_E_PROTOCOL;
-                                out_tok = sample_distribution(residual, vrng);
-                                out_accepted = false;
-                                return HM_ENGINE_OK;
-                            }
-                            if (s->pending_q_probs.size() < size_t(r + 1) * kVocab)
-                                return HM_ENGINE_E_PROTOCOL;
-                            const double *qp = &s->pending_q_probs[size_t(r) * kVocab];
-                            double qd = qp[d];
-                            if (!(qd > 0 && qd <= 1)) return HM_ENGINE_E_PROTOCOL;
-                            double u = vrng.uniform01();
-                            if (u * qd < p_probs[d]) {
-                                out_tok = d;
-                                out_accepted = true;
-                                return HM_ENGINE_OK;
-                            }
-                            double z = 0.0;
-                            for (int t = 0; t < kVocab; ++t) {
-                                double qv = qp[t];
-                                double rv = p_probs[t] > qv ? p_probs[t] - qv : 0.0;
-                                residual[t] = rv;
-                                z += rv;
-                            }
-                            if (!(z > 0.0) || !std::isfinite(z)) return HM_ENGINE_E_PROTOCOL;
-                            out_tok = sample_distribution(residual, vrng);
-                            out_accepted = false;
-                            return HM_ENGINE_OK;
+                    st = gather_full_logits(e,logits,e.w.head_rows,e.w.head_off,p_raw.data());
+                    if (st != HM_ENGINE_OK) return st;
+                    build_distribution(p_raw.data(), kVocab, sp.temperature, sp.top_k, sp.top_p,
+                                       p_probs);
+                    Rng vrng(mix64(sp.seed ^ (plan.step_id * 0x9e3779b97f4a7c15ULL) ^
+                                   (uint64_t(s->seq_id) << 32) ^ uint64_t(s->emitted + r) ^
+                                   0xD1B54A32D192ED03ULL));
+                    if (r + 1 < count) {
+                        uint32_t d = drafts[r];
+                        if (d >= kVocab || s->pending_q_probs.size() < size_t(r+1)*kVocab)
+                            return HM_ENGINE_E_PROTOCOL;
+                        const double *qp = &s->pending_q_probs[size_t(r) * kVocab];
+                        double qd = qp[d];
+                        if (!(qd > 0 && qd <= 1)) return HM_ENGINE_E_PROTOCOL;
+                        double u = vrng.uniform01();
+                        if (u * qd < p_probs[d]) {
+                            emitted_tokens.push_back(d);
+                            if (sp.eos_token_id != 0 && d == sp.eos_token_id) break;
+                            continue;
                         }
-                        /* Row V - 1 samples a pure target bonus token (no proposal). */
-                        out_tok = sample_distribution(p_probs, vrng);
-                        out_accepted = false;
-                        return HM_ENGINE_OK;
-                    };
-
-                    if (use_cyclic_spec_verify(e, g)) {
-                        const uint32_t first_j = (e.cfg.rank + 3u - (r0 % 3u)) % 3u;
-                        st = gather_full_logits_batch_owned(e, logits, g, e.w.head_rows,
-                                                            e.w.head_off, first_j,
-                                                            HM_RDMA_WORLD_SIZE, batch.data());
-                        if (st != HM_ENGINE_OK) return st;
-                        st = cyclic_verify_exchange(e, r0, g, count, remaining, sp.eos_token_id,
-                                                    verify_one_row, emitted_tokens, stop);
-                        if (st != HM_ENGINE_OK) return st;
-                    } else {
-                        st = gather_full_logits_batch(e, logits, g, e.w.head_rows, e.w.head_off,
-                                                      batch.data());
-                        if (st != HM_ENGINE_OK) return st;
-                        for (uint32_t j = 0; j < g; ++j) {
-                            const uint32_t r = r0 + j;
-                            if (emitted_tokens.size() >= remaining) { stop = true; break; }
-                            uint32_t tok = 0;
-                            bool acc = false;
-                            st = verify_one_row(j, tok, acc);
-                            if (st != HM_ENGINE_OK) return st;
-                            emitted_tokens.push_back(tok);
-                            if (r + 1 < count) {
-                                if (acc) {
-                                    if (sp.eos_token_id != 0 && tok == sp.eos_token_id) {
-                                        stop = true;
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                stop = true;
-                                break;
-                            }
+                        double z = 0.0;
+                        for (int t = 0; t < kVocab; ++t) {
+                            double qv = qp[t];
+                            double rv = p_probs[t] > qv ? p_probs[t] - qv : 0.0;
+                            residual[t] = rv;
+                            z += rv;
                         }
+                        if (!(z > 0.0) || !std::isfinite(z)) return HM_ENGINE_E_PROTOCOL;
+                        emitted_tokens.push_back(sample_distribution(residual,vrng));
+                        break;
                     }
-                    r0 += g;
+                    /* Row V - 1 samples a pure target bonus token (no proposal). */
+                    emitted_tokens.push_back(sample_distribution(p_probs, vrng));
                 }
             }
             uint32_t valid_rows = prefill ? count : spec_valid_rows(count, uint32_t(emitted_tokens.size()));
@@ -2699,11 +2176,10 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                 else
                     std::memcpy(s->eng_hist, snap.hist, sizeof(snap.hist));
             }
-            if (!prefill && e.w.has_ext_draft()) {
-                st = e.w.dspine2 ? dspine2_save_predecessor(e, *s, run.row0, valid_rows)
-                                 : save_predecessor(e, *s, run.row0, valid_rows);
+            if (!prefill && e.w.dfly) {
+                st = save_predecessor(e, *s, run.row0, valid_rows);
                 if (st != HM_ENGINE_OK) return st;
-            } else if (!multi && !e.w.has_ext_draft() && spec_any) {
+            } else if (!multi && spec_any) {
                 st = mtp_seed(e, valid_rows, row_seqslot, run.row0);
                 if (st != HM_ENGINE_OK) return st;
             }
@@ -2715,18 +2191,13 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             }
             s->pending_draft_count = 0;
             s->pending_q_probs.clear();
-            spec_q_release(e, *s);
             s->pending_q_deterministic = false;
             if (!prefill) {
                 if (pending >= kSpecSlots || emitted_tokens.empty()) return HM_ENGINE_E_PROTOCOL;
                 requests[pending++] = {s,emitted_tokens.back()};
-            } else if ((sp.flags & 1u) && !s->finished && !emitted_tokens.empty() &&
-                       pending < kSpecSlots) {
-                requests[pending++] = {s,emitted_tokens.back()};
-                ++prefill_ready;
             }
         }
-        if (multi && !e.w.has_ext_draft() && spec_any) {
+        if (multi && !e.w.dfly && spec_any) {
             st = mtp_seed(e,rows,row_seqslot,0,true);
             if (st != HM_ENGINE_OK) return st;
         }
@@ -2758,48 +2229,13 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         }
         sink.emit(*s,plan.rows[r].slot_index,token);
         const auto &meta = plan.slots[plan.rows[r].slot_index];
-        if (!meta.kind) s->observe(1, 1);
-        if (!plan.spec_replay && batch_draft && (sp.flags & 1u) && !s->finished &&
-            (meta.kind == 0 || meta.kind == 1)) {
-            if (meta.kind == 0) {
-                if (pending >= kSpecSlots) return HM_ENGINE_E_PROTOCOL;
-                requests[pending++] = {s,token};
-            } else if (pending < kSpecSlots) {
-                requests[pending++] = {s,token};
-                ++prefill_ready;
-            }
+        if (!plan.spec_replay && batch_draft && (sp.flags & 1u) &&
+            (meta.kind == 0 || (meta.kind == 1 && plan.slots.size() == 1))) {
+            if (pending >= kSpecSlots) return HM_ENGINE_E_PROTOCOL;
+            requests[pending++] = {s,token};
         }
     }
     for (const auto &run : runs) e.slot_seq[run.seqslot]->processed += run.count;
-    if (e.w.dspine2 && !dspine2_pre_save) {
-        // Keep aux_hidden_fusion + Hybrid Own-SWA completely off the Token-0 TTFT path,
-        // including for prefix-cached prefills.
-        for (const auto &run : runs) {
-            for (auto frame : yoco.spans(kLayers - 1, run.row0, run.count)) {
-                if (frame.kv_only) continue;
-                st = dspine2_save_predecessor(e, *e.slot_seq[run.seqslot], frame.first, frame.count);
-                if (st != HM_ENGINE_OK) return st;
-            }
-        }
-        if (cache_prefill) {
-            for (const auto &run : runs) {
-                auto &seq = *e.slot_seq[run.seqslot];
-                for (auto [end, id] : seq.captures) {
-                    if (yoco.active()) {
-                        auto live = yoco.spans(kLayers - 1, end - run.p0 - 1, 1);
-                        if (live.size() != 1 || live.begin()->kv_only) return HM_ENGINE_E_PROTOCOL;
-                    }
-                    st = capture_prefix(e, seq, id, run.row0 + end - run.p0 - 1);
-                    if (st != HM_ENGINE_OK) return st;
-                }
-                seq.captures.size = 0;
-                if (run.p0 + run.count >= seq.prefix_end) {
-                    seq.cuts = {};
-                    seq.prefix_end = 0;
-                }
-            }
-        }
-    }
     return finish();
 }
 

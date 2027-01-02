@@ -109,8 +109,6 @@ hm_status_t hm_zip3_gemv_bf16(hm_context, const hm_bf16 *x, hm_zip3 w, hm_bf16 *
                               uint32_t k);
 hm_status_t hm_zip3_gemm(hm_context, const hm_bf16 *x, hm_zip3 w, float *y, uint32_t m, uint32_t n,
                          uint32_t k);
-hm_status_t hm_zip3_gemm_cached(hm_context, const hm_bf16 *x, hm_zip3 w, float *y, uint32_t m,
-                                uint32_t n, uint32_t k);
 hm_status_t hm_zip3_gemm_bf16(hm_context, const hm_bf16 *x, hm_zip3 w, hm_bf16 *y, uint32_t m,
                               uint32_t n, uint32_t k);
 // row_ids[count] selects rows of [total_n,k] in output order, including repeats.
@@ -124,8 +122,6 @@ hm_status_t hm_mode_a_gemv(hm_context, const hm_bf16 *x, hm_mode_a w, float *y, 
                            uint32_t k);
 hm_status_t hm_bf16_gemm(hm_context, const hm_bf16 *x, const hm_bf16 *w, float *y, uint32_t m,
                          uint32_t n, uint32_t k);
-hm_status_t hm_bf16_gemm_cached(hm_context, const hm_bf16 *x, const hm_bf16 *w, float *y,
-                                uint32_t m, uint32_t n, uint32_t k);
 // Same FP32 accumulation, rounded once on store. GEMV requires K%32=0.
 // GEMM requires K%16=0 and 16-byte aligned inputs.
 hm_status_t hm_bf16_gemv_bf16(hm_context, const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y,
@@ -352,7 +348,7 @@ hm_status_t hm_zip3_gemm_pair_bf16(hm_context, const hm_bf16 *x, hm_zip3 a, hm_z
                                    hm_bf16 *ya, hm_bf16 *yb, uint32_t m, uint32_t na,
                                    uint32_t nb, uint32_t k);
 
-// Decode M=2..16, topk=6. Select routes and build the validated schedule
+// Decode M=2..8, topk=6. Select routes and build the validated schedule
 // in one block, then enqueue the same projections as hm_moe_decode_dedup.
 // The writable outputs ids and routes replace p.ids and p.routes. With
 // round_bf16=1 route weights are rounded to BF16 and expanded to FP32.

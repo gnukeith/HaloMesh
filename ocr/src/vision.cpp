@@ -1,5 +1,4 @@
 #include "vision.hpp"
-#include "vision_values.hpp"
 #include "kernels.hpp"
 
 #include <algorithm>
@@ -158,6 +157,20 @@ std::vector<uint16_t> patch_weights_rgbx(const RecognitionModel &model) {
             for (size_t ch = 0; ch < 3; ++ch)
                 dst[(h * area + i) * 4 + ch] = src[(h * 3 + ch) * area + i];
     return dst;
+}
+
+// Preserve the two independent FP32 accumulators of the padded vision
+// value reduction. All inputs are BF16 values represented in FP32.
+void weighted_values(const float *weights, const float *v, float *out, uint32_t n, uint32_t width) {
+    for (uint32_t col = 0; col < width; col += 16) {
+        float even[16]{}, odd[16]{};
+        for (uint32_t k = 0; k < n; ++k) {
+            float *sum = (k & 1) ? odd : even;
+            const float *row = v + size_t(k) * width + col;
+            for (int j = 0; j < 16; ++j) sum[j] += weights[k] * row[j];
+        }
+        for (int j = 0; j < 16; ++j) out[col + j] = even[j] + odd[j];
+    }
 }
 
 void scrub_vec(std::vector<float> &v) {
@@ -805,8 +818,8 @@ hm_ocr_status_t run_vision_encoder(const RecognitionModel &model,
                             attn_ok.store(false, std::memory_order_relaxed);
                             return;
                         }
+                        weighted_values(row, vh, oh + size_t(lo + r) * hd_pad, N, hd_pad);
                     }
-                    detail::weighted_values(sc, vh, oh + size_t(lo) * hd_pad, rows, N, hd_pad);
                 }
                 for (uint32_t p = 0; p < N; ++p) {
                     std::memcpy(attn_out.data() + static_cast<size_t>(p) * H + hoff,

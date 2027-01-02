@@ -7,7 +7,6 @@
         hm_engine_create;
         hm_engine_destroy;
         hm_engine_free;
-        hm_engine_health;
         hm_engine_load_shards;
         hm_engine_purge_scope;
         hm_engine_run_worker_loop;

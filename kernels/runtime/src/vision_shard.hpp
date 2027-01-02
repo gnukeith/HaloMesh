@@ -20,7 +20,7 @@ struct LoadArenaLayout {
     uint64_t resident_total_bytes; /* equals the old monolithic allocation */
 };
 
-inline LoadArenaLayout load_arena_layout(const uint64_t *section_sizes) {
+inline LoadArenaLayout load_arena_layout(const uint64_t section_sizes[4]) {
     LoadArenaLayout layout{};
     uint64_t total = 0;
     for (int k = 0; k < 2; ++k) {
