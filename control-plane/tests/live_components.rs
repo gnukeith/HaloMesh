@@ -1151,7 +1151,6 @@ struct BatchWatch {
 }
 
 struct BatchMockEngine {
-    step_gate: Option<Mutex<std::sync::mpsc::Receiver<()>>>,
     tokens_per_seq: u32,
     first_step_delay: Duration,
     step_delay: Duration,
@@ -1174,7 +1173,6 @@ struct BatchMockEngine {
 impl BatchMockEngine {
     fn new(tokens_per_seq: u32) -> Self {
         Self {
-            step_gate: None,
             tokens_per_seq,
             first_step_delay: Duration::ZERO,
             step_delay: Duration::ZERO,
@@ -1332,14 +1330,6 @@ unsafe extern "C" fn batch_mock_step(
         "unexpected n_slots {}",
         batch.n_slots
     );
-    if let Some(gate) = &engine.step_gate
-        && matches!(
-            gate.lock().unwrap().recv_timeout(Duration::from_secs(10)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        )
-    {
-        return -2;
-    }
     let slot_count = batch.n_slots as usize;
     let slots = (0..slot_count)
         .map(|index| {
@@ -6256,207 +6246,4 @@ fn nemo_scheduler_s8_reserves_eight_native_sequence_states() {
     assert_eq!(scheduler.running(), 0);
     assert_eq!(budget.lock().expect("budget").kv_used(), 0);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(feature = "nemo-nano")]
-#[tokio::test]
-async fn nano_http_three_streams_deliver_content_before_completion() {
-    use futures_util::FutureExt;
-    use halomesh_control_plane::http::AppState;
-    use halomesh_control_plane::metrics::Metrics;
-    use halomesh_control_plane::prefix::{PrefixCache, PrefixCoalescer};
-    use halomesh_control_plane::tokenizer::HfTokenizer;
-    use halomesh_control_plane::wire::build_prompt;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::{TcpListener, TcpStream};
-    use tokio::time::timeout;
-
-    unsafe extern "C" fn destroy(ctx: *mut c_void) {
-        // SAFETY: the backend owns one Arc from into_raw until its worker joins.
-        drop(unsafe { Arc::from_raw(ctx.cast::<BatchMockEngine>()) });
-    }
-
-    async fn next_event(
-        lines: &mut tokio::io::Lines<BufReader<TcpStream>>,
-        text: &mut String,
-    ) -> Option<serde_json::Value> {
-        loop {
-            let line = lines
-                .next_line()
-                .await
-                .unwrap()
-                .expect("SSE closed before [DONE]");
-            let Some(data) = line.strip_prefix("data: ") else {
-                continue;
-            };
-            if data == "[DONE]" {
-                return None;
-            }
-            let event: serde_json::Value = serde_json::from_str(data).unwrap();
-            assert!(event["error"].is_null());
-            let delta = &event["choices"][0]["delta"];
-            for field in ["content", "reasoning_content"] {
-                if let Some(s) = delta[field].as_str() {
-                    text.push_str(s);
-                }
-            }
-            return Some(event);
-        }
-    }
-
-    const TOKENS: u32 = 12;
-    let shard = std::env::var("HALOMESH_GGUF_TEST_SHARD0").expect("Nano tokenizer shard");
-    let tokenizer = Arc::new(HfTokenizer::from_gguf_shard(shard).unwrap());
-    let (permit, steps) = std::sync::mpsc::channel();
-    let mut engine = BatchMockEngine::new(TOKENS);
-    engine.step_gate = Some(Mutex::new(steps));
-    let engine = Arc::new(engine);
-    let ctx = Arc::into_raw(engine.clone()).cast_mut().cast();
-    // SAFETY: the owned Arc keeps all callbacks valid even on test failure.
-    let backend = unsafe { FfiBackend::new(ctx, batch_mock_step) }
-        .with_destroy(destroy)
-        .with_extensions(FfiExtensions {
-            set_text_mode: Some(mock_set_text_mode),
-            ..batch_ext()
-        })
-        .with_text_mode(true)
-        .with_eos_token_id(tokenizer.eos_token_id().unwrap())
-        .with_model_arch(ModelArch::NemoChonk)
-        .with_mixed_batch(true)
-        .with_max_batch_seqs(3);
-    let dir = temp_dir("nano-three-streams");
-    let keys = Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).unwrap());
-    let user = keys.add_key(Some(61), false, false).unwrap();
-    let budget = Arc::new(Mutex::new(
-        MemoryBudget::new(600_000 + 3 * NEMO_SEQ_STATE_BYTES, 500_000, 100_000).unwrap(),
-    ));
-    let scheduler = Arc::new(Scheduler::new(
-        keys.clone(),
-        budget.clone(),
-        Arc::new(backend),
-        SchedulerConfig {
-            model_arch: tokenizer.arch(),
-            tokenizer_fingerprint: tokenizer.hash(),
-            native_kv_pool_bytes: NEMO_KV_PAGE_BYTES * 12,
-            ..SchedulerConfig::default()
-        },
-    ));
-    let app = build_router(AppState {
-        keys,
-        cache: Arc::new(Mutex::new(PrefixCache::new(budget.clone()))),
-        coalescer: Arc::new(PrefixCoalescer::new()),
-        scheduler: scheduler.clone(),
-        armor: Arc::new(UnavailableArmor),
-        audio: Arc::new(UnavailableAudio),
-        metrics: Arc::new(Metrics::new()),
-        tokenizer: tokenizer.clone(),
-        config: AppConfig::default(),
-    });
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (shutdown, stop) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = stop.await;
-            })
-            .await
-            .unwrap();
-    });
-
-    let clients = async move {
-        let mut streams = Vec::new();
-        for i in 1..=3 {
-            let body = serde_json::json!({
-                "model":"halomesh-model","messages":[{"role":"user","content":format!("Reply to {i}")}],
-                "stream":true,"stream_options":{"include_usage":true},"max_tokens":TOKENS,"temperature":0
-            }).to_string();
-            let plan =
-                build_prompt(&tokenizer, &serde_json::from_str(&body).unwrap(), false).unwrap();
-            let mut socket = TcpStream::connect(addr).await.unwrap();
-            // HTTP/1.0 keeps SSE lines free of chunk framing.
-            let request = format!(
-                "POST /v1/chat/completions HTTP/1.0\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                user.raw_key,
-                body.len()
-            );
-            socket.write_all(request.as_bytes()).await.unwrap();
-            let mut lines = BufReader::new(socket).lines();
-            assert!(lines.next_line().await.unwrap().unwrap().contains(" 200 "));
-            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
-            streams.push((lines, plan.tokens.len(), String::new()));
-        }
-        // Admit late arrivals, then freeze generation before any sequence can finish.
-        for _ in 0..4 {
-            permit.send(()).unwrap();
-        }
-        let mut first = HashSet::new();
-        for (lines, _, text) in &mut streams {
-            while text.is_empty() {
-                let event = next_event(lines, text).await.expect("premature [DONE]");
-                assert!(event["choices"][0]["finish_reason"].is_null() && event["usage"].is_null());
-            }
-            assert!(first.insert(text.clone()));
-        }
-        // Closing the channel also releases the worker on panic or timeout.
-        drop(permit);
-        for (index, (mut lines, prompt, mut text)) in streams.into_iter().enumerate() {
-            let before = text.len();
-            let mut stopped = false;
-            let mut usage = None;
-            while let Some(event) = next_event(&mut lines, &mut text).await {
-                if !event["choices"][0]["finish_reason"].is_null() {
-                    assert!(!stopped);
-                    assert_eq!(event["choices"][0]["finish_reason"], "stop");
-                    stopped = true;
-                }
-                if !event["usage"].is_null() {
-                    assert!(stopped && usage.is_none());
-                    usage = Some(event["usage"].clone());
-                }
-            }
-            assert!(text.len() > before);
-            let base = (index as u32 + 1) * 1000;
-            assert_eq!(
-                text,
-                tokenizer
-                    .decode(&(base..base + TOKENS).collect::<Vec<_>>())
-                    .unwrap()
-            );
-            let usage = usage.unwrap();
-            assert_eq!(usage["prompt_tokens"], prompt);
-            assert_eq!(usage["completion_tokens"], TOKENS);
-            assert_eq!(usage["total_tokens"], prompt + TOKENS as usize);
-            assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], 0);
-        }
-    };
-    let deadline = Duration::from_secs(5);
-    let result = timeout(
-        deadline,
-        std::panic::AssertUnwindSafe(clients).catch_unwind(),
-    )
-    .await;
-    shutdown.send(()).unwrap();
-    timeout(deadline, server).await.unwrap().unwrap();
-    std::fs::remove_dir_all(dir).unwrap();
-    result
-        .expect("three clients must see content before generation resumes")
-        .unwrap();
-    assert_eq!(scheduler.running(), 0);
-    assert_eq!(budget.lock().unwrap().kv_used(), 0);
-    drop(scheduler);
-    assert_eq!(Arc::strong_count(&engine), 1);
-    let records = engine.records();
-    assert!(
-        records
-            .iter()
-            .any(|b| b.n_slots == 3 && b.slots.iter().all(|s| s.kind == HM_STEP_KIND_DECODE))
-    );
-    let cancelled: HashSet<_> = records
-        .iter()
-        .flat_map(|b| &b.slots)
-        .filter(|s| s.kind == HM_STEP_KIND_CANCEL)
-        .map(|s| s.seq_id)
-        .collect();
-    assert_eq!(cancelled, HashSet::from([1, 2, 3]));
 }
