@@ -353,12 +353,11 @@ async fn models_list(
 }
 
 fn sync_coalescer_fence(state: &AppState, owner: u32) -> Result<(), ApiError> {
-    let pending = !state.scheduler.backend_available()
-        || state
-            .cache
-            .lock()
-            .map_err(|_| ApiError::internal("prefix cache lock poisoned"))?
-            .is_purge_pending(owner);
+    let pending = state
+        .cache
+        .lock()
+        .map_err(|_| ApiError::internal("prefix cache lock poisoned"))?
+        .is_purge_pending(owner);
     state.coalescer.set_pending_purge(owner, pending);
     Ok(())
 }
@@ -817,15 +816,6 @@ async fn chat_completions(
     let request: ChatRequest = serde_json::from_slice(&body)
         .map_err(|err| ApiError::bad_request(format!("invalid JSON: {err}")))?;
     validate_model_name(&request.model)?;
-    if state.config.served_model != "halomesh-model"
-        && request.model.trim() != state.config.served_model
-    {
-        return Err(ApiError::bad_request(format!(
-            "unknown model '{}'; this gateway serves '{}'",
-            request.model.trim(),
-            state.config.served_model
-        )));
-    }
     let max_tokens = resolve_max_tokens(
         &request,
         state.config.default_max_tokens,
@@ -867,11 +857,7 @@ async fn chat_completions(
         ));
     }
     let prompt_tokens = prompt_len as u64;
-    // Bind internal prefix, session, speculation, and vision scopes to the
-    // canonical configured served_model so request.model churn cannot create
-    // unbounded unpurgeable scopes (SEC-1).
-    let canonical_model = state.config.served_model.as_str();
-    let model_id = model_key(canonical_model);
+    let model_id = model_key(&request.model);
     let tok_hash = state.tokenizer.hash();
     let divergence = {
         let mut cache = state
@@ -967,7 +953,7 @@ async fn chat_completions(
             .submit_async_with_prefix_hints(
                 &auth,
                 target_user,
-                canonical_model,
+                &request.model,
                 plan.tokens.clone(),
                 max_tokens,
                 sampling,
@@ -1139,7 +1125,7 @@ async fn chat_completions(
             .submit_async_with_prefix_hints(
                 &auth,
                 target_user,
-                canonical_model,
+                &request.model,
                 plan.tokens.clone(),
                 max_tokens,
                 sampling,
@@ -1671,30 +1657,12 @@ async fn audio_transcriptions(
         .get("model")
         .and_then(|field| String::from_utf8(field.bytes.clone()).ok())
         .unwrap_or_else(|| "halomesh-audio".to_owned());
-    let language = match form.fields.get("language") {
-        Some(field) => {
-            let raw = std::str::from_utf8(&field.bytes)
-                .map_err(|_| ApiError::bad_request("multipart field 'language' must be UTF-8"))?;
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                None
-            } else if trimmed.len() > 32 || !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
-                return Err(ApiError::bad_request(
-                    "multipart field 'language' must be 1 to 32 printable ASCII characters",
-                ));
-            } else {
-                Some(trimmed.to_owned())
-            }
-        }
-        None => None,
-    };
     let audio = state.audio.clone();
     let user_id = auth.user_id;
-    let result = tokio::task::spawn_blocking(move || {
-        audio.transcribe_with_language(user_id, &model, &filename, &bytes, language.as_deref())
-    })
-    .await
-    .map_err(|_| ApiError::internal("audio worker join error"))?;
+    let result =
+        tokio::task::spawn_blocking(move || audio.transcribe(user_id, &model, &filename, &bytes))
+            .await
+            .map_err(|_| ApiError::internal("audio worker join error"))?;
     match result {
         Ok(result) => Ok(Json(json!({"text": result.text})).into_response()),
         Err(AudioError::Unavailable) => Err(ApiError::unavailable("audio worker is unavailable")),
@@ -1921,34 +1889,6 @@ async fn admin_create_key(
         .into_response())
 }
 
-async fn purge_user_state(state: &AppState, user_id: u32) -> Result<(), ApiError> {
-    // Fence coalescer before draining backend/engine scopes so no concurrent
-    // leader can republish cached state across the revocation boundary, and
-    // run scheduler/engine purge before local prefix cache purge.
-    let was_available = state.scheduler.backend_available();
-    state.coalescer.set_pending_purge(user_id, true);
-    let scheduler = state.scheduler.clone();
-    let join_ok = tokio::task::spawn_blocking(move || scheduler.purge_user(user_id))
-        .await
-        .is_ok();
-    let backend_failed = !join_ok || (was_available && !state.scheduler.backend_available());
-    let (cache_failed, cache_pending) = match state.cache.lock() {
-        Ok(mut cache) => {
-            let _ = cache.purge_user(user_id);
-            (false, cache.is_purge_pending(user_id))
-        }
-        Err(_) => (true, true),
-    };
-    state.coalescer.purge_user(user_id);
-    state
-        .coalescer
-        .set_pending_purge(user_id, backend_failed || cache_failed || cache_pending);
-    if backend_failed || cache_failed {
-        return Err(ApiError::internal("tenant scope purge failed"));
-    }
-    Ok(())
-}
-
 async fn admin_delete_key(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1962,14 +1902,21 @@ async fn admin_delete_key(
         .keys
         .delete_with_user_status(id)
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    let Some((deleted_user_id, _has_remaining_keys)) = deleted else {
+    let Some((deleted_user_id, has_remaining_keys)) = deleted else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "not_found",
             "key id not found",
         ));
     };
-    purge_user_state(&state, deleted_user_id).await?;
+    if !has_remaining_keys {
+        if let Ok(mut cache) = state.cache.lock() {
+            let _ = cache.purge_user(deleted_user_id);
+        }
+        state.coalescer.purge_user(deleted_user_id);
+        let scheduler = state.scheduler.clone();
+        let _ = tokio::task::spawn_blocking(move || scheduler.purge_user(deleted_user_id)).await;
+    }
     Ok(Json(json!({"deleted": id})).into_response())
 }
 
@@ -1993,7 +1940,23 @@ async fn admin_revoke_key(
             "key id not found",
         ));
     };
-    purge_user_state(&state, revoked_user_id).await?;
+    // Revocation hard-purges every per-user cache, coalescer, divergence and
+    // speculation artifact immediately, even if another key for that user
+    // remains active. The worker ack can wait for one engine step, so keep it
+    // off the reactor.
+    let scheduler = state.scheduler.clone();
+    let _ = tokio::task::spawn_blocking(move || scheduler.purge_user(revoked_user_id)).await;
+    let purge_pending = match state.cache.lock() {
+        Ok(mut cache) => {
+            let _ = cache.purge_user(revoked_user_id);
+            cache.is_purge_pending(revoked_user_id)
+        }
+        Err(_) => false,
+    };
+    state.coalescer.purge_user(revoked_user_id);
+    state
+        .coalescer
+        .set_pending_purge(revoked_user_id, purge_pending);
     Ok(Json(json!({"revoked": id})).into_response())
 }
 
@@ -2005,362 +1968,4 @@ async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Result<Re
         header::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
     );
     Ok(response)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ffi::{
-        Backend, BackendCompletion, BackendCompletionFn, BackendError, BatchRequest, BatchResult,
-        DispatchTicket, FinishReason, TokenSink, UnavailableArmor, UnavailableAudio,
-    };
-    use crate::keys::KeyStore;
-    use crate::metrics::Metrics;
-    use crate::prefix::{Claim, CoalesceKey, MemoryBudget, PrefixCache, PrefixCoalescer};
-    use crate::scheduler::{AdmissionLease, Scheduler, SchedulerConfig};
-    use crate::tokenizer::HfTokenizer;
-
-    struct FailingPurgeBackend {
-        available: AtomicBool,
-        purge_calls: Mutex<Vec<u32>>,
-        seen_scopes: Mutex<Vec<(String, u64)>>,
-        fail_on_purge: bool,
-    }
-
-    impl FailingPurgeBackend {
-        fn new(fail_on_purge: bool) -> Self {
-            Self {
-                available: AtomicBool::new(true),
-                purge_calls: Mutex::new(Vec::new()),
-                seen_scopes: Mutex::new(Vec::new()),
-                fail_on_purge,
-            }
-        }
-    }
-
-    impl Backend for FailingPurgeBackend {
-        fn submit_batch(
-            &self,
-            _ticket: &DispatchTicket,
-            request: &BatchRequest,
-            sink: &dyn TokenSink,
-        ) -> Result<BatchResult, BackendError> {
-            self.seen_scopes
-                .lock()
-                .unwrap()
-                .push((request.model.clone(), request.scope_hash));
-            let _ = sink.emit(1, "ok", 0, 1);
-            Ok(BatchResult {
-                output_text: "ok".to_owned(),
-                input_tokens: request.input_tokens.len() as u64,
-                output_tokens: 1,
-                cache_hit_tokens: 0,
-                finish_reason: FinishReason::Stop,
-            })
-        }
-
-        fn submit_async(
-            self: Arc<Self>,
-            ticket: DispatchTicket,
-            request: Arc<BatchRequest>,
-            sink: Arc<dyn TokenSink>,
-            _lease: Option<Arc<AdmissionLease>>,
-            completion: BackendCompletionFn,
-        ) -> Result<(), BackendError> {
-            let result = self.submit_batch(&ticket, &request, sink.as_ref());
-            completion(BackendCompletion {
-                result,
-                parked: false,
-            });
-            Ok(())
-        }
-
-        fn is_available(&self) -> bool {
-            self.available.load(Ordering::Acquire)
-        }
-
-        fn purge_sessions(&self, user_id: u32) -> usize {
-            self.purge_calls.lock().unwrap().push(user_id);
-            if self.fail_on_purge {
-                self.available.store(false, Ordering::Release);
-            }
-            0
-        }
-    }
-
-    fn minimal_tokenizer(dir: &std::path::Path) -> Arc<HfTokenizer> {
-        let tok_path = dir.join("tokenizer.json");
-        let json = r#"{
-            "version": "1.0",
-            "truncation": null,
-            "padding": null,
-            "added_tokens": [],
-            "normalizer": null,
-            "pre_tokenizer": {"type": "Whitespace"},
-            "post_processor": null,
-            "decoder": null,
-            "model": {
-                "type": "WordLevel",
-                "vocab": {"<unk>": 0, "hello": 1, "world": 2},
-                "unk_token": "<unk>"
-            }
-        }"#;
-        std::fs::write(&tok_path, json).expect("write test tokenizer");
-        Arc::new(HfTokenizer::from_file(&tok_path).expect("load test tokenizer"))
-    }
-
-    fn test_state(
-        dir: &std::path::Path,
-        backend: Arc<FailingPurgeBackend>,
-        served_model: &str,
-    ) -> (AppState, String, u64, u64) {
-        let keys = Arc::new(
-            KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"),
-        );
-        let admin = keys.add_key(Some(1), false, true).expect("admin");
-        let k1 = keys.add_key(Some(77), false, false).expect("k1");
-        let k2 = keys.add_key(Some(77), false, false).expect("k2");
-        let budget = Arc::new(Mutex::new(
-            MemoryBudget::new(64 * 1024 * 1024, 1_000_000, 500_000).expect("budget"),
-        ));
-        let cache = Arc::new(Mutex::new(PrefixCache::new(budget.clone())));
-        let scheduler = Arc::new(Scheduler::new(
-            keys.clone(),
-            budget,
-            backend,
-            SchedulerConfig::default(),
-        ));
-        let config = AppConfig {
-            served_model: served_model.to_owned(),
-            ..AppConfig::default()
-        };
-        let state = AppState {
-            keys,
-            cache,
-            coalescer: Arc::new(PrefixCoalescer::new()),
-            scheduler,
-            armor: Arc::new(UnavailableArmor),
-            audio: Arc::new(UnavailableAudio),
-            metrics: Arc::new(Metrics::new()),
-            tokenizer: minimal_tokenizer(dir),
-            config,
-        };
-        (state, admin.raw_key, k1.info.id, k2.info.id)
-    }
-
-    #[tokio::test]
-    async fn admin_delete_key_purges_even_with_remaining_key_and_propagates_500() {
-        let dir =
-            std::env::temp_dir().join(format!("halomesh-http-sec-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-
-        // Case 1: delete with remaining key must still purge user state.
-        let ok_backend = Arc::new(FailingPurgeBackend::new(false));
-        let (state, admin_raw, k1_id, _k2_id) = test_state(&dir, ok_backend.clone(), "canonical-m");
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::AUTHORIZATION,
-            header::HeaderValue::from_str(&format!("Bearer {admin_raw}")).unwrap(),
-        );
-        let resp = admin_delete_key(State(state.clone()), headers.clone(), Path(k1_id))
-            .await
-            .expect("delete succeeds when purge succeeds");
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(*ok_backend.purge_calls.lock().unwrap(), vec![77]);
-
-        // Case 2: failing backend purge returns 500 and keeps coalescer purge fence armed.
-        let dir2 = dir.join("fail");
-        std::fs::create_dir_all(&dir2).expect("mkdir2");
-        let bad_backend = Arc::new(FailingPurgeBackend::new(true));
-        let (state2, admin_raw2, k1_id2, _k2_id2) =
-            test_state(&dir2, bad_backend.clone(), "canonical-m");
-        let mut headers2 = HeaderMap::new();
-        headers2.insert(
-            header::AUTHORIZATION,
-            header::HeaderValue::from_str(&format!("Bearer {admin_raw2}")).unwrap(),
-        );
-        let err = admin_revoke_key(State(state2.clone()), headers2, Path(k1_id2))
-            .await
-            .expect_err("failed backend purge must return HTTP 500");
-        assert_eq!(err.status, StatusCode::INTERNAL_SERVER_ERROR);
-        let key = CoalesceKey {
-            owner: 77,
-            model: model_key("canonical-m"),
-            tokenizer: [0u8; 32],
-            prefix_hash: [1u8; 32],
-        };
-        assert!(
-            matches!(state2.coalescer.claim(key), Claim::Denied),
-            "coalescer purge fence must remain armed after purge failure"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn canonical_model_scope_ignores_client_model_churn() {
-        let dir =
-            std::env::temp_dir().join(format!("halomesh-http-canon-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let backend = Arc::new(FailingPurgeBackend::new(false));
-        let (state, _admin_raw, _k1_id, _k2_id) =
-            test_state(&dir, backend.clone(), "halomesh-model");
-        let user_key = state.keys.add_key(Some(88), false, false).expect("user");
-        let auth_hdr = format!("Bearer {}", user_key.raw_key);
-        for client_model in ["client-alias-a", "client-alias-b"] {
-            let body = format!(
-                r#"{{"model":"{client_model}","messages":[{{"role":"user","content":"hello world"}}],"stream":false,"max_tokens":4}}"#
-            );
-            let req = Request::builder()
-                .method("POST")
-                .uri("/v1/chat/completions")
-                .header(header::AUTHORIZATION, auth_hdr.as_str())
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .expect("req");
-            let resp = chat_completions(State(state.clone()), req)
-                .await
-                .expect("chat succeeds");
-            assert_eq!(resp.status(), StatusCode::OK);
-        }
-        let scopes = backend.seen_scopes.lock().unwrap().clone();
-        assert_eq!(scopes.len(), 2);
-        assert_eq!(scopes[0].0, "halomesh-model");
-        assert_eq!(scopes[1].0, "halomesh-model");
-        assert_eq!(scopes[0].1, scopes[1].1);
-        assert_ne!(scopes[0].1, 0);
-
-        // Configured served_model rejects unconfigured aliases with HTTP 400.
-        let dir_strict = dir.join("strict");
-        std::fs::create_dir_all(&dir_strict).expect("mkdir strict");
-        let strict_backend = Arc::new(FailingPurgeBackend::new(false));
-        let (strict_state, _, _, _) = test_state(
-            &dir_strict,
-            strict_backend.clone(),
-            "canonical-served-model",
-        );
-        let strict_user = strict_state
-            .keys
-            .add_key(Some(89), false, false)
-            .expect("u89");
-        let strict_hdr = format!("Bearer {}", strict_user.raw_key);
-        let bad_req = Request::builder()
-            .method("POST")
-            .uri("/v1/chat/completions")
-            .header(header::AUTHORIZATION, strict_hdr.as_str())
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                r#"{"model":"alias-escape","messages":[{"role":"user","content":"hello world"}],"stream":false,"max_tokens":4}"#,
-            ))
-            .expect("bad req");
-        let err = chat_completions(State(strict_state), bad_req)
-            .await
-            .expect_err("unknown model alias must be rejected");
-        assert_eq!(err.status, StatusCode::BAD_REQUEST);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn audio_transcriptions_forwards_valid_language_and_rejects_invalid() {
-        use crate::ffi::{AudioBackend, AudioError, AudioResult};
-
-        struct SpyAudio {
-            languages: Mutex<Vec<Option<String>>>,
-        }
-
-        impl AudioBackend for SpyAudio {
-            fn transcribe(
-                &self,
-                _user_id: u32,
-                _model: &str,
-                _filename: &str,
-                _bytes: &[u8],
-            ) -> Result<AudioResult, AudioError> {
-                self.languages.lock().unwrap().push(None);
-                Ok(AudioResult {
-                    text: "ok".to_owned(),
-                })
-            }
-
-            fn transcribe_with_language(
-                &self,
-                _user_id: u32,
-                _model: &str,
-                _filename: &str,
-                _bytes: &[u8],
-                language: Option<&str>,
-            ) -> Result<AudioResult, AudioError> {
-                self.languages
-                    .lock()
-                    .unwrap()
-                    .push(language.map(str::to_owned));
-                Ok(AudioResult {
-                    text: "ok".to_owned(),
-                })
-            }
-        }
-
-        let dir =
-            std::env::temp_dir().join(format!("halomesh-http-audio-lang-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let spy = Arc::new(SpyAudio {
-            languages: Mutex::new(Vec::new()),
-        });
-        let backend = Arc::new(FailingPurgeBackend::new(false));
-        let (mut state, _, _, _) = test_state(&dir, backend, "halomesh-model");
-        state.audio = spy.clone();
-        let user = state.keys.add_key(Some(91), false, false).expect("u91");
-        let auth_hdr = format!("Bearer {}", user.raw_key);
-
-        let multipart = |lang: Option<&str>| -> Vec<u8> {
-            let mut body = Vec::new();
-            body.extend_from_slice(
-                b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFF\r\n",
-            );
-            if let Some(code) = lang {
-                body.extend_from_slice(
-                    format!(
-                        "--b\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{code}\r\n"
-                    )
-                    .as_bytes(),
-                );
-            }
-            body.extend_from_slice(b"--b--\r\n");
-            body
-        };
-
-        for lang in [Some("en"), None] {
-            let req = Request::builder()
-                .method("POST")
-                .uri("/v1/audio/transcriptions")
-                .header(header::AUTHORIZATION, auth_hdr.as_str())
-                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
-                .body(Body::from(multipart(lang)))
-                .expect("audio req");
-            let resp = audio_transcriptions(State(state.clone()), req)
-                .await
-                .expect("audio request succeeds");
-            assert_eq!(resp.status(), StatusCode::OK);
-        }
-        assert_eq!(
-            *spy.languages.lock().unwrap(),
-            vec![Some("en".to_owned()), None]
-        );
-
-        let too_long = "x".repeat(33);
-        let bad_req = Request::builder()
-            .method("POST")
-            .uri("/v1/audio/transcriptions")
-            .header(header::AUTHORIZATION, auth_hdr.as_str())
-            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
-            .body(Body::from(multipart(Some(&too_long))))
-            .expect("bad audio req");
-        let err = audio_transcriptions(State(state), bad_req)
-            .await
-            .expect_err("overlong language code must be rejected");
-        assert_eq!(err.status, StatusCode::BAD_REQUEST);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

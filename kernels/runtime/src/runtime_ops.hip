@@ -1,5 +1,7 @@
 #include "../../hip/common.hpp"
 #include "runtime_internal.hpp"
+#include "vision_order.hpp"
+#include "vision_v1b.hpp"
 
 namespace hmrt {
 namespace ops {
@@ -1293,6 +1295,552 @@ __global__ void k_vision_rope(uint16_t *x, uint32_t n_h, uint32_t n_w, uint32_t 
     }
     (void)n_h;
 }
+__global__ void k_vision_rope_range(uint16_t *x, uint32_t row_off, uint32_t n_w) {
+    uint32_t tok = row_off + blockIdx.x, t = threadIdx.x;
+    uint32_t pair = t % 32u, h = t / 32u;
+    if (h >= 16u) return;
+    uint32_t ih = tok / n_w, iw = tok % n_w;
+    float pos = float(pair < 16u ? ih : iw);
+    float phase = pos * kVisionInv[pair % 16u];
+    float s, c;
+    sincosf(phase, &s, &c);
+    for (int part = 0; part < 2; ++part) {
+        uint16_t *p = x + size_t(tok) * 3072u + size_t(part) * 1024u + size_t(h) * 64u;
+        float a = expand(p[pair]), b = expand(p[pair + 32u]);
+        p[pair] = bf16(a * c - b * s);
+        p[pair + 32u] = bf16(b * c + a * s);
+    }
+}
+
+using VisionEight = uint16_t __attribute__((ext_vector_type(8)));
+
+// Workgroup release-acquire global fence for gfx11 WGP mode (two CUs share GL1
+// and LDS, not L0): drain all stores to GL1 before s_barrier, then invalidate L0
+// after s_barrier so no wave can read a stale pre-barrier L0 line.
+__device__ __forceinline__ void vision_sync_wg_global() {
+    __threadfence_block();
+    hm::sync_lds();
+    __threadfence_block();
+}
+
+// Exact bit-for-bit match to ops.hip:rms_body<true, false> for width == 1024, eps == 1e-6f.
+// Must be invoked with all threads in the workgroup reaching the sync_lds() barriers.
+__device__ __forceinline__ void vision_rms_pair_1024(const uint16_t *x, const uint16_t *w,
+                                                     uint16_t *y, uint32_t row0, uint32_t rows,
+                                                     uint32_t n_rows, float sums[2][4],
+                                                     unsigned *err) {
+    unsigned tid = threadIdx.x;
+    unsigned grp = tid >> 7;     // 0 or 1 (2 rows in parallel across 256 threads)
+    unsigned ltid = tid & 127u;  // 0..127 (4 waves of 32 lanes)
+    unsigned i = ltid * 8u;
+    for (unsigned r_loc = grp; r_loc < rows; r_loc += 2u) {
+        uint32_t r = row0 + r_loc;
+        bool live = r < n_rows;
+        VisionEight v{};
+        float ss = 0.f;
+        if (live) {
+            v = hm::load<VisionEight>(x + size_t(r) * 1024u + i);
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) {
+                float f = expand(v[j]);
+                ss = fmaf(f, f, ss);
+            }
+        }
+        ss = hm::sum_wave(ss);
+        if ((ltid & 31u) == 0u) sums[grp][ltid >> 5] = ss;
+        hm::sync_lds();
+        if (live) {
+            float sum = (sums[grp][0] + sums[grp][2]) + (sums[grp][1] + sums[grp][3]);
+            if (!isfinite(sum)) hm::reject(err);
+            float inv = rsqrtf(sum / 1024.f + 1e-6f);
+            VisionEight weights = hm::load<VisionEight>(w + i);
+            bool invalid = false;
+#pragma unroll
+            for (unsigned j = 0; j < 8u; ++j) {
+                v[j] = bf16(expand(v[j]) * inv * expand(weights[j]));
+                invalid |= (v[j] & 0x7f80u) == 0x7f80u;
+            }
+            if (invalid) hm::reject(err);
+            __builtin_memcpy(__builtin_assume_aligned(y + size_t(r) * 1024u + i, 16), &v, sizeof(v));
+        }
+        hm::sync_lds();
+    }
+}
+
+enum class VisionGemmEp : unsigned { BiasCast = 0, ResAdd = 1, BiasGelu = 2 };
+
+// Ascending K16 WMMA 64x128 tile (256 threads, double-buffered BK=32, 24 KiB LDS -> 10 w/SIMD)
+// matching dense.hip:prefill_tile's exact K16 accumulation order, with fused V1b epilogues.
+template <VisionGemmEp Ep>
+__global__ __launch_bounds__(256)
+void k_vision_gemm_64x128(const uint16_t *x, const uint16_t *w, const uint16_t *bias,
+                          uint16_t *out, uint32_t m, uint32_t n, uint32_t k, unsigned *err) {
+    using Halves = struct { VisionEight lo, hi; };
+    __shared__ VisionEight panels[2][4][64u + 128u];
+    auto tile = hm::swizzle(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, false);
+    unsigned t = threadIdx.x, l = t % 16u, half = (t / 16u) % 2u, wave = t / 32u;
+    unsigned row = tile.row * 64u, col = tile.col * 128u;
+    unsigned ar = (wave / 2u) * 16u, bc = (wave % 2u) * 64u + l;
+    unsigned strip = t % 4u, first = t / 4u;
+    float __attribute__((ext_vector_type(8))) acc[4]{};
+
+    VisionEight next_x{}, next_w0{}, next_w1{};
+    auto fetch = [&](size_t z) {
+        size_t off = z + size_t(strip) * 8u;
+        unsigned r = row + first;
+        next_x = (r < m) ? hm::load<VisionEight>(x + size_t(r) * k + off) : VisionEight{};
+        unsigned c0 = col + first, c1 = col + 64u + first;
+        next_w0 = (c0 < n) ? hm::load<VisionEight>(w + size_t(c0) * k + off) : VisionEight{};
+        next_w1 = (c1 < n) ? hm::load<VisionEight>(w + size_t(c1) * k + off) : VisionEight{};
+    };
+    auto stage = [&](unsigned slot) {
+        panels[slot][strip][hm::strip_row(first, strip)] = next_x;
+        panels[slot][strip][64u + hm::strip_row(first, strip)] = next_w0;
+        panels[slot][strip][64u + hm::strip_row(64u + first, strip)] = next_w1;
+    };
+    auto compute = [&](unsigned slot) {
+#pragma unroll
+        for (unsigned h = 0; h < 2u; ++h) {
+            unsigned s = 2u * h;
+            auto get = [&](unsigned r_idx) {
+                Halves v{panels[slot][s][r_idx], panels[slot][s + 1u][r_idx ^ 2u]};
+                return __builtin_bit_cast(hm::BfFragment, v);
+            };
+            hm::BfFragment a = get(hm::strip_row(ar + l, s));
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) {
+                hm::BfFragment b = get(64u + hm::strip_row(bc + 16u * j, s));
+                acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[j]);
+                if (j == 1u) asm volatile("" : "+v"(acc[j]) : : "memory");
+            }
+#pragma unroll
+            for (unsigned j = 0; j < 4u; ++j) asm volatile("" : "+v"(acc[j]) : : "memory");
+        }
+    };
+
+    fetch(0u);
+    for (size_t z = 0; z < k; z += 32u) {
+        unsigned slot = (z / 32u) & 1u;
+        stage(slot);
+        hm::sync_lds();
+        if (z + 32u < k) fetch(z + 32u);
+        compute(slot);
+    }
+
+    bool invalid = false;
+#pragma unroll
+    for (unsigned j = 0; j < 4u; ++j) {
+        unsigned c = col + bc + 16u * j;
+        if (c >= n) continue;
+        float bv = 0.f;
+        if constexpr (Ep == VisionGemmEp::BiasCast || Ep == VisionGemmEp::BiasGelu)
+            bv = expand(bias[c]);
+#pragma unroll
+        for (unsigned d = 0; d < 8u; ++d) {
+            unsigned r = row + ar + 2u * d + half;
+            if (r >= m) continue;
+            float v = acc[j][d];
+            invalid |= !isfinite(v);
+            size_t idx = size_t(r) * n + c;
+            uint16_t res = 0u;
+            if constexpr (Ep == VisionGemmEp::BiasCast) {
+                res = bf16(v + bv);
+            } else if constexpr (Ep == VisionGemmEp::ResAdd) {
+                uint16_t b = bf16(v);
+                res = bf16(expand(out[idx]) + expand(b));
+            } else {
+                float u = expand(bf16(v + bv));
+                res = bf16(0.5f * u * (1.f + erff(u * 0.7071067811865476f)));
+            }
+            invalid |= (res & 0x7f80u) == 0x7f80u;
+            out[idx] = res;
+        }
+    }
+    if (invalid) hm::reject(err);
+}
+
+// Fused norm1 + wqkv + bias + 2D-RoPE (1 dispatch/block).
+// Normalizes each row tile once into y (L1/L2 hot), precomputes the 32 RoPE
+// sin/cos pairs once per token (16x fewer sincosf calls), then sweeps all
+// 24 128-col tiles in exact K16 WMMA order with in-register 2D-RoPE epilogue.
+template <unsigned Rows>
+__global__ __launch_bounds__(256)
+void k_vision_norm_wqkv_rope(const uint16_t *x, const uint16_t *norm1, uint16_t *y,
+                             const uint16_t *wqkv_w, const uint16_t *wqkv_b, uint16_t *qkv,
+                             uint32_t n_rows, uint32_t n_w, unsigned *err) {
+    static_assert(Rows == 32u || Rows == 64u);
+    using Halves = struct { VisionEight lo, hi; };
+    __shared__ VisionEight panel[4][Rows + 128u];
+    __shared__ float sc_sin[Rows][32];
+    __shared__ float sc_cos[Rows][32];
+    __shared__ float rms_sums[2][4];
+
+    unsigned t = threadIdx.x, l = t % 16u, half = (t / 16u) % 2u, wave = t / 32u;
+    unsigned row = blockIdx.x * Rows;
+
+    // 1. Exact RMSNorm(x, norm1) -> y for this tile's rows.
+    vision_rms_pair_1024(x, norm1, y, row, Rows, n_rows, rms_sums, err);
+
+    // 2. Precompute the 32 RoPE phases once per token (shared by all 16 Q and 16 K heads).
+    for (unsigned idx = t; idx < Rows * 32u; idx += 256u) {
+        unsigned r_loc = idx >> 5, pair = idx & 31u;
+        uint32_t tok = row + r_loc;
+        if (tok < n_rows) {
+            uint32_t ih = tok / n_w, iw = tok % n_w;
+            float pos = float(pair < 16u ? ih : iw);
+            float s, c;
+            sincosf(pos * kVisionInv[pair & 15u], &s, &c);
+            sc_sin[r_loc][pair] = s;
+            sc_cos[r_loc][pair] = c;
+        }
+    }
+    vision_sync_wg_global();
+
+    unsigned strip = t % 4u, first = t / 4u;
+    constexpr unsigned kGroups = (Rows == 64u) ? 4u : 2u;
+    unsigned ar = (Rows == 64u) ? (wave / 2u) * 16u : (wave / 4u) * 16u;
+    unsigned head_sub = (Rows == 64u) ? (wave % 2u) * 64u : ((wave % 4u) / 2u) * 64u;
+    unsigned pair_sub = (Rows == 64u) ? 0u : ((wave % 4u) % 2u) * 16u;
+    bool invalid = false;
+
+    for (unsigned c_tile = 0; c_tile < 24u; ++c_tile) {
+        unsigned col = c_tile * 128u;
+        float __attribute__((ext_vector_type(8))) acc[kGroups]{};
+
+        VisionEight next_x{}, next_w0{}, next_w1{};
+        auto fetch = [&](size_t z) {
+            size_t off = z + size_t(strip) * 8u;
+            if (first < Rows) {
+                unsigned r = row + first;
+                next_x = (r < n_rows) ? hm::load<VisionEight>(y + size_t(r) * 1024u + off)
+                                      : VisionEight{};
+            }
+            next_w0 = hm::load<VisionEight>(wqkv_w + size_t(col + first) * 1024u + off);
+            next_w1 = hm::load<VisionEight>(wqkv_w + size_t(col + 64u + first) * 1024u + off);
+        };
+        auto stage = [&]() {
+            if (first < Rows) panel[strip][hm::strip_row(first, strip)] = next_x;
+            panel[strip][Rows + hm::strip_row(first, strip)] = next_w0;
+            panel[strip][Rows + hm::strip_row(64u + first, strip)] = next_w1;
+        };
+
+        fetch(0u);
+        for (size_t z = 0; z < 1024u; z += 32u) {
+            if (z || c_tile) hm::sync_lds();
+            stage();
+            hm::sync_lds();
+            if (z + 32u < 1024u) fetch(z + 32u);
+#pragma unroll
+            for (unsigned h = 0; h < 2u; ++h) {
+                unsigned s = 2u * h;
+                auto get = [&](unsigned r_idx) {
+                    Halves v{panel[s][r_idx], panel[s + 1u][r_idx ^ 2u]};
+                    return __builtin_bit_cast(hm::BfFragment, v);
+                };
+                hm::BfFragment a = get(hm::strip_row(ar + l, s));
+                if constexpr (Rows == 64u) {
+#pragma unroll
+                    for (unsigned j = 0; j < 4u; ++j) {
+                        hm::BfFragment b = get(Rows + hm::strip_row(head_sub + 16u * j + l, s));
+                        acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[j]);
+                        if (j == 1u) asm volatile("" : "+v"(acc[j]) : : "memory");
+                    }
+                } else {
+                    hm::BfFragment b0 = get(Rows + hm::strip_row(head_sub + pair_sub + l, s));
+                    hm::BfFragment b1 = get(Rows + hm::strip_row(head_sub + pair_sub + 32u + l, s));
+                    acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b0, acc[0]);
+                    acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b1, acc[1]);
+                }
+#pragma unroll
+                for (unsigned j = 0; j < kGroups; ++j) asm volatile("" : "+v"(acc[j]) : : "memory");
+            }
+        }
+
+        const bool is_qk = c_tile < 16u;
+        if constexpr (Rows == 64u) {
+            float b_lo[2] = {expand(wqkv_b[col + head_sub + l]),
+                             expand(wqkv_b[col + head_sub + 16u + l])};
+            float b_hi[2] = {expand(wqkv_b[col + head_sub + 32u + l]),
+                             expand(wqkv_b[col + head_sub + 48u + l])};
+#pragma unroll
+            for (unsigned p = 0; p < 2u; ++p) {
+                unsigned pair = p * 16u + l;
+                unsigned c_lo = col + head_sub + pair;
+                unsigned c_hi = c_lo + 32u;
+#pragma unroll
+                for (unsigned d = 0; d < 8u; ++d) {
+                    unsigned r_loc = ar + 2u * d + half;
+                    unsigned r = row + r_loc;
+                    if (r >= n_rows) continue;
+                    float va = acc[p][d], vb = acc[p + 2u][d];
+                    invalid |= !isfinite(va) || !isfinite(vb);
+                    uint16_t qa = bf16(va + b_lo[p]);
+                    uint16_t qb = bf16(vb + b_hi[p]);
+                    if (is_qk) {
+                        float fa = expand(qa), fb = expand(qb);
+                        float s = sc_sin[r_loc][pair], c = sc_cos[r_loc][pair];
+                        qa = bf16(fa * c - fb * s);
+                        qb = bf16(fb * c + fa * s);
+                    }
+                    invalid |= ((qa & 0x7f80u) == 0x7f80u) || ((qb & 0x7f80u) == 0x7f80u);
+                    qkv[size_t(r) * 3072u + c_lo] = qa;
+                    qkv[size_t(r) * 3072u + c_hi] = qb;
+                }
+            }
+        } else {
+            unsigned pair = pair_sub + l;
+            unsigned c_lo = col + head_sub + pair;
+            unsigned c_hi = c_lo + 32u;
+            float b_lo = expand(wqkv_b[c_lo]);
+            float b_hi = expand(wqkv_b[c_hi]);
+#pragma unroll
+            for (unsigned d = 0; d < 8u; ++d) {
+                unsigned r_loc = ar + 2u * d + half;
+                unsigned r = row + r_loc;
+                if (r >= n_rows) continue;
+                float va = acc[0][d], vb = acc[1][d];
+                invalid |= !isfinite(va) || !isfinite(vb);
+                uint16_t qa = bf16(va + b_lo);
+                uint16_t qb = bf16(vb + b_hi);
+                if (is_qk) {
+                    float fa = expand(qa), fb = expand(qb);
+                    float s = sc_sin[r_loc][pair], c = sc_cos[r_loc][pair];
+                    qa = bf16(fa * c - fb * s);
+                    qb = bf16(fb * c + fa * s);
+                }
+                invalid |= ((qa & 0x7f80u) == 0x7f80u) || ((qb & 0x7f80u) == 0x7f80u);
+                qkv[size_t(r) * 3072u + c_lo] = qa;
+                qkv[size_t(r) * 3072u + c_hi] = qb;
+            }
+        }
+    }
+    if (invalid) hm::reject(err);
+}
+
+// Fused wo + bias + residual_add + norm2 (1 dispatch/block).
+// Sweeps the 2.0 MiB MALL-resident wo_w across 8 128-col tiles in exact K16
+// WMMA order, writes x, fences L0->L1, and runs exact RMSNorm(x, norm2) -> y.
+template <unsigned Rows>
+__global__ __launch_bounds__(256)
+void k_vision_wo_res_norm(const uint16_t *attn, const uint16_t *wo_w, const uint16_t *wo_b,
+                          uint16_t *x, const uint16_t *norm2, uint16_t *y, uint32_t n_rows,
+                          unsigned *err) {
+    static_assert(Rows == 32u || Rows == 64u);
+    using Halves = struct { VisionEight lo, hi; };
+    __shared__ VisionEight panels[2][4][Rows + 128u];
+    __shared__ float rms_sums[2][4];
+
+    unsigned t = threadIdx.x, l = t % 16u, half = (t / 16u) % 2u, wave = t / 32u;
+    unsigned row = blockIdx.x * Rows;
+    unsigned strip = t % 4u, first = t / 4u;
+    constexpr unsigned kGroups = (Rows == 64u) ? 4u : 2u;
+    unsigned ar = (Rows == 64u) ? (wave / 2u) * 16u : (wave / 4u) * 16u;
+    unsigned bc = (Rows == 64u) ? (wave % 2u) * 64u + l : (wave % 4u) * 32u + l;
+    bool invalid = false;
+
+    for (unsigned c_tile = 0; c_tile < 8u; ++c_tile) {
+        unsigned col = c_tile * 128u;
+        float __attribute__((ext_vector_type(8))) acc[kGroups]{};
+
+        VisionEight next_x{}, next_w0{}, next_w1{};
+        auto fetch = [&](size_t z) {
+            size_t off = z + size_t(strip) * 8u;
+            if (first < Rows) {
+                unsigned r = row + first;
+                next_x = (r < n_rows) ? hm::load<VisionEight>(attn + size_t(r) * 1024u + off)
+                                      : VisionEight{};
+            }
+            next_w0 = hm::load<VisionEight>(wo_w + size_t(col + first) * 1024u + off);
+            next_w1 = hm::load<VisionEight>(wo_w + size_t(col + 64u + first) * 1024u + off);
+        };
+        auto stage = [&](unsigned slot) {
+            if (first < Rows) panels[slot][strip][hm::strip_row(first, strip)] = next_x;
+            panels[slot][strip][Rows + hm::strip_row(first, strip)] = next_w0;
+            panels[slot][strip][Rows + hm::strip_row(64u + first, strip)] = next_w1;
+        };
+
+        fetch(0u);
+        for (size_t z = 0; z < 1024u; z += 32u) {
+            unsigned slot = (z / 32u) & 1u;
+            stage(slot);
+            hm::sync_lds();
+            if (z + 32u < 1024u) fetch(z + 32u);
+#pragma unroll
+            for (unsigned h = 0; h < 2u; ++h) {
+                unsigned s = 2u * h;
+                auto get = [&](unsigned r_idx) {
+                    Halves v{panels[slot][s][r_idx], panels[slot][s + 1u][r_idx ^ 2u]};
+                    return __builtin_bit_cast(hm::BfFragment, v);
+                };
+                hm::BfFragment a = get(hm::strip_row(ar + l, s));
+#pragma unroll
+                for (unsigned j = 0; j < kGroups; ++j) {
+                    hm::BfFragment b = get(Rows + hm::strip_row(bc + 16u * j, s));
+                    acc[j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[j]);
+                    if constexpr (kGroups == 4u)
+                        if (j == 1u) asm volatile("" : "+v"(acc[j]) : : "memory");
+                }
+#pragma unroll
+                for (unsigned j = 0; j < kGroups; ++j) asm volatile("" : "+v"(acc[j]) : : "memory");
+            }
+        }
+        hm::sync_lds();
+
+#pragma unroll
+        for (unsigned j = 0; j < kGroups; ++j) {
+            unsigned c = col + bc + 16u * j;
+            float bv = expand(wo_b[c]);
+#pragma unroll
+            for (unsigned d = 0; d < 8u; ++d) {
+                unsigned r = row + ar + 2u * d + half;
+                if (r >= n_rows) continue;
+                float v = acc[j][d];
+                invalid |= !isfinite(v);
+                size_t idx = size_t(r) * 1024u + c;
+                uint16_t proj = bf16(v + bv);
+                uint16_t xnew = bf16(expand(x[idx]) + expand(proj));
+                invalid |= (xnew & 0x7f80u) == 0x7f80u;
+                x[idx] = xnew;
+            }
+        }
+    }
+    if (invalid) hm::reject(err);
+
+    vision_sync_wg_global();
+    vision_rms_pair_1024(x, norm2, y, row, Rows, n_rows, rms_sums, err);
+}
+
+// Fused mlp_w1 + bf16_silu_mul (1 dispatch/block).
+// Each 64x64 output tile computes matching 64 gate columns [c..c+63] and 64 up
+// columns [2816+c..2816+c+63] in one pass over y (24 KiB LDS -> 10 w/SIMD),
+// eliminating 18.2 GB of f32+b16 intermediate DRAM traffic across 32 blocks.
+__global__ __launch_bounds__(256)
+void k_vision_mlp_w1_silu(const uint16_t *y, const uint16_t *mlp_w1, uint16_t *mid,
+                          uint32_t n_rows, unsigned *err) {
+    using Halves = struct { VisionEight lo, hi; };
+    __shared__ VisionEight panels[2][4][64u + 128u];
+    auto tile = hm::swizzle(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, false);
+    unsigned t = threadIdx.x, l = t % 16u, half = (t / 16u) % 2u, wave = t / 32u;
+    unsigned row = tile.row * 64u, col = tile.col * 64u;
+    unsigned ar = (wave / 2u) * 16u, sub = (wave % 2u) * 32u;
+    unsigned strip = t % 4u, first = t / 4u;
+    float __attribute__((ext_vector_type(8))) acc[4]{}; // [0,1] = gate, [2,3] = up
+
+    VisionEight next_y{}, next_wg{}, next_wu{};
+    auto fetch = [&](size_t z) {
+        size_t off = z + size_t(strip) * 8u;
+        unsigned r = row + first;
+        next_y = (r < n_rows) ? hm::load<VisionEight>(y + size_t(r) * 1024u + off) : VisionEight{};
+        next_wg = hm::load<VisionEight>(mlp_w1 + size_t(col + first) * 1024u + off);
+        next_wu = hm::load<VisionEight>(mlp_w1 + size_t(2816u + col + first) * 1024u + off);
+    };
+    auto stage = [&](unsigned slot) {
+        panels[slot][strip][hm::strip_row(first, strip)] = next_y;
+        panels[slot][strip][64u + hm::strip_row(first, strip)] = next_wg;
+        panels[slot][strip][64u + hm::strip_row(64u + first, strip)] = next_wu;
+    };
+
+    fetch(0u);
+    for (size_t z = 0; z < 1024u; z += 32u) {
+        unsigned slot = (z / 32u) & 1u;
+        stage(slot);
+        hm::sync_lds();
+        if (z + 32u < 1024u) fetch(z + 32u);
+#pragma unroll
+        for (unsigned h = 0; h < 2u; ++h) {
+            unsigned s = 2u * h;
+            auto get = [&](unsigned r_idx) {
+                Halves v{panels[slot][s][r_idx], panels[slot][s + 1u][r_idx ^ 2u]};
+                return __builtin_bit_cast(hm::BfFragment, v);
+            };
+            hm::BfFragment a = get(hm::strip_row(ar + l, s));
+            hm::BfFragment bg0 = get(64u + hm::strip_row(sub + l, s));
+            hm::BfFragment bg1 = get(64u + hm::strip_row(sub + 16u + l, s));
+            acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bg0, acc[0]);
+            acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bg1, acc[1]);
+            asm volatile("" : "+v"(acc[0]), "+v"(acc[1]) : : "memory");
+            hm::BfFragment bu0 = get(64u + hm::strip_row(64u + sub + l, s));
+            hm::BfFragment bu1 = get(64u + hm::strip_row(64u + sub + 16u + l, s));
+            acc[2] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bu0, acc[2]);
+            acc[3] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, bu1, acc[3]);
+            asm volatile("" : "+v"(acc[2]), "+v"(acc[3]) : : "memory");
+        }
+    }
+
+    bool invalid = false;
+#pragma unroll
+    for (unsigned p = 0; p < 2u; ++p) {
+        unsigned c = col + sub + 16u * p + l;
+#pragma unroll
+        for (unsigned d = 0; d < 8u; ++d) {
+            unsigned r = row + ar + 2u * d + half;
+            if (r >= n_rows) continue;
+            float gv = acc[p][d], uv = acc[p + 2u][d];
+            invalid |= !isfinite(gv) || !isfinite(uv);
+            float g = expand(bf16(gv));
+            float u = expand(bf16(uv));
+            float s = expand(bf16(g / (1.f + expf(-g))));
+            uint16_t res = bf16(s * u);
+            invalid |= (res & 0x7f80u) == 0x7f80u;
+            mid[size_t(r) * 2816u + c] = res;
+        }
+    }
+    if (invalid) hm::reject(err);
+}
+
+// Fused final_norm + 3x3 aligner_grid (1 dispatch).
+// Every patch (ih, iw) belongs to exactly one 3x3 aligner cell; normalizes
+// each patch once in exact ops.hip:rms_body order and scatters directly to grid.
+__global__ __launch_bounds__(128)
+void k_vision_norm_grid(const uint16_t *x, const uint16_t *norm_w, uint16_t *grid,
+                        uint32_t n_h, uint32_t n_w, unsigned *err) {
+    __shared__ float sums[4];
+    uint32_t nllm_w = (n_w + 2u) / 3u;
+    uint32_t l = blockIdx.x;
+    uint32_t oh = l / nllm_w, ow = l % nllm_w;
+    uint16_t *dst = grid + size_t(l) * 9216u;
+    unsigned tid = threadIdx.x; // 0..127
+    unsigned c_base = tid * 8u;
+    VisionEight weights = hm::load<VisionEight>(norm_w + c_base);
+
+    for (uint32_t dy = 0; dy < 3u; ++dy) {
+        for (uint32_t dx = 0; dx < 3u; ++dx) {
+            uint32_t ih = oh * 3u + dy, iw = ow * 3u + dx;
+            bool in_bounds = (ih < n_h) && (iw < n_w);
+            VisionEight v{};
+            float ss = 0.f;
+            if (in_bounds) {
+                v = hm::load<VisionEight>(x + size_t(ih * n_w + iw) * 1024u + c_base);
+#pragma unroll
+                for (unsigned j = 0; j < 8u; ++j) {
+                    float f = expand(v[j]);
+                    ss = fmaf(f, f, ss);
+                }
+            }
+            ss = hm::sum_wave(ss);
+            if ((tid & 31u) == 0u) sums[tid >> 5] = ss;
+            hm::sync_lds();
+            if (in_bounds) {
+                float sum = (sums[0] + sums[2]) + (sums[1] + sums[3]);
+                if (!isfinite(sum)) hm::reject(err);
+                float inv = rsqrtf(sum / 1024.f + 1e-6f);
+                bool invalid = false;
+#pragma unroll
+                for (unsigned j = 0; j < 8u; ++j) {
+                    uint16_t b = bf16(expand(v[j]) * inv * expand(weights[j]));
+                    invalid |= (b & 0x7f80u) == 0x7f80u;
+                    dst[size_t(c_base + j) * 9u + dy * 3u + dx] = b;
+                }
+                if (invalid) hm::reject(err);
+            } else {
+#pragma unroll
+                for (unsigned j = 0; j < 8u; ++j)
+                    dst[size_t(c_base + j) * 9u + dy * 3u + dx] = 0u;
+            }
+            hm::sync_lds();
+        }
+    }
+}
 __global__ void k_vision_attn(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens,
                               uint32_t heads, uint32_t head_dim) {
     /* 16 heads x 16 lanes; each lane owns 4 of the 64 head dims; 4 queries per
@@ -1431,6 +1979,145 @@ __global__ void k_vision_attn_tiled_strict(const uint16_t *qkv, uint16_t *out, u
             op[d] = bf16(value);
         }
         if (invalid) atomicExch(err,unsigned(HM_INVALID_ARGUMENT));
+    }
+}
+
+template <unsigned Threads>
+__device__ __forceinline__ void vision_tile_linear(unsigned *tile, const uint16_t *qkv,
+                                                   unsigned base, unsigned n, unsigned h) {
+    constexpr unsigned waves = Threads / 32u;
+    unsigned lane = threadIdx.x % 32u;
+    auto *words = reinterpret_cast<const unsigned *>(qkv);
+#pragma unroll 1
+    for (unsigned r = threadIdx.x / 32u; r < 32u; r += waves) {
+        unsigned j = r * 32u + lane;
+        bool live = base + r < n;
+        size_t i = size_t(base + r) * 1536u + 512u + size_t(h) * 32u + lane;
+        tile[j] = live ? words[i] : 0u;
+        tile[1024u + j] = live ? words[i + 512u] : 0u;
+    }
+}
+
+// Exact native BF16 attention preserving per-key online softmax, 4-term lane
+// dot order, and descending XOR(8,4,2,1) reduction via Gray-coded DPP.
+// Packs 8 queries per 16-lane half-wave (Br=64 @ 128 thr, Br=128 @ 256 thr),
+// issues 1 expf() per key across all 8 queries via v_permlane16_b32 (zero
+// ds_bpermute_b32), and uses the uniform !rise fast path (exact under
+// amdhsa_float_denorm_mode_32 == 3).
+template <unsigned Threads>
+__global__ __launch_bounds__(Threads)
+void k_vision_attn_dpp_v2(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens,
+                          uint32_t head_off, uint32_t q_tile_off, unsigned *err) {
+    constexpr unsigned kHalfWaves = Threads / 16u;
+    constexpr unsigned kQPerHalf = 8u;
+    constexpr unsigned kBr = kHalfWaves * kQPerHalf;
+    alignas(8) __shared__ unsigned tile[2][2048];
+    unsigned h = head_off + blockIdx.y;
+    unsigned half_lane = threadIdx.x % 16u;
+    unsigned lane = vision_order::group(half_lane);
+    unsigned q0 = (q_tile_off + blockIdx.x) * kBr + (threadIdx.x / 16u) * kQPerHalf;
+    float q[kQPerHalf][4], acc[kQPerHalf][4], m[kQPerHalf], l[kQPerHalf];
+#pragma unroll
+    for (unsigned qi = 0; qi < kQPerHalf; ++qi) {
+        uint32_t qt = q0 + qi;
+        if (qt < n_tokens) {
+            const uint16_t *qp = qkv + size_t(qt) * 3072u + size_t(h) * 64u + lane * 4u;
+            uint64_t qw;
+            __builtin_memcpy(&qw, qp, sizeof(qw));
+            q[qi][0] = expand(uint16_t(qw));
+            q[qi][1] = expand(uint16_t(qw >> 16));
+            q[qi][2] = expand(uint16_t(qw >> 32));
+            q[qi][3] = expand(uint16_t(qw >> 48));
+        } else {
+#pragma unroll
+            for (int d = 0; d < 4; ++d) q[qi][d] = 0.f;
+        }
+        m[qi] = -INFINITY;
+        l[qi] = 0.f;
+#pragma unroll
+        for (int d = 0; d < 4; ++d) acc[qi][d] = 0.f;
+    }
+    vision_tile_linear<Threads>(tile[0], qkv, 0u, n_tokens, h);
+    hm::sync_lds();
+    unsigned qslot = half_lane & 7u;
+    for (unsigned base = 0; base < n_tokens; base += 32u) {
+        unsigned slot = (base / 32u) & 1u;
+        if (base + 32u < n_tokens) vision_tile_linear<Threads>(tile[slot ^ 1u], qkv, base + 32u, n_tokens, h);
+        unsigned limit = n_tokens - base < 32u ? n_tokens - base : 32u;
+        for (unsigned k = 0; k < limit; ++k) {
+            uint64_t kw, vw;
+            __builtin_memcpy(&kw, tile[slot] + 32u * k + lane * 2u, sizeof(kw));
+            __builtin_memcpy(&vw, tile[slot] + 1024u + 32u * k + lane * 2u, sizeof(vw));
+            float kv[4] = {
+                expand(uint16_t(kw)),
+                expand(uint16_t(kw >> 16)),
+                expand(uint16_t(kw >> 32)),
+                expand(uint16_t(kw >> 48)),
+            };
+            float vv[4] = {
+                expand(uint16_t(vw)),
+                expand(uint16_t(vw >> 16)),
+                expand(uint16_t(vw >> 32)),
+                expand(uint16_t(vw >> 48)),
+            };
+            // Padded queries hold zero Q and never store; keep all 16 lanes active for DPP.
+            float dots[kQPerHalf];
+#pragma unroll
+            for (unsigned qi = 0; qi < kQPerHalf; ++qi) {
+                float dot = 0.f;
+#pragma unroll
+                for (int d = 0; d < 4; ++d) dot += q[qi][d] * kv[d];
+                asm("v_add_f32_dpp %0, %1, %1 row_mirror" : "=v"(dot) : "v"(dot));
+                asm("v_add_f32_dpp %0, %1, %1 row_half_mirror" : "=v"(dot) : "v"(dot));
+                asm("v_add_f32_dpp %0, %1, %1 quad_perm:[3,2,1,0]" : "=v"(dot) : "v"(dot));
+                asm("v_add_f32_dpp %0, %1, %1 quad_perm:[1,0,3,2]" : "=v"(dot) : "v"(dot));
+                dots[qi] = dot;
+            }
+            vision_order::SoftmaxStep st[kQPerHalf];
+#pragma unroll
+            for (unsigned qi = 0; qi < kQPerHalf; ++qi) st[qi] = vision_order::prepare(m[qi], dots[qi]);
+            float packed_arg = (qslot < 4u)
+                ? ((qslot < 2u) ? (qslot == 0u ? st[0].arg : st[1].arg)
+                                : (qslot == 2u ? st[2].arg : st[3].arg))
+                : ((qslot < 6u) ? (qslot == 4u ? st[4].arg : st[5].arg)
+                                : (qslot == 6u ? st[6].arg : st[7].arg));
+            unsigned packed_fac = bits(expf(packed_arg));
+#pragma unroll
+            for (unsigned qi = 0; qi < kQPerHalf; ++qi) {
+                unsigned sel = 0x11111111u * qi;
+                float fac = real(__builtin_amdgcn_permlane16(0u, packed_fac, sel, sel, false, true));
+                if (__builtin_expect(!st[qi].rise, 1)) {
+                    l[qi] = l[qi] + fac;
+#pragma unroll
+                    for (int d = 0; d < 4; ++d) acc[qi][d] = acc[qi][d] + fac * vv[d];
+                } else {
+                    float p_val = st[qi].rise_nonfinite ? (m[qi] - m[qi]) : 1.f;
+                    l[qi] = l[qi] * fac + p_val;
+#pragma unroll
+                    for (int d = 0; d < 4; ++d) acc[qi][d] = acc[qi][d] * fac + p_val * vv[d];
+                }
+            }
+        }
+        hm::sync_lds();
+    }
+#pragma unroll
+    for (unsigned qi = 0; qi < kQPerHalf; ++qi) {
+        uint32_t qt = q0 + qi;
+        if (qt >= n_tokens) continue;
+        uint16_t *op = out + size_t(qt) * 1024u + size_t(h) * 64u + lane * 4u;
+        bool invalid = !isfinite(l[qi]) || !isfinite(m[qi]);
+        float inv = l[qi] > 0.f ? 1.f / l[qi] : 0.f;
+        uint16_t res[4];
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            float value = acc[qi][d] * inv;
+            invalid |= !isfinite(value);
+            res[d] = bf16(value);
+        }
+        uint64_t ow = uint64_t(res[0]) | (uint64_t(res[1]) << 16) |
+                      (uint64_t(res[2]) << 32) | (uint64_t(res[3]) << 48);
+        __builtin_memcpy(op, &ow, sizeof(ow));
+        if (invalid) atomicExch(err, unsigned(HM_INVALID_ARGUMENT));
     }
 }
 
@@ -2477,6 +3164,68 @@ void vision_rope(uint16_t *x, uint32_t n_h, uint32_t n_w, uint32_t heads, uint32
     uint32_t tokens = n_h * n_w;
     if (tokens) k_vision_rope<<<tokens, heads * 32, 0, g_stream>>>(x, n_h, n_w, heads, head_dim);
 }
+void vision_rope_range(uint16_t *x, uint32_t row_off, uint32_t count, uint32_t n_w) {
+    if (count) k_vision_rope_range<<<count, 512, 0, g_stream>>>(x, row_off, n_w);
+}
+void vision_v1b_patch_embed_bias(const uint16_t *patch_dev, const uint16_t *patch_w_padded,
+                                 const uint16_t *patch_b, uint16_t *x, uint32_t rows) {
+    if (!rows) return;
+    dim3 grid(1024u / 128u, (rows + 63u) / 64u);
+    k_vision_gemm_64x128<VisionGemmEp::BiasCast><<<grid, 256, 0, g_stream>>>(
+        patch_dev, patch_w_padded, patch_b, x, rows, 1024u, 608u, g_err);
+}
+void vision_v1b_norm_wqkv_rope(const uint16_t *x, const uint16_t *norm1, uint16_t *y,
+                               const uint16_t *wqkv_w, const uint16_t *wqkv_b, uint16_t *qkv,
+                               uint32_t rows, uint32_t n_w) {
+    if (!rows) return;
+    if (rows >= 2048u)
+        k_vision_norm_wqkv_rope<64u><<<(rows + 63u) / 64u, 256, 0, g_stream>>>(
+            x, norm1, y, wqkv_w, wqkv_b, qkv, rows, n_w, g_err);
+    else
+        k_vision_norm_wqkv_rope<32u><<<(rows + 31u) / 32u, 256, 0, g_stream>>>(
+            x, norm1, y, wqkv_w, wqkv_b, qkv, rows, n_w, g_err);
+}
+void vision_v1b_wo_res_norm(const uint16_t *attn, const uint16_t *wo_w, const uint16_t *wo_b,
+                            uint16_t *x, const uint16_t *norm2, uint16_t *y, uint32_t rows) {
+    if (!rows) return;
+    if (rows >= 2048u)
+        k_vision_wo_res_norm<64u><<<(rows + 63u) / 64u, 256, 0, g_stream>>>(
+            attn, wo_w, wo_b, x, norm2, y, rows, g_err);
+    else
+        k_vision_wo_res_norm<32u><<<(rows + 31u) / 32u, 256, 0, g_stream>>>(
+            attn, wo_w, wo_b, x, norm2, y, rows, g_err);
+}
+void vision_v1b_mlp_w1_silu(const uint16_t *y, const uint16_t *mlp_w1, uint16_t *mid,
+                            uint32_t rows) {
+    if (!rows) return;
+    dim3 grid(2816u / 64u, (rows + 63u) / 64u);
+    k_vision_mlp_w1_silu<<<grid, 256, 0, g_stream>>>(y, mlp_w1, mid, rows, g_err);
+}
+void vision_v1b_mlp_w2_res(const uint16_t *mid, const uint16_t *mlp_w2, uint16_t *x, uint32_t rows) {
+    if (!rows) return;
+    dim3 grid(1024u / 128u, (rows + 63u) / 64u);
+    k_vision_gemm_64x128<VisionGemmEp::ResAdd><<<grid, 256, 0, g_stream>>>(
+        mid, mlp_w2, nullptr, x, rows, 1024u, 2816u, g_err);
+}
+void vision_v1b_norm_grid(const uint16_t *x, const uint16_t *norm_w, uint16_t *grid,
+                          uint32_t n_h, uint32_t n_w) {
+    uint32_t nllm = ((n_h + 2u) / 3u) * ((n_w + 2u) / 3u);
+    if (nllm) k_vision_norm_grid<<<nllm, 128, 0, g_stream>>>(x, norm_w, grid, n_h, n_w, g_err);
+}
+void vision_v1b_aligner_w1_gelu(const uint16_t *grid, const uint16_t *w1, const uint16_t *b1,
+                                uint16_t *out, uint32_t llm_rows) {
+    if (!llm_rows) return;
+    dim3 grid_dim(5120u / 128u, (llm_rows + 63u) / 64u);
+    k_vision_gemm_64x128<VisionGemmEp::BiasGelu><<<grid_dim, 256, 0, g_stream>>>(
+        grid, w1, b1, out, llm_rows, 5120u, 9216u, g_err);
+}
+void vision_v1b_aligner_w2_bias(const uint16_t *mid, const uint16_t *w2, const uint16_t *b2,
+                                uint16_t *out, uint32_t llm_rows) {
+    if (!llm_rows) return;
+    dim3 grid_dim(5120u / 128u, (llm_rows + 63u) / 64u);
+    k_vision_gemm_64x128<VisionGemmEp::BiasCast><<<grid_dim, 256, 0, g_stream>>>(
+        mid, w2, b2, out, llm_rows, 5120u, 5120u, g_err);
+}
 void vision_attention(const uint16_t *qkv, uint16_t *out, unsigned n, VisionAttention mode) {
     if (!n) return;
     if (mode == VisionAttention::Reference)
@@ -2485,6 +3234,23 @@ void vision_attention(const uint16_t *qkv, uint16_t *out, unsigned n, VisionAtte
         k_vision_attn_tiled_strict<<<dim3((n+31)/32,16),128,0,g_stream>>>(qkv,out,n,16,64,g_err);
     else
         k_vision_attn_wmma<<<dim3((n+63)/64,16),128,0,g_stream>>>(qkv,out,n,g_err);
+}
+void vision_attention_dpp_v2_slice(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens,
+                                   uint32_t head_off, uint32_t head_count,
+                                   uint32_t q_tile_off, uint32_t q_tile_count) {
+    if (!n_tokens || !head_count || !q_tile_count) return;
+    if (vision_order::use_large_tile(n_tokens))
+        k_vision_attn_dpp_v2<256u><<<dim3(q_tile_count, head_count), 256, 0, g_stream>>>(
+            qkv, out, n_tokens, head_off, q_tile_off, g_err);
+    else
+        k_vision_attn_dpp_v2<128u><<<dim3(q_tile_count, head_count), 128, 0, g_stream>>>(
+            qkv, out, n_tokens, head_off, q_tile_off, g_err);
+}
+void vision_attention_dpp_v2(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens) {
+    if (!n_tokens) return;
+    unsigned br = vision_order::use_large_tile(n_tokens) ? vision_order::kDppV2TileLarge
+                                                         : vision_order::kDppV2TileSmall;
+    vision_attention_dpp_v2_slice(qkv, out, n_tokens, 0u, 16u, 0u, (n_tokens + br - 1u) / br);
 }
 void vision_silu_mul(const uint16_t *w1out, uint16_t *y, uint32_t rows, uint32_t inter) {
     if (rows) k_vision_silu<<<rows, 256, 0, g_stream>>>(w1out, y, inter);
