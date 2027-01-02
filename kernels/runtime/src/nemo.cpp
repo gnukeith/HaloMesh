@@ -1484,10 +1484,15 @@ static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_toke
         if (hipMemcpyAsync(head_h, ws.head_full, size_t(cnt) * nemo::kV * 4,
                            hipMemcpyDeviceToHost, stream) != hipSuccess)
             return HM_ENGINE_E_HIP;
+        if constexpr (Solo) {
+            if (hipGetLastError() != hipSuccess ||
+                hipMemcpyAsync(&host.head_error, e.device_error, sizeof(host.head_error),
+                               hipMemcpyDeviceToHost, stream) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+        }
         if (!sync_producer(e, cnt)) return HM_ENGINE_E_HIP;
         if constexpr (Solo) {
-            if (hipGetLastError() != hipSuccess || check_device_error(e) != HM_ENGINE_OK)
-                return HM_ENGINE_E_HIP;
+            if (host.head_error) return HM_ENGINE_E_HIP;
         }
         for (uint32_t i = 0; i < cnt; ++i) {
             uint32_t r = rid[i];

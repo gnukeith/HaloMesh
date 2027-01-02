@@ -83,6 +83,7 @@ struct NemoHost {
     uint32_t ids[kRoutes], route_map[kRoutes], expert_rows[kRoutes], expert_dest[kRoutes];
     float weights[kRoutes], expert_weights[kRoutes];
     uint32_t emit[kMaxRows], offset[nemo::kExperts + 1];
+    uint32_t head_error;  // pinned with the matching head scores
 
     bool group_routes(uint32_t rows, uint32_t begin, uint32_t end);
 };
