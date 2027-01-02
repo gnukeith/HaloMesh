@@ -11,9 +11,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #define CHECK(expr)                                                                                \
@@ -78,6 +83,188 @@ bool read_tensor_at(const std::string &path, uint64_t base, const hm::st::Tensor
     }
     ::close(fd);
     return true;
+}
+
+// Frozen copy of the original frontend, kept only as the parity oracle for the plan-based
+// implementation. It must stay independent of MelPlan/CSR/real-FFT changes.
+struct RefCx {
+    double re = 0.0, im = 0.0;
+};
+
+RefCx ref_mul(const RefCx &a, const RefCx &b) {
+    return {a.re * b.re - a.im * b.im, a.re * b.im + a.im * b.re};
+}
+
+void ref_fft(std::vector<RefCx> &a, const std::vector<double> &cos_tab,
+             const std::vector<double> &sin_tab) {
+    const int n = int(a.size());
+    for (int i = 1, j = 0; i < n; ++i) {
+        int bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) std::swap(a[size_t(i)], a[size_t(j)]);
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        const int half = len >> 1;
+        const int step = n / len;
+        for (int i = 0; i < n; i += len) {
+            for (int j = 0; j < half; ++j) {
+                const int idx = j * step;
+                RefCx w{cos_tab[size_t(idx)], -sin_tab[size_t(idx)]};
+                RefCx u = a[size_t(i + j)];
+                RefCx v = ref_mul(a[size_t(i + j + half)], w);
+                a[size_t(i + j)] = {u.re + v.re, u.im + v.im};
+                a[size_t(i + j + half)] = {u.re - v.re, u.im - v.im};
+            }
+        }
+    }
+}
+
+uint64_t ref_splitmix64(uint64_t &state) {
+    uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+bool reference_compute_mel(const float *pcm, size_t n_samples, const hm::audio::MelConfig &cfg,
+                           hm::audio::MelResult &out, std::string &err) {
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kLogZeroGuard = 5.9604644775390625e-08;
+    constexpr double kNormEps = 1e-5;
+    if (!pcm || n_samples == 0) { err = "empty PCM input"; return false; }
+    const size_t max_samples = size_t(std::llround(cfg.max_audio_clip_s * cfg.sampling_rate));
+    if (n_samples > max_samples) {
+        err = "audio exceeds max_audio_clip_s; split into chunks first";
+        return false;
+    }
+    const int valid = int(n_samples / size_t(cfg.hop_length));
+    if (valid < 2) {
+        err = "audio is too short for mel normalization (need at least 2 frames)";
+        return false;
+    }
+    const int frames = valid + 1;
+    const int n_fft = cfg.n_fft;
+    const int n_bins = n_fft / 2 + 1;
+    const int win = cfg.win_length;
+    const int left_pad = (n_fft - win) / 2;
+    const int center_pad = n_fft / 2;
+
+    std::vector<float> x(pcm, pcm + n_samples);
+    for (float &v : x)
+        if (!std::isfinite(v)) { err = "non-finite PCM sample"; return false; }
+    if (cfg.dither > 0.0) {
+        uint64_t state = uint64_t(n_samples) ^ 0x243f6a8885a308d3ull;
+        bool have_spare = false;
+        double spare = 0.0;
+        for (size_t i = 0; i < n_samples; ++i) {
+            double g = 0.0;
+            if (have_spare) {
+                g = spare;
+                have_spare = false;
+            } else {
+                double u1 = (double(ref_splitmix64(state) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+                double u2 = (double(ref_splitmix64(state) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+                double r = std::sqrt(-2.0 * std::log(u1));
+                g = r * std::cos(2.0 * kPi * u2);
+                spare = r * std::sin(2.0 * kPi * u2);
+                have_spare = true;
+            }
+            x[i] += float(cfg.dither * g);
+        }
+    }
+    if (cfg.preemphasis != 0.0) {
+        for (size_t i = n_samples - 1; i > 0; --i)
+            x[i] = x[i] - float(cfg.preemphasis) * x[i - 1];
+    }
+    const std::vector<float> window = hm::audio::hann_window(win);
+    const std::vector<float> fb = hm::audio::mel_filterbank(cfg);
+    std::vector<double> cos_tab(size_t(n_fft / 2)), sin_tab(size_t(n_fft / 2));
+    for (int k = 0; k < n_fft / 2; ++k) {
+        double ang = 2.0 * kPi * double(k) / double(n_fft);
+        cos_tab[size_t(k)] = std::cos(ang);
+        sin_tab[size_t(k)] = std::sin(ang);
+    }
+    out.frames = frames;
+    out.valid_frames = valid;
+    out.bins = cfg.feature_size;
+    out.data.assign(size_t(frames) * size_t(cfg.feature_size), 0.0f);
+    std::vector<RefCx> buf(static_cast<size_t>(n_fft));
+    std::vector<double> power(static_cast<size_t>(n_bins));
+    std::vector<double> logmel(static_cast<size_t>(cfg.feature_size));
+
+    for (int t = 0; t < valid; ++t) {
+        std::fill(buf.begin(), buf.end(), RefCx{});
+        for (int i = 0; i < win; ++i) {
+            int64_t idx = int64_t(t) * cfg.hop_length - center_pad + left_pad + i;
+            float sample = 0.0f;
+            if (idx >= 0 && idx < int64_t(n_samples)) sample = x[size_t(idx)];
+            buf[size_t(left_pad + i)].re = double(sample * window[size_t(i)]);
+        }
+        ref_fft(buf, cos_tab, sin_tab);
+        for (int k = 0; k < n_bins; ++k)
+            power[size_t(k)] =
+                buf[size_t(k)].re * buf[size_t(k)].re + buf[size_t(k)].im * buf[size_t(k)].im;
+        for (int m = 0; m < cfg.feature_size; ++m) {
+            double acc = 0.0;
+            const float *row = fb.data() + size_t(m) * size_t(n_bins);
+            for (int k = 0; k < n_bins; ++k) acc += double(row[k]) * power[size_t(k)];
+            logmel[size_t(m)] = std::log(acc + kLogZeroGuard);
+        }
+        float *dst = out.data.data() + size_t(t) * size_t(cfg.feature_size);
+        for (int m = 0; m < cfg.feature_size; ++m) dst[m] = float(logmel[size_t(m)]);
+    }
+    for (int m = 0; m < cfg.feature_size; ++m) {
+        double mean = 0.0;
+        for (int t = 0; t < valid; ++t) mean += out.data[size_t(t) * cfg.feature_size + m];
+        mean /= double(valid);
+        double var = 0.0;
+        for (int t = 0; t < valid; ++t) {
+            double d = out.data[size_t(t) * cfg.feature_size + m] - mean;
+            var += d * d;
+        }
+        var /= double(valid - 1);
+        double stdv = std::sqrt(var);
+        for (int t = 0; t < valid; ++t) {
+            double v = out.data[size_t(t) * cfg.feature_size + m];
+            out.data[size_t(t) * cfg.feature_size + m] = float((v - mean) / (stdv + kNormEps));
+        }
+    }
+    out.mask.assign(size_t(frames), 0);
+    for (int t = 0; t < valid; ++t) out.mask[size_t(t)] = 1;
+    return true;
+}
+
+std::vector<float> make_clip(size_t n_samples) {
+    constexpr double kPi = 3.14159265358979323846;
+    std::vector<float> pcm(n_samples);
+    for (size_t i = 0; i < n_samples; ++i) {
+        const double t = double(i) / 16000.0;
+        pcm[i] = float(0.35 * std::sin(2.0 * kPi * 440.0 * t) +
+                       0.20 * std::sin(2.0 * kPi * 1320.0 * t +
+                                   0.4 * std::sin(2.0 * kPi * 2.5 * t)) +
+                       0.08 * std::sin(2.0 * kPi * 2900.0 * t));
+    }
+    return pcm;
+}
+
+void test_mel_parity(const hm::audio::MelConfig &cfg) {
+    const size_t lengths[] = {size_t(8000), size_t(80000), size_t(560000)};
+    for (size_t n : lengths) {
+        std::vector<float> pcm = make_clip(n);
+        hm::audio::MelResult ref, got;
+        std::string err;
+        CHECK(reference_compute_mel(pcm.data(), pcm.size(), cfg, ref, err));
+        CHECK(hm::audio::compute_mel(pcm.data(), pcm.size(), cfg, got, err));
+        CHECK(got.frames == ref.frames && got.valid_frames == ref.valid_frames &&
+              got.bins == ref.bins);
+        CHECK(got.data.size() == ref.data.size());
+        CHECK(got.mask == ref.mask);
+        double max_abs_diff = 0.0;
+        for (size_t i = 0; i < got.data.size(); ++i)
+            max_abs_diff = std::max(max_abs_diff, double(std::fabs(got.data[i] - ref.data[i])));
+        CHECK(max_abs_diff < 1e-5);
+    }
 }
 
 void test_wav() {
@@ -252,6 +439,366 @@ void test_tts_hook() {
     CHECK(st == HM_AUDIO_OK && used == 1 && pcm[0] == 0.25f);
 }
 
+#ifndef HALOMESH_MOCK_BACKEND
+#define HALOMESH_MOCK_BACKEND ""
+#endif
+
+struct FakeModel {
+    std::string dir;
+};
+
+FakeModel make_fake_model() {
+    char tmpl[] = "/tmp/hm_audio_test_XXXXXX";
+    char *mk = ::mkdtemp(tmpl);
+    CHECK(mk != nullptr);
+    FakeModel fm{mk};
+    {
+        std::ofstream f(fm.dir + "/config.json", std::ios::binary);
+        f << R"({"model_type":"cohere_asr_v2","dtype":"bfloat16",)"
+             R"("encoder_config":{"hidden_size":768,"num_hidden_layers":24,)"
+             R"("num_mel_bins":128,"subsampling_factor":8},)"
+             R"("decoder_config":{"vocab_size":16384,"hidden_size":1024,"num_hidden_layers":4},)"
+             R"("alignment_head_config":{"hidden_size":256,"kernel_size":5}})";
+        CHECK(f.good());
+    }
+    {
+        std::ofstream f(fm.dir + "/processor_config.json", std::ios::binary);
+        f << R"({"feature_extractor":{"feature_size":128,"sampling_rate":16000,)"
+             R"("n_fft":512,"win_length":400,"hop_length":160,"preemphasis":0.97,)"
+             R"("dither":1e-05,"max_audio_clip_s":35,"overlap_chunk_second":5}})";
+        CHECK(f.good());
+    }
+    struct TensorShape {
+        std::string name;
+        std::vector<uint64_t> shape;
+    };
+    std::vector<TensorShape> tensors = {
+        {"preprocessor.featurizer.fb", {1, 128, 257}},
+        {"preprocessor.featurizer.window", {400}},
+        {"encoder.final_norm.weight", {768}},
+        {"transf_decoder._decoder.embedding.token_embedding.weight", {16384, 1024}},
+        {"aux_ctc.boundary_head.out.weight", {2, 256, 1}},
+        {"aux_ctc.heads.8.net.1.weight", {14965, 768, 1}},
+        {"aux_ctc.boundary_head.mel_proj.weight", {256, 128, 5}},
+    };
+    for (int i = 0; i < 24; ++i)
+        tensors.push_back(
+            {"encoder.layers." + std::to_string(i) + ".self_attn.linear_q.weight", {1}});
+    for (int i = 0; i < 4; ++i)
+        tensors.push_back({"transf_decoder._decoder.layers." + std::to_string(i) +
+                               ".self_attention.q_proj.weight",
+                           {1}});
+    std::ostringstream hdr;
+    hdr << "{";
+    uint64_t offset = 0;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        uint64_t elements = 1;
+        for (uint64_t d : tensors[i].shape) elements *= d;
+        const uint64_t bytes = elements * 2;
+        if (i > 0) hdr << ",";
+        hdr << '"' << tensors[i].name << "\":{\"dtype\":\"BF16\",\"shape\":[";
+        for (size_t d = 0; d < tensors[i].shape.size(); ++d) {
+            if (d > 0) hdr << ",";
+            hdr << tensors[i].shape[d];
+        }
+        hdr << "],\"data_offsets\":[" << offset << "," << (offset + bytes) << "]}";
+        offset += bytes;
+    }
+    hdr << "}";
+    const std::string hjson = hdr.str();
+    const uint64_t hlen = uint64_t(hjson.size());
+    const std::string st_path = fm.dir + "/model.safetensors";
+    {
+        std::ofstream f(st_path, std::ios::binary);
+        f.write(reinterpret_cast<const char *>(&hlen), 8);
+        f.write(hjson.data(), std::streamsize(hjson.size()));
+        CHECK(f.good());
+    }
+    CHECK(::truncate(st_path.c_str(), off_t(8 + hlen + offset)) == 0);
+    return fm;
+}
+
+struct ChunkLog {
+    std::vector<std::string> pieces;
+    std::vector<int> indices;
+};
+
+void record_chunk(void *user, const char *text, int chunk_index) {
+    auto *log = static_cast<ChunkLog *>(user);
+    log->pieces.emplace_back(text);
+    log->indices.push_back(chunk_index);
+}
+
+int chunk_frames(const std::string &piece) {
+    CHECK(!piece.empty() && piece[0] == 'F');
+    size_t pos = 1;
+    int v = 0;
+    while (pos < piece.size() && piece[pos] >= '0' && piece[pos] <= '9') {
+        v = v * 10 + (piece[pos] - '0');
+        ++pos;
+    }
+    CHECK(pos > 1 && pos < piece.size() && piece[pos] == ':');
+    return v;
+}
+
+std::vector<float> make_speech(size_t n, double freq, float amp) {
+    constexpr double kPi = 3.14159265358979323846;
+    std::vector<float> out(n);
+    for (size_t i = 0; i < n; ++i)
+        out[i] = float(amp * std::sin(2.0 * kPi * freq * double(i) / 16000.0));
+    return out;
+}
+
+void test_stream_vad(hm_audio_worker_t *worker) {
+    ChunkLog log;
+    hm_audio_stream_options_t opts{};
+    opts.target_chunk_ms = 3000;
+    opts.silence_ms = 350;
+    opts.silence_rms_threshold = 0.02f;
+    opts.min_speech_ms = 400;
+    hm_audio_options_t tx{};
+    tx.language = "fr";
+    tx.transcript_mode = HM_AUDIO_CLEAN;
+    opts.options = &tx;
+    hm_audio_stream_t *stream = nullptr;
+    char err[256] = {0};
+    CHECK(hm_audio_stream_begin_ex(worker, &opts, record_chunk, &log, &stream, err, sizeof(err)) ==
+          HM_AUDIO_OK);
+    CHECK(stream != nullptr);
+    std::vector<float> pcm = make_speech(size_t(12800), 500.0, 0.4f); // 800 ms speech
+    pcm.resize(size_t(19200), 0.0f);                                 // + 400 ms silence
+    constexpr size_t kPacket = 1000;
+    for (size_t pos = 0; pos < pcm.size(); pos += kPacket) {
+        const size_t n = std::min(kPacket, pcm.size() - pos);
+        CHECK(hm_audio_stream_push(stream, pcm.data() + pos, n, err, sizeof(err)) == HM_AUDIO_OK);
+    }
+    // 1.2 s of audio triggers immediately on the 350 ms pause, long before finish.
+    CHECK(log.pieces.size() == 1);
+    CHECK(log.indices.size() == 1 && log.indices[0] == 0);
+    CHECK(log.pieces[0] == "F81:fr:1");
+    char out[512] = {0};
+    size_t used = 0;
+    CHECK(hm_audio_stream_finish(stream, out, sizeof(out), &used, err, sizeof(err)) == HM_AUDIO_OK);
+    CHECK(std::string(out) == "F81:fr:1");
+    CHECK(log.pieces.size() == 1);
+    CHECK(used == std::strlen(out));
+    CHECK(hm_audio_stream_push(stream, pcm.data(), 1000, err, sizeof(err)) == HM_AUDIO_ERR_INVALID);
+    CHECK(hm_audio_stream_flush(stream, err, sizeof(err)) == HM_AUDIO_ERR_INVALID);
+    hm_audio_stream_free(stream);
+
+    // Default opts == nullptr selects the low-latency preset (3 s cap, 350 ms pause).
+    ChunkLog dlog;
+    hm_audio_stream_t *def = nullptr;
+    CHECK(hm_audio_stream_begin_ex(worker, nullptr, record_chunk, &dlog, &def, err, sizeof(err)) ==
+          HM_AUDIO_OK);
+    CHECK(def != nullptr);
+    std::vector<float> def_pcm = make_speech(size_t(8000), 500.0, 0.4f); // 500 ms speech
+    def_pcm.resize(def_pcm.size() + size_t(5600), 0.0f);                 // + 350 ms silence
+    CHECK(hm_audio_stream_push(def, def_pcm.data(), def_pcm.size(), err, sizeof(err)) ==
+          HM_AUDIO_OK);
+    CHECK(dlog.pieces.size() == 1);
+    CHECK(dlog.pieces[0] == "F51:auto:0");
+    CHECK(hm_audio_stream_finish(def, out, sizeof(out), &used, err, sizeof(err)) == HM_AUDIO_OK);
+    CHECK(std::string(out) == "F51:auto:0");
+    hm_audio_stream_free(def);
+}
+
+void test_stream_continuous_cap(hm_audio_worker_t *worker) {
+    const size_t target_samples = size_t(24000); // 1500 ms
+    std::vector<float> pcm = make_speech(size_t(160000), 440.0, 0.35f); // 10 s continuous
+    for (size_t i = 20800; i < 22400; ++i) pcm[i] = 0.0f;              // 0.1 s quiet dip
+    ChunkLog log;
+    hm_audio_stream_options_t opts{};
+    opts.target_chunk_ms = 1500;
+    opts.silence_ms = 350;
+    opts.silence_rms_threshold = 0.02f;
+    opts.min_speech_ms = 400;
+    hm_audio_stream_t *stream = nullptr;
+    char err[256] = {0};
+    CHECK(hm_audio_stream_begin_ex(worker, &opts, record_chunk, &log, &stream, err, sizeof(err)) ==
+          HM_AUDIO_OK);
+    constexpr size_t kPacket = 1000;
+    for (size_t pos = 0; pos < pcm.size(); pos += kPacket) {
+        const size_t n = std::min(kPacket, pcm.size() - pos);
+        CHECK(hm_audio_stream_push(stream, pcm.data() + pos, n, err, sizeof(err)) == HM_AUDIO_OK);
+    }
+    CHECK(log.pieces.size() == 7);
+    CHECK(log.pieces[0] == "F131:auto:0"); // quietest split at 1.30 s (20800 samples)
+    for (size_t i = 1; i < log.pieces.size(); ++i) CHECK(log.pieces[i] == "F121:auto:0");
+    for (size_t i = 0; i < log.pieces.size(); ++i) {
+        CHECK(log.indices[i] == int(i));
+        CHECK(size_t(chunk_frames(log.pieces[i]) - 1) * 160 <= target_samples);
+    }
+    char out[1024] = {0};
+    size_t used = 0;
+    CHECK(hm_audio_stream_finish(stream, out, sizeof(out), &used, err, sizeof(err)) == HM_AUDIO_OK);
+    CHECK(log.pieces.size() == 8);
+    CHECK(log.pieces[7] == "F151:auto:0"); // 24000-sample tail
+    CHECK(log.indices[7] == 7);
+    for (size_t i = 0; i < log.pieces.size(); ++i)
+        CHECK(size_t(chunk_frames(log.pieces[i]) - 1) * 160 <= target_samples);
+    CHECK(std::string(out).find("F131:auto:0") == 0);
+    hm_audio_stream_free(stream);
+}
+
+void test_stream_legacy_parity(hm_audio_worker_t *worker) {
+    std::vector<float> pcm(size_t(640000), 0.25f); // 40 s
+    for (size_t i = size_t(512000); i < size_t(513600); ++i) pcm[i] = 0.0f;
+    auto run = [&](bool use_ex, bool one_push, ChunkLog &log, std::string &text) {
+        hm_audio_stream_t *stream = nullptr;
+        char err[256] = {0};
+        if (use_ex) {
+            hm_audio_stream_options_t opts{};
+            opts.target_chunk_ms = 35000;
+            opts.silence_ms = -1; // VAD disabled: exact legacy chunker
+            CHECK(hm_audio_stream_begin_ex(worker, &opts, record_chunk, &log, &stream, err,
+                                           sizeof(err)) == HM_AUDIO_OK);
+        } else {
+            CHECK(hm_audio_stream_begin(worker, record_chunk, &log, &stream, err, sizeof(err)) ==
+                  HM_AUDIO_OK);
+        }
+        CHECK(stream != nullptr);
+        if (one_push) {
+            CHECK(hm_audio_stream_push(stream, pcm.data(), pcm.size(), err, sizeof(err)) ==
+                  HM_AUDIO_OK);
+        } else {
+            constexpr size_t kPacket = 100000;
+            for (size_t pos = 0; pos < pcm.size(); pos += kPacket) {
+                const size_t n = std::min(kPacket, pcm.size() - pos);
+                CHECK(hm_audio_stream_push(stream, pcm.data() + pos, n, err, sizeof(err)) ==
+                      HM_AUDIO_OK);
+            }
+        }
+        char out[256] = {0};
+        size_t used = 0;
+        CHECK(hm_audio_stream_finish(stream, out, sizeof(out), &used, err, sizeof(err)) ==
+              HM_AUDIO_OK);
+        CHECK(used == std::strlen(out));
+        text = out;
+        hm_audio_stream_free(stream);
+        CHECK(log.pieces.size() == 2);
+        CHECK(log.pieces[0] == "F3201:auto:0"); // 512000 samples
+        CHECK(log.pieces[1] == "F801:auto:0");  // 128000 samples
+        CHECK(log.indices.size() == 2 && log.indices[0] == 0 && log.indices[1] == 1);
+        CHECK(text == "F3201:auto:0 F801:auto:0");
+    };
+    ChunkLog l1, l2, l3;
+    std::string t1, t2, t3;
+    run(false, false, l1, t1);
+    run(true, false, l2, t2);
+    run(false, true, l3, t3);
+    CHECK(t1 == t2 && t2 == t3);
+}
+
+void test_stream_flush_and_options(hm_audio_worker_t *worker) {
+    char err[256] = {0};
+    auto expect_invalid = [&](const hm_audio_stream_options_t &opts) {
+        hm_audio_stream_t *s = reinterpret_cast<hm_audio_stream_t *>(0x1);
+        std::memset(err, 0, sizeof(err));
+        CHECK(hm_audio_stream_begin_ex(worker, &opts, nullptr, nullptr, &s, err, sizeof(err)) ==
+              HM_AUDIO_ERR_INVALID);
+        CHECK(s == nullptr);
+        CHECK(err[0] != '\0');
+    };
+    hm_audio_stream_options_t o{};
+    o.target_chunk_ms = 1499;
+    expect_invalid(o);
+    o.target_chunk_ms = 35001;
+    expect_invalid(o);
+    o.target_chunk_ms = -1;
+    expect_invalid(o);
+    o = hm_audio_stream_options_t{};
+    o.silence_ms = 10;
+    expect_invalid(o);
+    o.silence_ms = 4000;
+    expect_invalid(o);
+    o = hm_audio_stream_options_t{};
+    o.min_speech_ms = 10;
+    expect_invalid(o);
+    o.min_speech_ms = 4000;
+    expect_invalid(o);
+    o = hm_audio_stream_options_t{};
+    o.silence_rms_threshold = -0.1f;
+    expect_invalid(o);
+    o.silence_rms_threshold = 1.5f;
+    expect_invalid(o);
+    o.silence_rms_threshold = std::numeric_limits<float>::quiet_NaN();
+    expect_invalid(o);
+    o = hm_audio_stream_options_t{};
+    hm_audio_options_t long_tx{};
+    const std::string long_lang(40, 'x');
+    long_tx.language = long_lang.c_str();
+    o.options = &long_tx;
+    expect_invalid(o);
+
+    // Flush force-emits buffered audio and keeps the stream usable.
+    ChunkLog flog;
+    hm_audio_stream_t *stream = nullptr;
+    CHECK(hm_audio_stream_begin_ex(worker, nullptr, record_chunk, &flog, &stream, err,
+                                   sizeof(err)) == HM_AUDIO_OK);
+    CHECK(hm_audio_stream_flush(stream, err, sizeof(err)) == HM_AUDIO_OK); // empty
+    CHECK(flog.pieces.empty());
+    std::vector<float> speech = make_speech(size_t(8000), 500.0, 0.4f);
+    CHECK(hm_audio_stream_push(stream, speech.data(), speech.size(), err, sizeof(err)) ==
+          HM_AUDIO_OK);
+    CHECK(flog.pieces.empty()); // 500 ms speech, no pause yet
+    CHECK(hm_audio_stream_flush(stream, err, sizeof(err)) == HM_AUDIO_OK);
+    CHECK(flog.pieces.size() == 1 && flog.pieces[0] == "F51:auto:0");
+    CHECK(hm_audio_stream_push(stream, speech.data(), speech.size(), err, sizeof(err)) ==
+          HM_AUDIO_OK);
+    char out[256] = {0};
+    size_t used = 0;
+    CHECK(hm_audio_stream_finish(stream, out, sizeof(out), &used, err, sizeof(err)) == HM_AUDIO_OK);
+    CHECK(flog.pieces.size() == 2 && flog.pieces[1] == "F51:auto:0");
+    CHECK(std::string(out) == "F51:auto:0 F51:auto:0");
+    hm_audio_stream_free(stream);
+
+    // silence_ms < 0 disables VAD: 1.2 s of speech+silence waits for finish.
+    ChunkLog nlog;
+    hm_audio_stream_options_t no_vad{};
+    no_vad.target_chunk_ms = 3000;
+    no_vad.silence_ms = -1;
+    CHECK(hm_audio_stream_begin_ex(worker, &no_vad, record_chunk, &nlog, &stream, err,
+                                   sizeof(err)) == HM_AUDIO_OK);
+    std::vector<float> one = make_speech(size_t(12800), 500.0, 0.4f);
+    one.resize(size_t(19200), 0.0f);
+    CHECK(hm_audio_stream_push(stream, one.data(), one.size(), err, sizeof(err)) == HM_AUDIO_OK);
+    CHECK(nlog.pieces.empty());
+    CHECK(hm_audio_stream_finish(stream, out, sizeof(out), &used, err, sizeof(err)) == HM_AUDIO_OK);
+    CHECK(nlog.pieces.size() == 1 && nlog.pieces[0] == "F121:auto:0");
+    hm_audio_stream_free(stream);
+
+    // Fail-closed NPU checks stay intact even with the mock plug-in present.
+    std::memset(err, 0, sizeof(err));
+    CHECK(hm_audio_probe_npu("/nonexistent/accel0", HALOMESH_MOCK_BACKEND, err, sizeof(err)) ==
+          HM_AUDIO_ERR_NPU_UNAVAILABLE);
+    CHECK(std::strstr(err, "fallback") != nullptr);
+    std::memset(err, 0, sizeof(err));
+    CHECK(hm_audio_probe_npu("/dev/null", "/nonexistent/libhalomesh_audio_xdna2.so", err,
+                             sizeof(err)) == HM_AUDIO_ERR_NPU_UNAVAILABLE);
+    CHECK(std::strstr(err, "fallback") != nullptr);
+}
+
+void test_streaming() {
+    FakeModel fm = make_fake_model();
+    hm_audio_config_t acfg{};
+    acfg.model_dir = fm.dir.c_str();
+    acfg.npu_backend_lib = HALOMESH_MOCK_BACKEND;
+    acfg.device_path = "/dev/null";
+    char err[256] = {0};
+    hm_audio_worker_t *worker = nullptr;
+    CHECK(hm_audio_worker_open(&acfg, &worker, err, sizeof(err)) == HM_AUDIO_OK);
+    CHECK(worker != nullptr);
+    test_stream_vad(worker);
+    test_stream_continuous_cap(worker);
+    test_stream_legacy_parity(worker);
+    test_stream_flush_and_options(worker);
+    hm_audio_worker_close(worker);
+    std::error_code ec;
+    std::filesystem::remove_all(fm.dir, ec);
+    CHECK(!ec);
+}
+
 void test_real_model(const std::string &dir) {
     hm::audio::MelConfig cfg;
     std::string err;
@@ -338,8 +885,10 @@ int main() {
     hm::audio::MelConfig cfg; // default matches processor_config.json
     test_wav();
     test_mel_math(cfg);
+    test_mel_parity(cfg);
     test_chunking(cfg);
     test_tts_hook();
+    test_streaming();
 
     const char *env = std::getenv("HALOMESH_COHERE_MODEL");
     if (env && *env) {

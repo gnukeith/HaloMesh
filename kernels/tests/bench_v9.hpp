@@ -46,6 +46,8 @@ void prefill_bench(Bench &b, unsigned m, unsigned n, unsigned k) {
     }
 }
 
+void grouped_tails(Bench &, hm_moe_grouped, const vector<hm_expert> &, Buffer<float> &);
+
 void grouped_errors(Bench &b, unsigned m = 35) {
     v6::Moe f(m, 64, 96);
     v9::Routes csr(f.ids, 6);
@@ -66,8 +68,10 @@ void grouped_errors(Bench &b, unsigned m = 35) {
     check(hm_moe_grouped_prefill(b.ctx, p));
     auto first = y.read();
     Errors e;
+    e.name = "grouped oracle";
     f.verify(e, first);
     if (b.error.read()[0]) fail("valid grouped request rejected");
+    if (m == v9::tail_rows) grouped_tails(b, p, experts, y);
     v9::reverse(f.ids, f.routes);
     v9::Routes reversed(f.ids, 6);
     Buffer<unsigned> permuted(reversed.jobs);
@@ -76,7 +80,8 @@ void grouped_errors(Bench &b, unsigned m = 35) {
     p.routes = weights.p;
     check(hipMemsetAsync(y.p, 0xff, y.size * sizeof(float)));
     check(hm_moe_grouped_prefill(b.ctx, p));
-    Errors{}.exact(y.read(), first);
+    e.name = "grouped route reversal";
+    e.exact(y.read(), first);
     if (b.error.read()[0]) fail("permuted grouped request rejected");
     auto expect = [&](hm_moe_grouped bad, hm_status_t code) {
         check(hm_moe_grouped_prefill(b.ctx, bad));
@@ -130,7 +135,14 @@ void grouped_errors(Bench &b, unsigned m = 35) {
     expect(a, HM_NONFINITE);
 }
 
-void grouped_bench(Bench &b, std::initializer_list<unsigned> batches) {
+void grouped_variants(Bench &, hm_moe_grouped, Buffer<float> &, size_t, size_t, size_t,
+                      const v9::RouteTrace *);
+void time_expert_scales(Bench &, hm_moe_grouped, Buffer<float> &, const vector<unsigned> &,
+                        const vector<hm_expert> &, const vector<std::array<v6::Matrix, 3>> &, size_t);
+
+enum class GroupBench { standard, panels, scales };
+void grouped_bench(Bench &b, std::initializer_list<unsigned> batches,
+                   GroupBench mode = GroupBench::standard, const v9::RouteTrace *trace = nullptr) {
     constexpr unsigned h = 768, k = 5120, count = 384;
     // Distinct storage and random weights per expert. Retain the host
     // matrices to check complete first and last rows outside the event.
@@ -175,6 +187,16 @@ void grouped_bench(Bench &b, std::initializer_list<unsigned> batches) {
         Buffer<uint8_t> scratch(hm_moe_grouped_scratch_bytes(m, k, h, count));
         hm_moe_grouped p{dx.p,         de.p, offsets.p, jobs.p, dr.p, scratch.p,
                          scratch.size, y.p,  m,         k,      h,    count};
+        if (mode == GroupBench::scales) {
+            time_expert_scales(b, p, y, ids, experts, matrices, active_bytes);
+            continue;
+        }
+        if (mode == GroupBench::panels) {
+            size_t common = 6 * x.size() + 8 * ids.size() + 4 * offsets.size;
+            size_t expert = 3 * (h * k / 2 + h * k / 32);
+            grouped_variants(b, p, y, common + active_bytes, common + bytes, expert, trace);
+            continue;
+        }
         b.run(
             "grouped_moe", m, h, k, active_bytes + 6 * x.size() + 8 * ids.size() + 4 * offsets.size,
             42ull * m * h * k, [&] { return hm_moe_grouped_prefill(b.ctx, p); },

@@ -13,7 +13,20 @@ Host-side C ABI for `CohereLabs/cohere-transcribe-2.0-nano` on the XDNA 2 NPU, k
 
 `compute_mel` matches the Cohere ASR feature extractor: 16 kHz mono, `n_fft=512`, `win_length=400`, `hop_length=160`, preemphasis `0.97`, symmetric Hann window centered in the FFT frame, Slaney mel filterbank (`128 x 257`), `log(mel + 2^-24)`, and per-mel-bin normalization over the valid frames (the trailing STFT frame is masked). The computed filterbank and window match the checkpoint's stored BF16 `preprocessor.featurizer.fb` and `preprocessor.featurizer.window` tensors. Dither uses a deterministic stream seeded by clip length; it is not bit-identical to PyTorch's RNG, and its amplitude is `1e-5` from the model config.
 
-Long audio is split at the quietest 0.1 s window in the 30 to 35 s boundary window, matching the checkpoint `max_audio_clip_s=35` and `overlap_chunk_second=5` settings. Streaming buffers PCM and emits chunks through the same splitter.
+The frontend runs from a precomputed `MelPlan` (built once per worker, and cached thread-safely for standalone `compute_mel`): a 256-point complex FFT packed from the real 512-point input, precomputed twiddles/bit-reversal/window, a sparse CSR mel filterbank that only visits non-zero triangle taps, and reusable scratch buffers with no per-frame allocation. Output parity against the original dense implementation stays under `1e-5` max absolute difference.
+
+Long audio is split at the quietest 0.1 s window in the 30 to 35 s boundary window, matching the checkpoint `max_audio_clip_s=35` and `overlap_chunk_second=5` settings. Streaming buffers PCM with an offset-tracked buffer and emits chunks through the same splitter.
+
+## Low-latency streaming
+
+`hm_audio_stream_begin_ex` adds configurable chunking and energy-based VAD endpointing on top of the legacy `hm_audio_stream_begin` API:
+
+- `target_chunk_ms`: hard chunk cap (`1500..35000`, default `3000`) split at the quietest point in a trailing lookback window.
+- `silence_ms` (default `350`, `< 0` disables VAD): once `min_speech_ms` (default `400`) of speech was seen, a trailing pause triggers an immediate chunk at the quietest pause frame for sub-second end-of-utterance latency.
+- `silence_rms_threshold`: per-10 ms frame RMS silence threshold (default `0.01`).
+- `options`: optional `hm_audio_options_t` forwarding language and verbatim/clean mode to the NPU backend.
+
+`hm_audio_stream_flush` force-emits buffered audio without closing the stream. Legacy `hm_audio_stream_begin` keeps the 35 s quiet-point behavior and no VAD. Push/finish still fail closed on missing NPU/backend.
 
 ## Build and test
 
@@ -24,7 +37,7 @@ ctest --test-dir audio/build --output-on-failure
 HALOMESH_COHERE_MODEL=/path/to/CohereLabs/cohere-transcribe-2.0-nano ./audio/build/test_audio
 ```
 
-The unit test checks WAV and PCM bounds handling, exact mel frontend math against an independent reference and the checkpoint filterbank/window tensors, real safetensors header validation, chunk splitting, the TTS hook, and fail-closed behavior when the NPU is absent.
+The unit test checks WAV and PCM bounds handling, exact mel frontend math and `<1e-5` parity against an independent reference on 0.5/5/35 s clips, the checkpoint filterbank/window tensors, real safetensors header validation, legacy and VAD streaming through a mock XDNA 2 plug-in with a synthetic model directory, invalid-option rejection, the TTS hook, and fail-closed behavior when the NPU is absent.
 
 ```bash
 ./audio/build/halomesh_audio_cli validate /path/to/CohereLabs/cohere-transcribe-2.0-nano

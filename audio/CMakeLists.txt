@@ -12,7 +12,7 @@ if(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/.gitignore")
 endif()
 
 set(AUDIO_SOURCES src/audio.cpp src/mel.cpp src/wav.cpp src/validate.cpp src/safetensors.cpp)
-set(AUDIO_FLAGS -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Werror -fvisibility=hidden)
+set(AUDIO_FLAGS -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Werror -fvisibility=hidden -fno-math-errno -fno-trapping-math -ffp-contract=off)
 
 add_library(halomesh_audio SHARED ${AUDIO_SOURCES})
 target_include_directories(halomesh_audio PUBLIC include PRIVATE src)
@@ -30,10 +30,18 @@ target_compile_options(halomesh_audio_cli PRIVATE ${AUDIO_FLAGS})
 target_link_libraries(halomesh_audio_cli PRIVATE halomesh_audio_static dl pthread)
 
 enable_testing()
+add_library(mock_npu_backend SHARED tests/mock_npu_backend.cpp)
+target_include_directories(mock_npu_backend PRIVATE include)
+target_compile_options(mock_npu_backend PRIVATE ${AUDIO_FLAGS})
+set_target_properties(mock_npu_backend PROPERTIES PREFIX "" OUTPUT_NAME "mock_npu_backend")
+
 add_executable(test_audio tests/test_audio.cpp)
 target_include_directories(test_audio PRIVATE include src)
 target_compile_options(test_audio PRIVATE ${AUDIO_FLAGS})
 target_link_libraries(test_audio PRIVATE halomesh_audio_static dl pthread)
+add_dependencies(test_audio mock_npu_backend)
+target_compile_definitions(test_audio PRIVATE
+    HALOMESH_MOCK_BACKEND="$<TARGET_FILE:mock_npu_backend>")
 add_test(NAME audio_unit COMMAND test_audio)
 if(DEFINED ENV{HALOMESH_COHERE_MODEL} AND NOT "$ENV{HALOMESH_COHERE_MODEL}" STREQUAL "")
     set_tests_properties(audio_unit PROPERTIES

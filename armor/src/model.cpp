@@ -133,6 +133,22 @@ inline void dot4_hd128(const float *q0, const float *q1, const float *q2, const 
     out[3] = _mm512_reduce_add_ps(_mm512_add_ps(a3, b3));
 }
 
+size_t request_slot_bytes(const RequestPrefixSlot &s) {
+    return s.tokens.size() * sizeof(int) +
+           (s.hidden.size() + s.qkvg.size() + s.conv_tail[0].size() + s.conv_tail[1].size()) *
+               sizeof(float);
+}
+
+void release_request_slot(RequestPrefixSlot &s) {
+    std::vector<int>().swap(s.tokens);
+    std::vector<float>().swap(s.hidden);
+    std::vector<float>().swap(s.qkvg);
+    std::vector<float>().swap(s.conv_tail[0]);
+    std::vector<float>().swap(s.conv_tail[1]);
+    s.last_use = 0;
+    s.valid = false;
+}
+
 } // namespace
 
 template <typename T>
@@ -576,7 +592,8 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                                         const std::vector<size_t> &answer_slots,
                                         const std::vector<int> &option_ids,
                                         std::chrono::steady_clock::time_point deadline,
-                                        std::vector<float> &out, std::string &err, GuardTemplate &cache) {
+                                        std::vector<float> &out, std::string &err, GuardTemplate &cache,
+                                        int request_end) {
     const int T = int(ids.size());
     if (T <= 0 || T > max_tokens_) { err = "prompt exceeds max_tokens"; return HM_ARMOR_ERR_INVALID; }
     if (state_len < 0 || state_len > T) { err = "invalid state length"; return HM_ARMOR_ERR_INVALID; }
@@ -602,9 +619,77 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
         std::equal(cache.suffix.rbegin(), cache.suffix.rend(), ids.rbegin());
     const int suffix = same_questions ? std::max(0, int(cache.suffix.size()) - 2 * history) : 0;
     const bool reuse = matches && cache.cached_rows >= prefix + suffix;
-    const int first = reuse ? prefix : 0;
+
+    // Reuse the causal prefix of a repeated trusted_user_request. Exact token-vector
+    // equality avoids hash collisions and cross-request aliasing.
+    RequestPrefixSlot *req_slot = nullptr;
+    if (request_end > prefix && matches) {
+        for (int i = 0; i < GuardTemplate::kRequestSlots; ++i) {
+            RequestPrefixSlot &slot = cache.request_slots[i];
+            if (!slot.valid || slot.tokens.empty() || slot.tokens.size() > ids.size()) continue;
+            if (!std::equal(slot.tokens.begin(), slot.tokens.end(), ids.begin())) continue;
+            req_slot = &slot;
+            break;
+        }
+    }
+    int first = reuse ? prefix : 0;
+    if (req_slot) {
+        const int req_end = int(req_slot->tokens.size());
+        if (req_end <= prefix + history || req_end > T || (reuse && req_end > T - suffix)) {
+            req_slot = nullptr;
+        } else {
+            first = req_end;
+        }
+    }
     const int end = reuse ? T - suffix : T;
     const int live = end - first;
+
+    RequestPrefixSlot *save_slot = nullptr;
+    int save_end = 0;
+    if (!req_slot && request_end > prefix + history) {
+        const int cap_end = std::min(std::min(request_end, GuardTemplate::kRequestMaxTokens), std::min(T, end));
+        if (cap_end >= first + history && cap_end >= prefix + history) {
+            save_end = cap_end;
+            RequestPrefixSlot *victim = nullptr;
+            for (int i = 0; i < GuardTemplate::kRequestSlots; ++i) {
+                if (!cache.request_slots[i].valid) {
+                    victim = &cache.request_slots[i];
+                    break;
+                }
+            }
+            if (!victim) {
+                victim = &cache.request_slots[0];
+                for (int i = 1; i < GuardTemplate::kRequestSlots; ++i)
+                    if (cache.request_slots[i].last_use < victim->last_use)
+                        victim = &cache.request_slots[i];
+            }
+            release_request_slot(*victim);
+            const int qkvg_stride_tmp = H + 2 * KV + NH;
+            size_t other_bytes = 0;
+            for (int i = 0; i < GuardTemplate::kRequestSlots; ++i)
+                if (&cache.request_slots[i] != victim)
+                    other_bytes += request_slot_bytes(cache.request_slots[i]);
+            const size_t needed = size_t(save_end) * (sizeof(int) + sizeof(float) * size_t(H + qkvg_stride_tmp)) +
+                                  sizeof(float) * size_t(2 * history * H);
+            while (other_bytes + needed > GuardTemplate::kRequestBudgetBytes) {
+                RequestPrefixSlot *lru = nullptr;
+                for (int i = 0; i < GuardTemplate::kRequestSlots; ++i) {
+                    RequestPrefixSlot &s = cache.request_slots[i];
+                    if (&s == victim || request_slot_bytes(s) == 0) continue;
+                    if (!lru || !s.valid || (lru->valid && s.last_use < lru->last_use)) lru = &s;
+                }
+                if (!lru) break;
+                other_bytes -= request_slot_bytes(*lru);
+                release_request_slot(*lru);
+            }
+            save_slot = victim;
+            save_slot->valid = false;
+            save_slot->conv_tail[0].resize(size_t(history) * H);
+            save_slot->conv_tail[1].resize(size_t(history) * H);
+            save_slot->hidden.resize(size_t(save_end) * H);
+            save_slot->qkvg.resize(size_t(save_end) * qkvg_stride_tmp);
+        }
+    }
     float *live_h = h_.data() + size_t(first) * H;
 
     // Embedding lookup into FP32 residual stream (AVX-512 vectorized).
@@ -844,9 +929,14 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
             const int offset = li < 2 ? first : 0;
             const int count = li < 2 ? live : T;
             gemm(ap_h_.data(), l.conv_in, p1_.data(), count);
-            if (li < 2 && reuse)
-                std::copy_n(cache.conv_history[li].data(), size_t(history) * H,
-                            p2_.data() + size_t(prefix - history) * H);
+            if (li < 2) {
+                if (req_slot)
+                    std::copy_n(req_slot->conv_tail[li].data(), size_t(history) * H,
+                                p2_.data() + size_t(first - history) * H);
+                else if (reuse)
+                    std::copy_n(cache.conv_history[li].data(), size_t(history) * H,
+                                p2_.data() + size_t(prefix - history) * H);
+            }
 #pragma omp parallel for schedule(static) num_threads(threads_)
             for (int t = 0; t < count; ++t) {
                 const float *b = p1_.data() + size_t(t) * size_t(3 * H);
@@ -855,7 +945,10 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                 for (int ch = 0; ch < H; ch += 16)
                     _mm512_storeu_ps(hv + ch, _mm512_mul_ps(_mm512_loadu_ps(b + ch), _mm512_loadu_ps(x + ch)));
             }
-            if (li < 2 && matches && !reuse)
+            if (li < 2 && save_slot)
+                std::copy_n(p2_.data() + size_t(save_end - history) * H, size_t(history) * H,
+                            save_slot->conv_tail[li].data());
+            if (li < 2 && matches && !reuse && first <= prefix)
                 std::copy_n(p2_.data() + size_t(prefix - history) * H, size_t(history) * H,
                             cache.conv_history[li].data());
             const int strips = (count + kernels::kPackM - 1) / kernels::kPackM;
@@ -892,6 +985,10 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
             const size_t kv_head_stride = size_t(T) * size_t(HD);
             if (li == 2 && matches) {
                 gemm(ap_h_.data(), l.qkvg, qkvg_.data() + size_t(first) * qkvg_stride, live);
+                if (req_slot) {
+                    std::copy_n(req_slot->hidden.data(), size_t(first) * H, h_.data());
+                    std::copy_n(req_slot->qkvg.data(), size_t(first) * qkvg_stride, qkvg_.data());
+                }
                 // Cache pre-RoPE Q/K/V and gate. Positions change with the length of the request.
                 auto transfer = [&](float *rows, float *saved, size_t stride) {
                     const size_t front = size_t(prefix) * stride;
@@ -908,6 +1005,14 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
                 transfer(qkvg_.data(), cache.qkvg.data(), qkvg_stride);
             } else {
                 gemm(ap_h_.data(), l.qkvg, qkvg_.data(), T);
+                if (li == 2 && req_slot) {
+                    std::copy_n(req_slot->hidden.data(), size_t(first) * H, h_.data());
+                    std::copy_n(req_slot->qkvg.data(), size_t(first) * qkvg_stride, qkvg_.data());
+                }
+            }
+            if (li == 2 && save_slot) {
+                std::copy_n(h_.data(), size_t(save_end) * H, save_slot->hidden.data());
+                std::copy_n(qkvg_.data(), size_t(save_end) * qkvg_stride, save_slot->qkvg.data());
             }
             const bool full = l.type == LayerType::Full;
 #pragma omp parallel for schedule(static) num_threads(threads_)
@@ -1104,6 +1209,15 @@ hm_armor_status_t Model::forward_logits(const std::vector<int> &ids, int state_l
         }
     }
     if (matches && !reuse) cache.cached_rows = prefix + suffix;
+    if (save_slot) {
+        save_slot->tokens.assign(ids.begin(), ids.begin() + save_end);
+        save_slot->valid = true;
+        save_slot->last_use = ++cache.request_tick;
+    }
+    if (req_slot) {
+        req_slot->last_use = ++cache.request_tick;
+        ++cache.request_hits;
+    }
     return HM_ARMOR_OK;
 }
 

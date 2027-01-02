@@ -136,3 +136,70 @@ pub fn choose_prefill_chunk(
     }
     c
 }
+
+/// Reserve at most one prefill row per waiting user before assigning decode rows.
+#[inline]
+pub fn prefill_reserve_floor(rows_left: u32, pending_users: u32, max_floor: u32) -> u32 {
+    let rows = if rows_left < pending_users {
+        rows_left
+    } else {
+        pending_users
+    };
+    if rows < max_floor { rows } else { max_floor }
+}
+
+/// Budget in microseconds, with a minimum cost of 10 µs per token.
+/// A nonzero cap guarantees progress even if the time estimate fits no tokens.
+/// The caller chooses a one-token floor for latency-sensitive mixed batches.
+#[inline]
+pub fn prefill_chunk_budget(
+    headroom_us: u64,
+    prefill_us_per_tok: u64,
+    min_chunk: u32,
+    max_chunk: u32,
+    remaining: u32,
+) -> u32 {
+    let cost = if prefill_us_per_tok < 10 {
+        10
+    } else {
+        prefill_us_per_tok
+    };
+    let raw = headroom_us / cost;
+    let cap = if remaining < max_chunk {
+        remaining
+    } else {
+        max_chunk
+    };
+    if raw >= cap as u64 {
+        return cap;
+    }
+    let floor = if min_chunk == 0 { 1 } else { min_chunk };
+    if raw >= floor as u64 {
+        return raw as u32;
+    }
+    if floor < cap { floor } else { cap }
+}
+
+/// Limit speculative drafts by the user's token lead over the least-served peer.
+#[inline]
+pub fn fairness_lead_allow(
+    user_committed: u64,
+    min_committed: u64,
+    lead_cap: u64,
+    offer: u32,
+) -> u32 {
+    let lead = if user_committed > min_committed {
+        user_committed - min_committed
+    } else {
+        0
+    };
+    if lead >= lead_cap {
+        return 0;
+    }
+    let room = lead_cap - lead;
+    if room < offer as u64 {
+        room as u32
+    } else {
+        offer
+    }
+}

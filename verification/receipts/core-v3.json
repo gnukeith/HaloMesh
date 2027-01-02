@@ -8,22 +8,23 @@
   "audit": {
     "auditMode": "ndjson_comparator",
     "axioms": [
+      "Classical.choice",
       "Quot.sound",
       "propext"
     ],
     "bindings": {
-      "captureSha256": "2d8dc16449dd82594ef92c5859dc970049d63801164a8c469c8c06ec930e6485",
+      "captureSha256": "67862c9f9fd9574920137901fc188d31ac8933696bca38b9c4011bed3f8ec5ed",
       "modelManifestSha256": "543beb42b392d67ced06287980df24793006cfa4fc851e118706df2fc02379ab",
-      "requestSha256": "c29e9ab9aba8ccba30d0510187e4205c452c4b2080f6701b9d648677bc12ac93",
-      "specificationManifestSha256": "b3b2db1e691ce68394acb7ce41f2c2b727d7b483bc23527c43269e2a7089cea3"
+      "requestSha256": "24a2e3f370da7b012aee7cd9b2a33e3cdc16d999590caac3c1a12d1b5a814f25",
+      "specificationManifestSha256": "24577e1b4e9b06bdc990e835cb81b39ef95582c7979c3f82edd64debcf6020c7"
     },
     "canonicalRoot": "Trusted.MirSemantics.CrateTheorem",
     "checkedAlternateProofs": 0,
     "conRonSha256": "60f4ca9fb9436c323789fa49aae33af6dcd1b9b54b43a66b461779ce79fd8eec",
     "exactType": true,
     "expected": "Expected.claim",
-    "expectedConeDeclarations": 2189,
-    "expectedConeSha256": "33293bf4a3773355544e27c6fd3081f1fcbf7dd0fcb1e06ebacb15bd22a7a9c4",
+    "expectedConeDeclarations": 2267,
+    "expectedConeSha256": "79d6adf54cc1fad4fa67d54585c5d3cb04f64d430b99e544347a48a7014d2edd",
     "graph": {
       "Anneal.Framework.StepWp": [
         {
@@ -1391,7 +1392,123 @@
           "module": "Anneal.Framework.StepWp"
         }
       ],
+      "Anneal.SccSharding.BinChunkTree": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.BitVec.BasicAux"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Int.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Div.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Bitwise.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.ByteArray.Bootstrap"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.String.Bootstrap"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirSemantics"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.MirWp"
+        }
+      ],
       "Captured": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Captured.Shard_000"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Captured.Shard_001"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Captured.Shard_002"
+        }
+      ],
+      "Captured.Shard_000": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        }
+      ],
+      "Captured.Shard_001": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Trusted.MirAst"
+        }
+      ],
+      "Captured.Shard_002": [
         {
           "importAll": false,
           "isExported": true,
@@ -1529,6 +1646,20 @@
           "module": "Init.Control.Option"
         }
       ],
+      "Init.Control.EState": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.ToString.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.State"
+        }
+      ],
       "Init.Control.Except": [
         {
           "importAll": false,
@@ -1543,12 +1674,378 @@
           "module": "Init.Control.Id"
         }
       ],
+      "Init.Control.ExceptCps": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.SimpLemmas"
+        }
+      ],
       "Init.Control.Id": [
         {
           "importAll": false,
           "isExported": true,
           "isMeta": false,
           "module": "Init.Control.MonadAttach"
+        }
+      ],
+      "Init.Control.Lawful": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.Instances"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.Lemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.MonadLift"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.MonadAttach"
+        }
+      ],
+      "Init.Control.Lawful.Basic": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Id"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Grind.Tactics"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Ext"
+        }
+      ],
+      "Init.Control.Lawful.Instances": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.Basic"
+        },
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Option"
+        },
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.Option"
+        },
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.State"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.StateRef"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.State"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Ext"
+        }
+      ],
+      "Init.Control.Lawful.Lemmas": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Classical"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Ext"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.ByCases"
+        }
+      ],
+      "Init.Control.Lawful.MonadAttach": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.MonadAttach.Lemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.MonadAttach.Instances"
+        }
+      ],
+      "Init.Control.Lawful.MonadAttach.Instances": [
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.MonadAttach.Lemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.State"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.StateRef"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.EState"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Ext"
+        }
+      ],
+      "Init.Control.Lawful.MonadAttach.Lemmas": [
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.MonadAttach"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Classical"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.MonadLift.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.MonadLift.Lemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.RCases"
+        }
+      ],
+      "Init.Control.Lawful.MonadLift": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.MonadLift.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.MonadLift.Lemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.MonadLift.Instances"
+        }
+      ],
+      "Init.Control.Lawful.MonadLift.Basic": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Notation"
+        }
+      ],
+      "Init.Control.Lawful.MonadLift.Instances": [
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.Option"
+        },
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.ExceptCps"
+        },
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.ExceptCps"
+        },
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.StateRef"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.StateCps"
+        },
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.StateCps"
+        },
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.Id"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.MonadLift.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Option"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.State"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.StateRef"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.Instances"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.MonadLift.Lemmas"
+        }
+      ],
+      "Init.Control.Lawful.MonadLift.Lemmas": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.MonadLift.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Ext"
         }
       ],
       "Init.Control.MonadAttach": [
@@ -1573,12 +2070,48 @@
           "module": "Init.Control.MonadAttach"
         }
       ],
+      "Init.Control.Reader": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        }
+      ],
       "Init.Control.State": [
         {
           "importAll": false,
           "isExported": true,
           "isMeta": false,
           "module": "Init.Control.Except"
+        }
+      ],
+      "Init.Control.StateCps": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Ext"
+        }
+      ],
+      "Init.Control.StateRef": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.System.ST"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Reader"
         }
       ],
       "Init.Conv": [
@@ -1979,6 +2512,120 @@
           "isExported": false,
           "isMeta": false,
           "module": "Init.Data.Nat.Basic"
+        }
+      ],
+      "Init.Data.List.BasicAux": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.GetElem"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.WFTactics"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.ByCases"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Classical"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Data.Array.Basic"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Data.Nat.Internal.Linear"
+        }
+      ],
+      "Init.Data.List.Control": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Lawful"
+        }
+      ],
+      "Init.Data.List.Lemmas": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.BasicAux"
+        },
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Data.List.BasicAux"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.List.Control"
+        },
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Data.List.Control"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.BinderPredicates"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Grind.Annotated"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.BEq"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Option.Instances"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Data.Bool"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Data.Option.Lemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.TacticsExtra"
         }
       ],
       "Init.Data.List.Notation": [
@@ -2583,6 +3230,78 @@
           "module": "Init.Grind.Tactics"
         }
       ],
+      "Init.Data.Option.BasicAux": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Util"
+        }
+      ],
+      "Init.Data.Option.Instances": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Option.Basic"
+        }
+      ],
+      "Init.Data.Option.Lemmas": [
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Data.Option.BasicAux"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Option.Instances"
+        },
+        {
+          "importAll": true,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Data.Option.Instances"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Ext"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Data.Option.BasicAux"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.PropLemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Classical"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Data.BEq"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Data.Bool"
+        }
+      ],
       "Init.Data.Order.Classes": [
         {
           "importAll": false,
@@ -2761,6 +3480,14 @@
           "module": "Init.Tactics"
         }
       ],
+      "Init.Ext": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.RCases"
+        }
+      ],
       "Init.GetElem": [
         {
           "importAll": false,
@@ -2773,6 +3500,14 @@
           "isExported": true,
           "isMeta": false,
           "module": "Init.Data.Option.Basic"
+        }
+      ],
+      "Init.Grind.Annotated": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Notation"
         }
       ],
       "Init.Grind.Attr": [
@@ -3226,6 +3961,26 @@
           "module": "Init.Data.Array.Set"
         }
       ],
+      "Init.System.ST": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.Control.Except"
+        },
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Init.NotationExtra"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Classical"
+        }
+      ],
       "Init.Tactics": [
         {
           "importAll": false,
@@ -3343,6 +4098,18 @@
           "importAll": false,
           "isExported": false,
           "isMeta": false,
+          "module": "Init.RCases"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
+          "module": "Init.Data.List.Lemmas"
+        },
+        {
+          "importAll": false,
+          "isExported": false,
+          "isMeta": false,
           "module": "Init.Data.Nat.Power2.Bitwise"
         },
         {
@@ -3350,6 +4117,14 @@
           "isExported": false,
           "isMeta": false,
           "module": "Init.Data.Nat.Bitwise.Lemmas"
+        }
+      ],
+      "Proof.IdTree": [
+        {
+          "importAll": false,
+          "isExported": true,
+          "isMeta": false,
+          "module": "Anneal.SccSharding.BinChunkTree"
         }
       ],
       "Spec": [
@@ -12583,18 +13358,69 @@
         "artifacts": [
           {
             "part": "Captured.olean",
-            "sha256": "3f23d9a46faf884f3460d59395b3a2aa846f6897e0c8a9d95f50489995960d3a"
+            "sha256": "d8d07b15e998386a2fa95c371297eb188263a7a96dce457665e6fb06aa037275"
           },
           {
             "part": "Captured.olean.server",
-            "sha256": "5258d8d7ce7fc60684fe3a4c7de158e585d1a48bdbe1496a05e9d7cec1e814ba"
+            "sha256": "9e2a873983b66f6eafa354f488f565359624493e184bc058c51c667372aaeb57"
           },
           {
             "part": "Captured.olean.private",
-            "sha256": "a6f6e38afecd02325abe91325479ba925973b1a1604aabd9422d383377601b7f"
+            "sha256": "bac7d2731cd71f20dd320014a2661d63403299e52f88f055cda9d782285563a5"
           }
         ],
-        "sourceSha256": "43cbb282d0d7b68af1887df84b9203a692802c776102fc4a175898d7b67589cc"
+        "sourceSha256": "e508a80b7877909310ffcfce88ef3f06e4b84d5c39e8ceac69c72b5a41209f9c"
+      },
+      "Captured.Shard_000": {
+        "artifacts": [
+          {
+            "part": "Shard_000.olean",
+            "sha256": "8697061ebb8952eaddf73024e8371dac1e515a4bbbac789e189051c87492e367"
+          },
+          {
+            "part": "Shard_000.olean.server",
+            "sha256": "1fe50e2c47b800ae087d789f5cd589bcaa4c1845376ee183e8f429d569809b9e"
+          },
+          {
+            "part": "Shard_000.olean.private",
+            "sha256": "2964ce3fccad7de0345fe7e27c6a92ca31c010a1589a2aa357505641117a1813"
+          }
+        ],
+        "sourceSha256": "940b0114fde91a1dbed658d130733aa45368f36a40afe1432d54c206ab5d636d"
+      },
+      "Captured.Shard_001": {
+        "artifacts": [
+          {
+            "part": "Shard_001.olean",
+            "sha256": "81d9c4a08e8ca759c55fabf7ad569a3fa0ad73d96491fa68a5ce7abcc3ef613a"
+          },
+          {
+            "part": "Shard_001.olean.server",
+            "sha256": "b0acaf931363fda7722dd02a0d98762fc642713ffffb12dfe184b6247e2a372f"
+          },
+          {
+            "part": "Shard_001.olean.private",
+            "sha256": "2c7f6f297a50abd39d2df1feeda119a9e105fe65ec28c7f6449f80bd7b1f0b45"
+          }
+        ],
+        "sourceSha256": "c11b5f8ea97d8e22c73cf9114e4fcceef4854276b940ad2c412986fa668712a0"
+      },
+      "Captured.Shard_002": {
+        "artifacts": [
+          {
+            "part": "Shard_002.olean",
+            "sha256": "81d633d6c1abc3436aed2e280e87225def57ccc2a86ed54d1e48a60414f260ff"
+          },
+          {
+            "part": "Shard_002.olean.server",
+            "sha256": "4fc038e50bd2c32acfc9184b33d9ee845bd14f4dfc12993f56ce90eda32229a2"
+          },
+          {
+            "part": "Shard_002.olean.private",
+            "sha256": "1a831993bc2560d5eb4ef8d6dabf4203fa4c1e270acd54b20f3cd71db12c045a"
+          }
+        ],
+        "sourceSha256": "51d0c3a8f5dac3757b69d289b5a067aea0745fb504102f132017802d4d689dad"
       },
       "Init.Core": {
         "artifacts": [
@@ -12950,18 +13776,18 @@
         "artifacts": [
           {
             "part": "Spec.olean",
-            "sha256": "531fda3f0c186421d8ee3ebe559ee80211ecdb15870053ceb77d69d39ce26337"
+            "sha256": "66c3cd90fb29e2b882e3d8ee35993ba1c9035af69dc17d93c480191319994c91"
           },
           {
             "part": "Spec.olean.server",
-            "sha256": "50151af45e1847ba8e0d1c115219ddb1ea0e01b22b57d90020d8c4f36c1b7985"
+            "sha256": "6c15ec68e8b4fba651a7b26b62d8b2dd48ba810af515ddd3dbe70edb39b96300"
           },
           {
             "part": "Spec.olean.private",
-            "sha256": "b6669a48727634699c154bf03f41e14440c8d6674bff0a82392433c7950ba0f2"
+            "sha256": "2c743014cb2af0dcab7eed6987a9ba636916d32cf76afa0269a7d550efc5305d"
           }
         ],
-        "sourceSha256": "c5126b46a91512be2a92db5879a5c542a14ba0d5ba6cd7b7c2ec1a28331bbf93"
+        "sourceSha256": "85c981f54d7d63f04997e0016579cfaf2a279c1fe40a2808b4ed8a7ea401c3a3"
       },
       "Trusted.MirAst.Body": {
         "artifacts": [
@@ -13273,9 +14099,9 @@
     "nanodaBinSha256": "cbf13950fc4a48f635a0beceeb5ed32dd82568b870cfd081b6391c1f2cf02ba5",
     "paranoidQuorum": false,
     "pinnedPrimitivesCount": 39,
-    "proofNdjsonSha256": "63d41f1f8efe1be57db6c27dcfd17784c7c8f0463f64a13a0de1a1a9734b6e3b",
+    "proofNdjsonSha256": "395b997feb6cea647f043ea9a178d7bc53d0cafd604a03b2c33f2dc3862b8ddc",
     "replay": true,
-    "replayedDeclarations": 5297,
+    "replayedDeclarations": 5622,
     "sorryDeclarations": [],
     "sources": [
       {
@@ -14113,50 +14939,130 @@
       {
         "artifacts": [
           {
-            "sha256": "3f23d9a46faf884f3460d59395b3a2aa846f6897e0c8a9d95f50489995960d3a"
+            "sha256": "f56fc24212ceadaa91cfdd240a45cf70e0ec5a234d6f0c2b7acfbfa4de51a4c3"
           },
           {
-            "sha256": "5258d8d7ce7fc60684fe3a4c7de158e585d1a48bdbe1496a05e9d7cec1e814ba"
+            "sha256": "8337bb03f5c6c54eaceb43bbcac2e9b5baafe0dd8846b4303e4a3c569fc44d50"
           },
           {
-            "sha256": "a6f6e38afecd02325abe91325479ba925973b1a1604aabd9422d383377601b7f"
+            "sha256": "9e5204cad93be10179f1fccd5f176d06261bc20b309e506a6ca5e3fe6b6115fb"
+          }
+        ],
+        "module": "Anneal.SccSharding.BinChunkTree",
+        "role": "proof",
+        "sourceSha256": "66e942c3db1669cc3efffadbc79dd505b9d4208ef9e6ddcb5ed9a0c5c8946bdc"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "8697061ebb8952eaddf73024e8371dac1e515a4bbbac789e189051c87492e367"
+          },
+          {
+            "sha256": "1fe50e2c47b800ae087d789f5cd589bcaa4c1845376ee183e8f429d569809b9e"
+          },
+          {
+            "sha256": "2964ce3fccad7de0345fe7e27c6a92ca31c010a1589a2aa357505641117a1813"
+          }
+        ],
+        "module": "Captured.Shard_000",
+        "role": "capture",
+        "sourceSha256": "940b0114fde91a1dbed658d130733aa45368f36a40afe1432d54c206ab5d636d"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "81d9c4a08e8ca759c55fabf7ad569a3fa0ad73d96491fa68a5ce7abcc3ef613a"
+          },
+          {
+            "sha256": "b0acaf931363fda7722dd02a0d98762fc642713ffffb12dfe184b6247e2a372f"
+          },
+          {
+            "sha256": "2c7f6f297a50abd39d2df1feeda119a9e105fe65ec28c7f6449f80bd7b1f0b45"
+          }
+        ],
+        "module": "Captured.Shard_001",
+        "role": "capture",
+        "sourceSha256": "c11b5f8ea97d8e22c73cf9114e4fcceef4854276b940ad2c412986fa668712a0"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "81d633d6c1abc3436aed2e280e87225def57ccc2a86ed54d1e48a60414f260ff"
+          },
+          {
+            "sha256": "4fc038e50bd2c32acfc9184b33d9ee845bd14f4dfc12993f56ce90eda32229a2"
+          },
+          {
+            "sha256": "1a831993bc2560d5eb4ef8d6dabf4203fa4c1e270acd54b20f3cd71db12c045a"
+          }
+        ],
+        "module": "Captured.Shard_002",
+        "role": "capture",
+        "sourceSha256": "51d0c3a8f5dac3757b69d289b5a067aea0745fb504102f132017802d4d689dad"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "d8d07b15e998386a2fa95c371297eb188263a7a96dce457665e6fb06aa037275"
+          },
+          {
+            "sha256": "9e2a873983b66f6eafa354f488f565359624493e184bc058c51c667372aaeb57"
+          },
+          {
+            "sha256": "bac7d2731cd71f20dd320014a2661d63403299e52f88f055cda9d782285563a5"
           }
         ],
         "module": "Captured",
         "role": "capture",
-        "sourceSha256": "43cbb282d0d7b68af1887df84b9203a692802c776102fc4a175898d7b67589cc"
+        "sourceSha256": "e508a80b7877909310ffcfce88ef3f06e4b84d5c39e8ceac69c72b5a41209f9c"
       },
       {
         "artifacts": [
           {
-            "sha256": "897baedaee50d801d17f8a893f827e906d95e6c0ded5372c3449d644740cbe90"
+            "sha256": "b32ccf3d88d50373ae77ad64703095f2fec684782521cbd4d692500c48196cbd"
           },
           {
-            "sha256": "fdd7a4821d14c880348ad61b5f0c348bb27e6dd8c2e9122791421329c1a5d02f"
+            "sha256": "7d9559a1b0fa79087d6282b3b004ffa81bda6995ba8a7d48402ea24c0759cb96"
           },
           {
-            "sha256": "19792128424767488c93459802f8e01ef27aa50b936ee1fc975f7afcfbe5ae83"
+            "sha256": "c94075610a34429f194f284d7e9663a811ad1058910dda7fdbd4d20a004fa114"
+          }
+        ],
+        "module": "Proof.IdTree",
+        "role": "proof",
+        "sourceSha256": "68fe69f6c57f74d16525c82cea018a996eb80608cf969d3bdad32258dbbd1ad0"
+      },
+      {
+        "artifacts": [
+          {
+            "sha256": "13e2e708d13421ff36c22430db915d5d142cc8ba2044e76778e28ef297a90830"
+          },
+          {
+            "sha256": "023599a160930d5e334e2349d626e9db5aea495eacbac0bb743d491e854384fc"
+          },
+          {
+            "sha256": "5208c47fe57c65dda02689ebf48ba1ff493d8ddf58ed1f5acbd30113598922f7"
           }
         ],
         "module": "Proof",
         "role": "proof",
-        "sourceSha256": "f3e670634d9060555bbf7d2846450849ad1532f563776dcd1b5704348c1a3a82"
+        "sourceSha256": "f91b0a578d3511b299cd30e9fedb2eadfd39724c26c3ac1bbb52125c5e61bb95"
       },
       {
         "artifacts": [
           {
-            "sha256": "531fda3f0c186421d8ee3ebe559ee80211ecdb15870053ceb77d69d39ce26337"
+            "sha256": "66c3cd90fb29e2b882e3d8ee35993ba1c9035af69dc17d93c480191319994c91"
           },
           {
-            "sha256": "50151af45e1847ba8e0d1c115219ddb1ea0e01b22b57d90020d8c4f36c1b7985"
+            "sha256": "6c15ec68e8b4fba651a7b26b62d8b2dd48ba810af515ddd3dbe70edb39b96300"
           },
           {
-            "sha256": "b6669a48727634699c154bf03f41e14440c8d6674bff0a82392433c7950ba0f2"
+            "sha256": "2c743014cb2af0dcab7eed6987a9ba636916d32cf76afa0269a7d550efc5305d"
           }
         ],
         "module": "Spec",
         "role": "specification",
-        "sourceSha256": "c5126b46a91512be2a92db5879a5c542a14ba0d5ba6cd7b7c2ec1a28331bbf93"
+        "sourceSha256": "85c981f54d7d63f04997e0016579cfaf2a279c1fe40a2808b4ed8a7ea401c3a3"
       },
       {
         "artifacts": [
@@ -14541,6 +15447,10 @@
       {
         "module": "Init.Prelude",
         "name": "DecidableEq"
+      },
+      {
+        "module": "Init.Prelude",
+        "name": "DecidableRel"
       },
       {
         "module": "Init.Prelude",
@@ -15204,6 +16114,30 @@
       },
       {
         "module": "Init.Prelude",
+        "name": "Max"
+      },
+      {
+        "module": "Init.Prelude",
+        "name": "Max.max"
+      },
+      {
+        "module": "Init.Prelude",
+        "name": "Max.mk"
+      },
+      {
+        "module": "Init.Prelude",
+        "name": "Min"
+      },
+      {
+        "module": "Init.Prelude",
+        "name": "Min.min"
+      },
+      {
+        "module": "Init.Prelude",
+        "name": "Min.mk"
+      },
+      {
+        "module": "Init.Prelude",
         "name": "Mod"
       },
       {
@@ -15461,6 +16395,10 @@
       {
         "module": "Init.Prelude",
         "name": "Nat.instDiv"
+      },
+      {
+        "module": "Init.Data.Nat.Basic",
+        "name": "Nat.instMax"
       },
       {
         "module": "Init.Prelude",
@@ -16160,6 +17098,14 @@
       },
       {
         "module": "Spec",
+        "name": "Spec.armorFinalDecisionPost"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.armorFinalDecisionPost.match_1"
+      },
+      {
+        "module": "Spec",
         "name": "Spec.budgetReleaseContract"
       },
       {
@@ -16181,6 +17127,18 @@
       {
         "module": "Spec",
         "name": "Spec.budgetTryReservePost.match_1"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.cacheEntryAdmitPost"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.cacheEntryAdmitPost.match_1"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.cacheEntryAdmitPost.match_2"
       },
       {
         "module": "Spec",
@@ -16212,6 +17170,10 @@
       },
       {
         "module": "Spec",
+        "name": "Spec.entryArmorFinalDecision"
+      },
+      {
+        "module": "Spec",
         "name": "Spec.entryBudgetRelease"
       },
       {
@@ -16220,11 +17182,23 @@
       },
       {
         "module": "Spec",
+        "name": "Spec.entryCacheEntryAdmit"
+      },
+      {
+        "module": "Spec",
         "name": "Spec.entryChoosePrefillChunk"
       },
       {
         "module": "Spec",
         "name": "Spec.entryDispatchGate"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.entryFairnessLeadAllow"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.entryJournalRestoreCount"
       },
       {
         "module": "Spec",
@@ -16252,7 +17226,23 @@
       },
       {
         "module": "Spec",
+        "name": "Spec.entryPrefillChunkBudget"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.entryPrefillReserveFloor"
+      },
+      {
+        "module": "Spec",
         "name": "Spec.entryPrefixMatch"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.entryPurgeFenceBlocks"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.entryPurgeReclaimComplete"
       },
       {
         "module": "Spec",
@@ -16273,6 +17263,22 @@
       {
         "module": "Spec",
         "name": "Spec.entrySeqTryAdmit"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.entrySpecPageRollbackFirst"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.entrySpecValidRows"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.fairnessLeadAllowPost"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.journalRestoreCountPost"
       },
       {
         "module": "Spec",
@@ -16396,6 +17402,18 @@
       },
       {
         "module": "Spec",
+        "name": "Spec.prefillChunkBudgetPost"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.prefillChunkBudgetPost.match_1"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.prefillReserveFloorPost"
+      },
+      {
+        "module": "Spec",
         "name": "Spec.prefixMatchContract"
       },
       {
@@ -16409,6 +17427,18 @@
       {
         "module": "Spec",
         "name": "Spec.prefixMatchPost.match_2"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.purgeFenceBlocksPost"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.purgeReclaimCompletePost"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.purgeReclaimCompletePost.match_1"
       },
       {
         "module": "Spec",
@@ -16477,6 +17507,14 @@
       {
         "module": "Spec",
         "name": "Spec.seqTryAdmitPost.match_2"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.specPageRollbackFirstPost"
+      },
+      {
+        "module": "Spec",
+        "name": "Spec.specValidRowsPost"
       },
       {
         "module": "Spec",
@@ -21840,6 +22878,10 @@
       },
       {
         "module": "Init.Prelude",
+        "name": "instMinNat"
+      },
+      {
+        "module": "Init.Prelude",
         "name": "instMulNat"
       },
       {
@@ -21901,6 +22943,14 @@
       {
         "module": "Init.SimpLemmas",
         "name": "ite_true"
+      },
+      {
+        "module": "Init.Prelude",
+        "name": "maxOfLe"
+      },
+      {
+        "module": "Init.Prelude",
+        "name": "minOfLe"
       },
       {
         "module": "Init.Prelude",
@@ -22162,80 +23212,132 @@
         "name": "ByteArray.rec"
       },
       {
-        "module": "Captured",
-        "name": "Captured.bodies_chunk_0"
+        "module": "Captured.Shard_000",
+        "name": "Captured.Shard_000.body_0"
       },
       {
-        "module": "Captured",
-        "name": "Captured.bodies_chunk_1"
+        "module": "Captured.Shard_000",
+        "name": "Captured.Shard_000.body_1"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_0"
+        "module": "Captured.Shard_000",
+        "name": "Captured.Shard_000.body_2"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_1"
+        "module": "Captured.Shard_000",
+        "name": "Captured.Shard_000.body_3"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_10"
+        "module": "Captured.Shard_000",
+        "name": "Captured.Shard_000.body_4"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_11"
+        "module": "Captured.Shard_000",
+        "name": "Captured.Shard_000.body_5"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_12"
+        "module": "Captured.Shard_000",
+        "name": "Captured.Shard_000.body_6"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_13"
+        "module": "Captured.Shard_000",
+        "name": "Captured.Shard_000.body_7"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_14"
+        "module": "Captured.Shard_000",
+        "name": "Captured.Shard_000.body_8"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_15"
+        "module": "Captured.Shard_000",
+        "name": "Captured.Shard_000.body_8_blocks_c0"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_16"
+        "module": "Captured.Shard_000",
+        "name": "Captured.Shard_000.body_8_blocks_c1"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_2"
+        "module": "Captured.Shard_000",
+        "name": "Captured.Shard_000.body_9"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_3"
+        "module": "Captured.Shard_000",
+        "name": "Captured.Shard_000.shard_bodies"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_4"
+        "module": "Captured.Shard_001",
+        "name": "Captured.Shard_001.body_0"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_5"
+        "module": "Captured.Shard_001",
+        "name": "Captured.Shard_001.body_1"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_6"
+        "module": "Captured.Shard_001",
+        "name": "Captured.Shard_001.body_10"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_7"
+        "module": "Captured.Shard_001",
+        "name": "Captured.Shard_001.body_2"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_8"
+        "module": "Captured.Shard_001",
+        "name": "Captured.Shard_001.body_3"
       },
       {
-        "module": "Captured",
-        "name": "Captured.body_9"
+        "module": "Captured.Shard_001",
+        "name": "Captured.Shard_001.body_4"
+      },
+      {
+        "module": "Captured.Shard_001",
+        "name": "Captured.Shard_001.body_5"
+      },
+      {
+        "module": "Captured.Shard_001",
+        "name": "Captured.Shard_001.body_6"
+      },
+      {
+        "module": "Captured.Shard_001",
+        "name": "Captured.Shard_001.body_7"
+      },
+      {
+        "module": "Captured.Shard_001",
+        "name": "Captured.Shard_001.body_8"
+      },
+      {
+        "module": "Captured.Shard_001",
+        "name": "Captured.Shard_001.body_9"
+      },
+      {
+        "module": "Captured.Shard_001",
+        "name": "Captured.Shard_001.shard_bodies"
+      },
+      {
+        "module": "Captured.Shard_002",
+        "name": "Captured.Shard_002.body_0"
+      },
+      {
+        "module": "Captured.Shard_002",
+        "name": "Captured.Shard_002.body_1"
+      },
+      {
+        "module": "Captured.Shard_002",
+        "name": "Captured.Shard_002.body_2"
+      },
+      {
+        "module": "Captured.Shard_002",
+        "name": "Captured.Shard_002.body_3"
+      },
+      {
+        "module": "Captured.Shard_002",
+        "name": "Captured.Shard_002.body_4"
+      },
+      {
+        "module": "Captured.Shard_002",
+        "name": "Captured.Shard_002.body_5"
+      },
+      {
+        "module": "Captured.Shard_002",
+        "name": "Captured.Shard_002.shard_bodies"
       },
       {
         "module": "Captured",
@@ -25222,20 +26324,20 @@
         "name": "trivial"
       }
     ],
-    "sysrootPinnedDeclarations": 2728,
-    "sysrootPinsSha256": "8e5e8a705be6b5346c67d07b51ce2dbbec2c75895e6ea0386cdfff100f2b3f6f",
+    "sysrootPinnedDeclarations": 2801,
+    "sysrootPinsSha256": "4034131e9ebdeccea4796a7c30b68af1c7712225e5106844dae38706b2ef9135",
     "theorem": "Proof.verify",
     "timingMs": {
-      "conRon": 2827,
-      "exportExpected": 453,
-      "exportProof": 1249,
-      "initPrimitives": 188,
+      "conRon": 4520,
+      "exportExpected": 480,
+      "exportProof": 1382,
+      "initPrimitives": 218,
       "nanoda": 0,
       "paranoidQuorum": 0,
-      "rustCompare": 514,
-      "sysrootPins": 423,
+      "rustCompare": 591,
+      "sysrootPins": 475,
       "targetConsts": 1,
-      "total": 4575
+      "total": 6531
     },
     "toolchain": "Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)"
   },
@@ -25244,7 +26346,8 @@
     "mir_semantics"
   ],
   "capture_binary_sha256": "8f780b08c09f89179b8e4e550662477397a1a3d82206502f7c04cc84310b9c2b",
-  "capture_sha256": "2d8dc16449dd82594ef92c5859dc970049d63801164a8c469c8c06ec930e6485",
+  "capture_sha256": "67862c9f9fd9574920137901fc188d31ac8933696bca38b9c4011bed3f8ec5ed",
+  "capture_shards_sha256": "9a1ae0659f93190388a68de6d098e1949abfb16c80e6f28e504f86d3025216ac",
   "census": [
     {
       "def_id": 0,
@@ -25320,17 +26423,17 @@
     },
     {
       "def_id": 9,
-      "has_body": false,
-      "kind": "Mod",
-      "path": "auth",
-      "required": false,
-      "selected": false
+      "has_body": true,
+      "kind": "Fn",
+      "path": "tenancy::purge_fence_blocks",
+      "required": true,
+      "selected": true
     },
     {
       "def_id": 10,
       "has_body": true,
       "kind": "Fn",
-      "path": "auth::key_admit",
+      "path": "tenancy::purge_reclaim_complete",
       "required": true,
       "selected": true
     },
@@ -25338,31 +26441,31 @@
       "def_id": 11,
       "has_body": true,
       "kind": "Fn",
-      "path": "auth::dispatch_gate",
+      "path": "tenancy::cache_entry_admit",
       "required": true,
       "selected": true
     },
     {
       "def_id": 12,
-      "has_body": false,
-      "kind": "Mod",
-      "path": "budget",
-      "required": false,
-      "selected": false
-    },
-    {
-      "def_id": 13,
       "has_body": true,
-      "kind": "Const { is_type_const: false }",
-      "path": "budget::REJECT_U64",
+      "kind": "Fn",
+      "path": "tenancy::armor_final_decision",
       "required": true,
       "selected": true
     },
     {
+      "def_id": 13,
+      "has_body": false,
+      "kind": "Mod",
+      "path": "auth",
+      "required": false,
+      "selected": false
+    },
+    {
       "def_id": 14,
       "has_body": true,
-      "kind": "Const { is_type_const: false }",
-      "path": "budget::REJECT_U32",
+      "kind": "Fn",
+      "path": "auth::key_admit",
       "required": true,
       "selected": true
     },
@@ -25370,31 +26473,31 @@
       "def_id": 15,
       "has_body": true,
       "kind": "Fn",
-      "path": "budget::budget_try_reserve",
+      "path": "auth::dispatch_gate",
       "required": true,
       "selected": true
     },
     {
       "def_id": 16,
-      "has_body": true,
-      "kind": "Fn",
-      "path": "budget::budget_release",
-      "required": true,
-      "selected": true
+      "has_body": false,
+      "kind": "Mod",
+      "path": "budget",
+      "required": false,
+      "selected": false
     },
     {
       "def_id": 17,
       "has_body": true,
-      "kind": "Fn",
-      "path": "budget::kv_quota_admit",
+      "kind": "Const { is_type_const: false }",
+      "path": "budget::REJECT_U64",
       "required": true,
       "selected": true
     },
     {
       "def_id": 18,
       "has_body": true,
-      "kind": "Fn",
-      "path": "budget::kv_evict_allowed",
+      "kind": "Const { is_type_const: false }",
+      "path": "budget::REJECT_U32",
       "required": true,
       "selected": true
     },
@@ -25402,7 +26505,7 @@
       "def_id": 19,
       "has_body": true,
       "kind": "Fn",
-      "path": "budget::seq_try_admit",
+      "path": "budget::budget_try_reserve",
       "required": true,
       "selected": true
     },
@@ -25410,23 +26513,23 @@
       "def_id": 20,
       "has_body": true,
       "kind": "Fn",
-      "path": "budget::choose_prefill_chunk",
+      "path": "budget::budget_release",
       "required": true,
       "selected": true
     },
     {
       "def_id": 21,
-      "has_body": false,
-      "kind": "Mod",
-      "path": "rdma",
-      "required": false,
-      "selected": false
+      "has_body": true,
+      "kind": "Fn",
+      "path": "budget::kv_quota_admit",
+      "required": true,
+      "selected": true
     },
     {
       "def_id": 22,
       "has_body": true,
-      "kind": "Const { is_type_const: false }",
-      "path": "rdma::RDMA_REJECT_U64",
+      "kind": "Fn",
+      "path": "budget::kv_evict_allowed",
       "required": true,
       "selected": true
     },
@@ -25434,7 +26537,7 @@
       "def_id": 23,
       "has_body": true,
       "kind": "Fn",
-      "path": "rdma::rdma_slot_allowed",
+      "path": "budget::seq_try_admit",
       "required": true,
       "selected": true
     },
@@ -25442,7 +26545,7 @@
       "def_id": 24,
       "has_body": true,
       "kind": "Fn",
-      "path": "rdma::rdma_seq_advance",
+      "path": "budget::choose_prefill_chunk",
       "required": true,
       "selected": true
     },
@@ -25450,7 +26553,7 @@
       "def_id": 25,
       "has_body": true,
       "kind": "Fn",
-      "path": "rdma::rdma_tag_allowed",
+      "path": "budget::prefill_reserve_floor",
       "required": true,
       "selected": true
     },
@@ -25458,12 +26561,100 @@
       "def_id": 26,
       "has_body": true,
       "kind": "Fn",
-      "path": "rdma::rdma_credit_allowed",
+      "path": "budget::prefill_chunk_budget",
       "required": true,
       "selected": true
     },
     {
       "def_id": 27,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "budget::fairness_lead_allow",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 28,
+      "has_body": false,
+      "kind": "Mod",
+      "path": "rdma",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 29,
+      "has_body": true,
+      "kind": "Const { is_type_const: false }",
+      "path": "rdma::RDMA_REJECT_U64",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 30,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "rdma::rdma_slot_allowed",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 31,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "rdma::rdma_seq_advance",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 32,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "rdma::rdma_tag_allowed",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 33,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "rdma::rdma_credit_allowed",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 34,
+      "has_body": false,
+      "kind": "Mod",
+      "path": "schedule",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 35,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "schedule::spec_valid_rows",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 36,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "schedule::journal_restore_count",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 37,
+      "has_body": true,
+      "kind": "Fn",
+      "path": "schedule::spec_page_rollback_first",
+      "required": true,
+      "selected": true
+    },
+    {
+      "def_id": 38,
       "has_body": false,
       "kind": "Use",
       "path": "{use#1}",
@@ -25471,7 +26662,7 @@
       "selected": false
     },
     {
-      "def_id": 28,
+      "def_id": 39,
       "has_body": false,
       "kind": "Use",
       "path": "{use#2}",
@@ -25479,7 +26670,7 @@
       "selected": false
     },
     {
-      "def_id": 29,
+      "def_id": 40,
       "has_body": false,
       "kind": "Use",
       "path": "{use#3}",
@@ -25487,7 +26678,7 @@
       "selected": false
     },
     {
-      "def_id": 30,
+      "def_id": 41,
       "has_body": false,
       "kind": "Use",
       "path": "{use#4}",
@@ -25495,7 +26686,7 @@
       "selected": false
     },
     {
-      "def_id": 31,
+      "def_id": 42,
       "has_body": false,
       "kind": "Use",
       "path": "{use#5}",
@@ -25503,7 +26694,7 @@
       "selected": false
     },
     {
-      "def_id": 32,
+      "def_id": 43,
       "has_body": false,
       "kind": "Use",
       "path": "{use#6}",
@@ -25511,7 +26702,7 @@
       "selected": false
     },
     {
-      "def_id": 33,
+      "def_id": 44,
       "has_body": false,
       "kind": "Use",
       "path": "{use#7}",
@@ -25519,7 +26710,7 @@
       "selected": false
     },
     {
-      "def_id": 34,
+      "def_id": 45,
       "has_body": false,
       "kind": "Use",
       "path": "{use#8}",
@@ -25527,7 +26718,7 @@
       "selected": false
     },
     {
-      "def_id": 35,
+      "def_id": 46,
       "has_body": false,
       "kind": "Use",
       "path": "{use#9}",
@@ -25535,7 +26726,7 @@
       "selected": false
     },
     {
-      "def_id": 36,
+      "def_id": 47,
       "has_body": false,
       "kind": "Use",
       "path": "{use#10}",
@@ -25543,7 +26734,7 @@
       "selected": false
     },
     {
-      "def_id": 37,
+      "def_id": 48,
       "has_body": false,
       "kind": "Use",
       "path": "{use#11}",
@@ -25551,7 +26742,7 @@
       "selected": false
     },
     {
-      "def_id": 38,
+      "def_id": 49,
       "has_body": false,
       "kind": "Use",
       "path": "{use#12}",
@@ -25559,7 +26750,7 @@
       "selected": false
     },
     {
-      "def_id": 39,
+      "def_id": 50,
       "has_body": false,
       "kind": "Use",
       "path": "{use#13}",
@@ -25567,7 +26758,7 @@
       "selected": false
     },
     {
-      "def_id": 40,
+      "def_id": 51,
       "has_body": false,
       "kind": "Use",
       "path": "{use#14}",
@@ -25575,7 +26766,7 @@
       "selected": false
     },
     {
-      "def_id": 41,
+      "def_id": 52,
       "has_body": false,
       "kind": "Use",
       "path": "{use#15}",
@@ -25583,7 +26774,7 @@
       "selected": false
     },
     {
-      "def_id": 42,
+      "def_id": 53,
       "has_body": false,
       "kind": "Use",
       "path": "{use#16}",
@@ -25591,7 +26782,7 @@
       "selected": false
     },
     {
-      "def_id": 43,
+      "def_id": 54,
       "has_body": false,
       "kind": "Use",
       "path": "{use#17}",
@@ -25599,7 +26790,7 @@
       "selected": false
     },
     {
-      "def_id": 44,
+      "def_id": 55,
       "has_body": false,
       "kind": "Use",
       "path": "{use#18}",
@@ -25607,7 +26798,7 @@
       "selected": false
     },
     {
-      "def_id": 45,
+      "def_id": 56,
       "has_body": false,
       "kind": "Use",
       "path": "{use#19}",
@@ -25615,7 +26806,7 @@
       "selected": false
     },
     {
-      "def_id": 46,
+      "def_id": 57,
       "has_body": false,
       "kind": "Use",
       "path": "{use#20}",
@@ -25623,7 +26814,7 @@
       "selected": false
     },
     {
-      "def_id": 47,
+      "def_id": 58,
       "has_body": false,
       "kind": "Use",
       "path": "{use#21}",
@@ -25631,7 +26822,7 @@
       "selected": false
     },
     {
-      "def_id": 48,
+      "def_id": 59,
       "has_body": false,
       "kind": "Use",
       "path": "{use#22}",
@@ -25639,7 +26830,7 @@
       "selected": false
     },
     {
-      "def_id": 49,
+      "def_id": 60,
       "has_body": false,
       "kind": "Use",
       "path": "{use#23}",
@@ -25647,10 +26838,98 @@
       "selected": false
     },
     {
-      "def_id": 50,
+      "def_id": 61,
       "has_body": false,
       "kind": "Use",
       "path": "{use#24}",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 62,
+      "has_body": false,
+      "kind": "Use",
+      "path": "{use#25}",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 63,
+      "has_body": false,
+      "kind": "Use",
+      "path": "{use#26}",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 64,
+      "has_body": false,
+      "kind": "Use",
+      "path": "{use#27}",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 65,
+      "has_body": false,
+      "kind": "Use",
+      "path": "{use#28}",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 66,
+      "has_body": false,
+      "kind": "Use",
+      "path": "{use#29}",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 67,
+      "has_body": false,
+      "kind": "Use",
+      "path": "{use#30}",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 68,
+      "has_body": false,
+      "kind": "Use",
+      "path": "{use#31}",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 69,
+      "has_body": false,
+      "kind": "Use",
+      "path": "{use#32}",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 70,
+      "has_body": false,
+      "kind": "Use",
+      "path": "{use#33}",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 71,
+      "has_body": false,
+      "kind": "Use",
+      "path": "{use#34}",
+      "required": false,
+      "selected": false
+    },
+    {
+      "def_id": 72,
+      "has_body": false,
+      "kind": "Use",
+      "path": "{use#35}",
       "required": false,
       "selected": false
     }
@@ -25667,6 +26946,7 @@
       "src/budget.rs",
       "src/lib.rs",
       "src/rdma.rs",
+      "src/schedule.rs",
       "src/tenancy.rs"
     ],
     "edition": "2024",
@@ -25704,98 +26984,271 @@
       "source": "cartridge"
     }
   ],
-  "request_sha256": "c29e9ab9aba8ccba30d0510187e4205c452c4b2080f6701b9d648677bc12ac93",
+  "request_sha256": "24a2e3f370da7b012aee7cd9b2a33e3cdc16d999590caac3c1a12d1b5a814f25",
   "schema_version": 3,
   "scope": {
     "kind": "crate"
   },
   "selected": [
     {
-      "body_index": 0,
+      "body_index": 22,
       "def_id": 4,
       "path": "tenancy::page_id_make"
     },
     {
-      "body_index": 1,
+      "body_index": 23,
       "def_id": 5,
       "path": "tenancy::page_id_owner"
     },
     {
-      "body_index": 2,
+      "body_index": 21,
       "def_id": 6,
       "path": "tenancy::page_access_allowed"
     },
     {
-      "body_index": 3,
+      "body_index": 24,
       "def_id": 7,
       "path": "tenancy::prefix_match_allowed"
     },
     {
-      "body_index": 4,
+      "body_index": 18,
       "def_id": 8,
       "path": "tenancy::armor_decision"
     },
     {
-      "body_index": 5,
+      "body_index": 25,
+      "def_id": 9,
+      "path": "tenancy::purge_fence_blocks"
+    },
+    {
+      "body_index": 26,
       "def_id": 10,
+      "path": "tenancy::purge_reclaim_complete"
+    },
+    {
+      "body_index": 20,
+      "def_id": 11,
+      "path": "tenancy::cache_entry_admit"
+    },
+    {
+      "body_index": 19,
+      "def_id": 12,
+      "path": "tenancy::armor_final_decision"
+    },
+    {
+      "body_index": 1,
+      "def_id": 14,
       "path": "auth::key_admit"
     },
     {
-      "body_index": 6,
-      "def_id": 11,
+      "body_index": 0,
+      "def_id": 15,
       "path": "auth::dispatch_gate"
     },
     {
-      "body_index": 7,
-      "def_id": 15,
+      "body_index": 3,
+      "def_id": 19,
       "path": "budget::budget_try_reserve"
     },
     {
-      "body_index": 8,
-      "def_id": 16,
+      "body_index": 2,
+      "def_id": 20,
       "path": "budget::budget_release"
     },
     {
-      "body_index": 9,
-      "def_id": 17,
+      "body_index": 7,
+      "def_id": 21,
       "path": "budget::kv_quota_admit"
     },
     {
-      "body_index": 10,
-      "def_id": 18,
+      "body_index": 6,
+      "def_id": 22,
       "path": "budget::kv_evict_allowed"
     },
     {
-      "body_index": 11,
-      "def_id": 19,
+      "body_index": 10,
+      "def_id": 23,
       "path": "budget::seq_try_admit"
     },
     {
-      "body_index": 12,
-      "def_id": 20,
+      "body_index": 4,
+      "def_id": 24,
       "path": "budget::choose_prefill_chunk"
     },
     {
+      "body_index": 9,
+      "def_id": 25,
+      "path": "budget::prefill_reserve_floor"
+    },
+    {
+      "body_index": 8,
+      "def_id": 26,
+      "path": "budget::prefill_chunk_budget"
+    },
+    {
+      "body_index": 5,
+      "def_id": 27,
+      "path": "budget::fairness_lead_allow"
+    },
+    {
       "body_index": 13,
-      "def_id": 23,
+      "def_id": 30,
       "path": "rdma::rdma_slot_allowed"
     },
     {
-      "body_index": 14,
-      "def_id": 24,
+      "body_index": 12,
+      "def_id": 31,
       "path": "rdma::rdma_seq_advance"
     },
     {
-      "body_index": 15,
-      "def_id": 25,
+      "body_index": 14,
+      "def_id": 32,
       "path": "rdma::rdma_tag_allowed"
     },
     {
-      "body_index": 16,
-      "def_id": 26,
+      "body_index": 11,
+      "def_id": 33,
       "path": "rdma::rdma_credit_allowed"
+    },
+    {
+      "body_index": 17,
+      "def_id": 35,
+      "path": "schedule::spec_valid_rows"
+    },
+    {
+      "body_index": 15,
+      "def_id": 36,
+      "path": "schedule::journal_restore_count"
+    },
+    {
+      "body_index": 16,
+      "def_id": 37,
+      "path": "schedule::spec_page_rollback_first"
     }
   ],
+  "shards": {
+    "cyclic_sccs": 0,
+    "id_tree_sha256": "68fe69f6c57f74d16525c82cea018a996eb80608cf969d3bdad32258dbbd1ad0",
+    "is_lean_module": true,
+    "schema_version": 1,
+    "scope": "crate",
+    "shards": [
+      {
+        "ast_nodes": 2350,
+        "callee_shards": [],
+        "capture_module": "Captured.Shard_000",
+        "capture_sha256": "940b0114fde91a1dbed658d130733aa45368f36a40afe1432d54c206ab5d636d",
+        "global_def_id_range": [
+          0,
+          9
+        ],
+        "has_cycle": false,
+        "identities": [
+          "rust-path-v1::auth::dispatch_gate",
+          "rust-path-v1::auth::key_admit",
+          "rust-path-v1::budget::budget_release",
+          "rust-path-v1::budget::budget_try_reserve",
+          "rust-path-v1::budget::choose_prefill_chunk",
+          "rust-path-v1::budget::fairness_lead_allow",
+          "rust-path-v1::budget::kv_evict_allowed",
+          "rust-path-v1::budget::kv_quota_admit",
+          "rust-path-v1::budget::prefill_chunk_budget",
+          "rust-path-v1::budget::prefill_reserve_floor"
+        ],
+        "num_bodies": 10,
+        "oversized_scc": false,
+        "proof_module": "Proof.Shard_000",
+        "scc_ids": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9
+        ],
+        "shard_idx": 0
+      },
+      {
+        "ast_nodes": 2413,
+        "callee_shards": [],
+        "capture_module": "Captured.Shard_001",
+        "capture_sha256": "c11b5f8ea97d8e22c73cf9114e4fcceef4854276b940ad2c412986fa668712a0",
+        "global_def_id_range": [
+          10,
+          20
+        ],
+        "has_cycle": false,
+        "identities": [
+          "rust-path-v1::budget::seq_try_admit",
+          "rust-path-v1::rdma::rdma_credit_allowed",
+          "rust-path-v1::rdma::rdma_seq_advance",
+          "rust-path-v1::rdma::rdma_slot_allowed",
+          "rust-path-v1::rdma::rdma_tag_allowed",
+          "rust-path-v1::schedule::journal_restore_count",
+          "rust-path-v1::schedule::spec_page_rollback_first",
+          "rust-path-v1::schedule::spec_valid_rows",
+          "rust-path-v1::tenancy::armor_decision",
+          "rust-path-v1::tenancy::armor_final_decision",
+          "rust-path-v1::tenancy::cache_entry_admit"
+        ],
+        "num_bodies": 11,
+        "oversized_scc": false,
+        "proof_module": "Proof.Shard_001",
+        "scc_ids": [
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20
+        ],
+        "shard_idx": 1
+      },
+      {
+        "ast_nodes": 861,
+        "callee_shards": [],
+        "capture_module": "Captured.Shard_002",
+        "capture_sha256": "51d0c3a8f5dac3757b69d289b5a067aea0745fb504102f132017802d4d689dad",
+        "global_def_id_range": [
+          21,
+          26
+        ],
+        "has_cycle": false,
+        "identities": [
+          "rust-path-v1::tenancy::page_access_allowed",
+          "rust-path-v1::tenancy::page_id_make",
+          "rust-path-v1::tenancy::page_id_owner",
+          "rust-path-v1::tenancy::prefix_match_allowed",
+          "rust-path-v1::tenancy::purge_fence_blocks",
+          "rust-path-v1::tenancy::purge_reclaim_complete"
+        ],
+        "num_bodies": 6,
+        "oversized_scc": false,
+        "proof_module": "Proof.Shard_002",
+        "scc_ids": [
+          21,
+          22,
+          23,
+          24,
+          25,
+          26
+        ],
+        "shard_idx": 2
+      }
+    ],
+    "total_bodies": 27,
+    "total_sccs": 27,
+    "total_shards": 3
+  },
   "sources": [
     {
       "relative_path": "src/auth.rs",
@@ -25803,30 +27256,34 @@
     },
     {
       "relative_path": "src/budget.rs",
-      "sha256": "a25e9cb0ddbc1052ef71477aef96a2b31d29ee47669864585c2bbfcdedbff163"
+      "sha256": "3c6166fb9696d7e604fa0f627c13fcac71947b51202563e4ae7db7d6218b5940"
     },
     {
       "relative_path": "src/lib.rs",
-      "sha256": "9ed450317cb7620c19b75d99ab76fd5d0ee811a51af998090f21ace5cbf3822e"
+      "sha256": "971824d24c9cc12f3c0ec229e745db53dd2a915cfdbb0fc6704b8f2ccd63f44c"
     },
     {
       "relative_path": "src/rdma.rs",
       "sha256": "72fc19f81b2566f86ff7f1b3944c3dc1aa2468f1a599dfde4785b8e1641e99c3"
     },
     {
+      "relative_path": "src/schedule.rs",
+      "sha256": "40bd142792b78f4c22b13356a5d660341122d9e72145bcb50faa5cf5875418af"
+    },
+    {
       "relative_path": "src/tenancy.rs",
-      "sha256": "f572be4d73fe4bada262d119ff78adf53480f9cf547a71177a379d1f56f60cda"
+      "sha256": "ec67e77ec94704aa8193148f1b3e09770a87e09ae18f374528f05febd8a014cb"
     }
   ],
   "spec_warnings": [],
-  "specification_manifest_sha256": "b3b2db1e691ce68394acb7ce41f2c2b727d7b483bc23527c43269e2a7089cea3",
+  "specification_manifest_sha256": "24577e1b4e9b06bdc990e835cb81b39ef95582c7979c3f82edd64debcf6020c7",
   "specification_manifest_version": 2,
   "status": "crate_verified",
   "taint_reasons": [],
   "timing_ms": {
-    "capture": 271,
-    "proof_and_audit": 37484,
-    "total": 37784
+    "capture": 203,
+    "proof_and_audit": 54041,
+    "total": 54271
   },
   "toolchain_identity": {
     "sha256_locked": [

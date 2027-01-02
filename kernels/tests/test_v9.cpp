@@ -187,6 +187,53 @@ static void paired_attention(unsigned m, unsigned heads, unsigned width) {
                 m, heads, width, attention_math(p));
 }
 
+static void attention_rounding() {
+    // This synthetic softmax step straddles a BF16 midpoint. Rounding the
+    // product before adding the first probability changes the E4M3 byte.
+    constexpr float previous = 0x1.9baecap+5f, change = 0x1.563dcep-1f;
+    constexpr float numerator = 0x1.c7e47cp+0f;
+    float probabilities[64]{0x1.f6edap-1f, 1.f};
+    auto packed = [&](float sum) {
+        return hm::encode8(hm::expand(hm::bf16(numerator / sum)) * 1024.f);
+    };
+    float split = previous * change;
+    for (float value : probabilities) split += value;
+    float sum = hm::attention_denom(previous, change, probabilities);
+    if (hm::bits(split) != 0x42118594 || packed(split) != 101 ||
+        hm::bits(sum) != 0x42118595 || packed(sum) != 100)
+        fail("attention denominator lost the first FMA");
+}
+
+static void attention_layout() {
+    unsigned prob[32][64]{};
+    for (unsigned h = 0; h < 32; ++h)
+        for (unsigned i = 0; i < 64; ++i) {
+            unsigned j = hm::attention_probability(h, i);
+            if (j >= 64 || (j ^ i) % 8 || hm::attention_probability(h, j) != i)
+                fail("invalid probability strip");
+            prob[h][j] = 64 * h + i;
+        }
+    for (unsigned first = 0; first < 32; first += 8)
+        for (unsigned i = 0; i < 64; i += 8) {
+            unsigned banks = 0;
+            for (unsigned h = first; h < first + 8; ++h) {
+                unsigned j = hm::attention_probability(h, i);
+                banks |= 1u << (j / 8);
+                for (unsigned a = 0; a < 8; ++a)
+                    if (prob[h][j + a] != 64 * h + i + a) fail("probability order");
+            }
+            if (banks != 255) fail("probability strip bank collision");
+        }
+    for (unsigned wave = 0; wave < 16; ++wave)
+        for (unsigned half = 0; half < 2; ++half)
+            for (unsigned i = 0; i < 4; ++i) {
+                unsigned q[2]{hm::attention_slice(wave, half, i), hm::attention_slice(wave, half ^ 1, i)};
+                for (unsigned h = 0; h < 2; ++h)
+                    if (q[h ^ half] != 128 * (wave % 4) + 32 * i + 16 * h)
+                        fail("half-wave Q order");
+            }
+}
+
 static void shared_prefill() {
     constexpr unsigned m = 2048, heads = 24, width = 640, n = 3072;
     vector<int> ids(m * width);
@@ -354,6 +401,8 @@ int main() {
         for (unsigned n : {1280, 5120})
             for (unsigned k : {1280, 5120}) dense(m, n, k);
     moe();
+    attention_layout();
+    attention_rounding();
     shared_prefill();
     paired_attention(17, 17, 81);
     paired_attention(33, 24, 640);

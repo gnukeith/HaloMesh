@@ -5,12 +5,15 @@
 #include "halomesh_kernels.h"
 #include "halomesh_hmidx.h"
 #include "halomesh_transport.h"
+#include "pipeline.hpp"
 #include "../../hip/packed.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <atomic>
 #include <cstdint>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -62,12 +65,20 @@ constexpr unsigned kDflyRows = 6;
 constexpr uint32_t kNoiseToken = 128799;
 constexpr uint32_t kImageToken = 129264;
 constexpr uint32_t kBosId = 0, kEosId = 1, kPadId = 2;
-constexpr int kMaxRows = 4096;
-constexpr int kMaxSeqSlots = 64;
+constexpr int kMaxRows = HM_STEP_PREFILL_RING_TOKENS;
+constexpr int kMaxSeqSlots = HM_STEP_MAX_SLOTS;
+constexpr uint32_t kAttnBatchRows = kMaxRows / 2; // largest collective is 4096 x 5120 FP32
+constexpr uint32_t kSpecBatchRows = 576;
+constexpr uint32_t kSpecMaxDrafts = 512;
+constexpr uint32_t kSpecMaxRows = kSpecMaxDrafts + 1;
+constexpr uint32_t kSpecCompMaxRows = kSpecBatchRows;
+constexpr uint32_t kDsparkSlots = 64;
+constexpr uint32_t kDflySlots = 16;
 constexpr int kPageTableStride = HM_CONTEXT_MAX / HM_PAGE_TOKENS; /* 8192 */
 constexpr int kWindowBytes = HM_WINDOW_BYTES;
 constexpr int kMtpStages = 3;
-constexpr size_t kRdmaMaxPayload = size_t(kMaxRows) * kHidden * sizeof(float);
+constexpr size_t kGatherBytes = size_t(kAttnBatchRows)*kQLora*2;
+constexpr size_t kRdmaMaxPayload = size_t(kAttnBatchRows) * kHidden * sizeof(float);
 static_assert(kRdmaMaxPayload <= HM_RDMA_MAX_PAYLOAD_BYTES && !(kRdmaMaxPayload % 4096));
 inline uint32_t bf16_mode(uint32_t n, bool fp32) {
     if (size_t(n) * (fp32 ? 4u : 2u) >= 65536u)
@@ -97,9 +108,17 @@ inline uint64_t shortlist_key(float v, unsigned id) {
     unsigned ordered = u & 0x80000000u ? ~u : u ^ 0x80000000u;
     return (uint64_t(ordered) << 16) | (65535u - id);
 }
-constexpr uint32_t kAttnBatchRows = kMaxRows;  /* maximum attention microbatch */
 constexpr uint32_t kSpecSlots = HM_STEP_MAX_SLOTS;
-constexpr uint32_t kAttnBatchWidth = 2*kAttnBatchRows; /* unpacked KV union, not per-query stride */
+// A run shares its window span. After top-k saturation each query can
+// select different keys, so reserve a private 512-entry slice per query.
+constexpr uint32_t kAttnBatchWidth = kSpecSlots*(kWindow-1) + kSpecBatchRows*(1+kIndexTopK);
+// DualPipe lanes partition the existing attention arena. Only a single
+// unsplit multi-sequence batch may use the entire arena at once.
+constexpr uint32_t kSoloKvWidth = kAttnBatchWidth/2;
+struct UnpackedRows {
+    unsigned layer = kLayers, slot = 0, start = 0, count = 0;
+    bool update(unsigned next, unsigned seq, unsigned pos, unsigned rows);
+};
 constexpr uint32_t kAttnLongRowBatch = 64;
 inline uint32_t long_attention_rows(uint32_t pos, uint32_t remaining, uint32_t cr) {
     // Preserve the original per-row width while the window or top-k is growing.
@@ -135,12 +154,15 @@ struct LongKvBatch {
 constexpr uint32_t kApplyWoAChunkRows = 2048;
 constexpr uint32_t kSeqPageTableTmpRows = 64;
 constexpr uint32_t kEngramChunkRows = 256;
-constexpr uint32_t kMoeGroupedMaxRows = kMaxRows;
+constexpr uint32_t kMoeGroupedMaxRows = kAttnBatchRows;
 constexpr uint32_t kDedupChunkRows = 64;
 constexpr size_t kTmpF32Bytes = 32u * 1024u * 1024u;
 constexpr size_t kTmpBf16Bytes = 64u << 20;
 constexpr size_t kSeqPageTableTmpBytes = size_t(kSeqPageTableTmpRows) * kPageTableStride * 4u;
-constexpr size_t kEngramPayloadBytes = size_t(kEngramChunkRows) * 8u * HM_ENGRAM_ROW_SLOT_BYTES;
+constexpr size_t kEngramLayerBytes = size_t(kMaxRows)*8u*HM_ENGRAM_ROW_SLOT_BYTES;
+constexpr size_t kEngramLandingBytes = 2u*2u*kEngramLayerBytes; // two jobs, two layers
+constexpr size_t kEngramReserve = 256u << 20;
+constexpr size_t kTier1BytesPerRow = 384;
 constexpr size_t kEngramEmbedBytes = size_t(kEngramChunkRows) * 2048u * 2u;
 constexpr size_t kEngramKvBytes = size_t(kEngramChunkRows) * 25600u * 2u;
 constexpr size_t kAttnKvBytes =
@@ -158,32 +180,35 @@ static_assert(size_t(kAttnBatchRows) + uint32_t(kWindow - 1 + kIndexTopK) <=
                   size_t(kAttnBatchWidth),
               "attention batch index width");
 constexpr uint32_t kPrefillRing = 2u;
-constexpr uint32_t kSpecBatchRows = 128;
-static_assert(kSpecBatchRows <= kWindow);
-constexpr uint32_t kSpecMaxDrafts = 128;
-constexpr uint32_t kSpecMaxRows = kSpecMaxDrafts + 1;
-constexpr uint32_t kSpecCompMaxRows = kSpecMaxRows;
-constexpr uint32_t kPlanHeaderWords = 16 + kSpecCompMaxRows;
-constexpr uint32_t kPlanSlotWords = 16;
+constexpr uint32_t kPlanHeaderWords = 18;
+constexpr uint32_t kPlanSlotWords = 26;
 constexpr uint32_t kMaxPlanWords = kPlanHeaderWords + kPlanSlotWords*HM_STEP_MAX_SLOTS + 7*kMaxRows;
-constexpr size_t kLogitBytes = size_t(kSpecCompMaxRows) * 43104 * sizeof(float);
-constexpr size_t kIndexLogitsBytes = std::max<size_t>(kLogitBytes, 128u << 20);
+constexpr unsigned kHeadChunkRows = 256;
+constexpr size_t kIndexLogitsBytes = 128u << 20;
+static_assert(size_t(kDsparkSlots)*kMtpBlock*43104*4 <= kIndexLogitsBytes);
 constexpr size_t kIndexScratchBytes = 36u << 20;
 static_assert(kIndexScratchBytes <= kTmpBf16Bytes);
-inline uint32_t index_chunk_rows(uint32_t n, bool compact) {
+// Pack the live page-table prefix of each row, not an 8192-entry table
+// for a 4K prompt. Dense logits bound the maxima and byte mask to 20 MiB.
+inline unsigned index_stride(unsigned groups, unsigned cr) {
+    return (groups*cr+HM_PAGE_TOKENS-1)/HM_PAGE_TOKENS;
+}
+inline uint32_t index_chunk_rows(uint32_t n, bool compact, unsigned cr = 1) {
+    if (!n || (cr != 1 && cr != 2) || n > HM_CONTEXT_MAX/cr) return 0;
     const uint32_t width = compact ? std::min(n, uint32_t(HM_CANDIDATE_KEYS)) : n;
-    const size_t scratch = hm_select_scratch_bytes(1, n, compact);
+    const size_t scratch = hm_select_scratch_bytes(1,n,compact);
     if (!scratch) return 0;
-    return uint32_t(std::min<size_t>({kSeqPageTableTmpRows, kIndexLogitsBytes / (width * sizeof(float)),
-                                      kIndexScratchBytes / scratch}));
+    return uint32_t(std::min<size_t>({kAttnBatchRows,kSeqPageTableTmpBytes/(4*index_stride(n,cr)),
+                                      kIndexLogitsBytes/(width*4),kIndexScratchBytes/scratch}));
 }
 constexpr size_t kSpecSnapWinBytes = size_t(kLayers) * kWindow * kWindowBytes;
+constexpr size_t kJournalBytes = size_t(kLayers) * kSpecBatchRows * kWindowBytes;
 constexpr size_t kSpecSnapCompBytes = size_t(3) * 4 * kKVDim * 4;
 constexpr size_t kSpecSnapCompSaveOff =
-    (kSpecSnapWinBytes + HM_STEP_MAX_SLOTS*kSpecSnapCompBytes + 255) & ~size_t(255);
+    (kJournalBytes + HM_STEP_MAX_SLOTS*kSpecSnapCompBytes + 255) & ~size_t(255);
 constexpr size_t kSpecSnapBytes =
     kSpecSnapCompSaveOff + size_t(3) * 2 * kSpecCompMaxRows * kKVDim * 4;
-static_assert(kSpecSnapBytes <= size_t(6) * 1024 * 1024, "spec_snap workspace capacity");
+static_assert(kSpecSnapBytes <= size_t(25) * 1024 * 1024, "spec_snap workspace capacity");
 inline float *spec_comp_save_kv(uint8_t *snap, uint32_t cidx) {
     float *base = reinterpret_cast<float *>(snap + kSpecSnapCompSaveOff);
     return base + size_t(cidx) * kSpecCompMaxRows * kKVDim;
@@ -208,6 +233,7 @@ struct TensorRef {
     bool scale = false;
     bool is_zip3 = false;
     hm_zip3 zip3{};
+    hm_scales2 scales2{};
 };
 
 inline int compress_ratio(int layer) {
@@ -284,6 +310,7 @@ struct SampleParams {
 struct Tok;
 
 struct ImageStore {
+    uint64_t scope_hash = 0;
     std::vector<uint8_t> bytes;
     std::string media_type;
     uint32_t seq_id = 0, image_index = 0;
@@ -296,15 +323,34 @@ struct ImageStore {
     size_t encoded_bytes = 0;
 };
 
+// Use the complement on the upper half. Rounding a uniform to float
+// before taking log would lose the upper tail or round all the way to one.
+#if defined(__HIP__)
+__attribute__((host, device))
+#endif
+inline float gumbel_noise(uint64_t h) {
+    if (h >> 63) {
+        float v = (float(~h)+.5f)*0x1p-64f;
+        float u = 1.f-v;
+        // Correct cancellation in 1-v without HIP log1pf's FP64 range reduction.
+        return -logf(u == 1.f ? v : -logf(u)*(v/(1.f-u)));
+    }
+    return -logf(-logf((float(h)+.5f)*0x1p-64f));
+}
+Rng filtered_rng(uint64_t seed, uint64_t step, uint32_t sequence, uint32_t position);
 struct TokenHistory {
     static constexpr uint32_t capacity = 65536;
     std::vector<uint32_t> tokens, previous, latest;
-    uint32_t end = 0;
+    uint32_t end = 0, begin = 0;
     uint32_t at(uint32_t pos) const { return tokens[pos % capacity]; }
     void append(uint32_t token);
 };
 
-constexpr uint32_t kPrefixSlots = 64;
+constexpr uint32_t kPrefixSlots = 128;
+constexpr unsigned kPrefixTargets = 8;
+using PrefixPins = std::array<uint64_t,2>;
+using PrefixCuts = std::array<uint32_t,kPrefixTargets-1>;
+struct Capture { uint32_t end, id; };
 constexpr uint32_t kNoPrefix = kPrefixSlots;
 constexpr size_t kPrefixDraftOffset = kSpecSnapWinBytes+kSpecSnapCompBytes;
 constexpr size_t kPrefixMtpBytes = size_t(kMtpStages)*kWindow*kKVDim*2;
@@ -315,6 +361,29 @@ constexpr size_t prefix_bytes(bool dfly) {
     return kPrefixDraftOffset + (dfly ? kPrefixDflyBytes : kPrefixMtpBytes);
 }
 using PrefixDigest = std::array<uint8_t, 32>;
+constexpr unsigned kVisionChunk = 2048;
+constexpr size_t kVisionSlotBytes = 1024*kHidden*2;
+constexpr size_t kVisionUploadBytes = 10240*608*2;
+constexpr size_t kVisionScratchBytes = 13504*10240+18432*1024+39424*kVisionChunk+4096;
+struct VisionCache {
+    struct Entry {
+        PrefixDigest digest{};
+        uint64_t used = 0;
+        int h = 0, w = 0;
+        uint64_t scope_hash = 0;
+    };
+    std::array<Entry,64> entries{};
+    uint32_t capacity = 32;
+    uint64_t clock = 0;
+    uint16_t *data = nullptr;
+    bool enabled(const ImageStore &img) const { return capacity && img.scope_hash; }
+    Entry *lookup(uint64_t scope, const PrefixDigest &digest);
+    Entry *victim(uint64_t scope);
+    uint16_t *rows(const Entry *slot) const {
+        return data + size_t(slot-entries.data())*(kVisionSlotBytes/2);
+    }
+};
+bool vision_key(const ImageStore &image, const PrefixDigest &manifest, unsigned policy, PrefixDigest &key);
 struct PrefixKey {
     uint64_t scope = 0;
     PrefixDigest digest{};
@@ -325,11 +394,26 @@ struct PrefixCheckpoint {
     uint64_t used = 0;
     std::vector<uint32_t> pages;
     int64_t eng_hist[3] = {-1, -1, -1};
-    TokenHistory history;
+    uint32_t token_end = 0;
+    std::vector<uint32_t> tail;
+};
+struct PromptBaseline {
+    uint64_t scope = 0;
+    std::vector<PrefixDigest> pages;
 };
 struct PrefixRequest {
     uint64_t scope = 0;
     uint32_t target = 0, id = kNoPrefix;
+    PrefixCuts cuts{};
+    bool valid() const;
+};
+PrefixCuts select_cuts(uint32_t count, uint32_t matched, std::span<const uint32_t> boundaries,
+                       double budget);
+struct Captures {
+    std::array<Capture,kPrefixTargets> entries{};
+    unsigned size = 0;
+    const Capture *begin() const { return entries.data(); }
+    const Capture *end() const { return begin()+size; }
 };
 
 struct SeqState {
@@ -337,8 +421,14 @@ struct SeqState {
     int slot = -1;
     bool active = false;
     uint32_t processed = 0;
+    uint32_t pruned_target = 0;
     PrefixKey prefix;
-    uint32_t prefix_end = 0, capture = kNoPrefix;
+    uint32_t prefix_end = 0;
+    PrefixCuts cuts{};
+    Captures captures;
+    bool target(uint32_t pos) const {
+        return pos == prefix_end || std::find(cuts.begin(),cuts.end(),pos) != cuts.end();
+    }
     uint32_t emitted = 0;
     SampleParams sp;
     bool has_sample = false;
@@ -369,12 +459,12 @@ struct SeqState {
         ema_accept += 0.25f*(float(emitted)-ema_accept);
     }
     uint32_t draft_cap(unsigned active, bool adaptive) const {
-        if (!adaptive || active <= 1) return kSpecMaxDrafts;
-        if (active == 2) return 3;
-        if (active == 3) return 2;
-        if (active >= 8) return suffix_hit ? 16 : 0;
-        return ema_accept >= 2.2f ? 1 : 0;
+        if (!adaptive || active <= 1 || suffix_hit) return kSpecMaxDrafts;
+        // Reserve one exploratory draft even after a streak of rejections.
+        // The batch allocator applies the shared row budget after this cap.
+        return std::clamp(unsigned(ema_accept * 2.f), 1u, unsigned(kMtpBlock));
     }
+    uint32_t external_source = 0;
     uint32_t pending_draft_count = 0;
     uint32_t pending_drafts[kSpecCompMaxRows] = {};
     bool pending_q_deterministic = false;
@@ -386,7 +476,17 @@ struct DraftRequest {
     SeqState *seq;
     uint32_t anchor;
 };
-struct DraftBatch {
+struct DraftQuota {
+    unsigned limit = 0, granted = 0;
+    float weight = 1.f;
+    DraftQuota() = default;
+    DraftQuota(const SeqState &s, unsigned k, bool adaptive) : limit(k) {
+        if (adaptive) weight = std::max(1.f,s.suffix_hit ? float(k) : s.ema_accept);
+    }
+};
+void allocate_drafts(std::span<DraftQuota> slots, unsigned budget);
+
+template<unsigned N> struct DraftGroup {
     struct Slot {
         unsigned base, count, anchor, slot, pos;
 #if defined(__HIP__)
@@ -401,9 +501,52 @@ struct DraftBatch {
             if (column < n) return (pos-n+column)%kWindow;
             return column < n+count ? kWindow+column-n : UINT32_MAX;
         }
-    } slots[kSpecSlots]{};
+    } slots[N]{};
     unsigned size = 0, rows = 0, width = 0;
 };
+using DraftBatch = DraftGroup<kSpecSlots>;
+using DsparkBatch = DraftGroup<kDsparkSlots>;
+static_assert(sizeof(DsparkBatch)+256 <= 4096);
+
+// Sort by decreasing depth once. The live sequences at every correction
+// depth form a prefix. Backbone rows remain six contiguous rows per slot.
+struct DflyBatch {
+    struct Slot {
+        unsigned count, anchor, slot, pos;
+        const uint16_t *previous;
+        const int32_t *picks;
+    } slots[kDflySlots]{};
+    unsigned size = 0, noise_rows = 0;
+    unsigned rows() const { return size*kDflyRows; }
+    bool add(const DraftBatch::Slot &s, const uint16_t *previous, const int32_t *picks) {
+        if (size == kDflySlots || !s.count || s.count >= kDflyRows) return false;
+        unsigned i = size++;
+        while (i && slots[i-1].count < s.count) {
+            slots[i] = slots[i-1];
+            --i;
+        }
+        slots[i] = {s.count,s.anchor,s.slot,s.pos,previous,picks};
+        noise_rows += s.count;
+        return true;
+    }
+    unsigned live(unsigned depth) const {
+        unsigned n = size;
+        while (n && slots[n-1].count < depth) --n;
+        return n;
+    }
+    unsigned noise_row(unsigned index) const {
+        for (unsigned j = 1; j < kDflyRows; ++j) {
+            auto n = live(j);
+            if (index < n) return index*kDflyRows+j;
+            index -= n;
+        }
+        return UINT32_MAX;
+    }
+};
+static_assert(sizeof(DflyBatch)+256 <= 4096);
+constexpr size_t dfly_partial_bytes(unsigned sequences, unsigned width) {
+    return size_t(sequences)*kDflyRows*width*32*4*sizeof(float);
+}
 struct RowPlan {
     uint32_t seq_id = 0;
     uint32_t abs_pos = 0;
@@ -422,11 +565,14 @@ struct SlotMeta {
     uint8_t flags = 0;
     PrefixRequest prefix;
     SampleParams sp;
+    uint32_t total_prompt_tokens = 0, late_flags = 0, draft_source = 0;
 };
 struct StepPlan {
     uint64_t step_id = 0;
     uint64_t kv_generation = 0;
-    uint64_t prefix_pins = 0;
+    PrefixPins prefix_pins{};
+    bool pinned(unsigned id) const { return prefix_pins[id/64] & (uint64_t(1) << (id%64)); }
+    void pin(unsigned id) { prefix_pins[id/64] |= uint64_t(1) << (id%64); }
     uint32_t flags = 0;
     uint32_t tree_lo = 0, tree_hi = 0;
     uint32_t n_image_rows = 0;
@@ -439,7 +585,8 @@ struct StepPlan {
     void clear() {
         rows.clear();
         slots.clear();
-        step_id = kv_generation = prefix_pins = flags = tree_lo = tree_hi = 0;
+        prefix_pins = {};
+        step_id = kv_generation = flags = tree_lo = tree_hi = 0;
         n_image_rows = spec_verify = spec_replay = 0;
         std::fill_n(spec_drafts,kSpecCompMaxRows,0);
     }
@@ -447,18 +594,18 @@ struct StepPlan {
 
 // Project only emitting rows. The prefill can precede, split or follow the decodes.
 struct HeadRows {
-    unsigned source[kSpecMaxRows], offset[HM_STEP_MAX_SLOTS], size = 0;
+    unsigned source[kMaxRows], offset[HM_STEP_MAX_SLOTS], size = 0;
     bool greedy = false;
     bool build(const StepPlan &plan) {
         size = 0;
         greedy = false;
         std::fill_n(offset,HM_STEP_MAX_SLOTS,UINT32_MAX);
-        if (plan.slots.size() > HM_STEP_MAX_SLOTS) return false;
+        if (plan.slots.size() > HM_STEP_MAX_SLOTS || plan.rows.size() > kMaxRows) return false;
         for (unsigned r = 0; r < plan.rows.size(); ++r) {
             auto &row = plan.rows[r];
             if (!(row.flags & 2u)) continue;
             unsigned i = row.slot_index;
-            if (size == kSpecMaxRows || i >= plan.slots.size()) return false;
+            if (i >= plan.slots.size()) return false;
             if (offset[i] == UINT32_MAX) offset[i] = size;
             else if (!plan.spec_verify) return false;
             source[size++] = r;
@@ -468,7 +615,25 @@ struct HeadRows {
     }
 };
 
+struct HeadChunk { unsigned first = 0, count = 0; };
+inline HeadChunk head_chunk(unsigned row, unsigned total, unsigned width) {
+    if (row >= total || !width || total > kMaxRows) return {};
+    const auto cap = std::min<size_t>(kHeadChunkRows,kIndexLogitsBytes/(size_t(width)*sizeof(float)));
+    if (!cap) return {};
+    // Balance the last tile so a 1..16 row tail cannot change the GEMM
+    // accumulation order from WMMA to the small-row GEMV implementation.
+    unsigned chunks = (total+cap-1)/cap, rows = (total+chunks-1)/chunks;
+    unsigned first = row/rows*rows;
+    return {first,std::min(rows,total-first)};
+}
+
 struct Engine;
+struct SnapshotFiles;
+struct SnapshotStore;
+void purge_prefixes(Engine &e, uint64_t scope);
+hm_engine_status_t snapshot_start(Engine &, const hm_runtime_fabric_config_t &);
+void snapshot_publish(Engine &);
+void snapshot_retire(Engine &, unsigned id);
 
 struct Fabric {
     hm_rdma_engine_t *rdma = nullptr;
@@ -535,6 +700,8 @@ struct ModelWeights {
         TensorRef sh_w1, sh_w3, sh_w2, sh_s1, sh_s3, sh_s2;
         std::vector<hm_expert> experts; /* routed, then FP8 shared when present */
         const hm_expert *experts_dev = nullptr;
+        std::vector<hm_expert_u2> experts_u2;
+        const hm_expert_u2 *experts_u2_dev = nullptr;
         /* hyper-connections */
         TensorRef attn_norm, ffn_norm, hc_attn_fn, hc_attn_base, hc_attn_scale, hc_ffn_fn,
             hc_ffn_base, hc_ffn_scale;
@@ -567,6 +734,7 @@ struct ModelWeights {
     uint64_t engram_col_starts[2][8] = {};
     uint64_t engram_total_rows[2] = {0, 0};
     bool engram_cols_loaded[2] = {false, false};
+    bool engram_sliced[2]{};
 
     struct Meta {
         uint64_t resident_bytes = 0;
@@ -579,22 +747,31 @@ struct DeviceWorkspace {
     size_t bytes = 0;
 };
 
+struct EngramPolicy {
+    hm_engram_tier0_config_t pin{};
+    uint32_t tier1_rows = 0;
+};
+EngramPolicy engram_policy(const ModelWeights &w, unsigned rank, uint64_t budget);
+
 struct EngramPrefetch {
     struct Job {
         std::vector<uint64_t> ids[2];
-        std::vector<uint8_t> payloads[2];
+        std::span<uint8_t> payloads[2];
+        uint8_t *mapped[2]{};
         std::atomic<int> ready[2]{};
-        bool wait(unsigned layer);
+        bool wait(unsigned layer, unsigned end);
     };
-    using Gather = decltype(&hm_engram_gather_8col);
-    void start(Engine &e, Gather gather = hm_engram_gather_8col);
+    using Gather = decltype(&hm_engram_gather_8col_progressive_flat);
+    hm_engine_status_t start(Engine &e, Gather gather = hm_engram_gather_8col_progressive_flat,
+                             std::span<uint8_t> test_landing = {});
     Job &next();
     void post(uint32_t rows);
     void stop();
     ~EngramPrefetch() { stop(); }
 private:
     std::thread worker;
-    std::vector<hm_engram_row_t> gathered;
+    uint8_t *landing = nullptr;
+    uint32_t cancel = 0;
     Job jobs[2];
     uint32_t current = 0;
     // One producer (the serialized step), one reader. Zero means idle.
@@ -618,6 +795,7 @@ struct DecodeState {
     const uint32_t *table = nullptr;
     float *state = nullptr;
     int32_t *picks = nullptr;
+    const uint8_t *engram[2]{};
     DecodeState(unsigned p = 0, unsigned m = 0)
         : p0(p), rows(m), start(p >= kWindow ? p+1-kWindow : 0), span(p+m-start) {}
 #if defined(__HIP__)
@@ -633,25 +811,81 @@ struct DecodeGraph {
     void reset();
 };
 
+// Each captured position has its own HSA signals. They are reset only after
+// the prior step has finished, and are shared by the five graph shapes.
+inline constexpr unsigned kCpOps = 1+2*kLayers+2*std::size(kEngramLayers);
+struct CpBuffers {
+    void *tx;
+    const void *result;
+};
+struct CpCall {
+    unsigned cols = 0;
+    bool fp32 = false;
+    int engram = -1;
+    uint64_t *acquired = nullptr, *ready = nullptr, *done = nullptr;
+};
+struct CpProgram {
+    struct MemoryOps;
+    std::unique_ptr<MemoryOps> memops;
+    std::array<CpCall,kCpOps> calls{};
+    std::array<DecodeGraph,std::size(kDecodeRows)> graphs{};
+    void *context = nullptr;
+    CpBuffers *slots = nullptr;
+    EngramPrefetch::Job *prefetch = nullptr;
+    std::atomic<bool> aborted{false};
+    unsigned rows = 0, cursor = 0;
+    bool capturing = false;
+
+    CpProgram();
+    ~CpProgram();
+    hm_engine_status_t init();
+    hm_engine_status_t reduce(Engine &e, const void *input, uint16_t *output, unsigned count, bool fp32);
+    hm_engine_status_t wait_engram(Engine &e, int layer, const uint64_t **guard);
+    bool wait_node(void *stream, unsigned index, bool acquire);
+    hm_engine_status_t replay(Engine &e, unsigned shape, EngramPrefetch::Job &job);
+    hm_engine_status_t progress(Engine &e);
+};
+bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort = nullptr);
+
+struct AttentionBatch;
 struct Engine {
     hm_engine_config_t cfg{};
     std::string index_path_str;
     std::string tokenizer_path_str;
     std::unordered_map<uint32_t, std::vector<ImageStore>> pending_images;
     std::unordered_map<uint32_t, SampleParams> pending_sp;
+    struct Seed {
+        uint32_t source;
+        std::vector<uint32_t> tokens;
+    };
+    std::unordered_map<uint32_t, Seed> seeds;
+    bool omit_text = false;
+    AttentionBatch *attention_batches = nullptr;
     uint64_t engram_hot_bytes = 0;
     Fabric fabric;
     void *consumed = nullptr, *produced = nullptr;
     bool consuming = false;
     struct PrefillWorker {
-        enum State { Idle, Acquire, Posted, Complete, Stop };
+        enum State { Idle, Acquire, Posted, Async, Graph, Complete, Stop };
         std::atomic<State> state{Idle};
         std::thread thread;
         hm_rdma_collective_t collective{};
+        PipeJob job{};
         uint16_t *dest = nullptr;
         hm_engine_status_t status = HM_ENGINE_OK;
     } worker;
+    std::unique_ptr<Engine> lane_b;
+    ComputeLane compute_lane;
+    unsigned fabric_slots = 0;
+    void *cache_evt[kLayers]{}, *split_start = nullptr, *split_done = nullptr;
+    PipeState *pipe = nullptr;
+    PipeSignals *signals = nullptr;
+    uint64_t ticket = 0;
+    bool synced_cache = false, last_span = false;
+    uint8_t *gather_buf = nullptr;
     ModelWeights w;
+    Engine *owner = nullptr; // A second compute stream shares the rank's immutable weights.
+    ModelWeights &weights() { return owner ? owner->w : w; }
     bool fabric_ready = false;
     std::atomic<bool> fabric_fatal{false};
     bool load_done = false;
@@ -671,10 +905,19 @@ struct Engine {
     uint32_t kv_page_slot_count = 0;
     std::vector<uint32_t> kv_free_pages, kv_page_refcount;
     std::array<PrefixCheckpoint, kPrefixSlots> prefixes;
+    std::shared_ptr<SnapshotFiles> snapshot_files;
+    std::shared_ptr<SnapshotStore> snapshots;
+    PrefixPins captured{};
+    uint64_t preload_bytes = 512ull<<20;
+    uint32_t preload_files = 64;
     std::unordered_map<uint32_t, PrefixRequest> pending_prefix;
     uint64_t prefix_clock = 0;
+    double prefix_budget = 0.08;
+    std::array<PromptBaseline,32> baselines;
+    unsigned baseline_next = 0;
+    uint32_t divergence(uint64_t scope, std::span<const uint32_t> tokens);
     uint8_t *prefix_storage = nullptr;
-    uint8_t *prefix_data(uint32_t id) { return prefix_storage + id*prefix_bytes(bool(w.dfly)); }
+    uint8_t *prefix_data(uint32_t id) { return prefix_storage + id*prefix_bytes(bool(weights().dfly)); }
 
     /* sequence slots */
     std::unordered_map<uint32_t, SeqState *> seqs;
@@ -688,12 +931,16 @@ struct Engine {
     uint32_t *device_error_host = nullptr;
     bool device_error_mapped = false;
     hm_expert *experts_dev = nullptr;
+    hm_expert_u2 *experts_u2_dev = nullptr;
     uint32_t moe_coop_blocks = 32;
     void *moe_groups = nullptr;
     void *moe_dedup_scratch = nullptr;
     size_t moe_dedup_bytes = 0;
     void *moe_grouped_scratch = nullptr;
     size_t moe_grouped_scratch_bytes = 0;
+    size_t grouped_bytes() const {
+        return pipe && !owner ? moe_grouped_scratch_bytes/2 : moe_grouped_scratch_bytes;
+    }
     uint32_t *moe_counts = nullptr;
     uint32_t *moe_offsets = nullptr;
     uint32_t *moe_jobs = nullptr;
@@ -726,7 +973,6 @@ struct Engine {
     float *gate_routes = nullptr;
     float *gate_logits = nullptr;
     float *moe_f32 = nullptr;
-    uint8_t *eng_payload_dev = nullptr;
     uint16_t *eng_kv_bf16 = nullptr;
     uint32_t *index_q_packed = nullptr;
     float *index_weights = nullptr;
@@ -758,6 +1004,8 @@ struct Engine {
     uint8_t *packed_qkv = nullptr; /* window packed [kMaxRows*528] */
     uint8_t *window_tmp = nullptr; /* packed temp window [ (kMaxRows+128)*528 ] */
     uint16_t *attn_kv = nullptr;   /* target KV union or DSpark window + drafts per slot */
+    uint32_t kv_unpack_reuse = 1;
+    UnpackedRows unpacked, serial_second;
     int32_t *attn_idx = nullptr;   /* [kAttnBatchWidth] */
     int32_t *attn_idx_batch = nullptr; /* [kAttnBatchRows*(kWindow+kIndexTopK)] */
     uint32_t *seq_page_table_tmp = nullptr; /* [kSeqPageTableTmpRows] replicated tables */
@@ -776,6 +1024,10 @@ struct Engine {
     int32_t *dfly_topk_save = nullptr, *dfly_picks = nullptr;
     uint16_t *dfly_hidden = nullptr;
     uint16_t *dfly_window = nullptr, *dfly_staged = nullptr;
+    PrefixDigest manifest{}, index_digest{}, draft_digest{};
+    VisionCache vision_cache;
+    uint32_t vision_wmma = 0, vision_slice = 0;
+    void *vision_upload = nullptr;
     void *vision_scratch = nullptr;
     size_t vision_scratch_bytes = 0;
 
@@ -785,6 +1037,7 @@ struct Engine {
     /* engram */
     EngramPrefetch prefetch;
     uint32_t *engram_token_map = nullptr;
+    uint32_t reader_flags[2]{};
     hm_engram_reader_t *eng_reader[2] = {nullptr, nullptr};
     hm_engram_tier0_t *eng_tier0[2] = {nullptr, nullptr};
     hm_engram_cache_t *eng_tier1[2] = {nullptr, nullptr};
@@ -796,11 +1049,14 @@ struct Engine {
     uint64_t step_counter = 0;
     uint32_t seq_slot_count = 0;
     uint64_t kv_generation = 0;
-    uint32_t suffix_limit = 32, suffix_min = 4;
+    uint32_t suffix_limit = 128, suffix_min = 4;
     uint32_t dspark_k = kMtpBlock;
     uint32_t shortlist = 4096, grouped_min = 65;
-    uint32_t pingpong_min = 1024;
+    uint32_t pingpong_min = 256;
+    bool yoco_skip = true, pair_qkv = true, cp_graph = false;
     bool pingpong = true, rdma_zero_copy = true;
+    std::unique_ptr<CpProgram> cp;
+    bool cp_capture() const { return cp && cp->capturing; }
     bool hip_graphs = true, adaptive = true, gpu_spin_sync = true;
     uint64_t *gpu_sync_flag = nullptr;
     uint64_t gpu_sync_seq = 0, gpu_sync_timeouts = 0;
@@ -826,6 +1082,7 @@ struct IndexTensor {
     std::vector<uint32_t> slice_origins;
 };
 struct IndexFile {
+    PrefixDigest manifest{}, digest{};
     bool binary = false;
     uint32_t rank = 0;
     uint32_t digest_alg = HM_HMIDX_DIGEST_SHA256;
@@ -836,6 +1093,20 @@ struct IndexFile {
 };
 hm_engine_status_t parse_index_file(const char *path, uint32_t rank, IndexFile *out);
 hm_engine_status_t build_model_table(Engine &e);
+using EngramSizes = std::array<uint64_t,2>;
+bool resolve_engram_files(ModelWeights &w, const EngramSizes &bytes);
+bool bind_engram_layout(ModelWeights &w, const IndexFile &idx, unsigned rank);
+bool routed_u2(const IndexTensor &t);
+size_t tensor_side_bytes(const IndexTensor &t);
+struct TensorSide {
+    uint8_t *host;
+    const uint8_t *device;
+    size_t remaining;
+    bool bind(const IndexTensor &t, const uint8_t *src, const uint8_t *dev,
+              std::vector<uint8_t> &raw, TensorRef &tr);
+};
+bool scales2_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t logical,
+                  hm_scales2 &view);
 bool zip3_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t logical, hm_zip3 &view);
 bool bind_dfly(ModelWeights &w, uint32_t rank);
 uint8_t storage_unpack(uint32_t storage, const uint8_t *src, uint64_t stored, uint64_t logical,
@@ -854,13 +1125,37 @@ void moe_bucket_fill(const uint32_t *ids, const float *routes, uint32_t rows, ui
 MoeBucket moe_bucket_experts(const uint32_t *ids, const float *routes, uint32_t rows,
                              uint32_t topk, uint32_t experts);
 bool spec_greedy(const SampleParams &sp);
-enum class SpecVerifyMode { Greedy, Lossless, Missing };
+enum class SpecVerifyMode { Greedy, OneHot, Lossless, Missing };
 SpecVerifyMode spec_verify_mode(const SampleParams &sp, bool pending_deterministic,
                                 size_t q_probs_size, uint32_t rows);
+// A one-hot proposal d needs just one draw y from the target. It accepts
+// with probability p(d). Conditioned on rejection, y has law p with d removed.
+template<class Sample>
+hm_engine_status_t verify_one_hot(std::span<const uint32_t> drafts, unsigned remaining,
+                                  unsigned eos, std::vector<uint32_t> &out, Sample sample) {
+    out.clear();
+    for (unsigned i = 0; i <= drafts.size() && i < remaining; ++i) {
+        uint32_t token;
+        auto status = sample(i,&token);
+        if (status != HM_ENGINE_OK) return status;
+        out.push_back(token);
+        if (i == drafts.size() || token != drafts[i] || (eos && token == eos)) break;
+    }
+    return HM_ENGINE_OK;
+}
+
+struct TokenSink {
+    Engine &engine;
+    hm_token_cb_t callback;
+    void *context;
+    hm_engine_status_t status = HM_ENGINE_OK;
+    void emit(SeqState &s, unsigned slot, uint32_t token);
+};
+
 struct SpecVerifyPlan {
     uint32_t rows = 0;   /* V: verify rows including the bonus row */
     uint32_t drafts = 0; /* V - 1 draft tokens verified against rows 0..V-2 */
-    uint32_t draft_tokens[kSpecCompMaxRows] = {};
+    std::span<const uint32_t> draft_tokens;
 };
 SpecVerifyPlan spec_verify_plan(uint32_t pending_draft_count, const uint32_t *pending_drafts,
                                 uint32_t start_pos, uint32_t emitted, uint32_t max_tokens);
@@ -882,6 +1177,7 @@ void eng_hist_step(int64_t hist[3], int64_t comp);
 void eng_hist_rollback(int64_t hist[3], const int64_t snap[3], const uint32_t *tokens,
                        const uint8_t *valid, uint32_t rows, const uint32_t *engram_token_map);
 /* Engine-wide / module functions. */
+void report_cleanup(int status);
 bool runtime_options(Engine &e);
 hm_engine_status_t init_gpu_sync(Engine &e);
 bool sync_producer(Engine &e, unsigned count);
@@ -889,13 +1185,14 @@ void start_prefill_worker(Engine &e);
 void stop_prefill_worker(Engine &e);
 hm_engine_status_t drain_reduction(Engine &e);
 hm_engine_status_t record_consumed(Engine &e);
-// A verification always commits the anchor, so at most the next page can be released.
-static_assert(kSpecMaxDrafts <= kWindow && kWindow == HM_PAGE_TOKENS);
-// The last draft can evict the anchor. Since the anchor always commits, its
-// rollback value is the newly packed row, never the stale pre-step ring entry.
-inline uint8_t *spec_window_anchor(uint8_t *snap, unsigned layer, unsigned pos, unsigned rows) {
-    if (rows <= kWindow) return nullptr;
-    return snap + (size_t(layer)*kWindow + pos%kWindow)*kWindowBytes;
+static_assert(kWindow == HM_PAGE_TOKENS);
+// The first rejected write to each ring position displaced its last accepted
+// value. Later wraps are irrelevant. Rows are addressed in step order.
+#if defined(__HIP__)
+__attribute__((host, device))
+#endif
+inline unsigned journal_restore_count(unsigned rejected) {
+    return rejected < kWindow ? rejected : kWindow;
 }
 void init_pages(Engine &e);
 uint32_t acquire_page(Engine &e);
@@ -906,17 +1203,23 @@ uint32_t reserve_prefix(Engine &e, const SeqState &s);
 void pin_prefix(Engine &e, const SeqState &s, uint32_t id);
 void share_prefix(Engine &e, SeqState &s, uint32_t id);
 hm_engine_status_t restore_prefix(Engine &e, SeqState &s, const SlotMeta &slot);
-hm_engine_status_t capture_prefix(Engine &e, SeqState &s, uint32_t row);
+hm_engine_status_t capture_prefix(Engine &e, SeqState &s, uint32_t id, uint32_t row);
 struct SpecPages {
-    uint32_t start, last, original;
+    uint32_t start, last;
+    std::array<uint32_t,1+(kSpecMaxDrafts+kWindow-1)/kWindow> original{};
     SpecPages(const std::vector<uint32_t> &pages, uint32_t pos, uint32_t rows)
-        : start(pos), last((pos + rows - 1) / kWindow), original(pages[last]) {}
+        : start(pos), last((pos + rows - 1) / kWindow) {
+        std::copy_n(pages.data()+start/kWindow, last-start/kWindow+1, original.begin());
+    }
     bool rollback(std::vector<uint32_t> &pages, Engine &e, uint32_t keep) const {
-        if ((start + keep - 1) / kWindow == last || original != UINT32_MAX ||
-            pages[last] == UINT32_MAX) return false;
-        release_page(e, pages[last]);
-        pages[last] = original;
-        return true;
+        bool changed = false;
+        for (unsigned p = (start+keep-1)/kWindow+1; p <= last; ++p) {
+            if (original[p-start/kWindow] != UINT32_MAX || pages[p] == UINT32_MAX) continue;
+            release_page(e,pages[p]);
+            pages[p] = UINT32_MAX;
+            changed = true;
+        }
+        return changed;
     }
 };
 
@@ -927,15 +1230,49 @@ hm_engine_status_t apply_engram(Engine &e, int layer_idx, const TensorRef &wkv,
                                 EngramPrefetch::Job &prefetch, uint32_t base);
 
 inline bool split_prefill(const Engine &e, unsigned rows) {
-    return e.pingpong && rows > 1 && rows >= e.pingpong_min && e.plan.slots.size() == 1 &&
+    return e.pingpong && rows >= 2*kWindow && rows >= e.pingpong_min && e.plan.slots.size() == 1 &&
            e.plan.slots[0].kind == 1 && !e.plan.n_image_rows && !e.plan.spec_verify &&
            std::all_of(e.plan.rows.begin(), e.plan.rows.end(), [](auto &r) { return r.kind == 0; });
 }
 
+// Endpoints are exclusive absolute sequence positions. Returned spans are
+// local to the step, including on prefix hits and the second microbatch.
+struct YocoPlan {
+    struct Span { unsigned first, count; bool kv_only; };
+    struct Spans {
+        Span parts[2*(kPrefixTargets+2)]{};
+        unsigned used = 0;
+        const Span *begin() const { return parts; }
+        const Span *end() const { return parts+used; }
+        unsigned size() const { return used; }
+        void add(unsigned first, unsigned stop, bool kv_only);
+    };
+    YocoPlan(const StepPlan &plan, unsigned start, unsigned prefix, bool enabled, const PrefixCuts &cuts = {});
+    bool active() const { return size != 0; }
+    static constexpr unsigned begin(unsigned layer, unsigned end) {
+        unsigned distance = (kLayers-layer)*kWindow;
+        unsigned page = end/kWindow*kWindow;
+        return page > distance ? page-distance : 0;
+    }
+    Spans spans(unsigned layer, unsigned base, unsigned count) const;
+    Spans seeds(unsigned rows) const;
+    Spans seed_padding(Span block) const;
+private:
+    unsigned p0, endpoints[kPrefixTargets+2]{}, size = 0;
+};
+
 struct PrefillSchedule {
     uint32_t rows, batches;
-    uint32_t begin(uint32_t b) const { return b ? (rows + 1) / 2 : 0; }
-    uint32_t count(uint32_t b) const { return batches == 1 ? rows : (rows + 1 - b) / 2; }
+    uint32_t begin(uint32_t b) const {
+        if (!b) return 0;
+        // Choose the nearest whole page to half the rows. Rounding up unconditionally
+        // would turn a 257-row prefill into a GEMV tail on the second lane.
+        return ((rows+kWindow)/(2*kWindow))*kWindow;
+    }
+    uint32_t count(uint32_t b) const {
+        if (batches == 1) return rows;
+        return b ? rows-begin(1) : begin(1);
+    }
     template<class F> hm_engine_status_t execute(F stage) const {
         for (int layer = 0; layer < kLayers; ++layer)
             for (bool ffn : {false, true})
@@ -970,35 +1307,84 @@ struct Run {
 struct AttentionBatch {
     struct Entry {
         unsigned row, count, pos, slot, offset, start, span, groups;
-        unsigned prefix_end;
-        bool save;
+        unsigned prefix_end, first_group;
+        bool save, selected, dense;
+        unsigned window_offset;
         uint8_t *prefix;
     } entries[HM_STEP_MAX_SLOTS];
-    unsigned size = 0, keys = 0, width = 0, rows = 0;
+    unsigned size = 0, keys = 0, width = 0, rows = 0, completed = 0, max_groups = 0, windows = 0;
+    unsigned reserved = 0;
+    bool same_layout(const AttentionBatch &prior) const {
+        if (size != prior.size || keys != prior.keys) return false;
+        for (unsigned i = 0; i < size; ++i) {
+            const auto &a = entries[i], &b = prior.entries[i];
+            if (a.slot != b.slot || a.pos != b.pos || a.count != b.count ||
+                a.offset != b.offset || a.selected != b.selected || a.dense != b.dense) return false;
+        }
+        return true;
+    }
     bool append(const Run &r, unsigned cr) {
+        if (cr > 2 || r.count > kAttnBatchRows || r.p0 >= HM_CONTEXT_MAX || r.count > HM_CONTEXT_MAX-r.p0 ||
+            unsigned(r.seqslot) >= kMaxSeqSlots) return false;
         unsigned end = r.p0+r.count, start = r.p0 >= kWindow ? r.p0+1-kWindow : 0;
         unsigned groups = cr ? end/cr : 0;
+        bool selected = groups > kIndexTopK;
+        unsigned limit = std::min(groups,unsigned(kIndexTopK));
+        unsigned needed = end-start + limit*(selected ? r.count : 1);
+        // Preserve the previous joint/per-run dispatch and MLA reduction
+        // geometry. Within a joint launch, store the smaller exact union.
         if (size >= HM_STEP_MAX_SLOTS || r.row0 != rows || !r.count ||
-            rows+r.count > kAttnBatchRows || keys+end-start+groups > kAttnBatchWidth)
-            return false;
-        entries[size++] = {r.row0,r.count,r.p0,unsigned(r.seqslot),keys,start,end-start,groups,
-                           0,false,nullptr};
-        keys += end-start+groups;
+            rows+r.count > kAttnBatchRows || needed > kAttnBatchWidth-reserved) return false;
+        reserved += needed;
+        bool dense = selected && groups < limit*r.count;
+        if (dense) needed = end-start+groups;
+        entries[size++] = {r.row0,r.count,r.p0,unsigned(r.seqslot),keys,start,end-start,limit,
+                           0,completed,false,selected && !dense,dense,windows,nullptr};
+        windows += end-start;
+        if (cr) {
+            completed += end/cr-r.p0/cr;
+            max_groups = std::max(max_groups,end/cr);
+        }
+        keys += needed;
         rows += r.count;
         width = std::max(width,std::min(end,unsigned(kWindow))+std::min(groups,unsigned(kIndexTopK)));
         return true;
     }
 };
-static_assert(sizeof(AttentionBatch) + 256 <= 4096, "multi-slot HIP kernel arguments");
+
+// Keep the original reduction order when YOCO or a second stream clips a
+// matrix. BF16 changes from row dots to WMMA at 17. FP8 has split-K tiles
+// through 64. The original tile boundary also matters for grouped WO and MoE.
+struct ProjectionSlice {
+    unsigned original = 0, offset = 0;
+    constexpr unsigned launch(unsigned live, bool fp8) const {
+        unsigned limit = fp8 ? 64 : 16;
+        if (!live || live >= original || live > limit || (!fp8 && original <= limit)) return live;
+        return std::min(original,limit+1);
+    }
+    constexpr ProjectionSlice tile(unsigned begin, unsigned width) const {
+        unsigned pos = offset+begin;
+        return {std::min(width,original-pos/width*width),pos%width};
+    }
+};
+
 hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int layer,
                                       uint32_t rows, const uint16_t *x_norm,
                                       std::span<const Run> runs,
                                       uint32_t base, const uint16_t **direct,
-                                      OutputReduction *reserved);
+                                      OutputReduction *reserved, ProjectionSlice slice = {}, bool second = false);
 
 hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_config_t &cfg);
 void engine_release_fabric(Engine &e);
 hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_load_shards_out_t *out);
+bool replicated_decode(const ModelWeights &w);
+struct WorkspaceBytes {
+    size_t arena = 0, private_lane = 0, grouped = 0, staging = 0, pages = 0;
+    size_t experts = 0, signals = 0;
+    size_t device_total() const { return arena+pages+experts+signals+sizeof(uint32_t); }
+    size_t total() const { return device_total()+staging; }
+};
+WorkspaceBytes workspace_layout(Engine &e);
 hm_engine_status_t workspace_init(Engine &e);
 void workspace_free(Engine &e);
 bool valid_spec_batch(const StepPlan &plan);
@@ -1010,13 +1396,20 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_
 hm_engine_status_t sample_row(Engine &e, const float *local_logits, uint32_t n_local,
                               uint32_t col_off, const SampleParams &sp, uint64_t step_id,
                               uint32_t seq_id, uint32_t emit_index, uint32_t *token_out);
+hm_engine_status_t project_hc(Engine &e, const uint16_t *cur, const TensorRef &fn, unsigned rows,
+                              unsigned original = 0);
 hm_engine_status_t linear_bf16_to_bf16(Engine &e, const uint16_t *x, const TensorRef &w,
-                                       const TensorRef *scale, uint32_t rows, uint16_t *out);
+                                       const TensorRef *scale, uint32_t rows, uint16_t *out,
+                                       unsigned original = 0);
 hm_engine_status_t linear_bf16_to_f32(Engine &e, const uint16_t *x, const TensorRef &w,
-                                      uint32_t rows, float *out);
+                                      uint32_t rows, float *out, unsigned original = 0);
 hm_engine_status_t apply_wo_a(Engine &e, const ModelWeights::LayerW &L, uint32_t rows,
-                              const uint16_t *x_bf16, uint16_t *y_bf16);
-constexpr uint32_t kInlinePicks = HM_RDMA_INLINE_MAX_BYTES / HM_RDMA_SAMPLE12_BYTES;
+                              const uint16_t *x_bf16, uint16_t *y_bf16, bool preserve_rows = false,
+                              ProjectionSlice slice = {});
+constexpr uint32_t kPickBytes = sizeof(float)+sizeof(uint16_t);
+constexpr uint32_t kInlinePicks = HM_RDMA_INLINE_MAX_BYTES/kPickBytes;
+static_assert(kInlinePicks >= kDflySlots && (kVocab/32+2)/3*32 <= UINT16_MAX);
+hm_engine_status_t agree_token(Engine &e, uint32_t token);
 hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint32_t *tokens,
                                      uint32_t count, uint32_t *chosen);
 hm_engine_status_t readback_pick(Engine &e, uint32_t *chosen);
@@ -1026,8 +1419,10 @@ hm_engine_status_t greedy_verify_picks(Engine &e, const StepPlan &plan, uint32_t
 hm_engine_status_t mtp_seed(Engine &e, uint32_t rows, std::span<const int> row_seqslot,
                             uint32_t first = 0, bool committed_only = false);
 hm_engine_status_t readback_args(Engine &e, uint32_t rows);
+bool apply_external_seed(Engine &e, SeqState &seq, unsigned limit);
 hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests,
                                unsigned active, DraftBatch &batch);
+hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool greedy, uint64_t step);
 hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
                                  unsigned active, uint64_t step);
 uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, uint32_t minimum);
@@ -1040,7 +1435,12 @@ SeqState *seq_lookup(Engine &e, uint32_t seq_id, bool create);
 namespace ops {
 void set_ctx(void *stream, uint32_t *device_error);
 void dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t rows);
-void dfly_fuse(uint16_t *anchor, const uint16_t *gate, const uint16_t *projection);
+void dfly_prepare(Engine &e, const DflyBatch &batch);
+void dfly_anchors(Engine &e, const DflyBatch &batch);
+void dfly_fuse(Engine &e, const DflyBatch &batch, const uint16_t *projection);
+void dfly_combine(Engine &e, const uint16_t *result, unsigned live, unsigned slot);
+hm_engine_status_t dense_rows(const TensorRef &w, const uint16_t *x, unsigned rows, void *out,
+                              hm_dtype_t dtype, const unsigned *ids = nullptr, unsigned count = 0);
 template<class T>
 #if defined(__HIP__)
 __attribute__((host, device))
@@ -1050,6 +1450,7 @@ inline T *dfly_global_row(T *pool, uint32_t cap, uint32_t page, uint32_t pos) {
 }
 void dfly_global_kv_store(Engine &e, uint32_t slot, uint32_t rows, bool decode = false);
 void dfly_context(Engine &e, const SeqState &s, uint32_t stage, uint32_t pos);
+void dfly_context(Engine &e, const DflyBatch &batch, unsigned stage);
 // HMZ3 escape prefixes are indexed in the original, unsliced matrix.
 #if defined(__HIP__)
 __attribute__((host, device))
@@ -1063,10 +1464,12 @@ inline hm::ZipStrip correction_weights(const uint16_t *raw, hm_zip3 packed, unsi
     return v;
 }
 // A negative slot starts all hidden projections. A nonnegative slot completes one embedding.
-hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot);
-void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos);
-void dfly_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gate);
-void dfly_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids);
+hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot,
+                                unsigned live = 1, unsigned sequences = 1);
+void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos, unsigned sequences = 1);
+void dfly_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gate,
+                     unsigned live = 1, unsigned sequences = 1);
+void dfly_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids, unsigned rows = 5);
 void embed_gather(const TensorRef &weight, uint32_t rows, const uint32_t *tokens,
                   uint16_t *out, uint32_t out_cols, uint32_t token = 0);
 void pack_group_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t src_stride,
@@ -1077,9 +1480,10 @@ void cast_f32_bf16(const float *src, uint16_t *dst, size_t n);
 void cast_bf16_f32(const uint16_t *src, float *dst, size_t n);
 void fill_zero(void *dst, size_t bytes);
 bool signal_seq(void *stream, uint64_t *flag, uint64_t seq);
+bool wait_flag(void *stream, const uint64_t *flag, uint64_t seq, uint32_t *device_error);
 void hc_proj(const uint16_t *x, const float *fn, uint32_t local_rows, uint32_t n_rows,
              uint32_t col_off, uint32_t out_cols, float *out, float *partial,
-             uint32_t *counters);
+             uint32_t *counters, unsigned original = 0);
 // Match the four multiply-adds in the unfused gfx11 mix before squaring for RMSNorm.
 #if defined(__HIP__)
 __attribute__((host, device))
@@ -1103,7 +1507,8 @@ __attribute__((host, device))
 inline uint16_t dfly_norm_value(uint16_t x, float inv, uint16_t weight) {
     return hm::bf16(hm::expand(weight) * hm::expand(hm::bf16(hm::expand(x) * inv)));
 }
-void dfly_pre_norm(const uint16_t *x, const float *pre, const uint16_t *weight, uint16_t *out);
+void dfly_pre_norm(const uint16_t *x, const float *pre, const uint16_t *weight, uint16_t *out,
+                   unsigned rows = kDflyRows);
 void hc_post(const uint16_t *x, const uint16_t *resid, const float *out24, uint32_t rows,
              uint16_t *y);
 void rope_apply_heads(uint16_t *x, const uint32_t *positions, uint32_t rows, uint32_t heads,
@@ -1122,7 +1527,11 @@ void copy_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t cols, uint32_t 
                     uint32_t total_cols, uint16_t *dst);
 void copy_cols_f32(const float *src, uint32_t rows, uint32_t cols, uint32_t col_off,
                    uint32_t total_cols, float *dst);
-void dequant_engram_rows(const uint8_t *payload, uint16_t *out, uint32_t rows);
+void dequant_engram_rows(const uint8_t *payload, uint16_t *out, uint32_t rows,
+                         const DecodeState *decode = nullptr, unsigned layer = 0,
+                         const uint64_t *guard = nullptr);
+bool cp_transfer(const CpBuffers *slot, const uint64_t *guard, const void *src, void *dst,
+                 unsigned bytes);
 void engram_gate(const uint16_t *x, const uint16_t *kv, const uint16_t *qw, const uint16_t *kw,
                  const uint8_t *mask, uint32_t rows, uint16_t *out);
 #if defined(__HIP__)
@@ -1134,8 +1543,13 @@ void compression_step(const float *kv_cur, const float *gate_cur, uint32_t rows,
                       uint32_t start_pos, float *state_kv, float *state_gate, float *kv_pairs,
                       float *gate_pairs, const DecodeState *decode = nullptr, unsigned compressor = 0);
 constexpr unsigned kDecodePages = kIndexTopK/kWindow;
+constexpr int32_t kInvalidScale = -2;
+#if defined(__HIP__)
+__attribute__((host,device))
+#endif
+constexpr bool valid_latent_scale(unsigned code) { return code > 0 && code < 127; }
 void decode_groups(Engine &e, unsigned cr, unsigned groups);
-void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage);
+void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage, bool reuse = false);
 void pack_q_index(const uint16_t *q, uint8_t *out, uint32_t rows);
 void table_fill_rows(uint32_t *dst, const uint32_t *src, uint32_t rows, uint32_t stride, unsigned used);
 void fill_index_lengths(const uint32_t *positions, uint32_t cr, uint32_t rows, uint32_t *lengths);
@@ -1167,34 +1581,39 @@ void gather_rows_bf16(const uint16_t *src, uint32_t src_cols, const uint32_t *ro
 void scatter_add_rows_bf16_to_f32(const uint16_t *src, uint32_t cols, const uint32_t *rows,
                                   uint32_t count, float *dst);
 void window_build_temp(uint8_t *packed_window, const uint8_t *ring, const uint8_t *cur_packed,
-                       uint32_t w_start, uint32_t p0, uint32_t rows, uint8_t *anchor, uint8_t *save);
+                       uint32_t w_start, uint32_t p0, uint32_t rows, uint8_t *save);
 void window_ring_update(uint8_t *ring, const uint8_t *cur_packed, uint32_t p0, uint32_t rows);
-void window_snapshot(uint8_t *snap, uint8_t *ring, uint32_t p0, uint32_t rows, int save);
 void window_restore_span(uint8_t *ring, const uint8_t *snap, uint32_t p0, uint32_t row_start,
                          uint32_t rows, uint32_t packed_start);
 void spec_comp_save(float *save_kv, float *save_gate, const float *kv_cur, const float *gate_cur,
                     uint32_t row0, uint32_t rows);
 void unpack_fp8_rows(const uint8_t *src, uint16_t *dst, uint32_t rows);
+void compress_multi(Engine &e, const AttentionBatch *batch, unsigned compressor, const uint16_t *norm);
+void multi_tables(Engine &e, const AttentionBatch *batch, unsigned first, unsigned count,
+                  unsigned stride, bool groups, bool store_dfly = false);
+void multi_picks(Engine &e, const AttentionBatch *batch, unsigned stage, unsigned base);
 void attention_kv_build_multi(Engine &e, const AttentionBatch &batch, unsigned layer,
-                              unsigned source, unsigned cr, unsigned base);
+                              unsigned source, unsigned cr, unsigned base, bool reuse = false);
 void attention_kv_build(const uint8_t *window_packed, uint32_t win_count, const uint8_t *pages,
                         const uint32_t *table, uint32_t page_count, uint32_t source,
                         const int32_t *topk_pos, uint32_t topk_n, uint16_t *kv_out,
-                        int32_t *idx_out);
+                        int32_t *idx_out, bool reuse = false);
 void attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
                               const uint8_t *pages, const uint32_t *table, uint32_t page_count,
                               uint32_t source, const int32_t *topk_pos, uint16_t *kv_out,
-                              int32_t *idx_out);
+                              int32_t *idx_out, bool reuse = false);
 void moe_route(const float *logits, const float *bias, const float *bias_vl,
                const uint8_t *image_mask, uint32_t rows, uint32_t experts, uint32_t topk,
                uint32_t *ids, float *weights, bool round_bf16 = false);
+bool moe_bucket_jobs(const uint32_t *ids, uint32_t *counts, uint32_t *offsets, uint32_t *jobs,
+                     uint32_t rows, uint32_t topk, uint32_t experts);
 void logits_local_argmax(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
                          uint32_t *tokens, float *vals, const uint32_t *ids = nullptr);
 void logits_local_gumbel(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
                          float inv_temp, uint64_t seed, uint64_t step, uint32_t rank,
                          uint32_t *tokens, float *scores);
-void draft_metadata(Engine &e, const DraftBatch &batch);
-void draft_context(Engine &e, const DraftBatch &batch, unsigned stage);
+void draft_metadata(Engine &e, const DsparkBatch &batch);
+void draft_context(Engine &e, const DsparkBatch &batch, unsigned stage);
 void head_add_markov(const float *main_logits, const float *markov_bias, uint32_t rows,
                      uint32_t n_local, const uint32_t *indices, float *out);
 void image_merge(uint16_t *emb, const uint8_t *kinds, const uint32_t *embed_rows,
@@ -1206,8 +1625,8 @@ void ring_scatter_bf16(uint16_t *ring, const uint16_t *values, const uint32_t *p
                        uint32_t rows);
 void add_f32_inplace(float *dst, const float *src, size_t n);
 void vision_rope(uint16_t *x, uint32_t n_h, uint32_t n_w, uint32_t heads, uint32_t head_dim);
-void vision_attention(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens, uint32_t heads,
-                      uint32_t head_dim);
+enum class VisionAttention { Reference, Strict, Wmma };
+void vision_attention(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens, VisionAttention mode);
 void vision_silu_mul(const uint16_t *w1out, uint16_t *y, uint32_t rows, uint32_t inter);
 void vision_gelu_bf16(const float *x, uint16_t *y, size_t n);
 void vision_aligner_grid(const uint16_t *x, uint16_t *out, uint32_t n_h, uint32_t n_w,
@@ -1236,6 +1655,8 @@ void tokenizer_text(Engine &e, SeqState &seq, uint32_t token_id, std::string *ou
 bool image_decode_plan(const uint8_t *bytes, size_t len, const char *media_type, int *n_llm_h,
                        int *n_llm_w, int *n_vit_h, int *n_vit_w, uint16_t **patches_host);
 hm_engine_status_t vision_gather_weights(Engine &e);
+hm_engine_status_t vision_embed(Engine &e, ImageStore &img, unsigned offset, unsigned remaining,
+                                int &h, int &w);
 hm_engine_status_t vision_forward(Engine &e, int n_llm_h, int n_llm_w, int n_vit_h, int n_vit_w,
                                   const uint16_t *patches_host, uint16_t *out_embed_dev);
 
@@ -1243,18 +1664,18 @@ hm_engine_status_t vision_forward(Engine &e, int n_llm_h, int n_llm_w, int n_vit
 hm_engine_status_t allreduce_f32(Engine &e, float *dev, uint32_t count);
 hm_engine_status_t allreduce_f32_to_bf16(Engine &e, const float *dev, uint16_t *out_bf16,
                                          uint32_t count);
-hm_engine_status_t allreduce_bf16_to_f32(Engine &e, const uint16_t *dev, float *out_dev,
-                                         uint32_t count);
 hm_engine_status_t allreduce_bf16_inplace(Engine &e, uint16_t *dev, uint32_t count,
                                              uint16_t *out = nullptr);
+hm_engine_status_t drain_pipe(Engine &e);
+hm_engine_status_t allgather_columns(Engine &e, const uint16_t *local, uint32_t rows,
+        uint32_t cols, uint32_t offset, uint32_t total, uint16_t *full, ShardSplit split);
+hm_engine_status_t allgather_columns(Engine &e, const float *local, uint32_t rows,
+        uint32_t cols, uint32_t offset, uint32_t total, float *full, ShardSplit split);
 hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t local_rows,
                                       uint32_t cols, uint32_t row_off, uint32_t total_rows,
                                       float *full);
-hm_engine_status_t allgather_bf16_from_slice(Engine &e, const uint16_t *local, uint32_t local_elems,
-                                             uint32_t elem_off, uint32_t total_elems, uint16_t *full);
 hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0);
 hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count);
-hm_engine_status_t broadcast_f32(Engine &e, float *dev_vals, uint32_t count);
 hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
                                       uint32_t col_off, float *host_full);
 hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uint64_t timeout_ns);

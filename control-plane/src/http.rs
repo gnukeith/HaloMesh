@@ -20,9 +20,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::ffi::{
-    ArmorCall, ArmorError, ArmorGuard, ArmorJob, ArmorVerdict, AudioBackend, AudioError,
-    BackendError, FinishReason, PrefixAttach, RingSink, StringSink, TokenRing, TokenRingEntry,
-    TokenSlot,
+    ARMOR_FAIL_NONE, ArmorCall, ArmorCancel, ArmorError, ArmorGuard, ArmorJob, ArmorVerdict,
+    AudioBackend, AudioError, BackendError, FinishReason, PrefixAttach, RingSink, StringSink,
+    TokenRing, TokenRingEntry, TokenSlot,
 };
 use crate::keys::{AuthContext, KeyError, KeyStore};
 use crate::metrics::Metrics;
@@ -34,10 +34,11 @@ use crate::session::{SESSION_HEADER, SessionKey, SessionRequest, parse_session_i
 use crate::template::DsmlTemplatePlan;
 use crate::tokenizer::{HfTokenizer, IncrementalDetokenizer};
 use crate::wire::{
-    ChatRequest, ChunkMeta, OutputEvent, OutputParser, ParsedOutput, ParsedToolCall, build_prompt,
-    content_chunk, finish_chunk, reasoning_chunk, resolve_format_options, resolve_max_tokens,
-    resolve_sampling, role_chunk, sse_error_frame, sse_frame, tool_args_chunk, tool_start_chunk,
-    usage_chunk, validate_parsed_calls, validate_tool_choice,
+    ArmorAuthority, ArmorAuthorityError, ChatRequest, ChunkMeta, OutputEvent, OutputParser,
+    ParsedOutput, ParsedToolCall, build_prompt, content_chunk, finish_chunk, reasoning_chunk,
+    resolve_format_options, resolve_max_tokens, resolve_sampling, role_chunk, sse_error_frame,
+    sse_frame, tool_args_chunk, tool_start_chunk, usage_chunk, validate_parsed_calls,
+    validate_tool_choice,
 };
 
 #[derive(Debug, Clone)]
@@ -352,8 +353,36 @@ async fn models_list(
     Ok(Json(body).into_response())
 }
 
+fn sync_coalescer_fence(state: &AppState, owner: u32) -> Result<(), ApiError> {
+    let pending = state
+        .cache
+        .lock()
+        .map_err(|_| ApiError::internal("prefix cache lock poisoned"))?
+        .is_purge_pending(owner);
+    state.coalescer.set_pending_purge(owner, pending);
+    Ok(())
+}
+
+fn attach_prefix_headers(
+    response: &mut Response,
+    first_diff_page: i32,
+    system_tools_page: Option<u32>,
+) {
+    if let Ok(value) = header::HeaderValue::from_str(&first_diff_page.to_string()) {
+        response
+            .headers_mut()
+            .insert("x-halomesh-prefix-first-diff-page", value);
+    }
+    if let Ok(value) = header::HeaderValue::from_str(&system_tools_page.unwrap_or(0).to_string()) {
+        response
+            .headers_mut()
+            .insert("x-halomesh-system-tools-page", value);
+    }
+}
+
 fn acquire_hit(
     state: &AppState,
+    auth: &AuthContext,
     owner: u32,
     model_id: u64,
     tok_hash: [u8; 32],
@@ -364,7 +393,15 @@ fn acquire_hit(
         .cache
         .lock()
         .map_err(|_| ApiError::internal("prefix cache lock poisoned"))?;
-    match cache.acquire_prefix_with_images(owner, model_id, tok_hash, tokens, image_digests) {
+    let key_revoked = !state.keys.dispatch_gate(auth, owner);
+    match cache.acquire_for_key(
+        owner,
+        model_id,
+        tok_hash,
+        tokens,
+        image_digests,
+        key_revoked,
+    ) {
         Ok(Some(hit)) => {
             let attach = PrefixAttach {
                 matched_tokens: hit.matched_tokens as u32,
@@ -378,6 +415,7 @@ fn acquire_hit(
             Ok(Some((lease, attach)))
         }
         Ok(None) => Ok(None),
+        Err(PrefixError::AccessDenied) if key_revoked => Err(ApiError::unauthorized()),
         Err(PrefixError::AccessDenied) => Err(ApiError::forbidden()),
         Err(err) => Err(ApiError::internal(err.to_string())),
     }
@@ -385,6 +423,7 @@ fn acquire_hit(
 
 fn publish_checkpoint(
     state: &AppState,
+    auth: &AuthContext,
     owner: u32,
     model_id: u64,
     tok_hash: [u8; 32],
@@ -394,6 +433,11 @@ fn publish_checkpoint(
     let Ok(mut cache) = state.cache.lock() else {
         return;
     };
+    // Check under the cache lock so a completed revoke cannot race an
+    // earlier authorization check and repopulate the purged cache.
+    if !state.keys.dispatch_gate(auth, owner) {
+        return;
+    }
     for attempt in 0..=8 {
         match cache.insert_checkpoint_with_images(
             owner,
@@ -445,42 +489,200 @@ fn map_scheduler_error(error: SchedulerError) -> ApiError {
     }
 }
 
+const ARMOR_CANCEL_GRACE_MS: u64 = 100;
+
+struct CancelArmorOnDrop {
+    cancel: Arc<ArmorCancel>,
+    scheduler: Arc<Scheduler>,
+    armed: bool,
+}
+
+impl Drop for CancelArmorOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.cancel();
+            self.scheduler.fabric_gate().notify_waiters();
+        }
+    }
+}
+
 async fn run_armor(
     armor: Arc<dyn ArmorGuard>,
     scheduler: Arc<Scheduler>,
     job: ArmorJob,
     timeout: Duration,
 ) -> Result<ArmorVerdict, ArmorError> {
-    let fut = async move {
-        tokio::task::spawn_blocking(move || {
-            let Some(_burst) = scheduler.fabric_gate().acquire_burst_timeout(timeout) else {
-                return Err(ArmorError::TimedOut);
-            };
-            armor.inspect_tool_calls(&job)
-        })
-        .await
-        .unwrap_or_else(|_| Err(ArmorError::Failed("armor worker join error".to_owned())))
+    let cancel = Arc::new(ArmorCancel::new());
+    let deadline = Instant::now() + timeout;
+    let mut cancel_guard = CancelArmorOnDrop {
+        cancel: cancel.clone(),
+        scheduler: scheduler.clone(),
+        armed: true,
     };
-    match tokio::time::timeout(timeout, fut).await {
-        Ok(result) => result,
-        Err(_) => Err(ArmorError::TimedOut),
-    }
-}
-
-fn armor_api_error(error: ArmorError) -> ApiError {
-    match error {
-        ArmorError::Unavailable => {
-            ApiError::unavailable("Tool Armor is enabled but no CPU Tool Armor worker is connected")
+    let task_cancel = cancel.clone();
+    let gate_scheduler = scheduler.clone();
+    let mut handle = tokio::task::spawn_blocking(move || -> Result<ArmorVerdict, ArmorError> {
+        // Exact native token-budget preflight runs before FabricGate.
+        armor.preflight_tool_calls(&job, &task_cancel)?;
+        if task_cancel.is_cancelled() {
+            return Err(ArmorError::Cancelled);
         }
-        ArmorError::Failed(_) => ApiError::unavailable("Tool Armor failed closed"),
-        ArmorError::TimedOut => ApiError::unavailable("Tool Armor timed out"),
+        if Instant::now() >= deadline {
+            return Err(ArmorError::TimedOut);
+        }
+        let Some(_burst) = gate_scheduler
+            .fabric_gate()
+            .acquire_burst_until(deadline, || task_cancel.is_cancelled())
+        else {
+            return Err(if task_cancel.is_cancelled() {
+                ArmorError::Cancelled
+            } else {
+                ArmorError::TimedOut
+            });
+        };
+        armor.inspect_tool_calls_cancellable(&job, deadline, &task_cancel)
+    });
+    match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), &mut handle).await {
+        Ok(joined) => {
+            cancel_guard.armed = false;
+            joined.unwrap_or_else(|_| Err(ArmorError::Failed("armor worker join error".to_owned())))
+        }
+        Err(_) => {
+            cancel.cancel();
+            scheduler.fabric_gate().notify_waiters();
+            // Give the worker one bounded grace window to observe cancel and
+            // drop its BurstGuard before the response is returned.
+            let _ = tokio::time::timeout(Duration::from_millis(ARMOR_CANCEL_GRACE_MS), &mut handle)
+                .await;
+            cancel_guard.armed = false;
+            Err(ArmorError::TimedOut)
+        }
     }
 }
 
-fn armor_job(user_id: u32, context: &str, calls: &[ParsedToolCall]) -> ArmorJob {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ArmorGateFailure {
+    Denied,
+    Unavailable,
+    Failed,
+    TimedOut,
+    OverTokenBudget(String),
+    AmbiguousHistory(String),
+}
+
+impl ArmorGateFailure {
+    fn message(&self) -> String {
+        match self {
+            Self::Denied => "Tool Armor denied tool call".to_owned(),
+            Self::Unavailable => {
+                "Tool Armor is enabled but no CPU Tool Armor worker is connected".to_owned()
+            }
+            Self::Failed => "Tool Armor failed closed".to_owned(),
+            Self::TimedOut => "Tool Armor timed out".to_owned(),
+            Self::OverTokenBudget(reason) => {
+                if reason.trim().is_empty() {
+                    "Tool Armor token budget exceeded: complete trusted authority plus proposed tool calls exceed 2,048 packed d1-2B tokens; shorten the user request or split the tool calls".to_owned()
+                } else {
+                    format!(
+                        "Tool Armor token budget exceeded: {reason}; shorten the user request or split the tool calls"
+                    )
+                }
+            }
+            Self::AmbiguousHistory(reason) => {
+                if reason.trim().is_empty() {
+                    "Tool Armor failed closed: ambiguous user history; remove blank, invisible, image, or malformed user turns".to_owned()
+                } else {
+                    format!(
+                        "Tool Armor failed closed: ambiguous user history ({reason}); remove blank, invisible, image, or malformed user turns"
+                    )
+                }
+            }
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Denied => "armor_denied",
+            Self::OverTokenBudget(_) => "armor_over_token_budget",
+            Self::AmbiguousHistory(_) => "armor_ambiguous_history",
+            Self::Unavailable | Self::Failed | Self::TimedOut => "service_unavailable",
+        }
+    }
+
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Denied => StatusCode::FORBIDDEN,
+            Self::OverTokenBudget(_) | Self::AmbiguousHistory(_) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            Self::Unavailable | Self::Failed | Self::TimedOut => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    fn api_error(self) -> ApiError {
+        ApiError::new(self.status(), self.kind(), self.message())
+    }
+}
+
+/// Single fail-closed Tool Armor gate shared by streaming and non-streaming
+/// paths. Any error maps to a non-zero code and never allows a tool call.
+async fn armor_gate(
+    armor: Arc<dyn ArmorGuard>,
+    scheduler: Arc<Scheduler>,
+    armor_decision: u32,
+    user_id: u32,
+    authority: &Result<ArmorAuthority, ArmorAuthorityError>,
+    calls: &[ParsedToolCall],
+    timeout: Duration,
+) -> Result<(), ArmorGateFailure> {
+    let has_calls = !calls.is_empty();
+    let inspection = if armor_decision == 2 && has_calls {
+        match authority {
+            Ok(authority) => {
+                run_armor(
+                    armor,
+                    scheduler,
+                    armor_job(user_id, authority.as_str(), calls),
+                    timeout,
+                )
+                .await
+            }
+            Err(ArmorAuthorityError::AmbiguousHistory(reason)) => {
+                Err(ArmorError::AmbiguousHistory(reason.clone()))
+            }
+            Err(ArmorAuthorityError::OverTokenBudget(reason)) => {
+                Err(ArmorError::OverTokenBudget(reason.clone()))
+            }
+        }
+    } else {
+        Ok(ArmorVerdict::Allow)
+    };
+    let (verdict, failure) = match &inspection {
+        Ok(ArmorVerdict::Allow) => (0, ARMOR_FAIL_NONE),
+        Ok(ArmorVerdict::SoftDeny(_)) => (1, ARMOR_FAIL_NONE),
+        Err(error) => (1, error.code()),
+    };
+    match halomesh_core::armor_final_decision(armor_decision, has_calls, verdict, failure) {
+        1 => Ok(()),
+        2 => Err(match inspection {
+            Err(ArmorError::Unavailable) => ArmorGateFailure::Unavailable,
+            Err(ArmorError::TimedOut) | Err(ArmorError::Cancelled) => ArmorGateFailure::TimedOut,
+            Err(ArmorError::OverTokenBudget(reason)) => {
+                ArmorGateFailure::OverTokenBudget(reason.clone())
+            }
+            Err(ArmorError::AmbiguousHistory(reason)) => {
+                ArmorGateFailure::AmbiguousHistory(reason.clone())
+            }
+            Err(ArmorError::Failed(_)) | Ok(_) => ArmorGateFailure::Failed,
+        }),
+        _ => Err(ArmorGateFailure::Denied),
+    }
+}
+
+fn armor_job(user_id: u32, authority: &str, calls: &[ParsedToolCall]) -> ArmorJob {
     ArmorJob {
         user_id,
-        user_prompt: context.to_owned(),
+        user_prompt: authority.to_owned(),
         calls: calls
             .iter()
             .map(|call| ArmorCall {
@@ -608,6 +810,7 @@ async fn acquire_or_coalesce(
 ) -> Result<PrefixClaimOutcome, ApiError> {
     if let Some((lease, attach)) = acquire_hit(
         state,
+        auth,
         target_user,
         model_id,
         tok_hash,
@@ -628,7 +831,15 @@ async fn acquire_or_coalesce(
     };
     let deadline = Instant::now() + state.config.coalesce_timeout;
     loop {
+        sync_coalescer_fence(state, target_user)?;
         match state.coalescer.claim(key) {
+            Claim::Denied => {
+                return Ok(PrefixClaimOutcome {
+                    lease: None,
+                    attach: None,
+                    leader: None,
+                });
+            }
             Claim::Leader(guard) => {
                 return Ok(PrefixClaimOutcome {
                     lease: None,
@@ -649,12 +860,13 @@ async fn acquire_or_coalesce(
                 }
                 let ready = waiter.wait(remaining).await;
                 // Recheck authorization and cache after wakeup.
-                if !state.keys.dispatch_gate(auth, target_user) {
+                if !ready && !state.keys.dispatch_gate(auth, target_user) {
                     return Err(ApiError::unauthorized());
                 }
                 if ready
                     && let Some((lease, attach)) = acquire_hit(
                         state,
+                        auth,
                         target_user,
                         model_id,
                         tok_hash,
@@ -740,6 +952,24 @@ async fn chat_completions(
     let prompt_tokens = prompt_len as u64;
     let model_id = model_key(&request.model);
     let tok_hash = state.tokenizer.hash();
+    let divergence = {
+        let mut cache = state
+            .cache
+            .lock()
+            .map_err(|_| ApiError::internal("prefix cache lock poisoned"))?;
+        cache.observe_prefix_divergence(
+            target_user,
+            model_id,
+            tok_hash,
+            &plan.tokens,
+            plan.system_tools_page,
+        )
+    };
+    state.metrics.record_prefix_lookup(
+        divergence.first_diff_page,
+        divergence.diverged_before_system_tools,
+        divergence.hit_ratio_milli,
+    );
     let session_request = parse_session_request(&headers, &auth, model_id, tok_hash)?;
     let template_plan = DsmlTemplatePlan::build(&request, &state.tokenizer).map(Arc::new);
 
@@ -794,12 +1024,10 @@ async fn chat_completions(
         let (tx, rx) = tokio::sync::oneshot::channel();
         let on_complete: SchedulerCompletion = Box::new(move |result| {
             let success = result.is_ok();
-            if success
-                && use_prefix_cache
-                && state_for_task.keys.dispatch_gate(&auth_task, target_user)
-            {
+            if success && use_prefix_cache {
                 publish_checkpoint(
                     &state_for_task,
+                    &auth_task,
                     target_user,
                     model_id,
                     tok_hash,
@@ -815,7 +1043,7 @@ async fn chat_completions(
         });
         state
             .scheduler
-            .submit_async_with_images(
+            .submit_async_with_prefix_hints(
                 &auth,
                 target_user,
                 &request.model,
@@ -829,6 +1057,8 @@ async fn chat_completions(
                 plan.images.clone(),
                 session_request,
                 template_plan,
+                plan.prefix_boundaries.clone(),
+                plan.system_tools_page,
                 sink.clone(),
                 on_complete,
             )
@@ -884,23 +1114,17 @@ async fn chat_completions(
         let parsed = parser.parsed();
         validate_parsed_calls(&request, &parsed)
             .map_err(|err| ApiError::internal(format!("invalid model tool call: {err}")))?;
-        if armor_enforced && !parsed.tool_calls.is_empty() {
-            let verdict = run_armor(
-                state.armor.clone(),
-                state.scheduler.clone(),
-                armor_job(target_user, &plan.armor_context, &parsed.tool_calls),
-                state.config.armor_gate_timeout,
-            )
-            .await
-            .map_err(armor_api_error)?;
-            if let ArmorVerdict::SoftDeny(_) = verdict {
-                return Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "armor_denied",
-                    "Tool Armor denied tool call",
-                ));
-            }
-        }
+        armor_gate(
+            state.armor.clone(),
+            state.scheduler.clone(),
+            armor_decision,
+            target_user,
+            &plan.armor_authority,
+            &parsed.tool_calls,
+            state.config.armor_gate_timeout,
+        )
+        .await
+        .map_err(ArmorGateFailure::api_error)?;
         let cached_tokens = if live_prefix_cache {
             // The engine owns the KV pages; its hit count is ground truth even
             // when the software checkpoint matched more or less.
@@ -944,7 +1168,13 @@ async fn chat_completions(
             armor_decision,
             opt_out,
         );
-        Ok(Json(body).into_response())
+        let mut response = Json(body).into_response();
+        attach_prefix_headers(
+            &mut response,
+            divergence.first_diff_page,
+            plan.system_tools_page,
+        );
+        Ok(response)
     } else {
         let use_engine_text = state.scheduler.backend_emits_text();
         let ring = if use_engine_text {
@@ -961,12 +1191,10 @@ async fn chat_completions(
         let ring_for_task = ring.clone();
         let on_complete: SchedulerCompletion = Box::new(move |result| {
             let success = result.is_ok();
-            if success
-                && use_prefix_cache
-                && state_for_task.keys.dispatch_gate(&auth_task, target_user)
-            {
+            if success && use_prefix_cache {
                 publish_checkpoint(
                     &state_for_task,
+                    &auth_task,
                     target_user,
                     model_id,
                     tok_hash,
@@ -987,7 +1215,7 @@ async fn chat_completions(
         });
         state
             .scheduler
-            .submit_async_with_images(
+            .submit_async_with_prefix_hints(
                 &auth,
                 target_user,
                 &request.model,
@@ -1001,6 +1229,8 @@ async fn chat_completions(
                 plan.images.clone(),
                 session_request,
                 template_plan,
+                plan.prefix_boundaries.clone(),
+                plan.system_tools_page,
                 Arc::new(RingSink {
                     ring: ring.clone(),
                     seq_id: 1,
@@ -1020,12 +1250,12 @@ async fn chat_completions(
             started,
             plan.thinking_enabled,
             plan.prompt_opens_think,
-            armor_enforced,
+            armor_decision,
             state.armor.clone(),
             state.scheduler.clone(),
             state.config.armor_gate_timeout,
             target_user,
-            plan.armor_context.clone(),
+            plan.armor_authority.clone(),
             prompt_tokens,
             matched_tokens,
             live_prefix_cache,
@@ -1056,6 +1286,11 @@ async fn chat_completions(
             header::HeaderValue::from_str(&header_cached.to_string())
                 .unwrap_or_else(|_| header::HeaderValue::from_static("0")),
         );
+        attach_prefix_headers(
+            &mut response,
+            divergence.first_diff_page,
+            plan.system_tools_page,
+        );
         Ok(response)
     }
 }
@@ -1072,12 +1307,12 @@ struct SseState {
     started: Instant,
     first_token_at: Option<Instant>,
     last_activity: Instant,
-    armor_enforced: bool,
+    armor_decision: u32,
     armor: Arc<dyn ArmorGuard>,
     scheduler: Arc<Scheduler>,
     armor_gate_timeout: Duration,
     user_id: u32,
-    armor_context: String,
+    armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
     prompt_tokens: u64,
     matched_tokens: u64,
     live_prefix_cache: bool,
@@ -1108,12 +1343,12 @@ impl SseState {
         started: Instant,
         thinking: bool,
         prompt_opens_think: bool,
-        armor_enforced: bool,
+        armor_decision: u32,
         armor: Arc<dyn ArmorGuard>,
         scheduler: Arc<Scheduler>,
         armor_gate_timeout: Duration,
         user_id: u32,
-        armor_context: String,
+        armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
         prompt_tokens: u64,
         matched_tokens: u64,
         live_prefix_cache: bool,
@@ -1147,12 +1382,12 @@ impl SseState {
             started,
             first_token_at: None,
             last_activity: Instant::now(),
-            armor_enforced,
+            armor_decision,
             armor,
             scheduler,
             armor_gate_timeout,
             user_id,
-            armor_context,
+            armor_authority,
             prompt_tokens,
             matched_tokens,
             live_prefix_cache,
@@ -1349,38 +1584,22 @@ impl SseState {
             );
             return;
         }
-        if self.armor_enforced && !parsed.tool_calls.is_empty() {
-            let job = armor_job(self.user_id, &self.armor_context, &parsed.tool_calls);
-            let verdict = run_armor(
-                self.armor.clone(),
-                self.scheduler.clone(),
-                job,
-                self.armor_gate_timeout,
-            )
-            .await;
-            match verdict {
-                Ok(ArmorVerdict::Allow) => {}
-                Ok(ArmorVerdict::SoftDeny(_)) => {
-                    self.fail("Tool Armor denied tool call", "armor_denied", 403);
-                    return;
-                }
-                Err(ArmorError::Unavailable) => {
-                    self.fail(
-                        "Tool Armor is enabled but no CPU Tool Armor worker is connected",
-                        "service_unavailable",
-                        503,
-                    );
-                    return;
-                }
-                Err(ArmorError::Failed(_)) => {
-                    self.fail("Tool Armor failed closed", "service_unavailable", 503);
-                    return;
-                }
-                Err(ArmorError::TimedOut) => {
-                    self.fail("Tool Armor timed out", "service_unavailable", 503);
-                    return;
-                }
-            }
+        let armor_authority = self.armor_authority.clone();
+        let tool_calls = parsed.tool_calls.clone();
+        if let Err(failure) = armor_gate(
+            self.armor.clone(),
+            self.scheduler.clone(),
+            self.armor_decision,
+            self.user_id,
+            &armor_authority,
+            &tool_calls,
+            self.armor_gate_timeout,
+        )
+        .await
+        {
+            let message = failure.message();
+            self.fail(&message, failure.kind(), failure.status().as_u16());
+            return;
         }
         let pending = std::mem::take(&mut self.pending_tool_events);
         for event in pending {
@@ -1808,24 +2027,30 @@ async fn admin_revoke_key(
         .keys
         .revoke_with_user_status(id)
         .map_err(|err| ApiError::internal(err.to_string()))?;
-    let Some((revoked_user_id, has_remaining_keys)) = revoked else {
+    let Some((revoked_user_id, _has_remaining_keys)) = revoked else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "not_found",
             "key id not found",
         ));
     };
-    // Revocation hard-purges speculation memory and parked engine sequences for
-    // the revoked user immediately, even if another key for that user remains.
-    // The worker ack can wait for one engine step, so keep it off the reactor.
+    // Revocation hard-purges every per-user cache, coalescer, divergence and
+    // speculation artifact immediately, even if another key for that user
+    // remains active. The worker ack can wait for one engine step, so keep it
+    // off the reactor.
     let scheduler = state.scheduler.clone();
     let _ = tokio::task::spawn_blocking(move || scheduler.purge_user(revoked_user_id)).await;
-    if !has_remaining_keys {
-        if let Ok(mut cache) = state.cache.lock() {
+    let purge_pending = match state.cache.lock() {
+        Ok(mut cache) => {
             let _ = cache.purge_user(revoked_user_id);
+            cache.is_purge_pending(revoked_user_id)
         }
-        state.coalescer.purge_user(revoked_user_id);
-    }
+        Err(_) => false,
+    };
+    state.coalescer.purge_user(revoked_user_id);
+    state
+        .coalescer
+        .set_pending_purge(revoked_user_id, purge_pending);
     Ok(Json(json!({"revoked": id})).into_response())
 }
 

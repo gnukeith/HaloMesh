@@ -70,12 +70,27 @@ inline bool attention_allows(LayerType type, size_t q, size_t kv, size_t state_l
     return true;
 }
 
+// Causal prefix cache for repeated trusted_user_request tokens. Only layers 0-1 and
+// the layer-2 pre-attention projections are causal, so later layers still recompute.
+struct RequestPrefixSlot {
+    std::vector<int> tokens;
+    std::vector<float> conv_tail[2], hidden, qkvg;
+    uint64_t last_use = 0;
+    bool valid = false;
+};
+
 // Only immutable template tokens. The first full attention reads the entire state,
 // so nothing downstream of its input projections can be reused across requests.
 struct GuardTemplate {
+    static constexpr int kRequestSlots = 16;
+    static constexpr int kRequestMaxTokens = 1024;
+    static constexpr size_t kRequestBudgetBytes = 64u * 1024u * 1024u;
     std::vector<int> prefix, suffix;
     std::vector<float> conv_history[2], hidden, qkvg;
     int cached_rows = 0;
+    RequestPrefixSlot request_slots[kRequestSlots];
+    uint64_t request_tick = 0;
+    uint64_t request_hits = 0;
 };
 
 class Model {
@@ -98,7 +113,8 @@ public:
                                      const std::vector<size_t> &answer_slots,
                                      const std::vector<int> &option_ids,
                                      std::chrono::steady_clock::time_point deadline,
-                                     std::vector<float> &out, std::string &err, GuardTemplate &cache);
+                                     std::vector<float> &out, std::string &err, GuardTemplate &cache,
+                                     int request_end = 0);
 
 private:
     struct Linear {

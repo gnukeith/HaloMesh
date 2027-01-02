@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 #include <omp.h>
@@ -11,6 +12,18 @@
 namespace hm::kernels {
 
 namespace {
+
+#if defined(__linux__)
+// Pin the OpenMP team to physical cores before libgomp creates its thread pool.
+// User-provided settings still win because setenv only fills missing variables.
+struct OpenMpAffinityDefaults {
+    OpenMpAffinityDefaults() {
+        if (!std::getenv("OMP_PLACES")) ::setenv("OMP_PLACES", "cores", 0);
+        if (!std::getenv("OMP_PROC_BIND")) ::setenv("OMP_PROC_BIND", "close", 0);
+    }
+};
+const OpenMpAffinityDefaults kOpenMpAffinityDefaults;
+#endif
 
 inline __m512bh load_bf16(const uint16_t *p) {
     return reinterpret_cast<__m512bh>(_mm512_loadu_si512(reinterpret_cast<const void *>(p)));

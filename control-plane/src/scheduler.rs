@@ -38,6 +38,10 @@ pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 1_048_576;
 pub const DEFAULT_MAX_SEQS: u32 = 256;
 pub const DEFAULT_SUFFIX_MAX_K: u32 = 128;
 pub const MAX_SUFFIX_K: u32 = 512;
+/// Bounded token lead across concurrent ready decoders. One K=128/512 suffix
+/// coder cannot run away and starve interactive peers.
+pub const DEFAULT_FAIRNESS_LEAD_CAP: u32 = 5;
+pub const MAX_FAIRNESS_LEAD_CAP: u32 = 512;
 
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerConfig {
@@ -47,6 +51,7 @@ pub struct SchedulerConfig {
     pub max_context_tokens: usize,
     pub tokenizer_fingerprint: [u8; 32],
     pub suffix_max_k: u32,
+    pub fairness_lead_cap: u32,
 }
 
 impl Default for SchedulerConfig {
@@ -58,6 +63,7 @@ impl Default for SchedulerConfig {
             max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
             tokenizer_fingerprint: [0; 32],
             suffix_max_k: DEFAULT_SUFFIX_MAX_K,
+            fairness_lead_cap: DEFAULT_FAIRNESS_LEAD_CAP,
         }
     }
 }
@@ -131,7 +137,10 @@ impl FabricGate {
     }
 
     pub fn try_enter_decode(&self) -> Option<DecodeGuard<'_>> {
-        let mut state = self.state.lock().ok()?;
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if state.burst_active || state.burst_waiting > 0 {
             return None;
         }
@@ -140,7 +149,10 @@ impl FabricGate {
     }
 
     pub fn try_acquire_burst(&self) -> Option<BurstGuard<'_>> {
-        let mut state = self.state.lock().ok()?;
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if state.burst_active || state.burst_waiting > 0 || state.decode_active > 0 {
             return None;
         }
@@ -181,50 +193,80 @@ impl FabricGate {
     /// Wait for a quiet GPU window within `timeout`, then take a burst lease.
     /// A waiting burst blocks new decodes so continuous load cannot starve Armor.
     pub fn acquire_burst_timeout(&self, timeout: Duration) -> Option<BurstGuard<'_>> {
-        let deadline = Instant::now() + timeout;
+        self.acquire_burst_until(Instant::now() + timeout, || false)
+    }
+
+    /// Wait for a quiet GPU window until `deadline`, aborting promptly when
+    /// `cancelled` becomes true so a cancelled Armor request cannot leak a
+    /// pending or active burst lease.
+    pub fn acquire_burst_until<F>(&self, deadline: Instant, cancelled: F) -> Option<BurstGuard<'_>>
+    where
+        F: Fn() -> bool,
+    {
         let mut state = match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         };
+        if cancelled() {
+            return None;
+        }
         state.burst_waiting = state.burst_waiting.saturating_add(1);
+        let mut acquired = false;
         loop {
+            if cancelled() {
+                break;
+            }
             if !state.burst_active && state.decode_active == 0 {
                 state.burst_active = true;
-                state.burst_waiting = state.burst_waiting.saturating_sub(1);
-                return Some(BurstGuard { gate: self });
+                acquired = true;
+                break;
             }
             let now = Instant::now();
             if now >= deadline {
-                state.burst_waiting = state.burst_waiting.saturating_sub(1);
-                self.cv.notify_all();
-                return None;
+                break;
             }
-            state = match self.cv.wait_timeout(state, deadline - now) {
+            let slice = (deadline - now).min(Duration::from_millis(5));
+            state = match self.cv.wait_timeout(state, slice) {
                 Ok((guard, _)) => guard,
                 Err(poisoned) => poisoned.into_inner().0,
             };
         }
+        state.burst_waiting = state.burst_waiting.saturating_sub(1);
+        if !acquired {
+            self.cv.notify_all();
+            return None;
+        }
+        Some(BurstGuard { gate: self })
+    }
+
+    /// Wake waiting bursts so deadline/cancellation checks run immediately.
+    pub fn notify_waiters(&self) {
+        let _state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        self.cv.notify_all();
     }
 
     pub fn decode_active(&self) -> u32 {
-        self.state
-            .lock()
-            .map(|state| state.decode_active)
-            .unwrap_or(0)
+        match self.state.lock() {
+            Ok(state) => state.decode_active,
+            Err(poisoned) => poisoned.into_inner().decode_active,
+        }
     }
 
     pub fn burst_active(&self) -> bool {
-        self.state
-            .lock()
-            .map(|state| state.burst_active)
-            .unwrap_or(false)
+        match self.state.lock() {
+            Ok(state) => state.burst_active,
+            Err(poisoned) => poisoned.into_inner().burst_active,
+        }
     }
 
     pub fn burst_waiting(&self) -> u32 {
-        self.state
-            .lock()
-            .map(|state| state.burst_waiting)
-            .unwrap_or(0)
+        match self.state.lock() {
+            Ok(state) => state.burst_waiting,
+            Err(poisoned) => poisoned.into_inner().burst_waiting,
+        }
     }
 }
 
@@ -256,10 +298,14 @@ impl Drop for StepGuard<'_> {
 
 impl Drop for BurstGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.gate.state.lock() {
-            state.burst_active = false;
-            self.gate.cv.notify_all();
-        }
+        // Recover a poisoned mutex so an unwinding Armor worker can never
+        // strand the fabric in `burst_active = true`.
+        let mut state = match self.gate.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.burst_active = false;
+        self.gate.cv.notify_all();
     }
 }
 
@@ -297,22 +343,35 @@ pub struct DrrPlanner {
     order: VecDeque<u32>,
     /// Cumulative DRR credit carried across calls (positive = owed service).
     credit: HashMap<u32, i64>,
+    /// Cumulative planned decode rows per user (service floor tracking).
+    service: HashMap<u32, u64>,
     quantum: u32,
+    lead_cap: u32,
     cursor: usize,
 }
 
 impl DrrPlanner {
     pub fn new(quantum: u32) -> Self {
+        Self::with_lead_cap(quantum, DEFAULT_FAIRNESS_LEAD_CAP)
+    }
+
+    pub fn with_lead_cap(quantum: u32, lead_cap: u32) -> Self {
         Self {
             order: VecDeque::new(),
             credit: HashMap::new(),
+            service: HashMap::new(),
             quantum: quantum.max(1),
+            lead_cap,
             cursor: 0,
         }
     }
 
     pub fn quantum(&self) -> u32 {
         self.quantum
+    }
+
+    pub fn lead_cap(&self) -> u32 {
+        self.lead_cap
     }
 
     fn rotated_order(&self, users: &[u32]) -> Vec<u32> {
@@ -361,6 +420,24 @@ impl DrrPlanner {
         let active: HashSet<u32> = aggregated.keys().copied().collect();
         self.order.retain(|user| active.contains(user));
         self.credit.retain(|user, _| active.contains(user));
+        self.service.retain(|user, _| active.contains(user));
+        let decode_active: HashSet<u32> = aggregated
+            .iter()
+            .filter(|(_, agg)| agg.decodes > 0)
+            .map(|(&user, _)| user)
+            .collect();
+        let floor_service = self
+            .service
+            .iter()
+            .filter(|(user, _)| decode_active.contains(user))
+            .map(|(_, service)| *service)
+            .min()
+            .unwrap_or(0);
+        for &user in self.order.iter() {
+            if decode_active.contains(&user) {
+                self.service.entry(user).or_insert(floor_service);
+            }
+        }
         let order: Vec<u32> = self.order.iter().copied().collect();
         let rotating = self.rotated_order(&order);
 
@@ -380,12 +457,23 @@ impl DrrPlanner {
             })
             .collect();
 
+        // Reserve a guaranteed prefill floor before decode/verify can consume
+        // the whole step. With max_batch_tokens >= 2 any pending prefill gets
+        // at least one row per step (rotating across pending users).
+        let pending_prefill_users =
+            aggregated.values().filter(|agg| agg.pending > 0).count() as u32;
+        let reserve_floor = halomesh_core::prefill_reserve_floor(
+            max_batch_tokens,
+            pending_prefill_users,
+            max_batch_tokens / 2,
+        );
+
         // 1. Reserve mandatory decode rows globally first, fairly if over cap.
         let mut decode_left: HashMap<u32, u32> = aggregated
             .iter()
             .map(|(&user, agg)| (user, agg.decodes))
             .collect();
-        let mut rows_left = max_batch_tokens;
+        let mut rows_left = max_batch_tokens.saturating_sub(reserve_floor);
         let mut mandatory_rounds = 0u32;
         while rows_left > 0 && mandatory_rounds <= max_batch_tokens {
             let mut progressed = false;
@@ -409,8 +497,22 @@ impl DrrPlanner {
         }
 
         // 2. Distribute remaining rows to speculative verify per sequence,
-        //    capped by ABI width (`<= 8` verify tokens per slot) and budget.
+        //    capped by ABI width (`<= 8` verify tokens per slot), budget, and
+        //    the bounded token-lead fairness cap across ready decoders.
         let verify_cap = spec_max_k.min(MAX_VERIFY_TOKENS_PER_SLOT);
+        let projected_after_mandatory: HashMap<u32, u64> = decode_active
+            .iter()
+            .map(|user| {
+                let base = self.service.get(user).copied().unwrap_or(0);
+                let mandatory = u64::from(entries[user].decode_rows);
+                (*user, base.saturating_add(mandatory))
+            })
+            .collect();
+        let floor_projected = projected_after_mandatory
+            .values()
+            .copied()
+            .min()
+            .unwrap_or(0);
         let mut verify_desired: HashMap<u32, u32> = HashMap::new();
         for &user in &order {
             let agg = &aggregated[&user];
@@ -421,7 +523,19 @@ impl DrrPlanner {
             };
             let k = adaptive_k_star(acceptance, verify_cap);
             let base = entries[&user].decode_rows;
-            verify_desired.insert(user, base.saturating_mul(k));
+            let desired = base.saturating_mul(k);
+            let capped = if decode_active.contains(&user) && self.lead_cap > 0 {
+                let projected = projected_after_mandatory.get(&user).copied().unwrap_or(0);
+                halomesh_core::fairness_lead_allow(
+                    projected,
+                    floor_projected,
+                    u64::from(self.lead_cap),
+                    desired,
+                )
+            } else {
+                desired
+            };
+            verify_desired.insert(user, capped);
             entries.get_mut(&user).expect("entry").k_star = k;
         }
         let mut verify_allocated: HashMap<u32, u32> = HashMap::new();
@@ -459,9 +573,20 @@ impl DrrPlanner {
                 entry.k_star.min(granted.div_ceil(base))
             };
         }
+        for &user in &order {
+            if decode_active.contains(&user) {
+                let granted = u64::from(entries[&user].decode_rows);
+                let slot = self.service.entry(user).or_insert(0);
+                *slot = slot.saturating_add(granted);
+            }
+        }
 
         // 3. DRR prefill distribution with true deficit carry and a rotating
         //    cursor. Each user gets at most `chunk_cap` tokens in one call.
+        //    Decode/verify rows only spent the non-reserved portion, so the
+        //    reserved prefill floor plus any unused room is available here.
+        let decode_rows_total: u32 = entries.values().map(|entry| entry.decode_rows).sum();
+        let mut rows_left = max_batch_tokens.saturating_sub(decode_rows_total);
         let mut pending: HashMap<u32, u32> = aggregated
             .iter()
             .map(|(&user, agg)| (user, agg.pending))
@@ -654,6 +779,7 @@ impl Scheduler {
             ..SpecConfig::default()
         })));
         backend.attach_speculator(speculator.clone());
+        let fairness_lead_cap = config.fairness_lead_cap.clamp(1, MAX_FAIRNESS_LEAD_CAP);
         Self {
             keys,
             budget,
@@ -662,7 +788,10 @@ impl Scheduler {
             running: Arc::new(Mutex::new(0)),
             dispatch_gate_lock: Mutex::new(()),
             fabric_gate,
-            planner: Mutex::new(DrrPlanner::new(DRR_QUANTUM_TOKENS)),
+            planner: Mutex::new(DrrPlanner::with_lead_cap(
+                DRR_QUANTUM_TOKENS,
+                fairness_lead_cap,
+            )),
             speculator,
         }
     }
@@ -890,6 +1019,50 @@ impl Scheduler {
         sink: Arc<dyn TokenSink>,
         on_complete: SchedulerCompletion,
     ) -> Result<(), SchedulerError> {
+        self.submit_async_with_prefix_hints(
+            auth,
+            seq_owner,
+            model,
+            input_tokens,
+            max_tokens,
+            sampling,
+            armor_enabled,
+            prefix,
+            seed,
+            cancel,
+            images,
+            session,
+            template,
+            Vec::new(),
+            None,
+            sink,
+            on_complete,
+        )
+    }
+
+    /// Same as [`Self::submit_async_with_images`] with verified prefix
+    /// boundaries and the static system+tools page for the extended ABI.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_async_with_prefix_hints(
+        &self,
+        auth: &AuthContext,
+        seq_owner: u32,
+        model: &str,
+        input_tokens: Vec<u32>,
+        max_tokens: u32,
+        sampling: SamplingParams,
+        armor_enabled: bool,
+        prefix: Option<PrefixAttach>,
+        seed: Option<u64>,
+        cancel: Arc<AtomicBool>,
+        images: Vec<ImageRecord>,
+        session: Option<SessionRequest>,
+        template: Option<Arc<DsmlTemplatePlan>>,
+        prefix_boundaries: Vec<u32>,
+        system_tools_page: Option<u32>,
+        sink: Arc<dyn TokenSink>,
+        on_complete: SchedulerCompletion,
+    ) -> Result<(), SchedulerError> {
         if input_tokens.is_empty() || max_tokens == 0 {
             return Err(SchedulerError::Invalid);
         }
@@ -961,6 +1134,8 @@ impl Scheduler {
             images,
             session,
             template,
+            prefix_boundaries,
+            system_tools_page,
         };
         let ticket = {
             let _gate = self
@@ -983,5 +1158,25 @@ impl Scheduler {
             .clone()
             .submit_async(ticket, Arc::new(request), sink, Some(lease), driver)
             .map_err(SchedulerError::Backend)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_guard_releases_even_when_fabric_state_was_poisoned() {
+        let gate = FabricGate::new();
+        let burst = gate.try_acquire_burst().expect("burst");
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = gate.state.lock().expect("fabric lock");
+            panic!("poison fabric state");
+        }));
+        assert!(poisoned.is_err());
+        assert!(gate.state.is_poisoned());
+        drop(burst);
+        let state = gate.state.lock().unwrap_or_else(|err| err.into_inner());
+        assert!(!state.burst_active);
     }
 }

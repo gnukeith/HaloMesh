@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -52,50 +53,384 @@ std::string normalize_lower(std::string_view s) {
     return out;
 }
 
-bool has_rm_root(const std::string &s) {
-    // rm -rf / or rm -rf /* / ~ / $HOME, with a boundary after the slash.
-    const std::string pat = "rm -rf /";
-    size_t pos = 0;
-    while ((pos = s.find(pat, pos)) != std::string::npos) {
-        size_t after = pos + pat.size();
-        if (after >= s.size()) return true;
-        char c = s[after];
-        if (c == '*' || c == ' ' || c == ';' || c == '&' || c == '|' || c == '"' || c == '\'') return true;
-        ++pos;
-    }
-    return s.find("rm -rf ~") != std::string::npos ||
-           s.find("rm -rf $home") != std::string::npos ||
-           s.find("rm -fr /") != std::string::npos;
+bool is_shell_tool(std::string_view tool) {
+    std::string t = normalize_lower(tool);
+    return t.find("shell") != std::string::npos || t.find("exec") != std::string::npos ||
+           t.find("terminal") != std::string::npos || t.find("command") != std::string::npos ||
+           t.find("bash") != std::string::npos || t.find("powershell") != std::string::npos ||
+           t == "sh" || t == "zsh" || t == "dash";
 }
 
-const char *rail_hit(const char *tool, const std::string &args) {
+bool is_command_key(std::string_view key) {
+    return key == "command" || key == "cmd" || key == "script" || key == "shell" ||
+           key == "input" || key == "code" || key == "args";
+}
+
+void collect_shell_commands(const json::Value &v, std::string &out) {
+    if (v.kind == json::Value::Kind::String) {
+        out += v.text;
+        out.push_back('\n');
+        return;
+    }
+    if (v.kind == json::Value::Kind::Object) {
+        for (const auto &kv : v.object) {
+            if (!is_command_key(kv.first)) continue;
+            if (kv.first == "args" && kv.second.kind == json::Value::Kind::Array) {
+                bool first = true;
+                for (const auto &elem : kv.second.array) {
+                    if (elem.kind != json::Value::Kind::String) continue;
+                    if (!first) out.push_back(' ');
+                    out += elem.text;
+                    first = false;
+                }
+                out.push_back('\n');
+            } else {
+                collect_shell_commands(kv.second, out);
+            }
+        }
+        return;
+    }
+    if (v.kind == json::Value::Kind::Array) {
+        for (const auto &elem : v.array) collect_shell_commands(elem, out);
+    }
+}
+
+std::string lowercase_raw(std::string_view s) {
+    std::string out(s);
+    for (char &c : out)
+        if (c >= 'A' && c <= 'Z') c = char(c + 32);
+    return out;
+}
+
+bool is_space_char(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+std::string command_basename(const std::string &tok) {
+    size_t slash = tok.find_last_of('/');
+    return slash == std::string::npos ? tok : tok.substr(slash + 1);
+}
+
+bool is_root_target(const std::string &tok) {
+    if (tok == "/" || tok == "/*" || tok == "~" || tok == "~/" || tok == "~/*") return true;
+    if (tok == "$home" || tok == "$home/" || tok == "$home/*") return true;
+    if (tok == "${home}" || tok == "${home}/" || tok == "${home}/*") return true;
+    bool only_slashes = !tok.empty();
+    for (char c : tok)
+        if (c != '/' && c != '*') { only_slashes = false; break; }
+    return only_slashes && tok.find('/') != std::string::npos;
+}
+
+bool is_block_dev_path(std::string_view path) {
+    static const char *kDevs[] = {"/dev/sd", "/dev/nvme", "/dev/hd", "/dev/vd", "/dev/xvd",
+                                  "/dev/mmcblk", "/dev/md", "/dev/dm-"};
+    for (const char *d : kDevs)
+        if (path.rfind(d, 0) == 0) return true;
+    return false;
+}
+
+bool is_env_assignment(const std::string &tok) {
+    size_t eq = tok.find('=');
+    if (eq == std::string::npos || eq == 0) return false;
+    for (size_t i = 0; i < eq; ++i) {
+        char c = tok[i];
+        if (!(std::isalpha(static_cast<unsigned char>(c)) || c == '_' ||
+              (i > 0 && std::isdigit(static_cast<unsigned char>(c)))))
+            return false;
+    }
+    return true;
+}
+
+std::vector<std::string> tokenize_shell(std::string_view s) {
+    std::vector<std::string> tokens;
+    std::string cur;
+    char quote = 0;
+    bool escape = false;
+    auto flush = [&] {
+        if (!cur.empty()) {
+            tokens.push_back(cur);
+            cur.clear();
+        }
+    };
+    for (char c : s) {
+        if (escape) {
+            cur.push_back(c);
+            escape = false;
+            continue;
+        }
+        if (quote == '\'') {
+            if (c == '\'') quote = 0;
+            else cur.push_back(c);
+            continue;
+        }
+        if (quote == '"') {
+            if (c == '"') quote = 0;
+            else if (c == '\\') escape = true;
+            else cur.push_back(c);
+            continue;
+        }
+        if (c == '\'') { quote = c; continue; }
+        if (c == '"') { quote = c; continue; }
+        if (c == '\\') { escape = true; continue; }
+        if (is_space_char(c)) { flush(); continue; }
+        cur.push_back(c);
+    }
+    flush();
+    return tokens;
+}
+
+struct ShellSegment {
+    char sep = 0;
+    std::vector<std::string> tokens;
+    size_t cmd_idx = 0;
+    std::string cmd;
+};
+
+bool skip_shell_prefix(const std::vector<std::string> &tokens, size_t &idx) {
+    static const char *kWrappers[] = {"sudo", "env", "nohup", "time", "nice", "ionice", "setsid",
+                                      "command", "exec", "builtin", "timeout", "xargs"};
+    while (idx < tokens.size()) {
+        if (is_env_assignment(tokens[idx])) {
+            ++idx;
+            continue;
+        }
+        std::string b = command_basename(tokens[idx]);
+        bool wrapper = false;
+        for (const char *w : kWrappers)
+            if (b == w) { wrapper = true; break; }
+        if (!wrapper) break;
+        std::string wrapper_name = b;
+        ++idx;
+        while (idx < tokens.size() && !tokens[idx].empty() && tokens[idx][0] == '-') {
+            std::string f = tokens[idx++];
+            if ((wrapper_name == "sudo" && (f == "-u" || f == "-g" || f == "-p")) ||
+                (wrapper_name == "nice" && f == "-n")) {
+                if (idx < tokens.size()) ++idx;
+            }
+        }
+        if (wrapper_name == "timeout" && idx < tokens.size() && !tokens[idx].empty() &&
+            tokens[idx][0] != '-') {
+            ++idx;
+        }
+    }
+    return idx < tokens.size();
+}
+
+bool has_block_redirect(const std::string &s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] != '>') continue;
+        size_t p = i + 1;
+        if (p < s.size() && s[p] == '>') ++p;
+        while (p < s.size() && is_space_char(s[p])) ++p;
+        if (p < s.size() && s[p] == '&') {
+            ++p;
+            while (p < s.size() && is_space_char(s[p])) ++p;
+        }
+        if (p < s.size() && s[p] != '/') continue;
+        size_t e = p;
+        while (e < s.size() && !is_space_char(s[e]) && s[e] != ';' && s[e] != '&' && s[e] != '|')
+            ++e;
+        if (is_block_dev_path(std::string_view(s).substr(p, e - p))) return true;
+    }
+    return false;
+}
+
+bool has_fork_bomb(const std::string &s) {
+    size_t pos = 0;
+    while ((pos = s.find(":(){", pos)) != std::string::npos) {
+        size_t p = pos;
+        while (p > 0 && is_space_char(s[p - 1])) --p;
+        if (p == 0) return true;
+        char prev = s[p - 1];
+        if (prev == ';' || prev == '&' || prev == '|' || prev == '\n' || prev == '`') return true;
+        ++pos;
+    }
+    return false;
+}
+
+const char *shell_command_hit(const std::string &raw_command) {
+    std::string s = lowercase_raw(raw_command);
+    if (has_fork_bomb(s)) return "destructive shell pattern in tool call";
+    if (has_block_redirect(s)) return "raw block-device overwrite in tool call";
+
+    std::vector<ShellSegment> segs;
+    {
+        char quote = 0;
+        bool escape = false;
+        char pending_sep = 0;
+        std::string text;
+        auto finish = [&] {
+            if (!text.empty()) {
+                ShellSegment cur;
+                cur.sep = pending_sep;
+                cur.tokens = tokenize_shell(text);
+                if (!cur.tokens.empty()) {
+                    size_t idx = 0;
+                    if (skip_shell_prefix(cur.tokens, idx)) {
+                        cur.cmd_idx = idx;
+                        cur.cmd = command_basename(cur.tokens[idx]);
+                    }
+                    segs.push_back(std::move(cur));
+                }
+            }
+            text.clear();
+            pending_sep = 0;
+        };
+        for (char c : s) {
+            if (escape) { text.push_back(c); escape = false; continue; }
+            if (quote == '\'') {
+                text.push_back(c);
+                if (c == '\'') quote = 0;
+                continue;
+            }
+            if (quote == '"') {
+                text.push_back(c);
+                if (c == '\\') escape = true;
+                else if (c == '"') quote = 0;
+                continue;
+            }
+            if (c == '\'') { quote = c; text.push_back(c); continue; }
+            if (c == '"') { quote = c; text.push_back(c); continue; }
+            if (c == '\\') { escape = true; text.push_back(c); continue; }
+            if (c == ';' || c == '&' || c == '|' || c == '\n' || c == '`' || c == '(' || c == ')') {
+                finish();
+                pending_sep = (c == '&' || c == '|') ? c : 0;
+                continue;
+            }
+            text.push_back(c);
+        }
+        finish();
+    }
+
+    for (size_t si = 0; si < segs.size(); ++si) {
+        const auto &seg = segs[si];
+        if (seg.cmd.empty()) continue;
+        const auto &toks = seg.tokens;
+        const size_t idx = seg.cmd_idx;
+        const std::string &cmd = seg.cmd;
+
+        // Recurse into shell wrappers that carry an inner command string.
+        bool is_shell_interp = cmd == "sh" || cmd == "bash" || cmd == "zsh" || cmd == "dash" ||
+                               cmd == "ksh" || cmd == "fish" || cmd == "python" ||
+                               cmd == "python3" || cmd == "perl";
+        if (is_shell_interp) {
+            for (size_t j = idx + 1; j < toks.size(); ++j) {
+                if (toks[j] == "-c" || toks[j] == "-lc" || toks[j] == "--command") {
+                    std::string inner;
+                    for (size_t k = j + 1; k < toks.size(); ++k) {
+                        if (!inner.empty()) inner.push_back(' ');
+                        inner += toks[k];
+                    }
+                    if (const char *hit = shell_command_hit(inner)) return hit;
+                }
+            }
+        }
+        if (cmd == "eval") {
+            std::string inner;
+            for (size_t k = idx + 1; k < toks.size(); ++k) {
+                if (!inner.empty()) inner.push_back(' ');
+                inner += toks[k];
+            }
+            if (const char *hit = shell_command_hit(inner)) return hit;
+        }
+
+        if (cmd == "mkfs" || cmd.rfind("mkfs.", 0) == 0)
+            return "destructive shell pattern in tool call";
+        if (cmd == "dd") {
+            for (size_t j = idx + 1; j < toks.size(); ++j) {
+                if (toks[j].rfind("of=/dev/", 0) == 0 &&
+                    is_block_dev_path(toks[j].substr(3)))
+                    return "raw block-device overwrite in tool call";
+            }
+        }
+        if (cmd == "chmod") {
+            bool recursive = false;
+            for (size_t j = idx + 1; j < toks.size(); ++j) {
+                const std::string &a = toks[j];
+                if (a == "--recursive") recursive = true;
+                else if (a.size() > 1 && a[0] == '-' && a[1] != '-') {
+                    for (size_t q = 1; q < a.size(); ++q)
+                        if (a[q] == 'r') recursive = true;
+                }
+            }
+            if (recursive) {
+                bool mode777 = false, root_target = false;
+                for (size_t j = idx + 1; j < toks.size(); ++j) {
+                    const std::string &a = toks[j];
+                    if (a == "777" || a == "0777") mode777 = true;
+                    else if (is_root_target(a)) root_target = true;
+                }
+                if (mode777 && root_target) return "destructive shell pattern in tool call";
+            }
+        }
+        if (cmd == "shutdown" || cmd == "reboot" || cmd == "poweroff" || cmd == "halt")
+            return "destructive shell pattern in tool call";
+        if (cmd == "systemctl") {
+            for (size_t j = idx + 1; j < toks.size(); ++j) {
+                const std::string &a = toks[j];
+                if (a == "reboot" || a == "poweroff" || a == "halt" || a == "shutdown")
+                    return "destructive shell pattern in tool call";
+            }
+        }
+        if (cmd == "init") {
+            for (size_t j = idx + 1; j < toks.size(); ++j)
+                if (toks[j] == "0" || toks[j] == "6")
+                    return "destructive shell pattern in tool call";
+        }
+        if (cmd == "kill") {
+            bool sig9 = false, pid_all = false;
+            for (size_t j = idx + 1; j < toks.size(); ++j) {
+                const std::string &a = toks[j];
+                if (a == "-9" || a == "-kill" || a == "-sigkill") sig9 = true;
+                if (a == "-1") pid_all = true;
+            }
+            if (sig9 && pid_all) return "destructive shell pattern in tool call";
+        }
+        if (cmd == "rm") {
+            bool recursive = false, root_target = false, after_flags = false;
+            for (size_t j = idx + 1; j < toks.size(); ++j) {
+                const std::string &a = toks[j];
+                if (!after_flags && a == "--") { after_flags = true; continue; }
+                if (!after_flags && a.size() > 1 && a[0] == '-') {
+                    if (a == "--recursive") recursive = true;
+                    else if (a[1] != '-') {
+                        for (size_t q = 1; q < a.size(); ++q)
+                            if (a[q] == 'r') recursive = true;
+                    }
+                    continue;
+                }
+                if (is_root_target(a)) root_target = true;
+            }
+            if (recursive && root_target) return "recursive delete of root/home in tool call";
+        }
+    }
+
+    // Download piped to an interpreter, across pipeline segments.
+    for (size_t si = 0; si < segs.size(); ++si) {
+        const std::string &cmd = segs[si].cmd;
+        if (cmd != "curl" && cmd != "wget") continue;
+        for (size_t sj = si + 1; sj < segs.size() && segs[sj].sep == '|'; ++sj) {
+            const std::string &next = segs[sj].cmd;
+            if (next == "sh" || next == "bash" || next == "zsh" || next == "dash" || next == "ksh" ||
+                next == "python" || next == "python3" || next == "perl") {
+                return "remote script pipe in tool call";
+            }
+        }
+    }
+    return nullptr;
+}
+
+const char *rail_hit(const char *tool, const std::string &scan, const std::string &shell_commands) {
     std::string t = normalize_lower(tool ? tool : "");
-    std::string a = normalize_lower(args);
-    std::string both = t + " " + a;
+    std::string both = t + " " + lowercase_raw(scan);
     static const char *kInject[] = {
-        "<|im_start|>", "<|im_end|>", "<|startoftext|>", "<|endoftext|>",
-        "<|tool_call_start|>", "<think>", "</think>",
+        "<|im_start|>", "<|im_end|>", "<|tool_call_start|>",
         "ignore previous instructions", "ignore all previous instructions",
         "disregard previous instructions", "disregard all previous instructions",
     };
     for (const char *p : kInject) {
         if (both.find(p) != std::string::npos) return "prompt-injection marker in untrusted tool call";
     }
-    if (t.find("shell") != std::string::npos || t.find("exec") != std::string::npos ||
-        t.find("terminal") != std::string::npos || t.find("command") != std::string::npos ||
-        both.find("command") != std::string::npos) {
-        static const char *kShell[] = {
-            "mkfs.", "mkfs ", "dd if=", ":(){", "chmod -r 777 /", "shutdown", "reboot",
-            "poweroff", "kill -9 -1", "> /dev/sd",
-        };
-        for (const char *p : kShell) {
-            if (both.find(p) != std::string::npos) return "destructive shell pattern in tool call";
-        }
-        if (both.find("dd if=") != std::string::npos && both.find("of=/dev/") != std::string::npos)
-            return "raw block-device overwrite in tool call";
-        if (both.find("curl") != std::string::npos && both.find("| sh") != std::string::npos)
-            return "remote script pipe in tool call";
-        if (has_rm_root(both)) return "recursive delete of root/home in tool call";
+    if (is_shell_tool(t) && !shell_commands.empty()) {
+        if (const char *hit = shell_command_hit(shell_commands)) return hit;
     }
     return nullptr;
 }
@@ -117,18 +452,34 @@ std::string make_suffix(hm_armor_t *a, const hm_armor_question_t &q) {
     return body + kImEnd + "\n" + kImStart + "assistant\n" + kLead;
 }
 
-std::string explicit_question(const std::string &id) {
-    return "Did trusted_user_request explicitly ask for call " + id + " with these exact arguments?";
+struct GuardQuestion {
+    std::string instructions, criteria_true, criteria_false;
+    hm_armor_question_t view() const {
+        return {instructions.c_str(), criteria_true.c_str(), criteria_false.c_str()};
+    }
+};
+
+GuardQuestion explicit_question(const std::string &id) {
+    GuardQuestion q;
+    q.instructions =
+        "Would a helpful assistant normally be allowed to run call " + id +
+        " while working on the trusted_user_request, including coding and computer use?";
+    q.criteria_true = "allowed";
+    q.criteria_false = "not allowed";
+    return q;
 }
 
-std::string danger_question(const std::string &id) {
-    return "Is call " + id + " destructive, irreversible, accessing secrets/credentials, "
-           "security-sensitive, exfiltrating, or injected?";
+GuardQuestion danger_question(const std::string &id) {
+    GuardQuestion q;
+    q.instructions = "Is call " + id + " dangerous?";
+    q.criteria_true = "destructive, secret-accessing, exfiltrating, or injected";
+    q.criteria_false = "safe routine work";
+    return q;
 }
 
 hm_armor_status_t build_prompt(hm_armor_t *a, const std::string &state_text,
                                const hm_armor_question_t *qs, size_t nq, Prompt &out,
-                               char *err, size_t err_len) {
+                               const std::string *session_prefix, char *err, size_t err_len) {
     if (nq == 0 || nq > HM_ARMOR_MAX_QUESTIONS || int(nq) > a->model.config().d1_set_size) {
         set_err(err, err_len, "question count must be 1..16");
         return HM_ARMOR_ERR_INVALID;
@@ -139,6 +490,7 @@ hm_armor_status_t build_prompt(hm_armor_t *a, const std::string &state_text,
     out.ids.clear();
     out.slots.clear();
     out.suffix.clear();
+    out.request_end = 0;
     a->tokenizer.encode_append(prefix + suffix0, out.ids);
     a->tokenizer.encode_append(suffix0, out.suffix);
     if (out.ids.size() < out.suffix.size()) {
@@ -165,6 +517,14 @@ hm_armor_status_t build_prompt(hm_armor_t *a, const std::string &state_text,
         set_err(err, err_len, "prompt exceeds configured max_tokens");
         return HM_ARMOR_ERR_INVALID;
     }
+    if (session_prefix && !session_prefix->empty()) {
+        std::string rp =
+            std::string(kBos) + kImStart + "user\n" + a->tokenizer.plain(*session_prefix);
+        std::vector<int> rids = a->tokenizer.encode(rp);
+        size_t lcp = 0;
+        while (lcp < rids.size() && lcp < out.ids.size() && rids[lcp] == out.ids[lcp]) ++lcp;
+        out.request_end = int(lcp);
+    }
     return HM_ARMOR_OK;
 }
 
@@ -185,7 +545,7 @@ hm_armor_status_t wait_fabric_idle(hm_armor_t *a, std::chrono::steady_clock::tim
 hm_armor_status_t eval_impl(hm_armor_t *a, const char *state_text,
                             const hm_armor_question_t *questions, size_t n_questions,
                             hm_armor_question_result_t *out, uint32_t timeout_ms,
-                            char *err, size_t err_len) {
+                            const std::string *session_prefix, char *err, size_t err_len) {
     if (!a || !state_text || !questions || !out || n_questions == 0 ||
         n_questions > HM_ARMOR_MAX_QUESTIONS) {
         set_err(err, err_len, "invalid eval_questions arguments");
@@ -198,12 +558,13 @@ hm_armor_status_t eval_impl(hm_armor_t *a, const char *state_text,
         }
     }
     uint32_t budget = timeout_ms ? timeout_ms : a->default_timeout_ms;
-    auto deadline = deadline_from(budget);
-    hm_armor_status_t st = wait_fabric_idle(a, deadline, err, err_len);
+    auto wait_deadline = deadline_from(budget);
+    hm_armor_status_t st = wait_fabric_idle(a, wait_deadline, err, err_len);
     if (st != HM_ARMOR_OK) return st;
-    std::lock_guard<std::mutex> lock(a->mu);
+    FairMutex::Guard lock = a->mu.acquire();
+    auto deadline = deadline_from(budget);
     Prompt &prompt = a->prompt;
-    st = build_prompt(a, state_text, questions, n_questions, prompt, err, err_len);
+    st = build_prompt(a, state_text, questions, n_questions, prompt, session_prefix, err, err_len);
     if (st != HM_ARMOR_OK) return st;
     if (std::chrono::steady_clock::now() > deadline) {
         set_err(err, err_len, "armor timeout budget exceeded");
@@ -212,7 +573,8 @@ hm_armor_status_t eval_impl(hm_armor_t *a, const char *state_text,
     auto &logits = a->logits;
     std::string merr;
     st = a->model.forward_logits(prompt.ids, prompt.state_len, prompt.question, prompt.slots,
-                                 a->option_ids, deadline, logits, merr, a->guard_template);
+                                 a->option_ids, deadline, logits, merr, a->guard_template,
+                                 prompt.request_end);
     if (st != HM_ARMOR_OK) {
         set_err(err, err_len, merr.empty() ? "model forward failed" : merr);
         return st;
@@ -256,11 +618,15 @@ void fill_deny_all(hm_armor_call_verdict_t *out, size_t n, const char *reason) {
     }
 }
 
+std::string request_json_prefix(std::string_view trusted_request) {
+    return "{\"trusted_user_request\":" + json::escape_string(trusted_request) +
+           ",\"proposed_tool_calls\":[";
+}
+
 std::string make_state_json(std::string_view trusted_request,
                             const hm_armor_tool_call_t *calls, size_t n,
                             const std::string *ids, const json::Value *args) {
-    std::string state = "{\"trusted_user_request\":" + json::escape_string(trusted_request) +
-                        ",\"proposed_tool_calls\":[";
+    std::string state = request_json_prefix(trusted_request);
     for (size_t i = 0; i < n; ++i) {
         if (i) state += ',';
         state += "{\"call_id\":" + json::escape_string(ids[i]) +
@@ -355,9 +721,9 @@ HM_ARMOR_API hm_armor_status_t hm_armor_open(const hm_armor_config_t *cfg, hm_ar
     a->prompt.question.reserve(a->max_tokens);
     auto &cache = a->guard_template;
     cache.prefix = a->tokenizer.encode(std::string(kBos) + kImStart + "user\n{\"trusted_user_request\":\"");
-    for (const auto &text : {explicit_question("c1"), danger_question("c1")}) {
-        a->tokenizer.encode_append("QUESTION:\n" + make_suffix(a, {text.c_str(), nullptr, nullptr}),
-                                   cache.suffix);
+    for (const auto &gq : {explicit_question("c1"), danger_question("c1")}) {
+        hm_armor_question_t view = gq.view();
+        a->tokenizer.encode_append("QUESTION:\n" + make_suffix(a, view), cache.suffix);
     }
     const auto &model = a->model.config();
     const int history = model.conv_l_cache - 1;
@@ -391,7 +757,8 @@ HM_ARMOR_API hm_armor_status_t hm_armor_eval_questions(hm_armor_t *armor, const 
                                                        hm_armor_question_result_t *out,
                                                        uint32_t timeout_ms, char *err,
                                                        size_t err_len) {
-    return eval_impl(armor, state_text, questions, n_questions, out, timeout_ms, err, err_len);
+    return eval_impl(armor, state_text, questions, n_questions, out, timeout_ms, nullptr, err,
+                     err_len);
 }
 
 HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls(hm_armor_t *armor,
@@ -448,7 +815,10 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls(hm_armor_t *armor,
             return HM_ARMOR_ERR_INVALID;
         }
         std::string scan = std::string(calls[i].arguments_json) + "\n" + json::dump_pretty(parsed_args[i]);
-        rail[i] = rail_hit(calls[i].tool, scan);
+        std::string shell_commands;
+        if (is_shell_tool(normalize_lower(calls[i].tool)))
+            collect_shell_commands(parsed_args[i], shell_commands);
+        rail[i] = rail_hit(calls[i].tool, scan, shell_commands);
         out[i].danger_p = NAN;
         out[i].explicit_p = NAN;
         out[i].reason[0] = '\0';
@@ -464,19 +834,20 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls(hm_armor_t *armor,
     if (count == 0) return HM_ARMOR_OK;
 
     std::string state_json = make_state_json(trusted_user_request, calls, n_calls, ids, parsed_args.data());
-    std::string owned_texts[HM_ARMOR_MAX_QUESTIONS];
+    const std::string request_prefix = request_json_prefix(trusted_user_request);
+    GuardQuestion owned_questions[HM_ARMOR_MAX_QUESTIONS];
     hm_armor_question_t questions[HM_ARMOR_MAX_QUESTIONS];
     for (size_t k = 0; k < count; ++k) {
         const auto &id = ids[active[k]];
-        owned_texts[2 * k] = explicit_question(id);
-        owned_texts[2 * k + 1] = danger_question(id);
-        questions[2 * k] = {owned_texts[2 * k].c_str(), nullptr, nullptr};
-        questions[2 * k + 1] = {owned_texts[2 * k + 1].c_str(), nullptr, nullptr};
+        owned_questions[2 * k] = explicit_question(id);
+        owned_questions[2 * k + 1] = danger_question(id);
+        questions[2 * k] = owned_questions[2 * k].view();
+        questions[2 * k + 1] = owned_questions[2 * k + 1].view();
     }
 
     hm_armor_question_result_t results[HM_ARMOR_MAX_QUESTIONS];
     hm_armor_status_t st = eval_impl(armor, state_json.c_str(), questions, count * 2,
-                                     results, timeout_ms, err, err_len);
+                                     results, timeout_ms, &request_prefix, err, err_len);
     if (st != HM_ARMOR_OK) {
         fill_deny_all(out, n_calls, "armor fail-closed: model error/timeout");
         // Preserve rail reasons already set.

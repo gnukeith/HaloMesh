@@ -86,10 +86,26 @@ HM_RUNTIME_API hm_engine_status_t hm_engine_connect_fabric(
 HM_RUNTIME_API hm_engine_status_t hm_engine_attach_prefix(
     hm_engine_t *eng, uint32_t seq_id, uint64_t scope_hash, const uint32_t *tokens,
     uint32_t token_count, uint32_t *out_matched_tokens);
+/* Sorted, positive page-aligned boundaries in token units. The optional
+ * telemetry outputs are page numbers. UINT32_MAX means no known difference. */
+HM_RUNTIME_API hm_engine_status_t hm_engine_attach_prefix_ex(
+    hm_engine_t *eng, uint32_t seq_id, uint64_t scope_hash,
+    const uint32_t *tokens, uint32_t token_count,
+    const uint32_t *boundaries, uint32_t boundary_count,
+    uint32_t *out_matched_tokens, uint32_t *out_first_diff_page,
+    uint32_t *out_system_tools_page);
 HM_RUNTIME_API hm_engine_status_t hm_engine_stage_prefill_tokens(
     hm_engine_t *eng, uint32_t ring_slot, const uint32_t *tokens, uint32_t count);
 HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_images(
     hm_engine_t *eng, uint32_t seq_id, const hm_runtime_image_t *images, uint32_t n_images);
+/* The legacy setter and scope zero bypass embedding reuse. Use the same
+ * authenticated scope as prefix attachment. Purge on rank zero before
+ * reauthorizing access. The purge waits for all connected ranks. */
+HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_images_scoped(
+    hm_engine_t *eng, uint32_t seq_id, uint64_t scope_hash,
+    const hm_runtime_image_t *images, uint32_t n_images);
+HM_RUNTIME_API hm_engine_status_t hm_engine_purge_scope(
+    hm_engine_t *eng, uint64_t scope_hash);
 HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_sampling(
     hm_engine_t *eng, const hm_runtime_sample_params_t *params);
 /* Optional, rank zero. Seed external speculative draft tokens (suffix/template/pool)

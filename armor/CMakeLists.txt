@@ -51,7 +51,14 @@ target_compile_options(test_guard_cache PRIVATE ${ARMOR_CXX_FLAGS})
 target_link_libraries(test_guard_cache PRIVATE halomesh_armor_static OpenMP::OpenMP_CXX)
 add_test(NAME guard_cache COMMAND test_guard_cache)
 set_tests_properties(guard_cache PROPERTIES SKIP_RETURN_CODE 77)
+
+add_executable(test_armor_accuracy tests/test_armor_accuracy.cpp)
+target_include_directories(test_armor_accuracy PRIVATE include src)
+target_compile_options(test_armor_accuracy PRIVATE ${ARMOR_CXX_FLAGS})
+target_link_libraries(test_armor_accuracy PRIVATE halomesh_armor_static OpenMP::OpenMP_CXX)
+add_test(NAME armor_accuracy COMMAND test_armor_accuracy)
+set_tests_properties(armor_accuracy PROPERTIES SKIP_RETURN_CODE 77)
 if(DEFINED ENV{HALOMESH_D1_MODEL} AND NOT "$ENV{HALOMESH_D1_MODEL}" STREQUAL "")
-    set_tests_properties(armor_real_model guard_cache PROPERTIES
+    set_tests_properties(armor_real_model guard_cache armor_accuracy PROPERTIES
         ENVIRONMENT "HALOMESH_D1_MODEL=$ENV{HALOMESH_D1_MODEL}")
 endif()

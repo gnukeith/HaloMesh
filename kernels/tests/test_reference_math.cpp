@@ -58,9 +58,14 @@ static void formats() {
         CHECK(hm::encode4((mag[i] + mag[i + 1]) * .5f) == i + (i & 1));
     for (unsigned i = 0; i < 65536; i++) {
         auto four = hm::fp4_bf16(i);
+        unsigned packed = (i << 16) | (i ^ 65535);
+        auto first = hm::fp4_bf16(packed), second = hm::fp4_bf16<true>(packed);
+        CHECK(second.lo == four.lo && second.hi == four.hi);
         for (int j = 0; j < 4; j++) {
             unsigned pair = j < 2 ? four.lo : four.hi;
             CHECK(uint16_t(pair >> (16 * (j % 2))) == ref::bf(ref::e2(i >> (4 * j))));
+            unsigned low = j < 2 ? first.lo : first.hi;
+            CHECK(uint16_t(low >> (16 * (j % 2))) == ref::bf(ref::e2(packed >> (4 * j))));
         }
         unsigned bf = hm::fp8_bf16_pair(i);
         unsigned halves = hm::fp8_pair(i);

@@ -1,5 +1,6 @@
 #include "bench_check.hpp"
 #include "oracle.hpp"
+#include "index_slots.hpp"
 #include "../hip/selection.hpp"
 #include <random>
 
@@ -7,18 +8,20 @@
 // uses stable sorting and does not share the float transform or cutoff logic.
 static vector<int> select_keys(const vector<unsigned> &keys, unsigned limit) {
     unsigned prefix = 0, rank = limit;
-    for (int shift = 24; shift >= 0; shift -= 8) {
+    for (int shift = 24; shift >= 0 && rank; shift -= 8) {
         unsigned bins[256]{};
         for (unsigned key : keys)
             if (hm::matches(key, prefix, shift)) ++bins[(key >> shift) & 255];
         unsigned above = 0;
         for (int b = 255; b >= 0; --b) {
             if (above + bins[b] >= rank) {
-                prefix |= unsigned(b) << shift;
-                rank -= above;
+                auto next = hm::select_bin(prefix | (unsigned(b) << shift), rank - above, bins[b]);
+                prefix = next.key;
+                rank = next.rank;
                 break;
             }
             above += bins[b];
+            if (!b) prefix = rank = 0;
         }
         if (above >= limit) fail("invalid rank");
     }
@@ -74,7 +77,82 @@ static void rescore() {
     if (picked != ref::best(dense, 512)) fail("candidate rescore mismatch");
 }
 
+static void whole_bins() {
+    std::mt19937 rng(1151);
+    unsigned cases = 0;
+    for (unsigned n : {0, 1, 7, 8, 9, 31, 32, 33, 511, 512, 513, 1023, 1024, 2047, 2048,
+                       2049, 4096, 4097, 16383, 16384, 16385, 65539, 131072, 131073})
+        for (unsigned limit : {HM_TOP_TOKENS, HM_TOP_BLOCKS})
+            for (unsigned mode = 0; mode < 12; ++mode) {
+                vector<unsigned> keys(n);
+                for (unsigned i = 0; i < n; ++i) {
+                    unsigned x = rng();
+                    switch (mode) {
+                    case 0: break;
+                    case 1: keys[i] = hm::score_key(i % 2 ? -0.f : 0.f); break;
+                    case 2: keys[i] = x % 7; break;
+                    case 3: keys[i] = i < limit ? 0xff000000 | (x & 255) : 0xfeffffff; break;
+                    case 4: keys[i] = i < limit + 1 ? 0x88000001 : 0x88000000; break;
+                    case 5: keys[i] = 0x7fff0000 | (x & 65535); break;
+                    case 6: keys[i] = i < limit ? (x & 65535) + 1 : 0; break;
+                    case 7: keys[i] = i + 1 == n ? UINT32_MAX : (x & 255); break;
+                    case 8: keys[i] = x; break;
+                    case 9: keys[i] = i % 5 ? hm::score_key(-INFINITY) : x; break;
+                    case 10: keys[i] = i < limit ? 1 : 0; break;
+                    case 11: keys[i] = 0x80000000u + (i % 2); break;
+                    }
+                }
+                vector<int> want;
+                for (unsigned i = 0; i < n; ++i)
+                    if (keys[i]) want.push_back(i);
+                std::stable_sort(want.begin(), want.end(), [&](int i, int j) { return keys[i] > keys[j]; });
+                if (want.size() > limit) want.resize(limit);
+                std::sort(want.begin(), want.end());
+                if (select_keys(keys, limit) != want) fail("whole-bin cutoff or tie rank");
+                ++cases;
+            }
+    if (cases != 576) fail("incomplete cutoff coverage");
+    auto all = hm::select_bin(0, 7, 7), full = hm::select_bin(0x81000000, 7, 7);
+    if (all.key || all.rank || full.key != 0x80ffffff || full.rank)
+        fail("whole bin did not end refinement");
+    std::printf("%u stable whole-bin cases passed\n", cases);
+}
+
+static void independent_slots(unsigned m, unsigned source) {
+    IndexSlots f(m, source);
+    hm_kv_pages p{f.pool.data(), f.table.data(), f.stride, f.pages, source};
+    for (unsigned r = 0; r < m; ++r) {
+        const float *row = f.scores.data() + r * f.n;
+        for (unsigned i = 0; i < f.n; ++i) {
+            hm::PageRow addr;
+            if (!hm::locate(p, r, i, addr)) fail("missing slot page");
+            if (i >= f.lengths[r]) {
+                if (row[i] != -INFINITY) fail("unreachable slot score");
+            } else if (!(i % 61) || i + 1 == f.lengths[r]) {
+                float score = ref::index(f.q.data() + r * 32 * HM_KEY_BYTES,
+                                         f.pool.data() + addr.key, f.weights.data() + r * 32);
+                Errors{}.compare(score, row[i]);
+            }
+        }
+        vector<unsigned> keys;
+        for (unsigned i = 0; i < f.width; ++i) {
+            keys.push_back(hm::block_key(row, i, f.lengths[r]));
+            if (keys.back() != f.peaks[r * f.width + i]) fail("cross-slot maximum");
+        }
+        auto selected = select_keys(keys, HM_TOP_BLOCKS);
+        if (!std::equal(selected.begin(), selected.end(), f.blocks.begin() + r * HM_TOP_BLOCKS))
+            fail("cross-slot block selection");
+        auto best = tokens(vector<float>(row, row + f.n));
+        if (!std::equal(best.begin(), best.end(), f.tokens.begin() + r * HM_TOP_TOKENS))
+            fail("cross-slot token selection");
+    }
+}
+
 int main() {
+    for (unsigned m : {1, 32, 64, 256})
+        for (unsigned src : {HM_SOURCE_2, HM_SOURCE_8, HM_SOURCE_14, HM_SOURCE_20})
+            independent_slots(m, src);
+    whole_bins();
     rescore();
     if (hm::score_key(-0.f) != hm::score_key(0.f) || hm::score_key(-INFINITY) ||
         hm::score_key(NAN) != UINT32_MAX || hm::score_key(INFINITY) != UINT32_MAX)

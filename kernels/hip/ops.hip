@@ -1,22 +1,70 @@
 #include "common.hpp"
+#include "router.hpp"
+#include "hc.hpp"
 
 namespace {
 using namespace hm;
 
 constexpr unsigned rms_chunk = 256 * 8;
 constexpr unsigned rms_cache = 3;
+using Eight = unsigned short __attribute__((ext_vector_type(8)));
 
-template <bool Cache>
-__global__ void rms(const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y, unsigned width, float eps,
-                    uint32_t *err) {
+__device__ __forceinline__ Eight hc_strip(Eight input, const hm_bf16 *resid, const float *mix,
+                                         hm_bf16 *next, unsigned width, unsigned *err) {
+    Eight a = load<Eight>(resid), b = load<Eight>(resid + width);
+    Eight c = load<Eight>(resid + 2 * width), d = load<Eight>(resid + 3 * width);
+    Eight updated[4], mixed;
+    bool invalid = false;
+#pragma unroll
+    for (unsigned h = 0; h < 4; ++h) {
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            auto v = hc_post(mix, h, input[i], a[i], b[i], c[i], d[i]);
+            updated[h][i] = v;
+            invalid |= (v & 0x7f80) == 0x7f80;
+        }
+        __builtin_memcpy(__builtin_assume_aligned(next + h * width, 16), &updated[h], sizeof(Eight));
+    }
+    if (invalid) reject(err);
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i)
+        mixed[i] = hc_collapse(mix, updated[0][i], updated[1][i], updated[2][i], updated[3][i]);
+    return mixed;
+}
+
+__device__ __forceinline__ float strip_squares(Eight v, float ss) {
+#pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        float f = expand(v[j]);
+        ss = fmaf(f, f, ss);
+    }
+    return ss;
+}
+
+__device__ __forceinline__ void norm_strip(Eight v, const hm_bf16 *w, hm_bf16 *out, float inv,
+                                           unsigned *err) {
+    Eight weights = load<Eight>(w);
+    bool invalid = false;
+#pragma unroll
+    for (unsigned j = 0; j < 8; ++j) {
+        v[j] = bf16(expand(v[j]) * inv * expand(weights[j]));
+        invalid |= (v[j] & 0x7f80) == 0x7f80;
+    }
+    if (invalid) reject(err);
+    __builtin_memcpy(__builtin_assume_aligned(out, 16), &v, sizeof(v));
+}
+
+template <bool Cache, bool Post>
+__device__ __forceinline__ void rms_body(const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y,
+                                         unsigned width, float eps, unsigned *err,
+                                         const hm_bf16 *resid, const float *mix, hm_bf16 *next) {
     __shared__ float sums[8];
     unsigned tid = threadIdx.x;
     x += size_t(blockIdx.x) * width;
     y += size_t(blockIdx.x) * width;
-    using Eight = unsigned short __attribute__((ext_vector_type(8)));
     // Odd row strides and the ABI's two-byte alignment can misalign any row.
     uintptr_t addresses = uintptr_t(x) | uintptr_t(y) | uintptr_t(w);
-    unsigned bulk = (addresses & 15) ? 0 : width & ~7u;
+    unsigned bulk = Post ? width : (addresses & 15) ? 0 : width & ~7u;
     // Keep short rows in registers across the reduction. Longer rows
     // stream their vectors again instead of spilling to scratch.
     Eight cached[rms_cache];
@@ -26,12 +74,13 @@ __global__ void rms(const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y, unsigned wid
         unsigned i = tid * 8 + k * rms_chunk;
         if (i >= bulk) continue;
         Eight v = __builtin_bit_cast(Eight, load<uint4>(x + i));
-        if constexpr (Cache) cached[k] = v;
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-            float f = expand(v[j]);
-            ss += f * f;
+        if constexpr (Post) {
+            static_assert(Cache);
+            size_t offset = size_t(blockIdx.x) * 4 * width + i;
+            v = hc_strip(v, resid + offset, mix + size_t(blockIdx.x) * 24, next + offset, width, err);
         }
+        if constexpr (Cache) cached[k] = v;
+        ss = strip_squares(v, ss);
     }
     for (unsigned i = bulk + tid; i < width; i += 256) {
         float f = expand(x[i]);
@@ -47,23 +96,60 @@ __global__ void rms(const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y, unsigned wid
         unsigned i = tid * 8 + k * rms_chunk;
         if (i >= bulk) continue;
         Eight v = Cache ? cached[k] : __builtin_bit_cast(Eight, load<uint4>(x + i));
-        Eight weights = __builtin_bit_cast(Eight, load<uint4>(w + i));
-        bool invalid = false;
-#pragma unroll
-        for (int j = 0; j < 8; j++) {
-            v[j] = bf16(expand(v[j]) * inv * expand(weights[j]));
-            invalid |= (v[j] & 0x7f80) == 0x7f80;
-        }
-        if (invalid) reject(err);
-        __builtin_memcpy(__builtin_assume_aligned(y + i, 16), &v, sizeof(v));
+        norm_strip(v, w + i, y + i, inv, err);
     }
     for (unsigned i = bulk + tid; i < width; i += 256)
         store(y, HM_BF16, i, expand(x[i]) * inv * expand(w[i]), err);
 }
 
-__device__ inline float sum4(float v, int stride) {
-    v += __shfl_xor(v, stride, 16);
-    return v + __shfl_xor(v, stride * 2, 16);
+template <bool Cache>
+__global__ void rms(const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y, unsigned width, float eps,
+                    uint32_t *err) {
+    rms_body<Cache, false>(x, w, y, width, eps, err, nullptr, nullptr, nullptr);
+}
+
+__global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(16)))
+void hc_post_norm(const hm_bf16 *x, const hm_bf16 *resid, const float *mix, const hm_bf16 *w,
+                  hm_bf16 *next, hm_bf16 *y, unsigned width, float eps, unsigned *err) {
+    rms_body<true, true>(x, w, y, width, eps, err, resid, mix, next);
+}
+
+// Each lane updates all four streams once. Hand later strips back to the
+// first eight waves so the FP32 sum follows the original FMA and XOR order.
+__global__ __launch_bounds__(768)
+void hc_post_short(const hm_bf16 *x, const hm_bf16 *resid, const float *mix, const hm_bf16 *w,
+                   hm_bf16 *next, hm_bf16 *y, unsigned width, float eps, unsigned *err) {
+    __shared__ Eight later[512];
+    __shared__ float sums[8];
+    unsigned t = threadIdx.x, i = 8 * t;
+    size_t row = size_t(blockIdx.x) * width;
+    Eight v{};
+    float ss = 0;
+    if (i < width) {
+        size_t at = 4 * row + i;
+        v = hc_strip(load<Eight>(x + row + i), resid + at, mix + size_t(blockIdx.x) * 24,
+                     next + at, width, err);
+        if (t < 256)
+            ss = strip_squares(v, ss);
+        else
+            later[t - 256] = v;
+    }
+    sync_lds();
+    if (t < 256) {
+        if (i + rms_chunk < width) ss = strip_squares(later[t], ss);
+        if (i + 2 * rms_chunk < width) ss = strip_squares(later[t + 256], ss);
+        ss = sum_wave(ss);
+        if (!(t % 32)) sums[t / 32] = ss;
+    }
+    sync_lds();
+    float sum = sum_wave(t % 32 < 8 ? sums[t % 32] : 0.f);
+    if (!isfinite(sum)) reject(err);
+    if (i < width) norm_strip(v, w + i, y + row + i, rsqrtf(sum / width + eps), err);
+}
+
+template <unsigned Stride> __device__ inline float sum4(float v) {
+    v += exchange<Stride>(v);
+    return v + exchange<Stride * 2>(v);
 }
 
 __global__ void sinkhorn(const float *mix, const float *s, const float *base, float *out,
@@ -82,11 +168,11 @@ __global__ void sinkhorn(const float *mix, const float *s, const float *base, fl
     float a = mix[8 + lane] * s[2] + base[8 + lane];
     if (!isfinite(a)) reject(err);
     a = expf(a - maximum<4>(a));
-    a = a / sum4(a, 1) + eps;
-    a /= sum4(a, 4) + eps;
+    a = a / sum4<1>(a) + eps;
+    a /= sum4<4>(a) + eps;
     for (int iter = 1; iter < 20; iter++) {
-        a /= sum4(a, 1) + eps;
-        a /= sum4(a, 4) + eps;
+        a /= sum4<1>(a) + eps;
+        a /= sum4<4>(a) + eps;
     }
     store(out, HM_FP32, 8 + lane, a, err);
 }
@@ -94,54 +180,10 @@ __global__ void sinkhorn(const float *mix, const float *s, const float *base, fl
 template <bool Bucket>
 __global__ void select_routes(const float *x, const float *bias, uint32_t *ids, float *weights,
                               uint32_t *counts, unsigned rows, unsigned experts, uint32_t *err) {
-    unsigned lane = threadIdx.x % 32, r = blockIdx.x * 4 + threadIdx.x / 32;
+    unsigned r = blockIdx.x * 4 + threadIdx.x / 32;
     if (r >= rows) return;
     __shared__ float raw[4][512];
-    float score[16];
-#pragma unroll
-    for (unsigned i = 0; i < 16; i++) {
-        unsigned e = lane + i * 32;
-        score[i] = -INFINITY;
-        if (e < experts) {
-            float z = x[size_t(r) * experts + e];
-            float b = bias[e];
-            if (!isfinite(z) || !isfinite(b)) {
-                reject(err);
-                z = b = 0;
-            }
-            float v = sqrtf(softplus(z));
-            raw[threadIdx.x / 32][e] = v;
-            score[i] = v + b;
-        }
-    }
-    __builtin_amdgcn_wave_barrier();
-    float total = 0, mine = 0;
-    for (unsigned slot = 0; slot < 6; slot++) {
-        float best = -INFINITY;
-        unsigned id = UINT32_MAX;
-#pragma unroll
-        for (unsigned i = 0; i < 16; i++) {
-            if (score[i] > best) {
-                best = score[i];
-                id = lane + i * 32;
-            }
-        }
-        float high = maximum<32>(best);
-        unsigned chosen = best == high ? id : UINT32_MAX;
-        for (int mask = 16; mask; mask >>= 1)
-            chosen = min(chosen, __shfl_xor(chosen, mask, 32));
-        float value = raw[threadIdx.x / 32][chosen];
-        total += value;
-        if (lane == slot) {
-            ids[r * 6 + slot] = chosen;
-            if constexpr (Bucket) atomicAdd(counts + chosen, 1u);
-            mine = value;
-        }
-#pragma unroll
-        for (unsigned i = 0; i < 16; i++)
-            if (lane + i * 32 == chosen) score[i] = -INFINITY;
-    }
-    if (lane < 6) weights[r * 6 + lane] = mine / (total + 1.e-20f) * 1.5f;
+    route_row<Bucket>(x, bias, ids, weights, counts, r, experts, raw[threadIdx.x / 32], err);
 }
 
 // Scan one wave's worth of contiguous runs, then reuse the histogram as
@@ -190,6 +232,29 @@ hm_status_t hm_rmsnorm_bf16(hm_context c, const hm_bf16 *x, const hm_bf16 *w, hm
         rms<true><<<rows, 256, 0, stream(c)>>>(x, w, y, width, eps, c.device_error);
     else
         rms<false><<<rows, 256, 0, stream(c)>>>(x, w, y, width, eps, c.device_error);
+    return launched();
+}
+
+hm_status_t hm_hc_post_collapse_rmsnorm_bf16(hm_context c, const hm_bf16 *x,
+                                            const hm_bf16 *resid, const float *mix,
+                                            const hm_bf16 *w, hm_bf16 *next, hm_bf16 *y,
+                                            unsigned rows, unsigned width, float eps) {
+    if (!valid(c) || !aligned(x) || !aligned(resid) || !aligned(mix, 4) || !aligned(w) ||
+        !aligned(next) || !aligned(y) || !rows || rows > INT32_MAX / 256 || !width ||
+        width % 8 || width > rms_cache * rms_chunk || !(eps > 0) || !std::isfinite(eps))
+        return HM_INVALID_ARGUMENT;
+    size_t bytes = size_t(rows) * width * sizeof(hm_bf16);
+    auto aliases = [&](const void *input, size_t size) {
+        return overlaps(next, 4 * bytes, input, size) || overlaps(y, bytes, input, size);
+    };
+    if (aliases(x, bytes) || aliases(resid, 4 * bytes) || aliases(mix, size_t(rows) * 24 * 4) ||
+        aliases(w, width * sizeof(*w)) || overlaps(next, 4 * bytes, y, bytes))
+        return HM_INVALID_ARGUMENT;
+    unsigned threads = hc_threads(rows, width);
+    if (threads > 256)
+        hc_post_short<<<rows, threads, 0, stream(c)>>>(x, resid, mix, w, next, y, width, eps, c.device_error);
+    else
+        hc_post_norm<<<rows, 256, 0, stream(c)>>>(x, resid, mix, w, next, y, width, eps, c.device_error);
     return launched();
 }
 

@@ -1,26 +1,72 @@
 #pragma once
 #include "formats.hpp"
 #include "halomesh_kernels.h"
+#include "variants.hpp"
 #include <stddef.h>
 
 namespace hm {
 #ifdef __HIPCC__
 #define HM_PACK __host__ __device__ __forceinline__
+// Only single-pass weight reads use this policy. Buffer variants are
+// admitted only when all offsets fit in the resource's 32-bit byte range.
+template <bench::Load Policy, class T>
+__device__ __forceinline__ T weight_load(const void *base, size_t offset) {
+    static_assert(sizeof(T) == 4 || sizeof(T) == 8 || sizeof(T) == 16);
+    using enum bench::Load;
+    auto *src = static_cast<const uint8_t *>(base) + offset;
+    if constexpr (Policy == normal) {
+        T value;
+        __builtin_memcpy(&value, src, sizeof(value));
+        return value;
+    } else if constexpr (Policy == nt) {
+        return __builtin_nontemporal_load(reinterpret_cast<const T *>(src));
+    } else {
+        static_assert(Policy == slc || Policy == slc_dlc);
+        // RDNA 3.5 ISA tables 42, 46, 47. Raw byte bounds, stride zero,
+        // valid 32_UINT format. The opcode supplies the actual load width.
+        constexpr unsigned flags = (3u << 28) | (20u << 12);
+        constexpr unsigned cache = Policy == slc ? 2 : 6;
+        auto resource = __builtin_amdgcn_make_buffer_rsrc(const_cast<void *>(base), 0,
+                                                         UINT32_MAX, flags);
+        if constexpr (sizeof(T) == 16)
+            return __builtin_bit_cast(T, __builtin_amdgcn_raw_buffer_load_b128(resource, offset, 0, cache));
+        else if constexpr (sizeof(T) == 8)
+            return __builtin_bit_cast(T, __builtin_amdgcn_raw_buffer_load_b64(resource, offset, 0, cache));
+        else
+            return __builtin_bit_cast(T, __builtin_amdgcn_raw_buffer_load_b32(resource, offset, 0, cache));
+    }
+}
 #else
 #define HM_PACK inline
 #endif
+
+HM_PACK float dense_sum(const float (&acc)[4]) {
+    return (acc[0] + acc[1]) + (acc[2] + acc[3]);
+}
 
 template <class T> HM_PACK T patch(T value, unsigned bit, hm_exceptions e, const T *values) {
     if (!(e.mask & bit)) return value;
     size_t pos = size_t(e.base) + __builtin_popcount(e.mask & (bit - 1));
     return values[pos];
 }
-HM_PACK uint8_t scale2(hm_scales2 s, size_t i) {
-    unsigned code = s.codes[i / 16] >> (2 * (i % 16)) & 3;
+HM_PACK uint8_t unpack_scale2(hm_scales2 s, size_t i, unsigned word) {
+    unsigned code = word >> (2 * (i % 16)) & 3;
     uint8_t raw = s.lut >> (code * 8);
     return s.pages
                ? patch(raw, 1u << (i % 32), s.exceptions[s.pages[i / 1024] + i / 32 % 32], s.values)
                : raw;
+}
+HM_PACK uint8_t scale2(hm_scales2 s, size_t i) {
+    return unpack_scale2(s, i, s.codes[i / 16]);
+}
+
+HM_PACK bool valid_u2(hm_weights_u2 w) {
+    auto s = w.scales;
+    return w.data && !(reinterpret_cast<uintptr_t>(w.data) & 15) &&
+           s.codes && !(reinterpret_cast<uintptr_t>(s.codes) & 3) &&
+           bool(s.pages) == bool(s.exceptions) && bool(s.pages) == bool(s.values) &&
+           !(reinterpret_cast<uintptr_t>(s.pages) & 3) &&
+           !(reinterpret_cast<uintptr_t>(s.exceptions) & 3);
 }
 HM_PACK unsigned indexed_row(const unsigned *ids, unsigned out, unsigned total) {
     unsigned row = ids ? ids[out] : out;
@@ -132,6 +178,28 @@ HM_PACK hm_bf16 merged(hm_mode_a w, unsigned row, unsigned col, unsigned k) {
 // three strip bits permute the eight groups of four LDS banks.
 HM_PACK unsigned prefill_row(unsigned row, unsigned strip) {
     return row ^ (strip & 7);
+}
+
+// Keep both operands of an 8x8 tile group together in the last-level
+// cache. Interleave row/column bits for full squares. A clipped edge
+// visits only the live rows and columns, with no padded work IDs.
+HM_PACK TilePosition persistent_tile(unsigned id, unsigned nx, unsigned ny) {
+    unsigned top = id / (8 * nx) * 8;
+    unsigned height = ny - top < 8 ? ny - top : 8;
+    unsigned band = id - top * nx;
+    unsigned left = band / (8 * height) * 8;
+    unsigned i = band - left * height;
+    if (height < 8 || nx - left < 8) return {top + i % height, left + i / height};
+    unsigned row = (i & 1) | ((i >> 1) & 2) | ((i >> 2) & 4);
+    unsigned col = ((i >> 1) & 1) | ((i >> 2) & 2) | ((i >> 3) & 4);
+    return {top + row, left + col};
+}
+
+inline unsigned persistent_cols(unsigned m, unsigned n, unsigned k, unsigned wgps) {
+    if (m < 128 || k < 2048) return 0;
+    uint64_t ny = (m + 127) / 128;
+    if (ny * ((n + 63) / 64) > UINT32_MAX) return 0;
+    return ny * ((n + 127) / 128) >= 4 * wgps ? 128 : 64;
 }
 
 // Narrow raw projections favor the K32 panel. Compressed weights still

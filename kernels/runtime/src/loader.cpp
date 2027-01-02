@@ -735,6 +735,51 @@ static hm_engine_status_t parse_manifest(const std::string &text, uint32_t rank,
     return HM_ENGINE_OK;
 }
 
+static bool compact_json(std::string &data) {
+    // The field scanner expects compact JSON. Preserve whitespace inside quoted values.
+    size_t write = 0;
+    bool quoted = false, escape = false;
+    for (char ch : data) {
+        if (!quoted && (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r')) continue;
+        data[write++] = ch;
+        if (escape) escape = false;
+        else if (quoted && ch == '\\') escape = true;
+        else if (ch == '"') quoted = !quoted;
+    }
+    data.resize(write);
+    return !quoted && !data.empty() && data.front() == '{' && data.back() == '}';
+}
+
+// Binary HMIDX v2 omits column slices. Read the Engram weights and scales
+// from the companion manifest after authenticating its bytes against HMIDX.
+static bool manifest_slices(const char *path, const hm_hmidx_header_t &header, IndexFile &idx) {
+    if (!idx.section_sizes[HM_HMIDX_SECTION_TEXT]) return true;
+    std::string name(path);
+    if (!name.ends_with(".hmidx")) return true;
+    name.replace(name.size()-6,6,".manifest.json");
+    struct stat sb{};
+    if (stat(name.c_str(),&sb)) return errno == ENOENT;
+    if (!S_ISREG(sb.st_mode) || sb.st_size <= 0 || sb.st_size > (512<<20)) return false;
+    std::ifstream input(name,std::ios::binary);
+    std::string data(size_t(sb.st_size),'\0');
+    if (!input.read(data.data(),sb.st_size)) return false;
+    uint8_t digest[SHA256_DIGEST_LENGTH];
+    if (!SHA256(reinterpret_cast<const uint8_t *>(data.data()),data.size(),digest) ||
+        std::memcmp(header.manifest_sha256,digest,sizeof(digest))) return false;
+    if (data.find("\"name\":\"layers.1.engram.wkv.weight\"") == std::string::npos &&
+        !compact_json(data)) return false;
+    for (auto &t : idx.tensors) {
+        if (t.name != "layers.1.engram.wkv.weight" && t.name != "layers.14.engram.wkv.weight" &&
+            t.name != "layers.1.engram.wkv.scale" && t.name != "layers.14.engram.wkv.scale") continue;
+        auto pos = data.find("\"name\":\""+t.name+"\"");
+        if (pos == std::string::npos) return false;
+        auto end = data.find("\"name\":",pos+1);
+        if (!parse_slice_origins(data,pos,std::min(end,data.size()),t.slice_origins) ||
+            t.slice_origins.size() != 8) return false;
+    }
+    return true;
+}
+
 hm_engine_status_t parse_index_file(const char *path, uint32_t rank, IndexFile *out) {
     if (!path || !out || rank >= 3) return HM_ENGINE_E_INVALID;
     *out = IndexFile{};
@@ -745,11 +790,15 @@ hm_engine_status_t parse_index_file(const char *path, uint32_t rank, IndexFile *
     if (in.tellg() <= 0 || in.tellg() > (512 << 20)) return HM_ENGINE_E_LOAD;
     in.seekg(0);
     std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (!SHA256(reinterpret_cast<const uint8_t *>(data.data()),data.size(),out->digest.data()))
+        return HM_ENGINE_E_LOAD;
+    out->manifest = out->digest;
     if (data.size() >= 4 && std::memcmp(data.data(), HM_HMIDX_MAGIC, 4) == 0) {
         out->binary = true;
         if (data.size() < sizeof(hm_hmidx_header_t)) return HM_ENGINE_E_LOAD;
         hm_hmidx_header_t h;
         std::memcpy(&h, data.data(), sizeof(h));
+        std::copy_n(h.manifest_sha256,32,out->manifest.begin());
         if (h.version != HM_HMIDX_VERSION || h.engine_abi != HM_HMIDX_ENGINE_ABI_VERSION ||
             h.rank != rank || h.world_size != 3 ||
             (h.digest_alg != HM_HMIDX_DIGEST_SHA256 && h.digest_alg != HM_HMIDX_DIGEST_BLAKE3) ||
@@ -822,21 +871,9 @@ hm_engine_status_t parse_index_file(const char *path, uint32_t rank, IndexFile *
             it.has_sha = true;
             out->tensors.push_back(std::move(it));
         }
-        return HM_ENGINE_OK;
+        return manifest_slices(path,h,*out) ? HM_ENGINE_OK : HM_ENGINE_E_LOAD;
     }
-    // The field scanner expects compact JSON. Preserve whitespace inside quoted values.
-    size_t write = 0;
-    bool quoted = false, escape = false;
-    for (char ch : data) {
-        if (!quoted && (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r')) continue;
-        data[write++] = ch;
-        if (escape) escape = false;
-        else if (quoted && ch == '\\') escape = true;
-        else if (ch == '"') quoted = !quoted;
-    }
-    data.resize(write);
-    if (quoted || data.empty() || data.front() != '{' || data.back() != '}')
-        return HM_ENGINE_E_LOAD;
+    if (!compact_json(data)) return HM_ENGINE_E_LOAD;
     return parse_manifest(data, rank, out);
 }
 
@@ -853,7 +890,7 @@ static bool apply_patches(std::vector<uint8_t> &out, size_t off, uint32_t total,
                           const uint8_t *exc_raw, uint32_t exc_count,
                           const uint8_t *vals_raw, uint32_t vals_count, uint32_t value_bytes) {
     if (pages_count == 0) return exc_count == 0 && vals_count == 0;
-    uint32_t blocks_n = (total + 31) / 32;
+    uint32_t blocks_n = (uint64_t(total) + 31) / 32;
     uint32_t zero_span = std::min<uint32_t>(32, blocks_n);
     if (exc_count < zero_span || !vals_count) return false;
     for (uint32_t i = 0; i < zero_span; ++i) {
@@ -868,7 +905,7 @@ static bool apply_patches(std::vector<uint8_t> &out, size_t off, uint32_t total,
         std::memcpy(&pbase, pages_raw + size_t(pi) * 4, 4);
         if (pbase == 0) continue;
         uint32_t span = std::min<uint32_t>(32, blocks_n - pi * 32);
-        if (pi * 32 >= blocks_n || pbase + span > exc_count) return false;
+        if (pi * 32 >= blocks_n || uint64_t(pbase) + span > exc_count) return false;
         for (uint32_t bi = 0; bi < span; ++bi) {
             uint32_t mask, base;
             std::memcpy(&mask, exc_raw + size_t(pbase + bi) * 8, 4);
@@ -880,7 +917,7 @@ static bool apply_patches(std::vector<uint8_t> &out, size_t off, uint32_t total,
                 if (!(mask & bit)) continue;
                 uint64_t idx = uint64_t(pi * 32 + bi) * 32 + lane;
                 if (idx >= total) return false;
-                uint32_t vpos = base + uint32_t(__builtin_popcount(mask & (bit - 1)));
+                uint64_t vpos = uint64_t(base) + __builtin_popcount(mask & (bit - 1));
                 if (vpos + 1 >= vals_count) return false;
                 if (value_bytes == 1) out[off + idx] = vals_raw[vpos];
                 else {
@@ -894,50 +931,79 @@ static bool apply_patches(std::vector<uint8_t> &out, size_t off, uint32_t total,
     }
     return total_masks == uint64_t(vals_count - 1);
 }
-static bool unpack_u2(const uint8_t *src, size_t len, uint64_t logical, std::vector<uint8_t> &out) {
-    if (len < 60) return false;
-    const uint8_t *p = src;
-    auto rd32 = [&]() { uint32_t v; std::memcpy(&v, p, 4); p += 4; return v; };
-    auto rd64 = [&]() { uint64_t v; std::memcpy(&v, p, 8); p += 8; return v; };
-    if (std::memcmp(p, "HMU2", 4) != 0) return false;
-    p += 4;
-    uint32_t version = rd32();
-    uint64_t n64 = rd64();
-    uint32_t lut = rd32(), reserved = rd32();
-    uint64_t words = rd64(), pages = rd64(), exc = rd64(), vals = rd64();
-    if (n64 > UINT32_MAX) return false;
-    uint32_t n = uint32_t(n64);
-    if (version != 1 || reserved != 0 || words != (uint64_t(n) + 15) / 16) return false;
-    uint64_t pages_expected = (uint64_t(n) + 1023) / 1024;
-    bool no_p = pages == 0 && exc == 0 && vals == 0;
-    bool has_p = pages == pages_expected && exc > 0 && vals > 0;
-    if (!(no_p || has_p)) return false;
-    size_t code_len = size_t(words) * 4, pages_len = size_t(pages) * 4, exc_len = size_t(exc) * 8,
-           vals_len = size_t(vals);
-    if (size_t(p - src) + code_len + pages_len + exc_len + vals_len != len) return false;
-    const uint8_t *codes = p;
-    p += code_len;
-    const uint8_t *pages_b = p;
-    p += pages_len;
-    const uint8_t *exc_b = p;
-    p += exc_len;
-    const uint8_t *vals_b = p;
-    if (n != logical) {
-        /* scales logical size is n */
+bool routed_u2(const IndexTensor &t) {
+    return t.storage == HM_HMIDX_STORAGE_UE8M0_2BIT && t.dtype == DType::E8M0 &&
+           t.section <= HM_HMIDX_SECTION_MTP && t.name.find(".ffn.experts.") != std::string::npos &&
+           (t.name.ends_with(".w1.scale") || t.name.ends_with(".w3.scale") ||
+            t.name.ends_with(".w2.scale"));
+}
+
+// Validate host bytes before publishing a device address. Page offsets are
+// mask indices. Every nonempty page owns consecutive records, and each base
+// counts exception values preceding its mask, excluding the final sentinel.
+bool scales2_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t logical,
+                  hm_scales2 &view) {
+    view = {};
+    if (!host || !dev || (uintptr_t(dev)&3u) || !logical || logical > UINT32_MAX ||
+        len < 60 || std::memcmp(host,"HMU2",4)) return false;
+    auto u32 = [&](size_t off) { uint32_t v; std::memcpy(&v,host+off,4); return v; };
+    auto u64 = [&](size_t off) { uint64_t v; std::memcpy(&v,host+off,8); return v; };
+    const uint64_t words = u64(24), pages = u64(32), records = u64(40), values = u64(48);
+    const uint64_t blocks = (logical+31)/32;
+    const uint64_t empty = std::min<uint64_t>(blocks,32);
+    if (u32(4) != 1 || u64(8) != logical || u32(20) || words != (logical+15)/16 ||
+        pages > (logical+1023)/1024 || records > blocks+empty || values > logical+1)
         return false;
+    const size_t dir = 56+4*words, masks = dir+4*pages, vals = masks+8*records;
+    if (vals+values != len) return false;
+    hm_scales2 s{reinterpret_cast<const uint32_t *>(dev+56),u32(16),nullptr,nullptr,nullptr};
+    if (pages || records || values) {
+        if (pages != (logical+1023)/1024 || records < empty || !values || host[len-1]) return false;
+        for (size_t j = 0; j < empty; ++j) if (u64(masks+8*j)) return false;
+        size_t next = empty, prefix = 0;
+        for (size_t i = 0; i < pages; ++i) {
+            size_t base = u32(dir+4*i);
+            if (!base) continue;
+            const size_t span = std::min<uint64_t>(32,blocks-i*32);
+            if (base != next || span > records-next) return false;
+            for (size_t j = 0; j < span; ++j) {
+                size_t offset = masks+8*(base+j);
+                uint32_t mask = u32(offset);
+                unsigned live = unsigned(std::min<uint64_t>(32,logical-32*(i*32+j)));
+                if ((live < 32 && mask >> live) || u32(offset+4) != prefix) return false;
+                prefix += __builtin_popcount(mask);
+            }
+            next += span;
+        }
+        if (next != records || prefix+1 != values) return false;
+        s.pages = reinterpret_cast<const uint32_t *>(dev+dir);
+        s.exceptions = reinterpret_cast<const hm_exceptions *>(dev+masks);
+        s.values = dev+vals;
     }
+    view = s;
+    return true;
+}
+
+static bool unpack_u2(const uint8_t *src, size_t len, uint64_t logical, std::vector<uint8_t> &out) {
+    hm_scales2 view;
+    if (!scales2_view(src,src,len,logical,view)) return false;
+    const auto n = uint32_t(logical);
+    const auto *codes = reinterpret_cast<const uint8_t *>(view.codes);
     out.assign(n, 0);
     uint8_t lutb[4];
-    std::memcpy(lutb, &lut, 4);
+    std::memcpy(lutb, &view.lut, 4);
     for (uint32_t i = 0; i < n; ++i) {
         uint32_t word;
         std::memcpy(&word, codes + size_t(i / 16) * 4, 4);
         out[i] = lutb[(word >> (2 * (i % 16))) & 3];
     }
-    if (has_p) {
-        if (!apply_patches(out, 0, n, pages_b, uint32_t(pages), exc_b, uint32_t(exc), vals_b,
-                           uint32_t(vals), 1))
-            return false;
+    if (view.pages) {
+        uint64_t counts[3];
+        std::memcpy(counts,src+32,sizeof(counts));
+        if (counts[2] > UINT32_MAX ||
+            !apply_patches(out,0,n,reinterpret_cast<const uint8_t *>(view.pages),uint32_t(counts[0]),
+                           reinterpret_cast<const uint8_t *>(view.exceptions),uint32_t(counts[1]),
+                           view.values,uint32_t(counts[2]),1)) return false;
     }
     return true;
 }
@@ -1335,13 +1401,13 @@ static bool alloc_arena(size_t bytes, uint8_t **host, uint8_t **dev, bool *host_
             *registered = true;
             return true;
         }
-        hipHostUnregister(reinterpret_cast<void *>(base));
+        report_cleanup(hipHostUnregister(reinterpret_cast<void *>(base)));
     }
     munmap(reinterpret_cast<void *>(base), bytes);
     void *m = nullptr;
     if (hipHostMalloc(&m, bytes, hipHostMallocMapped) != hipSuccess) return false;
     if (hipHostGetDevicePointer(&dptr, m, 0) != hipSuccess) {
-        hipHostFree(m);
+        report_cleanup(hipHostFree(m));
         return false;
     }
     *host = static_cast<uint8_t *>(m);
@@ -1351,9 +1417,9 @@ static bool alloc_arena(size_t bytes, uint8_t **host, uint8_t **dev, bool *host_
 }
 static void release_arena(uint8_t *host, bool host_malloc, bool registered, size_t bytes) {
     if (!host) return;
-    if (host_malloc) hipHostFree(host);
+    if (host_malloc) report_cleanup(hipHostFree(host));
     else {
-        if (registered) hipHostUnregister(host);
+        if (registered) report_cleanup(hipHostUnregister(host));
         munmap(host, bytes);
     }
 }
@@ -1370,6 +1436,50 @@ uint8_t storage_unpack(uint32_t storage, const uint8_t *src, uint64_t stored,
         return unpack_mda2(src, size_t(stored), logical, out) ? 1 : 0;
     default: return 0;
     }
+}
+
+static bool native_zip3(const IndexTensor &t) {
+    return t.storage == HM_HMIDX_STORAGE_ZIPSERV3B && t.dtype == DType::BF16 &&
+           t.local_rows && t.local_cols && !(t.local_cols%32) &&
+           !(t.section == HM_HMIDX_SECTION_DFLY && t.name.find(".shared_experts.") != std::string::npos);
+}
+
+size_t tensor_side_bytes(const IndexTensor &t) {
+    if (t.storage == HM_HMIDX_STORAGE_RAW || native_zip3(t) || routed_u2(t)) return 0;
+    return (t.logical_len+255)&~size_t(255);
+}
+
+// Only formats without a device reader consume the side arena. The host
+// and device addresses can differ, including for the native scale directory.
+bool TensorSide::bind(const IndexTensor &t, const uint8_t *src, const uint8_t *dev,
+                      std::vector<uint8_t> &raw, TensorRef &tr) {
+    if (!src || !dev || !t.stored_len || t.stored_len > t.logical_len) return false;
+    tr = {dev,t.logical_len,t.dtype,t.axis,t.local_rows,t.local_cols,t.glob_rows,
+          t.glob_cols,t.row_off,t.col_off,t.replicated,t.scale};
+    if (t.section == HM_HMIDX_SECTION_DFLY && t.name.ends_with(".gate.bias_vl")) {
+        if (t.stored_len%sizeof(float)) return false;
+        for (size_t b = 0; b < t.stored_len; b += sizeof(float)) {
+            float bias;
+            std::memcpy(&bias,src+b,sizeof(bias));
+            if (bias != 0.f) return false;
+        }
+    }
+    if (t.storage == HM_HMIDX_STORAGE_RAW) return t.stored_len == t.logical_len;
+    if (routed_u2(t)) return scales2_view(src,dev,t.stored_len,t.logical_len,tr.scales2);
+    if (native_zip3(t)) {
+        tr.is_zip3 = zip3_view(src,dev,t.stored_len,t.logical_len,tr.zip3);
+        return tr.is_zip3;
+    }
+    const auto advance = tensor_side_bytes(t);
+    if (!host || !device || advance > remaining ||
+        !storage_unpack(t.storage,src,t.stored_len,t.logical_len,raw) || raw.size() != t.logical_len)
+        return false;
+    std::memcpy(host,raw.data(),raw.size());
+    tr.ptr = device;
+    host += advance;
+    device += advance;
+    remaining -= advance;
+    return true;
 }
 
 /* ------------------------- weight table build --------------------------- */
@@ -1499,13 +1609,25 @@ hm_engine_status_t build_model_table(Engine &e) {
         L.experts_count = text ? kExperts : kMtpExperts;
         L.moe_topk = text ? kTopK : kMtpTopK;
         L.experts.resize(L.experts_count + 1);
+        L.experts_u2.clear();
         for (uint32_t ex = 0; ex < L.experts_count; ++ex) {
             std::string ep = p + "ffn.experts." + std::to_string(ex) + ".";
             TensorRef *w1 = get(ep + "w1.weight"), *s1 = get(ep + "w1.scale");
             TensorRef *w3 = get(ep + "w3.weight"), *s3 = get(ep + "w3.scale");
             TensorRef *w2 = get(ep + "w2.weight"), *s2 = get(ep + "w2.scale");
             if (!ok) return HM_ENGINE_E_LOAD;
-            L.experts[ex] = hm_expert{{w1->ptr, s1->ptr}, {w3->ptr, s3->ptr}, {w2->ptr, s2->ptr}};
+            bool packed = s1->scales2.codes;
+            if (packed != bool(s3->scales2.codes) || packed != bool(s2->scales2.codes) ||
+                (ex && packed != !L.experts_u2.empty())) return HM_ENGINE_E_LOAD;
+            if (packed) {
+                hm_expert_u2 u{{w1->ptr,s1->scales2},{w3->ptr,s3->scales2},{w2->ptr,s2->scales2}};
+                if (!hm::valid_u2(u.w1) || !hm::valid_u2(u.w3) || !hm::valid_u2(u.w2))
+                    return HM_ENGINE_E_LOAD;
+                L.experts_u2.push_back(u);
+                L.experts[ex] = {};
+            } else {
+                L.experts[ex] = hm_expert{{w1->ptr, s1->ptr}, {w3->ptr, s3->ptr}, {w2->ptr, s2->ptr}};
+            }
         }
         L.experts[L.experts_count] = hm_expert{{L.sh_w1.ptr, L.sh_s1.ptr},
                                                {L.sh_w3.ptr, L.sh_s3.ptr},
@@ -1588,6 +1710,77 @@ static hm_engine_status_t load_fail(Engine &e, hm_load_shards_out_t *out, hm_eng
     return st;
 }
 
+static void engram_offsets(ModelWeights &w, unsigned li) {
+    uint64_t cursor = 0;
+    for (unsigned j = 0; j < 8; ++j) {
+        w.engram_col_starts[li][j] = cursor;
+        cursor += hm_engram_bucket_prime(li,w.engram_cols[li][j]);
+    }
+    w.engram_total_rows[li] = cursor;
+}
+
+bool bind_engram_layout(ModelWeights &w, const IndexFile &idx, unsigned rank) {
+    if (rank >= HM_RDMA_WORLD_SIZE || rank != idx.rank) return false;
+    for (unsigned li = 0; li < 2; ++li) {
+        const auto key = "layers."+std::to_string(kEngramLayers[li])+".engram.wkv.";
+        const IndexTensor *weight = nullptr, *scale = nullptr;
+        const auto wname = key+"weight", sname = key+"scale";
+        for (const auto &d : idx.tensors) {
+            if (d.name == wname) weight = &d;
+            if (d.name == sname) scale = &d;
+        }
+        if (!weight) return false;
+        w.engram_cols_loaded[li] = true;
+        w.engram_sliced[li] = !weight->slice_origins.empty();
+        if (!w.engram_sliced[li]) {
+            if (!idx.binary || (scale && !scale->slice_origins.empty())) return false;
+            continue; // Binary-only shards are resolved against both files at connect.
+        }
+        if (weight->slice_origins.size() != 8 || !scale || scale->slice_origins.size() != 8)
+            return false;
+        uint32_t used = 0;
+        for (unsigned j = 0; j < 8; ++j) {
+            const auto origin = weight->slice_origins[j], col = origin/256;
+            if (origin%256 || col >= HM_ENGRAM_COLS || (used & (1u<<col)) ||
+                scale->slice_origins[j] != origin/32) return false;
+            used |= 1u<<col;
+            w.engram_cols[li][j] = col;
+        }
+        engram_offsets(w,li);
+    }
+    return w.engram_sliced[0] == w.engram_sliced[1];
+}
+
+bool resolve_engram_files(ModelWeights &w, const EngramSizes &bytes) {
+    if (!w.engram_cols_loaded[0] || !w.engram_cols_loaded[1]) return false;
+    auto valid = [](uint64_t rows, uint64_t bytes) {
+        return bytes == (rows+HM_ENGRAM_ROWS_PER_BLOCK-1)/HM_ENGRAM_ROWS_PER_BLOCK*HM_ENGRAM_BLOCK_BYTES;
+    };
+    if (w.engram_sliced[0] || w.engram_sliced[1])
+        return w.engram_sliced[0] && w.engram_sliced[1] &&
+               valid(w.engram_total_rows[0],bytes[0]) && valid(w.engram_total_rows[1],bytes[1]);
+    // The three rotations permute the same sorted column sets. Their prime
+    // bucket sizes distinguish them. Require a unique match across both files.
+    unsigned matches = 0;
+    for (unsigned owner = 0; owner < HM_RDMA_WORLD_SIZE; ++owner) {
+        unsigned cols[8], n = 0;
+        EngramSizes rows{};
+        for (unsigned col = 0; col < HM_ENGRAM_COLS; ++col) {
+            if (hm_engram_column_owner(col) != owner) continue;
+            if (n == std::size(cols)) return false;
+            cols[n++] = col;
+            for (unsigned li = 0; li < 2; ++li) rows[li] += hm_engram_bucket_prime(li,col);
+        }
+        if (n != std::size(cols) || !valid(rows[0],bytes[0]) || !valid(rows[1],bytes[1])) continue;
+        ++matches;
+        for (unsigned li = 0; li < 2; ++li) {
+            std::copy_n(cols,n,w.engram_cols[li]);
+            engram_offsets(w,li);
+        }
+    }
+    return matches == 1;
+}
+
 hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_load_shards_out_t *out) {
     if (out) std::memset(out, 0, sizeof(*out));
     if (!e.cfg.index_path) return HM_ENGINE_E_INVALID;
@@ -1595,6 +1788,8 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
     IndexFile idx;
     hm_engine_status_t st = parse_index_file(e.cfg.index_path, e.cfg.rank, &idx);
     if (st != HM_ENGINE_OK) return load_fail(e, out, st, 1, 0, 0);
+    e.manifest = idx.manifest;
+    e.index_digest = idx.digest;
     const char *index = std::getenv("HALOMESH_DFLY_INDEX");
     const char *shard = std::getenv("HALOMESH_DFLY_SHARD");
     if (bool(index) != bool(shard) || (index && (!*index || !*shard))) return HM_ENGINE_E_INVALID;
@@ -1603,6 +1798,7 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
     if (index) {
         IndexFile draft;
         st = parse_index_file(index, e.cfg.rank, &draft);
+        e.draft_digest = draft.digest;
         constexpr uint32_t section = HM_HMIDX_SECTION_DFLY;
         if (st != HM_ENGINE_OK || draft.tensors.size() != 2392 || !draft.section_sizes[section] ||
             draft.digest_alg != HM_HMIDX_DIGEST_SHA256 ||
@@ -1712,7 +1908,6 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
             return load_fail(e, out, HM_ENGINE_E_LOAD, 2, 0, 0);
     }
     for (int k = 0; k < 4; ++k) {
-        if (direct_fd[k] >= 0) { close(direct_fd[k]); direct_fd[k] = -1; }
         if (!files_present[k]) continue;
         uint64_t sz = idx.section_sizes[k];
         uint64_t aligned = sz / 4096 * 4096;
@@ -1731,9 +1926,16 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
                 if (n == 0) { close(fd); return load_fail(e, out, HM_ENGINE_E_LOAD, 2, uint32_t(k), 0); }
                 got += size_t(n);
             }
-            close(fd);
+            if (direct_fd[k] >= 0) close(direct_fd[k]);
+            direct_fd[k] = fd;
             nvme_bytes += tail;
         }
+        int fd = direct_fd[k];
+        const int advice = posix_fadvise(fd,0,0,POSIX_FADV_DONTNEED);
+        if (advice)
+            std::fprintf(stderr,"halomesh_runtime: drop-behind section %d: %s\n",k,std::strerror(advice));
+        close(fd);
+        direct_fd[k] = -1;
     }
     if (req.verify_blake3) {
         uint32_t alg = idx.binary ? idx.digest_alg : HM_HMIDX_DIGEST_SHA256;
@@ -1758,98 +1960,28 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
                 return load_fail(e, out, HM_ENGINE_E_LOAD, 3, d.section, t);
         }
     }
-    auto native = [](const IndexTensor &t) {
-        return t.storage == HM_HMIDX_STORAGE_ZIPSERV3B && t.dtype == DType::BF16 &&
-               t.local_rows && t.local_cols && !(t.local_cols % 32) &&
-               !(t.section == HM_HMIDX_SECTION_DFLY && t.name.find(".shared_experts.") != std::string::npos);
-    };
     uint64_t side[2] = {};
-    for (const auto &t : idx.tensors) {
-        if (t.storage == HM_HMIDX_STORAGE_RAW || native(t)) continue;
-        side[t.section == 3] += (t.logical_len + 255) & ~uint64_t(255);
-    }
+    for (const auto &t : idx.tensors) side[t.section == 3] += tensor_side_bytes(t);
     w.side_bytes = align2m(side[0]);
     if ((side[0] && !alloc_arena(w.side_bytes, &w.side_host, &w.side_dev,
                                  &w.side_host_malloc, &w.side_registered)) ||
         !allocate(w.dfly_side, side[1]))
         return load_fail(e, out, HM_ENGINE_E_HIP, 4, 0, 0);
-    uint8_t *side_host[] = {w.side_host, w.dfly_side.host};
-    uint8_t *side_dev[] = {w.side_dev, w.dfly_side.dev};
+    TensorSide extra[] = {{w.side_host,w.side_dev,w.side_bytes},
+                          {w.dfly_side.host,w.dfly_side.dev,w.dfly_side.bytes}};
     std::vector<uint8_t> raw;
     for (size_t i = 0; i < idx.tensors.size(); ++i) {
         const auto &t = idx.tensors[i];
         const auto *src = host[t.section] + t.dest_off;
-        TensorRef tr{dev[t.section] + t.dest_off, t.logical_len, t.dtype, t.axis,
-                     t.local_rows, t.local_cols, t.glob_rows, t.glob_cols, t.row_off, t.col_off,
-                     t.replicated, t.scale};
-        if (t.section == HM_HMIDX_SECTION_DFLY && t.name.ends_with(".gate.bias_vl")) {
-            for (size_t b = 0; b < t.stored_len; b += sizeof(float)) {
-                float bias;
-                std::memcpy(&bias, src + b, sizeof(bias));
-                if (bias != 0.f) return load_fail(e, out, HM_ENGINE_E_LOAD, 4, t.section, i);
-            }
-        }
-        if (native(t)) {
-            if (!zip3_view(src, tr.ptr, t.stored_len, t.logical_len, tr.zip3))
-                return load_fail(e, out, HM_ENGINE_E_LOAD, 4, t.section, i);
-            tr.is_zip3 = true;
-        } else if (t.storage != HM_HMIDX_STORAGE_RAW) {
-            if (!storage_unpack(t.storage, src, t.stored_len, t.logical_len, raw) ||
-                raw.size() != t.logical_len)
-                return load_fail(e, out, HM_ENGINE_E_LOAD, 4, t.section, i);
-            int side_idx = t.section == 3;
-            std::memcpy(side_host[side_idx], raw.data(), raw.size());
-            tr.ptr = side_dev[side_idx];
-            size_t advance = (raw.size() + 255) & ~size_t(255);
-            side_host[side_idx] += advance;
-            side_dev[side_idx] += advance;
-        }
+        TensorRef tr;
+        if (!extra[t.section == 3].bind(t,src,dev[t.section]+t.dest_off,raw,tr))
+            return load_fail(e,out,HM_ENGINE_E_LOAD,4,t.section,i);
         if (!w.tensors.emplace(t.name, tr).second)
             return load_fail(e, out, HM_ENGINE_E_LOAD, 4, t.section, i);
     }
     if (index && !bind_dfly(w, e.cfg.rank))
         return load_fail(e, out, HM_ENGINE_E_LOAD, 5, 3, 0);
-    /* Resolve exact per-rank Engram columns from manifest slices (V1) or owner rule (V2). */
-    for (int li = 0; li < 2; ++li) w.engram_cols_loaded[li] = false;
-    for (const auto &d : idx.tensors) {
-        int li = -1;
-        if (d.name == "layers.1.engram.wkv.weight") li = 0;
-        else if (d.name == "layers.14.engram.wkv.weight") li = 1;
-        if (li < 0) continue;
-        uint32_t cols[8] = {};
-        if (!d.slice_origins.empty()) {
-            if (d.slice_origins.size() != 8) return load_fail(e, out, HM_ENGINE_E_LOAD, 5, 0, 0);
-            bool used[24] = {};
-            for (int j = 0; j < 8; ++j) {
-                uint32_t orig = d.slice_origins[size_t(j)];
-                if ((orig % 256u) != 0 || (orig / 256u) >= 24u)
-                    return load_fail(e, out, HM_ENGINE_E_LOAD, 5, 0, 0);
-                uint32_t col = orig / 256u;
-                if (used[col]) return load_fail(e, out, HM_ENGINE_E_LOAD, 5, 0, 0);
-                used[col] = true;
-                cols[j] = col;
-            }
-        } else {
-            int n = 0;
-            for (uint32_t c = 0; c < 24; ++c) {
-                if (hm_engram_column_owner(c) == e.cfg.rank) {
-                    if (n >= 8) return load_fail(e, out, HM_ENGINE_E_LOAD, 5, 0, 0);
-                    cols[n++] = c;
-                }
-            }
-            if (n != 8) return load_fail(e, out, HM_ENGINE_E_LOAD, 5, 0, 0);
-        }
-        uint64_t cursor = 0;
-        for (int j = 0; j < 8; ++j) {
-            w.engram_cols[li][j] = cols[j];
-            w.engram_col_starts[li][j] = cursor;
-            cursor += hm_engram_bucket_prime(uint32_t(li), cols[j]);
-        }
-        w.engram_total_rows[li] = cursor;
-        w.engram_cols_loaded[li] = true;
-    }
-    if (!w.engram_cols_loaded[0] || !w.engram_cols_loaded[1])
-        return load_fail(e, out, HM_ENGINE_E_LOAD, 5, 0, 0);
+    if (!bind_engram_layout(w,idx,e.cfg.rank)) return load_fail(e,out,HM_ENGINE_E_LOAD,5,0,0);
     st = build_model_table(e);
     if (st != HM_ENGINE_OK) return load_fail(e, out, st, 5, 0, 0);
     w.loaded = true;

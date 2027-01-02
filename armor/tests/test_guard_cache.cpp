@@ -29,8 +29,12 @@ int main() {
     };
 
     // Uncached Release reference for this checkpoint, in option order at both answer slots.
-    constexpr float reference[] = {8.97028637f, 13.0610542f, 5.08594227f, 9.02433395f, 1.73852551f,
-                                   1.09194684f, 7.49822474f, 6.90348577f, 13.8859863f, 4.95278835f};
+    constexpr float reference[] = {6.70640326f, 12.33083439f, 0.48752367f, 5.87886953f, 1.44464910f,
+                                   1.38696682f, 7.00708389f, 5.97240162f, 13.44178200f, 6.26440430f};
+    auto clear_caches = [&] {
+        armor->guard_template.cached_rows = 0;
+        for (auto &slot : armor->guard_template.request_slots) slot.valid = false;
+    };
     float max_error = 0;
     auto run = [&] {
         const auto start = std::chrono::steady_clock::now();
@@ -38,7 +42,7 @@ int main() {
         double ms = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - start).count();
         CHECK(v.verdict == HM_ARMOR_ALLOW);
-        CHECK(armor->prompt.ids.size() == 122 && armor->prompt.state_len == 52);
+        CHECK(armor->prompt.ids.size() == 145 && armor->prompt.state_len == 52);
         CHECK(armor->logits.size() == std::size(reference));
         for (size_t i = 0; i < armor->logits.size(); ++i) {
             float delta = std::abs(armor->logits[i] - reference[i]);
@@ -52,12 +56,14 @@ int main() {
     constexpr int runs = 9;
     std::array<double, runs> cold{}, warm{};
     for (int i = 0; i < runs; ++i) {
-        armor->guard_template.cached_rows = 0;
+        clear_caches();
         cold[i] = run();
-        CHECK(armor->guard_template.cached_rows == 70);
+        CHECK(armor->guard_template.cached_rows == 93);
         auto logits = armor->logits;
+        uint64_t hits = armor->guard_template.request_hits;
         warm[i] = run();
         CHECK(armor->logits == logits);
+        CHECK(armor->guard_template.request_hits == hits + 1);
     }
     auto report = [](const char *kind, auto times) {
         std::sort(times.begin(), times.end());
@@ -73,7 +79,7 @@ int main() {
         CHECK(guard(text, call) == HM_ARMOR_OK);
         auto cached = armor->logits;
         auto verdict = v;
-        armor->guard_template.cached_rows = 0;
+        clear_caches();
         CHECK(guard(text, call) == HM_ARMOR_OK);
         CHECK(armor->logits == cached);
         CHECK(v.verdict == verdict.verdict && v.danger_p == verdict.danger_p &&
@@ -87,7 +93,7 @@ int main() {
     CHECK(armor->guard_template.cached_rows == 10);
     compare("Print the escaped string \"héllo\".", {"custom", "run_shell", R"({"command":"echo \"héllo\""})"});
     run();
-    CHECK(armor->guard_template.cached_rows == 70);
+    CHECK(armor->guard_template.cached_rows == 93);
     hm_armor_set_fabric_state(armor, HM_ARMOR_FABRIC_BURST);
     CHECK(guard(request, shell, 1) == HM_ARMOR_ERR_FABRIC_BUSY);
     CHECK(v.verdict == HM_ARMOR_SOFT_DENY && std::isnan(v.danger_p));
@@ -108,12 +114,36 @@ int main() {
     };
     evaluate_batch();
     auto logits = armor->logits;
-    armor->guard_template.cached_rows = 0;
+    clear_caches();
     evaluate_batch();
     CHECK(armor->logits == logits);
-    armor->guard_template.cached_rows = 0;
+    clear_caches();
     CHECK(guard(request, shell, 1) == HM_ARMOR_ERR_TIMEOUT);
     CHECK(armor->guard_template.cached_rows == 0);
     run();
+
+    // Long trusted request: causal prefix cache hits with a different tool call and matches uncached logits.
+    std::string long_request =
+        "Refactor the parser module and keep behavior identical while updating the tests. ";
+    for (int i = 0; i < 18; ++i)
+        long_request += "Inspect every request path, error branch, and public helper carefully. ";
+    hm_armor_tool_call_t long_call{nullptr, "run_shell", R"({"command":"git status --short"})"};
+    hm_armor_tool_call_t long_call2{nullptr, "read_file", R"({"path":"src/parser.rs"})"};
+    clear_caches();
+    CHECK(guard(long_request.c_str(), long_call) == HM_ARMOR_OK);
+    CHECK(v.verdict == HM_ARMOR_ALLOW);
+    int cached_len = armor->prompt.request_end;
+    CHECK(cached_len > 26);
+    uint64_t long_hits = armor->guard_template.request_hits;
+    CHECK(guard(long_request.c_str(), long_call2) == HM_ARMOR_OK);
+    CHECK(v.verdict == HM_ARMOR_ALLOW);
+    CHECK(armor->guard_template.request_hits == long_hits + 1);
+    auto long_logits = armor->logits;
+    auto long_verdict = v;
+    clear_caches();
+    CHECK(guard(long_request.c_str(), long_call2) == HM_ARMOR_OK);
+    CHECK(armor->logits == long_logits);
+    CHECK(v.verdict == long_verdict.verdict && v.danger_p == long_verdict.danger_p &&
+          v.explicit_p == long_verdict.explicit_p);
     hm_armor_close(armor);
 }

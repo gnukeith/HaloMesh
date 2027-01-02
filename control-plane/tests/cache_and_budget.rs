@@ -2,8 +2,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use halomesh_control_plane::prefix::{
-    BudgetError, CHECKPOINT_BYTES, Claim, CoalesceKey, MemoryBudget, PAGE_PAYLOAD_BYTES,
-    PAGE_TOKENS, POOL_KV, PrefixCache, PrefixCoalescer, PrefixError, WARM_TOOL_PIN_LIMIT,
+    BudgetError, CHECKPOINT_BYTES, Claim, CoalesceKey, DIVERGENCE_SCOPE_CAP, MemoryBudget,
+    PAGE_PAYLOAD_BYTES, PAGE_TOKENS, POOL_KV, PrefixCache, PrefixCoalescer, PrefixError,
+    WARM_TOOL_PIN_LIMIT,
 };
 
 const TOK: [u8; 32] = [7; 32];
@@ -339,6 +340,100 @@ fn purge_reclaims_live_checkpoint_on_final_release() {
     assert_eq!(cache.checkpoint_count(), 0);
     assert_eq!(kv_used(&cache), 0);
     let _ = cp;
+}
+
+#[test]
+fn pending_purge_fence_denies_acquire_until_last_lease_releases() {
+    let mut cache = cache_with(64 * 1024 * 1024);
+    let cp = cache
+        .insert_checkpoint(52, 1, TOK, vec![1, 2, 3])
+        .expect("insert");
+    let hit = cache
+        .acquire_prefix(52, 1, TOK, &[1, 2, 3])
+        .expect("lookup")
+        .expect("hit");
+    assert_eq!(cache.purge_user(52).expect("purge"), 0);
+    assert!(cache.is_purge_pending(52));
+    assert!(!cache.contains_complete(52, 1, TOK, &[1, 2, 3]));
+    assert!(matches!(
+        cache.pin_warm(52, cp),
+        Err(PrefixError::AccessDenied)
+    ));
+    assert!(matches!(
+        cache.insert_checkpoint(52, 1, TOK, vec![4]),
+        Err(PrefixError::AccessDenied)
+    ));
+    assert!(
+        cache
+            .acquire_prefix(52, 1, TOK, &[1, 2, 3])
+            .expect("fenced lookup")
+            .is_none(),
+        "pending purge must deny new acquires even while pages are pinned"
+    );
+    assert!(cache.is_purge_pending(52));
+    assert!(
+        cache
+            .release_checkpoint(52, hit.checkpoint_id)
+            .expect("release")
+    );
+    assert!(!cache.is_purge_pending(52));
+    assert_eq!(cache.checkpoint_count(), 0);
+    assert_eq!(kv_used(&cache), 0);
+    assert!(cache.insert_checkpoint(52, 1, TOK, vec![4]).is_ok());
+}
+
+#[tokio::test]
+async fn pending_purge_fence_denies_coalescer_claim() {
+    let coalescer = PrefixCoalescer::new();
+    let key = CoalesceKey {
+        owner: 53,
+        model: 9,
+        tokenizer: TOK,
+        prefix_hash: [9; 32],
+    };
+    coalescer.set_pending_purge(53, true);
+    assert!(matches!(coalescer.claim(key), Claim::Denied));
+    coalescer.set_pending_purge(53, false);
+    assert!(matches!(coalescer.claim(key), Claim::Leader(_)));
+}
+
+#[test]
+fn divergence_tracker_reports_first_diff_page_and_purges_owner() {
+    let mut cache = cache_with(64 * 1024 * 1024);
+    let base: Vec<u32> = (0..300u32).collect();
+    let first = cache.observe_prefix_divergence(61, 7, TOK, &base, Some(128));
+    assert_eq!(first.first_diff_page, -1);
+    assert!(!first.diverged_before_system_tools);
+    assert_eq!(first.hit_ratio_milli, 0);
+    let same = cache.observe_prefix_divergence(61, 7, TOK, &base, Some(128));
+    assert_eq!(same.first_diff_page, -1);
+    assert!(!same.diverged_before_system_tools);
+    assert_eq!(same.hit_ratio_milli, 1000);
+
+    let mut early = base.clone();
+    early[3] = 99_999;
+    let early_stats = cache.observe_prefix_divergence(61, 7, TOK, &early, Some(128));
+    assert_eq!(early_stats.first_diff_page, 0);
+    assert!(early_stats.diverged_before_system_tools);
+    assert_eq!(early_stats.hit_ratio_milli, 0);
+
+    let mut late = early.clone();
+    late[130] = 88_888;
+    let late_stats = cache.observe_prefix_divergence(61, 7, TOK, &late, Some(128));
+    assert_eq!(late_stats.first_diff_page, 1);
+    assert!(!late_stats.diverged_before_system_tools);
+    assert_eq!(late_stats.hit_ratio_milli, 500);
+
+    let other_user = cache.observe_prefix_divergence(62, 7, TOK, &base, Some(128));
+    assert_eq!(other_user.first_diff_page, -1);
+    assert_eq!(cache.divergence_scope_count(), 2);
+    cache.purge_user(61).expect("purge");
+    assert_eq!(cache.divergence_scope_count(), 1);
+
+    for owner in 100..200u32 {
+        cache.observe_prefix_divergence(owner, 7, TOK, &base, Some(128));
+    }
+    assert_eq!(cache.divergence_scope_count(), DIVERGENCE_SCOPE_CAP);
 }
 
 #[test]
