@@ -64,7 +64,7 @@ struct NemoHost {
     NemoRun runs[HM_STEP_MAX_SLOTS];
     float gate[size_t(kMaxRows) * nemo::kExperts], head[size_t(kHeadChunk) * nemo::kV];
     uint32_t ids[kRoutes], route_map[kRoutes], expert_rows[kRoutes], expert_dest[kRoutes];
-    float weights[kRoutes], expert_weights[kRoutes];
+    float expert_weights[kRoutes], weights[kRoutes];
     uint32_t emit[kMaxRows], offset[nemo::kExperts + 1];
 
     bool group_routes(uint32_t rows, uint32_t begin, uint32_t end);
@@ -95,7 +95,6 @@ struct NemoScratch {
     float *expert_in = nullptr;          // [rows][kLatent] F32 MXFP4 routed input
     float *expert_mid = nullptr;         // [rows][kMoeF] F32 up output -> in-place activation
     float *expert_down = nullptr;        // [rows][kLatent]
-    uint32_t *expert_rows = nullptr;     // [rows]
     float *idx_w = nullptr;              // [rows][kIdxHeads] prescaled indexer weights
     int32_t *idx_topk = nullptr;         // [rows][2048] sorted ascending IDs
     float *idx_scores = nullptr;         // [32M] chunk scores
@@ -112,6 +111,12 @@ struct NemoScratch {
     size_t ag_bytes = 0;
     NemoHost *host = nullptr;
     hm_engine_status_t allocate_host();
+
+    // After the gate readback fence, reuse the logits for three route planes.
+    uint32_t *expert_rows() const { return reinterpret_cast<uint32_t *>(gate_full); }
+    uint32_t *expert_dest() const { return reinterpret_cast<uint32_t *>(gate_full + NemoHost::kRoutes); }
+    float *expert_w() const { return gate_full + 2 * NemoHost::kRoutes; }
+    hm_engine_status_t upload_routes(uint32_t count, void *stream);
 };
 
 // loader (nemo.cpp)
@@ -121,9 +126,6 @@ hm_engine_status_t nemo_load_shards(Engine &e, const hm_load_shards_req_t &req,
 hm_engine_status_t nemo_workspace_init(Engine &e);
 hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_t cb,
                                         void *ctx);
-#if HM_NEMO_NANO
-hm_engine_status_t nemo_solo_step(Engine &e, const StepPlan &plan, hm_token_cb_t cb, void *ctx);
-#endif
 hm_engine_status_t nemo_seq_init(Engine &e, SeqState &s);
 hm_engine_status_t nemo_seq_free(Engine &e, SeqState &s);
 
@@ -137,10 +139,9 @@ hm_engine_status_t tokenizer_load_nemo(Engine &e, const nemo::TokenizerMeta &met
 namespace ops {
 void f32w_mm(const float *x, const float *w, float *y, uint32_t m, uint32_t n, uint32_t k);
 #if HM_NEMO_NANO
-void weighted_row(const float *down, const float *host_weights, float *dst);
 void q8_embed(const TensorRef &w, const uint32_t *tokens, float *out, uint32_t rows);
 #endif
-[[nodiscard]] bool nemo_linear(const float *x, const uint8_t *w, float *y, uint32_t m, uint32_t n,
+void nemo_linear(const float *x, const uint8_t *w, float *y, uint32_t m, uint32_t n,
                    uint32_t k, uint32_t y_stride);
 void rmsnorm_f32(const float *x, const float *w, float *y, uint32_t rows, uint32_t width,
                  float eps);
@@ -152,9 +153,9 @@ void hc_read_norm(const float *streams, const float *read, const float *norm, fl
 void hc_write(float *streams, const uint8_t *mix, const float *write, const float *update_f32,
               uint32_t rows, uint32_t width);
 void expand_streams(const float *x, float *streams, uint32_t rows);
-[[nodiscard]] bool conv1d_silu(float *mixed, const float *w, float *state, const NemoRun *runs,
+void conv1d_silu(float *mixed, const float *w, float *state, const NemoRun *runs,
                  uint32_t nruns, uint32_t layer);
-[[nodiscard]] bool gdp(const float *mixed, const float *alpha, const float *beta, const float *gate,
+void gdp(const float *mixed, const float *alpha, const float *beta, const float *gate,
          const float *ssm_a, const float *dt, const float *norm, float *out,
          const NemoRun *runs, uint32_t nruns, uint32_t layer, float decay_min, float rms_eps);
 void gather_rows_f32(const float *src, uint32_t src_cols, const uint32_t *rows, uint32_t count,

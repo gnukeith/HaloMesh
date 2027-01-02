@@ -899,20 +899,9 @@ size_t nemo_model_meta_bytes(const ModelMeta &meta) {
     return total;
 }
 
-#if HM_NEMO_NANO
-void pack_shared_down_row(uint8_t *dst, const uint8_t *row, uint32_t y) {
-    size_t base = 0;
-    for (size_t blocks : kSharedBlocks) {
-        const size_t width = blocks * 34;
-        std::memcpy(dst + base * kD + width * y, row + base, width);
-        base += width;
-    }
-}
-#endif
-
-bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out, bool solo) {
+bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out) {
     out = {};
-    if (rank >= 3 || (solo && (rank != 0 || !HM_NEMO_NANO))) return false;
+    if (rank >= 3) return false;
     const auto schema = schema_map();
     std::unordered_map<std::string, Split> splits;
     for (const auto &b : expected_2d_binds()) splits.emplace(b.name, b.split);
@@ -924,7 +913,7 @@ bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out, bool solo) {
         const std::string name = entry.first.substr(3);
         if (is_expert_table_name(name)) continue;
         auto sit = splits.find(name);
-        const Split split = solo || sit == splits.end() ? Split::Full : sit->second;
+        const Split split = sit == splits.end() ? Split::Full : sit->second;
         const RankSlice rs = plan_slice(t, rank, split);
         if (!rs.bytes) return false;
         cursor = (cursor + 255u) / 256u * 256u;
@@ -933,7 +922,7 @@ bool nemo_arena_accounting(uint32_t rank, NemoArenaAccounting &out, bool solo) {
         binds_bytes += bytes;
         ++bind_count;
     }
-    const uint32_t nex = solo ? kExperts : kExpertEnd[rank] - kExpertBegin[rank];
+    const uint32_t nex = kExpertEnd[rank] - kExpertBegin[rank];
     uint64_t experts_bytes = 0;
     uint32_t expert_tables = 0;
     for (int li = 0; li < kLayers; ++li) {

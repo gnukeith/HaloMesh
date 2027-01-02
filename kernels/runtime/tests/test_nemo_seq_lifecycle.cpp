@@ -45,6 +45,8 @@ int mock_stream;
 unsigned malloc_calls;
 unsigned memset_calls;
 unsigned fence_calls;
+unsigned route_copies;
+bool reject_route_copy;
 unsigned fence_failures;
 unsigned free_calls;
 unsigned stream_destroys;
@@ -168,8 +170,15 @@ extern "C" hipError_t hipMemcpyAsync(void *, const void *, size_t, hipMemcpyKind
                                      hipStream_t) {
     return hipSuccess;
 }
-extern "C" hipError_t hipMemcpy2DAsync(void *, size_t, const void *, size_t, size_t, size_t,
-                                       hipMemcpyKind, hipStream_t) {
+extern "C" hipError_t hipMemcpy2DAsync(void *dst, size_t dp, const void *src, size_t sp,
+                                       size_t width, size_t height, hipMemcpyKind kind,
+                                       hipStream_t stream) {
+    CHECK(kind == hipMemcpyHostToDevice && stream == reinterpret_cast<hipStream_t>(&mock_stream));
+    ++route_copies;
+    if (reject_route_copy) return hipErrorInvalidValue;
+    for (size_t i = 0; i < height; ++i)
+        std::memcpy(static_cast<uint8_t *>(dst) + dp * i,
+                    static_cast<const uint8_t *>(src) + sp * i, width);
     return hipSuccess;
 }
 
@@ -1022,6 +1031,36 @@ void test_route_order() {
     CHECK(!h->group_routes(1, 0, 171));
 }
 
+void test_route_upload() {
+    auto h = std::make_unique<NemoHost>();
+    for (size_t i = 0; i < NemoHost::kRoutes; ++i) {
+        h->ids[i] = i % nemo::kExpertEnd[0];
+        h->weights[i] = -float(i);
+    }
+    NemoScratch ws;
+    ws.host = h.get();
+    std::vector<float> gate(size_t(kMaxRows) * nemo::kExperts);
+    ws.gate_full = gate.data();
+    for (uint32_t n : {0u, 1u, 73u, uint32_t(kMaxRows)}) {
+        CHECK(h->group_routes(n, 0, nemo::kExpertEnd[0]));
+        const auto count = h->offset[nemo::kExpertEnd[0]];
+        CHECK(count == n * nemo::kTopK);
+        route_copies = 0;
+        std::fill(gate.begin(), gate.end(), 1.f);
+        CHECK(ws.upload_routes(count, &mock_stream) == HM_ENGINE_OK);
+        CHECK(route_copies == (count ? 1u : 0u));
+        const size_t bytes = count * sizeof(uint32_t);
+        CHECK(std::memcmp(ws.expert_rows(), h->expert_rows, bytes) == 0);
+        CHECK(std::memcmp(ws.expert_dest(), h->expert_dest, bytes) == 0);
+        CHECK(std::memcmp(ws.expert_w(), h->expert_weights, bytes) == 0);
+        CHECK(gate[2 * NemoHost::kRoutes + count] == 1.f);
+    }
+    CHECK(ws.upload_routes(NemoHost::kRoutes + 1, &mock_stream) == HM_ENGINE_E_CAPACITY);
+    reject_route_copy = true;
+    CHECK(ws.upload_routes(1, &mock_stream) == HM_ENGINE_E_HIP);
+    reject_route_copy = false;
+}
+
 void test_native_cleanup_retry() {
     for (unsigned fault = 0; fault < 9; ++fault) {
         reset_mock();
@@ -1076,6 +1115,7 @@ int main() {
     test_workspace_bounds();
     test_nemo_budget_sequence();
     test_route_order();
+    test_route_upload();
     test_host_lifetime();
     test_native_revoke();
     test_nemo_cancel_before_revoke();
