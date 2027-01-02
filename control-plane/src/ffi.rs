@@ -87,17 +87,11 @@ pub const HM_DRAFT_SOURCE_TEMPLATE: u32 = 2;
 pub const HM_DRAFT_SOURCE_POOL: u32 = 3;
 pub const HM_ENGINE_WORLD_RANK: u32 = 0;
 pub const HM_ARMOR_MAX_CALLS: usize = 8;
-/// Native `d1-2B` packed prompt cap enforced before any FabricGate lease.
-pub const HM_ARMOR_MAX_TOKENS: usize = 2048;
 pub const DEFAULT_MAX_BATCH_SEQS: usize = 64;
 pub const HM_MAX_BATCH_SEQS: usize = HM_STEP_MAX_SLOTS;
 const HM_ENGINE_E_RDMA: c_int = 4;
 const HM_ARMOR_OK: c_int = 0;
 const HM_ARMOR_ERR_TIMEOUT: c_int = -3;
-const HM_ARMOR_ERR_OVER_TOKEN_BUDGET: c_int = -9;
-const HM_ARMOR_ERR_CANCELLED: c_int = -10;
-const HM_ARMOR_ERR_AMBIGUOUS_HISTORY: c_int = -11;
-const HM_ARMOR_DEFAULT_TIMEOUT_MS: u64 = 80;
 const HM_ARMOR_ALLOW: c_int = 0;
 const HM_ARMOR_SOFT_DENY: c_int = 1;
 const HM_ARMOR_FABRIC_IDLE: c_int = 0;
@@ -512,29 +506,13 @@ pub type HmArmorOpenFn = unsafe extern "C" fn(
 ) -> c_int;
 pub type HmArmorCloseFn = unsafe extern "C" fn(armor: *mut c_void);
 pub type HmArmorSetFabricStateFn = unsafe extern "C" fn(armor: *mut c_void, state: c_int);
-/// Extended guard ABI with cooperative cancellation and optional calibrated
-/// thresholds (`thresholds == NULL` selects library defaults).
-pub type HmArmorGuardToolCallsExFn = unsafe extern "C" fn(
+pub type HmArmorGuardToolCallsFn = unsafe extern "C" fn(
     armor: *mut c_void,
     trusted_user_request: *const c_char,
     calls: *const HmArmorToolCall,
     n_calls: usize,
     out: *mut HmArmorCallVerdict,
     timeout_ms: u32,
-    cancel_flag: *const u32,
-    thresholds: *const c_void,
-    err: *mut c_char,
-    err_len: usize,
-) -> c_int;
-/// Exact `D1Tokenizer` token-budget preflight. Must not acquire FabricGate,
-/// FairMutex, or run any model forward pass.
-pub type HmArmorPreflightFn = unsafe extern "C" fn(
-    armor: *mut c_void,
-    trusted_user_request: *const c_char,
-    calls: *const HmArmorToolCall,
-    n_calls: usize,
-    out_packed_tokens: *mut u32,
-    cancel_flag: *const u32,
     err: *mut c_char,
     err_len: usize,
 ) -> c_int;
@@ -3885,34 +3863,6 @@ pub struct ArmorJob {
     pub d1_attention: &'static str,
 }
 
-/// Cooperative cancellation flag shared with the native Armor worker.
-#[derive(Debug, Default)]
-pub struct ArmorCancel {
-    flag: AtomicU32,
-}
-
-impl ArmorCancel {
-    pub fn new() -> Self {
-        Self {
-            flag: AtomicU32::new(0),
-        }
-    }
-
-    pub fn cancel(&self) {
-        self.flag.store(1, Ordering::Release);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Acquire) != 0
-    }
-
-    fn as_ptr(&self) -> *const u32 {
-        (&self.flag as *const AtomicU32).cast::<u32>()
-    }
-}
-
-const _: () = assert!(size_of::<ArmorCancel>() == size_of::<u32>());
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArmorVerdict {
     Allow,
@@ -3923,18 +3873,12 @@ pub const ARMOR_FAIL_NONE: u32 = 0;
 pub const ARMOR_FAIL_UNAVAILABLE: u32 = 1;
 pub const ARMOR_FAIL_WORKER: u32 = 2;
 pub const ARMOR_FAIL_TIMEOUT: u32 = 3;
-pub const ARMOR_FAIL_OVER_TOKEN_BUDGET: u32 = 4;
-pub const ARMOR_FAIL_AMBIGUOUS_HISTORY: u32 = 5;
-pub const ARMOR_FAIL_CANCELLED: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArmorError {
     Unavailable,
     Failed(String),
     TimedOut,
-    OverTokenBudget(String),
-    AmbiguousHistory(String),
-    Cancelled,
 }
 
 impl ArmorError {
@@ -3944,37 +3888,13 @@ impl ArmorError {
         match self {
             Self::Unavailable => ARMOR_FAIL_UNAVAILABLE,
             Self::Failed(_) => ARMOR_FAIL_WORKER,
-            Self::TimedOut | Self::Cancelled => ARMOR_FAIL_TIMEOUT,
-            Self::OverTokenBudget(_) => ARMOR_FAIL_OVER_TOKEN_BUDGET,
-            Self::AmbiguousHistory(_) => ARMOR_FAIL_AMBIGUOUS_HISTORY,
+            Self::TimedOut => ARMOR_FAIL_TIMEOUT,
         }
     }
 }
 
-fn armor_error_from_status(status: c_int, operation: &str, err: &[c_char]) -> ArmorError {
-    let detail = c_buffer_string(err);
-    match status {
-        HM_ARMOR_ERR_TIMEOUT => ArmorError::TimedOut,
-        HM_ARMOR_ERR_OVER_TOKEN_BUDGET => ArmorError::OverTokenBudget(detail),
-        HM_ARMOR_ERR_CANCELLED => ArmorError::Cancelled,
-        HM_ARMOR_ERR_AMBIGUOUS_HISTORY => ArmorError::AmbiguousHistory(detail),
-        other => ArmorError::Failed(format!("{operation} failed with status {other}: {detail}")),
-    }
-}
-
 pub trait ArmorGuard: Send + Sync {
-    /// Exact native token-budget preflight; must run before FabricGate.
-    fn preflight_tool_calls(&self, job: &ArmorJob, cancel: &ArmorCancel) -> Result<(), ArmorError>;
-
     fn inspect_tool_calls(&self, job: &ArmorJob) -> Result<ArmorVerdict, ArmorError>;
-
-    /// Deadline- and cancellation-aware variant used by the async gate.
-    fn inspect_tool_calls_cancellable(
-        &self,
-        job: &ArmorJob,
-        deadline: Instant,
-        cancel: &ArmorCancel,
-    ) -> Result<ArmorVerdict, ArmorError>;
 
     fn is_available(&self) -> bool {
         true
@@ -3989,24 +3909,7 @@ pub trait ArmorGuard: Send + Sync {
 pub struct UnavailableArmor;
 
 impl ArmorGuard for UnavailableArmor {
-    fn preflight_tool_calls(
-        &self,
-        _job: &ArmorJob,
-        _cancel: &ArmorCancel,
-    ) -> Result<(), ArmorError> {
-        Err(ArmorError::Unavailable)
-    }
-
     fn inspect_tool_calls(&self, _job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
-        Err(ArmorError::Unavailable)
-    }
-
-    fn inspect_tool_calls_cancellable(
-        &self,
-        _job: &ArmorJob,
-        _deadline: Instant,
-        _cancel: &ArmorCancel,
-    ) -> Result<ArmorVerdict, ArmorError> {
         Err(ArmorError::Unavailable)
     }
 
@@ -4025,8 +3928,7 @@ pub struct LiveArmorConfig {
 
 pub struct LiveArmorGuard {
     armor: *mut c_void,
-    preflight_calls: HmArmorPreflightFn,
-    guard_calls_ex: HmArmorGuardToolCallsExFn,
+    guard_calls: HmArmorGuardToolCallsFn,
     set_fabric_state: HmArmorSetFabricStateFn,
     close: HmArmorCloseFn,
     timeout_ms: u32,
@@ -4045,10 +3947,8 @@ impl LiveArmorGuard {
         let close: HmArmorCloseFn = lib.required_symbol(c"hm_armor_close")?;
         let set_fabric_state: HmArmorSetFabricStateFn =
             lib.required_symbol(c"hm_armor_set_fabric_state")?;
-        let preflight_calls: HmArmorPreflightFn =
-            lib.required_symbol(c"hm_armor_guard_preflight")?;
-        let guard_calls_ex: HmArmorGuardToolCallsExFn =
-            lib.required_symbol(c"hm_armor_guard_tool_calls_ex")?;
+        let guard_calls: HmArmorGuardToolCallsFn =
+            lib.required_symbol(c"hm_armor_guard_tool_calls")?;
         let model_dir = c_string(&config.model_dir, "armor model dir")?;
         let cfg = HmArmorConfig {
             model_dir: model_dir.as_ptr(),
@@ -4078,8 +3978,7 @@ impl LiveArmorGuard {
         }
         Ok(Self {
             armor,
-            preflight_calls,
-            guard_calls_ex,
+            guard_calls,
             set_fabric_state,
             close,
             timeout_ms: config.timeout_ms,
@@ -4088,46 +3987,8 @@ impl LiveArmorGuard {
     }
 }
 
-struct ArmorChunkStrings {
-    tools: Vec<CString>,
-    arguments: Vec<CString>,
-}
-
-impl ArmorChunkStrings {
-    fn new(calls: &[ArmorCall]) -> Result<Self, ArmorError> {
-        let mut tools = Vec::with_capacity(calls.len());
-        let mut arguments = Vec::with_capacity(calls.len());
-        for call in calls {
-            tools.push(CString::new(call.name.as_str()).map_err(|_| {
-                ArmorError::Failed("armor tool name contains a NUL byte".to_owned())
-            })?);
-            arguments.push(CString::new(call.arguments_json.as_str()).map_err(|_| {
-                ArmorError::Failed("armor tool arguments contain a NUL byte".to_owned())
-            })?);
-        }
-        Ok(Self { tools, arguments })
-    }
-
-    fn c_calls(&self) -> Vec<HmArmorToolCall> {
-        self.tools
-            .iter()
-            .zip(self.arguments.iter())
-            .map(|(tool, arguments_json)| HmArmorToolCall {
-                call_id: std::ptr::null(),
-                tool: tool.as_ptr(),
-                arguments_json: arguments_json.as_ptr(),
-            })
-            .collect()
-    }
-}
-
-impl LiveArmorGuard {
-    fn inspect_with_deadline(
-        &self,
-        job: &ArmorJob,
-        deadline: Instant,
-        cancel: &ArmorCancel,
-    ) -> Result<ArmorVerdict, ArmorError> {
+impl ArmorGuard for LiveArmorGuard {
+    fn inspect_tool_calls(&self, job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
         if job.calls.is_empty() {
             return Ok(ArmorVerdict::Allow);
         }
@@ -4136,16 +3997,25 @@ impl LiveArmorGuard {
         // SAFETY: `self.armor` is a live guard owned by `self`.
         unsafe { (self.set_fabric_state)(self.armor, HM_ARMOR_FABRIC_IDLE) };
         for chunk in job.calls.chunks(HM_ARMOR_MAX_CALLS) {
-            if cancel.is_cancelled() {
-                return Err(ArmorError::Cancelled);
+            let mut tools = Vec::with_capacity(chunk.len());
+            let mut arguments = Vec::with_capacity(chunk.len());
+            for call in chunk {
+                tools.push(CString::new(call.name.as_str()).map_err(|_| {
+                    ArmorError::Failed("armor tool name contains a NUL byte".to_owned())
+                })?);
+                arguments.push(CString::new(call.arguments_json.as_str()).map_err(|_| {
+                    ArmorError::Failed("armor tool arguments contain a NUL byte".to_owned())
+                })?);
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(ArmorError::TimedOut);
-            }
-            let timeout_ms = u32::try_from(remaining.as_millis().max(1)).unwrap_or(u32::MAX);
-            let strings = ArmorChunkStrings::new(chunk)?;
-            let c_calls = strings.c_calls();
+            let c_calls: Vec<HmArmorToolCall> = tools
+                .iter()
+                .zip(arguments.iter())
+                .map(|(tool, arguments_json)| HmArmorToolCall {
+                    call_id: std::ptr::null(),
+                    tool: tool.as_ptr(),
+                    arguments_json: arguments_json.as_ptr(),
+                })
+                .collect();
             let mut verdicts = vec![
                 HmArmorCallVerdict {
                     verdict: HM_ARMOR_ALLOW,
@@ -4157,27 +4027,27 @@ impl LiveArmorGuard {
             ];
             let mut err: [c_char; 512] = [0; 512];
             // SAFETY: all pointers live for the synchronous call and `verdicts`
-            // has one output entry per call. `cancel` is a live aligned flag.
+            // has one output entry per call.
             let status = unsafe {
-                (self.guard_calls_ex)(
+                (self.guard_calls)(
                     self.armor,
                     request.as_ptr(),
                     c_calls.as_ptr(),
                     c_calls.len(),
                     verdicts.as_mut_ptr(),
-                    timeout_ms,
-                    cancel.as_ptr(),
-                    std::ptr::null(),
+                    self.timeout_ms,
                     err.as_mut_ptr(),
                     err.len(),
                 )
             };
+            if status == HM_ARMOR_ERR_TIMEOUT {
+                return Err(ArmorError::TimedOut);
+            }
             if status != HM_ARMOR_OK {
-                return Err(armor_error_from_status(
-                    status,
-                    "hm_armor_guard_tool_calls_ex",
-                    &err,
-                ));
+                return Err(ArmorError::Failed(format!(
+                    "hm_armor_guard_tool_calls failed with status {status}: {}",
+                    c_buffer_string(&err)
+                )));
             }
             for verdict in &verdicts {
                 match verdict.verdict {
@@ -4193,88 +4063,13 @@ impl LiveArmorGuard {
                     }
                     other => {
                         return Err(ArmorError::Failed(format!(
-                            "hm_armor_guard_tool_calls_ex returned unknown verdict {other}"
+                            "hm_armor_guard_tool_calls returned unknown verdict {other}"
                         )));
                     }
                 }
             }
         }
         Ok(ArmorVerdict::Allow)
-    }
-}
-
-impl ArmorGuard for LiveArmorGuard {
-    fn preflight_tool_calls(&self, job: &ArmorJob, cancel: &ArmorCancel) -> Result<(), ArmorError> {
-        if job.calls.is_empty() {
-            return Ok(());
-        }
-        let request = CString::new(job.user_prompt.as_str())
-            .map_err(|_| ArmorError::Failed("armor user prompt contains a NUL byte".to_owned()))?;
-        for chunk in job.calls.chunks(HM_ARMOR_MAX_CALLS) {
-            if cancel.is_cancelled() {
-                return Err(ArmorError::Cancelled);
-            }
-            let strings = ArmorChunkStrings::new(chunk)?;
-            let c_calls = strings.c_calls();
-            let mut packed_tokens: u32 = 0;
-            let mut err: [c_char; 512] = [0; 512];
-            // SAFETY: all pointers live for the synchronous call; `cancel` is a
-            // live aligned flag and `packed_tokens` is a valid out pointer.
-            let status = unsafe {
-                (self.preflight_calls)(
-                    self.armor,
-                    request.as_ptr(),
-                    c_calls.as_ptr(),
-                    c_calls.len(),
-                    &mut packed_tokens,
-                    cancel.as_ptr(),
-                    err.as_mut_ptr(),
-                    err.len(),
-                )
-            };
-            if status != HM_ARMOR_OK {
-                return Err(armor_error_from_status(
-                    status,
-                    "hm_armor_guard_preflight",
-                    &err,
-                ));
-            }
-            if packed_tokens == 0 {
-                return Err(ArmorError::Failed(
-                    "hm_armor_guard_preflight returned zero packed tokens".to_owned(),
-                ));
-            }
-            if packed_tokens as usize > HM_ARMOR_MAX_TOKENS {
-                return Err(ArmorError::OverTokenBudget(format!(
-                    "packed prompt is {packed_tokens} tokens (limit {HM_ARMOR_MAX_TOKENS})"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn inspect_tool_calls(&self, job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
-        let timeout_ms = if self.timeout_ms == 0 {
-            HM_ARMOR_DEFAULT_TIMEOUT_MS
-        } else {
-            u64::from(self.timeout_ms)
-        };
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-        self.inspect_with_deadline(job, deadline, &ArmorCancel::new())
-    }
-
-    fn inspect_tool_calls_cancellable(
-        &self,
-        job: &ArmorJob,
-        deadline: Instant,
-        cancel: &ArmorCancel,
-    ) -> Result<ArmorVerdict, ArmorError> {
-        let deadline = if self.timeout_ms > 0 {
-            deadline.min(Instant::now() + Duration::from_millis(u64::from(self.timeout_ms)))
-        } else {
-            deadline
-        };
-        self.inspect_with_deadline(job, deadline, cancel)
     }
 
     fn is_available(&self) -> bool {
@@ -4700,58 +4495,12 @@ mod tests {
             ArmorError::Unavailable,
             ArmorError::Failed("x".to_owned()),
             ArmorError::TimedOut,
-            ArmorError::OverTokenBudget("over".to_owned()),
-            ArmorError::AmbiguousHistory("blank".to_owned()),
-            ArmorError::Cancelled,
         ] {
             assert_ne!(error.code(), ARMOR_FAIL_NONE);
         }
         assert_eq!(ArmorError::Unavailable.code(), ARMOR_FAIL_UNAVAILABLE);
         assert_eq!(ArmorError::Failed("x".to_owned()).code(), ARMOR_FAIL_WORKER);
         assert_eq!(ArmorError::TimedOut.code(), ARMOR_FAIL_TIMEOUT);
-        assert_eq!(
-            ArmorError::OverTokenBudget("over".to_owned()).code(),
-            ARMOR_FAIL_OVER_TOKEN_BUDGET
-        );
-        assert_eq!(
-            ArmorError::AmbiguousHistory("blank".to_owned()).code(),
-            ARMOR_FAIL_AMBIGUOUS_HISTORY
-        );
-        assert_eq!(ArmorError::Cancelled.code(), ARMOR_FAIL_TIMEOUT);
-    }
-
-    #[test]
-    fn armor_status_codes_map_to_distinct_fail_closed_errors() {
-        let mut err = [0 as c_char; 512];
-        let text = b"oversized_user_turn";
-        for (index, byte) in text.iter().copied().enumerate() {
-            err[index] = byte as c_char;
-        }
-        assert_eq!(
-            armor_error_from_status(-9, "preflight", &err),
-            ArmorError::OverTokenBudget("oversized_user_turn".to_owned())
-        );
-        assert_eq!(
-            armor_error_from_status(-10, "guard", &err),
-            ArmorError::Cancelled
-        );
-        assert_eq!(
-            armor_error_from_status(-11, "guard", &err),
-            ArmorError::AmbiguousHistory("oversized_user_turn".to_owned())
-        );
-        assert_eq!(
-            armor_error_from_status(-3, "guard", &err),
-            ArmorError::TimedOut
-        );
-        assert!(matches!(
-            armor_error_from_status(-1, "guard", &err),
-            ArmorError::Failed(_)
-        ));
-        let cancel = ArmorCancel::new();
-        assert!(!cancel.is_cancelled());
-        assert!(!cancel.as_ptr().is_null());
-        cancel.cancel();
-        assert!(cancel.is_cancelled());
     }
 
     #[test]
