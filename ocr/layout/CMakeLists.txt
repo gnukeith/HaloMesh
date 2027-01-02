@@ -62,23 +62,18 @@ else()
     endif()
 endif()
 
-add_library(halomesh_ocr_layout SHARED ${LAYOUT_SOURCES})
-target_include_directories(halomesh_ocr_layout
-    PUBLIC include "${HALOMESH_OCR_ABI_DIR}"
-    PRIVATE src
-)
-target_compile_options(halomesh_ocr_layout PRIVATE ${LAYOUT_CXX_FLAGS})
-target_link_options(halomesh_ocr_layout PRIVATE ${LAYOUT_LINK_FLAGS})
-target_link_libraries(halomesh_ocr_layout PRIVATE pthread)
+add_library(halomesh_ocr_layout_objects OBJECT ${LAYOUT_SOURCES})
+set_target_properties(halomesh_ocr_layout_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(halomesh_ocr_layout_objects PRIVATE src include "${HALOMESH_OCR_ABI_DIR}")
+target_compile_options(halomesh_ocr_layout_objects PRIVATE ${LAYOUT_CXX_FLAGS})
 
-add_library(halomesh_ocr_layout_static STATIC ${LAYOUT_SOURCES})
-target_include_directories(halomesh_ocr_layout_static
-    PUBLIC include "${HALOMESH_OCR_ABI_DIR}"
-    PRIVATE src
-)
-target_compile_options(halomesh_ocr_layout_static PRIVATE ${LAYOUT_CXX_FLAGS})
-target_link_options(halomesh_ocr_layout_static PRIVATE ${LAYOUT_LINK_FLAGS})
-target_link_libraries(halomesh_ocr_layout_static PRIVATE pthread)
+add_library(halomesh_ocr_layout SHARED $<TARGET_OBJECTS:halomesh_ocr_layout_objects>)
+add_library(halomesh_ocr_layout_static STATIC $<TARGET_OBJECTS:halomesh_ocr_layout_objects>)
+foreach(target halomesh_ocr_layout halomesh_ocr_layout_static)
+    target_include_directories(${target} PUBLIC include "${HALOMESH_OCR_ABI_DIR}")
+    target_link_options(${target} PRIVATE ${LAYOUT_LINK_FLAGS})
+    target_link_libraries(${target} PRIVATE pthread)
+endforeach()
 
 enable_testing()
 

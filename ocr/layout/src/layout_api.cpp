@@ -1,5 +1,6 @@
 #include "halomesh_ocr_layout.h"
 
+#include "cancellation.hpp"
 #include "config.hpp"
 #include "model.hpp"
 #include "ops.hpp"
@@ -13,13 +14,14 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace {
 
-void write_err(char *err, size_t err_len, const std::string &msg) noexcept {
+void write_err(char *err, size_t err_len, std::string_view msg) noexcept {
     if (!err || err_len == 0) return;
     const size_t n = msg.size() < (err_len - 1u) ? msg.size() : (err_len - 1u);
     if (n > 0) std::memcpy(err, msg.data(), n);
@@ -65,6 +67,12 @@ struct hm_layout_engine {
     std::unordered_set<ResultToken *> live_tokens;
 };
 
+void hm::layout::interrupt(hm_layout_engine_t *engine, uint64_t owner) {
+    std::lock_guard lock(engine->mu);
+    auto it = engine->owners.find(owner);
+    if (it != engine->owners.end()) ++it->second.cancel_epoch;
+}
+
 namespace {
 
 hm_ocr_status_t vtable_detect_page(void *ctx,
@@ -99,9 +107,14 @@ hm_ocr_status_t vtable_detect_page(void *ctx,
             write_err(err, err_len, "layout engine is closing");
             return HM_OCR_ERR_CANCELLED;
         }
-        OwnerState &os = eng->owners[owner_id];
-        my_epoch = os.cancel_epoch;
-        ++os.in_flight;
+        try {
+            OwnerState &os = eng->owners[owner_id];
+            my_epoch = os.cancel_epoch;
+            ++os.in_flight;
+        } catch (const std::bad_alloc &) {
+            write_err(err, err_len, "out of memory registering layout owner");
+            return HM_OCR_ERR_OOM;
+        }
         ++eng->total_in_flight;
     }
 
@@ -229,9 +242,9 @@ hm_ocr_status_t vtable_detect_page(void *ctx,
                 write_err(err, err_len, "layout detect cancelled during publish");
                 return HM_OCR_ERR_CANCELLED;
             }
+            eng->live_tokens.insert(tok.get());
             ++it->second.live_tokens;
             ResultToken *raw = tok.release();
-            eng->live_tokens.insert(raw);
             *out_regions = raw->regions.empty() ? nullptr : raw->regions.data();
             *out_count = raw->regions.size();
             *out_token = raw;
@@ -241,7 +254,7 @@ hm_ocr_status_t vtable_detect_page(void *ctx,
         write_err(err, err_len, "out of memory in layout detect_page");
         return HM_OCR_ERR_OOM;
     } catch (const std::exception &ex) {
-        write_err(err, err_len, std::string("layout detect_page error: ") + ex.what());
+        write_err(err, err_len, ex.what());
         return HM_OCR_ERR_LAYOUT;
     } catch (...) {
         write_err(err, err_len, "unknown exception in layout detect_page");
