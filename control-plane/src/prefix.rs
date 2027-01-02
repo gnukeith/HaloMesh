@@ -273,19 +273,8 @@ impl fmt::Display for PrefixError {
 
 impl std::error::Error for PrefixError {}
 
-/// Worst-case Nemo KV pages for one request. Native stores prompt rows plus
-/// one row per generated token except the final emitted token.
-pub(crate) fn nemo_request_pages(input_tokens: usize, max_tokens: u32) -> Option<u64> {
-    let trailing = usize::try_from(max_tokens.saturating_sub(1)).ok()?;
-    let rows = u64::try_from(input_tokens.checked_add(trailing)?).ok()?;
-    (rows > 0).then(|| rows.div_ceil(NEMO_PAGE_TOKENS))
-}
-
 /// Native KV pool page count matching the runtime's workspace checks.
-pub(crate) fn native_kv_pool_pages(
-    model_arch: ModelArch,
-    kv_pool_bytes: u64,
-) -> Result<u64, PrefixError> {
+fn native_kv_pool_pages(model_arch: ModelArch, kv_pool_bytes: u64) -> Result<u64, PrefixError> {
     let max_slots = u64::from(crate::ffi::HM_KV_PAGE_SLOTS);
     match model_arch {
         ModelArch::DeepSeekV4 => {

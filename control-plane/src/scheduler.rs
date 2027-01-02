@@ -14,17 +14,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-
 use crate::ffi::{
     Backend, BackendCompletion, BackendCompletionFn, BackendError, BatchRequest, BatchResult,
     DispatchTicket, ImageRecord, PrefixAttach, SamplingParams, TokenSink,
 };
 use crate::keys::{AuthContext, KeyStore};
 use crate::prefix::{
-    ACTIVE_WINDOW_RING_BYTES, BudgetError, COMPRESSOR_STATE_BYTES, DEFAULT_NATIVE_KV_POOL_BYTES,
-    MAX_IMAGE_ROWS, MemoryBudget, NEMO_SEQ_STATE_BYTES, POOL_ENGRAM, POOL_KV, native_kv_pool_pages,
-    nemo_request_pages,
+    ACTIVE_WINDOW_RING_BYTES, BudgetError, COMPRESSOR_STATE_BYTES, MAX_IMAGE_ROWS, MemoryBudget,
+    NEMO_SEQ_STATE_BYTES, POOL_ENGRAM, POOL_KV,
 };
 use crate::session::SessionRequest;
 use crate::speculation::{SpecConfig, SuffixSpeculator};
@@ -64,7 +61,6 @@ pub struct SchedulerConfig {
     pub suffix_max_k: u32,
     pub fairness_lead_cap: u32,
     pub model_arch: ModelArch,
-    pub native_kv_pool_bytes: u64,
 }
 
 impl Default for SchedulerConfig {
@@ -78,7 +74,6 @@ impl Default for SchedulerConfig {
             suffix_max_k: DEFAULT_SUFFIX_MAX_K,
             fairness_lead_cap: DEFAULT_FAIRNESS_LEAD_CAP,
             model_arch: ModelArch::DeepSeekV4,
-            native_kv_pool_bytes: DEFAULT_NATIVE_KV_POOL_BYTES,
         }
     }
 }
@@ -112,12 +107,6 @@ impl fmt::Display for SchedulerError {
 }
 
 impl std::error::Error for SchedulerError {}
-fn scheduler_backend_error(err: BackendError) -> SchedulerError {
-    match err {
-        BackendError::Capacity => SchedulerError::Capacity,
-        other => SchedulerError::Backend(other),
-    }
-}
 
 /// Temporal isolation gate between GPU decode and CPU/NPU bursts.
 pub struct FabricGate {
@@ -669,285 +658,65 @@ impl DrrPlanner {
     }
 }
 
-struct LeaseResources {
-    running: Arc<Mutex<u32>>,
-    budget: Arc<Mutex<MemoryBudget>>,
-    kv_bytes: Option<u64>,
-    running_held: bool,
-    resume_probe: Option<OwnedSemaphorePermit>,
-    page_permit: Option<OwnedSemaphorePermit>,
-}
-
-impl LeaseResources {
-    fn release(&mut self) {
-        if std::mem::replace(&mut self.running_held, false)
-            && let Ok(mut guard) = self.running.lock()
-        {
-            *guard = guard.saturating_sub(1);
-        }
-        if let Some(bytes) = self.kv_bytes.take()
-            && let Ok(mut budget) = self.budget.lock()
-        {
-            let _ = budget.release(POOL_KV, bytes);
-        }
-        drop(self.page_permit.take());
-    }
-}
-
-impl Drop for LeaseResources {
-    fn drop(&mut self) {
-        self.release();
-    }
-}
-
-struct LeaseTeardownStore {
-    broken: Arc<AtomicBool>,
-    pending: Mutex<Vec<LeaseResources>>,
-}
-
-/// Backend-owned sink that keeps native-live leases charged until engine
-/// teardown completes, including worker-panic unwinding.
-#[derive(Clone)]
-pub(crate) struct LeaseTeardown {
-    store: Arc<LeaseTeardownStore>,
-}
-
-impl LeaseTeardown {
-    pub(crate) fn new(broken: Arc<AtomicBool>) -> Self {
-        Self {
-            store: Arc::new(LeaseTeardownStore {
-                broken,
-                pending: Mutex::new(Vec::new()),
-            }),
-        }
-    }
-
-    fn is_broken(&self) -> bool {
-        self.store.broken.load(Ordering::Acquire)
-    }
-
-    fn defer(&self, resources: LeaseResources) {
-        self.store
-            .pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(resources);
-    }
-
-    pub(crate) fn release_all(&self) {
-        self.store
-            .pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-}
-
 /// Shared admission reservation released when a request completes, fails, or
 /// its parked session is evicted/revoked.
 pub struct AdmissionLease {
-    resources: Mutex<Option<LeaseResources>>,
-    page_quota: Option<Arc<Semaphore>>,
-    deferred_release: AtomicBool,
-    teardown: Mutex<Option<LeaseTeardown>>,
+    running: Arc<Mutex<u32>>,
+    budget: Arc<Mutex<MemoryBudget>>,
+    kv_bytes: Mutex<Option<u64>>,
+    running_held: AtomicBool,
 }
 
 impl fmt::Debug for AdmissionLease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let running_held = self
-            .resources
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|resources| resources.running_held))
-            .unwrap_or(false);
         f.debug_struct("AdmissionLease")
-            .field("running_held", &running_held)
+            .field("running_held", &self.running_held.load(Ordering::Acquire))
             .finish()
     }
 }
 
 impl AdmissionLease {
-    pub(crate) fn new(
-        running: Arc<Mutex<u32>>,
-        budget: Arc<Mutex<MemoryBudget>>,
-        page_quota: Option<Arc<Semaphore>>,
-        resume_probe: Option<OwnedSemaphorePermit>,
-    ) -> Self {
+    pub(crate) fn new(running: Arc<Mutex<u32>>, budget: Arc<Mutex<MemoryBudget>>) -> Self {
         Self {
-            resources: Mutex::new(Some(LeaseResources {
-                running,
-                budget,
-                kv_bytes: None,
-                running_held: resume_probe.is_none(),
-                resume_probe,
-                page_permit: None,
-            })),
-            page_quota,
-            deferred_release: AtomicBool::new(false),
-            teardown: Mutex::new(None),
+            running,
+            budget,
+            kv_bytes: Mutex::new(None),
+            running_held: AtomicBool::new(true),
         }
-    }
-
-    pub(crate) fn attach_teardown(&self, teardown: LeaseTeardown) {
-        if let Ok(mut slot) = self.teardown.lock()
-            && slot.is_none()
-        {
-            *slot = Some(teardown);
-        }
-    }
-
-    pub(crate) fn resume_only(&self) -> bool {
-        self.resources.lock().ok().is_none_or(|guard| {
-            guard
-                .as_ref()
-                .is_none_or(|resources| resources.resume_probe.is_some())
-        })
-    }
-
-    pub(crate) fn reserve_pages(&self, pages: u64, credit: Option<&AdmissionLease>) -> bool {
-        let Some(quota) = self.page_quota.as_ref() else {
-            return false;
-        };
-        let Ok(pages) = u32::try_from(pages) else {
-            return false;
-        };
-        if pages == 0 {
-            return false;
-        }
-        let Ok(mut guard) = self.resources.lock() else {
-            return false;
-        };
-        let Some(resources) = guard.as_mut() else {
-            return false;
-        };
-        if let Some(credit) = credit {
-            let Ok(mut parked) = credit.resources.lock() else {
-                return false;
-            };
-            let Some(old) = parked.as_mut() else {
-                return false;
-            };
-            let Some(permit) = old.page_permit.as_mut() else {
-                return false;
-            };
-            if !old.running_held
-                || old.kv_bytes != Some(NEMO_SEQ_STATE_BYTES)
-                || !Arc::ptr_eq(&old.running, &resources.running)
-                || !Arc::ptr_eq(&old.budget, &resources.budget)
-                || !Arc::ptr_eq(permit.semaphore(), quota)
-            {
-                return false;
-            }
-            // The worker verified an extension of this exact history. Grow
-            // before taking ownership so a refusal leaves the old lease intact.
-            if pages as usize > permit.num_permits() {
-                let extra = pages - permit.num_permits() as u32;
-                let Ok(extra) = quota.clone().try_acquire_many_owned(extra) else {
-                    return false;
-                };
-                permit.merge(extra);
-            }
-            std::mem::swap(resources, old);
-            return true;
-        }
-        if !resources.running_held || resources.kv_bytes != Some(NEMO_SEQ_STATE_BYTES) {
-            return false;
-        }
-        if let Some(permit) = resources.page_permit.as_ref() {
-            return permit.num_permits() >= pages as usize;
-        }
-        let Ok(permit) = quota.clone().try_acquire_many_owned(pages) else {
-            return false;
-        };
-        resources.page_permit = Some(permit);
-        true
-    }
-
-    pub(crate) fn shrink_pages(&self, pages: u64) {
-        if self.deferred_release.load(Ordering::Acquire) {
-            return;
-        }
-        let Ok(pages) = usize::try_from(pages) else {
-            return;
-        };
-        if pages == 0 {
-            return;
-        }
-        let Ok(mut guard) = self.resources.lock() else {
-            return;
-        };
-        let Some(resources) = guard.as_mut() else {
-            return;
-        };
-        let Some(permit) = resources.page_permit.as_mut() else {
-            return;
-        };
-        let current = permit.num_permits();
-        if pages >= current {
-            return;
-        }
-        if let Some(excess) = permit.split(current - pages) {
-            drop(excess);
-        }
-    }
-
-    /// Keep this lease charged across native teardown when a cancel could not
-    /// free its engine sequence. The final drop still releases it.
-    pub(crate) fn retain_until_teardown(&self) {
-        self.deferred_release.store(true, Ordering::Release);
     }
 
     pub(crate) fn reserve_kv(&self, delta: u64) -> Result<(), BudgetError> {
-        let mut guard = self
-            .resources
-            .lock()
-            .map_err(|_| BudgetError::BrokenInvariant)?;
-        let resources = guard.as_mut().ok_or(BudgetError::BrokenInvariant)?;
-        let mut budget = resources
+        let mut budget = self
             .budget
             .lock()
             .map_err(|_| BudgetError::BrokenInvariant)?;
         budget.try_reserve(POOL_KV, delta)?;
-        resources.kv_bytes = Some(delta);
+        *self
+            .kv_bytes
+            .lock()
+            .map_err(|_| BudgetError::BrokenInvariant)? = Some(delta);
         Ok(())
     }
 
     /// Release both the sequence slot and reserved KV bytes exactly once.
     pub fn release(&self) {
-        if self.deferred_release.load(Ordering::Acquire) {
-            return;
-        }
-        self.release_now();
-    }
-
-    fn release_now(&self) {
-        if let Some(mut resources) = self
-            .resources
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
+        if self.running_held.swap(false, Ordering::AcqRel)
+            && let Ok(mut guard) = self.running.lock()
         {
-            resources.release();
+            *guard = guard.saturating_sub(1);
+        }
+        let bytes = self.kv_bytes.lock().ok().and_then(|mut guard| guard.take());
+        if let Some(bytes) = bytes
+            && let Ok(mut budget) = self.budget.lock()
+        {
+            let _ = budget.release(POOL_KV, bytes);
         }
     }
 }
 
 impl Drop for AdmissionLease {
     fn drop(&mut self) {
-        // A failed packed cancel may still belong to the unwinding worker,
-        // even though its callback has already deferred the explicit release.
-        if let Some(teardown) = self.teardown.lock().ok().and_then(|mut guard| guard.take())
-            && teardown.is_broken()
-            && let Some(resources) = self
-                .resources
-                .lock()
-                .ok()
-                .and_then(|mut guard| guard.take())
-        {
-            teardown.defer(resources);
-            return;
-        }
-        self.release_now();
+        self.release();
     }
 }
 
@@ -996,7 +765,6 @@ pub type SchedulerCompletion =
 pub struct Scheduler {
     keys: Arc<KeyStore>,
     budget: Arc<Mutex<MemoryBudget>>,
-    page_quota: Option<Arc<Semaphore>>,
     backend: Arc<dyn Backend>,
     config: SchedulerConfig,
     running: Arc<Mutex<u32>>,
@@ -1022,17 +790,9 @@ impl Scheduler {
         })));
         backend.attach_speculator(speculator.clone());
         let fairness_lead_cap = config.fairness_lead_cap.clamp(1, MAX_FAIRNESS_LEAD_CAP);
-        let page_quota = (config.model_arch == ModelArch::NemoChonk).then(|| {
-            let pages = native_kv_pool_pages(config.model_arch, config.native_kv_pool_bytes)
-                .ok()
-                .and_then(|pages| usize::try_from(pages).ok())
-                .unwrap_or(0);
-            Arc::new(Semaphore::new(pages))
-        });
         Self {
             keys,
             budget,
-            page_quota,
             backend,
             config,
             running: Arc::new(Mutex::new(0)),
@@ -1372,50 +1132,11 @@ impl Scheduler {
             return Err(SchedulerError::KeyRevoked);
         }
         let epoch = self.keys.epoch();
-        let new_lease = |probe| {
-            Arc::new(AdmissionLease::new(
-                self.running.clone(),
-                self.budget.clone(),
-                self.page_quota.clone(),
-                probe,
-            ))
-        };
-        let admission = self.admit_sequences(1).and_then(|running_after| {
-            let lease = new_lease(None);
-            let reserved = running_after.saturating_sub(1);
-            // A spare sequence slot does not guarantee a spare prefill row.
-            if reserved >= self.config.max_batch_tokens {
-                return Err(SchedulerError::Capacity);
-            }
-            lease
-                .reserve_kv(active_seq_state_bytes(self.config.model_arch))
-                .map_err(SchedulerError::Budget)?;
-            Ok((lease, reserved))
-        });
-        let (lease, decode_reserved, resume_worker) = match admission {
-            Ok((lease, reserved)) => (lease, reserved, None),
-            Err(
-                err @ (SchedulerError::Capacity | SchedulerError::Budget(BudgetError::Exhausted)),
-            ) if self.config.model_arch == ModelArch::NemoChonk && session.is_some() => {
-                // Bound queued work even when every slot is occupied. This
-                // lease can only inherit an already charged parked sequence.
-                let probe = self.backend.try_resume_probe().ok_or(err)?;
-                (
-                    new_lease(Some(probe.permit)),
-                    // A successful probe reuses one parked slot. That slot
-                    // cannot also decode alongside its own prefill.
-                    self.running().saturating_sub(1),
-                    Some(probe.worker),
-                )
-            }
-            Err(err) => return Err(err),
-        };
-        // Both planners must count the same competing decodes, even when
-        // the entire batch is a single resumed sequence.
+        let running_before = self.running();
         let planned = self.plan_ragged_batch(&[PendingUserWork {
             user_id: seq_owner,
             pending_prefill_tokens: pending_u32,
-            active_decodes: decode_reserved,
+            active_decodes: running_before,
             acceptance_permille: 0,
             coalesced_tool_prefill: false,
         }]);
@@ -1424,21 +1145,24 @@ impl Scheduler {
             .find(|entry| entry.user_id == seq_owner)
             .map(|entry| entry.prefill_tokens)
             .unwrap_or(0);
+        if planned_chunk == 0 {
+            return Err(SchedulerError::Capacity);
+        }
+        let running_after = self.admit_sequences(1)?;
+        let lease = Arc::new(AdmissionLease::new(
+            self.running.clone(),
+            self.budget.clone(),
+        ));
+        let decode_reserved = running_after.saturating_sub(1);
         let chunk = self
             .choose_prefill_chunk(pending_u32, decode_reserved)
             .min(planned_chunk);
         if chunk == 0 {
             return Err(SchedulerError::Capacity);
         }
-        // Session requests may resume a parked lease; the worker reserves
-        // pages after confirming the match and crediting the parked pages.
-        if self.config.model_arch == ModelArch::NemoChonk && session.is_none() {
-            let pages = nemo_request_pages(input_tokens.len(), max_tokens)
-                .ok_or(SchedulerError::ContextExceeded)?;
-            if !lease.reserve_pages(pages, None) {
-                return Err(SchedulerError::Capacity);
-            }
-        }
+        lease
+            .reserve_kv(active_seq_state_bytes(self.config.model_arch))
+            .map_err(SchedulerError::Budget)?;
         let model_id = crate::ffi::model_scope_id(model);
         let scope_hash =
             crate::ffi::prefix_scope_hash(seq_owner, model_id, &self.config.tokenizer_fingerprint);
@@ -1483,17 +1207,12 @@ impl Scheduler {
             if !outcome.parked {
                 completion_lease.release();
             }
-            on_complete(outcome.result.map_err(scheduler_backend_error));
+            on_complete(outcome.result.map_err(SchedulerError::Backend));
         });
-        let request = Arc::new(request);
-        match resume_worker {
-            Some(worker) => worker.submit_async_inner(ticket, request, sink, Some(lease), driver),
-            None => self
-                .backend
-                .clone()
-                .submit_async(ticket, request, sink, Some(lease), driver),
-        }
-        .map_err(scheduler_backend_error)
+        self.backend
+            .clone()
+            .submit_async(ticket, Arc::new(request), sink, Some(lease), driver)
+            .map_err(SchedulerError::Backend)
     }
 }
 
@@ -1517,24 +1236,6 @@ mod tests {
         const NEMO_SEQ_STATE_EXPECTED: u64 = 56_852_480;
         assert_eq!(NEMO_SEQ_STATE_BYTES, NEMO_SEQ_STATE_EXPECTED);
         const { assert!(NEMO_SEQ_STATE_BYTES > ACTIVE_SEQ_STATE_BYTES) };
-    }
-
-    #[test]
-    fn native_pool_pages_match_runtime_geometry() {
-        let pool = 20u64 * 1024 * 1024 * 1024;
-        let pages = native_kv_pool_pages(ModelArch::NemoChonk, pool).expect("valid pool");
-        #[cfg(feature = "nemo-nano")]
-        assert_eq!(pages, 16_384);
-        #[cfg(not(feature = "nemo-nano"))]
-        assert_eq!(pages, pool / crate::prefix::NEMO_KV_PAGE_BYTES);
-        assert_eq!(
-            native_kv_pool_pages(ModelArch::NemoChonk, 0),
-            Err(crate::prefix::PrefixError::InvalidKvPool)
-        );
-        assert_eq!(
-            native_kv_pool_pages(ModelArch::NemoChonk, u64::MAX),
-            Err(crate::prefix::PrefixError::InvalidKvPool)
-        );
     }
 
     #[test]

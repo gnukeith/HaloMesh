@@ -638,11 +638,6 @@ fn map_scheduler_error(error: SchedulerError, ctx: RejectionContext) -> ApiError
             ApiError::unavailable("model backend is not available")
         }
         SchedulerError::Backend(BackendError::KeyRevoked) => ApiError::unauthorized(),
-        SchedulerError::Backend(BackendError::Capacity) => ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limit",
-            "batch capacity exceeded",
-        ),
         SchedulerError::Backend(BackendError::TimedOut) => ApiError::new(
             StatusCode::GATEWAY_TIMEOUT,
             "timeout",
@@ -1102,16 +1097,6 @@ async fn chat_completions_inner(
     let headers = req.headers().clone();
     // Security: authenticate before reading or parsing any body bytes.
     let auth = authenticate(&headers, &state)?;
-    // A parked lease can lose its backing pages before streaming starts.
-    // Keep Nano requests stateless until resumption can be admitted atomically.
-    #[cfg(feature = "nemo-nano")]
-    if state.tokenizer.arch() == crate::tokenizer::ModelArch::NemoChonk
-        && headers.contains_key(SESSION_HEADER)
-    {
-        return Err(ApiError::bad_request(
-            "Nano does not support session resumption. Send the full message history.",
-        ));
-    }
     let opt_out = parse_armor_opt_out(&headers)?;
     let body = read_body(req, state.config.max_body_bytes).await?;
     let request: ChatRequest = serde_json::from_slice(&body)
@@ -1547,7 +1532,6 @@ async fn chat_completions_inner(
             let ring_result = match result {
                 Ok(value) => Ok(value),
                 Err(SchedulerError::Backend(err)) => Err(err),
-                Err(SchedulerError::Capacity) => Err(BackendError::Capacity),
                 Err(other) => Err(BackendError::Rejected(other.to_string())),
             };
             ring_for_task.finish(ring_result);
@@ -1857,7 +1841,6 @@ impl SseState {
                 ("service_unavailable", 503, "model backend is not available")
             }
             BackendError::KeyRevoked => ("authentication_error", 401, "invalid or revoked API key"),
-            BackendError::Capacity => ("rate_limit", 429, "batch capacity exceeded"),
             BackendError::TimedOut => ("timeout", 504, "model backend timed out"),
             BackendError::Cancelled => ("server_error", 500, "model request cancelled"),
             BackendError::Rejected(reason) => {

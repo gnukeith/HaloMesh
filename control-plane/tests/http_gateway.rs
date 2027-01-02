@@ -12,14 +12,12 @@ use halomesh_control_plane::http::{AppConfig, AppState, build_router};
 use halomesh_control_plane::keys::KeyStore;
 use halomesh_control_plane::metrics::Metrics;
 use halomesh_control_plane::prefix::{
-    Claim, CoalesceKey, MemoryBudget, NEMO_KV_PAGE_BYTES, NEMO_SEQ_STATE_BYTES, PrefixCache,
-    PrefixCoalescer,
+    Claim, CoalesceKey, MemoryBudget, NEMO_SEQ_STATE_BYTES, PrefixCache, PrefixCoalescer,
 };
 use halomesh_control_plane::scheduler::{Scheduler, SchedulerConfig};
 use halomesh_control_plane::session::SESSION_HEADER;
 use halomesh_control_plane::speculation::SpecScope;
 use halomesh_control_plane::tokenizer::{HfTokenizer, ModelArch};
-use halomesh_control_plane::wire::{ChatRequest, build_prompt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -492,124 +490,6 @@ async fn armor_runs_only_on_emitted_tool_calls_and_fails_closed() {
         "read"
     );
 
-    server.abort();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
-async fn nemochonk_http_page_admission_returns_429_before_dispatch() {
-    let Ok(shard0) = std::env::var("HALOMESH_GGUF_TEST_SHARD0") else {
-        return;
-    };
-    let tokenizer = Arc::new(HfTokenizer::from_gguf_shard(&shard0).expect("nemo tokenizer"));
-    assert_eq!(tokenizer.arch(), ModelArch::NemoChonk);
-    let dir = temp_dir("nemo-page-429");
-    let keys =
-        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
-    let user = keys.add_key(Some(61), true, false).expect("user");
-    let bearer = format!("Bearer {}", user.raw_key);
-    let mock = Arc::new(MockBackend::with_reply("[THINK]plan[/THINK]Checking."));
-    let budget = Arc::new(Mutex::new(
-        MemoryBudget::new(500_000 + 100_000 + NEMO_SEQ_STATE_BYTES, 500_000, 100_000)
-            .expect("budget"),
-    ));
-    let scheduler = Arc::new(Scheduler::new(
-        keys.clone(),
-        budget.clone(),
-        mock.clone(),
-        SchedulerConfig {
-            tokenizer_fingerprint: tokenizer.hash(),
-            model_arch: ModelArch::NemoChonk,
-            native_kv_pool_bytes: NEMO_KV_PAGE_BYTES * 2,
-            ..SchedulerConfig::default()
-        },
-    ));
-    let state = AppState {
-        keys: keys.clone(),
-        cache: Arc::new(Mutex::new(PrefixCache::new(budget))),
-        coalescer: Arc::new(PrefixCoalescer::new()),
-        scheduler,
-        armor: Arc::new(UnavailableArmor),
-        audio: Arc::new(UnavailableAudio),
-        metrics: Arc::new(Metrics::new()),
-        tokenizer: tokenizer.clone(),
-        config: AppConfig {
-            served_model: "nemochonk".to_owned(),
-            ..AppConfig::default()
-        },
-    };
-    let (addr, server) = spawn(state).await;
-    let chat = |max_tokens: u32| {
-        serde_json::json!({
-            "model": "nemochonk",
-            "stream": false,
-            "max_tokens": max_tokens,
-            "messages": [{"role": "user", "content": "look up q"}]
-        })
-        .to_string()
-    };
-    let sample: ChatRequest = serde_json::from_str(&chat(1)).expect("chat request");
-    let prompt = build_prompt(&tokenizer, &sample, false).expect("prompt plan");
-    let prompt_len = prompt.tokens.len();
-    const POOL_TOKENS: u32 = 2 * 128;
-    assert!(
-        prompt_len < POOL_TOKENS as usize,
-        "test prompt must fit the two-page pool: {prompt_len}"
-    );
-    let fit_max = POOL_TOKENS - u32::try_from(prompt_len).expect("prompt len") + 1;
-    let over_max = fit_max + 1;
-    let opt_out = [
-        ("Authorization", bearer.as_str()),
-        ("X-HaloMesh-Armor-Opt-Out", "true"),
-    ];
-
-    #[cfg(feature = "nemo-nano")]
-    for stream in [false, true] {
-        let mut session_chat: serde_json::Value = serde_json::from_str(&chat(fit_max)).unwrap();
-        session_chat["stream"] = stream.into();
-        let (status, _, body) = request(
-            addr,
-            "POST",
-            "/v1/chat/completions",
-            &[
-                opt_out[0],
-                opt_out[1],
-                (SESSION_HEADER, "0123456789abcdef0123456789abcdef"),
-            ],
-            &session_chat.to_string(),
-        )
-        .await;
-        assert_eq!(status, 400, "{body}");
-        assert!(body.contains("session resumption"), "{body}");
-        assert_eq!(mock.call_count(), 0);
-    }
-
-    let (status, _, body) = request(
-        addr,
-        "POST",
-        "/v1/chat/completions",
-        &opt_out,
-        &chat(fit_max),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(mock.call_count(), 1);
-
-    let (status, _, body) = request(
-        addr,
-        "POST",
-        "/v1/chat/completions",
-        &opt_out,
-        &chat(over_max),
-    )
-    .await;
-    assert_eq!(status, 429, "{body}");
-    assert!(body.contains("batch capacity exceeded"), "{body}");
-    assert_eq!(
-        mock.call_count(),
-        1,
-        "page rejection must occur before backend dispatch"
-    );
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -7,6 +7,7 @@
 #include <hip/hip_cooperative_groups.h>
 #include <algorithm>
 #include <cstdlib>
+#include <iterator>
 #include <type_traits>
 
 #ifndef HM_TIER1_EAGER_FUSIONS
@@ -159,7 +160,7 @@ __device__ __forceinline__ float dot_mxfp4_loaded(const Group &a, Words4 words, 
 }
 
 template <bool EightBit, bool Strict = false, bool Moe = false,
-          bench::Load Policy = bench::Load::nt>
+          bench::Load Policy = bench::Load::nt, bool FloatInput = false>
 __device__ inline float dot(const Group &a, const auto &w, unsigned col, unsigned blocks, unsigned b,
                             uint32_t *err) {
     size_t offset = (size_t(col) * blocks + b) * (EightBit ? 32 : 16);
@@ -180,9 +181,12 @@ __device__ inline float dot(const Group &a, const auto &w, unsigned col, unsigne
                 for (int j = 0; j < 4; j++) {
                     Pair weight = __builtin_bit_cast(Pair, pairs.v[j]);
                     Pair x = a.pairs[4 * i + j];
-                    if constexpr (Strict) {
-                        part[0] = strict_fma(float(x[0]), float(weight[0]), part[0]);
-                        part[0] = strict_fma(float(x[1]), float(weight[1]), part[0]);
+                    if constexpr (Strict || FloatInput) {
+                        // Native F32 uses four independent stripes. Packed dot2
+                        // can leave a residue even on exactly representable sums.
+                        int stripe = Strict ? 0 : j;
+                        part[stripe] = strict_fma(float(x[0]), float(weight[0]), part[stripe]);
+                        part[stripe] = strict_fma(float(x[1]), float(weight[1]), part[stripe]);
                     } else
                         part[j] = __builtin_amdgcn_fdot2(x, weight, part[j], false);
                 }
@@ -266,10 +270,32 @@ __device__ void quant_strip(Group &g, unsigned strip, F32x8 v, unsigned *err) {
 template <bool Fused, unsigned Lanes>
 constexpr unsigned gemv_threads = Lanes == 32 && !Fused ? 256 : 128;
 
-template <bool EightBit, bool Fused, unsigned Lanes, bool Grouped, bench::Load Policy, class X>
-__global__ void gemv(const X *x, hm_weights w, hm_weights up, void *y, hm_dtype_t type,
+struct RoutedWeights {
+    hm_weights matrices[10];
+    unsigned stride;
+};
+
+template <bool EightBit, bool Fused, unsigned Lanes, bool Grouped, bench::Load Policy,
+          class X, class W>
+__global__ void gemv(const X *x, W weights, hm_weights up, void *y, hm_dtype_t type,
                      unsigned n, unsigned blocks, uint32_t *err) {
     extern __shared__ Group a[];
+    hm_weights w;
+    if constexpr (std::is_same_v<W, RoutedWeights>) {
+        static_assert(!EightBit && !Grouped && !Fused && std::is_same_v<X, float>);
+        const size_t g = blockIdx.y;
+        x += g * weights.stride;
+        w = weights.matrices[g];
+        y = static_cast<float *>(y) + g * n;
+    } else if constexpr (std::is_same_v<W, ProjectionBatch>) {
+        static_assert(!EightBit && !Grouped && !Fused && std::is_same_v<X, float>);
+        const auto &job = weights.items[blockIdx.y];
+        x += size_t(job.start) * blocks * 32;
+        y = static_cast<float *>(y) + size_t(job.start) * n;
+        w = job.w;
+    } else {
+        w = weights;
+    }
     if constexpr (Grouped) {
         size_t g = blockIdx.y;
         x += g * blocks * 32;
@@ -316,7 +342,8 @@ __global__ void gemv(const X *x, hm_weights w, hm_weights up, void *y, hm_dtype_
                 }
             } else {
                 for (unsigned b = lane; b < count; b += Lanes)
-                    gate += dot<EightBit, false, false, Policy>(a[b], w, col, blocks, start + b, err);
+                    gate += dot<EightBit, false, false, Policy, std::is_same_v<X, float>>(
+                        a[b], w, col, blocks, start + b, err);
             }
         }
         if (start + count < blocks) sync_lds();
@@ -341,6 +368,61 @@ __device__ Eight activation_strip(const uint8_t *x, size_t i) {
     return __builtin_bit_cast(Eight, attention_strip(x, i));
 }
 __device__ F32x8 activation_strip(const float *x, size_t i) { return load_f32_8(x + i); }
+
+// For a nonzero E4M3 activation with exponent e, every product with
+// E2M1 is a multiple of 2^(max(e,-6)-4). A zero imposes no constraint.
+// Take the minimum over the 32 activations before scaling the dot.
+__device__ inline float mx_spacing(unsigned short q) {
+    unsigned exp = (q >> 7) & 255u;
+    if (!(q & 0x7fffu)) return 16.f;
+    return real(((exp < 121 ? 121 : exp) - 4u) << 23);
+}
+
+template <unsigned Count, class V>
+__device__ inline float mx_min_spacing(V q) {
+    float step = 16.f;
+#pragma unroll
+    for (unsigned j = 0; j < Count; ++j) step = fminf(step, mx_spacing(q[j]));
+    return step;
+}
+
+// The gather prepares both WMMA fragments once for all 16-column tiles.
+struct alignas(16) UpBlock {
+    hm_bf16 q[32];
+    float scale, step;
+};
+static_assert(sizeof(UpBlock) <= 32 * sizeof(float));
+
+__global__ void gather_up(const float *x, ExpertGather plan, unsigned k, bool pack, unsigned *err) {
+    const unsigned row = blockIdx.x, src = plan.indices[row];
+    if (src >= plan.source_rows) reject(err, HM_INVALID_ARGUMENT);
+    for (unsigned i = threadIdx.x; i < k; i += blockDim.x) {
+        const size_t dst = size_t(row) * k + i;
+        float v = src < plan.source_rows ? x[size_t(src) * k + i] : 0.f;
+        plan.raw[dst] = v;
+        if (!pack) continue;
+        if ((bits(v) & 0x7fffffffu) >= 0x7f800000u) reject(err);
+        float sx = activation_scale(fmaxf(1.e-4f, maximum<32>(fabsf(v))));
+        auto &block = static_cast<UpBlock *>(plan.scratch)[dst / 32];
+        const auto q = round_e4m3(v * inverse_activation_scale(sx));
+        block.q[i % 32] = q;
+        const float step = -maximum<32>(-mx_spacing(q));
+        if (!(i % 32)) {
+            block.scale = sx;
+            block.step = step;
+        }
+    }
+}
+
+__device__ inline Fragment fetch_activation(const UpBlock *x, unsigned row, unsigned half,
+                                            unsigned m, unsigned blocks, unsigned z, unsigned) {
+    Fragment q{};
+    if (row < m) {
+        auto *p = x[size_t(row) * blocks + z].q + 16 * half;
+        __builtin_memcpy(&q, __builtin_assume_aligned(p, 16), sizeof(q));
+    }
+    return q;
+}
 
 // Each half-wave loads a different half of the same 32-element groups.
 template <bool EightBit, class X = hm_bf16> struct Inputs {
@@ -417,15 +499,34 @@ __device__ inline Fragment decode_weight(typename Inputs<EightBit>::Packed packe
     }
 }
 
+// Remove fractional WMMA residues at the K32 boundary, before either
+// scale and without changing the FP32 accumulation across groups.
+__device__ inline float mx_f32_partial(float part, float step) {
+    return __builtin_rintf(part * inverse_activation_scale(step)) * step;
+}
+
 // A wave holds the activation rows and 16 weight columns in registers.
 // Split K within one block so each group is decoded once, with no atomics
 // or global workspace. Both half-waves need identical WMMA fragments.
-template <bool EightBit, unsigned Waves, unsigned Bands, class X>
-__global__ void small_gemm(const X *x, hm_weights w, void *y, hm_dtype_t type, unsigned m,
+template <bool EightBit, unsigned Waves, unsigned Bands, class X, class W>
+__global__ void small_gemm(const X *x, W weights, void *y, hm_dtype_t type, unsigned m,
                            unsigned n, unsigned blocks, uint32_t *err) {
     unsigned tx = threadIdx.x, wave = tx / 32, half = tx / 16 % 2, lane = tx % 16;
     unsigned row = blockIdx.y * (16 * Bands), col = blockIdx.x * 16 + lane;
     size_t group = blockIdx.z, groups = gridDim.z;
+    hm_weights w;
+    if constexpr (std::is_same_v<W, ProjectionBatch>) {
+        static_assert(!EightBit && (std::is_same_v<X, float> || std::is_same_v<X, UpBlock>));
+        const auto &job = weights.items[group];
+        w = job.w;
+        x += size_t(job.start) * blocks * (std::is_same_v<X, UpBlock> ? 1 : 32);
+        y = static_cast<float *>(y) + size_t(job.start) * n;
+        m = job.rows;
+        group = 0;
+        groups = 1;
+    } else {
+        w = weights;
+    }
     if constexpr (EightBit) {
         if constexpr (std::is_same_v<X, uint8_t>)
             x = packed_group(x, group, blocks);
@@ -445,20 +546,32 @@ __global__ void small_gemm(const X *x, hm_weights w, void *y, hm_dtype_t type, u
             if (row + b * 16 >= m) break;
             typename ActType<X>::Frag a =
                 b ? fetch_activation(x, row + b * 16 + lane, half, m, blocks, z, groups) : in.x;
-            float high;
-            if constexpr (std::is_same_v<X, float>)
-                high = peak_f32<16>(a, err);
-            else
-                high = peak<16>(a, err);
-            float sx = activation_scale(fmaxf(high, exchange<16>(high)));
-            float inv = inverse_activation_scale(sx);
+            float sx, step = 16.f;
             Fragment q;
-            if constexpr (std::is_same_v<X, float>) {
-                q = quant_f32_16(a, inv);
-            } else {
-#pragma unroll
-                for (int i = 0; i < 16; i++) a[i] = round_e4m3(expand(a[i]) * inv);
+            if constexpr (std::is_same_v<X, UpBlock>) {
+                const unsigned r = row + b * 16 + lane;
+                sx = r < m ? x[size_t(r) * blocks + z].scale : activation_scale(1.e-4f);
+                if (r < m) step = x[size_t(r) * blocks + z].step;
                 q = a;
+            } else {
+                float high;
+                if constexpr (std::is_same_v<X, float>)
+                    high = peak_f32<16>(a, err);
+                else
+                    high = peak<16>(a, err);
+                sx = activation_scale(fmaxf(high, exchange<16>(high)));
+                float inv = inverse_activation_scale(sx);
+                if constexpr (std::is_same_v<X, float>) {
+                    q = quant_f32_16(a, inv);
+                    if constexpr (!EightBit) {
+                        step = mx_min_spacing<16>(q);
+                        step = fminf(step, exchange<16>(step));
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 16; i++) a[i] = round_e4m3(expand(a[i]) * inv);
+                    q = a;
+                }
             }
             Fragment ax = other_half(q);
             Acc part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
@@ -466,8 +579,11 @@ __global__ void small_gemm(const X *x, hm_weights w, void *y, hm_dtype_t type, u
             part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
                 half ? q : ax, half ? weight : bw, part);
 #pragma unroll
-            for (int i = 0; i < 8; i++)
+            for (int i = 0; i < 8; i++) {
+                if constexpr (!EightBit && (std::is_same_v<X, float> || std::is_same_v<X, UpBlock>))
+                    part[i] = mx_f32_partial(part[i], wmma_scale(step, half, i));
                 total[b][i] += part[i] * wmma_scale(sx, half, i) * sw;
+            }
         }
     }
     __shared__ float partial[8 * Bands][Waves][32];
@@ -554,23 +670,24 @@ __device__ void stage_weight(Panel *panel, unsigned c, WeightLoad v, unsigned *e
 
 // The two WMMA halves share one activation scale and one weight scale.
 // Add each block in K order, including the last short panel.
-template <unsigned Jobs = 0, bool Packed = false, class A, class W>
+template <bool Packed, bool MxF32, class A, class W>
 __device__ void accumulate(Acc &total, const A &x, const W &w, unsigned r, unsigned c,
                            unsigned slot = 0) {
     unsigned lane = threadIdx.x % 16, half = threadIdx.x / 16 % 2;
-    constexpr unsigned width = Jobs ? Jobs : 16;
     Acc part{};
 #pragma unroll
     for (unsigned h = 0; h < 2; ++h) {
         part = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
-            x.data.get(r + lane % width, h), w.data.get(c, h), part);
+            x.data.get(r + lane, h), w.data.get(c, h), part);
         // Limit live fragments only when unpacking the attention input.
         if constexpr (Packed)
             if (!h) asm volatile("" : "+v"(part) : : "memory");
     }
 #pragma unroll
-    for (unsigned i = 0; i < width / 2; ++i)
+    for (unsigned i = 0; i < 8; ++i) {
+        if constexpr (MxF32) part[i] = mx_f32_partial(part[i], x.step[r + 2 * i + half]);
         total[i] += part[i] * x.scale[r + 2 * i + half] * w.scale[W::scale_row(c, slot)];
+    }
 }
 
 template <bool EightBit, unsigned Cols, class X>
@@ -583,7 +700,9 @@ __global__ __launch_bounds__(2 * Cols) void gemm(const X *x, hm_weights w, void 
     constexpr unsigned depth = WeightPanel<EightBit>::depth, stride = Cols / 2;
     constexpr unsigned stages = depth > 2 ? 2 : depth;
     constexpr unsigned chunks = 64 / stride;
-    __shared__ Tile<64> a[stages];
+    struct ActTile : Tile<64> { float step[64]; };
+    using InputTile = std::conditional_t<f32in && !EightBit, ActTile, Tile<64>>;
+    __shared__ InputTile a[stages];
     __shared__ Tile<Cols> weights[stages];
     unsigned t = threadIdx.x, lane = t % 16, half = t / 16 % 2, wave = t / 32;
     auto tile = swizzle(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y,
@@ -638,6 +757,10 @@ __global__ __launch_bounds__(2 * Cols) void gemm(const X *x, hm_weights w, void 
                         Eight qv;
 #pragma unroll
                         for (unsigned j = 0; j < 8; ++j) qv[j] = round_e4m3(v[j] * inv);
+                        if constexpr (!EightBit) {
+                            float step = -maximum<4>(-mx_min_spacing<8>(qv));
+                            if (!q) a[b].step[r] = step;
+                        }
                         a[b].data.put_strip(r, q, qv);
                     } else {
                         auto v = next_x[i][phase + b];
@@ -666,9 +789,10 @@ __global__ __launch_bounds__(2 * Cols) void gemm(const X *x, hm_weights w, void 
                 for (unsigned i = 0; i < 2; ++i)
 #pragma unroll
                     for (unsigned j = 0; j < 2; ++j) {
-                        accumulate<0, packed>(total[i][j], a[b], weights[b], ar + 16 * i,
-                                              bc + 16 * j);
-                        if constexpr (packed) asm volatile("" : "+v"(total[i][j]) : : "memory");
+                        accumulate<packed, f32in && !EightBit>(
+                            total[i][j], a[b], weights[b], ar + 16 * i, bc + 16 * j);
+                        if constexpr (packed || (f32in && !EightBit && Cols == 64))
+                            asm volatile("" : "+v"(total[i][j]) : : "memory");
                     }
             }
         }
@@ -685,6 +809,24 @@ __global__ __launch_bounds__(2 * Cols) void gemm(const X *x, hm_weights w, void 
             }
 }
 
+template <bool EightBit, class X, class W>
+void launch_small_gemm(hm_context c, const X *x, const W &w, void *y, hm_dtype_t type,
+                       unsigned m, unsigned n, unsigned blocks, unsigned groups) {
+    auto launch_small = [&]<unsigned Bands>() {
+        dim3 small((n + 15) / 16, (m + 16 * Bands - 1) / (16 * Bands), groups);
+        if (blocks >= 64 && m <= 32)
+            small_gemm<EightBit, 8, Bands>
+                <<<small, 256, 0, stream(c)>>>(x, w, y, type, m, n, blocks, c.device_error);
+        else
+            small_gemm<EightBit, 4, Bands>
+                <<<small, 128, 0, stream(c)>>>(x, w, y, type, m, n, blocks, c.device_error);
+    };
+    if (m > 16)
+        launch_small.template operator()<2>();
+    else
+        launch_small.template operator()<1>();
+}
+
 template <bool EightBit, class X>
 void launch_gemm(hm_context c, const X *x, hm_weights w, void *y, hm_dtype_t type,
                  unsigned m, unsigned n, unsigned blocks, unsigned groups = 1) {
@@ -695,19 +837,7 @@ void launch_gemm(hm_context c, const X *x, hm_weights w, void *y, hm_dtype_t typ
     };
     unsigned cols = gemm_cols(m, n);
     if (cols == 16) {
-        auto launch_small = [&]<unsigned Bands>() {
-            dim3 small((n + 15) / 16, (m + 16 * Bands - 1) / (16 * Bands), groups);
-            if (blocks >= 64 && m <= 32)
-                small_gemm<EightBit, 8, Bands>
-                    <<<small, 256, 0, stream(c)>>>(x, w, y, type, m, n, blocks, c.device_error);
-            else
-                small_gemm<EightBit, 4, Bands>
-                    <<<small, 128, 0, stream(c)>>>(x, w, y, type, m, n, blocks, c.device_error);
-        };
-        if (m > 16)
-            launch_small.template operator()<2>();
-        else
-            launch_small.template operator()<1>();
+        launch_small_gemm<EightBit>(c, x, w, y, type, m, n, blocks, groups);
     } else if (cols == 64)
         run.template operator()<64>();
     else
@@ -715,14 +845,14 @@ void launch_gemm(hm_context c, const X *x, hm_weights w, void *y, hm_dtype_t typ
 }
 
 template <bool EightBit, bool Fused, bool Grouped = false, bench::Load Policy = bench::Load::nt,
-          class X>
-void launch_gemv(hm_context c, const X *x, hm_weights w, hm_weights up, void *y, hm_dtype_t type,
+          class X, class W>
+void launch_gemv(hm_context c, const X *x, W w, hm_weights up, void *y, hm_dtype_t type,
                  unsigned n, unsigned blocks, unsigned groups = 1) {
     size_t lds = std::min(blocks, gemv_capacity) * sizeof(Group);
     auto run = [&]<unsigned Lanes>() {
         constexpr unsigned threads = gemv_threads<Fused, Lanes>, cols = threads / Lanes;
         dim3 grid((n + cols - 1) / cols, groups);
-        gemv<EightBit, Fused, Lanes, Grouped, Policy, X>
+        gemv<EightBit, Fused, Lanes, Grouped, Policy, X, W>
             <<<grid, threads, lds, stream(c)>>>(x, w, up, y, type, n, blocks, c.device_error);
     };
     if (blocks < 32)
@@ -774,6 +904,80 @@ hm_status_t hm_mxfp4_gemm_wmma_bf16(hm_context c, const hm_bf16 *x, hm_weights w
 hm_status_t hm_mxfp4_gemv_f32(hm_context c, const float *x, hm_weights w, hm_weights up, void *y,
                               hm_dtype_t type, uint32_t n, uint32_t k) {
     return linear<false>(c, x, w, up, y, type, 1, n, k);
+}
+hm_status_t hm_mxfp4_routed_gemv_f32(hm_context c, const float *x, const hm_weights *weights,
+                                     float *y, unsigned groups, unsigned n, unsigned k,
+                                     unsigned input_stride) {
+    RoutedWeights batch{};
+    if (!valid(c) || !aligned(x) || !weights || !valid_output(y, HM_FP32) ||
+        !groups || groups > std::size(batch.matrices) || !n || n > INT32_MAX ||
+        !k || k % 32 || (input_stride && input_stride != k)) return HM_INVALID_ARGUMENT;
+    for (unsigned i = 0; i < groups; ++i) {
+        if (!aligned(weights[i].data) || !weights[i].scales) return HM_INVALID_ARGUMENT;
+        batch.matrices[i] = weights[i];
+    }
+    batch.stride = input_stride;
+    launch_gemv<false, false>(c, x, batch, {}, y, HM_FP32, n, k / 32, groups);
+    return launched();
+}
+hm_status_t hm_mxfp4_experts_f32(hm_context c, const float *x, const hm_expert *experts,
+                                 const uint32_t *offsets, uint32_t count, float *y, uint32_t rows,
+                                 uint32_t n, uint32_t k, uint32_t down) {
+    return hm::project_experts_f32(c, x, experts, offsets, count, y, rows, n, k, down, nullptr);
+}
+hm_status_t hm::project_experts_f32(hm_context c, const float *x, const hm_expert *experts,
+                                    const unsigned *offsets, unsigned count, float *y, unsigned rows,
+                                    unsigned n, unsigned k, unsigned down, const ExpertGather *gather) {
+    if (!valid(c) || !aligned(x) || !valid_output(y, HM_FP32) ||
+        !aligned(experts, alignof(hm_expert)) || !aligned(offsets, alignof(uint32_t)) ||
+        !count || count > 512 || !rows || rows > 65535 || !k || k % 32 || !n || n > INT32_MAX ||
+        down > 1 || offsets[count] < offsets[0] || offsets[count] - offsets[0] != rows)
+        return HM_INVALID_ARGUMENT;
+    bool pack = false;
+    for (unsigned i = 0; i < count; ++i) {
+        if (offsets[i+1] < offsets[i]) return HM_INVALID_ARGUMENT;
+        if (offsets[i+1] == offsets[i]) continue;
+        const unsigned kind = projection_kind(offsets[i+1] - offsets[i]);
+        pack |= kind == 1 || kind == 2;
+        auto w = down ? experts[i].w2 : experts[i].w1;
+        if (!aligned(w.data) || !w.scales) return HM_INVALID_ARGUMENT;
+    }
+    if (gather) {
+        const size_t bytes = size_t(rows) * k * sizeof(float);
+        const auto aliases = [&](const void *p) {
+            return overlaps(p, bytes, x, size_t(gather->source_rows) * k * sizeof(float)) ||
+                   overlaps(p, bytes, y, size_t(rows) * n * sizeof(float)) ||
+                   overlaps(p, bytes, gather->indices, rows * sizeof(unsigned));
+        };
+        if (down || !gather->source_rows || gather->source_rows > 65535 || k > INT32_MAX ||
+            !aligned(gather->indices, 4) || !aligned(gather->raw) || !aligned(gather->scratch) ||
+            overlaps(gather->raw, bytes, gather->scratch, bytes) ||
+            aliases(gather->raw) || aliases(gather->scratch))
+            return HM_INVALID_ARGUMENT;
+        gather_up<<<rows, 256, 0, stream(c)>>>(x, *gather, k, pack, c.device_error);
+        if (launched() != HM_OK) return HM_HIP_ERROR;
+        x = gather->raw;
+    }
+    const unsigned blocks = k / 32;
+    auto run = [&](const ProjectionBatch &batch, unsigned jobs, unsigned kind) {
+        if (kind == 3) {
+            const auto &j = batch.items[0];
+            return linear<false>(c, x + size_t(j.start) * k, j.w, {}, y + size_t(j.start) * n,
+                                 HM_FP32, j.rows, n, k);
+        }
+        if (!kind) {
+            launch_gemv<false, false>(c, x, batch, {}, y, HM_FP32, n, blocks, jobs);
+        } else if (gather) {
+            launch_small_gemm<false>(c, static_cast<const UpBlock *>(gather->scratch), batch, y,
+                                     HM_FP32, batch.items[0].rows, n, blocks, jobs);
+        } else {
+            // Every job has the same band count and K partition. Inside
+            // the kernel each group uses its own exact row bound.
+            launch_small_gemm<false>(c, x, batch, y, HM_FP32, batch.items[0].rows, n, blocks, jobs);
+        }
+        return launched();
+    };
+    return projection_batches(experts, offsets, count, down, run);
 }
 hm_status_t hm_mxfp4_gemm_wmma_f32(hm_context c, const float *x, hm_weights w, void *y,
                                    hm_dtype_t type, uint32_t m, uint32_t n, uint32_t k) {
