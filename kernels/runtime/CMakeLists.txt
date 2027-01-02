@@ -146,7 +146,7 @@ enable_testing()
 # dispatch, lifecycle, eviction and Pod-13 reviewer tests share one object
 # library so a single cross-build qualifies every vision peer slice.
 foreach(name IN ITEMS test_vision_dpp_v2 test_vision_v1b test_vision_paired
-                      test_vision_fused_independent)
+                      test_vision_fused_independent test_dist_index)
     add_executable(${name} tests/${name}.cpp)
     target_include_directories(${name} PRIVATE "${ROOT}/src")
     target_compile_options(${name} PRIVATE -Wall -Wextra -Werror
@@ -187,6 +187,8 @@ target_link_options(test_vision_dispatch PRIVATE
 vision_runtime_test(vision_pod13_integration tests/test_vision_pod13_integration.cpp)
 target_link_options(vision_pod13_integration PRIVATE
     -Wl,--wrap=hm_rdma_engine_exchange_inline -Wl,--wrap=hm_rdma_broadcast_bytes)
+
+target_include_directories(test_dist_index PRIVATE "${ROOT}/../hip" "${KERNEL_INC}")
 
 add_test(NAME runtime_tests COMMAND test_runtime)
 add_test(NAME vision_exact COMMAND vision_exact)

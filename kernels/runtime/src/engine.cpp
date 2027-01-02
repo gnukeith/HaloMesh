@@ -1,4 +1,5 @@
 #include "runtime_internal.hpp"
+#include "dist_index.hpp"
 #include "snapshot.hpp"
 
 #include <hip/hip_runtime.h>
@@ -322,6 +323,8 @@ void scrub_host_staging(Engine &e, bool dma_safe) {
     scrub_host_vec(e.p_raw_buf, true);
     scrub_host_vec(e.p_raw_batch_buf, true);
     scrub_host_vec(e.gather_stage_buf, true);
+    scrub_host_vec(e.dist_idx_buf, true);
+    if (e.lane_b) scrub_host_vec(e.lane_b->dist_idx_buf, true);
     scrub_host_vec(e.dspine2_pkt_local, true);
     scrub_host_vec(e.dspine2_merged_ids, true);
     scrub_host_vec(e.dspine2_merged_vals, true);
@@ -639,6 +642,7 @@ static void *coherent_alloc(size_t bytes, void *);
 static hm_engine_status_t init_lanes(Engine &e) {
     e.gather_buf = static_cast<uint8_t *>(coherent_alloc(kGatherBytes*(1+unsigned(e.pingpong)),nullptr));
     if (!e.gather_buf) return HM_ENGINE_E_HIP;
+    if (e.dist_index) e.dist_idx_buf.assign(dist_idx::kHostScratchWords, 0u);
     if (!e.pingpong) return HM_ENGINE_OK;
     auto &b = *(e.lane_b = std::make_unique<Engine>());
     b.owner = &e;
@@ -648,8 +652,11 @@ static hm_engine_status_t init_lanes(Engine &e) {
     b.pair_qkv = e.pair_qkv;
     b.kv_unpack_reuse = e.kv_unpack_reuse;
     b.tier1_fusions = e.tier1_fusions;
+    b.dist_index = e.dist_index;
     b.grouped_min = e.grouped_min;
+    b.moe_panel = e.moe_panel;
     b.gather_buf = e.gather_buf+kGatherBytes;
+    if (b.dist_index) b.dist_idx_buf.assign(dist_idx::kHostScratchWords, 0u);
     b.slot_seq.resize(kMaxSeqSlots);
     hipStream_t stream;
     if (hipStreamCreateWithFlags(&stream,hipStreamNonBlocking) != hipSuccess) return HM_ENGINE_E_HIP;
@@ -1023,7 +1030,7 @@ bool runtime_options(Engine &e) {
         return r.ec == std::errc{} && r.ptr == end && x >= lo && x <= hi;
     };
     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
-    uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0;
+    uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0, dist_idx_opt = 0;
     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
         !number("HALOMESH_VISION_WMMA_ATTN",e.vision_wmma,0,1) ||
         !number("HALOMESH_VISION_SLICE_LAYERS",e.vision_slice,0,32) ||
@@ -1033,6 +1040,7 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_V16_PAIR_QKV", pair, 0, 1) ||
         !number("HALOMESH_CP_GRAPH", cp, 0, 1) ||
         !number("HALOMESH_TIER1_FUSIONS", tier1, 0, 1) ||
+        !number("HALOMESH_DIST_INDEX", dist_idx_opt, 0, 1) ||
         !number("HALOMESH_RDMA_ZEROCOPY", zero, 0, 1) ||
         !number("HALOMESH_GPU_SPIN_SYNC", spin, 0, 1) ||
         !number("HALOMESH_HIP_GRAPHS", graphs, 0, 1) ||
@@ -1040,6 +1048,7 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_PREFILL_PINGPONG", ping, 0, 1) ||
         !number("HALOMESH_PREFILL_PINGPONG_MIN", e.pingpong_min, 1, kMaxRows) ||
         !number("HALOMESH_MOE_GROUPED_MIN_M", e.grouped_min, 17, kMoeGroupedMaxRows) ||
+        !number("HALOMESH_MOE_PANEL", e.moe_panel, 0, 2) ||
         !number("HALOMESH_DSPARK_K", e.dspark_k, 1, kMtpBlock) ||
         !number("HALOMESH_DSPINE2_K", e.dspine2_k, 1, kDspine2Block) ||
         !number("HALOMESH_SPEC_MAX_ACTIVE", e.spec_max_active, 1, kSpecSlots) ||
@@ -1074,6 +1083,7 @@ bool runtime_options(Engine &e) {
     e.pair_qkv = pair;
     e.cp_graph = cp;
     e.tier1_fusions = tier1;
+    e.dist_index = dist_idx_opt;
     e.hip_graphs = graphs;
     e.adaptive = adaptive;
     e.gpu_spin_sync = spin;
@@ -1098,10 +1108,12 @@ static uint32_t fabric_readiness_signature(const Engine &e) {
                          unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
                          e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
                          e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
-                         uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), kInlinePicks,
+                         uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), uint32_t(e.dist_index),
+                         kInlinePicks,
                          e.suffix_limit, e.suffix_min, e.dspark_k, e.dspine2_k, dspine2_prob_bits,
                          e.spec_max_active, e.spec_multi_k, e.shortlist,
-                         e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
+                         e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.moe_panel,
+                         e.pingpong_min,
                          kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
                          uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync)})
         signature = (signature ^ opt) * 16777619u;

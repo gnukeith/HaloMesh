@@ -1330,6 +1330,7 @@ struct Engine {
     std::vector<float> p_raw_buf;
     std::vector<float> p_raw_batch_buf;
     std::vector<float> gather_stage_buf;
+    std::vector<uint32_t> dist_idx_buf;
     std::vector<double> p_probs_buf, residual_buf;
     /* Pre-allocated host scratch for zero-alloc DSpine2 Top-K & tail exchanges. */
     std::vector<uint8_t> dspine2_pkt_local, dspine2_pkt_all;
@@ -1445,9 +1446,10 @@ struct Engine {
     uint32_t dspine2_k = kDspine2Block;
     float dspine2_min_cum_prob = 0.30f;
     uint32_t spec_max_active = 3, spec_multi_k = 2;
-    uint32_t shortlist = 4096, grouped_min = 65;
+    uint32_t shortlist = 4096, grouped_min = 65, moe_panel = 0;
     uint32_t pingpong_min = 256;
     bool yoco_skip = true, pair_qkv = true, cp_graph = false, tier1_fusions = false;
+    bool dist_index = false;
     bool pingpong = true, rdma_zero_copy = true;
     std::unique_ptr<CpProgram> cp;
     bool cp_capture() const { return cp && cp->capturing; }
@@ -2416,6 +2418,10 @@ hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t lo
                                       float *full);
 hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_t per_rank_bytes,
                                          void *dst_3x);
+hm_engine_status_t allgather_index_chunk(Engine &lane,
+                                         const size_t offsets[HM_RDMA_WORLD_SIZE],
+                                         const size_t bytes[HM_RDMA_WORLD_SIZE],
+                                         uint8_t *wire_buf);
 hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0);
 hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count);
 hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,

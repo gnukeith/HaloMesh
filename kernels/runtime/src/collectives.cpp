@@ -1,4 +1,5 @@
 #include "runtime_internal.hpp"
+#include "dist_index.hpp"
 #include "worker_command.hpp"
 #include <chrono>
 #include <cmath>
@@ -587,6 +588,91 @@ hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_
     auto rc = hm_rdma_allgather_bytes(e.fabric.rdma, 0, offsets, bytes,
                                       out + offsets[e.cfg.rank], out);
     return map_t_at(rc, "allgather_equal", per_rank_bytes, 0);
+}
+
+static_assert(dist_idx::kDefaultWireCapBytes == kGatherBytes);
+static_assert(dist_idx::kDefaultWireCapBytes <= kRdmaMaxPayload);
+static_assert(dist_idx::kMaxContext == HM_CONTEXT_MAX);
+static_assert(dist_idx::kMaxBatchRows == kMaxRows);
+static_assert(dist_idx::kTopTokens == HM_TOP_TOKENS);
+static_assert(dist_idx::kTopBlocks == HM_TOP_BLOCKS);
+static_assert(dist_idx::kDeviceErrInvalidArg == HM_INVALID_ARGUMENT);
+static_assert(dist_idx::kDeviceErrNonfinite == HM_NONFINITE);
+static_assert(HM_OK == 0);
+
+static hm_engine_status_t post_host_gather(Engine &lane, const RawGather &g,
+                                           PipeSignals **out_sig, uint64_t *out_ticket) {
+    auto &e = lane.owner ? *lane.owner : lane;
+    auto &pipe = *lane.pipe;
+    auto &w = e.worker;
+    return pipe.turns.submit(lane.owner != nullptr, [&] {
+        auto fail = [&](hm_engine_status_t status) {
+            e.fabric_fatal.store(true, std::memory_order_release);
+            return status;
+        };
+        auto st = drain_pipe(e);
+        if (st != HM_ENGINE_OK) return fail(st);
+        if (e.fabric_fatal.load(std::memory_order_acquire)) return HM_ENGINE_E_RDMA;
+        if (!e.fabric_slots || e.fabric_slots > std::size(pipe.reads) ||
+            !w.thread.joinable() || lane.ticket >= HM_RDMA_SIGNAL_ERROR - 1)
+            return fail(HM_ENGINE_E_PROTOCOL);
+        auto &old = pipe.reads[pipe.cursor++ % e.fabric_slots];
+        if (old.consumed && !wait_ready(old.consumed, old.ticket, &e.fabric_fatal))
+            return fail(HM_ENGINE_E_HIP);
+        const auto ticket = ++lane.ticket;
+        auto &f = *lane.signals;
+        __atomic_store_n(&f.produced, ticket, __ATOMIC_RELEASE);
+        w.job = {&f, ticket, g.bytes[e.cfg.rank], g};
+        w.state.store(Worker::Async);
+        w.state.notify_one();
+        old = {};
+        *out_sig = &f;
+        *out_ticket = ticket;
+        return HM_ENGINE_OK;
+    });
+}
+
+hm_engine_status_t allgather_index_chunk(Engine &lane,
+                                         const size_t offsets[HM_RDMA_WORLD_SIZE],
+                                         const size_t bytes[HM_RDMA_WORLD_SIZE],
+                                         uint8_t *wire_buf) {
+    auto &root = lane.owner ? *lane.owner : lane;
+    if (!wire_buf || !root.fabric.connected || !root.fabric.rdma ||
+        root.cfg.rank >= HM_RDMA_WORLD_SIZE)
+        return HM_ENGINE_E_RDMA;
+    size_t total = 0;
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        if (!bytes[r] || (offsets[r] % sizeof(uint32_t)) || (bytes[r] % sizeof(uint32_t)) ||
+            offsets[r] > kGatherBytes || bytes[r] > kGatherBytes - offsets[r] ||
+            bytes[r] > kGatherBytes - total)
+            return HM_ENGINE_E_PROTOCOL;
+        total += bytes[r];
+    }
+    for (unsigned a = 0; a < HM_RDMA_WORLD_SIZE; ++a)
+        for (unsigned b = a + 1u; b < HM_RDMA_WORLD_SIZE; ++b)
+            if (offsets[a] < offsets[b] + bytes[b] && offsets[b] < offsets[a] + bytes[a])
+                return HM_ENGINE_E_PROTOCOL;
+    RawGather g{};
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        g.offsets[r] = offsets[r];
+        g.bytes[r] = bytes[r];
+    }
+    g.buffer = wire_buf;
+    if (!lane.pipe) {
+        auto st = gather_bytes(root, g);
+        if (st != HM_ENGINE_OK) root.fabric_fatal.store(true, std::memory_order_release);
+        return st;
+    }
+    PipeSignals *sig = nullptr;
+    uint64_t ticket = 0;
+    auto st = post_host_gather(lane, g, &sig, &ticket);
+    if (st != HM_ENGINE_OK) return st;
+    if (!wait_ready(&sig->done, ticket, &root.fabric_fatal, &root.worker.stop_requested) ||
+        !valid_signal(__atomic_load_n(&sig->done, __ATOMIC_ACQUIRE), ticket)) {
+        root.fabric_fatal.store(true, std::memory_order_release);
+        return HM_ENGINE_E_RDMA;
+    }
+    return HM_ENGINE_OK;
 }
 
 hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0) {

@@ -1847,9 +1847,7 @@ static hm_status_t launch_grouped(hm_context c, auto p, Panel gate, Panel down) 
         };
         auto launch = [&]<unsigned Rows>() {
             auto mode = First ? gate : down;
-            if constexpr (!Shared && requires { p.routed; })
-                project.template operator()<Rows, Panel::padded>();
-            else if (mode == Panel::padded)
+            if (mode == Panel::padded)
                 project.template operator()<Rows, Panel::padded>();
             else if constexpr (Shared)
                 project.template operator()<Rows, Panel::compact_bk128>();
@@ -1887,6 +1885,20 @@ hm_status_t hm_moe_grouped_prefill(hm_context c, hm_moe_grouped p) {
 hm_status_t hm_moe_grouped_prefill_u2(hm_context c, hm_moe_grouped_u2 p) {
     if (!aligned(p.routed, alignof(hm_expert_u2))) return HM_INVALID_ARGUMENT;
     return launch_grouped(c, U2<hm_moe_grouped>{p.base, p.routed}, Panel::padded, Panel::padded);
+}
+static hm_status_t launch_grouped_panel(hm_context c, auto p, int panel) {
+    if (panel < 0 || panel > 2) return HM_INVALID_ARGUMENT;
+    auto mode = panel == 0 ? Panel::padded
+              : panel == 1 ? Panel::compact_bk128
+                           : Panel::compact_bk64;
+    return launch_grouped(c, p, mode, mode);
+}
+hm_status_t hm_moe_grouped_prefill_panel(hm_context c, hm_moe_grouped p, int panel) {
+    return launch_grouped_panel(c, p, panel);
+}
+hm_status_t hm_moe_grouped_prefill_u2_panel(hm_context c, hm_moe_grouped_u2 p, int panel) {
+    if (!aligned(p.routed, alignof(hm_expert_u2))) return HM_INVALID_ARGUMENT;
+    return launch_grouped_panel(c, U2<hm_moe_grouped>{p.base, p.routed}, panel);
 }
 
 namespace {
