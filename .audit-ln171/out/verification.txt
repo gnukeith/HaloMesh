@@ -1,0 +1,14 @@
+Kit SHA256SUMS file digest: c0c21454b0e50f1b2401e5d2a9b80edf2ddef434b8cf450f3d940eecfa5bbd37
+sha256sum -c SHA256SUMS: all 8 OK (REPORT.md SOURCES.sha256 hip_runtime_fake.h minimal_fix.diff observed.txt run.sh test_eval7_teardown.cpp verify_handoff_model.py)
+minimal_fix.diff bytes/lines: 25341 / 584
+minimal_fix sha256: 162f5b022b64664404c1802e45f4a9ed7656c152fc26b0d40bbecb46b527ce9c
+minimal_fix diffstat: +249/-84 across 5 files (engine +33/-11, forward +66/-19, runtime_internal +73/-0, snapshot +75/-54, snapshot.hpp +2/-0)
+patch -p4 --dry-run on eval7 copies: clean, 0 fuzz, 0 offsets reported; all 27 hunks applied
+Python model M1 eval7 94/2 -> fix 96/0; M2 18/3 -> 17/0; M3 relaxed 94/6 -> seq_cst 82/0
+Composition snapshot merge: git merge-file rc=3, 3 conflicts resolved (transfer stop-check+lazy record; run consume_event+scrub_job+cancelled+busy)
+Composition engine merge: LN171+LD316 rc=0; +LD319 rc=0 (0 conflicts)
+Composition diffstat vs eval7: engine +53/-11, snapshot +99/-57, prefix +12/-6, forward +66/-19, internal +73/-0, hpp +2/-0
+Composed tree GCC 16.2.1 + Clang 23.1.8 -std=c++20 -O0 -Wall -Wextra -Werror -fsyntax-only 8 TUs: PASS
+Composed tree MODE_FIXED LN171 T1,t2,t3,t4,t5,t6a,t6b,t6c: rc=0 (same observed values; t5 195ms)
+Composition patch sha256: 75446891ae6f44298dd606562c6c9cb4ed5ef3210943be6e9d2953b359dae572
+Composition patch applies -p1 cleanly to fresh eval7 host-a/src layout (kernels/runtime/src) and byte-compares to composed tree: PASS

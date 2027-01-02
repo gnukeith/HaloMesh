@@ -1,0 +1,711 @@
+--- a/kernels/runtime/src/engine.cpp
++++ b/kernels/runtime/src/engine.cpp
+@@ -287,6 +287,15 @@
+     explicit_bzero(e.plan.spec_drafts, sizeof(e.plan.spec_drafts));
+     e.plan.clear();
+     if (!dma_safe) return;
++    constexpr size_t stage_bytes = size_t(kMaxRows) * kTopK * sizeof(uint32_t);
++    if (e.host_gate_ids) explicit_bzero(e.host_gate_ids, stage_bytes);
++    if (e.host_gate_routes) explicit_bzero(e.host_gate_routes, stage_bytes);
++    if (e.host_job_rows) explicit_bzero(e.host_job_rows, stage_bytes);
++    if (e.host_job_routes) explicit_bzero(e.host_job_routes, stage_bytes);
++    if (e.attention_batches)
++        explicit_bzero(e.attention_batches, size_t(2) * kLayers * sizeof(AttentionBatch));
++    if (e.arg_host_buf)
++        explicit_bzero(e.arg_host_buf, size_t(kMaxRows) * 2 * sizeof(uint32_t));
+     scrub_host_vec(e.p_raw_buf, true);
+     scrub_host_vec(e.p_raw_batch_buf, true);
+     scrub_host_vec(e.gather_stage_buf, true);
+@@ -331,9 +340,12 @@
+ }
+ 
+ bool workspace_free(Engine &e) {
++    // Always poison signals and cancel EngramPrefetch before waiting on workers
++    // so CpProgram::progress cannot circular-wait even when !fabric_fatal.
++    poison_fatal_signals(e);
++    e.prefetch.request_cancel();
+     bool wedged = false;
+     if (e.fabric_fatal.load(std::memory_order_acquire)) {
+-        poison_fatal_signals(e);
+         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+         const bool a_idle = wait_stream_quiesce(e.stream, deadline);
+         const bool b_idle = !e.lane_b || wait_stream_quiesce(e.lane_b->stream, deadline);
+@@ -362,16 +374,19 @@
+         e.compute_lane.stop();
+         const bool worker_stopped = stop_prefill_worker_bounded(
+             e, std::chrono::steady_clock::now() + std::chrono::seconds(2));
+-        if (worker_stopped) e.prefetch.stop();
+-        drop_sequences(e);
+-        wipe_engine_host_maps(e);
+         const bool dma_safe = stream_quiescent(e.stream) &&
+                               (!e.lane_b || stream_quiescent(e.lane_b->stream));
++        const bool prefetch_stopped = e.prefetch.stop_bounded(
++            std::chrono::steady_clock::now() + std::chrono::seconds(2),
++            worker_stopped && dma_safe);
++        drop_sequences(e);
++        wipe_engine_host_maps(e);
+         scrub_host_staging(e, dma_safe);
+-        if (!worker_stopped) {
++        if (!worker_stopped || !prefetch_stopped) {
+             std::fprintf(stderr,
+-                         "halomesh_runtime: prefill worker did not stop; "
+-                         "retaining runtime allocation\n");
++                         "halomesh_runtime: %s did not stop; "
++                         "retaining runtime allocation\n",
++                         !worker_stopped ? "prefill worker" : "engram prefetch worker");
+             std::fflush(stderr);
+             return false;
+         }
+@@ -384,10 +399,12 @@
+                      "halomesh_runtime: prefill worker did not stop; "
+                      "retaining runtime allocation\n");
+         std::fflush(stderr);
+-        drop_sequences(e);
+-        wipe_engine_host_maps(e);
+         const bool dma_safe = stream_quiescent(e.stream) &&
+                               (!e.lane_b || stream_quiescent(e.lane_b->stream));
++        (void)e.prefetch.stop_bounded(
++            std::chrono::steady_clock::now() + std::chrono::seconds(2), false);
++        drop_sequences(e);
++        wipe_engine_host_maps(e);
+         scrub_host_staging(e, dma_safe);
+         return false;
+     }
+@@ -399,6 +416,8 @@
+                      "halomesh_runtime: GPU stream did not quiesce during teardown; "
+                      "retaining runtime allocation\n");
+         std::fflush(stderr);
++        (void)e.prefetch.stop_bounded(
++            std::chrono::steady_clock::now() + std::chrono::seconds(2), false);
+         drop_sequences(e);
+         wipe_engine_host_maps(e);
+         scrub_host_staging(e, false);
+@@ -416,15 +435,38 @@
+                      "halomesh_runtime: GPU stream fence failed during teardown; "
+                      "retaining runtime allocation\n");
+         std::fflush(stderr);
++        (void)e.prefetch.stop_bounded(
++            std::chrono::steady_clock::now() + std::chrono::seconds(2), false);
+         drop_sequences(e);
+         wipe_engine_host_maps(e);
+         scrub_host_staging(e, false);
+         return false;
+     }
++    if (!e.prefetch.stop_bounded(
++            std::chrono::steady_clock::now() + std::chrono::seconds(2), true)) {
++        std::fprintf(stderr,
++                     "halomesh_runtime: engram prefetch worker did not stop; "
++                     "retaining runtime allocation\n");
++        std::fflush(stderr);
++        drop_sequences(e);
++        wipe_engine_host_maps(e);
++        scrub_host_staging(e, true);
++        return false;
++    }
+     scrub_host_staging(e, true);
+     // scrub_vision owns both gather halves; keep lane_b alive until it runs.
+     const auto scrub = scrub_vision(e, 0);
+     report_cleanup(scrub);
++    if (scrub == hipSuccess && e.stream) {
++        auto s = static_cast<hipStream_t>(e.stream);
++        if (e.ws && e.ws_bytes)
++            report_cleanup(hipMemsetAsync(e.ws, 0, e.ws_bytes, s));
++        if (e.kv_pages && e.kv_page_slot_count)
++            report_cleanup(hipMemsetAsync(
++                e.kv_pages, 0,
++                (size_t(e.kv_page_slot_count) + unsigned(e.hip_graphs)) * HM_KV_PAGE_BYTES, s));
++        report_cleanup(hipStreamSynchronize(s));
++    }
+     if (e.lane_b && e.lane_b->stream)
+         report_cleanup(hipStreamDestroy(static_cast<hipStream_t>(e.lane_b->stream)));
+     e.lane_b.reset();
+@@ -451,7 +493,6 @@
+         e.signals = nullptr;
+     }
+     if (e.gather_buf) { report_cleanup(hipHostFree(e.gather_buf)); e.gather_buf = nullptr; }
+-    e.prefetch.stop();
+     e.cp.reset();
+     for (auto &graph : e.graphs) graph.reset();
+     e.graphs.clear();
+@@ -1257,7 +1298,7 @@
+         // allocations alive for the worker to observe cancellation and finish.
+         return false;
+     }
+-    if (e.fabric.rdma && (!e.fabric_fatal.load(std::memory_order_acquire) || !e.ws)) {
++    if (e.fabric.rdma) {
+         hm_rdma_engine_destroy(e.fabric.rdma);
+         e.fabric.rdma = nullptr;
+     }
+@@ -2249,6 +2290,7 @@
+         if (validate_engine(eng) != HM_ENGINE_OK || !batch) return HM_ENGINE_E_INVALID;
+         return run_step(*eng, *batch, cb, cb_ctx);
+     } catch (...) {
++        if (eng) eng->fabric_fatal.store(true, std::memory_order_release);
+         return HM_ENGINE_E_CAPACITY;
+     }
+ }
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -247,34 +247,81 @@
+         }
+     }
+     cancel = 0;
++    stop_requested.store(false, std::memory_order_release);
++    exited.store(false, std::memory_order_release);
++    cleanup_state.store(kMainOwns, std::memory_order_release);
++    scrub_landing_on_exit.store(false, std::memory_order_release);
+     worker = std::thread([this,&e,gather] {
++        struct ExitGuard {
++            EngramPrefetch &self;
++            ~ExitGuard() {
++                self.request.store(0, std::memory_order_seq_cst);
++                self.request.notify_all();
++                uint8_t expected = kMainOwns;
++                if (!self.cleanup_state.compare_exchange_strong(
++                        expected, kWorkerExited, std::memory_order_acq_rel)) {
++                    self.scrub_job_ids(self.current, false);
++                    if (self.scrub_landing_on_exit.load(std::memory_order_acquire))
++                        self.scrub_payloads_in_place();
++                }
++                {
++                    std::lock_guard<std::mutex> lk(self.exit_mu);
++                    self.exited.store(true, std::memory_order_release);
++                }
++                self.exit_cv.notify_all();
++            }
++        } exit_guard{*this};
++        auto update_ready = [](std::atomic<int> &ready, int val) {
++            int cur = ready.load(std::memory_order_acquire);
++            while (cur >= 0) {
++                if (ready.compare_exchange_weak(cur, val, std::memory_order_acq_rel,
++                                                std::memory_order_acquire)) {
++                    ready.notify_all();
++                    return;
++                }
++            }
++        };
+         for (;;) {
+-            request.wait(0);
+-            const auto rows = request.load();
+-            if (rows == UINT32_MAX) return;
++            request.wait(0, std::memory_order_acquire);
++            const auto rows = request.load(std::memory_order_acquire);
++            if (rows == UINT32_MAX || stop_requested.load(std::memory_order_acquire)) return;
+             auto &job = jobs[current];
+             bool ok = true;
+             for (unsigned li = 0; li < 2; ++li) {
+-                struct Progress { std::atomic<int> &ready; unsigned total; } progress{job.ready[li],rows};
++                struct Progress {
++                    std::atomic<int> &ready;
++                    unsigned total;
++                    const uint32_t *cancel_flag;
++                } progress{job.ready[li], rows, &cancel};
+                 auto publish = [](unsigned n, void *ptr) {
+                     auto &p = *static_cast<Progress *>(ptr);
++                    if (__atomic_load_n(p.cancel_flag, __ATOMIC_ACQUIRE) != 0) return 1;
+                     // Do not expose the last chunk until the transport reports success.
+                     if (n < p.total) {
+-                        p.ready.store(int(n),std::memory_order_release);
+-                        p.ready.notify_all();
++                        int cur = p.ready.load(std::memory_order_acquire);
++                        while (cur >= 0) {
++                            if (p.ready.compare_exchange_weak(cur, int(n),
++                                                              std::memory_order_acq_rel,
++                                                              std::memory_order_acquire)) {
++                                p.ready.notify_all();
++                                break;
++                            }
++                        }
+                     }
+                     return 0;
+                 };
+                 uint32_t ready_rows = 0;
+-                ok = ok && gather(e.eng_reader[li],e.eng_tier0[li],e.eng_tier1[li],
+-                                  job.ids[li].data(),rows,kEngramChunkRows,job.payloads[li].data(),
+-                                  0,&ready_rows,publish,&progress,&cancel) == HM_TRANSPORT_OK &&
+-                     __atomic_load_n(&ready_rows,__ATOMIC_ACQUIRE) == rows;
+-                job.ready[li].store(ok ? int(rows) : -1,std::memory_order_release);
+-                job.ready[li].notify_all();
++                ok = ok && !__atomic_load_n(&cancel, __ATOMIC_ACQUIRE) &&
++                     gather(e.eng_reader[li],e.eng_tier0[li],e.eng_tier1[li],
++                            job.ids[li].data(),rows,kEngramChunkRows,job.payloads[li].data(),
++                            0,&ready_rows,publish,&progress,&cancel) == HM_TRANSPORT_OK &&
++                     __atomic_load_n(&ready_rows,__ATOMIC_ACQUIRE) == rows &&
++                     !__atomic_load_n(&cancel, __ATOMIC_ACQUIRE);
++                update_ready(job.ready[li], ok ? int(rows) : -1);
+             }
+-            request.store(0);
++            request.store(0, std::memory_order_seq_cst);
+             request.notify_all();
++            if (stop_requested.load(std::memory_order_seq_cst)) return;
+         }
+     });
+     return HM_ENGINE_OK;
+@@ -295,14 +342,14 @@
+ 
+ void EngramPrefetch::stop() {
+     if (worker.joinable()) {
+-        __atomic_store_n(&cancel,1u,__ATOMIC_RELEASE);
+-        if (auto rows = request.load()) request.wait(rows);
+-        post(UINT32_MAX);
+-        worker.join();
+-        request.store(0);
++        if (!stop_bounded(std::chrono::steady_clock::now() + std::chrono::seconds(2), true) &&
++            worker.joinable()) {
++            worker.join();
++            request.store(0, std::memory_order_release);
++        }
+     }
++    scrub_payloads_in_place();
+     if (landing) {
+-        explicit_bzero(landing, kEngramLandingBytes);
+         report_cleanup(hipHostFree(landing));
+         landing = nullptr;
+     }
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -12,6 +12,9 @@
+ #include <array>
+ #include <bitset>
+ #include <atomic>
++#include <chrono>
++#include <climits>
++#include <condition_variable>
+ #include <cstdint>
+ #include <cmath>
+ #include <cstring>
+@@ -1029,6 +1032,54 @@
+                              std::span<uint8_t> test_landing = {});
+     Job &next();
+     void post(uint32_t rows);
++    void request_cancel() {
++        __atomic_store_n(&cancel, 1u, __ATOMIC_RELEASE);
++        for (auto &job : jobs) {
++            for (auto &r : job.ready) {
++                r.fetch_or(INT_MIN, std::memory_order_acq_rel);
++                r.notify_all();
++            }
++        }
++    }
++    bool stop_bounded(std::chrono::steady_clock::time_point deadline, bool dma_safe = true) {
++        request_cancel();
++        if (!worker.joinable()) {
++            scrub_job_ids(0, false);
++            scrub_job_ids(1, false);
++            if (dma_safe) stop();
++            return true;
++        }
++        stop_requested.store(true, std::memory_order_seq_cst);
++        uint32_t idle = 0;
++        if (request.compare_exchange_strong(idle, UINT32_MAX, std::memory_order_seq_cst))
++            request.notify_all();
++        bool done = false;
++        {
++            std::unique_lock<std::mutex> lk(exit_mu);
++            done = exit_cv.wait_until(lk, deadline, [&] {
++                return exited.load(std::memory_order_acquire);
++            });
++        }
++        if (!done) {
++            scrub_job_ids(current ^ 1u, false);
++            if (dma_safe) scrub_landing_on_exit.store(true, std::memory_order_release);
++            const uint8_t prev = cleanup_state.exchange(kWorkerScrubs, std::memory_order_acq_rel);
++            if (prev == kWorkerExited) {
++                worker.join();
++                request.store(0, std::memory_order_release);
++                scrub_job_ids(current, false);
++                if (dma_safe) stop();
++                return true;
++            }
++            return false;
++        }
++        worker.join();
++        request.store(0, std::memory_order_release);
++        scrub_job_ids(0, false);
++        scrub_job_ids(1, false);
++        if (dma_safe) stop();
++        return true;
++    }
+     void stop();
+     bool has_dma_buffers() const {
+         if (landing) return true;
+@@ -1060,6 +1111,23 @@
+     }
+     ~EngramPrefetch() { stop(); }
+ private:
++    enum CleanupState : uint8_t { kMainOwns = 0, kWorkerExited = 1, kWorkerScrubs = 2 };
++    void scrub_job_ids(unsigned slot, bool preserve_size = false) {
++        for (auto &ids : jobs[slot & 1u].ids) scrub_host_vec(ids, preserve_size);
++    }
++    void scrub_payloads_in_place() {
++        const uintptr_t lbase = reinterpret_cast<uintptr_t>(landing);
++        if (landing) explicit_bzero(landing, kEngramLandingBytes);
++        for (auto &job : jobs) {
++            for (auto &payload : job.payloads) {
++                if (payload.empty()) continue;
++                const uintptr_t pbase = reinterpret_cast<uintptr_t>(payload.data());
++                const bool inside = lbase && pbase >= lbase && pbase < lbase + kEngramLandingBytes;
++                if (!inside) explicit_bzero(payload.data(), payload.size());
++            }
++        }
++    }
++
+     std::thread worker;
+     uint8_t *landing = nullptr;
+     uint32_t cancel = 0;
+@@ -1067,6 +1135,12 @@
+     uint32_t current = 0;
+     // One producer (the serialized step), one reader. Zero means idle.
+     std::atomic<uint32_t> request{0};
++    std::atomic<bool> stop_requested{false};
++    std::atomic<bool> exited{false};
++    std::atomic<uint8_t> cleanup_state{kMainOwns};
++    std::atomic<bool> scrub_landing_on_exit{false};
++    std::mutex exit_mu;
++    std::condition_variable exit_cv;
+ };
+ 
+ inline constexpr unsigned kDecodeRows[] = {1,6,8,12,16};
+--- a/kernels/runtime/src/snapshot.cpp
++++ b/kernels/runtime/src/snapshot.cpp
+@@ -182,11 +182,18 @@
+     return !fsync(dir.fd) && ok;
+ }
+ 
++void SnapshotFiles::close_publication() {
++    std::lock_guard lock(publication);
++    closed = true;
++    ++generation;
++}
++
+ bool SnapshotFiles::save(SnapshotHeader h, SnapshotMeta meta, std::span<uint8_t> stage,
+                          const Transfer &pull) {
+     uint64_t ticket;
+     {
+         std::lock_guard lock(publication);
++        if (closed) return false;
+         writing_scope = h.scope_hash;
+         ticket = generation;
+     }
+@@ -221,7 +228,7 @@
+         !fsync(file.fd);
+     if (done) {
+         std::lock_guard lock(publication);
+-        done = ticket == generation && !renameat(dir.fd,temp.c_str(),dir.fd,name.c_str());
++        done = !closed && ticket == generation && !renameat(dir.fd,temp.c_str(),dir.fd,name.c_str());
+     }
+     if (!done) {
+         if (unlinkat(dir.fd,temp.c_str(),0) && errno != ENOENT) return false;
+@@ -327,6 +334,12 @@
+         SnapshotMeta meta{};
+         uint64_t generation = 0;
+     };
++    static void scrub_job(Job &job) {
++        scrub_host_vec(job.pages, false);
++        explicit_bzero(&job.key, sizeof(job.key));
++        explicit_bzero(&job.meta, sizeof(job.meta));
++        job = {};
++    }
+     struct Core {
+         std::shared_ptr<SnapshotFiles> files;
+         uint8_t *prefix_storage = nullptr;
+@@ -335,6 +348,9 @@
+         uint16_t *dfly_global_kv = nullptr;
+         hipStream_t stream = nullptr;
+         hipEvent_t copied = nullptr;
++        // Retire records copied lazily; writer consumes it before the next job.
++        bool active_needs_record = false;
++        bool retire_recorded = false;
+         uint8_t *buffer = nullptr;
+         static constexpr size_t capacity = 32u<<20;
+         std::timed_mutex mutex;
+@@ -352,8 +368,9 @@
+         // A successful later query must never resurrect an unrecorded transfer.
+         std::atomic<bool> dma_failed{false};
+         std::atomic<bool> stop_flag{false};
++        enum CleanupState : uint8_t { kMainOwns = 0, kWriterExited = 1, kWriterOwns = 2 };
+         std::atomic<bool> cleaned_up{false};
+-        std::atomic<bool> cleanup_on_writer_exit{false};
++        std::atomic<uint8_t> cleanup_state{kMainOwns};
+         std::atomic<bool> shutdown_started{false};
+         int device = 0;
+ 
+@@ -366,10 +383,7 @@
+ 
+         bool cleanup_after_writer() {
+             if (cleaned_up.load(std::memory_order_acquire)) return true;
+-            for (auto &job : queue) {
+-                scrub_host_vec(job.pages, false);
+-                job = {};
+-            }
++            for (auto &job : queue) scrub_job(job);
+             if (stream && hipStreamQuery(stream) != hipSuccess) return false;
+             if (buffer) {
+                 explicit_bzero(buffer, capacity);
+@@ -415,17 +429,20 @@
+                         if (hipMemcpyAsync(dev+offset,host,bytes,hipMemcpyHostToDevice,stream) != hipSuccess)
+                             return false;
+                     } else {
+-                        // Eviction can cancel between copies. Only command submission
+-                        // shares this lock, never disk I/O, hashing or a GPU wait.
++                        // Eviction or shutdown can cancel between copies. Only command
++                        // submission shares this lock, never disk I/O, hashing or a GPU wait.
+                         std::lock_guard lock(mutex);
+-                        if (generation[job.id] != job.generation) return false;
+-                        if (hipMemcpyAsync(host,dev+offset,bytes,hipMemcpyDeviceToHost,stream) != hipSuccess ||
+-                            hipEventRecord(copied,stream) != hipSuccess) {
++                        if (stop || stop_flag.load(std::memory_order_acquire) ||
++                            generation[job.id] != job.generation) return false;
++                        if (hipMemcpyAsync(host,dev+offset,bytes,hipMemcpyDeviceToHost,stream) != hipSuccess) {
+                             // Latch under the submission lock, then drain outside it in run().
+                             dma_failed = true;
+                             return false;
+                         }
+-                        active = job.id;
++                        if (active != job.id) {
++                            active = job.id;
++                            active_needs_record = true;
++                        }
+                     }
+                     offset += bytes;
+                     if (offset == size) { ++part; offset = 0; }
+@@ -444,6 +461,7 @@
+                 ~DoneGuard() {
+                     std::lock_guard lock(c.mutex);
+                     c.active = kNoPrefix;
++                    c.active_needs_record = false;
+                     c.active_id = kNoPrefix;
+                     c.active_scope = 0;
+                     c.busy = false;
+@@ -483,15 +501,27 @@
+                 }
+                 auto rc = hipStreamSynchronize(stream);
+                 if (rc != hipSuccess) dma_failed = true;
+-                scrub_host_vec(job.pages, false);
++                const unsigned done_id = job.id;
++                const uint64_t done_gen = job.generation;
++                bool consume_event;
+                 bool cancelled;
+                 {
+                     std::lock_guard lock(mutex);
+                     active = kNoPrefix;
++                    active_needs_record = false;
+                     active_id = kNoPrefix;
+                     active_scope = 0;
++                    cancelled = stop || stop_flag.load(std::memory_order_acquire) ||
++                                generation[done_id] != done_gen;
++                    consume_event = retire_recorded;
++                    retire_recorded = false;
++                }
++                if (consume_event && (!copied || hipEventSynchronize(copied) != hipSuccess))
++                    dma_failed = true;
++                scrub_job(job);
++                {
++                    std::lock_guard lock(mutex);
+                     busy = false;
+-                    cancelled = generation[job.id] != job.generation;
+                 }
+                 idle.notify_all();
+                 if ((!saved && !cancelled) || rc != hipSuccess)
+@@ -589,54 +619,53 @@
+         auto &c = *core;
+         if (c.shutdown_started.exchange(true, std::memory_order_acq_rel))
+             return c.cleaned_up.load(std::memory_order_acquire);
+-        reap_orphans();
++        if (c.files) c.files->close_publication();
++        c.stop_flag.store(true, std::memory_order_release);
+         if (c.cleaned_up.load(std::memory_order_acquire)) {
+             if (writer.joinable()) writer.join();
+             return true;
+         }
+-        c.stop_flag.store(true, std::memory_order_release);
+         const auto deadline = std::chrono::steady_clock::now() +
+                               (skip_wait ? std::chrono::seconds(0) : std::chrono::seconds(2));
+-        bool need_wait_writer = false;
++        auto hand_off_to_writer = [&]() -> bool {
++            if (!writer.joinable()) return true;
++            const uint8_t prev =
++                c.cleanup_state.exchange(Core::kWriterOwns, std::memory_order_acq_rel);
++            if (prev == Core::kWriterExited) {
++                writer.join();
++                return true;
++            }
++            // Writer holds shared_ptr<Core> and is guaranteed to observe kWriterOwns.
++            writer.detach();
++            return false;
++        };
+         {
+             std::unique_lock<std::timed_mutex> lock(c.mutex, std::defer_lock);
+             if (!lock.try_lock_until(deadline)) {
+-                // Writer wedged inside GPU command submission while holding c.mutex.
+-                // It owns Core via shared_ptr and finishes all host cleanup on exit.
+-                c.cleanup_on_writer_exit.store(true, std::memory_order_release);
+-                if (writer.joinable()) writer.detach();
+-                return false;
+-            }
+-            if (c.cleaned_up.load(std::memory_order_acquire)) {
+-                if (writer.joinable()) writer.join();
+-                return true;
+-            }
+-            c.stop = true;
+-            for (auto &job : c.queue) {
+-                scrub_host_vec(job.pages, false);
+-                job = {};
+-            }
+-            need_wait_writer = c.writer_started && !c.writer_done;
+-        }
+-        c.ready.notify_one();
+-        bool joined = true;
+-        if (writer.joinable()) {
+-            if (need_wait_writer) {
+-                std::unique_lock<std::timed_mutex> lock(c.mutex, std::defer_lock);
+-                if (!lock.try_lock_until(deadline)) {
+-                    joined = false;
+-                } else {
++                if (!hand_off_to_writer()) return false;
++            } else {
++                if (c.cleaned_up.load(std::memory_order_acquire)) {
++                    lock.unlock();
++                    if (writer.joinable()) writer.join();
++                    return true;
++                }
++                c.stop = true;
++                for (auto &g : c.generation) ++g;
++                for (auto &job : c.queue) scrub_job(job);
++                const bool need_wait_writer = c.writer_started && !c.writer_done;
++                c.ready.notify_one();
++                bool joined = true;
++                if (writer.joinable() && need_wait_writer)
+                     joined = c.stopped.wait_until(lock, deadline, [&] { return c.writer_done; });
++                lock.unlock();
++                if (writer.joinable()) {
++                    if (joined) {
++                        writer.join();
++                    } else if (!hand_off_to_writer()) {
++                        return false;
++                    }
+                 }
+             }
+-            if (joined) {
+-                writer.join();
+-            } else {
+-                // Writer holds shared_ptr<Core>, keeping Core and SnapshotFiles alive safely.
+-                c.cleanup_on_writer_exit.store(true, std::memory_order_release);
+-                writer.detach();
+-                return false;
+-            }
+         }
+         if (!skip_wait && !wait_snapshot_stream(c.stream, deadline)) {
+             if (!c.cleanup_after_writer()) {
+@@ -674,10 +703,19 @@
+     if (st != HM_ENGINE_OK) return st;
+     c.writer_started = true;
+     store->writer = std::thread([core=store->core] {
++        struct CleanupHandoff {
++            const std::shared_ptr<SnapshotStore::Core> &core;
++            ~CleanupHandoff() {
++                uint8_t expected = SnapshotStore::Core::kMainOwns;
++                if (!core->cleanup_state.compare_exchange_strong(
++                        expected, SnapshotStore::Core::kWriterExited,
++                        std::memory_order_acq_rel)) {
++                    if (!core->cleanup_after_writer())
++                        SnapshotStore::retain_orphan(core);
++                }
++            }
++        } handoff{core};
+         core->run();
+-        if (core->cleanup_on_writer_exit.load(std::memory_order_acquire) &&
+-            !core->cleanup_after_writer())
+-            SnapshotStore::retain_orphan(core);
+     });
+     e.snapshots = std::move(store);
+     return HM_ENGINE_OK;
+@@ -710,22 +748,28 @@
+     std::unique_lock<std::timed_mutex> lock(c.mutex, std::defer_lock);
+     if (!lock.try_lock_for(std::chrono::milliseconds(100)) || c.dma_failed) return false;
+     ++c.generation[id];
+-    scrub_host_vec(c.queue[id].pages, false);
+-    c.queue[id] = {};
++    SnapshotStore::scrub_job(c.queue[id]);
+     // A rank's disk speed must never influence distributed LRU choices.
+     // Fence only outstanding DMA before reusing the physical addresses.
+     if (c.active == id) {
+         const auto status = hipStreamQuery(c.stream);
+         if (status != hipSuccess && status != hipErrorNotReady) return false;
++        if (c.active_needs_record) {
++            if (!c.stream || hipEventRecord(c.copied,c.stream) != hipSuccess) return false;
++            c.active_needs_record = false;
++            c.retire_recorded = true;
++        }
+         for (auto *lane : {&e,e.lane_b.get()})
+             if (lane && hipStreamWaitEvent(static_cast<hipStream_t>(lane->stream),c.copied,0) != hipSuccess)
+                 return false;
+         c.active = kNoPrefix;
++        c.active_needs_record = false;
+     }
+     return true;
+ }
+ 
+ bool snapshot_shutdown(Engine &e, bool skip_wait) {
++    SnapshotStore::reap_orphans();
+     if (!e.snapshots) return true;
+     return e.snapshots->shutdown(skip_wait);
+ }
+@@ -755,8 +799,7 @@
+     for (unsigned id = 0; id < kPrefixSlots; ++id) {
+         if (!c.queue[id].pages.empty() && c.queue[id].key.scope == scope) {
+             ++c.generation[id];
+-            scrub_host_vec(c.queue[id].pages, false);
+-            c.queue[id] = {};
++            SnapshotStore::scrub_job(c.queue[id]);
+         }
+     }
+     if (c.busy && c.active_scope == scope && c.active_id < kPrefixSlots)
+--- a/kernels/runtime/src/snapshot.hpp
++++ b/kernels/runtime/src/snapshot.hpp
+@@ -39,6 +39,8 @@
+     // Each rank has one writer. Only its current scope needs a generation.
+     std::mutex publication;
+     uint64_t writing_scope = 0, generation = 0;
++    bool closed = false;
++    void close_publication();
+     bool purge(uint64_t scope);
+     SnapshotHeader header(PrefixKey key, unsigned tokens, const SnapshotMeta &meta) const;
+     using Transfer = std::function<bool(void *,size_t)>;
+--- a/kernels/runtime/src/prefix.cpp
++++ b/kernels/runtime/src/prefix.cpp
+@@ -644,7 +644,9 @@
+     } else {
+         for (unsigned id = 0; id < kPrefixSlots; ++id) {
+             if (!revoked_cp[id]) continue;
+-            scrub_host_vec(e.prefixes[id].tail, false);
++            auto &cp = e.prefixes[id];
++            scrub_host_vec(cp.tail, false);
++            explicit_bzero(cp.eng_hist, sizeof(cp.eng_hist));
+         }
+     }
+ 
+@@ -720,14 +722,18 @@
+     }
+     auto id = reclaim(e, true);
+     if (id < kNoPrefix) {
+-        e.plan.pin(id);
++        const uint32_t token_end = s.history.end;
++        uint32_t first = std::max(s.history.begin, token_end - std::min(32768u, token_end));
++        std::vector<uint32_t> tail;
++        tail.reserve(token_end - first);
++        for (; first < token_end; ++first) tail.push_back(s.history.at(first));
+         auto &cp = e.prefixes[id];
++        scrub_host_vec(cp.tail, false);
++        cp.tail = std::move(tail);
+         cp.key = s.prefix;
+-        cp.token_end = s.history.end;
+-        uint32_t first = std::max(s.history.begin,cp.token_end-std::min(32768u,cp.token_end));
+-        cp.tail.reserve(cp.token_end-first);
+-        for (; first < cp.token_end; ++first) cp.tail.push_back(s.history.at(first));
++        cp.token_end = token_end;
+         std::copy_n(s.eng_hist, 3, cp.eng_hist);
++        e.plan.pin(id);
+     }
+     return id;
+ }
