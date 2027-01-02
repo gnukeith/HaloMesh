@@ -1135,18 +1135,19 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
             // With a short query at long context, cache only selected rows.
             // Per-batch window spans are bounded by rows+127, even for a tail.
             const bool selected = stable && cnt*(kWindow+kIndexTopK) <= kSoloKvWidth;
+            const bool direct = e.mla_direct_feed && local_heads >= 16;
             unsigned used = 0;
             for (uint32_t off = 0; off < cnt;) {
                 const LongKvBatch batch(p0 + off, cnt - off, uint32_t(cr));
                 if (selected && batch.slots() > kSoloKvWidth-used) return HM_ENGINE_E_CAPACITY;
                 auto *kv_batch = selected ? bank+size_t(used)*kHeadDim : e.tmp_bf16;
                 auto *indices = selected ? map+off*(kWindow+kIndexTopK) : e.attn_idx_batch;
+                auto *table = e.page_table_dev + size_t(slot) * kPageTableStride;
                 ops::attention_kv_build_batch(
                     e.window_tmp + size_t(batch.window_start - w_start) * kWindowBytes, batch,
-                    e.kv_pages, e.page_table_dev + size_t(slot) * kPageTableStride,
-                    e.kv_page_slot_count, src_kind,
+                    e.kv_pages, table, e.kv_page_slot_count, src_kind,
                     reinterpret_cast<const int32_t *>(e.topk_pos + size_t(base + r0 + off) * kIndexTopK),
-                    kv_batch, indices,selected && reuse);
+                    kv_batch, indices, selected && reuse, direct);
                 used += batch.slots();
                 hm_attention pa{};
                 pa.q = reinterpret_cast<const hm_bf16 *>(
@@ -1163,6 +1164,9 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
                 pa.n = batch.slots();
                 pa.layer = layer;
                 pa.tree_start = 0;
+                if (direct)
+                    pa.pages = hm_kv_pages{e.kv_pages, table, uint32_t(kPageTableStride),
+                                           e.kv_page_slot_count, src_kind};
                 if (hm_sparse_mla(ctx, pa) != HM_OK) return HM_ENGINE_E_HIP;
                 off += batch.rows;
             }

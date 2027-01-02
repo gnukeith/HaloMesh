@@ -57,7 +57,7 @@ set_target_properties(halomesh_kernel_bench PROPERTIES LINKER_LANGUAGE CXX)
 target_link_libraries(halomesh_kernel_bench PRIVATE halomesh_kernels_STATIC)
 
 enable_testing()
-foreach(test IN ITEMS reference_math swiglu v3 v6 v9 v10 v14 v15 v16 u2 pages index mismatch)
+foreach(test IN ITEMS reference_math swiglu v3 v6 v9 v10 v14 v15 v16 u2 pages index mla_direct mismatch)
     add_executable(test_${test} tests/test_${test}.cpp)
     target_compile_features(test_${test} PRIVATE cxx_std_20)
     target_include_directories(test_${test} PRIVATE include)

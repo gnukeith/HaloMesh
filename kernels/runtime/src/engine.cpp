@@ -648,6 +648,7 @@ static hm_engine_status_t init_lanes(Engine &e) {
     b.pair_qkv = e.pair_qkv;
     b.kv_unpack_reuse = e.kv_unpack_reuse;
     b.tier1_fusions = e.tier1_fusions;
+    b.mla_direct_feed = e.mla_direct_feed;
     b.grouped_min = e.grouped_min;
     b.gather_buf = e.gather_buf+kGatherBytes;
     b.slot_seq.resize(kMaxSeqSlots);
@@ -1023,7 +1024,7 @@ bool runtime_options(Engine &e) {
         return r.ec == std::errc{} && r.ptr == end && x >= lo && x <= hi;
     };
     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
-    uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0;
+    uint32_t yoco = 1, pair = 1, cp = 0, tier1 = 0, mla_direct = 0;
     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
         !number("HALOMESH_VISION_WMMA_ATTN",e.vision_wmma,0,1) ||
         !number("HALOMESH_VISION_SLICE_LAYERS",e.vision_slice,0,32) ||
@@ -1033,6 +1034,7 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_V16_PAIR_QKV", pair, 0, 1) ||
         !number("HALOMESH_CP_GRAPH", cp, 0, 1) ||
         !number("HALOMESH_TIER1_FUSIONS", tier1, 0, 1) ||
+        !number("HALOMESH_MLA_DIRECT_FEED", mla_direct, 0, 1) ||
         !number("HALOMESH_RDMA_ZEROCOPY", zero, 0, 1) ||
         !number("HALOMESH_GPU_SPIN_SYNC", spin, 0, 1) ||
         !number("HALOMESH_HIP_GRAPHS", graphs, 0, 1) ||
@@ -1074,6 +1076,7 @@ bool runtime_options(Engine &e) {
     e.pair_qkv = pair;
     e.cp_graph = cp;
     e.tier1_fusions = tier1;
+    e.mla_direct_feed = mla_direct != 0;
     e.hip_graphs = graphs;
     e.adaptive = adaptive;
     e.gpu_spin_sync = spin;

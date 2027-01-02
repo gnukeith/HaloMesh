@@ -6576,6 +6576,29 @@ static void test_shortlist() {
     }
 }
 
+static void test_mla_direct_feed_option() {
+    const char *name = "HALOMESH_MLA_DIRECT_FEED";
+    const char *saved = std::getenv(name);
+    const std::optional<std::string> keep = saved ? std::optional<std::string>(saved) : std::nullopt;
+    auto check = [&](bool expect_ok, bool expect_on) {
+        auto e = std::make_unique<Engine>();
+        const bool ok = runtime_options(*e);
+        CHECK(ok == expect_ok);
+        if (expect_ok) CHECK(e->mla_direct_feed == expect_on);
+    };
+    CHECK(unsetenv(name) == 0);
+    check(true, false);
+    CHECK(setenv(name, "0", 1) == 0);
+    check(true, false);
+    for (auto bad : {"", "2", "-1", "true", "0x1", "1 "}) {
+        CHECK(setenv(name, bad, 1) == 0);
+        check(false, false);
+    }
+    CHECK(setenv(name, "1", 1) == 0);
+    check(true, true);
+    CHECK((keep ? setenv(name, keep->c_str(), 1) : unsetenv(name)) == 0);
+}
+
 static void test_tier1_fusions() {
     /* 0. Private opt-in gating: default OFF, fail closed in public build or with HALOMESH_CP_GRAPH=1. */
     {
@@ -8459,6 +8482,7 @@ int main(int argc, char **argv) {
     test_workspace_layout();
     test_workspace_bounds();
     test_tier1_fusions();
+    test_mla_direct_feed_option();
     test_hc_proj_sinkhorn_m9_16();
     test_fused_dedup_m9_16();
     test_sharded_gpu_spec_sampling();

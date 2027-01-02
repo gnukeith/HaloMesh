@@ -1448,6 +1448,7 @@ struct Engine {
     uint32_t shortlist = 4096, grouped_min = 65;
     uint32_t pingpong_min = 256;
     bool yoco_skip = true, pair_qkv = true, cp_graph = false, tier1_fusions = false;
+    bool mla_direct_feed = false;
     bool pingpong = true, rdma_zero_copy = true;
     std::unique_ptr<CpProgram> cp;
     bool cp_capture() const { return cp && cp->capturing; }
@@ -2293,7 +2294,7 @@ inline Tier1LaunchCuts tier1_eligible_launch_cuts(
 void attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
                               const uint8_t *pages, const uint32_t *table, uint32_t page_count,
                               uint32_t source, const int32_t *topk_pos, uint16_t *kv_out,
-                              int32_t *idx_out, bool reuse = false);
+                              int32_t *idx_out, bool reuse = false, bool direct = false);
 void moe_route(const float *logits, const float *bias, const float *bias_vl,
                const uint8_t *image_mask, uint32_t rows, uint32_t experts, uint32_t topk,
                uint32_t *ids, float *weights, bool round_bf16 = false);

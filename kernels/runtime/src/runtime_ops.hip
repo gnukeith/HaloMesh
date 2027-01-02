@@ -1450,6 +1450,44 @@ __global__ void k_attn_kv_build_batch(const uint8_t *win, LongKvBatch batch,
     unpack_latent_row(lat,d,threadIdx.x,err);
     if (threadIdx.x == 0) *out_idx = int32_t(slot);
 }
+// Opt-in direct-feed index pass: stage window rows in the bank exactly as
+// k_attn_kv_build_batch, but leave private selected rows out of the bank and
+// tag their map entries with (page, row-in-page) for in-tile latent decode.
+__global__ void k_attn_kv_build_batch_direct(const uint8_t *win, LongKvBatch batch,
+                                             const uint32_t *table, uint32_t page_count,
+                                             uint32_t source, const int32_t *topk, uint16_t *kv,
+                                             int32_t *idx, bool reuse, unsigned *err) {
+    uint32_t bi = blockIdx.y, t = blockIdx.x + (reuse ? batch.max_picks : 0);
+    auto row = batch.row(bi);
+    int32_t *indices = idx + bi * batch.stride;
+    if (t >= batch.max_picks) {
+        uint32_t slot = (t - batch.max_picks) * batch.rows + bi;
+        if (slot >= batch.span) return;
+        unpack_window_row(win + slot * kWindowBytes, kv + slot * kHeadDim, threadIdx.x, err);
+        if (t == batch.max_picks) {
+            uint32_t col = threadIdx.x;
+            if (col < row.windows) indices[col] = int32_t(row.window + col);
+            else if (col + batch.max_picks < batch.stride) indices[col + batch.max_picks] = -1;
+        }
+        return;
+    }
+    if (threadIdx.x) return;
+    int32_t out = -1;
+    if (t < row.picks) {
+        int32_t group = topk[size_t(bi) * kIndexTopK + t];
+        if (group >= 0) {
+            uint32_t ratio = source == HM_SOURCE_20 ? 1u : 2u;
+            uint32_t rows_per_page = kWindow / ratio;
+            uint32_t logical = uint32_t(group) / rows_per_page;
+            uint32_t page = logical < uint32_t(kPageTableStride) ? table[logical] : UINT32_MAX;
+            if (page < page_count && page < (1u << 21)) {
+                uint32_t rp = 64 * source + uint32_t(group) % rows_per_page;
+                out = hm::direct_latent_index(page, rp);
+            }
+        }
+    }
+    indices[row.windows + t] = out;
+}
 __global__ void k_moe_route(const float *logits, const float *bias, const float *bias_vl,
                             const uint8_t *mask, uint32_t rows, uint32_t experts, uint32_t topk,
                             uint32_t *ids, float *weights, bool round_bf16) {
@@ -5265,10 +5303,16 @@ void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, in
 void attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
                               const uint8_t *pages, const uint32_t *table, uint32_t page_count,
                               uint32_t source, const int32_t *topk_pos, uint16_t *kv_out,
-                              int32_t *idx_out, bool reuse) {
+                              int32_t *idx_out, bool reuse, bool direct) {
     uint32_t windows = (batch.span + batch.rows - 1) / batch.rows;
-    k_attn_kv_build_batch<<<dim3((reuse ? 0 : batch.max_picks) + windows, batch.rows), 256, 0, g_stream>>>(
-        window_packed, batch, pages, table, page_count, source, topk_pos, kv_out, idx_out, reuse,g_err);
+    if (direct)
+        k_attn_kv_build_batch_direct<<<dim3((reuse ? 0 : batch.max_picks) + windows, batch.rows),
+                                       256, 0, g_stream>>>(
+            window_packed, batch, table, page_count, source, topk_pos, kv_out, idx_out, reuse,
+            g_err);
+    else
+        k_attn_kv_build_batch<<<dim3((reuse ? 0 : batch.max_picks) + windows, batch.rows), 256, 0, g_stream>>>(
+            window_packed, batch, pages, table, page_count, source, topk_pos, kv_out, idx_out, reuse,g_err);
 }
 void moe_route(const float *logits, const float *bias, const float *bias_vl,
                const uint8_t *image_mask, uint32_t rows, uint32_t experts, uint32_t topk,
