@@ -324,7 +324,7 @@ struct AqlQueue {
     std::atomic<uint32_t> fault_status{HSA_STATUS_SUCCESS};
     std::atomic<bool> inactivated{false};
     std::atomic<uint64_t> active_wake_signal{0};
-    std::atomic<bool> *abort_target = nullptr;
+    std::atomic<std::atomic<bool> *> abort_target{nullptr};
 
     bool valid() const { return handle != nullptr && !inactivated.load(std::memory_order_acquire); }
     bool has_fault() const {
@@ -354,6 +354,9 @@ public:
                             size_t kernarg_bytes = kAqlDefaultKernargBytes,
                             bool create_side_queue = true);
     void shutdown();
+    /* Inactivate and destroy the persistent queues. Must run before releasing
+     * signals, slots, or kernarg arenas that queued packets may still reference. */
+    void destroy_queues();
 
     bool initialized() const { return initialized_; }
     const HsaOps &ops() const { return *ops_; }

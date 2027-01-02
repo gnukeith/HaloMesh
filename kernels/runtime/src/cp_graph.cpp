@@ -67,6 +67,9 @@ CpProgram::~CpProgram() {
     if (aql) {
         aql->main_queue().abort_target = nullptr;
         aql->side_queue().abort_target = nullptr;
+        /* Stop and destroy the queues before releasing signals or device memory
+         * that queued packets may still reference. */
+        aql->destroy_queues();
         aql->destroy_signal(inputs_ready);
         aql->destroy_signal(step_done_sig);
         for (unsigned i = 0; i < kCpOps; ++i) {
@@ -208,8 +211,8 @@ AqlBatch *CpProgram::active_batch() {
 }
 
 hm_engine_status_t CpProgram::begin_batch(unsigned shape, unsigned batch_rows) {
-    if (!aql || capturing || shape >= batches.size() || !batch_rows ||
-        batch_rows != kDecodeRows[shape])
+    if (!aql || capturing || !aql->main_queue().valid() || aql->has_fault() ||
+        shape >= batches.size() || !batch_rows || batch_rows != kDecodeRows[shape])
         return HM_ENGINE_E_PROTOCOL;
     if (!batches[shape].clear()) return HM_ENGINE_E_PROTOCOL;
     active_shape = shape;
@@ -221,7 +224,9 @@ hm_engine_status_t CpProgram::begin_batch(unsigned shape, unsigned batch_rows) {
 }
 
 hm_engine_status_t CpProgram::begin_dynamic_batch(unsigned batch_rows) {
-    if (!aql || capturing || !batch_rows || batch_rows > kMaxRows) return HM_ENGINE_E_PROTOCOL;
+    if (!aql || capturing || !aql->main_queue().valid() || aql->has_fault() ||
+        !batch_rows || batch_rows > kMaxRows)
+        return HM_ENGINE_E_PROTOCOL;
     if (!dynamic_batch.clear()) return HM_ENGINE_E_PROTOCOL;
     active_shape = UINT32_MAX;
     dynamic_rows = batch_rows;

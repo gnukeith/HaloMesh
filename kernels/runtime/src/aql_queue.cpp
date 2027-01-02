@@ -299,7 +299,8 @@ void AqlQueue::error_callback(hsa_status_t status, hsa_queue_t *, void *data) {
     const uint32_t code = status == HSA_STATUS_SUCCESS ? uint32_t(HSA_STATUS_ERROR)
                                                        : static_cast<uint32_t>(status);
     q.fault_status.compare_exchange_strong(expected, code, std::memory_order_acq_rel);
-    if (q.abort_target) q.abort_target->store(true, std::memory_order_release);
+    if (auto *target = q.abort_target.load(std::memory_order_acquire))
+        target->store(true, std::memory_order_release);
     const uint64_t wake_handle = q.active_wake_signal.load(std::memory_order_acquire);
     if (wake_handle && q.ops && q.ops->signal_store_screlease) {
         hsa_signal_t sig{wake_handle};
@@ -315,6 +316,7 @@ hm_engine_status_t AqlQueue::create(const HsaOps &ops_in, hsa_agent_t gpu_agent,
     fault_status.store(HSA_STATUS_SUCCESS, std::memory_order_release);
     inactivated.store(false, std::memory_order_release);
     active_wake_signal.store(0, std::memory_order_release);
+    abort_target.store(nullptr, std::memory_order_release);
 
     uint32_t min_size = 0, max_size = 0;
     hsa_queue_type32_t supported_type = HSA_QUEUE_TYPE_MULTI;
@@ -361,9 +363,9 @@ void AqlQueue::inactivate() {
 void AqlQueue::destroy() {
     if (!handle || !ops) return;
     inactivate();
+    active_wake_signal.store(0, std::memory_order_release);
     (void)ops->queue_destroy(handle);
     handle = nullptr;
-    active_wake_signal.store(0, std::memory_order_release);
 }
 
 hm_engine_status_t AqlQueue::submit_batch(std::span<const AqlPacketTemplate> packets,
@@ -515,9 +517,13 @@ hm_engine_status_t AqlContext::init(const AqlAgentSelector &selector, const HsaO
     return HM_ENGINE_OK;
 }
 
-void AqlContext::shutdown() {
+void AqlContext::destroy_queues() {
     q_side_.destroy();
     q_main_.destroy();
+}
+
+void AqlContext::shutdown() {
+    destroy_queues();
     if (kernarg_arena_ && ops_ && ops_->amd_memory_pool_free) {
         (void)ops_->amd_memory_pool_free(kernarg_arena_);
     }
