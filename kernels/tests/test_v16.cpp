@@ -404,6 +404,44 @@ static void persistent_tiles() {
         hm::persistent_cols(2048, 384, 5120, 20) != 64 ||
         hm::persistent_cols(512, 1280, 1280, 20) != 0)
         fail("persistent dense tile choice");
+
+    // Prove persistent_strip [256][4] XOR swizzle is bijective and hits 32/32 banks
+    // (0 conflicts) on both 16-lane ds_store_b128 (4 rows x 4 strips) and 8-row ds_load_b128.
+    for (unsigned row = 0; row < 128; ++row) {
+        unsigned seen_s = 0;
+        for (unsigned s = 0; s < 4; ++s) {
+            unsigned sw = hm::persistent_strip(row, s);
+            if (sw >= 4 || (seen_s & (1u << sw))) fail("persistent_strip not bijective");
+            seen_s |= 1u << sw;
+        }
+    }
+    for (unsigned base_row = 0; base_row < 128; base_row += 8) {
+        for (unsigned s = 0; s < 4; ++s) {
+            unsigned bank_groups = 0;
+            for (unsigned r = base_row; r < base_row + 8; ++r) {
+                unsigned sw = hm::persistent_strip(r, s);
+                unsigned bg = (r * 4u + sw) % 8u;
+                if (bank_groups & (1u << bg)) fail("persistent_strip ds_load bank conflict");
+                bank_groups |= 1u << bg;
+            }
+            if (bank_groups != 255u) fail("persistent_strip ds_load missed bank group");
+        }
+    }
+    for (unsigned wave = 0; wave < 8; ++wave) {
+        for (unsigned j = 0; j < 4; ++j) {
+            unsigned counts[8]{};
+            for (unsigned lane = 0; lane < 32; ++lane) {
+                unsigned t = wave * 32u + lane;
+                unsigned strip = t % 8u, first = t / 8u;
+                if (strip >= 4u) continue;
+                unsigned r = first + j * 32u;
+                unsigned sw = hm::persistent_strip(r, strip);
+                counts[(r * 4u + sw) % 8u]++;
+            }
+            for (unsigned bg = 0; bg < 8; ++bg)
+                if (counts[bg] != 2u) fail("persistent_strip ds_store bank imbalance");
+        }
+    }
 }
 
 // Separate materialized BF16 dots use four independent FMA chains per

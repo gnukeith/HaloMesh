@@ -319,14 +319,19 @@ void grouped_v3_routed(auto p, unsigned *err) {
 
         auto extract_k32 = [&](bool second, uint4 w_cur, float sw_cur, uint4 &wb, float &swb) {
             unsigned h = (v3_tid(threadIdx.x) / 16) % 2;
-            // PERMLANEX16 reads zero from an inactive source. Both halves must
-            // exchange before selecting the K32 block replicated for WMMA.
-            uint4 peer{exchange<16>(w_cur.x), exchange<16>(w_cur.y),
-                       exchange<16>(w_cur.z), exchange<16>(w_cur.w)};
-            float sw_peer = exchange<16>(sw_cur);
-            bool local = h == unsigned(second);
-            wb = local ? w_cur : peer;
-            swb = local ? sw_cur : sw_peer;
+            if (!second) {
+                wb = {h ? exchange<16>(w_cur.x) : w_cur.x,
+                      h ? exchange<16>(w_cur.y) : w_cur.y,
+                      h ? exchange<16>(w_cur.z) : w_cur.z,
+                      h ? exchange<16>(w_cur.w) : w_cur.w};
+                swb = h ? exchange<16>(sw_cur) : sw_cur;
+            } else {
+                wb = {h ? w_cur.x : exchange<16>(w_cur.x),
+                      h ? w_cur.y : exchange<16>(w_cur.y),
+                      h ? w_cur.z : exchange<16>(w_cur.z),
+                      h ? w_cur.w : exchange<16>(w_cur.w)};
+                swb = h ? sw_cur : exchange<16>(sw_cur);
+            }
         };
 
         auto consume_k64 = [&](unsigned slot, unsigned z, uint4 w_cur, float sw_cur,
