@@ -3385,13 +3385,6 @@ hm_transport_status_t hm_rdma_engine_health(const hm_rdma_engine_t *engine) {
     return HM_TRANSPORT_OK;
 }
 
-uint32_t hm_rdma_engine_peek_slot(const hm_rdma_engine_t *engine) {
-    if (engine == nullptr || engine->cfg.slots == 0) {
-        return UINT32_MAX;
-    }
-    return static_cast<uint32_t>(engine->next_seq % engine->cfg.slots);
-}
-
 hm_transport_status_t hm_rdma_engine_acquire(
     hm_rdma_engine_t *engine, uint32_t payload_bytes, hm_rdma_collective_t *out_collective) {
     if (engine == nullptr || out_collective == nullptr) {

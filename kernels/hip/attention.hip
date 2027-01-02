@@ -134,10 +134,7 @@ __global__ __launch_bounds__(512) void attention_heads(hm_attention p, unsigned 
     }
     __shared__ int index[64];
     __shared__ float partial[3][16][65], rescale[16], denom[16], peak[16];
-    __shared__ float2 normalization[16];
-    // Shift each head by four LDS banks for the 16-byte probability reads.
-    __shared__ __align__(16) hm_bf16 prob[16][64 + 8];
-    __shared__ hm_bf16 values[Keys][520];
+    __shared__ hm_bf16 prob[16][64], values[Keys][520];
     const auto *cache = p.kv ? p.kv : p.gather + size_t(r) * p.width * 512;
     size_t head = size_t(r) * p.heads + first;
     // Use the transpose buffer to rotate each query pair once, including
@@ -168,7 +165,6 @@ __global__ __launch_bounds__(512) void attention_heads(hm_attention p, unsigned 
         peak[wave] = -INFINITY;
         denom[wave] = 0;
     }
-    const float sink = t < 16 && first + t < p.heads ? p.sink[first + t] : 0.f;
     Acc acc[2]{};
     for (unsigned start = 0; start < p.width; start += 64) {
         if (t < 64) {
@@ -245,36 +241,10 @@ __global__ __launch_bounds__(512) void attention_heads(hm_attention p, unsigned 
             peak[wave] = high;
             rescale[wave] = change;
         }
-        auto transpose = [&](unsigned part) {
-            if (key / Keys != part) return;
-#pragma unroll
-            for (unsigned i = 0; i < 4; ++i)
-                __builtin_memcpy(&values[key % Keys][channel + 32 * i + 16 * half], &kv[i],
-                                 sizeof(BfFragment));
-        };
-        // Publish the first values with the probabilities so the ordered
-        // denominator sum can overlap the other waves' first value product.
-        transpose(0);
         sync_lds();
         // Use one lane per head for the canonical FMA-first ordered FP32 sum,
         // matching attention_prefill regardless of FP contraction flags.
-        if (t < 16) {
-            float sum = attention_denom(denom[t], rescale[t], partial[1][t]);
-            denom[t] = sum;
-            // The next barrier shares one sink adjustment across all 256
-            // channel pairs. Keep a zero divisor for fully masked heads.
-            if (start + 64 >= p.width) {
-                if (!isfinite(sink)) reject(err);
-                float s = 1.f;
-                if (sum != 0) {
-                    float delta = sink - peak[t];
-                    bool dominant = delta > 80.f;
-                    s = dominant ? expf(-.5f * delta) : 1.f;
-                    sum = dominant ? fmaf(sum * s, s, 1.f) : sum + expf(delta);
-                }
-                normalization[t] = {s, sum};
-            }
-        }
+        if (t < 16) denom[t] = attention_denom(denom[t], rescale[t], partial[1][t]);
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i) {
             float factor = rescale[2 * i + half];
@@ -283,10 +253,13 @@ __global__ __launch_bounds__(512) void attention_heads(hm_attention p, unsigned 
         }
 #pragma unroll 2
         for (unsigned part = 0; part < 64 / Keys; ++part) {
-            if (part) {
-                transpose(part);
-                sync_lds();
+            if (key / Keys == part) {
+#pragma unroll
+                for (unsigned i = 0; i < 4; ++i)
+                    __builtin_memcpy(&values[key % Keys][channel + 32 * i + 16 * half], &kv[i],
+                                     sizeof(BfFragment));
             }
+            sync_lds();
 #pragma unroll
             for (unsigned i = 0; i < Keys / 16; ++i) {
                 BfFragment weights;
@@ -313,18 +286,19 @@ __global__ __launch_bounds__(512) void attention_heads(hm_attention p, unsigned 
         }
     }
     // Each half-wave holds all 32 channels of one output scale group.
-    if (wave >= 14) {
-        // Both halves need the same 16 phases already used to rotate Q.
-        unsigned src_lane = (wave - 14) * 16 + l;
-        sine = __shfl(sine, src_lane, 32);
-        cosine = __shfl(cosine, src_lane, 32);
-    }
+    if (wave >= 14)
+        sincosf(float(p.positions[r]) * frequency(p.layer, (wave - 14) * 16 + l), &sine, &cosine);
     for (unsigned i = 0; i < 8; ++i) {
         unsigned h = 2 * i + half;
         if (first + h >= p.heads) continue;
-        auto [s, div] = normalization[h];
+        float sink = p.sink[first + h];
+        if (!isfinite(sink)) reject(err);
         float x = 0, y = 0;
-        if (div != 0) {
+        if (denom[h] != 0) {
+            float delta = sink - peak[h];
+            bool dominant = delta > 80.f;
+            float s = dominant ? expf(-.5f * delta) : 1.f;
+            float div = dominant ? fmaf(denom[h] * s, s, 1.f) : denom[h] + expf(delta);
             x = expand(bf16((acc[0][i] * s) * s / div));
             y = expand(bf16((acc[1][i] * s) * s / div));
         }

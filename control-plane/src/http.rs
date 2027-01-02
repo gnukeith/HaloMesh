@@ -33,10 +33,6 @@ use crate::scheduler::{Scheduler, SchedulerCompletion, SchedulerError};
 use crate::session::{SESSION_HEADER, SessionKey, SessionRequest, parse_session_id};
 use crate::template::DsmlTemplatePlan;
 use crate::tokenizer::{HfTokenizer, IncrementalDetokenizer};
-use crate::trace_sink::{
-    TracePayload, TraceSampling, TraceSink, TraceToolCall, now_unix_ms,
-    prompt_preview_from_messages,
-};
 use crate::wire::{
     ArmorAuthority, ArmorAuthorityError, ChatRequest, ChunkMeta, OutputEvent, OutputParser,
     ParsedOutput, ParsedToolCall, build_prompt, content_chunk, finish_chunk, reasoning_chunk,
@@ -60,7 +56,6 @@ pub struct AppConfig {
     pub stream_keepalive: Duration,
     pub vision_enabled: bool,
     pub served_model: String,
-    pub trace_sink: Option<Arc<TraceSink>>,
 }
 
 impl Default for AppConfig {
@@ -78,72 +73,7 @@ impl Default for AppConfig {
             stream_keepalive: Duration::from_secs(15),
             vision_enabled: false,
             served_model: "halomesh-model".to_owned(),
-            trace_sink: None,
         }
-    }
-}
-
-struct TraceCapture {
-    sink: Arc<TraceSink>,
-    request_id: String,
-    prompt_token_ids: Vec<u32>,
-    messages: Value,
-    tools: Value,
-    has_tools_declared: bool,
-    sampling: TraceSampling,
-}
-
-impl TraceCapture {
-    #[allow(clippy::too_many_arguments)]
-    fn emit(
-        self,
-        model: String,
-        user_id: u32,
-        stream: bool,
-        finish_reason: &str,
-        prompt_tokens: u64,
-        cached_tokens: u64,
-        completion_tokens: u64,
-        reasoning_tokens: u64,
-        ttft_ms: u64,
-        tps_x1000: u64,
-        completion_token_ids: Vec<u32>,
-        parsed: &ParsedOutput,
-    ) {
-        let prompt_preview = prompt_preview_from_messages(&self.messages);
-        let tool_calls = parsed
-            .tool_calls
-            .iter()
-            .map(|tc| TraceToolCall {
-                id: tc.id.clone(),
-                name: tc.name.clone(),
-                arguments: tc.arguments.clone(),
-            })
-            .collect();
-        self.sink.try_emit(TracePayload {
-            request_id: self.request_id,
-            ts_ms: now_unix_ms(),
-            model,
-            user_id,
-            stream,
-            finish_reason: finish_reason.to_owned(),
-            prompt_tokens,
-            cached_tokens,
-            completion_tokens,
-            reasoning_tokens,
-            ttft_ms,
-            decode_tok_s: (tps_x1000 as f64) / 1000.0,
-            has_tools_declared: self.has_tools_declared,
-            prompt_token_ids: self.prompt_token_ids,
-            completion_token_ids,
-            prompt_preview,
-            reasoning_content: parsed.reasoning.clone(),
-            content: parsed.content.clone(),
-            tool_calls,
-            messages: self.messages,
-            tools: self.tools,
-            sampling: self.sampling,
-        });
     }
 }
 
@@ -998,32 +928,6 @@ async fn chat_completions(
     let armor_enforced = armor_decision == 2;
 
     let plan = build_prompt(&state.tokenizer, &request, thinking).map_err(ApiError::bad_request)?;
-    let trace_capture = state.config.trace_sink.as_ref().map(|sink| {
-        let raw_val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-        let messages = raw_val
-            .get("messages")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        let tools = raw_val
-            .get("tools")
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
-        let has_tools_declared = tools.as_array().is_some_and(|a| !a.is_empty());
-        TraceCapture {
-            sink: sink.clone(),
-            request_id: completion_id(),
-            prompt_token_ids: plan.tokens.clone(),
-            messages,
-            tools,
-            has_tools_declared,
-            sampling: TraceSampling {
-                temperature: sampling.temperature,
-                top_p: sampling.top_p,
-                top_k: sampling.top_k,
-                seed: request.seed,
-            },
-        }
-    });
     if !plan.images.is_empty() && !state.config.vision_enabled {
         return Err(ApiError::bad_request(
             "vision is disabled on this gateway; image content is refused",
@@ -1074,8 +978,7 @@ async fn chat_completions(
     };
 
     let use_prefix_cache = state.scheduler.supports_prefix_cache();
-    let live_prefix_cache = state.scheduler.backend_uses_live_prefix_cache();
-    let outcome = if use_prefix_cache && !live_prefix_cache {
+    let outcome = if use_prefix_cache {
         acquire_or_coalesce(
             &state,
             &auth,
@@ -1086,27 +989,6 @@ async fn chat_completions(
             &plan.image_hashes,
         )
         .await?
-    } else if use_prefix_cache {
-        match acquire_hit(
-            &state,
-            &auth,
-            target_user,
-            model_id,
-            tok_hash,
-            &plan.tokens,
-            &plan.image_hashes,
-        )? {
-            Some((lease, attach)) => PrefixClaimOutcome {
-                lease: Some(lease),
-                attach: Some(attach),
-                leader: None,
-            },
-            None => PrefixClaimOutcome {
-                lease: None,
-                attach: None,
-                leader: None,
-            },
-        }
     } else {
         PrefixClaimOutcome {
             lease: None,
@@ -1121,6 +1003,7 @@ async fn chat_completions(
         .as_ref()
         .map(|attach| attach.matched_tokens as u64)
         .unwrap_or(0);
+    let live_prefix_cache = state.scheduler.backend_uses_live_prefix_cache();
     if !state.scheduler.backend_available() {
         if let Some(leader) = leader_guard {
             leader.finish(false);
@@ -1257,19 +1140,18 @@ async fn chat_completions(
         };
         let reasoning_tokens = reasoning_token_count(&state.tokenizer, &parsed.reasoning);
         let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
-        let first_emit = sink.first_emit_at.lock().ok().and_then(|guard| *guard);
-        let last_emit = sink.last_emit_at.lock().ok().and_then(|guard| *guard);
-        let ttft_ms = first_emit
-            .map(|first| first.saturating_duration_since(started).as_millis().max(1) as u64)
+        let ttft_ms = sink
+            .first_emit_at
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .map(|first| first.duration_since(started).as_millis().max(1) as u64)
             .unwrap_or(elapsed_ms);
         let output_tokens = result.output_tokens.max(1);
         let tps_x1000 = output_tokens
             .saturating_mul(1_000_000)
             .checked_div(elapsed_ms)
             .unwrap_or(0);
-        let decode_tps_x1000 = first_emit.zip(last_emit).and_then(|(first, last)| {
-            crate::metrics::compute_decode_tps_x1000(output_tokens, first, last)
-        });
         state.metrics.record(crate::metrics::Record {
             user_id: auth.user_id,
             model: &request.model,
@@ -1277,32 +1159,9 @@ async fn chat_completions(
             output_tokens,
             ttft_ms,
             tok_per_sec_x1000: tps_x1000,
-            decode_tok_per_sec_x1000: decode_tps_x1000,
             cache_hit_tokens: cached_tokens,
             armor_opt_out: opt_out,
         });
-        if let Some(capture) = trace_capture {
-            let completion_ids = sink
-                .token_ids
-                .lock()
-                .map(|guard| guard.clone())
-                .unwrap_or_default();
-            let finish_reason = finish_reason_for(&parsed, &result);
-            capture.emit(
-                request.model.clone(),
-                auth.user_id,
-                false,
-                finish_reason,
-                prompt_tokens,
-                cached_tokens,
-                output_tokens,
-                reasoning_tokens,
-                ttft_ms,
-                tps_x1000,
-                completion_ids,
-                &parsed,
-            );
-        }
         let body = build_non_stream_response(
             &request,
             &parsed,
@@ -1414,7 +1273,6 @@ async fn chat_completions(
             state.config.stream_idle_timeout,
             state.config.stream_keepalive,
             use_engine_text,
-            trace_capture,
         );
         let byte_stream = stream::unfold(sse, |mut sse| async move {
             sse.next_bytes().await.map(|bytes| (bytes, sse))
@@ -1473,8 +1331,6 @@ struct SseState {
     request: ChatRequest,
     idle_timeout: Duration,
     keepalive: Duration,
-    trace_capture: Option<TraceCapture>,
-    completion_token_ids: Vec<u32>,
 }
 
 impl Drop for SseState {
@@ -1510,7 +1366,6 @@ impl SseState {
         idle_timeout: Duration,
         keepalive: Duration,
         use_engine_text: bool,
-        trace_capture: Option<TraceCapture>,
     ) -> Self {
         let mut queue = VecDeque::new();
         queue.push_back(Bytes::from(sse_frame(&role_chunk(&meta))));
@@ -1551,8 +1406,6 @@ impl SseState {
             request,
             idle_timeout,
             keepalive,
-            trace_capture,
-            completion_token_ids: Vec::new(),
         }
     }
 
@@ -1615,9 +1468,6 @@ impl SseState {
 
     fn consume_slot(&mut self, slot: TokenSlot, text: &str) {
         self.last_activity = Instant::now();
-        if self.trace_capture.is_some() {
-            self.completion_token_ids.push(slot.token_id);
-        }
         let rendered = match &mut self.detokenizer {
             Some(detok) => detok.push(slot.token_id),
             None => text.to_owned(),
@@ -1781,20 +1631,16 @@ impl SseState {
         }
         self.queue.push_back(Bytes::from("data: [DONE]\n\n"));
         let elapsed_ms = self.started.elapsed().as_millis().max(1) as u64;
-        let first_emit = self.ring.first_emit_at().or(self.first_token_at);
-        let last_emit = self.ring.last_emit_at();
-        let ttft_ms = first_emit
+        let ttft_ms = self
+            .first_token_at
             .unwrap_or_else(Instant::now)
-            .saturating_duration_since(self.started)
+            .duration_since(self.started)
             .as_millis()
             .max(1) as u64;
         let tps_x1000 = output_tokens
             .saturating_mul(1_000_000)
             .checked_div(elapsed_ms)
             .unwrap_or(0);
-        let decode_tps_x1000 = first_emit.zip(last_emit).and_then(|(first, last)| {
-            crate::metrics::compute_decode_tps_x1000(output_tokens, first, last)
-        });
         self.metrics.record(crate::metrics::Record {
             user_id: self.metric_user,
             model: &self.model,
@@ -1802,27 +1648,9 @@ impl SseState {
             output_tokens,
             ttft_ms,
             tok_per_sec_x1000: tps_x1000,
-            decode_tok_per_sec_x1000: decode_tps_x1000,
             cache_hit_tokens: cached_tokens,
             armor_opt_out: self.armor_opt_out,
         });
-        if let Some(capture) = self.trace_capture.take() {
-            let completion_ids = std::mem::take(&mut self.completion_token_ids);
-            capture.emit(
-                self.model.clone(),
-                self.metric_user,
-                true,
-                finish_reason,
-                self.prompt_tokens,
-                cached_tokens,
-                output_tokens,
-                reasoning_tokens,
-                ttft_ms,
-                tps_x1000,
-                completion_ids,
-                &parsed,
-            );
-        }
         self.finalized = true;
     }
 

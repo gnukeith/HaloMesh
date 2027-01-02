@@ -402,7 +402,7 @@ static void routing() {
     };
     invalid(hm_topk6_dedup_schedule(c, nullptr, bias, ids, routes, p, 0));
     invalid(hm_topk6_dedup_schedule(c, logits, bias, ids, routes, p, 2));
-    for (unsigned m : {1, 17}) {
+    for (unsigned m : {1, 9}) {
         p.m = m;
         invalid(hm_topk6_dedup_schedule(c, logits, bias, ids, routes, p, 0));
     }
@@ -582,9 +582,9 @@ static void f5_route_quant_abi() {
     du.base.m = 1;
     if (hm_topk6_dedup_schedule_u2(ctx, logits, bias, ids, routes, du, 0) != HM_INVALID_ARGUMENT)
         fail("u2 schedule accepted m=1");
-    du.base.m = 17;
+    du.base.m = 9;
     if (hm_topk6_dedup_schedule_u2(ctx, logits, bias, ids, routes, du, 0) != HM_INVALID_ARGUMENT)
-        fail("u2 schedule accepted m=17");
+        fail("u2 schedule accepted m=9");
     du.base.m = 2;
     du.base.topk = 5;
     if (hm_topk6_dedup_schedule_u2(ctx, logits, bias, ids, routes, du, 0) != HM_INVALID_ARGUMENT)

@@ -1980,11 +1980,10 @@ template <bool Split = false, unsigned Short = 3>
 __global__ void route_schedule(auto p, const float *logits, const float *bias,
                                unsigned *ids, float *routes, bool rounded, unsigned *err) {
     unsigned t = threadIdx.x, r = t / 32;
-    __shared__ float raw[8][512], weights[16 * 6];
-    __shared__ unsigned selected[16 * 6];
-    for (unsigned row = r; row < p.m; row += 8)
-        route_row<false>(logits, bias, selected, weights, nullptr, row, p.experts, raw[r], err,
-                         rounded);
+    __shared__ float raw[8][512], weights[8 * 6];
+    __shared__ unsigned selected[8 * 6];
+    if (r < p.m)
+        route_row<false>(logits, bias, selected, weights, nullptr, r, p.experts, raw[r], err, rounded);
     // The schedule's first LDS barrier publishes all active waves' routes.
     // Write the caller's outputs once, without reading them back here.
     build_schedule<16, Split, Short>(p, selected, weights, err);
@@ -2022,12 +2021,12 @@ template <bool Split = false, unsigned Short = 3>
 __global__ void route_schedule_and_quant(auto p, const float *logits, const float *bias,
                                          unsigned *ids, float *routes, bool rounded,
                                          unsigned *err) {
-    __shared__ float raw[8][512], weights[16 * 6];
-    __shared__ unsigned selected[16 * 6];
+    __shared__ float raw[8][512], weights[8 * 6];
+    __shared__ unsigned selected[8 * 6];
     if (blockIdx.x == 0) {
         unsigned t = threadIdx.x, r = t / 32;
-        for (unsigned row = r; row < p.m; row += 8)
-            route_row<false>(logits, bias, selected, weights, nullptr, row, p.experts, raw[r], err,
+        if (r < p.m)
+            route_row<false>(logits, bias, selected, weights, nullptr, r, p.experts, raw[r], err,
                              rounded);
         build_schedule<16, Split, Short>(p, selected, weights, err);
         if (t < 6 * p.m) {
@@ -2413,12 +2412,8 @@ static hm_status_t launch_dedup(hm_context c, auto p, const float *logits = null
         }
         auto project = [&]<bool First>() {
             unsigned n = First ? p.hidden : p.k;
-            // Reuse each W2 activation tile across four times as many columns.
-            // Both small split queues use dedup_rows with eight lanes per column.
-            const unsigned columns = !First && split && Size == 16 && n % 128 == 0 &&
-                                     n / 128 >= HM_TARGET_WGPS ? 128 : 32;
-            const unsigned threads = columns * (First ? 32 : 8);
-            dim3 grid(n / columns, std::min(p.m * p.topk, p.experts));
+            constexpr unsigned threads = First ? 1024 : 256;
+            dim3 grid(n / 32, std::min(p.m * p.topk, p.experts));
             dedup_project<M, First, false, Size, Policy>
                 <<<grid, threads, 0, stream(c)>>>(p, c.device_error);
             if (launched() != HM_OK) return HM_HIP_ERROR;
@@ -2475,7 +2470,7 @@ hm_status_t hm_moe_decode_dedup_u2(hm_context c, hm_moe_dedup_u2 p) {
 
 hm_status_t hm_topk6_dedup_schedule(hm_context c, const float *logits, const float *bias,
                                    unsigned *ids, float *routes, hm_moe_dedup p, int round_bf16) {
-    if (p.m < 2 || p.m > 16 || p.topk != 6 || !aligned(logits, 4) || !aligned(bias, 4) ||
+    if (p.m < 2 || p.m > 8 || p.topk != 6 || !aligned(logits, 4) || !aligned(bias, 4) ||
         (round_bf16 != 0 && round_bf16 != 1))
         return HM_INVALID_ARGUMENT;
     p.ids = ids;
@@ -2486,7 +2481,7 @@ hm_status_t hm_topk6_dedup_schedule(hm_context c, const float *logits, const flo
 hm_status_t hm_topk6_dedup_schedule_u2(hm_context c, const float *logits, const float *bias,
                                       unsigned *ids, float *routes, hm_moe_dedup_u2 p,
                                       int round_bf16) {
-    if (!HM_TIER1_EAGER_FUSIONS || p.base.m < 2 || p.base.m > 16 || p.base.topk != 6 ||
+    if (!HM_TIER1_EAGER_FUSIONS || p.base.m < 2 || p.base.m > 8 || p.base.topk != 6 ||
         !aligned(logits, 4) || !aligned(bias, 4) || !aligned(p.routed, alignof(hm_expert_u2)) ||
         (round_bf16 != 0 && round_bf16 != 1))
         return HM_INVALID_ARGUMENT;
@@ -2513,7 +2508,7 @@ __global__ void grouped_fp8_rows(const X *x, hm_weights w, hm_bf16 *y, unsigned 
     constexpr bool shuffle = M == 8 && Lanes == 32 && Columns == 1 &&
                              std::is_same_v<X, hm_bf16>;
     static_assert(Columns == 1 || M == 6 || M == 8);
-    if constexpr (M <= 9) m = M;
+    if constexpr (M <= 8) m = M;
     __shared__ Group cache[M * 32];
     size_t g = blockIdx.y, groups = gridDim.y;
     unsigned t = threadIdx.x, lane = t % Lanes;
@@ -2680,7 +2675,6 @@ hm_status_t grouped_fp8(hm_context c, const X *x, hm_weights w, hm_bf16 *y, unsi
             if (two_columns && m == 8) return run.template operator()<8, 2>();
         }
         if (m <= 8) return dispatch_rows(m, run);
-        if (m == 9) return run.template operator()<9>();
         return run.template operator()<16>();
     }
     if (m <= 48 || (m <= 64 && gemm_cols(m, n) == 16)) {

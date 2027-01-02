@@ -2,9 +2,9 @@
 #include "json.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cstdio>
 #include <fstream>
+#include <limits>
 #include <memory_resource>
 #include <sstream>
 
@@ -122,8 +122,7 @@ bool Tokenizer::load_json(std::string_view raw, std::string &err) {
 
         const json::Value &merges = model.at("merges");
         if (merges.kind != json::Value::Kind::Array) { err = "tokenizer merges missing"; return false; }
-        // No deletions after construction. Keep at least half the slots empty.
-        if (!merges.array.empty()) merges_.resize(std::bit_ceil(merges.array.size() * 2));
+        merges_.reserve(merges.array.size() * 2);
         for (size_t rank = 0; rank < merges.array.size(); ++rank) {
             const json::Value &m = merges.array[rank];
             std::string a, b;
@@ -142,8 +141,7 @@ bool Tokenizer::load_json(std::string_view raw, std::string &err) {
             auto ia = vocab_.find(a), ib = vocab_.find(b), ir = vocab_.find(a + b);
             if (ia == vocab_.end() || ib == vocab_.end() || ir == vocab_.end()) continue;
             uint64_t key = pair_key(uint32_t(ia->second), uint32_t(ib->second));
-            Merge &slot = merges_[merge_slot(key)];
-            if (slot.rank == kNoMerge) slot = {key, int(rank), uint32_t(ir->second)};
+            merges_.emplace(key, Merge{int(rank), uint32_t(ir->second)});
         }
 
         const json::Value *added = root.find("added_tokens");
@@ -230,37 +228,27 @@ std::string Tokenizer::plain(std::string_view text) const {
     return out;
 }
 
-size_t Tokenizer::merge_slot(uint64_t key) const {
-    // Mix both token IDs into the upper half of the product before masking.
-    const size_t mask = merges_.size() - 1;
-    size_t i = ((key * 0x9e3779b97f4a7c15ULL) >> 32) & mask;
-    while (merges_[i].rank != kNoMerge && merges_[i].key != key)
-        i = (i + 1) & mask;
-    return i;
-}
-
 void Tokenizer::encode_piece(std::string_view piece, std::vector<int> &out) const {
     // Compact merges in place, without crossing a pretokenizer boundary.
     const size_t start = out.size();
     for (unsigned char c : piece) out.push_back(int(byte_symbol_id_[c]));
-    if (merges_.empty()) return;
     while (out.size() - start >= 2) {
-        Merge best;
-        size_t first = start;
+        int best_rank = std::numeric_limits<int>::max();
+        int best_a = 0, best_b = 0, best_r = 0;
         for (size_t i = start; i + 1 < out.size(); ++i) {
-            const Merge &m = merges_[merge_slot(pair_key(out[i], out[i + 1]))];
-            if (m.rank < best.rank) {
-                best = m;
-                first = i;
+            auto it = merges_.find(pair_key(out[i], out[i + 1]));
+            if (it != merges_.end() && it->second.rank < best_rank) {
+                best_rank = it->second.rank;
+                best_a = out[i];
+                best_b = out[i + 1];
+                best_r = int(it->second.result_id);
             }
         }
-        if (best.rank == kNoMerge) break;
-        // All symbols before the first winning pair are already in place.
-        size_t write = first;
-        out[write++] = int(best.result_id);
-        for (size_t i = first + 2; i < out.size();) {
-            if (i + 1 < out.size() && pair_key(out[i], out[i + 1]) == best.key) {
-                out[write++] = int(best.result_id);
+        if (best_rank == std::numeric_limits<int>::max()) break;
+        size_t write = start;
+        for (size_t i = start; i < out.size();) {
+            if (i + 1 < out.size() && out[i] == best_a && out[i + 1] == best_b) {
+                out[write++] = best_r;
                 i += 2;
             } else {
                 out[write++] = out[i++];
@@ -282,20 +270,33 @@ void Tokenizer::encode_append(std::string_view text, std::vector<int> &out) cons
     std::pmr::vector<Cp> cps(&memory);
     size_t i = 0;
     while (i < text.size()) {
-        // Buckets are longest-first. Retain the match while encoding the preceding segment.
-        const size_t begin = i;
+        // Longest added token at this byte position.
         const AddedToken *hit = nullptr;
-        for (; i < text.size(); ++i) {
-            for (size_t idx : added_starts_[static_cast<unsigned char>(text[i])]) {
+        for (size_t idx : added_starts_[static_cast<unsigned char>(text[i])]) {
+            const auto &a = added_sorted_[idx];
+            if (text.substr(i, a.content.size()) == a.content) { hit = &a; break; }
+        }
+        if (hit) {
+            out.push_back(hit->id);
+            i += hit->content.size();
+            continue;
+        }
+        // Find the next added token; everything before it is one pretokenizer segment.
+        size_t next_added = text.size();
+        for (size_t j = i + 1; j < text.size() && next_added == text.size(); ++j) {
+            const auto &bucket = added_starts_[static_cast<unsigned char>(text[j])];
+            for (size_t idx : bucket) {
                 const auto &a = added_sorted_[idx];
-                if (text.substr(i).starts_with(a.content)) {
-                    hit = &a;
+                if (j + a.content.size() <= text.size() &&
+                    text.substr(j, a.content.size()) == a.content) {
+                    next_added = j;
                     break;
                 }
             }
-            if (hit) break;
         }
-        std::string_view seg = text.substr(begin, i - begin);
+        std::string_view seg = text.substr(i, next_added - i);
+        i = next_added;
+
         cps.clear();
         cps.reserve(seg.size());
         for (size_t p = 0; p < seg.size();) {
@@ -384,10 +385,6 @@ void Tokenizer::encode_append(std::string_view text, std::vector<int> &out) cons
             size_t b1 = end < n ? cps[end].byte_off : seg.size();
             encode_piece(seg.substr(b0, b1 - b0), out);
             q = end;
-        }
-        if (hit) {
-            out.push_back(hit->id);
-            i += hit->content.size();
         }
     }
 }

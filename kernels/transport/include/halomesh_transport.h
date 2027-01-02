@@ -230,9 +230,6 @@ const void *hm_rdma_collective_result_storage(
     const hm_rdma_engine_t *engine,
     const hm_rdma_collective_t *collective);
 
-/* Ring slot index (next_seq % cfg.slots) that the next collective will acquire. */
-uint32_t hm_rdma_engine_peek_slot(const hm_rdma_engine_t *engine);
-
 /* Pure protocol helpers (also covered by tests). */
 uint32_t hm_rdma_tag_encode(uint8_t op, uint8_t slot, uint8_t chunk, uint16_t seq_low16);
 void hm_rdma_tag_decode(uint32_t tag, uint8_t *op, uint8_t *slot, uint8_t *chunk, uint16_t *seq_low16);

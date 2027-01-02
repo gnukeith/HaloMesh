@@ -170,46 +170,6 @@ inline void dispatch_rx32_full_k(const uint32_t *ap, const uint16_t *wp, int k_p
     }
 }
 
-// Transpose 16 rows of 16 BF16 pairs at a time. Pairs stay intact so VDPBF16PS
-// consumes the exact same bits, in the same order as the generic N32 packer.
-void pack_decode_panel(const uint16_t *src, uint16_t *dst, size_t k) {
-    constexpr int even = _MM_SHUFFLE(2, 0, 2, 0);
-    constexpr int odd = _MM_SHUFFLE(3, 1, 3, 1);
-    constexpr int stride = 2 * kPackN;
-    for (size_t row = 0; row < kPackN; row += 16) {
-        for (size_t col = 0; col < k; col += 32) {
-            const auto *tile = src + row * k + col;
-            __m512i x[16], y[16];
-            // Interleave rows within each 128-bit lane, then combine lanes across rows.
-            for (int i = 0; i < 16; i += 2) {
-                const auto a = _mm512_loadu_si512(tile + i * k);
-                const auto b = _mm512_loadu_si512(tile + (i + 1) * k);
-                x[i] = _mm512_unpacklo_epi32(a, b);
-                x[i + 1] = _mm512_unpackhi_epi32(a, b);
-            }
-            for (int i = 0; i < 16; i += 4) {
-                for (int j = 0; j < 2; ++j) {
-                    y[i + 2 * j] = _mm512_unpacklo_epi64(x[i + j], x[i + j + 2]);
-                    y[i + 2 * j + 1] = _mm512_unpackhi_epi64(x[i + j], x[i + j + 2]);
-                }
-            }
-            for (int i = 0; i < 16; i += 8) {
-                for (int j = i; j < i + 4; ++j) {
-                    x[j] = _mm512_shuffle_i32x4(y[j], y[j + 4], even);
-                    x[j + 4] = _mm512_shuffle_i32x4(y[j], y[j + 4], odd);
-                }
-            }
-            auto *out = dst + col * kPackN + 2 * row;
-            for (int j = 0; j < 8; ++j) {
-                const auto lo = _mm512_shuffle_i32x4(x[j], x[j + 8], even);
-                const auto hi = _mm512_shuffle_i32x4(x[j], x[j + 8], odd);
-                _mm512_storeu_si512(out + j * stride, lo);
-                _mm512_storeu_si512(out + (j + 8) * stride, hi);
-            }
-        }
-    }
-}
-
 #endif // HM_OCR_HAS_AVX512BF16
 
 } // namespace
@@ -332,15 +292,7 @@ static void matmul_n32(const uint32_t *ap, const uint16_t *weights, const uint16
                 w_tile = weights + static_cast<size_t>(tile) * w_tile_stride;
             } else {
                 auto *panel = panels.data() + worker * w_tile_stride;
-                const auto *src = weights + static_cast<size_t>(n0) * k;
-#if HM_OCR_HAS_AVX512BF16
-                if (decoding && rem_n >= kPackN && k % 32 == 0) {
-                    pack_decode_panel(src, panel, k);
-                } else
-#endif
-                {
-                    pack_bf16_n32k2(src, panel, std::min(rem_n, kPackN), k);
-                }
+                pack_bf16_n32k2(weights + static_cast<size_t>(n0) * k, panel, std::min(rem_n, kPackN), k);
                 w_tile = panel;
             }
 

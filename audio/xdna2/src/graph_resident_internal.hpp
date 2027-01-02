@@ -36,7 +36,6 @@ private:
     std::string why;
     uint64_t reserved = 0;
     bool failed = false;
-    bool host_rowops = false;
 
     void check(hm_audio_status_t st);
     void charge(uint64_t bytes);

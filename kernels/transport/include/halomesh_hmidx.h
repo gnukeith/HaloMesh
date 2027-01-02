@@ -41,8 +41,7 @@ typedef enum hm_hmidx_dtype {
     HM_HMIDX_DTYPE_F64 = 3,
     HM_HMIDX_DTYPE_I8 = 4,
     HM_HMIDX_DTYPE_F8_E4M3 = 5,
-    HM_HMIDX_DTYPE_F8_E8M0 = 6,
-    HM_HMIDX_DTYPE_I64 = 7
+    HM_HMIDX_DTYPE_F8_E8M0 = 6
 } hm_hmidx_dtype_t;
 
 typedef enum hm_hmidx_axis {
@@ -56,8 +55,7 @@ typedef enum hm_hmidx_section {
     HM_HMIDX_SECTION_TEXT = 0,
     HM_HMIDX_SECTION_MTP = 1,
     HM_HMIDX_SECTION_VISION = 2,
-    HM_HMIDX_SECTION_DFLY = 3,
-    HM_HMIDX_SECTION_DSPINE2 = 4
+    HM_HMIDX_SECTION_DFLY = 3
 } hm_hmidx_section_kind_t;
 
 typedef enum hm_hmidx_storage {

@@ -126,7 +126,6 @@ HM_AUDIO_API hm_audio_status_t hm_audio_stream_begin(hm_audio_worker_t *worker,
                                                      hm_audio_text_cb cb, void *user,
                                                      hm_audio_stream_t **out,
                                                      char *err, size_t err_len);
-/* Keep the PCM buffer alive and unchanged until push returns, including during callbacks. */
 HM_AUDIO_API hm_audio_status_t hm_audio_stream_push(hm_audio_stream_t *stream,
                                                     const float *pcm, size_t n_samples,
                                                     char *err, size_t err_len);

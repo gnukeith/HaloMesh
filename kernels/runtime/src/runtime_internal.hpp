@@ -62,25 +62,6 @@ constexpr int kMtpExperts = 128;
 constexpr int kMtpTopK = 3;
 constexpr int kMtpBlock = 5;
 constexpr unsigned kDflyRows = 6;
-constexpr int kDspine2Block = 8;
-constexpr unsigned kDspine2Rows = 8;
-constexpr uint32_t kDspine2AuxLayers = 4;
-constexpr uint32_t kDspine2AuxRank = 1024;
-constexpr uint32_t kDspine2CtxRank = 512;
-constexpr uint32_t kDspine2CoreK = 8192;
-constexpr uint32_t kDspine2TopM = 16;
-constexpr uint32_t kDspine2TransRank = 512;
-constexpr uint32_t kDspine2SpineDim = 512;
-constexpr uint32_t kDspine2SpineHeads = 8;
-constexpr uint32_t kDspine2TailInter = 5120;
-constexpr uint32_t kDspine2SparseTopK = 768;
-constexpr uint32_t kDspine2Pass1TopK = 1024;
-constexpr uint32_t kDspine2MaskToken = 128799;
-constexpr uint32_t kDspine2Slots = 16;
-constexpr uint32_t kDspine2ContextWidth = kWindow + kDspine2SparseTopK + kDspine2Block;
-constexpr float kDspine2BridgeEps = 1e-6f;
-constexpr uint32_t kMaxDraftBlock = 8;
-constexpr uint32_t kHmidxSections = 5;
 constexpr uint32_t kNoiseToken = 128799;
 constexpr uint32_t kImageToken = 129264;
 constexpr uint32_t kBosId = 0, kEosId = 1, kPadId = 2;
@@ -90,23 +71,13 @@ constexpr uint32_t kAttnBatchRows = kMaxRows / 2; // largest collective is 4096 
 constexpr uint32_t kSpecBatchRows = 576;
 constexpr uint32_t kSpecMaxDrafts = 512;
 constexpr uint32_t kSpecMaxRows = kSpecMaxDrafts + 1;
-/* Adaptive multi-sequence drafting throttles on accepted drafts, not emitted
- * tokens (ema_accept includes the always-emitted bonus token). */
-constexpr float kDraftBackoffEma = 1.25f;
-constexpr unsigned kDraftBackoffRejects = 3;
-constexpr uint16_t kDraftProbeSteps = 4;
 constexpr uint32_t kSpecCompMaxRows = kSpecBatchRows;
 constexpr uint32_t kDsparkSlots = 64;
 constexpr uint32_t kDflySlots = 16;
-constexpr uint32_t kSpecQMaxHeadRows = 43104;
-constexpr uint32_t kSpecQSlabRows = 64;
-constexpr size_t kSpecQLogitsBytes = size_t(kSpecQSlabRows) * kSpecQMaxHeadRows * sizeof(float);
 constexpr int kPageTableStride = HM_CONTEXT_MAX / HM_PAGE_TOKENS; /* 8192 */
 constexpr int kWindowBytes = HM_WINDOW_BYTES;
 constexpr int kMtpStages = 3;
 constexpr size_t kGatherBytes = size_t(kAttnBatchRows)*kQLora*2;
-// Full-vocabulary FP32 rows that fit one gather buffer and one allgather.
-constexpr uint32_t kMaxBatchLogitsRows = uint32_t(kGatherBytes/(size_t(kVocab)*sizeof(float)));
 constexpr size_t kRdmaMaxPayload = size_t(kAttnBatchRows) * kHidden * sizeof(float);
 static_assert(kRdmaMaxPayload <= HM_RDMA_MAX_PAYLOAD_BYTES && !(kRdmaMaxPayload % 4096));
 inline uint32_t bf16_mode(uint32_t n, bool fp32) {
@@ -266,7 +237,7 @@ inline float *spec_comp_save_gate(uint8_t *snap, uint32_t cidx) {
     return base + size_t(cidx) * kSpecCompMaxRows * kKVDim;
 }
 
-enum class DType : uint8_t { BF16 = 0, F32 = 1, F8 = 2, I8 = 3, E8M0 = 4, I64 = 5, OTHER = 6 };
+enum class DType : uint8_t { BF16 = 0, F32 = 1, F8 = 2, I8 = 3, E8M0 = 4, OTHER = 5 };
 
 struct TensorRef {
     const uint8_t *ptr = nullptr;
@@ -521,52 +492,22 @@ struct SeqState {
     bool dfly_prev_valid = false;
     float ema_accept = 3.f;
     bool suffix_hit = false;
-    uint16_t reject_streak = 0;
-    uint16_t backoff_steps = 0;
-    bool backed_off() const {
-        // A caller-supplied low EMA with no observed rejection still gets one
-        // exploratory draft; real streams always carry rejection evidence.
-        return reject_streak >= kDraftBackoffRejects ||
-               (reject_streak && ema_accept < kDraftBackoffEma);
-    }
     void observe(unsigned rows, unsigned emitted) {
-        if (rows <= 1) {
-            // Zero-draft steps advance the probe clock while backed off.
-            if (backed_off() && backoff_steps < UINT16_MAX) ++backoff_steps;
-            return;
-        }
-        const bool accepted_any = emitted > 1;
-        if (accepted_any) {
-            reject_streak = 0;
-            backoff_steps = 0;
-        } else {
-            if (reject_streak < UINT16_MAX) ++reject_streak;
-            backoff_steps = 0;
-        }
         // With one draft, perfect acceptance is censored at two. Counting it
         // as a decline would disable drafting even on a perfect streak.
-        if (rows == 2 && emitted == rows && ema_accept > 2.f) return;
+        if (rows <= 1 || (rows == 2 && emitted == rows && ema_accept > 2.f)) return;
         ema_accept += 0.25f*(float(emitted)-ema_accept);
-        // One accepted probe is enough evidence to leave full backoff.
-        if (accepted_any && ema_accept < kDraftBackoffEma) ema_accept = kDraftBackoffEma;
     }
     uint32_t draft_cap(unsigned active, bool adaptive,
                        unsigned max_active = 3, unsigned multi_k = 2) const {
         if (!adaptive || active <= 1) return kSpecMaxDrafts;
         if (suffix_hit) return active <= max_active ? kSpecMaxDrafts : 16u;
         if (active > max_active) return 0u;
-        unsigned limit = std::min(unsigned(kMaxDraftBlock), multi_k);
+        unsigned limit = std::min(unsigned(kMtpBlock), multi_k);
         if (!limit) return 0u;
-        if (backed_off()) {
-            // Probe with one draft every kDraftProbeSteps so a stream that
-            // turns repetitive (prose -> code) recovers without guessing.
-            return backoff_steps % kDraftProbeSteps == kDraftProbeSteps - 1 ? 1u : 0u;
-        }
-        // ema_accept counts the always-emitted bonus token (1.0 == zero
-        // accepted drafts). The batch allocator shares remaining rows by EMA.
-        if (ema_accept < 1.75f) return std::min(limit, 1u);
-        if (ema_accept <= 2.3f) return std::min(limit, 2u);
-        return std::min(limit, std::max(2u, unsigned(ema_accept * 2.f)));
+        // Reserve one exploratory draft even after a streak of rejections.
+        // The batch allocator applies the shared row budget after this cap.
+        return std::clamp(unsigned(ema_accept * 2.f), 1u, limit);
     }
     uint32_t external_source = 0;
     // An offer reserves verification width, but has no token IDs or q yet.
@@ -580,23 +521,6 @@ struct SeqState {
     uint32_t pending_drafts[kSpecCompMaxRows] = {};
     bool pending_q_deterministic = false;
     std::vector<double> pending_q_probs; /* K * kVocab draft distributions */
-    struct ShardedQDraft {
-        uint16_t slab_row = UINT16_MAX;
-        float max_q = 0.f;
-        double sum_q = 0.0;
-        double q_d = 0.0;
-    };
-    bool pending_q_sharded = false;
-    float pending_q_temp = 0.f;
-    uint32_t pending_q_sharded_count = 0;
-    ShardedQDraft pending_q_sharded_rows[kMaxDraftBlock]{};
-    struct SparseQRow {
-        uint32_t count = 0;
-        uint32_t ids[kDspine2Pass1TopK]{};
-        double probs[kDspine2Pass1TopK]{};
-    };
-    std::vector<SparseQRow> pending_q_sparse;
-    uint32_t sharded_q_count() const { return pending_q_sharded ? pending_q_sharded_count : 0u; }
     std::string pending_utf8;
 };
 
@@ -692,24 +616,6 @@ struct DflyBatch {
     }
 };
 static_assert(sizeof(DflyBatch)+256 <= 4096);
-struct Dspine2Batch {
-    struct Slot {
-        unsigned count, anchor, slot, pos;
-        const uint16_t *previous;
-        const int32_t *picks;
-    } slots[kDspine2Slots]{};
-    unsigned size = 0;
-    unsigned rows() const { return size * kDspine2Rows; }
-    bool add(const DraftBatch::Slot &s, const uint16_t *previous, const int32_t *picks) {
-        if (size == kDspine2Slots || !s.count || s.count > kDspine2Block) return false;
-        slots[size++] = {s.count, s.anchor, s.slot, s.pos, previous, picks};
-        return true;
-    }
-};
-static_assert(sizeof(Dspine2Batch)+256 <= 4096);
-struct Dspine2PrevToks {
-    uint32_t tok[kDspine2Slots]{};
-};
 constexpr size_t dfly_partial_bytes(unsigned sequences, unsigned width) {
     return size_t(sequences)*kDflyRows*width*32*4*sizeof(float);
 }
@@ -892,40 +798,7 @@ struct ModelWeights {
         TensorRef hidden_norm, embed_norm, gate_proj, up_proj, down_proj;
         TensorRef block_gate, block_sink, rel_bias, gate_bias;
     };
-    struct Dspine2W {
-        TensorRef aux_norms[kDspine2AuxLayers], aux_l40_norm;
-        TensorRef aux_down, aux_gate, aux_gate_bias, aux_up;
-        LayerW layers[3];
-        TensorRef swa_in_norm[3], swa_wkv[3], swa_kv_norm[3], swa_gate[3];
-        TensorRef enorm, hnorm, gate, eh_proj;
-        TensorRef slot_embed;
-        TensorRef ctx_enorm, ctx_hnorm, ctx_down, ctx_up[kDspine2Block - 1];
-        TensorRef final_norm;
-        TensorRef core_ids;
-        TensorRef raw_inv_temp, read_res_scales, write_scales, tail_scales, rec_gate_biases;
-        TensorRef emb_norms[2], read_norms[2], state_norms[2];
-        TensorRef read_down[2], read_gate[2], read_up[2], write_projs[2];
-        TensorRef spine_pfx_q, spine_pfx_k, spine_pfx_v;
-        TensorRef tail_h_norm, tail_embed_norm;
-        TensorRef tail_gate_proj, tail_up_proj, tail_down_proj;
-        /* Load-time precomputed lossless fast-path tables (allocated on device/host). */
-        uint16_t *tail_gu_e_cache = nullptr;  /* [kVocab, 2 * tail_gate_proj.rows] bf16 */
-        uint16_t *tail_gu_h = nullptr;        /* [2 * tail_gate_proj.rows, kHidden] bf16 */
-        uint16_t *core_head_bal = nullptr;    /* [core_local_rows, kHidden] bf16 */
-        uint32_t core_local_rows = 0;
-        uint32_t core_local_off = 0;
-        uint16_t *core_embed_rep = nullptr;   /* [kDspine2CoreK, kHidden] bf16 */
-        std::array<uint16_t, kVocab> core_tok_to_idx{}; /* [kVocab] -> Core index (0xffff if absent) */
-        uint16_t mask_core_idx = 0xffffu;     /* Core index of kDspine2MaskToken if present */
-        float *fp32_controls_dev = nullptr;   /* resolved rec_gate sigmoid [kDspine2SpineDim] */
-        float ctrl_read_res[2] = {0.25f, 0.25f};
-        float ctrl_beta[2] = {2.0f, 2.0f};
-        float ctrl_write_scale[2] = {0.1f, 0.1f};
-        float ctrl_tail_scale1 = 0.1f;
-    };
     std::unique_ptr<DflyW> dfly;
-    std::unique_ptr<Dspine2W> dspine2;
-    bool has_ext_draft() const { return bool(dfly) || bool(dspine2); }
     struct Arena {
         uint8_t *host = nullptr, *dev = nullptr;
         size_t bytes = 0;
@@ -1069,10 +942,6 @@ struct Engine {
     uint64_t engram_hot_bytes = 0;
     Fabric fabric;
     void *consumed = nullptr, *produced = nullptr;
-    void *slot_consumed[HM_RDMA_MAX_SLOTS]{};
-    uint64_t slot_consume_gen[HM_RDMA_MAX_SLOTS]{};
-    uint64_t consume_gen = 0, retired_consume_gen = 0;
-    uint32_t last_acquired_slot = UINT32_MAX;
     bool consuming = false;
     struct PrefillWorker {
         enum State { Idle, Acquire, Posted, Async, Graph, Complete, Stop };
@@ -1126,7 +995,7 @@ struct Engine {
     unsigned baseline_next = 0;
     uint32_t divergence(uint64_t scope, std::span<const uint32_t> tokens);
     uint8_t *prefix_storage = nullptr;
-    uint8_t *prefix_data(uint32_t id) { return prefix_storage + id*prefix_bytes(weights().has_ext_draft()); }
+    uint8_t *prefix_data(uint32_t id) { return prefix_storage + id*prefix_bytes(bool(weights().dfly)); }
 
     /* sequence slots */
     std::unordered_map<uint32_t, SeqState *> seqs;
@@ -1164,13 +1033,7 @@ struct Engine {
     uint32_t *arg_host_buf = nullptr;     /* [tokens][FP32 scores], or draft inputs */
     std::vector<uint32_t> plan_words_buf, emitted_buf;
     std::vector<float> p_raw_buf;
-    std::vector<float> p_raw_batch_buf;
-    std::vector<float> gather_stage_buf;
     std::vector<double> p_probs_buf, residual_buf;
-    /* Pre-allocated host scratch for zero-alloc DSpine2 Top-K & tail exchanges. */
-    std::vector<uint8_t> dspine2_pkt_local, dspine2_pkt_all;
-    std::vector<uint32_t> dspine2_rank_ids, dspine2_merged_ids, dspine2_step_ids;
-    std::vector<float> dspine2_rank_vals, dspine2_merged_vals, dspine2_step_scores;
     uint16_t *h_bf16_b = nullptr;
     uint16_t *kv_full = nullptr;
     uint16_t *qr_full = nullptr;
@@ -1236,19 +1099,9 @@ struct Engine {
     float *hc_partial = nullptr;   /* aliases tmp_f32, [rows][25][8] or [24][8][2][8] */
     uint32_t *hc_counters = nullptr; /* split-K arrival counters [24] */
     uint8_t *spec_snap = nullptr;
-    float *spec_q_logits = nullptr; /* [kSpecQSlabRows][kSpecQMaxHeadRows] FP32 local shard q */
-    uint64_t spec_q_slab_mask = 0;
     int32_t *dfly_topk_save = nullptr, *dfly_picks = nullptr;
     uint16_t *dfly_hidden = nullptr;
     uint16_t *dfly_window = nullptr, *dfly_staged = nullptr;
-    /* DSpine2 per-step scratch buffers (allocated only when w.dspine2 is loaded). */
-    float *dspine2_u_state = nullptr;      /* [kDspine2Slots * kDspine2Block * kDspine2SpineDim] */
-    uint32_t *dspine2_cand_ids = nullptr;  /* [kDspine2Slots * kDspine2Block * kDspine2Pass1TopK] */
-    float *dspine2_cand_vals = nullptr;    /* [kDspine2Slots * kDspine2Block * kDspine2Pass1TopK] */
-    uint16_t *dspine2_tail_gh = nullptr;   /* [kDspine2Slots * (kDspine2Block - 1) * local_inter] */
-    uint16_t *dspine2_tail_uh = nullptr;   /* [kDspine2Slots * (kDspine2Block - 1) * local_inter] */
-    float *dspine2_tail_rms = nullptr;     /* [kDspine2Slots * (kDspine2Block - 1)] */
-    uint16_t *dspine2_swa_tmp = nullptr;   /* [3 * kWindow * kKVDim] for Hybrid SWA projection */
     PrefixDigest manifest{}, index_digest{}, draft_digest{};
     VisionCache vision_cache;
     VisionStage vision_stage;
@@ -1278,8 +1131,6 @@ struct Engine {
     uint64_t kv_generation = 0;
     uint32_t suffix_limit = 128, suffix_min = 4;
     uint32_t dspark_k = kMtpBlock;
-    uint32_t dspine2_k = kDspine2Block;
-    float dspine2_min_cum_prob = 0.30f;
     uint32_t spec_max_active = 3, spec_multi_k = 2;
     uint32_t shortlist = 4096, grouped_min = 65;
     uint32_t pingpong_min = 256;
@@ -1317,9 +1168,9 @@ struct IndexFile {
     uint32_t rank = 0;
     uint32_t digest_alg = HM_HMIDX_DIGEST_SHA256;
     std::vector<IndexTensor> tensors;
-    uint64_t section_sizes[kHmidxSections] = {0, 0, 0, 0, 0};
-    uint8_t section_sha[kHmidxSections][32] = {};
-    bool section_has_sha[kHmidxSections] = {false, false, false, false, false};
+    uint64_t section_sizes[4] = {0, 0, 0, 0};
+    uint8_t section_sha[4][32] = {};
+    bool section_has_sha[4] = {false, false, false, false};
 };
 hm_engine_status_t parse_index_file(const char *path, uint32_t rank, IndexFile *out);
 hm_engine_status_t build_model_table(Engine &e);
@@ -1327,22 +1178,18 @@ using EngramSizes = std::array<uint64_t,2>;
 bool resolve_engram_files(ModelWeights &w, const EngramSizes &bytes);
 bool bind_engram_layout(ModelWeights &w, const IndexFile &idx, unsigned rank);
 bool routed_u2(const IndexTensor &t);
-using LayerU2Table = std::array<std::array<bool, kLayers>, kHmidxSections>;
-LayerU2Table compute_layer_u2_ok(std::span<const IndexTensor> tensors);
-bool layer_allows_u2(const LayerU2Table &ok, const IndexTensor &t);
-size_t tensor_side_bytes(const IndexTensor &t, bool allow_u2 = true);
+size_t tensor_side_bytes(const IndexTensor &t);
 struct TensorSide {
     uint8_t *host;
     const uint8_t *device;
     size_t remaining;
     bool bind(const IndexTensor &t, const uint8_t *src, const uint8_t *dev,
-              std::vector<uint8_t> &raw, TensorRef &tr, bool allow_u2 = true);
+              std::vector<uint8_t> &raw, TensorRef &tr);
 };
 bool scales2_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t logical,
                   hm_scales2 &view);
 bool zip3_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t logical, hm_zip3 &view);
 bool bind_dfly(ModelWeights &w, uint32_t rank);
-bool bind_dspine2(ModelWeights &w, uint32_t rank);
 uint8_t storage_unpack(uint32_t storage, const uint8_t *src, uint64_t stored, uint64_t logical,
                        std::vector<uint8_t> &out);
 void blake3_digest(const uint8_t *data, size_t n, uint8_t out[32]);
@@ -1359,18 +1206,9 @@ void moe_bucket_fill(const uint32_t *ids, const float *routes, uint32_t rows, ui
 MoeBucket moe_bucket_experts(const uint32_t *ids, const float *routes, uint32_t rows,
                              uint32_t topk, uint32_t experts);
 bool spec_greedy(const SampleParams &sp);
-inline bool spec_unfiltered(const SampleParams &sp) {
-    return sp.temperature > 0.f && sp.top_k == 0u && !(sp.top_p > 0.f && sp.top_p < 1.f);
-}
-inline float spec_inv_temp(float temperature) {
-    return 1.f / std::max(temperature, 1e-5f);
-}
-void spec_q_release(Engine &e, SeqState &s);
-int spec_q_alloc_row(Engine &e);
 enum class SpecVerifyMode { Greedy, OneHot, Lossless, Missing };
 SpecVerifyMode spec_verify_mode(const SampleParams &sp, bool pending_deterministic,
-                                size_t q_probs_size, uint32_t rows,
-                                uint32_t q_sharded_count = 0, uint32_t q_sparse_count = 0);
+                                size_t q_probs_size, uint32_t rows);
 // A one-hot proposal d needs just one draw y from the target. It accepts
 // with probability p(d). Conditioned on rejection, y has law p with d removed.
 template<class Sample>
@@ -1427,8 +1265,7 @@ bool sync_producer(Engine &e, unsigned count);
 void start_prefill_worker(Engine &e);
 void stop_prefill_worker(Engine &e);
 hm_engine_status_t drain_reduction(Engine &e);
-hm_engine_status_t record_consumed(Engine &e, uint32_t slot = UINT32_MAX);
-hm_engine_status_t retire_all_consumed(Engine &e);
+hm_engine_status_t record_consumed(Engine &e);
 static_assert(kWindow == HM_PAGE_TOKENS);
 // The first rejected write to each ring position displaced its last accepted
 // value. Later wraps are irrelevant. Rows are addressed in step order.
@@ -1727,8 +1564,6 @@ hm_engine_status_t linear_bf16_to_bf16(Engine &e, const uint16_t *x, const Tenso
                                        unsigned original = 0);
 hm_engine_status_t linear_bf16_to_f32(Engine &e, const uint16_t *x, const TensorRef &w,
                                       uint32_t rows, float *out, unsigned original = 0);
-hm_engine_status_t linear_bf16_to_f32_cached(Engine &e, const uint16_t *x, const TensorRef &w,
-                                             uint32_t rows, float *out);
 hm_engine_status_t apply_wo_a(Engine &e, const ModelWeights::LayerW &L, uint32_t rows,
                               const uint16_t *x_bf16, uint16_t *y_bf16, bool preserve_rows = false,
                               ProjectionSlice slice = {});
@@ -1738,35 +1573,8 @@ static_assert(kInlinePicks >= kDflySlots && (kVocab/32+2)/3*32 <= UINT16_MAX);
 hm_engine_status_t agree_token(Engine &e, uint32_t token);
 hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint32_t *tokens,
                                      uint32_t count, uint32_t *chosen);
-struct ShardedSoftmaxGlobal {
-    float max_v = 0.f;
-    double sum_v = 0.0;
-    double w[3] = {0.0, 0.0, 0.0};
-    float local_max[3] = {0.f, 0.f, 0.f};
-    float local_sum[3] = {0.f, 0.f, 0.f};
-    float draft_logit = -INFINITY;
-    bool has_draft = false;
-};
-bool combine_sharded_softmax_stats(const float local_max[3], const float local_sum[3],
-                                   ShardedSoftmaxGlobal &out);
-void select_sharded_owner(const double w[3], const float local_sum[3], double u_unit,
-                          int &owner, float &local_target);
-hm_engine_status_t exchange_softmax_stats(Engine &e, const float *local_max,
-                                          const float *local_sum,
-                                          const float *local_draft_logit,
-                                          const uint32_t *draft_tokens, uint32_t count,
-                                          ShardedSoftmaxGlobal *out);
-hm_engine_status_t exchange_sharded_samples(Engine &e, const int *owners,
-                                            const uint32_t *local_tokens,
-                                            const float *local_logits, bool with_logits,
-                                            uint32_t count, uint32_t *out_tokens,
-                                            float *out_logits);
-hm_engine_status_t exchange_residual_sums(Engine &e, const float *local_sums, uint32_t count,
-                                          float (*out_sums)[3]);
 hm_engine_status_t readback_pick(Engine &e, uint32_t *chosen);
 hm_engine_status_t save_predecessor(Engine &e, SeqState &seq, uint32_t first, uint32_t count);
-hm_engine_status_t dspine2_init_caches(Engine &e);
-hm_engine_status_t dspine2_save_predecessor(Engine &e, SeqState &seq, uint32_t first, uint32_t count);
 hm_engine_status_t greedy_verify_picks(Engine &e, const StepPlan &plan, uint32_t remaining,
                                        uint32_t eos);
 hm_engine_status_t mtp_seed(Engine &e, uint32_t rows, std::span<const int> row_seqslot,
@@ -1780,26 +1588,6 @@ DraftRunner run_drafts;
 DsparkBatch dspark_backbone(const Engine &e, const DsparkBatch &head, unsigned *indices);
 hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run = run_drafts);
 hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool greedy, uint64_t step);
-hm_engine_status_t dspine2_draft_batch(Engine &e, const Dspine2Batch &batch, bool greedy, uint64_t step);
-hm_engine_status_t dspine2_select_token(Engine &e, SeqState &seq, const uint32_t *cand_ids,
-                                        const float *cand_scores, uint32_t k_cand, bool greedy,
-                                        uint64_t step_id, uint32_t depth,
-                                        SeqState::SparseQRow *out_sparse, uint32_t *out_tok,
-                                        double *out_prob = nullptr);
-hm_engine_status_t dspine2_pass1_prefix_lengths(Engine &e, const Dspine2Batch &batch,
-                                                const uint32_t *merged_ids,
-                                                const float *merged_vals, uint32_t k_cand,
-                                                double min_cum_prob, uint8_t *out_k);
-void dspine2_update_greedy_active(uint32_t bs, const Dspine2Batch &batch, uint32_t j,
-                                  const double *step_probs, double min_cum_prob, double *cum_prob,
-                                  uint32_t &active_mask);
-hm_engine_status_t dspine2_agree_error_and_payload(Engine &e, hm_engine_status_t local_st,
-                                                   const void *local_payload,
-                                                   uint32_t payload_bytes, void *owner_payload,
-                                                   uint32_t owner_rank = 0u);
-void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32_t rows,
-                        uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals,
-                        bool ordered = true);
 hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
                                  unsigned active, uint64_t step);
 uint32_t ngram_draft(const TokenHistory &h, uint32_t *drafts, uint32_t limit, uint32_t minimum);
@@ -1849,64 +1637,6 @@ void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos, unsi
 void dfly_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gate,
                      unsigned live = 1, unsigned sequences = 1);
 void dfly_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids, unsigned rows = 5);
-/* DSpine2 device kernels (runtime_ops.hip). */
-void dspine2_union_l32_l36(const int32_t *l36, const int32_t *l32, int32_t *out, uint32_t count = 1);
-void dspine2_aux_norm_cat(const uint16_t *aux, const uint16_t *w0, const uint16_t *w1,
-                          const uint16_t *w2, const uint16_t *w3, uint16_t *out, uint32_t rows);
-void dspine2_silu_sigmoid_mul(const uint16_t *a_in, const uint16_t *g_in, const uint16_t *g_bias,
-                              uint16_t *out, uint32_t rows, uint32_t cols);
-void dspine2_swa_residual_scatter(uint16_t *ring, const uint8_t *target_win_ring,
-                                  const uint16_t *swa_kv, const uint16_t *swa_kv_norm,
-                                  const uint16_t *swa_gate, const uint32_t *positions, uint32_t rows);
-void dspine2_prepare(Engine &e, const Dspine2Batch &batch);
-void dspine2_embed_from_core(const uint16_t *core_embed_rep, Dspine2PrevToks anchor_core_idx,
-                             uint32_t mask_core_idx, uint32_t bs, uint16_t *x_blocks,
-                             uint16_t *anchor_embeds);
-void dspine2_scatter_bf16_rows(const uint16_t *src_chunk, const uint32_t *src_dst_pairs,
-                               uint32_t count, uint16_t *dst_table);
-void dspine2_entry_norm_cat(const Dspine2Batch &batch, const uint16_t *x_blocks,
-                            const uint16_t *mtp_enorm, const uint16_t *mtp_hnorm,
-                            const uint16_t *ctx_enorm, const uint16_t *ctx_hnorm,
-                            uint16_t *mtp_eh_out, uint16_t *ctx_eh_out, float *raw_slot0_rms);
-void dspine2_entry_finish(const Dspine2Batch &batch, uint16_t *x_blocks,
-                          const uint16_t *mtp_delta, const uint16_t *mtp_gate,
-                          const uint16_t *slot_embed, const uint16_t *ctx_deltas,
-                          const float *raw_slot0_rms, uint16_t *hc_out);
-void dspine2_context(Engine &e, const Dspine2Batch &batch, unsigned stage);
-void dspine2_attention(Engine &e, const ModelWeights::LayerW &l, const Dspine2Batch &batch);
-void dspine2_hc_collapse(const uint16_t *streams, const float *hc24, uint16_t *out, uint32_t rows);
-void dspine2_silu_mul_unclipped(const uint16_t *gate, const uint16_t *up, uint16_t *out,
-                                uint32_t rows, uint32_t cols);
-void dspine2_silu_bf16(const uint16_t *in, uint16_t *out, size_t n);
-void dspine2_spine_res_add(const uint16_t *hn_s, const uint16_t *up_out, float res_scale,
-                           uint16_t *h_q, uint32_t rows);
-void dspine2_topk_local(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
-                        uint32_t k, uint32_t *ids_out, float *vals_out);
-void dspine2_spine_soft_embed(const uint32_t *top16_core_idx, const float *top16_vals,
-                              const uint16_t *core_embed_rep, const uint16_t *anchor_embeds,
-                              float beta, const uint16_t *emb_norm_w, uint16_t *en_out,
-                              uint32_t bs);
-void dspine2_spine_alibi_recur(const uint16_t *q, const uint16_t *k, const uint16_t *v,
-                               float *u_state, const float *rec_gate_sig, uint32_t bs,
-                               uint32_t hop, uint16_t *u_write_bf16);
-void dspine2_spine_write_lift(uint16_t *streams, const uint16_t *h_pre, const float *hc24,
-                              const uint16_t *w_out, float write_scale, uint32_t bs);
-void dspine2_tail_hoist_norm(const uint16_t *h_base, const uint16_t *tail_h_norm_w,
-                             uint16_t *hn_out, float *rms_base_out, uint32_t bs);
-void dspine2_tail_step_act(const uint16_t *tail_gu_e_cache, Dspine2PrevToks prev_tokens,
-                           const uint16_t *gh_all, const uint16_t *uh_all, uint32_t slot,
-                           uint32_t local_inter, uint16_t *act_out, uint32_t bs);
-void dspine2_tail_rms_align(const uint16_t *h_base, const uint16_t *down_out,
-                            float tail_scale1, const float *rms_all, uint32_t slot,
-                            uint16_t *h_corr_out, uint32_t bs);
-void dspine2_gather_head_rows(const TensorRef &w, const uint32_t *global_ids, uint32_t count,
-                              uint32_t row_off, uint16_t *out);
-void dspine2_unzip_cols(const TensorRef &w, uint32_t col_start, uint32_t cols_out, uint16_t *out);
-void dspine2_interleave_gu(const uint16_t *g_in, const uint16_t *u_in, uint16_t *dst,
-                           uint32_t rows, uint32_t inter);
-hm_engine_status_t dspine2_cand_score_shard(const TensorRef &head, const uint16_t *h_corr,
-                                            const uint32_t *cand_ids, uint32_t bs, uint32_t k_cand,
-                                            uint32_t head_off, uint32_t head_rows, float *scores_out);
 void embed_gather(const TensorRef &weight, uint32_t rows, const uint32_t *tokens,
                   uint16_t *out, uint32_t out_cols, uint32_t token = 0);
 void pack_group_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t src_stride,
@@ -2139,45 +1869,6 @@ void logits_local_argmax(const float *logits, uint32_t rows, uint32_t n_local, u
 void logits_local_gumbel(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
                          float inv_temp, uint64_t seed, uint64_t step, uint32_t rank,
                          uint32_t *tokens, float *scores);
-struct SoftmaxStatsParams {
-    uint32_t src_row;
-    uint32_t save_row;
-    uint32_t draft_tok;
-    float inv_t;
-};
-struct SampleShardParams {
-    uint32_t src_row;
-    float inv_t;
-    float local_max;
-    float local_target;
-};
-struct ResidualRowParams {
-    uint32_t p_row;
-    uint32_t q_row;
-    float inv_t_p;
-    float max_p;
-    float inv_z_p;
-    float inv_t_q;
-    float max_q;
-    float inv_z_q;
-    float local_target;
-    uint32_t pad;
-};
-void logits_softmax_stats(const float *logits, const SoftmaxStatsParams *params, uint32_t count,
-                          uint32_t n_local, float *out_max, float *out_sum,
-                          float *save_dst = nullptr, uint32_t save_stride = 0);
-void logits_verify_stats(const float *logits, const SoftmaxStatsParams *params, uint32_t count,
-                         uint32_t n_local, uint32_t col_off, float *out_max, float *out_sum,
-                         float *out_draft_logit);
-void logits_sample_shard(const float *logits, const SampleShardParams *params, uint32_t count,
-                         uint32_t n_local, uint32_t col_off, uint32_t *out_tokens,
-                         float *out_logits);
-void logits_residual_sum(const float *p_logits, const float *q_logits,
-                         const ResidualRowParams *params, uint32_t count, uint32_t n_local,
-                         uint32_t q_stride, float *out_sums);
-void logits_sample_residual(const float *p_logits, const float *q_logits,
-                            const ResidualRowParams *params, uint32_t count, uint32_t n_local,
-                            uint32_t q_stride, uint32_t col_off, uint32_t *out_tokens);
 void draft_metadata(Engine &e, const DsparkBatch &batch);
 void draft_context(Engine &e, const DsparkBatch &batch, unsigned stage);
 void head_add_markov(const float *main_logits, const float *markov_bias, uint32_t rows,
@@ -2229,14 +1920,6 @@ hm_engine_status_t vision_forward(Engine &e, int n_llm_h, int n_llm_w, int n_vit
 
 /* Fabric collectives over RDMA. */
 hm_engine_status_t allreduce_f32(Engine &e, float *dev, uint32_t count);
-struct F32HostReduction {
-    hm_rdma_collective_t slot{};
-    uint32_t count = 0;
-    uint32_t pad = 0;
-    hm_engine_status_t begin(Engine &e, uint32_t n);
-    float *dest(float *fallback) const { return slot.tx ? static_cast<float *>(slot.tx) : fallback; }
-    hm_engine_status_t finish(Engine &e, float *fallback, float *host_out);
-};
 hm_engine_status_t allreduce_f32_to_bf16(Engine &e, const float *dev, uint16_t *out_bf16,
                                          uint32_t count);
 hm_engine_status_t allreduce_bf16_inplace(Engine &e, uint16_t *dev, uint32_t count,
@@ -2249,92 +1932,11 @@ hm_engine_status_t allgather_columns(Engine &e, const float *local, uint32_t row
 hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t local_rows,
                                       uint32_t cols, uint32_t row_off, uint32_t total_rows,
                                       float *full);
-hm_engine_status_t allgather_equal_bytes(Engine &e, const void *local_src, size_t per_rank_bytes,
-                                         void *dst_3x);
 hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0);
 hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count);
 hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
                                       uint32_t col_off, float *host_full);
-/* Gather n_rows contiguous local rows in one D2H copy and one allgather, then
- * transpose the rank-major wire layout into n_rows row-major kVocab rows. */
-hm_engine_status_t gather_full_logits_batch(Engine &e, const float *local_dev, uint32_t n_rows,
-                                            uint32_t n_local, uint32_t col_off, float *host_full);
-hm_engine_status_t gather_full_logits_batch_owned(Engine &e, const float *local_dev,
-                                                  uint32_t n_rows, uint32_t n_local,
-                                                  uint32_t col_off, uint32_t owner_rank,
-                                                  uint32_t world, float *host_full);
 hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uint64_t timeout_ns);
-
-inline bool use_cyclic_spec_verify(const Engine &e, uint32_t g) {
-    const unsigned me = e.cfg.rank;
-    return g >= 1u && g <= 12u && e.fabric.connected && e.fabric.rdma &&
-           me < HM_RDMA_WORLD_SIZE &&
-           unsigned(e.fabric.peer_link[(me + 1) % 3]) < HM_RDMA_LINKS &&
-           unsigned(e.fabric.peer_link[(me + 2) % 3]) < HM_RDMA_LINKS &&
-           e.fabric.peer_link[(me + 1) % 3] != e.fabric.peer_link[(me + 2) % 3];
-}
-
-template <class VerifyFn>
-hm_engine_status_t cyclic_verify_exchange(Engine &e, uint32_t r0, uint32_t g, uint32_t count,
-                                          uint32_t remaining, uint32_t eos_token_id,
-                                          VerifyFn &&verify_one_row,
-                                          std::vector<uint32_t> &emitted_tokens, bool &stop) {
-    struct RowDecision {
-        uint32_t tok;
-        uint32_t flags; // bit 0: accepted, bit 1: error
-    };
-    static_assert(sizeof(RowDecision) == 8);
-    const unsigned me = e.cfg.rank;
-    const uint32_t max_owned = (g + 2u) / 3u;
-    const uint32_t first_j = (me + 3u - (r0 % 3u)) % 3u;
-    RowDecision local_dec[4]{};
-    for (uint32_t j = first_j; j < g; j += 3u) {
-        uint32_t tok = 0;
-        bool acc = false;
-        auto rst = verify_one_row(j, tok, acc);
-        const uint32_t idx = j / 3u;
-        if (rst != HM_ENGINE_OK || tok >= uint32_t(kVocab)) {
-            local_dec[idx] = {0u, 2u};
-        } else {
-            local_dec[idx] = {tok, acc ? 1u : 0u};
-        }
-    }
-    hm_rdma_inline_exchange_t ex{};
-    ex.length = max_owned * uint32_t(sizeof(RowDecision));
-    std::memcpy(ex.local, local_dec, ex.length);
-    auto st = exchange_inline(e, ex, 0);
-    if (st != HM_ENGINE_OK) return st;
-    for (uint32_t j = 0; j < g; ++j) {
-        const uint32_t r = r0 + j;
-        if (emitted_tokens.size() >= remaining) {
-            stop = true;
-            break;
-        }
-        const unsigned owner = r % 3u;
-        const uint32_t idx = j / 3u;
-        RowDecision dec{};
-        if (owner == me) {
-            dec = local_dec[idx];
-        } else {
-            const int link = e.fabric.peer_link[owner];
-            std::memcpy(&dec, ex.peer[link] + idx * sizeof(RowDecision), sizeof(RowDecision));
-        }
-        if ((dec.flags & 2u) || dec.tok >= uint32_t(kVocab)) return HM_ENGINE_E_PROTOCOL;
-        emitted_tokens.push_back(dec.tok);
-        if (r + 1 < count) {
-            if (dec.flags & 1u) {
-                if (eos_token_id != 0 && dec.tok == eos_token_id) {
-                    stop = true;
-                    break;
-                }
-                continue;
-            }
-            stop = true;
-            break;
-        }
-    }
-    return HM_ENGINE_OK;
-}
 hm_engine_status_t exchange_idle_worker(Engine &e, hm_rdma_inline_exchange_t &ex,
                                         uint64_t timeout_ns, uint32_t step_cmd);
 hm_engine_status_t check_device_error(Engine &e);

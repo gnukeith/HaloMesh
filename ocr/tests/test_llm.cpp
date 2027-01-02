@@ -146,33 +146,6 @@ void test_real_ernie_kv_and_0ulp_batch_parity_if_present() {
     HM_CHECK(std::memcmp(batch_logits.data(), step_logits_all.data(),
                          batch_logits.size() * sizeof(float)) == 0);
 
-    // Check the final layer against independent heads before BF16 rounding.
-    // The four queries cover both odd and even causal lengths.
-    const auto hd = c.head_dim;
-    const auto nh = c.num_attention_heads;
-    const auto layer = c.num_hidden_layers - 1;
-    const float scale = static_cast<float>(1.0 / std::sqrt(hd));
-    for (size_t row = 0; row < suffix.size(); ++row) {
-        const uint32_t len = static_cast<uint32_t>(prefix.size() + row + 1);
-        for (uint32_t head = 0; head < nh; ++head) {
-            const size_t off = (row * nh + head) * hd;
-            const uint32_t kv_off = (head / (nh / c.num_key_value_heads)) * hd;
-            std::vector<float> scores(len), expected(hd);
-            for (uint32_t p = 0; p < len; ++p)
-                scores[p] = kernels::dot_f32_bf16_vec(ws.q_buf.data() + off,
-                                                       kv_batch.k_ptr(layer, p) + kv_off, hd);
-            HM_CHECK(kernels::attention_probabilities(scores.data(), len, scale, true));
-            for (uint32_t p = 0; p < len; p += 2) {
-                if (p + 1 < len)
-                    kernels::axpy_f32_bf16_vec(expected.data(), scores[p + 1],
-                                              kv_batch.v_ptr(layer, p + 1) + kv_off, hd);
-                kernels::axpy_f32_bf16_vec(expected.data(), scores[p],
-                                          kv_batch.v_ptr(layer, p) + kv_off, hd);
-            }
-            HM_CHECK(std::memcmp(expected.data(), ws.attn_out.data() + off, hd * sizeof(float)) == 0);
-        }
-    }
-
     // Also test KV rollback + re-run reproduces exact same logits!
     kv_batch.rollback(5);
     HM_CHECK(kv_batch.seq_len() == 5u);
