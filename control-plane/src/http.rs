@@ -19,6 +19,7 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::checkpoint_publish::{CheckpointPublisher, PublishJob};
 use crate::ffi::{
     ARMOR_FAIL_NONE, ArmorCall, ArmorCancel, ArmorError, ArmorGuard, ArmorJob, ArmorVerdict,
     AudioBackend, AudioError, BackendError, FinishReason, ManagedCompletion, PrefixAttach,
@@ -156,6 +157,7 @@ impl TraceCapture {
 pub struct AppState {
     pub keys: Arc<KeyStore>,
     pub cache: Arc<Mutex<PrefixCache>>,
+    pub publisher: Arc<CheckpointPublisher>,
     pub coalescer: Arc<PrefixCoalescer>,
     pub scheduler: Arc<Scheduler>,
     pub armor: Arc<dyn ArmorGuard>,
@@ -548,47 +550,6 @@ fn acquire_hit(
         Err(PrefixError::AccessDenied) if key_revoked => Err(ApiError::unauthorized()),
         Err(PrefixError::AccessDenied) => Err(ApiError::forbidden()),
         Err(err) => Err(ApiError::internal(err.to_string())),
-    }
-}
-
-struct PublishCtx {
-    cache: Arc<Mutex<PrefixCache>>,
-    keys: Arc<KeyStore>,
-}
-
-fn publish_checkpoint(
-    ctx: &PublishCtx,
-    auth: &AuthContext,
-    owner: u32,
-    model_id: u64,
-    tok_hash: [u8; 32],
-    tokens: &[u32],
-    image_digests: &[[u8; 32]],
-) {
-    let Ok(mut cache) = ctx.cache.lock() else {
-        return;
-    };
-    // Check under the cache lock so a completed revoke cannot race an
-    // earlier authorization check and repopulate the purged cache.
-    if !ctx.keys.dispatch_gate(auth, owner) {
-        return;
-    }
-    for attempt in 0..=8 {
-        match cache.insert_checkpoint_with_images(
-            owner,
-            model_id,
-            tok_hash,
-            tokens.to_vec(),
-            image_digests,
-        ) {
-            Ok(_) => return,
-            Err(PrefixError::QuotaExceeded) | Err(PrefixError::Budget(_)) => {
-                if attempt == 8 || cache.evict_lru_for(owner).ok().flatten().is_none() {
-                    return;
-                }
-            }
-            Err(_) => return,
-        }
     }
 }
 
@@ -1118,7 +1079,8 @@ async fn chat_completions_inner(
     }
     let armor_enforced = armor_decision == 2;
 
-    let plan = build_prompt(&state.tokenizer, &request, thinking).map_err(ApiError::bad_request)?;
+    let mut plan =
+        build_prompt(&state.tokenizer, &request, thinking).map_err(ApiError::bad_request)?;
     #[cfg(feature = "private-completion-receipt")]
     if let (Some(sink), Some(seed)) = (state.config.receipt_sink.as_ref(), request.seed) {
         *receipt_slot = Some(sink.start(seed, &plan.tokens));
@@ -1266,13 +1228,11 @@ async fn chat_completions_inner(
     };
     if !request.stream {
         let sink = Arc::new(StringSink::default());
-        let publish_ctx = PublishCtx {
-            cache: state.cache.clone(),
-            keys: state.keys.clone(),
-        };
+        let publisher = state.publisher.clone();
         let auth_task = auth.clone();
-        let tokens_for_task = plan.tokens.clone();
-        let image_digests = plan.image_hashes.clone();
+        let tokens_for_task = std::mem::take(&mut plan.tokens);
+        let scheduler_tokens = tokens_for_task.clone();
+        let image_digests = std::mem::take(&mut plan.image_hashes);
         let leader = leader_guard;
         let lease = prefix_lease;
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1285,15 +1245,14 @@ async fn chat_completions_inner(
             let mut panic_guard = ManagedCompletion::new((), broken);
             let success = result.is_ok();
             if success && use_prefix_cache {
-                publish_checkpoint(
-                    &publish_ctx,
-                    &auth_task,
-                    target_user,
+                publisher.try_publish(PublishJob {
+                    auth: auth_task,
+                    owner: target_user,
                     model_id,
                     tok_hash,
-                    &tokens_for_task,
-                    &image_digests,
-                );
+                    tokens: tokens_for_task,
+                    image_digests,
+                });
             }
             drop(lease);
             if let Some(leader) = leader {
@@ -1310,7 +1269,7 @@ async fn chat_completions_inner(
                 &auth,
                 target_user,
                 &state.config.served_model,
-                plan.tokens.clone(),
+                scheduler_tokens,
                 max_tokens,
                 sampling,
                 armor_enforced,
@@ -1491,13 +1450,11 @@ async fn chat_completions_inner(
         } else {
             TokenRing::new()
         };
-        let publish_ctx = PublishCtx {
-            cache: state.cache.clone(),
-            keys: state.keys.clone(),
-        };
+        let publisher = state.publisher.clone();
         let auth_task = auth.clone();
-        let tokens_for_task = plan.tokens.clone();
-        let image_digests = plan.image_hashes.clone();
+        let tokens_for_task = std::mem::take(&mut plan.tokens);
+        let scheduler_tokens = tokens_for_task.clone();
+        let image_digests = std::mem::take(&mut plan.image_hashes);
         let leader = leader_guard;
         let lease = prefix_lease;
         let ring_for_task = ring.clone();
@@ -1511,15 +1468,14 @@ async fn chat_completions_inner(
             let mut callback_panic_guard = StreamCallbackGuard::new(broken, ring_for_task.clone());
             let success = result.is_ok();
             if success && use_prefix_cache {
-                publish_checkpoint(
-                    &publish_ctx,
-                    &auth_task,
-                    target_user,
+                publisher.try_publish(PublishJob {
+                    auth: auth_task,
+                    owner: target_user,
                     model_id,
                     tok_hash,
-                    &tokens_for_task,
-                    &image_digests,
-                );
+                    tokens: tokens_for_task,
+                    image_digests,
+                });
             }
             drop(lease);
             if let Some(leader) = leader {
@@ -1540,7 +1496,7 @@ async fn chat_completions_inner(
                 &auth,
                 target_user,
                 &state.config.served_model,
-                plan.tokens.clone(),
+                scheduler_tokens,
                 max_tokens,
                 sampling,
                 armor_enforced,
@@ -2887,6 +2843,12 @@ mod tests {
         let state = AppState {
             keys: keys.clone(),
             cache: cache.clone(),
+            publisher: crate::checkpoint_publish::CheckpointPublisher::new(
+                cache.clone(),
+                keys.clone(),
+                64,
+            )
+            .expect("publisher"),
             coalescer: Arc::new(PrefixCoalescer::new()),
             scheduler,
             armor: Arc::new(crate::ffi::UnavailableArmor),
@@ -3507,9 +3469,13 @@ mod tests {
             Arc::new(crate::ffi::UnavailableBackend),
             crate::scheduler::SchedulerConfig::default(),
         ));
+        let publisher =
+            crate::checkpoint_publish::CheckpointPublisher::new(cache.clone(), keys.clone(), 64)
+                .expect("publisher");
         let state = AppState {
             keys,
             cache,
+            publisher,
             coalescer,
             scheduler,
             armor: Arc::new(crate::ffi::UnavailableArmor),
@@ -3829,9 +3795,13 @@ mod tests {
                 ..crate::scheduler::SchedulerConfig::default()
             },
         ));
+        let publisher =
+            crate::checkpoint_publish::CheckpointPublisher::new(cache.clone(), keys.clone(), 64)
+                .expect("publisher");
         let state = AppState {
             keys,
             cache,
+            publisher,
             coalescer: Arc::new(PrefixCoalescer::new()),
             scheduler,
             armor: Arc::new(crate::ffi::UnavailableArmor),
@@ -4566,9 +4536,13 @@ mod tests {
             served_model: "halomesh-test".to_owned(),
             ..AppConfig::default()
         };
+        let publisher =
+            crate::checkpoint_publish::CheckpointPublisher::new(cache.clone(), keys.clone(), 64)
+                .expect("publisher");
         let state = AppState {
             keys,
             cache,
+            publisher,
             coalescer,
             scheduler,
             armor: Arc::new(crate::ffi::UnavailableArmor),

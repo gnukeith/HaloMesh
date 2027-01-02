@@ -1,0 +1,369 @@
+//! Non-blocking software prefix-checkpoint publication.
+//!
+//! Completion callbacks hand an owned job to a bounded queue; a single
+//! background worker performs the cache lock, authorization re-check, page
+//! preflight/copy, quota admission, and LRU eviction. Enqueue is O(1) and never
+//! waits on the prefix-cache mutex or on page preflight. Jobs are best-effort:
+//! dropping a job on queue overflow or shutdown only loses a cache entry, never
+//! a response or arithmetic result, and the worker re-checks authorization and
+//! the purge fence under the cache lock before inserting.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::keys::{AuthContext, KeyStore};
+use crate::prefix::{PrefixCache, PrefixError};
+
+pub const DEFAULT_PUBLISH_QUEUE_CAPACITY: usize = 64;
+
+/// Owned payload for one asynchronous checkpoint publication.
+pub struct PublishJob {
+    pub auth: AuthContext,
+    pub owner: u32,
+    pub model_id: u64,
+    pub tok_hash: [u8; 32],
+    pub tokens: Vec<u32>,
+    pub image_digests: Vec<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PublishStats {
+    pub queued: u64,
+    pub published: u64,
+    pub dropped: u64,
+    pub rejected: u64,
+    pub quota_rejected: u64,
+    pub last_publish_ns: u64,
+    pub max_publish_ns: u64,
+}
+
+struct PublishState {
+    closed: AtomicBool,
+    pending: Mutex<usize>,
+    idle: Condvar,
+    queued: AtomicU64,
+    published: AtomicU64,
+    dropped: AtomicU64,
+    rejected: AtomicU64,
+    quota_rejected: AtomicU64,
+    last_publish_ns: AtomicU64,
+    max_publish_ns: AtomicU64,
+}
+
+impl PublishState {
+    fn new() -> Self {
+        Self {
+            closed: AtomicBool::new(false),
+            pending: Mutex::new(0),
+            idle: Condvar::new(),
+            queued: AtomicU64::new(0),
+            published: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
+            quota_rejected: AtomicU64::new(0),
+            last_publish_ns: AtomicU64::new(0),
+            max_publish_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn finish_one(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(|err| err.into_inner());
+        *pending = pending.saturating_sub(1);
+        if *pending == 0 {
+            self.idle.notify_all();
+        }
+    }
+}
+
+enum PublishOutcome {
+    Published,
+    AuthDenied,
+    QuotaExceeded,
+    Failed,
+}
+
+pub struct CheckpointPublisher {
+    tx: Mutex<Option<SyncSender<PublishJob>>>,
+    state: Arc<PublishState>,
+}
+
+impl std::fmt::Debug for CheckpointPublisher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckpointPublisher")
+            .field("stats", &self.stats())
+            .finish()
+    }
+}
+
+impl CheckpointPublisher {
+    /// Spawn the background publisher worker. The worker exits when the last
+    /// publisher handle is dropped (or `close` is called).
+    pub fn new(
+        cache: Arc<Mutex<PrefixCache>>,
+        keys: Arc<KeyStore>,
+        capacity: usize,
+    ) -> Result<Arc<Self>, std::io::Error> {
+        let (tx, rx) = mpsc::sync_channel::<PublishJob>(capacity.max(1));
+        let state = Arc::new(PublishState::new());
+        let worker_state = state.clone();
+        std::thread::Builder::new()
+            .name("halomesh-checkpoint-publisher".to_owned())
+            .spawn(move || publisher_worker(rx, cache, keys, worker_state))?;
+        Ok(Arc::new(Self {
+            tx: Mutex::new(Some(tx)),
+            state,
+        }))
+    }
+
+    /// Enqueue a publication without blocking. Returns `false` when the queue
+    /// is full or the publisher is closed; the job is dropped in that case.
+    pub fn try_publish(&self, job: PublishJob) -> bool {
+        {
+            let mut pending = self
+                .state
+                .pending
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            *pending += 1;
+        }
+        let sent = {
+            let guard = self.tx.lock().unwrap_or_else(|err| err.into_inner());
+            match guard.as_ref() {
+                Some(tx) => tx.try_send(job).is_ok(),
+                None => false,
+            }
+        };
+        if sent {
+            self.state.queued.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            self.state.dropped.fetch_add(1, Ordering::Relaxed);
+            self.state.finish_one();
+            false
+        }
+    }
+
+    pub fn stats(&self) -> PublishStats {
+        PublishStats {
+            queued: self.state.queued.load(Ordering::Relaxed),
+            published: self.state.published.load(Ordering::Relaxed),
+            dropped: self.state.dropped.load(Ordering::Relaxed),
+            rejected: self.state.rejected.load(Ordering::Relaxed),
+            quota_rejected: self.state.quota_rejected.load(Ordering::Relaxed),
+            last_publish_ns: self.state.last_publish_ns.load(Ordering::Relaxed),
+            max_publish_ns: self.state.max_publish_ns.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Wait until every enqueued job has been processed (or the publisher is
+    /// closed). Intended for tests and orderly shutdown checks.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut pending = self
+            .state
+            .pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        loop {
+            if self.state.closed.load(Ordering::Acquire) || *pending == 0 {
+                return true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, waited) = self
+                .state
+                .idle
+                .wait_timeout(pending, remaining)
+                .unwrap_or_else(|err| err.into_inner());
+            pending = guard;
+            if waited.timed_out() && *pending > 0 {
+                return false;
+            }
+        }
+    }
+
+    /// Stop accepting new jobs and close the queue; a job already running on
+    /// the worker finishes, queued jobs are discarded, and the worker exits.
+    pub fn close(&self) {
+        self.state.closed.store(true, Ordering::Release);
+        let mut guard = self.tx.lock().unwrap_or_else(|err| err.into_inner());
+        guard.take();
+        let mut pending = self
+            .state
+            .pending
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        *pending = 0;
+        self.state.idle.notify_all();
+    }
+}
+
+impl Drop for CheckpointPublisher {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn publisher_worker(
+    rx: mpsc::Receiver<PublishJob>,
+    cache: Arc<Mutex<PrefixCache>>,
+    keys: Arc<KeyStore>,
+    state: Arc<PublishState>,
+) {
+    while let Ok(job) = rx.recv() {
+        if state.closed.load(Ordering::Acquire) {
+            break;
+        }
+        let started = Instant::now();
+        let outcome = publish_now(&cache, &keys, job);
+        let elapsed_ns = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        state.last_publish_ns.store(elapsed_ns, Ordering::Relaxed);
+        state
+            .max_publish_ns
+            .fetch_max(elapsed_ns, Ordering::Relaxed);
+        match outcome {
+            PublishOutcome::Published => {
+                state.published.fetch_add(1, Ordering::Relaxed);
+            }
+            PublishOutcome::AuthDenied | PublishOutcome::Failed => {
+                state.rejected.fetch_add(1, Ordering::Relaxed);
+            }
+            PublishOutcome::QuotaExceeded => {
+                state.rejected.fetch_add(1, Ordering::Relaxed);
+                state.quota_rejected.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        state.finish_one();
+        if state.closed.load(Ordering::Acquire) {
+            break;
+        }
+    }
+    let mut pending = state.pending.lock().unwrap_or_else(|err| err.into_inner());
+    *pending = 0;
+    state.idle.notify_all();
+}
+
+fn publish_now(cache: &Mutex<PrefixCache>, keys: &KeyStore, job: PublishJob) -> PublishOutcome {
+    let Ok(mut cache) = cache.lock() else {
+        return PublishOutcome::Failed;
+    };
+    // Re-check under the cache lock so a completed revoke cannot race an
+    // earlier authorization check and repopulate the purged cache.
+    if !keys.dispatch_gate(&job.auth, job.owner) {
+        return PublishOutcome::AuthDenied;
+    }
+    for attempt in 0..=8 {
+        match cache.insert_checkpoint_with_images(
+            job.owner,
+            job.model_id,
+            job.tok_hash,
+            job.tokens.clone(),
+            &job.image_digests,
+        ) {
+            Ok(_) => return PublishOutcome::Published,
+            Err(PrefixError::QuotaExceeded) | Err(PrefixError::Budget(_)) => {
+                if attempt == 8 || cache.evict_lru_for(job.owner).ok().flatten().is_none() {
+                    return PublishOutcome::QuotaExceeded;
+                }
+            }
+            Err(_) => return PublishOutcome::Failed,
+        }
+    }
+    PublishOutcome::QuotaExceeded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prefix::{MemoryBudget, PAGE_TOKENS};
+
+    fn test_store(label: &str) -> (Arc<KeyStore>, AuthContext, std::path::PathBuf) {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "halomesh-publish-unit-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let keys = Arc::new(
+            KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"),
+        );
+        let added = keys.add_key(Some(31), true, false).expect("add key");
+        let auth = AuthContext {
+            key_id: added.info.id,
+            user_id: 31,
+            armor_default: true,
+            admin: false,
+        };
+        (keys, auth, dir)
+    }
+
+    #[test]
+    fn purge_fence_blocks_queued_publish_until_finished() {
+        let (keys, auth, dir) = test_store("purge");
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000).expect("budget"),
+        ));
+        let cache = Arc::new(Mutex::new(PrefixCache::new(budget)));
+        let publisher =
+            CheckpointPublisher::new(cache.clone(), keys.clone(), 8).expect("publisher");
+        let tokens: Vec<u32> = (1..=PAGE_TOKENS as u32).collect();
+        let (token, result) = cache.lock().expect("cache").begin_purge_user_token(31);
+        assert!(result.is_ok());
+        assert!(publisher.try_publish(PublishJob {
+            auth: auth.clone(),
+            owner: 31,
+            model_id: 3,
+            tok_hash: [5u8; 32],
+            tokens: tokens.clone(),
+            image_digests: Vec::new(),
+        }));
+        assert!(publisher.wait_idle(Duration::from_secs(5)));
+        assert_eq!(publisher.stats().published, 0);
+        assert_eq!(publisher.stats().rejected, 1);
+        assert!(
+            cache
+                .lock()
+                .expect("cache")
+                .acquire_prefix(31, 3, [5u8; 32], &tokens)
+                .expect("acquire")
+                .is_none()
+        );
+
+        assert!(
+            !cache
+                .lock()
+                .expect("cache")
+                .finish_purge_user(31, token)
+                .expect("finish purge")
+        );
+        assert!(publisher.try_publish(PublishJob {
+            auth,
+            owner: 31,
+            model_id: 3,
+            tok_hash: [5u8; 32],
+            tokens: tokens.clone(),
+            image_digests: Vec::new(),
+        }));
+        assert!(publisher.wait_idle(Duration::from_secs(5)));
+        assert_eq!(publisher.stats().published, 1);
+        assert!(
+            cache
+                .lock()
+                .expect("cache")
+                .acquire_prefix(31, 3, [5u8; 32], &tokens)
+                .expect("acquire")
+                .is_some()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

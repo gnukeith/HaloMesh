@@ -209,9 +209,16 @@ fn make_state(
         )),
         ..AppConfig::default()
     };
+    let publisher = halomesh_control_plane::checkpoint_publish::CheckpointPublisher::new(
+        cache.clone(),
+        keys.clone(),
+        64,
+    )
+    .expect("publisher");
     let state = AppState {
         keys,
         cache,
+        publisher,
         coalescer: Arc::new(PrefixCoalescer::new()),
         scheduler,
         armor: Arc::new(UnavailableArmor),
