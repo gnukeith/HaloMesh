@@ -1397,15 +1397,14 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
             SeqState *s = seq_lookup(e, plan.rows[r].seq_id, false);
             if (!s) return HM_ENGINE_E_PROTOCOL;
             const SampleParams &sp = s->sp;
-            uint32_t token = 0;
-            if (!(sp.temperature > 0.f)) {
-                token = sample_logits(head_h + size_t(i) * nemo::kV, nemo::kV, 0.f, 0, 1.f,
-                                      s->rng);
-            } else {
-                Rng rng = filtered_rng(sp.seed, plan.step_id, s->seq_id, s->emitted);
-                token = sample_logits(head_h + size_t(i) * nemo::kV, nemo::kV,
-                                      sp.temperature, sp.top_k, sp.top_p, rng);
-            }
+            const auto *logits = head_h + size_t(i) * nemo::kV;
+            Rng rng = sp.temperature > 0.f ? filtered_rng(sp.seed, plan.step_id, s->seq_id, s->emitted)
+                                           : s->rng;
+#if HM_NEMO_NANO
+            const uint32_t token = host.sample_row(logits, sp, rng);
+#else
+            const uint32_t token = sample_logits(logits, nemo::kV, sp.temperature, sp.top_k, sp.top_p, rng);
+#endif
             if (token >= uint32_t(nemo::kV)) return HM_ENGINE_E_PROTOCOL;
             sink.emit(*s, plan.rows[r].slot_index, token);
         }
