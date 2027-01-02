@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::dcut::{
+    DcutAllocation, DcutAllocator, DcutConfig, DcutOwnerHint, DcutOwnerInput, MAX_SPEC_BATCH_ROWS,
+};
 use crate::ffi::{
     Backend, BackendCompletion, BackendCompletionFn, BackendError, BatchRequest, BatchResult,
     DispatchTicket, ImageRecord, PrefixAttach, SamplingParams, TokenSink,
@@ -23,6 +26,7 @@ use crate::prefix::{
     ACTIVE_WINDOW_RING_BYTES, BudgetError, COMPRESSOR_STATE_BYTES, MemoryBudget, POOL_ENGRAM,
     POOL_KV,
 };
+use crate::proposal_cascade::{ProposalCascade, ProposalCascadeConfig};
 use crate::session::SessionRequest;
 use crate::speculation::{SpecConfig, SuffixSpeculator};
 use crate::template::DsmlTemplatePlan;
@@ -354,6 +358,41 @@ impl DrrPlanner {
         chunk_cap: u32,
         spec_max_k: u32,
     ) -> Vec<PlanEntry> {
+        self.plan_internal(work, max_batch_tokens, chunk_cap, spec_max_k, None)
+            .0
+    }
+
+    pub fn plan_with_dcut(
+        &mut self,
+        work: &[PendingUserWork],
+        max_batch_tokens: u32,
+        chunk_cap: u32,
+        spec_max_k: u32,
+        config: &DcutConfig,
+        hints: &[DcutOwnerHint],
+    ) -> (Vec<PlanEntry>, DcutAllocation) {
+        let (entries, allocation) = self.plan_internal(
+            work,
+            max_batch_tokens,
+            chunk_cap,
+            spec_max_k,
+            Some((config, hints)),
+        );
+        (
+            entries,
+            allocation.expect("MoE-Dcut allocation is always produced"),
+        )
+    }
+
+    fn plan_internal(
+        &mut self,
+        work: &[PendingUserWork],
+        max_batch_tokens: u32,
+        chunk_cap: u32,
+        spec_max_k: u32,
+        dcut: Option<(&DcutConfig, &[DcutOwnerHint])>,
+    ) -> (Vec<PlanEntry>, Option<DcutAllocation>) {
+        let mut dcut_allocation: Option<DcutAllocation> = None;
         #[derive(Default)]
         struct Agg {
             pending: u32,
@@ -474,29 +513,98 @@ impl DrrPlanner {
             .min()
             .unwrap_or(0);
         let mut verify_desired: HashMap<u32, u32> = HashMap::new();
-        for &user in &order {
-            let agg = &aggregated[&user];
-            let acceptance = if agg.sessions == 0 {
-                0
-            } else {
-                (agg.acceptance_sum / u64::from(agg.sessions)) as u32
-            };
-            let k = adaptive_k_star(acceptance, verify_cap);
-            let base = entries[&user].decode_rows;
-            let desired = base.saturating_mul(k);
-            let capped = if decode_active.contains(&user) && self.lead_cap > 0 {
-                let projected = projected_after_mandatory.get(&user).copied().unwrap_or(0);
-                halomesh_core::fairness_lead_allow(
-                    projected,
-                    floor_projected,
-                    u64::from(self.lead_cap),
-                    desired,
-                )
-            } else {
-                desired
-            };
-            verify_desired.insert(user, capped);
-            entries.get_mut(&user).expect("entry").k_star = k;
+        if let Some((dcut_config, hints)) = dcut {
+            let mut hints_by_user: HashMap<u32, &DcutOwnerHint> = HashMap::new();
+            for hint in hints {
+                hints_by_user.insert(hint.user_id, hint);
+            }
+            let verify_budget = rows_left.min(MAX_VERIFY_TOKENS_PER_BATCH);
+            let base_rows_total: u32 = decode_active
+                .iter()
+                .map(|user| aggregated[user].decodes)
+                .sum();
+            let mut effective = dcut_config.clone();
+            effective.max_k_cap = effective.max_k_cap.min(verify_cap);
+            effective.max_total_rows = effective
+                .max_total_rows
+                .min(MAX_SPEC_BATCH_ROWS)
+                .min(base_rows_total.saturating_add(verify_budget));
+            let mut owners = Vec::with_capacity(order.len());
+            for &user in &order {
+                let agg = &aggregated[&user];
+                let acceptance = if agg.sessions == 0 {
+                    0
+                } else {
+                    (agg.acceptance_sum / u64::from(agg.sessions)) as u32
+                };
+                let hint = hints_by_user.get(&user).copied();
+                let is_active = decode_active.contains(&user);
+                let max_drafts = hint
+                    .and_then(|hint| hint.max_drafts)
+                    .unwrap_or(verify_cap)
+                    .min(verify_cap);
+                owners.push(DcutOwnerInput {
+                    user_id: user,
+                    active_sequences: if is_active { agg.decodes } else { 0 },
+                    max_drafts: if is_active { max_drafts } else { 0 },
+                    confidence_permille: hint
+                        .map(|hint| hint.confidence_permille.clone())
+                        .unwrap_or_default(),
+                    acceptance_permille: hint
+                        .and_then(|hint| hint.acceptance_permille)
+                        .unwrap_or(acceptance),
+                });
+            }
+            let allocation = DcutAllocator::new(effective).allocate(&owners);
+            for (owner, result) in owners.iter().zip(allocation.owners.iter()) {
+                let user = owner.user_id;
+                let k = if decode_active.contains(&user) {
+                    result.k_star.min(verify_cap)
+                } else {
+                    0
+                };
+                let base = entries[&user].decode_rows;
+                let desired = base.saturating_mul(k);
+                let capped = if decode_active.contains(&user) && self.lead_cap > 0 {
+                    let projected = projected_after_mandatory.get(&user).copied().unwrap_or(0);
+                    halomesh_core::fairness_lead_allow(
+                        projected,
+                        floor_projected,
+                        u64::from(self.lead_cap),
+                        desired,
+                    )
+                } else {
+                    desired
+                };
+                verify_desired.insert(user, capped);
+                entries.get_mut(&user).expect("entry").k_star = k;
+            }
+            dcut_allocation = Some(allocation);
+        } else {
+            for &user in &order {
+                let agg = &aggregated[&user];
+                let acceptance = if agg.sessions == 0 {
+                    0
+                } else {
+                    (agg.acceptance_sum / u64::from(agg.sessions)) as u32
+                };
+                let k = adaptive_k_star(acceptance, verify_cap);
+                let base = entries[&user].decode_rows;
+                let desired = base.saturating_mul(k);
+                let capped = if decode_active.contains(&user) && self.lead_cap > 0 {
+                    let projected = projected_after_mandatory.get(&user).copied().unwrap_or(0);
+                    halomesh_core::fairness_lead_allow(
+                        projected,
+                        floor_projected,
+                        u64::from(self.lead_cap),
+                        desired,
+                    )
+                } else {
+                    desired
+                };
+                verify_desired.insert(user, capped);
+                entries.get_mut(&user).expect("entry").k_star = k;
+            }
         }
         let mut verify_allocated: HashMap<u32, u32> = HashMap::new();
         let mut verify_left: HashMap<u32, u32> = verify_desired.clone();
@@ -601,10 +709,11 @@ impl DrrPlanner {
         if !order.is_empty() {
             self.cursor = (self.cursor + 1) % order.len();
         }
-        order
+        let entries = order
             .into_iter()
             .map(|user| entries.remove(&user).expect("entry"))
-            .collect()
+            .collect();
+        (entries, dcut_allocation)
     }
 }
 
@@ -722,6 +831,7 @@ pub struct Scheduler {
     fabric_gate: Arc<FabricGate>,
     planner: Mutex<DrrPlanner>,
     speculator: Arc<Mutex<SuffixSpeculator>>,
+    proposals: Arc<Mutex<ProposalCascade>>,
 }
 
 impl Scheduler {
@@ -739,6 +849,10 @@ impl Scheduler {
             ..SpecConfig::default()
         })));
         backend.attach_speculator(speculator.clone());
+        let proposals = Arc::new(Mutex::new(ProposalCascade::new(ProposalCascadeConfig {
+            suffix_limit: config.suffix_max_k.clamp(1, MAX_SUFFIX_K),
+            ..ProposalCascadeConfig::default()
+        })));
         let fairness_lead_cap = config.fairness_lead_cap.clamp(1, MAX_FAIRNESS_LEAD_CAP);
         Self {
             keys,
@@ -753,6 +867,7 @@ impl Scheduler {
                 fairness_lead_cap,
             )),
             speculator,
+            proposals,
         }
     }
 
@@ -788,13 +903,24 @@ impl Scheduler {
         self.speculator.as_ref()
     }
 
-    /// Purge every speculation store and parked session owned by `user_id`.
+    pub fn proposals(&self) -> &Mutex<ProposalCascade> {
+        self.proposals.as_ref()
+    }
+
+    /// Purge every speculation store, proposal scope, and parked session owned
+    /// by `user_id`.
     pub fn purge_user(&self, user_id: u32) -> usize {
         let removed = match self.speculator.lock() {
             Ok(mut speculator) => speculator.purge_user(user_id),
             Err(poisoned) => poisoned.into_inner().purge_user(user_id),
         };
-        removed.saturating_add(self.backend.purge_sessions(user_id))
+        let proposals_removed = match self.proposals.lock() {
+            Ok(mut proposals) => proposals.purge_user(user_id),
+            Err(poisoned) => poisoned.into_inner().purge_user(user_id),
+        };
+        removed
+            .saturating_add(proposals_removed)
+            .saturating_add(self.backend.purge_sessions(user_id))
     }
 
     pub fn plan_ragged_batch(&self, work: &[PendingUserWork]) -> Vec<PlanEntry> {
@@ -806,6 +932,26 @@ impl Scheduler {
             self.config.max_batch_tokens,
             self.config.prefill_chunk_cap,
             MAX_SPEC_K,
+        )
+    }
+
+    pub fn plan_ragged_batch_with_dcut(
+        &self,
+        work: &[PendingUserWork],
+        config: &DcutConfig,
+        hints: &[DcutOwnerHint],
+    ) -> (Vec<PlanEntry>, DcutAllocation) {
+        let mut planner = match self.planner.lock() {
+            Ok(planner) => planner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        planner.plan_with_dcut(
+            work,
+            self.config.max_batch_tokens,
+            self.config.prefill_chunk_cap,
+            MAX_SPEC_K,
+            config,
+            hints,
         )
     }
 
