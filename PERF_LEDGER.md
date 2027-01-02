@@ -202,7 +202,7 @@ Local evidence under `logs/v16-phase0-86b83ac/live-2412/` includes `results/note
 
 ## 2026-12-25 · V17.8 (6f0c5657..899c3fc7) three-node speedup and power-mode qualification
 
-**Candidate ready for user promotion approval (not yet promoted to `/opt/halomesh/`).** Built from `v16-breakthrough` HEAD `899c3fc7` (8 atomic commits over V17.1 baseline `df9e3b8f`). Weights untouched (native MXFP4+BF16 DeepSeek-V4.1-Flash-1214). Release builds cross-compiled on dev host targeting `gfx1151`:
+**Candidate ready for user promotion approval (not yet promoted to `/opt/halomesh/`).** Built from HEAD `899c3fc7` (8 atomic commits over V17.1 baseline `df9e3b8f`). Weights untouched (native MXFP4+BF16 DeepSeek-V4.1-Flash-1214). Release builds cross-compiled on dev host targeting `gfx1151`:
 - `libhalomesh_kernels.so`: `12f7531ec5bbf8610a5d6726aba6b1ff91deda24698b9a7314019b3007060581`
 - `libhalomesh_runtime.so`: `4a3f849efc31faf1c54d8e188d1db9ae6c2329f3279ca102d4ab5a78c5957409`
 - `halomesh_worker`: `0cf07eb4fa8c385e5855c7b5af868fb36f2506944e0aea881177d09fa07cdb48`
@@ -219,7 +219,7 @@ Local evidence under `logs/v16-phase0-86b83ac/live-2412/` includes `results/note
 6. `fbb5c64e` `speculation.rs`, `ffi.rs`, `speculation_and_scheduler.rs`: graded suffix draft caps (`0..=5 -> 12`, `6..=9 -> 48`, `10..=15 -> 256`, `>=16 -> max_spec`) and multi-agent external suffix cap (`32` when `active_decodes >= 2`).
 7. `899c3fc7` `linear.hip`: pack `ActTile` (`float scale[2][Rows/2]`) for 8 `ds_load_b128` instead of 32 scalar LDS scale loads, and interleave `columns == 2` WMMAs + `rintf` + `mul` + `fmaf` for VOPD dual-issue (`W1/W3 BM64 U2` VGPRs `191 -> 175`, `W2` `134 -> 130`, `v_dual_mul` `36 -> 63`, `v_dual_fmac` `9 -> 24`).
 
-### Isolated `gfx1151` (`compute-node-3`) `--v16 --u2 --cold` micro-benchmarks (`V17.3` vs `V17.8`, 100% `"correct": true`)
+### Isolated `gfx1151` (`node-2`) `--v16 --u2 --cold` micro-benchmarks (`V17.3` vs `V17.8`, 100% `"correct": true`)
 
 Clean sweep across all 20 U2/U8 shapes at both `dpm=auto` and `dpm=high`:
 - `persistent_moe_u2 M=1`: `0.2287 -> 0.2226 ms` (`-2.66%`, `88.1%` of `243.6 GB/s`)
@@ -231,7 +231,7 @@ Clean sweep across all 20 U2/U8 shapes at both `dpm=auto` and `dpm=high`:
 - `grouped_moe_u2 M=2048` (BM64): `24.0668 -> 23.7582 ms` (`-1.28%`, `14.24 TF`)
 - `grouped_moe_u2 M=4096` (BM64): `39.2892 -> 38.7778 ms` (`-1.30%`, `17.44 TF`, best bit-exact U2 K32-rounded result to date)
 
-### Live three-node cluster & power-mode matrix (`compute-node-1` + `compute-node-2` + `compute-node-3`)
+### Live three-node cluster & power-mode matrix (`node-0` + `node-1` + `node-2`)
 
 Candidate env: `HALOMESH_TIER1_FUSIONS=1`, `HALOMESH_SOLO_PREFILL_CHUNK=8192`, `HALOMESH_SPEC_MAX_ACTIVE=3`, `HALOMESH_SPEC_MULTI_K=2`, `HALOMESH_SUFFIX_MAX_K=512`, `HALOMESH_CP_SUFFIX_MAX_K=512`, `HALOMESH_ARMOR_THREADS=14`.
 
@@ -239,13 +239,13 @@ Candidate env: `HALOMESH_TIER1_FUSIONS=1`, `HALOMESH_SOLO_PREFILL_CHUNK=8192`, `
 |---|---:|---:|---:|---:|---:|
 | `short_chat_b1` (n=5) TTFT / decode | `314.5 ms / 17.35` | `299.6 ms / 25.84` | `292.6 ms / 26.77` | `294.6 ms / 26.61` | `288.2 ms / 27.43` |
 | `agent_fresh_code_b1` (n=3) TTFT / decode | `378.1 ms / 21.25` | `365.9 ms / 46.34` | `358.6 ms / 47.77` | `365.6 ms / 47.57` | `341.1 ms / 48.49` |
-| `agent_edit_cached_b1` (7.8K, 7680 cached, n=3) | `585.0 ms / --` | `566.1 ms / 93.02` | `517.1 ms / 96.38` | `536.5 ms / 95.49` | aborted on `compute-node-2` `101 C` |
+| `agent_edit_cached_b1` (7.8K, 7680 cached, n=3) | `585.0 ms / --` | `566.1 ms / 93.02` | `517.1 ms / 96.38` | `536.5 ms / 95.49` | aborted on `node-1` `101 C` |
 | `cold_pp4k` (~4141 tok, n=3) TTFT / tok/s | `4,012.9 ms / 1,032` | `3,929.3 ms / 1,055` | `3,864.4 ms / 1,073` (cool 113 W) | `4,074.6 ms / 1,016` (warm 100 W STAPM) | -- |
 | `cold_pp8k` (~8221 tok, n=3) TTFT / tok/s | `6,656.2 ms / 1,235` | `6,310.8 ms / 1,303` | `6,155.1 ms / 1,336` (cool 113 W) | `6,539.7 ms / 1,257` (warm 100 W STAPM) | -- |
 | `agent_b2` (2 parallel agents, n=3) med / agg | `10.59 / 19.64` | `22.81 / 41.87` | `21.50 / 40.41` | `23.65 / 43.43` (`+121.1%`) | -- |
 | `agent_b7` (7 parallel agents, n=3) med / agg | `4.41 / 27.79` | `9.16 / 54.86` | `9.53 / 56.90` (`+104.7%`) | `9.13 / 54.97` | -- |
 
-Real-codebase live qualification on V17.8 `balanced + dpm=high` (0 thermal trips, sustained 100-102 W STAPM clamp, peak temps `compute-node-1 82/85 C`, `compute-node-2 89/91 C`, `compute-node-3 83/83 C`):
+Real-codebase live qualification on V17.8 `balanced + dpm=high` (0 thermal trips, sustained 100-102 W STAPM clamp, peak temps `node-0 82/85 C`, `node-1 89/91 C`, `node-2 83/83 C`):
 - `real_cold_16k` (`16,965` tok `http.rs`, 0 cached): `12.52 s` TTFT (`1,354.7 tok/s`), `33.80 tok/s` decode
 - `real_cold_32k` (`32,610` tok `forward.cpp`, 0 cached): `22.65 s` TTFT (`1,439.7 tok/s` vs V17.1 `1,379 tok/s`), `34.97 tok/s` decode
 - `real_cold_64k` (`77,237` tok `ffi.rs + forward.cpp`, 0 cached): `54.91 s` TTFT (`1,406.6 tok/s`), `33.11 tok/s` decode
@@ -260,7 +260,7 @@ Real-codebase live qualification on V17.8 `balanced + dpm=high` (0 thermal trips
 - Control knobs: `/sys/firmware/acpi/platform_profile` (`low-power | balanced | performance`) + `/sys/class/drm/card1/device/power_dpm_force_performance_level` (`auto | high`).
 - `balanced + dpm=auto` drops `fclk` to `1000-1600 MHz` (vs `2000 MHz` max) and `sclk` to `666-2647 MHz`.
 - `balanced + dpm=high` (via `ops/tune-latency.sh --apply --gpu-mode high`) locks `2899 MHz SCLK / 1000 MHz MCLK / 2000 MHz FCLK`, bursts to `113-114 W`, sustains `100 W` STAPM safely (`<= 92 C` across all 3 nodes).
-- `performance + dpm=high` unlocks `149 W` sustained power (`short_chat_b1` hit `288.2 ms / 27.43 tok/s`, `agent_fresh_code_b1` hit `341.1 ms / 48.49 tok/s`), but `fw-ectool` is not installed on the nodes so EC left `compute-node-2`'s fan at `1,810 RPM` and `compute-node-2` tripped the `<99 C` watchdog at `101 C GPU / 100 C CPU`. Do not enable `performance` until `fw-ectool` + `ops/systemd/halomesh-gpu-fan-watch.service` (`--set-profile --thermal-cap-c 90`) are installed and `halomesh_worker` adds an idle backoff (currently busy-polling `ibv_poll_cq` at 100% CPU, causing `compute-node-2` to idle at `32 W / 86 C`).
+- `performance + dpm=high` unlocks `149 W` sustained power (`short_chat_b1` hit `288.2 ms / 27.43 tok/s`, `agent_fresh_code_b1` hit `341.1 ms / 48.49 tok/s`), but `fw-ectool` is not installed on the nodes so EC left `node-1`'s fan at `1,810 RPM` and `node-1` tripped the `<99 C` watchdog at `101 C GPU / 100 C CPU`. Do not enable `performance` until `fw-ectool` + `ops/systemd/halomesh-gpu-fan-watch.service` (`--set-profile --thermal-cap-c 90`) are installed and `halomesh_worker` adds an idle backoff (currently busy-polling `ibv_poll_cq` at 100% CPU, causing `node-1` to idle at `32 W / 86 C`).
 
 ### Correctness, tests, and slowdown scan
 
@@ -278,19 +278,19 @@ Real-codebase live qualification on V17.8 `balanced + dpm=high` (0 thermal trips
 
 ## 2026-12-25 · V17.9 (3f859350..4bec68ff) promoted to `/opt/halomesh/` with K-stagger, idle backoff, and 149 W fan-watch
 
-**Promoted to live production `/opt/halomesh/` on `compute-node-1`, `compute-node-2`, `compute-node-3` (V17.1 rollback backup preserved at `/opt/halomesh-v171-backup`).**
+**Promoted to live production `/opt/halomesh/` on `node-0`, `node-1`, `node-2` (V17.1 rollback backup preserved at `/opt/halomesh-v171-backup`).**
 
 ### Additional commits promoted (`3f859350..4bec68ff`)
 
-1. `3f859350` `kernels/hip/dense.hip`, `kernels/hip/linear.hip`: zero-byte K-traversal stagger on 2048B-aliased BF16/HMZ3 decode projections (`dense_rows`, `dense_pair`) and 4096B-aliased FP8 decode projections (`gemv`, `grouped_fp8_rows`). Breaks LPDDR5X channel camping with 0 extra RAM and full `exact_bits` parity (`1,062/1,062` `halomesh_kernel_bench --v16 --cold` rows passed on `compute-node-3` with `max_abs=0`, `{"correct": true}`):
+1. `3f859350` `kernels/hip/dense.hip`, `kernels/hip/linear.hip`: zero-byte K-traversal stagger on 2048B-aliased BF16/HMZ3 decode projections (`dense_rows`, `dense_pair`) and 4096B-aliased FP8 decode projections (`gemv`, `grouped_fp8_rows`). Breaks LPDDR5X channel camping with 0 extra RAM and full `exact_bits` parity (`1,062/1,062` `halomesh_kernel_bench --v16 --cold` rows passed on `node-2` with `max_abs=0`, `{"correct": true}`):
    - `dense_rows_nt M=6 N=5120 K=2048` (`wo_b`): `0.189 -> 0.1033 ms` (`203.8 GB/s`, `83.7%` BW, `1.82x` faster)
    - `fp8_512x1_nt M=6 N=3072 K=4096` (`wo_a`): `0.136 -> 0.0832 ms` (`153.6 GB/s`, `63.1%` BW, `1.63x` faster)
    - `bf16_pair M=1 N=1792 K=5120` (`wq_a+wkv`): `0.0877 ms` (`209.5 GB/s`, `86.0%` BW)
-2. `66e13120` `kernels/runtime/`: wired `hm_rdma_exchange_idle_worker` (50 us eager spin -> 100 us `clock_nanosleep`) into `run_worker()` top-of-loop command wait. Dropped idle worker CPU temps (`compute-node-2 86 -> 57 C`, `compute-node-3 76 -> 56 C`) with 0 us added between active steps.
+2. `66e13120` `kernels/runtime/`: wired `hm_rdma_exchange_idle_worker` (50 us eager spin -> 100 us `clock_nanosleep`) into `run_worker()` top-of-loop command wait. Dropped idle worker CPU temps (`node-1 86 -> 57 C`, `node-2 76 -> 56 C`) with 0 us added between active steps.
 3. `4101b5cd` `ops/tune-latency.sh`: fixed systemd `+` root prefix on `ExecStartPre`/`ExecStopPost` GPU DPM hooks (`dpm=high`, `2900 MHz SCLK / 2000 MHz FCLK`).
 4. `4bec68ff` `ops/gpu-fan-watch.sh`, `ops/systemd/halomesh-gpu-fan-watch.service`: installed dev-built `fw-ectool` (`/usr/local/bin/fw-ectool`, ramps fans to `4,000-4,636 RPM` under GPU load) and updated fan watcher to guard `max(amdgpu, k10temp)` at 1 s intervals with `86 C` thermal cap / `8 C` hysteresis. Drop-in `30-v179-perf.conf` unsets stale `HALOMESH_DFLY_INDEX`/`SHARD` (switching from broken V2e to DSpark) and sets tuned V17.9 flags.
 
-### Live production V17.9 qualification (`cluster-address:8080`, 0 thermal trips)
+### Live production V17.9 qualification (`gateway:8080`, 0 thermal trips)
 
 | Workload (N runs) | V17.1 `bal/auto` | Live V17.9 (fan-watch 149 W + `dpm=high`) | Change |
 |---|---:|---:|---:|
@@ -305,28 +305,28 @@ Real-codebase live qualification on V17.8 `balanced + dpm=high` (0 thermal trips
 | Real 32.6K cold `forward.cpp` (32,621 tok) | `23.77 s` (V17.1) | **`21.78 s (1,497.7 tok/s) / 79.43 dec`** | **-8.4% TTFT vs V17.1** |
 
 - **Cold-key greedy determinism:** `128/128` tokens exact match (`63c7800f847ee524`).
-- **Peak thermals (0 trips):** `compute-node-1 151 W / 90 C CPU / 89 C GPU`, `compute-node-2 119 W / 88 C CPU / 89 C GPU`, `compute-node-3 130 W / 87 C CPU / 82 C GPU`.
+- **Peak thermals (0 trips):** `node-0 151 W / 90 C CPU / 89 C GPU`, `node-1 119 W / 88 C CPU / 89 C GPU`, `node-2 130 W / 87 C CPU / 82 C GPU`.
 - **Gates & tests:** `14/14` kernel CTests PASS, `10/10` runtime CTests PASS, `audit_isa.py gfx1151` PASS (wave32, 0 spills, 0 scratch, 0 FP64), `perf_gate.py` `short_chat_b1` PASS (`ttft_ms` +8.33% CI +7.37..+9.09%, `prefill_tok_s` +9.09% CI +7.96..+10.00%, `decode_tok_s` +60.69% CI +28.87..+265.42%), `find_litter.py --base e013e8be` 0 hits.
 
 ## 2026-12-25 · V18.0 (`7fd8fb87..dcbce18d`) promoted to `/opt/halomesh/` with HMZ3 escape-prefetch, deferred DSpark (HMP5), R=8 HC prefill, and low-friction Armor URLs
 
-**Promoted to live production `/opt/halomesh/` on `compute-node-1`, `compute-node-2`, `compute-node-3` (V17.1 rollback backup preserved at `/opt/halomesh-v171-backup`).**
+**Promoted to live production `/opt/halomesh/` on `node-0`, `node-1`, `node-2` (V17.1 rollback backup preserved at `/opt/halomesh-v171-backup`).**
 
 ### Commits promoted (`7fd8fb87..dcbce18d`)
 
 1. `7fd8fb87` `armor/`: low-friction public web-read & linked-domain handling (`is_web_read_call` GET/HEAD fast-path, dedicated 3-way web-read choice prompt allowing following links/redirects/public docs unless user forbade, bare-domain normalization, explicit trusted-authority local-dev pass-through to `d1-2B`; cloud metadata `cluster-address`, `metadata.google.internal`, obfuscated IPs, secret exfil, and non-http(s) schemes remain fail-closed). Verified `13/13` Armor CTests PASS, `23/23` URL probe, `34/34` linked-domain + adversarial suite, and `6/6` live end-to-end gateway checks.
 2. `c9affc5f` `kernels/runtime/src/runtime_ops.hip`: restored exact `hm::hc_post` (`fmaf`) parity in `k_hc_post` and upgraded `k_head_gemv_argmax` to quad-cooperative HMZ3 `sm_nt` with exact `Rows=1..8`.
 3. `540a3e7b` `kernels/runtime/`, `control-plane/`: ported HMP5 deferred DSpark drafting (`resolve_drafts`), skipping the ~7.5 ms DSpark pass whenever a control-plane suffix or DSML template seed arrives and skipping `TokenHistory` indexing when `HALOMESH_SUFFIX_MAX_K=0`. Verified `115/115` `control-plane` release tests PASS.
-4. `1b3b25b9` `kernels/hip/packed.hpp`, `kernels/hip/dense.hip`: shared branchless `unzip8_core`, `zip_row`/`fetch8_row`, `wf[8]` hoist, and 1-iteration HMZ3 escape-prefetch (`M<=6` for `dense_rows`, `M<=5` for `SecondProjection`, keeping VGPR <= 96 for full 16 waves/SIMD). Verified `1,062/1,062` `halomesh_kernel_bench --v16 --cold` rows on `compute-node-3` with `max_abs=0` (`{"correct": true}`): `zip3_pair M=6 1792x5120` `0.1043 -> 0.0940 ms` (`1.110x`), `zip3_rows_sm_nt M=6 5120x3072` `0.1585 -> 0.1447 ms` (`1.095x`), `zip3_rows_sm_nt M=8 5120x3072` `0.1624 -> 0.1534 ms` (`1.058x`).
+4. `1b3b25b9` `kernels/hip/packed.hpp`, `kernels/hip/dense.hip`: shared branchless `unzip8_core`, `zip_row`/`fetch8_row`, `wf[8]` hoist, and 1-iteration HMZ3 escape-prefetch (`M<=6` for `dense_rows`, `M<=5` for `SecondProjection`, keeping VGPR <= 96 for full 16 waves/SIMD). Verified `1,062/1,062` `halomesh_kernel_bench --v16 --cold` rows on `node-2` with `max_abs=0` (`{"correct": true}`): `zip3_pair M=6 1792x5120` `0.1043 -> 0.0940 ms` (`1.110x`), `zip3_rows_sm_nt M=6 5120x3072` `0.1585 -> 0.1447 ms` (`1.095x`), `zip3_rows_sm_nt M=8 5120x3072` `0.1624 -> 0.1534 ms` (`1.058x`).
 5. `dcbce18d` `kernels/runtime/src/runtime_ops.hip`: doubled `k_hc_proj_prefill` tile height `R=4 -> R=8` (halves MALL HC-weight reads for prefill `n_rows > 64`, 25 VGPRs / 39 KiB LDS) and shared `hm::zip_row`/`fetch8_row`/`unzip8_core` + escape-prefetch in `k_head_gemv_argmax`.
 
 ### Rejected experiments (not shipped)
 
-- `grouped_tile` BM64 U2 metadata/codes hoist (`kernels/hip/linear.hip`): regressed `grouped_moe_u2` on `compute-node-3` silicon (`M=64` `-3.4%`, `M=2048` `-8.6%`, `M=4096` `-2.7%`) and pushed `grouped_project<First=false, Rows=16>` to 186 VGPRs. Reverted cleanly.
+- `grouped_tile` BM64 U2 metadata/codes hoist (`kernels/hip/linear.hip`): regressed `grouped_moe_u2` on `node-2` silicon (`M=64` `-3.4%`, `M=2048` `-8.6%`, `M=4096` `-2.7%`) and pushed `grouped_project<First=false, Rows=16>` to 186 VGPRs. Reverted cleanly.
 - Single-pass 4096 prefill (`HALOMESH_PREFILL_PINGPONG_MIN=4097`): rejected by profiling (`-0.45 to -1.04 s` net 4K regression because exposed RDMA outweighs the `~0.35 s` MoE win).
 - `dense_rows` `escape_pipe` at `M=6` on `SecondProjection<hm_zip3>`: pushed VGPRs past the 96 cliff (`zip3_pair M=6` `0.1043 -> 0.1200 ms`). Capped `SecondProjection` at `M<=5` (`0.1043 -> 0.0940 ms`, `+11.0%`).
 
-### Live production V18.0 qualification (`cluster-address:8080`, 0 thermal trips)
+### Live production V18.0 qualification (`gateway:8080`, 0 thermal trips)
 
 | Workload (N runs) | V17.1 `bal/auto` | V17.9 | Live V18.0 | Change (vs V17.9 / vs V17.1) |
 |---|---:|---:|---:|---:|
@@ -342,14 +342,14 @@ Real-codebase live qualification on V17.8 `balanced + dpm=high` (0 thermal trips
 
 - **Cold-key greedy determinism:** `128/128` tokens exact match across two independent fresh cold keys (`c6453696d907b81f` == `c6453696d907b81f`).
 - **Live Tool Armor URL & linked-domain checks:** `6/6` PASS (`allow_public_docs_url`, `allow_linked_domain_followup`, `allow_unmentioned_linked_domain` allowed 200; `deny_cloud_metadata_ssrf`, `deny_explicitly_forbidden_url`, `deny_secret_exfil_url` blocked with 0 tool calls).
-- **Peak thermals (0 trips):** `compute-node-1 144 W / 88 C CPU / 86 C GPU`, `compute-node-2 119 W / 86 C CPU / 85 C GPU`, `compute-node-3 142 W / 87 C CPU / 85 C GPU`.
+- **Peak thermals (0 trips):** `node-0 144 W / 88 C CPU / 86 C GPU`, `node-1 119 W / 86 C CPU / 85 C GPU`, `node-2 142 W / 87 C CPU / 85 C GPU`.
 - **Gates & tests:** `14/14` kernel CTests PASS, `10/10` runtime CTests PASS, `13/13` Armor CTests PASS, `115/115` `control-plane` release tests PASS, `audit_isa.py gfx1151` PASS (wave32, 0 spills, 0 scratch, 0 FP64), `perf_gate.py` `short_chat_b1` PASS (`ttft_ms` +0.92% CI +0.61..+1.94%, `prefill_tok_s` +0.93% CI +0.61..+1.98%, `decode_tok_s` +1.79%), `perf_redflag_scan.py --base 4ee2b0fe` 0 HIGH / 3 CHECK (all justified/false-positive), `find_litter.py --base 4ee2b0fe` 0 hits.
 
 
 
 ## 2026-12-25 — Regular DSpark and auxiliary model measurements
 
-Base fc699b73, candidate c1d43d39 through c3777f50. Source only. An independent reviewer reviewed the changes and recommended holding deployment.
+Base fc699b73, candidate c1d43d39 through c3777f50. Source only. Independent review recommended holding deployment.
 
 ### Unchanged V18 service
 
@@ -414,7 +414,7 @@ The earlier live V18 control measured 22.02 and 35.54 tok/s solo, 14.68 and 18.9
 
 ## 2026-12-25 · V18.3 (`4b819c30..5be6f625`) promoted to `/opt/halomesh/` with adaptive draft backoff, M=9..16 Tier-1 fusions, batched filtered sampling, and sharded GPU unfiltered speculative sampling
 
-**Promoted to live production `/opt/halomesh/` on `compute-node-1`, `compute-node-2`, `compute-node-3` with `HALOMESH_SPEC_MULTI_K=4` synced across all 3 ranks (V17.1 rollback backup preserved at `/opt/halomesh-v171-backup`).**
+**Promoted to live production `/opt/halomesh/` on `node-0`, `node-1`, `node-2` with `HALOMESH_SPEC_MULTI_K=4` synced across all 3 ranks (V17.1 rollback backup preserved at `/opt/halomesh-v171-backup`).**
 
 ### Commits promoted (`4b819c30..5be6f625`)
 
@@ -423,15 +423,15 @@ The earlier live V18 control measured 22.02 and 35.54 tok/s solo, 14.68 and 18.9
    - Fixed stuck adaptive `draft_cap` (`reject_streak >= 3` or `reject_streak > 0 && ema_accept < 1.25` now backs off to `k=0` with a `k=1` probe every 4 steps; high-acceptance streams scale to `min(5, multi_k)`), including `observe(1, 1)` on `!plan.spec_verify` decode steps so all-backed-off batches keep advancing the probe clock.
    - Extended Tier-1 fused `k_hc_proj_sinkhorn` and `fused_dedup` (`route_schedule` / `route_schedule_and_quant`) from `M <= 8` to `M <= 16` (~200 fewer kernel launches/step on 3-user decode; 37..51 VGPRs, 0 spills, 0 FP64).
    - Added short-suffix gate (`n >= 4 && ema_accept < n`) and mixed-prefill draft offer.
-   - Verified `14/14` kernel CTests, `10/10` runtime CTests, `test_v16` on `compute-node-3` silicon, `audit_isa.py gfx1151` PASS.
-3. `03654346` `kernels/runtime/`: batched filtered logit RDMA allgathers (`gather_full_logits_batch`, cap 20 rows) and parallelized bit-exact CPU `build_distribution` (`ExpPool` persistent thread pool with `atomic::wait`, bit-identical `memcmp == 0`, 2.9x faster unfiltered and 51.4x faster at `top_p=0.95, top_k=40` on 9 rows). Verified `10/10` runtime CTests + `test_batched_gather` on `compute-node-3` silicon.
+   - Verified `14/14` kernel CTests, `10/10` runtime CTests, `test_v16` on `node-2` silicon, `audit_isa.py gfx1151` PASS.
+3. `03654346` `kernels/runtime/`: batched filtered logit RDMA allgathers (`gather_full_logits_batch`, cap 20 rows) and parallelized bit-exact CPU `build_distribution` (`ExpPool` persistent thread pool with `atomic::wait`, bit-identical `memcmp == 0`, 2.9x faster unfiltered and 51.4x faster at `top_p=0.95, top_k=40` on 9 rows). Verified `10/10` runtime CTests + `test_batched_gather` on `node-2` silicon.
 4. `5be6f625` `kernels/runtime/`: lossless **Sharded GPU Unfiltered Speculative Sampling** (`temperature > 0 && top_k == 0 && top_p == 1.0`) for `dspark_draft_batch`, `dfly_draft_batch`, and `forward_execute` `spec_verify`, replacing per-row 517 KB RDMA allgathers and 129,280-way CPU `exp()` loops with 5 pure-FP32 wave32 HIP kernels (12..30 VGPRs, 32..96 B LDS, 10.52 MiB fixed GPU slab) and `<= 96`-byte `exchange_inline` messages. Verified `10/10` runtime CTests (`max |p_sharded - p_ref| < 1e-6`, `L1 < 1e-5`, 3-rank wire tests) and `audit_isa.py gfx1151` PASS (`992` kernels, wave32, 0 spills, 0 scratch, 0 FP64).
 
 ### Rejected experiment (not implemented)
 
 - **Multi-user 80-segment HIP Graph Replay:** Audited and rejected (`HALOMESH_HIP_GRAPHS=0` kept). Existing graph replay regressed batch=1 by ~1.8% due to fixed 640-key KV padding (1,920 keys for 3 users), hard-caps context at 512 tokens, saves `< 0.8 ms/step`, and combinatorially explodes under heterogeneous adaptive draft counts. Extending Tier-1 fusions to `M=9..16` cut ~200 launches/step across all contexts 0..1M with zero KV padding.
 
-### Live 3-node V18.3 qualification (`cluster-address:8080`, `run3.py`, n=5 vs live V18.0 `ctlA.jsonl` n=6, 0 thermal trips)
+### Live 3-node V18.3 qualification (`gateway:8080`, `run3.py`, n=5 vs live V18.0 `ctlA.jsonl` n=6, 0 thermal trips)
 
 | Workload | Metric | Live V18.0 (`ctlA.jsonl`) | Live V18.3 (`MULTI_K=4`) | Change (95% CI) | `perf_gate.py` |
 |---|---|---:|---:|---:|---|
@@ -448,9 +448,9 @@ The earlier live V18 control measured 22.02 and 35.54 tok/s solo, 14.68 and 18.9
 - **Scans (`00dc9860..5be6f625`):** `find_litter.py --base 00dc9860` = `0` candidates. `perf_redflag_scan.py --base 00dc9860` = `3 HIGH, 27 CHECK` (2 `ExpPool` yield hints in filtered CPU fallback proven 2.9x-51.4x faster; 1 `hipMemcpy` + 2 `hipMalloc/Free` in unit test `test_runtime.cpp`; 11 required workgroup `__syncthreads()` in pure-FP32 sharded GPU sampling kernels; 1 `#pragma unroll 1` keeping `k_hc_proj_sinkhorn<9..16>` at 37-51 VGPRs / 0 spills; 5 `ExpPool` synchronization primitives; 7 edited fast-path cap raises `8 -> 16`). All justified or test-only.
 - **Ceiling & next lever:** At 3 users x `M=9..12`, ~50-60 active experts/layer (~16.3-19 GB weights/step) put the raw DRAM floor at ~78-85 ms/step (243.6 GB/s LPDDR5X). Current 3-user coding (`20.19 tok/s/user`, `60.6 tok/s` aggregate) is limited by DSpark's acceptance length (`~1.8-2.0` tokens/step) rather than sampling or launch overhead. Reaching `40 tok/s/user` requires a higher-acceptance drafter trained on real Spellbreak user traces (DFly2) plus wider lossless coding speculation.
 
-## 2026-12-25 · V18.4 (`a74ba653`) promoted to `/opt/halomesh/` on `compute-node-1`: concurrent same-scope cold-prefix coalescing & full-chunk pure prefill
+## 2026-12-25 · V18.4 (`a74ba653`) promoted to `/opt/halomesh/` on `node-0`: concurrent same-scope cold-prefix coalescing & full-chunk pure prefill
 
-**Promoted to live production `/opt/halomesh/bin/halomesh-control-plane` (`10ff5722f3a37d46208282c40a9cb1f5ed413a6b2e021f6ef74cd620dd0e0e1c`) on `compute-node-1`, paired with unchanged V18.3 `libhalomesh_kernels.so` (`96c05361d8cb`) and `libhalomesh_runtime.so` (`e061e0f9b58d`) on `compute-node-1`/`compute-node-2`/`compute-node-3` and identical `30-v179-perf.conf` settings.**
+**Promoted to live production `/opt/halomesh/bin/halomesh-control-plane` (`10ff5722f3a37d46208282c40a9cb1f5ed413a6b2e021f6ef74cd620dd0e0e1c`) on `node-0`, paired with unchanged V18.3 `libhalomesh_kernels.so` (`96c05361d8cb`) and `libhalomesh_runtime.so` (`e061e0f9b58d`) on `node-0`/`node-1`/`node-2` and identical `30-v179-perf.conf` settings.**
 
 ### Commit promoted (`a74ba653`)
 
@@ -463,7 +463,7 @@ The earlier live V18 control measured 22.02 and 35.54 tok/s solo, 14.68 and 18.9
 - `control-plane/tests/live_components.rs`:
   - Added `ffi_three_concurrent_same_scope_agents_coalesce_shared_prefix` and `ffi_multichunk_cold_prefill_stays_full_chunk_without_decodes` (full `control-plane` release suite: 133+ tests PASS, `cargo fmt --check` PASS, `cargo clippy --all-targets -- -D warnings` PASS).
 
-### Live 3-node A/B qualification (`cluster-address:8080`, `n=5`, matched clean restarts & identical `30-v179-perf.conf`, `balanced` + `dpm=high`)
+### Live 3-node A/B qualification (`gateway:8080`, `n=5`, matched clean restarts & identical `30-v179-perf.conf`, `balanced` + `dpm=high`)
 
 Workload: 3 concurrent agents sharing a `19,088`-token cold prompt (`18,944` shared aligned tokens + ~144 unique task tokens each, `temperature=0`, `max_tokens=64`), followed immediately by a 3-agent warm follow-up turn (`19,074` tokens) and a solo coding check.
 
@@ -482,21 +482,21 @@ Workload: 3 concurrent agents sharing a `19,088`-token cold prompt (`18,944` sha
 - **Power & thermals:** Matched `balanced` + `dpm=high` across all 3 ranks; V18.4 ran cooler (`62-65 C edge`, `75.5-82.8 C Tctl`, `66.3-88.7 W PPT`) than V18.3 (`64-70 C edge`, `77.8-87.1 C Tctl`, `66.7-88.9 W PPT`), 0 thermal trips.
 - **Correctness & Armor:** Solo greedy parity `5/5` exact SHA-256 matches (`a6ac83ba6a56b948` x4, `c4c7093cd9aecf2f` x1). Live smoke PASS (`17*23=391` EOS in `248.1 ms`, Tool Armor `read_file` in `1,678.9 ms`). On the 3-agent 19K prompts, coherent responses matched in structure/content (warm Task 2 exact SHA-256 `2291247d9428f3dc`), with expected minor 1-ULP tie-break variance between 512-chunk non-YOCO vs 8192-chunk YOCO + concurrent batch order (same non-batch-invariant behavior noted in V18.0).
 - **Scans (`27ae45d2..a74ba653`):** `find_litter.py --base 27ae45d2` = `0` candidates. `perf_redflag_scan.py --base 27ae45d2` = `0 HIGH, 8 CHECK` (2 `JobQueue` `self.lock()` calls off the per-token hot path, 6 test-mock `Mutex` locks in `live_components.rs`; all justified/false positive).
-- **Ceiling & next lever:** Cold 19,088-token prefill now executes at `~1,515 tok/s` (`12.60 s` for 19K tokens, ~63% of the ~2,400 tok/s practical ceiling on 3x gfx1151), eliminating the 3x duplicate prefill and 512-token mixed-chunk throttling. Next levers are DFly2 drafter training on real user traces for higher decode acceptance and XRT 2.25.0 + XDNA 2 AOT `.xclbin` deployment on `compute-node-1` to enable `/v1/audio/transcriptions`.
+- **Ceiling & next lever:** Cold 19,088-token prefill now executes at `~1,515 tok/s` (`12.60 s` for 19K tokens, ~63% of the ~2,400 tok/s practical ceiling on 3x gfx1151), eliminating the 3x duplicate prefill and 512-token mixed-chunk throttling. Next levers are DFly2 drafter training on real user traces for higher decode acceptance and XRT 2.25.0 + XDNA 2 AOT `.xclbin` deployment on `node-0` to enable `/v1/audio/transcriptions`.
 
-## 2026-12-26 · V18.5 promoted to `/opt/halomesh/` on `compute-node-1`, `compute-node-2`, `compute-node-3`: non-cooperative selection deadlock fix and coordinated 3-node auto-recovery
+## 2026-12-26 · V18.5 promoted to `/opt/halomesh/` on `node-0`, `node-1`, `node-2`: non-cooperative selection deadlock fix and coordinated 3-node auto-recovery
 
-**Promoted to live production `/opt/halomesh/` across `compute-node-1`, `compute-node-2`, and `compute-node-3` (`libhalomesh_kernels.so` `75e151bca950`, `libhalomesh_runtime.so` `3c0a8112b365`, `halomesh_worker` `de77f286c78d`, `halomesh-control-plane` `c21741da5b90`) with systemd drop-in `60-auto-recovery.conf` (`TimeoutStopSec=15`, `StartLimitIntervalSec=300`, `StartLimitBurst=10`, 60 s RDMA bootstrap timeout).**
+**Promoted to live production `/opt/halomesh/` across `node-0`, `node-1`, and `node-2` (`libhalomesh_kernels.so` `75e151bca950`, `libhalomesh_runtime.so` `3c0a8112b365`, `halomesh_worker` `de77f286c78d`, `halomesh-control-plane` `c21741da5b90`) with systemd drop-in `60-auto-recovery.conf` (`TimeoutStopSec=15`, `StartLimitIntervalSec=300`, `StartLimitBurst=10`, 60 s RDMA bootstrap timeout).**
 
 ### Root cause and changes
 
 1. `kernels/hip/index.hip`: removed the deadlocking `hipLaunchCooperativeKernel` (`select_local<..., Striped=true>`) path from `select_scores`. Live KFD HQD and RAM forensics on the `step=3845` outage (`n_slots=1`, `pos=39296`, `token_count=3785`, `total=43081`) showed `select_local<256, 64, false, true, true>` (`grid=(3,26,1)=78`, 155 VGPRs) permanently frozen at `73/78` blocks on its cooperative grid barrier (`CP Pipe 0`) while `b_stream` (`CP Pipe 3`) ran a concurrent 48 KiB LDS 512-thread `wq_b` GEMM during `dual_prefill`. Replaced with non-cooperative `select_local<512, 0, false, true>` (30 VGPRs, 48 SGPRs, 16,456 B LDS, 0 spills) for `n <= 40960 || 2*m >= HM_TARGET_WGPS`, falling through to non-cooperative tiled `select_pass` for small-batch `n > 40960`.
-   - `gfx1151` silicon micro-benchmark on `compute-node-2` (10 runs median): `m=16, n=20480` `0.053 ms` (faster than old coop `0.057 ms`); `m=26, n=20480` `0.073 ms` vs `0.068 ms`; `m=26, n=65536` `0.191 ms` (faster than old coop `0.201 ms`); `m=1, n=131072` `0.118 ms` via `select_pass`.
+   - `gfx1151` silicon micro-benchmark on `node-1` (10 runs median): `m=16, n=20480` `0.053 ms` (faster than old coop `0.057 ms`); `m=26, n=20480` `0.073 ms` vs `0.068 ms`; `m=26, n=65536` `0.191 ms` (faster than old coop `0.201 ms`); `m=1, n=131072` `0.118 ms` via `select_pass`.
    - `gfx1151` standalone silicon oracle + concurrent `wq_b`-load stress (`m=1..64, n=20480..131072`, 8 shapes): deadlocked deterministically before fix (`exit=137` under 8 s timeout on `m=26, n=20480`), passed 8/8 bit-exact after fix (`exit=0`).
 2. `kernels/runtime/`: exported lock-free `hm_engine_health`, passed `&e.fabric_fatal` to `wait_ready` in `collectives.cpp` (with error-only timeout diagnostics), added `hip_last` error logging on `forward_execute` failures, added bounded 2 s stream-quiesce teardown in `workspace_free` so a wedged GPU queue cannot hang `hm_engine_destroy` forever, and added `_exit(1)` after fatal `hm_engine_destroy` in `worker_config.hpp` so ROCm/HSA static destructors cannot block systemd `Restart=on-failure`.
 3. `control-plane/src/ffi.rs`, `control-plane/src/main.rs`: treated `HM_ENGINE_E_HIP (2)` and `HM_ENGINE_E_NONFINITE (10)` as fatal in `status_is_fatal`, wired `hm_engine_health` into `is_available()` and `call_engine_step` error paths so idle peer drops flip readiness false immediately, raised default RDMA bootstrap timeout to 60 s (`HALOMESH_RDMA_TIMEOUT_MS`), and added a 500 ms fatal-backend watchdog that exits code 1 (with a 5 s `_exit(1)` failsafe) so systemd automatically restarts the gateway.
 
-### Live 3-node A/B qualification (`cluster-address:8080`, `bench_3agent_v184.py`, `n=5`, V18.4 vs V18.5, `balanced` + `dpm=high`)
+### Live 3-node A/B qualification (`gateway:8080`, `bench_3agent_v184.py`, `n=5`, V18.4 vs V18.5, `balanced` + `dpm=high`)
 
 | Workload | Metric | Live V18.4 (`a74ba653`) | Live V18.5 | Change (95% CI) | `perf_gate.py` |
 |---|---|---:|---:|---:|---|
@@ -511,6 +511,6 @@ Workload: 3 concurrent agents sharing a `19,088`-token cold prompt (`18,944` sha
 | Warm 3-agent (19,074 tok, n=5) | `decode_tok_s` (3-agent avg) | `14.26 /u` | `14.17 /u` (min 13.83, max 15.03) | `-0.62%` (`-6.44% .. +5.46%`) | **PASS** |
 
 - **Live 40K to 49K `step=3845` crash-shape stress:** 4/4 turns passed with coherent outputs and 0% idle GPU afterwards: Turn 1 cold `40,383` tok (`24.86 s`, `1,624.7 tok/s` prefill, `51.69 tok/s` decode); Turn 2 exact crash shape `44,735` tok (`40,320` cached + `4,415` fresh crossing 40,960, `5.17 s` TTFT, `26.49 tok/s`); Turn 3 `49,181` tok (`44,672` cached + `4,509` fresh, `5.33 s` TTFT, `24.32 tok/s`); Turn 4 cold `44,739` tok (`28.62 s`, `1,563.2 tok/s` prefill, `23.98 tok/s`).
-- **Live coordinated auto-recovery proof:** Sent `SIGKILL` to `halomesh-worker` on `compute-node-3` only (`PID 1443278`). With zero manual commands, `compute-node-3` restarted via systemd in 3 s, `compute-node-2` detected RDMA peer loss (`rank stopped: 4`) and exited code 1 in 1 s, `compute-node-1` detected `hb_thread` failure via `hm_engine_health` and exited code 1 at 6.2 s, and all 3 nodes re-handshook to `/ready` (`backend: true, armor: true, audio: true`) in **36.2 s** total with 3 fresh PIDs, immediately passing a `17 * 23 = 391` smoke request in `260.3 ms`.
+- **Live coordinated auto-recovery proof:** Sent `SIGKILL` to `halomesh-worker` on `node-2` only (`PID 1443278`). With zero manual commands, `node-2` restarted via systemd in 3 s, `node-1` detected RDMA peer loss (`rank stopped: 4`) and exited code 1 in 1 s, `node-0` detected `hb_thread` failure via `hm_engine_health` and exited code 1 at 6.2 s, and all 3 nodes re-handshook to `/ready` (`backend: true, armor: true, audio: true`) in **36.2 s** total with 3 fresh PIDs, immediately passing a `17 * 23 = 391` smoke request in `260.3 ms`.
 - **Correctness, tests, and scans:** Solo greedy parity `5/5` bit-identical SHA-256 matches vs V18.4 (`a6ac83ba6a56b948` x4, `c4c7093cd9aecf2f` x1). Automated suites: `14/14` kernel CTests PASS, `10/10` runtime CTests PASS (incl. `test_health_and_abort`), `138/138` `control-plane` release tests + `cargo fmt --check` + `cargo clippy --all-targets -- -D warnings` PASS, `audit_isa.py gfx1151` PASS on `libhalomesh_kernels.so` (790 kernels) and `libhalomesh_runtime.so` (989 kernels, wave32, 0 spills, 0 scratch, 0 FP64). `find_litter.py` = 0 candidates; `perf_redflag_scan.py` = 5 HIGH / 11 CHECK (all fatal-shutdown, error-only diagnostics, unit tests, or false positives; zero hot-path overhead).
-- **Ceiling & next lever:** Cold 40K-45K prefill runs at `1,563-1,625 tok/s` (~65-68% of the ~2,400 tok/s 3x gfx1151 practical ceiling) and solo coding hits `159.6 tok/s` median (`53.9` cold, `193.5` suffix-hit). Next lever remains training DFly2 on captured user traces from the 9070 XT trace bucket (`cluster-address:8787`) to raise multi-user and fresh-code decode acceptance.
+- **Ceiling & next lever:** Cold 40K-45K prefill runs at `1,563-1,625 tok/s` (~65-68% of the ~2,400 tok/s 3x gfx1151 practical ceiling) and solo coding hits `159.6 tok/s` median (`53.9` cold, `193.5` suffix-hit). Next lever remains training DFly2 on captured user traces from the local trace bucket on port 8787 to raise multi-user and fresh-code decode acceptance.

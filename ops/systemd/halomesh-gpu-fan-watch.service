@@ -1,10 +1,11 @@
 [Unit]
-Description=HaloMesh GPU workload fan and platform-profile watcher
+Description=HaloMesh thermal, acoustic fan-curve, and idle/active power watcher
 After=local-fs.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/sbin/halomesh-gpu-fan-watch --set-profile --interval 1 --thermal-cap-c 86 --hysteresis-c 8
+EnvironmentFile=-/etc/default/halomesh-latency
+ExecStart=/usr/local/sbin/halomesh-gpu-fan-watch --set-profile --active-profile balanced --idle-profile low-power --manage-idle-power --idle-fan-duty 25 --idle-delay-sec 10 --interval 1 --thermal-cap-c 86 --hysteresis-c 6
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM

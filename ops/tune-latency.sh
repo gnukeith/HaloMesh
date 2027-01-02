@@ -218,7 +218,7 @@ rollback_plan() {
       saved=$(cat "${STATE_DIR}/pm_qos_cpu${cpu}")
       run_cmd sudo sh -c "echo '${saved}' > '${pmfile}'"
     else
-      run_cmd sudo sh -c "echo 0 > '${pmfile}'"
+      run_cmd sudo sh -c "echo 'n/a' > '${pmfile}'"
     fi
     run_cmd sudo rm -f "${STATE_DIR}/pm_qos_cpu${cpu}" 2>/dev/null || true
   done

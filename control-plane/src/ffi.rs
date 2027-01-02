@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
+use crate::prefix::IMAGE_TOKEN_ID;
 use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, MAX_SUFFIX_K};
 use crate::session::{
     DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_state_hash,
@@ -42,6 +43,9 @@ pub const HM_STEP_PAGE_MAP: usize = 4;
 pub const HM_STEP_INLINE_TOKENS: usize = 256;
 pub const HM_STEP_PREFETCH_ROWS: usize = 48;
 pub const HM_STEP_PREFILL_RING_TOKENS: usize = 8192;
+/// Worst-case runtime rows expanded from one `IMAGE_TOKEN_ID` in `step_plan_build`
+/// (`kernels/runtime/src/vision.cpp`: `expanded = h * w + h + 2 <= 1024`).
+const HM_MAX_IMAGE_EXPANDED_ROWS: usize = 1024;
 pub const HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS: u32 = 1;
 pub const HM_KV_PAGE_BYTES: u32 = 113_920;
 pub const HM_KV_PAGE_SLOTS: u32 = 37_701;
@@ -115,6 +119,38 @@ fn status_is_fatal(status: c_int) -> bool {
         || status == HM_ENGINE_E_HIP
         || status == HM_ENGINE_E_RDMA
         || status == HM_ENGINE_E_NONFINITE
+}
+
+/// Clamp a candidate prefill chunk length so `step_plan_build` stays within
+/// `HM_STEP_PREFILL_RING_TOKENS` (`kMaxRows = 8192`) once image tokens expand
+/// (up to 1024 rows each) and any reserved rows (decode slots or a resumed
+/// parked-session replay token) are accounted for.
+fn fit_prefill_chunk_to_row_budget(
+    tail_slice: &[u32],
+    max_tokens: usize,
+    has_images: bool,
+    reserved_rows: usize,
+) -> usize {
+    let row_budget = HM_STEP_PREFILL_RING_TOKENS.saturating_sub(reserved_rows);
+    let limit = tail_slice.len().min(max_tokens).min(row_budget);
+    if !has_images {
+        return limit.max(1);
+    }
+    let mut rows = 0usize;
+    let mut count = 0usize;
+    for &tok in &tail_slice[..limit] {
+        let cost = if tok == IMAGE_TOKEN_ID {
+            HM_MAX_IMAGE_EXPANDED_ROWS
+        } else {
+            1
+        };
+        if rows + cost > row_budget {
+            break;
+        }
+        rows += cost;
+        count += 1;
+    }
+    count.max(1)
 }
 
 /// One slot of one lockstep step (48 bytes, pointer-free).
@@ -3083,13 +3119,26 @@ impl EngineWorker {
         let offset = active[chosen].prefill_offset;
         let request_cap = active[chosen].job.request.prefill_chunk as usize;
         let n_decode = self.decode_indices.len();
-        // Keep ring room for every decode slot token in the same staging call.
-        let ring_cap = HM_STEP_PREFILL_RING_TOKENS.saturating_sub(n_decode).max(1);
+        let reserved_rows = n_decode + usize::from(active[chosen].resumed && offset == 0);
+        // Keep ring and runtime row room for decode slots, any replay token,
+        // and image expansion.
+        let ring_cap = HM_STEP_PREFILL_RING_TOKENS
+            .saturating_sub(reserved_rows)
+            .max(1);
         let remaining = total.saturating_sub(offset);
         let chunk_cap = self
             .budget_chunk(remaining.min(ring_cap))
             .min(request_cap.max(1));
-        let chunk = remaining.min(chunk_cap).max(1);
+        let max_chunk = remaining.min(chunk_cap).max(1);
+        let chunk = {
+            let tail = &active[chosen].job.request.input_tokens[prefix_tokens..];
+            fit_prefill_chunk_to_row_budget(
+                &tail[offset..],
+                max_chunk,
+                !active[chosen].job.request.images.is_empty(),
+                reserved_rows,
+            )
+        };
         let step_id = match self.peek_step_id() {
             Ok(step_id) => step_id,
             Err(err) => {
@@ -3272,7 +3321,17 @@ impl EngineWorker {
         } else {
             HM_STEP_INLINE_TOKENS
         };
-        let chunk = remaining.min(chunk_cap).max(1);
+        let max_chunk = remaining.min(chunk_cap).max(1);
+        let reserved_rows = usize::from(active[chosen].resumed && offset == 0);
+        let chunk = {
+            let tail = &active[chosen].job.request.input_tokens[prefix_tokens..];
+            fit_prefill_chunk_to_row_budget(
+                &tail[offset..],
+                max_chunk,
+                !active[chosen].job.request.images.is_empty(),
+                reserved_rows,
+            )
+        };
         let step_id = match self.peek_step_id() {
             Ok(step_id) => step_id,
             Err(err) => {
@@ -5182,5 +5241,503 @@ mod tests {
         assert!(!status_is_fatal(0));
         assert!(!status_is_fatal(1)); // HM_ENGINE_E_INVALID
         assert!(!status_is_fatal(7)); // HM_ENGINE_E_CAPACITY
+    }
+
+    #[test]
+    fn solo_8192_prefill_with_embedded_image_stays_within_row_budget() {
+        const HM_ENGINE_E_CAPACITY: c_int = 7;
+        const IMAGE_EXPANDED_ROWS: usize = 1024;
+
+        struct RowBudgetMock {
+            staged: Vec<u32>,
+            step_token_counts: Vec<u16>,
+            max_rows_seen: usize,
+            total_images_seen: usize,
+        }
+
+        unsafe extern "C" fn mock_stage(
+            ctx: *mut c_void,
+            _ring_slot: u32,
+            tokens: *const u32,
+            count: u32,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut RowBudgetMock) };
+            let slice = unsafe { std::slice::from_raw_parts(tokens, count as usize) };
+            state.staged.clear();
+            state.staged.extend_from_slice(slice);
+            0
+        }
+
+        unsafe extern "C" fn mock_set_images(
+            _ctx: *mut c_void,
+            _seq_id: u32,
+            _scope_hash: u64,
+            _images: *const HmRuntimeImage,
+            _n_images: u32,
+        ) -> c_int {
+            0
+        }
+
+        unsafe extern "C" fn mock_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut RowBudgetMock) };
+            let batch = unsafe { &*batch };
+            let tokens: &[u32] = if batch.flags & HM_BATCH_FLAG_PREFILL_RING != 0 {
+                let start = batch.token_ring_offset as usize;
+                let end = start + batch.token_ring_count as usize;
+                &state.staged[start..end]
+            } else {
+                &batch.inline_tokens[..batch.n_inline_tokens as usize]
+            };
+
+            let mut rows = 0usize;
+            for slot in &batch.slots[..batch.n_slots as usize] {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    continue;
+                }
+                let start = slot.token_offset as usize;
+                let end = start + slot.token_count as usize;
+                for &tok in &tokens[start..end] {
+                    rows += if tok == IMAGE_TOKEN_ID {
+                        state.total_images_seen += 1;
+                        IMAGE_EXPANDED_ROWS
+                    } else {
+                        1
+                    };
+                }
+                if slot.kind == HM_STEP_KIND_PREFILL {
+                    state.step_token_counts.push(slot.token_count);
+                }
+            }
+            if rows > HM_STEP_PREFILL_RING_TOKENS {
+                return HM_ENGINE_E_CAPACITY;
+            }
+            state.max_rows_seen = state.max_rows_seen.max(rows);
+
+            for idx in 0..batch.n_slots as usize {
+                let slot = &batch.slots[idx];
+                if slot.kind == HM_STEP_KIND_CANCEL || slot.flags & HM_STEP_FLAG_EMIT == 0 {
+                    continue;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 42,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: idx as u32,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+
+        let mut state = Box::new(RowBudgetMock {
+            staged: Vec::new(),
+            step_token_counts: Vec::new(),
+            max_rows_seen: 0,
+            total_images_seen: 0,
+        });
+        let ctx_ptr = (&mut *state as *mut RowBudgetMock).cast::<c_void>();
+        let backend = unsafe { FfiBackend::new(ctx_ptr, mock_step) }
+            .with_extensions(FfiExtensions {
+                stage_prefill_tokens: Some(mock_stage),
+                ..FfiExtensions::default()
+            })
+            .with_set_seq_images_scoped(mock_set_images)
+            .with_solo_prefill_chunk(HM_STEP_PREFILL_RING_TOKENS);
+
+        let mut tokens = vec![100u32; 88_030];
+        tokens[76_951] = IMAGE_TOKEN_ID;
+        let image = ImageRecord {
+            digest: [7u8; 32],
+            media_type: "image/png".to_owned(),
+            data: vec![1, 2, 3, 4],
+            detail: None,
+        };
+        let req = BatchRequest {
+            user_id: 3,
+            scope_hash: 0x1234,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: tokens,
+            max_tokens: 16,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 512,
+            images: vec![image],
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        let ticket = DispatchTicket { _private: () };
+        let res = backend
+            .submit_batch(&ticket, &req, &NoopSink)
+            .expect("88030-token prompt with image at pos 76951 must not hit HM_ENGINE_E_CAPACITY");
+        assert_eq!(res.output_tokens, 1);
+        drop(backend);
+
+        assert_eq!(state.total_images_seen, 1);
+        assert!(state.max_rows_seen <= HM_STEP_PREFILL_RING_TOKENS);
+        // Chunks before the image must keep full 8192 throughput.
+        assert_eq!(&state.step_token_counts[..9], &[8192u16; 9]);
+        assert!(state.step_token_counts[9] <= 7169);
+    }
+
+    #[test]
+    fn solo_8192_prefill_handles_image_at_chunk_tail_and_multi_image_bursts() {
+        const HM_ENGINE_E_CAPACITY: c_int = 7;
+        const IMAGE_EXPANDED_ROWS: usize = 1024;
+
+        struct RowBudgetMock {
+            staged: Vec<u32>,
+            seen_tokens: Vec<u32>,
+        }
+
+        unsafe extern "C" fn mock_stage(
+            ctx: *mut c_void,
+            _ring_slot: u32,
+            tokens: *const u32,
+            count: u32,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut RowBudgetMock) };
+            let slice = unsafe { std::slice::from_raw_parts(tokens, count as usize) };
+            state.staged.clear();
+            state.staged.extend_from_slice(slice);
+            0
+        }
+
+        unsafe extern "C" fn mock_set_images(
+            _ctx: *mut c_void,
+            _seq_id: u32,
+            _scope_hash: u64,
+            _images: *const HmRuntimeImage,
+            _n_images: u32,
+        ) -> c_int {
+            0
+        }
+
+        unsafe extern "C" fn mock_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut RowBudgetMock) };
+            let batch = unsafe { &*batch };
+            let tokens: &[u32] = if batch.flags & HM_BATCH_FLAG_PREFILL_RING != 0 {
+                let start = batch.token_ring_offset as usize;
+                let end = start + batch.token_ring_count as usize;
+                &state.staged[start..end]
+            } else {
+                &batch.inline_tokens[..batch.n_inline_tokens as usize]
+            };
+
+            let mut rows = 0usize;
+            for slot in &batch.slots[..batch.n_slots as usize] {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    continue;
+                }
+                let start = slot.token_offset as usize;
+                let end = start + slot.token_count as usize;
+                for &tok in &tokens[start..end] {
+                    rows += if tok == IMAGE_TOKEN_ID {
+                        IMAGE_EXPANDED_ROWS
+                    } else {
+                        1
+                    };
+                }
+            }
+            if rows > HM_STEP_PREFILL_RING_TOKENS {
+                return HM_ENGINE_E_CAPACITY;
+            }
+            for idx in 0..batch.n_slots as usize {
+                let slot = &batch.slots[idx];
+                if slot.kind == HM_STEP_KIND_PREFILL {
+                    let start = slot.token_offset as usize;
+                    let end = start + slot.token_count as usize;
+                    state.seen_tokens.extend_from_slice(&tokens[start..end]);
+                }
+                if slot.kind == HM_STEP_KIND_CANCEL || slot.flags & HM_STEP_FLAG_EMIT == 0 {
+                    continue;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 99,
+                    index: 0,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: idx as u32,
+                };
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+
+        let mut state = Box::new(RowBudgetMock {
+            staged: Vec::new(),
+            seen_tokens: Vec::new(),
+        });
+        let ctx_ptr = (&mut *state as *mut RowBudgetMock).cast::<c_void>();
+        let backend = unsafe { FfiBackend::new(ctx_ptr, mock_step) }
+            .with_extensions(FfiExtensions {
+                stage_prefill_tokens: Some(mock_stage),
+                ..FfiExtensions::default()
+            })
+            .with_set_seq_images_scoped(mock_set_images)
+            .with_solo_prefill_chunk(HM_STEP_PREFILL_RING_TOKENS);
+
+        let image = ImageRecord {
+            digest: [3u8; 32],
+            media_type: "image/png".to_owned(),
+            data: vec![5, 6, 7, 8],
+            detail: None,
+        };
+        // Case A: image at offset 7500 (7500 + 1024 > 8192) inside a 10_000-token prompt.
+        let mut tail_img_tokens = vec![50u32; 10_000];
+        tail_img_tokens[7_500] = IMAGE_TOKEN_ID;
+        let req_a = BatchRequest {
+            user_id: 3,
+            scope_hash: 0x5678,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: tail_img_tokens.clone(),
+            max_tokens: 8,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 512,
+            images: vec![image.clone()],
+            session: None,
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        let ticket = DispatchTicket { _private: () };
+        backend
+            .submit_batch(&ticket, &req_a, &NoopSink)
+            .expect("image near chunk tail must split cleanly");
+
+        // Case B: 12 back-to-back images (12 * 1024 > 8192).
+        let burst_tokens = vec![IMAGE_TOKEN_ID; 12];
+        let req_b = BatchRequest {
+            input_tokens: burst_tokens.clone(),
+            images: vec![image; 12],
+            ..req_a
+        };
+        backend
+            .submit_batch(&ticket, &req_b, &NoopSink)
+            .expect("12 back-to-back images must split across steps within row budget");
+        drop(backend);
+
+        assert_eq!(
+            state.seen_tokens.len(),
+            tail_img_tokens.len() + burst_tokens.len()
+        );
+    }
+
+    #[test]
+    fn resumed_parked_session_8192_suffix_accounts_for_replay_row() {
+        const HM_ENGINE_E_CAPACITY: c_int = 7;
+
+        struct ParkedMock {
+            staged: Vec<u32>,
+            parked_seq_id: Option<u32>,
+            parked_end: u32,
+            emitted: u32,
+            resumed_first_chunk: Option<u16>,
+        }
+
+        unsafe extern "C" fn mock_stage(
+            ctx: *mut c_void,
+            _ring_slot: u32,
+            tokens: *const u32,
+            count: u32,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut ParkedMock) };
+            let slice = unsafe { std::slice::from_raw_parts(tokens, count as usize) };
+            state.staged.clear();
+            state.staged.extend_from_slice(slice);
+            0
+        }
+
+        unsafe extern "C" fn mock_step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            user_data: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &mut *(ctx as *mut ParkedMock) };
+            let batch = unsafe { &*batch };
+            let mut rows = 0usize;
+            for slot in &batch.slots[..batch.n_slots as usize] {
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    continue;
+                }
+                let replay = slot.kind == HM_STEP_KIND_PREFILL
+                    && state.parked_seq_id == Some(slot.seq_id)
+                    && slot.pos == state.parked_end;
+                if replay {
+                    rows += 1;
+                    state.resumed_first_chunk = Some(slot.token_count);
+                }
+                rows += slot.token_count as usize;
+            }
+            if rows > HM_STEP_PREFILL_RING_TOKENS {
+                return HM_ENGINE_E_CAPACITY;
+            }
+            for idx in 0..batch.n_slots as usize {
+                let slot = &batch.slots[idx];
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    continue;
+                }
+                if slot.kind == HM_STEP_KIND_PREFILL
+                    && state.parked_seq_id == Some(slot.seq_id)
+                    && slot.pos == state.parked_end
+                {
+                    state.parked_end = u32::MAX; // replay consumed
+                }
+                if slot.flags & HM_STEP_FLAG_EMIT == 0 {
+                    continue;
+                }
+                if state.parked_seq_id.is_none() {
+                    state.parked_seq_id = Some(slot.seq_id);
+                    state.parked_end = slot.pos + slot.token_count as u32 + 1;
+                }
+                let ev = HmTokenEvent {
+                    seq_id: slot.seq_id,
+                    token_id: 77,
+                    index: state.emitted,
+                    flags: HM_TOKEN_FLAG_FINAL,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: idx as u32,
+                };
+                state.emitted += 1;
+                let _ = unsafe { cb(user_data, &ev) };
+            }
+            0
+        }
+
+        struct NoopSink;
+        impl TokenSink for NoopSink {
+            fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+                true
+            }
+        }
+
+        let mut state = Box::new(ParkedMock {
+            staged: Vec::new(),
+            parked_seq_id: None,
+            parked_end: 0,
+            emitted: 0,
+            resumed_first_chunk: None,
+        });
+        let ctx_ptr = (&mut *state as *mut ParkedMock).cast::<c_void>();
+        let backend = unsafe { FfiBackend::new(ctx_ptr, mock_step) }
+            .with_extensions(FfiExtensions {
+                stage_prefill_tokens: Some(mock_stage),
+                ..FfiExtensions::default()
+            })
+            .with_solo_prefill_chunk(HM_STEP_PREFILL_RING_TOKENS);
+
+        let session_req = SessionRequest {
+            key: SessionKey::new(7, 1, [0u8; 32], [1u8; 16]),
+            park_on_finish: true,
+        };
+        let mut turn1_tokens = vec![10u32, 20, 30, 40];
+        let req1 = BatchRequest {
+            user_id: 7,
+            scope_hash: 0xBEEF,
+            model: "test".to_owned(),
+            model_id: 1,
+            tokenizer_hash: [0u8; 32],
+            input_tokens: turn1_tokens.clone(),
+            max_tokens: 4,
+            sampling: SamplingParams::default(),
+            armor_enabled: false,
+            prefix: None,
+            seed: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            prefill_chunk: 512,
+            images: Vec::new(),
+            session: Some(session_req.clone()),
+            template: None,
+            prefix_boundaries: Vec::new(),
+            system_tools_page: None,
+        };
+        let ticket = DispatchTicket { _private: () };
+        backend
+            .submit_batch(&ticket, &req1, &NoopSink)
+            .expect("turn 1 parks session");
+
+        // Turn 2 appends the emitted token (77) plus a 9000-token new suffix (> 8192).
+        turn1_tokens.push(77);
+        turn1_tokens.extend(std::iter::repeat_n(11u32, 9_000));
+        let req2 = BatchRequest {
+            input_tokens: turn1_tokens,
+            session: Some(session_req),
+            ..req1
+        };
+        backend
+            .submit_batch(&ticket, &req2, &NoopSink)
+            .expect("resumed parked session with >8192 suffix must leave room for replay row");
+        drop(backend);
+
+        assert_eq!(state.resumed_first_chunk, Some(8191));
+    }
+
+    #[test]
+    fn fit_prefill_chunk_to_row_budget_handles_mixed_decode_and_image_boundaries() {
+        // Mixed batch with 10 active decodes and 12 back-to-back images:
+        // row_budget = 8182 -> fits 7 images (7 * 1024 = 7168), not 8 (8192).
+        let burst = vec![IMAGE_TOKEN_ID; 12];
+        assert_eq!(fit_prefill_chunk_to_row_budget(&burst, 512, true, 10), 7);
+        // Solo with 1 image at index 0 and 8192 tokens: 1024 + 7168 = 8192 -> 7169 tokens.
+        let mut lead_img = vec![1u32; 8192];
+        lead_img[0] = IMAGE_TOKEN_ID;
+        assert_eq!(
+            fit_prefill_chunk_to_row_budget(&lead_img, 8192, true, 0),
+            7169
+        );
+        // Text-only keeps full 8192 when reserved_rows = 0, and 8191 when replay = 1.
+        let text = vec![1u32; 9000];
+        assert_eq!(fit_prefill_chunk_to_row_budget(&text, 8192, false, 0), 8192);
+        assert_eq!(fit_prefill_chunk_to_row_budget(&text, 8192, false, 1), 8191);
+        assert_eq!(
+            fit_prefill_chunk_to_row_budget(&text, 8192, false, 256),
+            8192 - 256
+        );
     }
 }

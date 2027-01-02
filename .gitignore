@@ -1,6 +1,7 @@
-# Personal local agent instructions (hardware, dev PC, home network)
+# Personal local agent instructions & untracked skill proposals
 AGENTS.local.md
 **/AGENTS.local.md
+.agent-drafts/
 
 # Build artifacts & Lean cache
 target/
@@ -16,7 +17,10 @@ models/
 
 # Local databases, logs, metrics & secrets
 keys.db
+keys.db-wal
+keys.db-shm
 logs/
 metrics/
 *.env
 .env.*
+!.env.example

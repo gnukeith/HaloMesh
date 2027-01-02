@@ -165,7 +165,7 @@
       </div>
       <div class="brand-copy">
         <h1>DFly2 corpus bucket</h1>
-        <p class="subtitle">DeepSeek V4.1-Flash-1214 live distillation store on 9070 XT</p>
+        <p class="subtitle">Live distillation trace store for speculative drafter training</p>
       </div>
     </div>
 
@@ -453,7 +453,7 @@
           <div class="empty-box">
             <p class="empty-title">No traces in this view yet</p>
             <p class="empty-copy">
-              Every completed chat, thinking chain, and tool-call turn on <code class="inline-code">compute-node-1</code> forwards automatically to <code class="inline-code">POST /api/ingest</code> on this trace server. Run any DSH or coding session to see tokens land live.
+              Every completed chat, thinking chain, and tool-call turn on the cluster gateway forwards automatically to <code class="inline-code">POST /api/ingest</code> on this host. Run any chat or coding session to see tokens land live.
             </p>
           </div>
         {:else}
