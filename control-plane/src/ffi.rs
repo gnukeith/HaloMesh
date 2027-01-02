@@ -617,10 +617,8 @@ pub struct TokenRing {
     head: AtomicU32,
     tail: AtomicU32,
     waiting: AtomicBool,
-    finished: AtomicBool,
     pub wake: Notify,
     pub done: AtomicBool,
-    pub failed: AtomicBool,
     pub overflow: AtomicBool,
     pub result: Mutex<Option<Result<BatchResult, BackendError>>>,
     created_at: std::time::Instant,
@@ -666,10 +664,8 @@ impl TokenRing {
             head: AtomicU32::new(0),
             tail: AtomicU32::new(0),
             waiting: AtomicBool::new(false),
-            finished: AtomicBool::new(false),
             wake: Notify::new(),
             done: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
             overflow: AtomicBool::new(false),
             result: Mutex::new(None),
             created_at: std::time::Instant::now(),
@@ -693,14 +689,10 @@ impl TokenRing {
     }
 
     fn push_raw(&self, slot: TokenSlot, text: Option<&str>) -> bool {
-        if self.done.load(Ordering::Acquire)
-            || self.failed.load(Ordering::Acquire)
-            || self.overflow.load(Ordering::Acquire)
-        {
-            return false;
-        }
         let text_bytes = text.unwrap_or("").as_bytes();
-        if text_bytes.len() > TOKEN_TEXT_CAP {
+        if text_bytes.len() > TOKEN_TEXT_CAP
+            || (self.texts.is_some() && text_bytes.len() > TOKEN_TEXT_CAP)
+        {
             self.overflow.store(true, Ordering::Release);
             return false;
         }
@@ -734,56 +726,34 @@ impl TokenRing {
     }
 
     /// Coalesce producer wakes: only notify when the consumer is parked, and at
-    /// most once until it parks again. The SeqCst fence pairs with `begin_wait`
-    /// so a concurrent push/overflow/finish and consumer park cannot miss a wake.
+    /// most once until it parks again.
     pub fn wake_step(&self) {
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if self.waiting.load(Ordering::Acquire) && self.waiting.swap(false, Ordering::AcqRel) {
+        if self.waiting.swap(false, Ordering::AcqRel) {
             self.wake.notify_one();
         }
     }
 
     pub fn begin_wait(&self) {
         self.waiting.store(true, Ordering::Release);
-        std::sync::atomic::fence(Ordering::SeqCst);
     }
 
     pub fn end_wait(&self) {
         self.waiting.store(false, Ordering::Release);
     }
 
-    pub fn has_pending(&self) -> bool {
-        self.head.load(Ordering::Acquire) != self.tail.load(Ordering::Relaxed)
-    }
-
-    pub fn has_error(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
-    }
-
-    pub fn is_aborted(&self) -> bool {
-        self.overflow.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire)
-    }
-
-    /// Discard all currently buffered unread slots in O(1) without locks.
-    pub fn discard(&self) -> usize {
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Relaxed);
-        let dropped = head.wrapping_sub(tail) as usize;
-        if dropped > 0 {
-            self.tail.store(head, Ordering::Release);
-        }
-        dropped
-    }
-
     pub fn push_slot(&self, slot: TokenSlot) -> bool {
         let ok = self.push_raw(slot, None);
-        self.wake_step();
+        if ok {
+            self.wake_step();
+        }
         ok
     }
 
     pub fn push_slot_with_text(&self, slot: TokenSlot, text: &str) -> bool {
         let ok = self.push_raw(slot, Some(text));
-        self.wake_step();
+        if ok {
+            self.wake_step();
+        }
         ok
     }
 
@@ -851,24 +821,8 @@ impl TokenRing {
     }
 
     pub fn finish(&self, result: Result<BatchResult, BackendError>) {
-        // First terminal completion wins; ignore duplicate/stale completions.
-        if self.finished.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let is_err = result.is_err();
-        match self.result.lock() {
-            Ok(mut guard) => {
-                *guard = Some(result);
-            }
-            Err(_) => {
-                self.failed.store(true, Ordering::Release);
-                self.done.store(true, Ordering::Release);
-                self.wake_step();
-                return;
-            }
-        }
-        if is_err {
-            self.failed.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.result.lock() {
+            *guard = Some(result);
         }
         self.done.store(true, Ordering::Release);
         self.wake_step();

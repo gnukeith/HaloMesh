@@ -1362,11 +1362,8 @@ impl PrefixCache {
         // neither double-releases nor strands overlapping holds.
         self.reclaim_purged_owner(owner)?;
         self.release_purge_token(owner, token);
+        self.finished_purge.insert(owner, token);
         let ok = self.ok_gen.entry(owner).or_insert(0);
-        // A stale older finish must not clobber a newer open rollback marker.
-        if token >= *ok || !self.finished_purge.contains_key(&owner) {
-            self.finished_purge.insert(owner, token);
-        }
         *ok = (*ok).max(token);
         if self
             .failed_gen

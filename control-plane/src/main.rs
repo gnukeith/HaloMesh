@@ -506,11 +506,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
         })
         .await?;
-    let exit_code = i32::from(fatal_exit.load(Ordering::Acquire));
-    let _ = std::io::Write::flush(&mut std::io::stdout());
-    let _ = std::io::Write::flush(&mut std::io::stderr());
-    // SAFETY: axum::serve has returned and dropped AppState/Backend (running
-    // hm_engine_destroy); bypass libc atexit so detached background threads
-    // cannot race OpenSSL/ROCr finalizers on process shutdown.
-    unsafe { _exit(exit_code) };
+    if fatal_exit.load(Ordering::Acquire) {
+        std::process::exit(1);
+    }
+    Ok(())
 }

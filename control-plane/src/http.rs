@@ -1682,52 +1682,9 @@ impl SseState {
 
     fn fail(&mut self, message: &str, kind: &str, code: u16) {
         self.cancel.store(true, Ordering::Release);
-        self.ring.discard();
-        self.queue.clear();
-        self.pending_tool_events.clear();
         self.queue
             .push_back(Bytes::from(sse_error_frame(message, kind, code)));
         self.finalized = true;
-    }
-
-    fn fail_backend_error(&mut self, err: BackendError) {
-        if let BackendError::Rejected(message) = &err {
-            eprintln!("halomesh-control-plane: backend rejected request: {message}");
-        }
-        let (kind, code, message) = match err {
-            BackendError::Unavailable => {
-                ("service_unavailable", 503, "model backend is not available")
-            }
-            BackendError::KeyRevoked => ("authentication_error", 401, "invalid or revoked API key"),
-            BackendError::TimedOut => ("timeout", 504, "model backend timed out"),
-            BackendError::Cancelled => ("server_error", 500, "model request cancelled"),
-            BackendError::Rejected(_) => ("server_error", 500, "model backend rejected request"),
-        };
-        self.fail(message, kind, code);
-    }
-
-    /// Fail closed without taking locks on the healthy hot path whenever the
-    /// ring overflowed, terminated with an error, or the stream was cancelled.
-    fn abort_if_failed(&mut self) -> bool {
-        if self.finalized {
-            return false;
-        }
-        if self.ring.overflow.load(Ordering::Acquire) {
-            self.fail("token stream backpressure overflow", "server_error", 500);
-            return true;
-        }
-        if self.ring.has_error() {
-            match self.ring.take_result() {
-                Some(Err(err)) => self.fail_backend_error(err),
-                _ => self.fail("model backend produced no result", "server_error", 500),
-            }
-            return true;
-        }
-        if self.cancel.load(Ordering::Acquire) {
-            self.fail("model request cancelled", "server_error", 500);
-            return true;
-        }
-        false
     }
 
     fn consume_slot(&mut self, slot: TokenSlot, text: &str) {
@@ -1756,17 +1713,13 @@ impl SseState {
     }
 
     fn drain_ready(&mut self) {
-        if self.finalized || self.abort_if_failed() {
+        if self.finalized {
             return;
         }
         if self.use_engine_text {
             let mut entries = std::mem::take(&mut self.entries);
             entries.clear();
             self.ring.drain_entries(&mut entries);
-            if self.abort_if_failed() {
-                self.entries = entries;
-                return;
-            }
             for entry in &entries {
                 self.consume_slot(entry.slot, &entry.text);
                 if self.finalized {
@@ -1778,10 +1731,6 @@ impl SseState {
             let mut slots = std::mem::take(&mut self.slots);
             slots.clear();
             self.ring.drain(&mut slots);
-            if self.abort_if_failed() {
-                self.slots = slots;
-                return;
-            }
             for slot in &slots {
                 self.consume_slot(*slot, "");
                 if self.finalized {
@@ -1793,17 +1742,34 @@ impl SseState {
     }
 
     async fn finalize(&mut self) {
-        if self.finalized || self.abort_if_failed() {
+        if self.finalized {
+            return;
+        }
+        if self.ring.overflow.load(Ordering::Acquire) {
+            self.fail("token stream backpressure overflow", "server_error", 500);
             return;
         }
         self.drain_ready();
-        if self.finalized || self.abort_if_failed() {
-            return;
-        }
         let result = match self.ring.take_result() {
             Some(Ok(result)) => result,
             Some(Err(err)) => {
-                self.fail_backend_error(err);
+                if let BackendError::Rejected(message) = &err {
+                    eprintln!("halomesh-control-plane: backend rejected request: {message}");
+                }
+                let (kind, code, message) = match err {
+                    BackendError::Unavailable => {
+                        ("service_unavailable", 503, "model backend is not available")
+                    }
+                    BackendError::KeyRevoked => {
+                        ("authentication_error", 401, "invalid or revoked API key")
+                    }
+                    BackendError::TimedOut => ("timeout", 504, "model backend timed out"),
+                    BackendError::Cancelled => ("server_error", 500, "model request cancelled"),
+                    BackendError::Rejected(_) => {
+                        ("server_error", 500, "model backend rejected request")
+                    }
+                };
+                self.fail(message, kind, code);
                 return;
             }
             None => {
@@ -1849,9 +1815,6 @@ impl SseState {
             );
             return;
         }
-        if self.abort_if_failed() {
-            return;
-        }
         let armor_authority = self.armor_authority.clone();
         let tool_calls = parsed.tool_calls.clone();
         if let Err(failure) = armor_gate(
@@ -1867,9 +1830,6 @@ impl SseState {
         {
             let message = failure.message();
             self.fail(&message, failure.kind(), failure.status().as_u16());
-            return;
-        }
-        if self.abort_if_failed() {
             return;
         }
         let pending = std::mem::take(&mut self.pending_tool_events);
@@ -1956,9 +1916,6 @@ impl SseState {
 
     async fn next_bytes(&mut self) -> Option<Result<Bytes, Infallible>> {
         loop {
-            if self.abort_if_failed() {
-                return Some(Ok(self.flush_queue()));
-            }
             if !self.queue.is_empty() {
                 return Some(Ok(self.flush_queue()));
             }
@@ -1966,9 +1923,6 @@ impl SseState {
                 return None;
             }
             self.drain_ready();
-            if self.abort_if_failed() {
-                return Some(Ok(self.flush_queue()));
-            }
             if !self.queue.is_empty() {
                 return Some(Ok(self.flush_queue()));
             }
@@ -1976,12 +1930,9 @@ impl SseState {
                 continue;
             }
             if self.ring.done.load(Ordering::Acquire) {
-                // Producer finished: re-check abort state before draining any
-                // final slots pushed prior to the done store, then finalize.
+                // Producer finished: drain slots pushed before the done store
+                // was observed, then finalize exactly once.
                 self.drain_ready();
-                if self.abort_if_failed() {
-                    return Some(Ok(self.flush_queue()));
-                }
                 if !self.queue.is_empty() {
                     return Some(Ok(self.flush_queue()));
                 }
@@ -1996,11 +1947,8 @@ impl SseState {
             tokio::pin!(notified);
             notified.as_mut().enable();
             ring.begin_wait();
-            if self.ring.has_pending()
-                || self.ring.done.load(Ordering::Acquire)
-                || self.ring.is_aborted()
-                || self.cancel.load(Ordering::Acquire)
-            {
+            self.drain_ready();
+            if self.ring.done.load(Ordering::Acquire) || !self.queue.is_empty() || self.finalized {
                 ring.end_wait();
                 continue;
             }
@@ -2008,20 +1956,16 @@ impl SseState {
                 self.idle_timeout
                     .saturating_sub(self.last_activity.elapsed()),
             );
-            let woke = tokio::time::timeout(wait, notified).await.is_ok();
-            ring.end_wait();
-            if woke
-                || self.ring.is_aborted()
-                || self.cancel.load(Ordering::Acquire)
-                || self.ring.done.load(Ordering::Acquire)
-                || self.ring.has_pending()
-            {
-                continue;
-            }
-            if self.last_activity.elapsed() >= self.idle_timeout {
-                self.fail("stream idle timeout", "timeout", 504);
-            } else {
-                self.queue.push_back(Bytes::from_static(b": keepalive\n\n"));
+            match tokio::time::timeout(wait, notified).await {
+                Ok(()) => continue,
+                Err(_) => {
+                    ring.end_wait();
+                    if self.last_activity.elapsed() >= self.idle_timeout {
+                        self.fail("stream idle timeout", "timeout", 504);
+                    } else {
+                        self.queue.push_back(Bytes::from_static(b": keepalive\n\n"));
+                    }
+                }
             }
         }
     }
@@ -3729,561 +3673,5 @@ mod tests {
         assert!(!local_purge_failed(&state.cache, user));
         drop(next_guard);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    struct StubArmor {
-        outcome: Mutex<Option<Result<ArmorVerdict, ArmorError>>>,
-        cancel_on_inspect: Option<Arc<AtomicBool>>,
-    }
-
-    impl ArmorGuard for StubArmor {
-        fn preflight_tool_calls(
-            &self,
-            _job: &ArmorJob,
-            _cancel: &ArmorCancel,
-        ) -> Result<(), ArmorError> {
-            Ok(())
-        }
-
-        fn inspect_tool_calls(&self, _job: &ArmorJob) -> Result<ArmorVerdict, ArmorError> {
-            if let Some(cancel) = &self.cancel_on_inspect {
-                cancel.store(true, Ordering::Release);
-            }
-            self.outcome
-                .lock()
-                .expect("armor outcome")
-                .clone()
-                .unwrap_or(Ok(ArmorVerdict::Allow))
-        }
-
-        fn inspect_tool_calls_cancellable(
-            &self,
-            job: &ArmorJob,
-            _deadline: Instant,
-            _cancel: &ArmorCancel,
-        ) -> Result<ArmorVerdict, ArmorError> {
-            self.inspect_tool_calls(job)
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn make_sse_fixture(
-        label: &str,
-        ring: Arc<TokenRing>,
-        cancel: Arc<AtomicBool>,
-        armor: Arc<dyn ArmorGuard>,
-        armor_decision: u32,
-        idle_timeout: Duration,
-        keepalive: Duration,
-        use_engine_text: bool,
-    ) -> (std::path::PathBuf, SseState) {
-        let dir = std::env::temp_dir().join(format!(
-            "hm-sse-a4-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let tok_path = dir.join("tok.json");
-        std::fs::write(
-            &tok_path,
-            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"<unk>":0,"hello":1,"world":2,"user":3,"assistant":4},"unk_token":"<unk>"}}"#,
-        )
-        .expect("tok");
-        let tokenizer = Arc::new(HfTokenizer::from_file(&tok_path).expect("parse tok"));
-        let keys = Arc::new(
-            KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"),
-        );
-        let budget = Arc::new(Mutex::new(
-            crate::prefix::MemoryBudget::new(64 * 1024 * 1024, 2_000_000, 1_000_000)
-                .expect("budget"),
-        ));
-        let scheduler = Arc::new(Scheduler::new(
-            keys,
-            budget,
-            Arc::new(crate::ffi::UnavailableBackend),
-            crate::scheduler::SchedulerConfig {
-                tokenizer_fingerprint: tokenizer.hash(),
-                ..crate::scheduler::SchedulerConfig::default()
-            },
-        ));
-        let request: ChatRequest = serde_json::from_str(
-            r#"{"model":"deepseek-v4.1","stream":true,"messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]}"#,
-        )
-        .expect("chat request");
-        let plan = build_prompt(&tokenizer, &request, false).expect("prompt plan");
-        let meta = ChunkMeta {
-            id: "chatcmpl-test".to_owned(),
-            created: 1,
-            model: request.model.clone(),
-            include_usage: false,
-        };
-        let sse = SseState::new(
-            ring,
-            meta,
-            Instant::now(),
-            false,
-            false,
-            armor_decision,
-            armor,
-            scheduler,
-            Duration::from_secs(2),
-            7,
-            plan.armor_authority,
-            4,
-            0,
-            false,
-            tokenizer,
-            Arc::new(Metrics::new()),
-            7,
-            request.model.clone(),
-            false,
-            cancel,
-            request,
-            idle_timeout,
-            keepalive,
-            use_engine_text,
-            None,
-        );
-        (dir, sse)
-    }
-
-    async fn collect_sse_frames(sse: &mut SseState) -> Vec<String> {
-        let mut frames = Vec::new();
-        while let Some(Ok(bytes)) = sse.next_bytes().await {
-            let text = String::from_utf8_lossy(&bytes);
-            for part in text.split("\n\n") {
-                if !part.is_empty() {
-                    frames.push(part.to_owned());
-                }
-            }
-        }
-        frames
-    }
-
-    fn sse_slot(token_id: u32, index: u32) -> TokenSlot {
-        TokenSlot {
-            seq_id: 1,
-            token_id,
-            index,
-            flags: 0,
-        }
-    }
-
-    fn ok_batch_result(tokens: u64) -> crate::ffi::BatchResult {
-        crate::ffi::BatchResult {
-            output_text: String::new(),
-            input_tokens: 4,
-            output_tokens: tokens,
-            cache_hit_tokens: 0,
-            finish_reason: FinishReason::Stop,
-        }
-    }
-
-    #[tokio::test]
-    async fn sse_error_suppresses_role_queue_and_buffered_ring_tokens() {
-        let cases = [
-            (BackendError::KeyRevoked, 401u16, "authentication_error"),
-            (BackendError::Unavailable, 503, "service_unavailable"),
-            (BackendError::TimedOut, 504, "timeout"),
-            (BackendError::Cancelled, 500, "server_error"),
-            (
-                BackendError::Rejected("secret-detail".to_owned()),
-                500,
-                "server_error",
-            ),
-        ];
-        for (err, code, kind) in cases {
-            let ring = TokenRing::with_text(true);
-            let cancel = Arc::new(AtomicBool::new(false));
-            assert!(ring.push_slot_with_text(sse_slot(1, 0), "SECRET_A"));
-            assert!(ring.push_slot_with_text(sse_slot(2, 1), "SECRET_B"));
-            ring.finish(Err(err));
-            let (dir, mut sse) = make_sse_fixture(
-                "err-suppress",
-                ring.clone(),
-                cancel,
-                Arc::new(crate::ffi::UnavailableArmor),
-                0,
-                Duration::from_secs(5),
-                Duration::from_secs(2),
-                true,
-            );
-            let frames = collect_sse_frames(&mut sse).await;
-            let _ = std::fs::remove_dir_all(&dir);
-            assert_eq!(
-                frames.len(),
-                1,
-                "code {code}: expected only error frame, got {frames:?}"
-            );
-            assert!(
-                !frames[0].contains("SECRET_"),
-                "leaked buffered token: {}",
-                frames[0]
-            );
-            assert!(
-                !frames[0].contains("secret-detail"),
-                "leaked internal detail: {}",
-                frames[0]
-            );
-            assert!(
-                !frames[0].contains(r#""role":"assistant""#),
-                "leaked role_chunk: {}",
-                frames[0]
-            );
-            assert!(frames[0].contains(&format!(r#""code":{code}"#)));
-            assert!(frames[0].contains(kind));
-            assert!(!ring.has_pending());
-        }
-    }
-
-    #[tokio::test]
-    async fn sse_partially_flushed_prefix_preserved_while_unsent_ring_discarded() {
-        let ring = TokenRing::with_text(true);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (dir, mut sse) = make_sse_fixture(
-            "partial-flush",
-            ring.clone(),
-            cancel,
-            Arc::new(crate::ffi::UnavailableArmor),
-            0,
-            Duration::from_secs(5),
-            Duration::from_secs(2),
-            true,
-        );
-        let p1 = sse.next_bytes().await.expect("role").expect("ok");
-        assert!(String::from_utf8_lossy(&p1).contains(r#""role":"assistant""#));
-        assert!(ring.push_slot_with_text(sse_slot(1, 0), "VISIBLE_PREFIX "));
-        let p2 = sse.next_bytes().await.expect("prefix").expect("ok");
-        assert!(String::from_utf8_lossy(&p2).contains("VISIBLE_PREFIX "));
-
-        assert!(ring.push_slot_with_text(sse_slot(2, 1), "UNSENT_SECRET_1"));
-        assert!(ring.push_slot_with_text(sse_slot(3, 2), "UNSENT_SECRET_2"));
-        ring.finish(Err(BackendError::KeyRevoked));
-
-        let rest = collect_sse_frames(&mut sse).await;
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            rest.len(),
-            1,
-            "expected only 401 after partial flush: {rest:?}"
-        );
-        assert!(rest[0].contains(r#""code":401"#));
-        assert!(!rest[0].contains("UNSENT_SECRET_"));
-        assert!(!ring.has_pending());
-    }
-
-    #[tokio::test]
-    async fn sse_mid_batch_parser_error_clears_earlier_unsent_queue() {
-        let ring = TokenRing::with_text(true);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (dir, mut sse) = make_sse_fixture(
-            "mid-batch-parse",
-            ring.clone(),
-            cancel,
-            Arc::new(crate::ffi::UnavailableArmor),
-            0,
-            Duration::from_secs(5),
-            Duration::from_secs(2),
-            true,
-        );
-        let _role = sse.next_bytes().await.expect("role").expect("ok");
-        let dsml = crate::wire::DSML;
-        assert!(ring.push_slot_with_text(sse_slot(1, 0), "UNSENT_GOOD_1 "));
-        assert!(ring.push_slot_with_text(sse_slot(2, 1), "UNSENT_GOOD_2 "));
-        assert!(ring.push_slot_with_text(
-            sse_slot(3, 2),
-            &format!("<{dsml} calls><{dsml} invoke name=\"\">")
-        ));
-        let rest = collect_sse_frames(&mut sse).await;
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            rest.len(),
-            1,
-            "unsent good tokens must not flush on parser error: {rest:?}"
-        );
-        assert!(rest[0].contains("malformed model output"));
-        assert!(!rest[0].contains("UNSENT_GOOD_"));
-    }
-
-    #[tokio::test]
-    async fn sse_backpressure_overflow_aborts_before_done_and_wakes_parked_consumer() {
-        // Subcase A: 1024+1 full-ring overflow while done == false
-        let ring = TokenRing::with_text(true);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let sink = RingSink {
-            ring: ring.clone(),
-            seq_id: 1,
-        };
-        for i in 0..crate::ffi::TOKEN_RING_CAP as u32 {
-            assert!(crate::ffi::TokenSink::emit(&sink, i, "T", i, 0));
-        }
-        assert!(!crate::ffi::TokenSink::emit(&sink, 1024, "T", 1024, 0));
-        let (dir, mut sse) = make_sse_fixture(
-            "ovf-before-done",
-            ring.clone(),
-            cancel.clone(),
-            Arc::new(crate::ffi::UnavailableArmor),
-            0,
-            Duration::from_millis(100),
-            Duration::from_millis(100),
-            true,
-        );
-        let frames = collect_sse_frames(&mut sse).await;
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            frames.len(),
-            1,
-            "overflow must discard all 1024 slots + role: {frames:?}"
-        );
-        assert!(frames[0].contains("token stream backpressure overflow"));
-        assert!(cancel.load(Ordering::Acquire));
-        assert!(!ring.has_pending());
-
-        // Subcase B: parked consumer wakes promptly on oversized-text push_slot_with_text overflow
-        let ring2 = TokenRing::with_text(true);
-        let cancel2 = Arc::new(AtomicBool::new(false));
-        let (dir2, mut sse2) = make_sse_fixture(
-            "ovf-wake",
-            ring2.clone(),
-            cancel2,
-            Arc::new(crate::ffi::UnavailableArmor),
-            0,
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-            true,
-        );
-        let _role = sse2.next_bytes().await.expect("role").expect("ok");
-        let prod_ring = ring2.clone();
-        let producer = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let oversized = "X".repeat(crate::ffi::TOKEN_TEXT_CAP + 1);
-            assert!(!prod_ring.push_slot_with_text(sse_slot(1, 0), &oversized));
-        });
-        let started = Instant::now();
-        let rest = collect_sse_frames(&mut sse2).await;
-        producer.await.expect("producer");
-        let _ = std::fs::remove_dir_all(&dir2);
-        assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "parked consumer must wake promptly on overflow instead of waiting for idle timeout"
-        );
-        assert_eq!(
-            rest.len(),
-            1,
-            "expected single 500 overflow frame: {rest:?}"
-        );
-        assert!(rest[0].contains("token stream backpressure overflow"));
-
-        // Subcase C: direct drain preserves 1024 slots while post-overflow push stays rejected
-        let direct = TokenRing::new();
-        for i in 0..=crate::ffi::TOKEN_RING_CAP as u32 {
-            let _ = direct.push_slot(sse_slot(i, i));
-        }
-        let mut drained = Vec::new();
-        assert_eq!(direct.drain(&mut drained), crate::ffi::TOKEN_RING_CAP);
-        assert!(!direct.push_slot(sse_slot(9999, 9999)));
-    }
-
-    #[tokio::test]
-    async fn sse_stale_completions_and_post_finish_emits_ignored() {
-        let ring = TokenRing::with_text(true);
-        assert!(ring.push_slot_with_text(sse_slot(1, 0), "REVOKED_SECRET"));
-        ring.finish(Err(BackendError::KeyRevoked));
-        // Stale Ok and stale Err(Unavailable) must both be ignored.
-        ring.finish(Ok(ok_batch_result(1)));
-        ring.finish(Err(BackendError::Unavailable));
-        assert!(
-            !ring.push_slot_with_text(sse_slot(2, 1), "STALE_POST_DONE"),
-            "post-finish emits must be rejected"
-        );
-        let (dir, mut sse) = make_sse_fixture(
-            "stale-finish",
-            ring.clone(),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(crate::ffi::UnavailableArmor),
-            0,
-            Duration::from_secs(5),
-            Duration::from_secs(2),
-            true,
-        );
-        let frames = collect_sse_frames(&mut sse).await;
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            frames.len(),
-            1,
-            "first error must survive stale Ok: {frames:?}"
-        );
-        assert!(frames[0].contains(r#""code":401"#));
-
-        // Stale finish after take_result() must not repopulate result.
-        let ring2 = TokenRing::with_text(true);
-        ring2.finish(Ok(ok_batch_result(1)));
-        assert!(matches!(ring2.take_result(), Some(Ok(_))));
-        ring2.finish(Err(BackendError::Unavailable));
-        assert!(ring2.take_result().is_none());
-        assert!(!ring2.has_error());
-    }
-
-    #[tokio::test]
-    async fn sse_parked_wake_and_idle_timeout_ignore_stale_completion() {
-        // Subcase A: parked consumer wakes on buffered token + KeyRevoked with 0 leaked data
-        let ring = TokenRing::with_text(true);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (dir, mut sse) = make_sse_fixture(
-            "parked-err",
-            ring.clone(),
-            cancel,
-            Arc::new(crate::ffi::UnavailableArmor),
-            0,
-            Duration::from_secs(2),
-            Duration::from_secs(2),
-            true,
-        );
-        let _role = sse.next_bytes().await.expect("role").expect("ok");
-        let prod_ring = ring.clone();
-        let prod = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            assert!(prod_ring.push_slot_with_text(sse_slot(1, 0), "PARKED_SECRET"));
-            prod_ring.finish(Err(BackendError::KeyRevoked));
-        });
-        let started = Instant::now();
-        let rest = collect_sse_frames(&mut sse).await;
-        prod.await.expect("prod");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(started.elapsed() < Duration::from_millis(500));
-        assert_eq!(rest.len(), 1, "parked wake must emit only 401: {rest:?}");
-        assert!(rest[0].contains(r#""code":401"#));
-        assert!(!rest[0].contains("PARKED_SECRET"));
-
-        // Subcase B: idle timeout finalizes stream and ignores delayed stale Ok completion
-        let ring2 = TokenRing::with_text(true);
-        let cancel2 = Arc::new(AtomicBool::new(false));
-        let (dir2, mut sse2) = make_sse_fixture(
-            "idle-stale-ok",
-            ring2.clone(),
-            cancel2.clone(),
-            Arc::new(crate::ffi::UnavailableArmor),
-            0,
-            Duration::from_millis(15),
-            Duration::from_millis(15),
-            true,
-        );
-        let _role = sse2.next_bytes().await.expect("role").expect("ok");
-        let timeout_chunk = sse2.next_bytes().await.expect("timeout frame").expect("ok");
-        let timeout_text = String::from_utf8_lossy(&timeout_chunk);
-        assert!(timeout_text.contains(r#""code":504"#));
-        assert!(cancel2.load(Ordering::Acquire));
-        let _ = ring2.push_slot_with_text(sse_slot(1, 0), "LATE_STALE");
-        ring2.finish(Ok(ok_batch_result(1)));
-        assert!(sse2.next_bytes().await.is_none());
-        let _ = std::fs::remove_dir_all(&dir2);
-    }
-
-    #[tokio::test]
-    async fn sse_armor_error_and_cancel_during_armor_clear_unsent_tail_and_tool_calls() {
-        let dsml = crate::wire::DSML;
-        let tool_block = format!(
-            "<{dsml} calls><{dsml} invoke name=\"read\"><{dsml} parameter name=\"path\" string=\"true\">a.rs</{dsml} parameter></{dsml} invoke></{dsml} calls>\n\n"
-        );
-
-        // Subcase A: Armor SoftDeny (403) after prefix already flushed + held-back "\n\n" in OutputParser
-        let ring = TokenRing::with_text(true);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let armor = Arc::new(StubArmor {
-            outcome: Mutex::new(Some(Ok(ArmorVerdict::SoftDeny("blocked".to_owned())))),
-            cancel_on_inspect: None,
-        });
-        let (dir, mut sse) = make_sse_fixture(
-            "armor-deny",
-            ring.clone(),
-            cancel,
-            armor,
-            2,
-            Duration::from_secs(5),
-            Duration::from_secs(2),
-            true,
-        );
-        let _role = sse.next_bytes().await.expect("role").expect("ok");
-        assert!(ring.push_slot_with_text(sse_slot(1, 0), "FLUSHED_PREFIX "));
-        let p2 = sse.next_bytes().await.expect("prefix").expect("ok");
-        assert!(String::from_utf8_lossy(&p2).contains("FLUSHED_PREFIX "));
-        assert!(ring.push_slot_with_text(sse_slot(2, 1), &tool_block));
-        ring.finish(Ok(ok_batch_result(2)));
-        let rest = collect_sse_frames(&mut sse).await;
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            rest.len(),
-            1,
-            "unsent trailing newlines + tool calls must be cleared: {rest:?}"
-        );
-        assert!(rest[0].contains(r#""code":403"#));
-        assert!(rest[0].contains("armor_denied"));
-        assert!(!rest[0].contains("tool_calls"));
-
-        // Subcase B: cancel fires during Armor while Armor itself returns Allow
-        let ring2 = TokenRing::with_text(true);
-        let cancel2 = Arc::new(AtomicBool::new(false));
-        let armor2 = Arc::new(StubArmor {
-            outcome: Mutex::new(Some(Ok(ArmorVerdict::Allow))),
-            cancel_on_inspect: Some(cancel2.clone()),
-        });
-        let (dir2, mut sse2) = make_sse_fixture(
-            "armor-cancel",
-            ring2.clone(),
-            cancel2,
-            armor2,
-            2,
-            Duration::from_secs(5),
-            Duration::from_secs(2),
-            true,
-        );
-        let _role = sse2.next_bytes().await.expect("role").expect("ok");
-        assert!(ring2.push_slot_with_text(sse_slot(1, 0), &tool_block));
-        ring2.finish(Ok(ok_batch_result(1)));
-        let rest2 = collect_sse_frames(&mut sse2).await;
-        let _ = std::fs::remove_dir_all(&dir2);
-        assert_eq!(
-            rest2.len(),
-            1,
-            "cancel during Armor must suppress tool calls and [DONE]: {rest2:?}"
-        );
-        assert!(rest2[0].contains("model request cancelled"));
-        assert!(!rest2[0].contains("tool_calls"));
-    }
-
-    #[tokio::test]
-    async fn sse_poisoned_result_mutex_fails_closed_without_leaking_tokens() {
-        let ring = TokenRing::with_text(true);
-        let target = ring.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = target.result.lock().expect("lock");
-            panic!("poison ring result");
-        })
-        .join();
-        assert!(ring.result.is_poisoned());
-        assert!(ring.push_slot_with_text(sse_slot(1, 0), "POISON_SECRET"));
-        ring.finish(Ok(ok_batch_result(1)));
-        let (dir, mut sse) = make_sse_fixture(
-            "poison-ring",
-            ring,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(crate::ffi::UnavailableArmor),
-            0,
-            Duration::from_secs(5),
-            Duration::from_secs(2),
-            true,
-        );
-        let frames = collect_sse_frames(&mut sse).await;
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(
-            frames.len(),
-            1,
-            "poisoned result must not leak tokens: {frames:?}"
-        );
-        assert!(frames[0].contains("model backend produced no result"));
-        assert!(!frames[0].contains("POISON_SECRET"));
     }
 }

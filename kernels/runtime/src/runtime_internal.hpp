@@ -12,9 +12,6 @@
 #include <array>
 #include <bitset>
 #include <atomic>
-#include <chrono>
-#include <climits>
-#include <condition_variable>
 #include <cstdint>
 #include <cmath>
 #include <cstring>
@@ -1035,55 +1032,6 @@ struct EngramPrefetch {
                              std::span<uint8_t> test_landing = {});
     Job &next();
     void post(uint32_t rows);
-    void request_cancel() {
-        __atomic_store_n(&cancel, 1u, __ATOMIC_RELEASE);
-        for (auto &job : jobs) {
-            for (auto &r : job.ready) {
-                r.fetch_or(INT_MIN, std::memory_order_acq_rel);
-                r.notify_all();
-            }
-        }
-    }
-    bool stop_bounded(std::chrono::steady_clock::time_point deadline, bool dma_safe = true) {
-        request_cancel();
-        if (!worker.joinable()) {
-            scrub_job_ids(0, false);
-            scrub_job_ids(1, false);
-            if (dma_safe) stop();
-            return true;
-        }
-        stop_requested.store(true, std::memory_order_seq_cst);
-        uint32_t idle = 0;
-        if (request.compare_exchange_strong(idle, UINT32_MAX, std::memory_order_seq_cst))
-            request.notify_all();
-        bool done = false;
-        {
-            std::unique_lock<std::mutex> lk(exit_mu);
-            done = exit_cv.wait_until(lk, deadline, [&] {
-                return exited.load(std::memory_order_acquire);
-            });
-        }
-        if (!done) {
-            const uint32_t cur = current.load(std::memory_order_acquire);
-            scrub_job_ids(cur ^ 1u, false);
-            if (dma_safe) scrub_landing_on_exit.store(true, std::memory_order_release);
-            const uint8_t prev = cleanup_state.exchange(kWorkerScrubs, std::memory_order_acq_rel);
-            if (prev == kWorkerExited) {
-                worker.join();
-                request.store(0, std::memory_order_release);
-                scrub_job_ids(current.load(std::memory_order_acquire), false);
-                if (dma_safe) stop();
-                return true;
-            }
-            return false;
-        }
-        worker.join();
-        request.store(0, std::memory_order_release);
-        scrub_job_ids(0, false);
-        scrub_job_ids(1, false);
-        if (dma_safe) stop();
-        return true;
-    }
     void stop();
     bool has_dma_buffers() const {
         if (landing) return true;
@@ -1115,36 +1063,13 @@ struct EngramPrefetch {
     }
     ~EngramPrefetch() { stop(); }
 private:
-    enum CleanupState : uint8_t { kMainOwns = 0, kWorkerExited = 1, kWorkerScrubs = 2 };
-    void scrub_job_ids(unsigned slot, bool preserve_size = false) {
-        for (auto &ids : jobs[slot & 1u].ids) scrub_host_vec(ids, preserve_size);
-    }
-    void scrub_payloads_in_place() {
-        const uintptr_t lbase = reinterpret_cast<uintptr_t>(landing);
-        if (landing) explicit_bzero(landing, kEngramLandingBytes);
-        for (auto &job : jobs) {
-            for (auto &payload : job.payloads) {
-                if (payload.empty()) continue;
-                const uintptr_t pbase = reinterpret_cast<uintptr_t>(payload.data());
-                const bool inside = lbase && pbase >= lbase && pbase < lbase + kEngramLandingBytes;
-                if (!inside) explicit_bzero(payload.data(), payload.size());
-            }
-        }
-    }
-
     std::thread worker;
     uint8_t *landing = nullptr;
     uint32_t cancel = 0;
     Job jobs[2];
-    std::atomic<uint32_t> current{0};
+    uint32_t current = 0;
     // One producer (the serialized step), one reader. Zero means idle.
     std::atomic<uint32_t> request{0};
-    std::atomic<bool> stop_requested{false};
-    std::atomic<bool> exited{false};
-    std::atomic<uint8_t> cleanup_state{kMainOwns};
-    std::atomic<bool> scrub_landing_on_exit{false};
-    std::mutex exit_mu;
-    std::condition_variable exit_cv;
 };
 
 inline constexpr unsigned kDecodeRows[] = {1,6,8,12,16};

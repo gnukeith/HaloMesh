@@ -182,18 +182,11 @@ bool SnapshotFiles::purge(uint64_t scope) {
     return !fsync(dir.fd) && ok;
 }
 
-void SnapshotFiles::close_publication() {
-    std::lock_guard lock(publication);
-    closed = true;
-    ++generation;
-}
-
 bool SnapshotFiles::save(SnapshotHeader h, SnapshotMeta meta, std::span<uint8_t> stage,
                          const Transfer &pull) {
     uint64_t ticket;
     {
         std::lock_guard lock(publication);
-        if (closed) return false;
         writing_scope = h.scope_hash;
         ticket = generation;
     }
@@ -228,7 +221,7 @@ bool SnapshotFiles::save(SnapshotHeader h, SnapshotMeta meta, std::span<uint8_t>
         !fsync(file.fd);
     if (done) {
         std::lock_guard lock(publication);
-        done = !closed && ticket == generation && !renameat(dir.fd,temp.c_str(),dir.fd,name.c_str());
+        done = ticket == generation && !renameat(dir.fd,temp.c_str(),dir.fd,name.c_str());
     }
     if (!done) {
         if (unlinkat(dir.fd,temp.c_str(),0) && errno != ENOENT) return false;
@@ -334,12 +327,6 @@ struct SnapshotStore {
         SnapshotMeta meta{};
         uint64_t generation = 0;
     };
-    static void scrub_job(Job &job) {
-        scrub_host_vec(job.pages, false);
-        explicit_bzero(&job.key, sizeof(job.key));
-        explicit_bzero(&job.meta, sizeof(job.meta));
-        job = {};
-    }
     struct Core {
         std::shared_ptr<SnapshotFiles> files;
         uint8_t *prefix_storage = nullptr;
@@ -368,9 +355,8 @@ struct SnapshotStore {
         // A successful later query must never resurrect an unrecorded transfer.
         std::atomic<bool> dma_failed{false};
         std::atomic<bool> stop_flag{false};
-        enum CleanupState : uint8_t { kMainOwns = 0, kWriterExited = 1, kWriterOwns = 2 };
         std::atomic<bool> cleaned_up{false};
-        std::atomic<uint8_t> cleanup_state{kMainOwns};
+        std::atomic<bool> cleanup_on_writer_exit{false};
         std::atomic<bool> shutdown_started{false};
         int device = 0;
 
@@ -383,7 +369,10 @@ struct SnapshotStore {
 
         bool cleanup_after_writer() {
             if (cleaned_up.load(std::memory_order_acquire)) return true;
-            for (auto &job : queue) scrub_job(job);
+            for (auto &job : queue) {
+                scrub_host_vec(job.pages, false);
+                job = {};
+            }
             if (stream && hipStreamQuery(stream) != hipSuccess) return false;
             if (buffer) {
                 explicit_bzero(buffer, capacity);
@@ -429,11 +418,10 @@ struct SnapshotStore {
                         if (hipMemcpyAsync(dev+offset,host,bytes,hipMemcpyHostToDevice,stream) != hipSuccess)
                             return false;
                     } else {
-                        // Eviction or shutdown can cancel between copies. Only command
-                        // submission shares this lock, never disk I/O, hashing or a GPU wait.
+                        // Eviction can cancel between copies. Only command submission
+                        // shares this lock, never disk I/O, hashing or a GPU wait.
                         std::lock_guard lock(mutex);
-                        if (stop || stop_flag.load(std::memory_order_acquire) ||
-                            generation[job.id] != job.generation) return false;
+                        if (generation[job.id] != job.generation) return false;
                         if (hipMemcpyAsync(host,dev+offset,bytes,hipMemcpyDeviceToHost,stream) != hipSuccess) {
                             // Latch under the submission lock, then drain outside it in run().
                             dma_failed = true;
@@ -501,8 +489,6 @@ struct SnapshotStore {
                 }
                 auto rc = hipStreamSynchronize(stream);
                 if (rc != hipSuccess) dma_failed = true;
-                const unsigned done_id = job.id;
-                const uint64_t done_gen = job.generation;
                 bool consume_event;
                 bool cancelled;
                 {
@@ -511,14 +497,13 @@ struct SnapshotStore {
                     active_needs_record = false;
                     active_id = kNoPrefix;
                     active_scope = 0;
-                    cancelled = stop || stop_flag.load(std::memory_order_acquire) ||
-                                generation[done_id] != done_gen;
+                    cancelled = generation[job.id] != job.generation;
                     consume_event = retire_recorded;
                     retire_recorded = false;
                 }
                 if (consume_event && (!copied || hipEventSynchronize(copied) != hipSuccess))
                     dma_failed = true;
-                scrub_job(job);
+                scrub_host_vec(job.pages, false);
                 {
                     std::lock_guard lock(mutex);
                     busy = false;
@@ -619,52 +604,53 @@ struct SnapshotStore {
         auto &c = *core;
         if (c.shutdown_started.exchange(true, std::memory_order_acq_rel))
             return c.cleaned_up.load(std::memory_order_acquire);
-        if (c.files) c.files->close_publication();
-        c.stop_flag.store(true, std::memory_order_release);
+        reap_orphans();
         if (c.cleaned_up.load(std::memory_order_acquire)) {
             if (writer.joinable()) writer.join();
             return true;
         }
+        c.stop_flag.store(true, std::memory_order_release);
         const auto deadline = std::chrono::steady_clock::now() +
                               (skip_wait ? std::chrono::seconds(0) : std::chrono::seconds(2));
-        auto hand_off_to_writer = [&]() -> bool {
-            if (!writer.joinable()) return true;
-            const uint8_t prev =
-                c.cleanup_state.exchange(Core::kWriterOwns, std::memory_order_acq_rel);
-            if (prev == Core::kWriterExited) {
-                writer.join();
-                return true;
-            }
-            // Writer holds shared_ptr<Core> and is guaranteed to observe kWriterOwns.
-            writer.detach();
-            return false;
-        };
+        bool need_wait_writer = false;
         {
             std::unique_lock<std::timed_mutex> lock(c.mutex, std::defer_lock);
             if (!lock.try_lock_until(deadline)) {
-                if (!hand_off_to_writer()) return false;
-            } else {
-                if (c.cleaned_up.load(std::memory_order_acquire)) {
-                    lock.unlock();
-                    if (writer.joinable()) writer.join();
-                    return true;
-                }
-                c.stop = true;
-                for (auto &g : c.generation) ++g;
-                for (auto &job : c.queue) scrub_job(job);
-                const bool need_wait_writer = c.writer_started && !c.writer_done;
-                c.ready.notify_one();
-                bool joined = true;
-                if (writer.joinable() && need_wait_writer)
+                // Writer wedged inside GPU command submission while holding c.mutex.
+                // It owns Core via shared_ptr and finishes all host cleanup on exit.
+                c.cleanup_on_writer_exit.store(true, std::memory_order_release);
+                if (writer.joinable()) writer.detach();
+                return false;
+            }
+            if (c.cleaned_up.load(std::memory_order_acquire)) {
+                if (writer.joinable()) writer.join();
+                return true;
+            }
+            c.stop = true;
+            for (auto &job : c.queue) {
+                scrub_host_vec(job.pages, false);
+                job = {};
+            }
+            need_wait_writer = c.writer_started && !c.writer_done;
+        }
+        c.ready.notify_one();
+        bool joined = true;
+        if (writer.joinable()) {
+            if (need_wait_writer) {
+                std::unique_lock<std::timed_mutex> lock(c.mutex, std::defer_lock);
+                if (!lock.try_lock_until(deadline)) {
+                    joined = false;
+                } else {
                     joined = c.stopped.wait_until(lock, deadline, [&] { return c.writer_done; });
-                lock.unlock();
-                if (writer.joinable()) {
-                    if (joined) {
-                        writer.join();
-                    } else if (!hand_off_to_writer()) {
-                        return false;
-                    }
                 }
+            }
+            if (joined) {
+                writer.join();
+            } else {
+                // Writer holds shared_ptr<Core>, keeping Core and SnapshotFiles alive safely.
+                c.cleanup_on_writer_exit.store(true, std::memory_order_release);
+                writer.detach();
+                return false;
             }
         }
         if (!skip_wait && !wait_snapshot_stream(c.stream, deadline)) {
@@ -703,19 +689,10 @@ hm_engine_status_t snapshot_start(Engine &e, const hm_runtime_fabric_config_t &c
     if (st != HM_ENGINE_OK) return st;
     c.writer_started = true;
     store->writer = std::thread([core=store->core] {
-        struct CleanupHandoff {
-            const std::shared_ptr<SnapshotStore::Core> &core;
-            ~CleanupHandoff() {
-                uint8_t expected = SnapshotStore::Core::kMainOwns;
-                if (!core->cleanup_state.compare_exchange_strong(
-                        expected, SnapshotStore::Core::kWriterExited,
-                        std::memory_order_acq_rel)) {
-                    if (!core->cleanup_after_writer())
-                        SnapshotStore::retain_orphan(core);
-                }
-            }
-        } handoff{core};
         core->run();
+        if (core->cleanup_on_writer_exit.load(std::memory_order_acquire) &&
+            !core->cleanup_after_writer())
+            SnapshotStore::retain_orphan(core);
     });
     e.snapshots = std::move(store);
     return HM_ENGINE_OK;
@@ -748,7 +725,8 @@ bool snapshot_retire(Engine &e, unsigned id) {
     std::unique_lock<std::timed_mutex> lock(c.mutex, std::defer_lock);
     if (!lock.try_lock_for(std::chrono::milliseconds(100)) || c.dma_failed) return false;
     ++c.generation[id];
-    SnapshotStore::scrub_job(c.queue[id]);
+    scrub_host_vec(c.queue[id].pages, false);
+    c.queue[id] = {};
     // A rank's disk speed must never influence distributed LRU choices.
     // Fence only outstanding DMA before reusing the physical addresses.
     if (c.active == id) {
@@ -769,7 +747,6 @@ bool snapshot_retire(Engine &e, unsigned id) {
 }
 
 bool snapshot_shutdown(Engine &e, bool skip_wait) {
-    SnapshotStore::reap_orphans();
     if (!e.snapshots) return true;
     return e.snapshots->shutdown(skip_wait);
 }
@@ -799,7 +776,8 @@ hm_engine_status_t snapshot_purge_drain(Engine &e, uint64_t scope) {
     for (unsigned id = 0; id < kPrefixSlots; ++id) {
         if (!c.queue[id].pages.empty() && c.queue[id].key.scope == scope) {
             ++c.generation[id];
-            SnapshotStore::scrub_job(c.queue[id]);
+            scrub_host_vec(c.queue[id].pages, false);
+            c.queue[id] = {};
         }
     }
     if (c.busy && c.active_scope == scope && c.active_id < kPrefixSlots)

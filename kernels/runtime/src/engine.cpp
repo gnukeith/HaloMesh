@@ -340,12 +340,9 @@ static void drop_sequences(Engine &e) {
 }
 
 bool workspace_free(Engine &e) {
-    // Always poison signals and cancel EngramPrefetch before waiting on workers
-    // so CpProgram::progress cannot circular-wait even when !fabric_fatal.
-    poison_fatal_signals(e);
-    e.prefetch.request_cancel();
     bool wedged = false;
     if (e.fabric_fatal.load(std::memory_order_acquire)) {
+        poison_fatal_signals(e);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         const bool a_idle = wait_stream_quiesce(e.stream, deadline);
         const bool b_idle = !e.lane_b || wait_stream_quiesce(e.lane_b->stream, deadline);
@@ -374,19 +371,16 @@ bool workspace_free(Engine &e) {
         e.compute_lane.stop();
         const bool worker_stopped = stop_prefill_worker_bounded(
             e, std::chrono::steady_clock::now() + std::chrono::seconds(2));
-        const bool dma_safe = stream_quiescent(e.stream) &&
-                              (!e.lane_b || stream_quiescent(e.lane_b->stream));
-        const bool prefetch_stopped = e.prefetch.stop_bounded(
-            std::chrono::steady_clock::now() + std::chrono::seconds(2),
-            worker_stopped && dma_safe);
+        if (worker_stopped) e.prefetch.stop();
         drop_sequences(e);
         wipe_engine_host_maps(e);
+        const bool dma_safe = stream_quiescent(e.stream) &&
+                              (!e.lane_b || stream_quiescent(e.lane_b->stream));
         scrub_host_staging(e, dma_safe);
-        if (!worker_stopped || !prefetch_stopped) {
+        if (!worker_stopped) {
             std::fprintf(stderr,
-                         "halomesh_runtime: %s did not stop; "
-                         "retaining runtime allocation\n",
-                         !worker_stopped ? "prefill worker" : "engram prefetch worker");
+                         "halomesh_runtime: prefill worker did not stop; "
+                         "retaining runtime allocation\n");
             std::fflush(stderr);
             return false;
         }
@@ -399,12 +393,10 @@ bool workspace_free(Engine &e) {
                      "halomesh_runtime: prefill worker did not stop; "
                      "retaining runtime allocation\n");
         std::fflush(stderr);
-        const bool dma_safe = stream_quiescent(e.stream) &&
-                              (!e.lane_b || stream_quiescent(e.lane_b->stream));
-        (void)e.prefetch.stop_bounded(
-            std::chrono::steady_clock::now() + std::chrono::seconds(2), false);
         drop_sequences(e);
         wipe_engine_host_maps(e);
+        const bool dma_safe = stream_quiescent(e.stream) &&
+                              (!e.lane_b || stream_quiescent(e.lane_b->stream));
         scrub_host_staging(e, dma_safe);
         return false;
     }
@@ -416,8 +408,6 @@ bool workspace_free(Engine &e) {
                      "halomesh_runtime: GPU stream did not quiesce during teardown; "
                      "retaining runtime allocation\n");
         std::fflush(stderr);
-        (void)e.prefetch.stop_bounded(
-            std::chrono::steady_clock::now() + std::chrono::seconds(2), false);
         drop_sequences(e);
         wipe_engine_host_maps(e);
         scrub_host_staging(e, false);
@@ -435,22 +425,9 @@ bool workspace_free(Engine &e) {
                      "halomesh_runtime: GPU stream fence failed during teardown; "
                      "retaining runtime allocation\n");
         std::fflush(stderr);
-        (void)e.prefetch.stop_bounded(
-            std::chrono::steady_clock::now() + std::chrono::seconds(2), false);
         drop_sequences(e);
         wipe_engine_host_maps(e);
         scrub_host_staging(e, false);
-        return false;
-    }
-    if (!e.prefetch.stop_bounded(
-            std::chrono::steady_clock::now() + std::chrono::seconds(2), true)) {
-        std::fprintf(stderr,
-                     "halomesh_runtime: engram prefetch worker did not stop; "
-                     "retaining runtime allocation\n");
-        std::fflush(stderr);
-        drop_sequences(e);
-        wipe_engine_host_maps(e);
-        scrub_host_staging(e, true);
         return false;
     }
     scrub_host_staging(e, true);
@@ -493,6 +470,7 @@ bool workspace_free(Engine &e) {
         e.signals = nullptr;
     }
     if (e.gather_buf) { report_cleanup(hipHostFree(e.gather_buf)); e.gather_buf = nullptr; }
+    e.prefetch.stop();
     e.cp.reset();
     for (auto &graph : e.graphs) graph.reset();
     e.graphs.clear();
@@ -1298,7 +1276,7 @@ bool engine_release_fabric(Engine &e) {
         // allocations alive for the worker to observe cancellation and finish.
         return false;
     }
-    if (e.fabric.rdma) {
+    if (e.fabric.rdma && (!e.fabric_fatal.load(std::memory_order_acquire) || !e.ws)) {
         hm_rdma_engine_destroy(e.fabric.rdma);
         e.fabric.rdma = nullptr;
     }
