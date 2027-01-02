@@ -2,6 +2,7 @@
 #include "../../hip/hc.hpp"
 #include "runtime_internal.hpp"
 #include "nemo_q8.hpp"
+#include <type_traits>
 #include "vision_order.hpp"
 #include "vision_v1b.hpp"
 
@@ -4863,23 +4864,47 @@ __global__ void k_nemo_q8_embed(const nemo::Q8Block *w, const uint32_t *tokens, 
 #endif
 
 #if HM_NEMO_NANO
-template <uint32_t Depth, unsigned Cols = 4, class Weight>
+// A wave owns eight rows by four columns. Share each input across all four
+// columns and each weight across eight rows. Lanes and block order are
+// identical to the one-row calculation, including the final wave sum.
+template <uint32_t Depth, class Weight>
 __global__ void k_nemo_prompt(const float *x, const Weight *w, float *y,
                               uint32_t n, uint32_t width, uint32_t stride) {
     const uint32_t k = Depth ? Depth : width;
-    const uint32_t col = (blockIdx.x * 4u + threadIdx.x / 32u) * Cols;
+    const uint32_t col = (blockIdx.x * 4u + threadIdx.x / 32u) * 4u;
     if (col >= n) return;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.y * 8u;
-    float acc[Cols][8] = {};
-    nemo::prompt_accumulate(acc, x, w, k, row, col, lane);
+    const uint32_t blocks = k / 32u;
+    float acc[4][8] = {};
+    const auto *src = x + size_t(row) * k;
+    constexpr bool raw = std::is_same_v<Weight, float>;
+    const auto *weight = w + size_t(col) * (raw ? k : blocks);
+#pragma unroll 2
+    for (uint32_t b = 0; b < blocks; ++b) {
+        float in[8], v[4];
+#pragma unroll
+        for (unsigned r = 0; r < 8; ++r)
+            in[r] = src[size_t(r) * k + lane];
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j)
+            if constexpr (raw) v[j] = weight[size_t(j) * k + lane];
+            else v[j] = nemo::q8_block_value(weight[size_t(j) * blocks], lane);
+#pragma unroll
+        for (unsigned j = 0; j < 4; ++j)
+#pragma unroll
+            for (unsigned r = 0; r < 8; ++r)
+                acc[j][r] = fmaf(in[r], v[j], acc[j][r]);
+        src += 32;
+        weight += raw ? 32u : 1u;
+    }
 #pragma unroll
     for (unsigned r = 0; r < 8; ++r) {
 #pragma unroll
-        for (unsigned j = 0; j < Cols; ++j) acc[j][r] = n_warp_sum(acc[j][r]);
+        for (unsigned j = 0; j < 4; ++j) acc[j][r] = n_warp_sum(acc[j][r]);
         if (!lane) {
 #pragma unroll
-            for (unsigned j = 0; j < Cols; ++j)
+            for (unsigned j = 0; j < 4; ++j)
                 y[size_t(row + r) * stride + col + j] = acc[j][r];
         }
     }
@@ -5649,24 +5674,18 @@ bool nemo_linear(const float *x, const uint8_t *w, float *y, uint32_t m, uint32_
     };
     if (m >= 8 && n % 4 == 0) {
         const uint32_t grouped = m - m % 8;
-        const auto project = [&]<uint32_t Depth, unsigned Cols>() {
-            const uint32_t groups = (n / Cols + 3u) / 4u;
-            k_nemo_prompt<Depth, Cols><<<dim3(groups, grouped / 8), 128, 0, g_stream>>>(
+        const auto project = [&]<uint32_t Depth>() {
+            k_nemo_prompt<Depth><<<dim3((n + 15u) / 16u, grouped / 8), 128, 0, g_stream>>>(
                 x, reinterpret_cast<const nemo::Q8Block *>(w), y, n, k, y_stride);
         };
-        // Eight columns halve activation loads on full-width Q8 projections.
-        // The four-column indexer and variable-depth paths keep their tiles.
-        if (k != nemo::kD) project.template operator()<0, 4>();
-        else if (n % 8 == 0) project.template operator()<nemo::kD, 8>();
-        else project.template operator()<nemo::kD, 4>();
+        if (k == nemo::kD) project.template operator()<nemo::kD>();
+        else project.template operator()<0>();
         if (hipGetLastError() != hipSuccess) return false;
         m -= grouped;
         if (!m) return true;
         x += size_t(grouped) * k;
         y += size_t(grouped) * y_stride;
     }
-    // Three simultaneous emissions can reuse the same Q8 shard per wave.
-    if (m == 3) return tile.operator()<3>();
     if (!tile.operator()<4>() || !tile.operator()<2>()) return false;
     if (!m) return true;
 #endif
