@@ -970,12 +970,10 @@ static hm_engine_status_t lin_f32x(Engine &e, NemoScratch &ws, const TensorRef &
 static hm_engine_status_t lin_f32w(Engine &e, NemoScratch &ws, const TensorRef &w,
                                    const float *x, uint32_t rows, float *full) {
     if (w.replicated) {
-        if (!ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), full, rows, w.rows, w.cols))
-            return HM_ENGINE_E_HIP;
+        ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), full, rows, w.rows, w.cols);
         return HM_ENGINE_OK;
     }
-    if (!ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), ws.f32_local, rows, w.rows, w.cols))
-        return HM_ENGINE_E_HIP;
+    ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), ws.f32_local, rows, w.rows, w.cols);
     return nemo_gather(e, ws, ws.f32_local, w.rows, 0, rows, w.glob_rows, full, w.glob_rows);
 }
 
@@ -1192,8 +1190,7 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
                 if (!ops::nemo_linear(ws.x, L.idx_proj.ptr, ws.idx_w, rows, nemo::kIdxHeads,
                                   nemo::kD, nemo::kIdxHeads)) return HM_ENGINE_E_HIP;
 #else
-                if (!ops::f32w_mm(ws.x, pf(L.idx_proj), ws.idx_w, rows, nemo::kIdxHeads, nemo::kD))
-                    return HM_ENGINE_E_HIP;
+                ops::f32w_mm(ws.x, pf(L.idx_proj), ws.idx_w, rows, nemo::kIdxHeads, nemo::kD);
 #endif
                 ops::scale_f32(ws.idx_w, size_t(rows) * nemo::kIdxHeads, nemo::kIdxProjScale);
             }

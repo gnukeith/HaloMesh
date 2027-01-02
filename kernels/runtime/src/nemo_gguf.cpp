@@ -1021,11 +1021,7 @@ void ordered_route_layout(const uint32_t *ids, uint32_t total_rows, uint32_t row
 bool route_topk_ref(const float *logits, const float *bias, uint32_t *ids, float *weights,
                     float routed_scale) {
     float sig[kExperts];
-    // Keep the best scores in descending order. Experts arrive in ID order,
-    // so only strictly better scores move past an existing entry.
-    float scores[kTopK];
-    uint32_t best[kTopK]{};
-    std::fill_n(scores, kTopK, -std::numeric_limits<float>::infinity());
+    uint8_t used[kExperts] = {};
     if (!std::isfinite(routed_scale)) return false;
     for (int e = 0; e < kExperts; ++e) {
 #if HM_NEMO_NANO
@@ -1035,23 +1031,21 @@ bool route_topk_ref(const float *logits, const float *bias, uint32_t *ids, float
 #endif
         if (!std::isfinite(logits[e] + bias[e])) return false;
         sig[e] = 1.f / (1.f + std::exp(-logits[e]));
-        const float score = router_select_f32(logits[e], sig[e], bias[e]);
-        if (!(score > scores[kTopK - 1])) continue;
-        int i = kTopK - 1;
-        while (i && score > scores[i - 1]) {
-            scores[i] = scores[i - 1];
-            best[i] = best[i - 1];
-            --i;
-        }
-        scores[i] = score;
-        best[i] = uint32_t(e);
     }
-    if (!(scores[kTopK - 1] > -std::numeric_limits<float>::infinity())) return false;
     float total = 0.f;
     for (int k = 0; k < kTopK; ++k) {
-        ids[k] = best[k];
-        weights[k] = sig[best[k]];
-        total += sig[best[k]];
+        int best = -1;
+        float bv = -std::numeric_limits<float>::infinity();
+        for (int e = 0; e < kExperts; ++e) {
+            if (used[e]) continue;
+            const float v = router_select_f32(logits[e], sig[e], bias[e]);
+            if (v > bv) { bv = v; best = e; }
+        }
+        if (best < 0) return false;
+        used[best] = 1;
+        ids[k] = uint32_t(best);
+        weights[k] = sig[best];
+        total += sig[best];
     }
     for (int k = 0; k < kTopK; ++k)
         weights[k] = route_norm_weight_f32(weights[k], total, routed_scale);
