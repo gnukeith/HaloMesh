@@ -203,6 +203,7 @@ pub struct SuffixSpeculator {
     config: SpecConfig,
     stores: HashMap<SpecScope, ScopeStore>,
     warm_experts: HashMap<SpecScope, HashSet<u16>>,
+    frozen: HashSet<SpecScope>,
 }
 
 impl SuffixSpeculator {
@@ -211,6 +212,7 @@ impl SuffixSpeculator {
             config,
             stores: HashMap::new(),
             warm_experts: HashMap::new(),
+            frozen: HashSet::new(),
         }
     }
 
@@ -218,7 +220,29 @@ impl SuffixSpeculator {
         self.config
     }
 
+    /// Clear one scope's ring, sequence counter, and postings, and unfreeze it.
+    pub fn reset_scope(&mut self, scope: &SpecScope) {
+        self.stores.remove(scope);
+        self.frozen.remove(scope);
+    }
+
+    /// Freeze one scope's committed suffix history so later commits are no-ops.
+    pub fn freeze_scope(&mut self, scope: SpecScope) {
+        self.frozen.insert(scope);
+    }
+
+    pub fn unfreeze_scope(&mut self, scope: &SpecScope) {
+        self.frozen.remove(scope);
+    }
+
+    pub fn is_frozen(&self, scope: &SpecScope) -> bool {
+        self.frozen.contains(scope)
+    }
+
     pub fn commit_tokens(&mut self, scope: SpecScope, tokens: &[u32]) {
+        if self.frozen.contains(&scope) {
+            return;
+        }
         let config = self.config;
         if !self.stores.contains_key(&scope)
             && self.stores.len() >= MAX_SCOPES
@@ -293,6 +317,7 @@ impl SuffixSpeculator {
         self.stores.retain(|scope, _| scope.user_id != user_id);
         self.warm_experts
             .retain(|scope, _| scope.user_id != user_id);
+        self.frozen.retain(|scope| scope.user_id != user_id);
         before.saturating_sub(self.stores.len())
     }
 

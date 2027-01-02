@@ -13,7 +13,7 @@ unsafe extern "C" {
 use axum::serve::ListenerExt;
 use halomesh_control_plane::ffi::{
     ArmorGuard, AudioBackend, Backend, DEFAULT_MAX_BATCH_SEQS, DEFAULT_MIXED_PREFILL_CHUNK_MIN,
-    DEFAULT_SOLO_PREFILL_CHUNK, DEFAULT_STEP_BUDGET_MS, HM_MAX_BATCH_SEQS,
+    DEFAULT_SOLO_PREFILL_CHUNK, DEFAULT_STEP_BUDGET_MS, DraftMode, DraftPolicy, HM_MAX_BATCH_SEQS,
     HM_MIXED_PREFILL_CHUNK_MAX, HM_MIXED_PREFILL_CHUNK_MIN, HM_STEP_PREFILL_RING_TOKENS,
     LatencyBudget, LiveArmorConfig, LiveArmorGuard, LiveAudioBackend, LiveAudioConfig,
     LiveFabricConfig, LiveFabricLink, LiveRuntimeBackend, LiveRuntimeConfig, MAX_STEP_BUDGET_MS,
@@ -252,7 +252,10 @@ fn parse_context_env() -> Result<usize, Box<dyn Error>> {
     }
 }
 
-fn build_backend(tokenizer_path: &str) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
+fn build_backend(
+    tokenizer_path: &str,
+    spec_enabled: bool,
+) -> Result<Arc<dyn Backend>, Box<dyn Error>> {
     let Some(lib_path) = configured_env("HALOMESH_RUNTIME_LIB")? else {
         return Ok(Arc::new(UnavailableBackend));
     };
@@ -289,7 +292,6 @@ fn build_backend(tokenizer_path: &str) -> Result<Arc<dyn Backend>, Box<dyn Error
         None => 2,
     };
     let verify_shards = parse_bool_env("HALOMESH_VERIFY_SHARDS")?.unwrap_or(false);
-    let spec_enabled = parse_bool_env("HALOMESH_SPEC_ENABLED")?.unwrap_or(false);
     // Mixed batching is the default; the worker only takes the mixed path when
     // the loaded runtime exposes `hm_engine_stage_prefill_tokens`.
     let mixed_batch = parse_bool_env("HALOMESH_MIXED_BATCH")?.unwrap_or(true);
@@ -382,7 +384,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     let tokenizer_path = required_env("HALOMESH_TOKENIZER_PATH")?;
     let user_quota = parse_optional_u64_env("HALOMESH_USER_KV_QUOTA_BYTES")?;
     let max_context_tokens = parse_context_env()?;
-    let suffix_max_k = parse_suffix_max_k_env()?;
+    let legacy_spec_enabled = parse_bool_env("HALOMESH_SPEC_ENABLED")?.unwrap_or(false);
+    let draft_policy = DraftPolicy::from_env().map_err(|err| -> Box<dyn Error> { err.into() })?;
+    let spec_enabled = draft_policy.gateway_spec_enabled(legacy_spec_enabled);
+    let suffix_max_k = if draft_policy.mode == DraftMode::Legacy {
+        parse_suffix_max_k_env()?
+    } else {
+        draft_policy.scheduler_suffix_max_k(MAX_SUFFIX_K)
+    };
     let fairness_lead_cap = parse_fairness_lead_cap_env()?;
     let backend_timeout_secs = parse_optional_u64_env("HALOMESH_BACKEND_TIMEOUT_SECS")?;
     let served_model =
@@ -421,7 +430,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let backend = build_backend(&tokenizer_path)?;
+    let backend = build_backend(&tokenizer_path, spec_enabled)?;
     let monitor_backend = backend.is_available();
     let backend_owner = Arc::clone(&backend);
     let backend_drop_done = backend_owner.drop_signal();

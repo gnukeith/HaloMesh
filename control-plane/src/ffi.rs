@@ -100,6 +100,197 @@ pub const HM_RUNTIME_ABI_VERSION: u32 = 3;
 pub const HM_DRAFT_SOURCE_SUFFIX: u32 = 1;
 pub const HM_DRAFT_SOURCE_TEMPLATE: u32 = 2;
 pub const HM_DRAFT_SOURCE_POOL: u32 = 3;
+pub const HM_DRAFT_SOURCE_TEMPLATE_BIT: u32 = 1;
+pub const HM_DRAFT_SOURCE_STORE_BIT: u32 = 2;
+pub const HM_DRAFT_SOURCE_NGRAM_BIT: u32 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftMode {
+    Legacy,
+    Off,
+    SuffixOnly,
+    LearnedDspine2Only,
+    Hybrid,
+}
+
+/// Mirrors the runtime `HALOMESH_DRAFT_MODE` / `HALOMESH_DRAFT_SUFFIX_SOURCES`
+/// selector so gateway template/store work and runtime knobs fail closed together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DraftPolicy {
+    pub mode: DraftMode,
+    pub suffix_sources: u32,
+    pub suffix_limit: u32,
+}
+
+fn parse_suffix_limit(raw: Option<&str>) -> Result<u32, String> {
+    let Some(text) = raw else {
+        return Ok(128);
+    };
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(format!("invalid HALOMESH_SUFFIX_MAX_K value: {text}"));
+    }
+    let value: u32 = text
+        .parse()
+        .map_err(|_| format!("invalid HALOMESH_SUFFIX_MAX_K value: {text}"))?;
+    if value > MAX_SUFFIX_K {
+        return Err(format!(
+            "HALOMESH_SUFFIX_MAX_K must be in 0..={MAX_SUFFIX_K}, got {value}"
+        ));
+    }
+    Ok(value)
+}
+
+impl DraftPolicy {
+    pub const fn legacy() -> Self {
+        Self {
+            mode: DraftMode::Legacy,
+            suffix_sources: HM_DRAFT_SOURCE_TEMPLATE_BIT
+                | HM_DRAFT_SOURCE_STORE_BIT
+                | HM_DRAFT_SOURCE_NGRAM_BIT,
+            suffix_limit: 128,
+        }
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        let read = |name: &str| match std::env::var(name) {
+            Ok(value) => Ok(Some(value)),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must be valid UTF-8")),
+        };
+        let mode = read("HALOMESH_DRAFT_MODE")?;
+        let sources = read("HALOMESH_DRAFT_SUFFIX_SOURCES")?;
+        let suffix = read("HALOMESH_SUFFIX_MAX_K")?;
+        Self::parse(mode.as_deref(), sources.as_deref(), suffix.as_deref())
+    }
+
+    pub fn parse(
+        mode: Option<&str>,
+        sources: Option<&str>,
+        suffix_k: Option<&str>,
+    ) -> Result<Self, String> {
+        let mode = match mode {
+            None => DraftMode::Legacy,
+            Some("") => return Err("HALOMESH_DRAFT_MODE must not be empty".to_owned()),
+            Some("legacy") => DraftMode::Legacy,
+            Some("off") => DraftMode::Off,
+            Some("suffix_only" | "suffix") => DraftMode::SuffixOnly,
+            Some("learned_dspine2_only" | "learned") => DraftMode::LearnedDspine2Only,
+            Some("hybrid") => DraftMode::Hybrid,
+            Some(other) => return Err(format!("unknown HALOMESH_DRAFT_MODE value: {other}")),
+        };
+        let sources_set = sources.is_some_and(|value| !value.is_empty());
+        let mut suffix_sources =
+            HM_DRAFT_SOURCE_TEMPLATE_BIT | HM_DRAFT_SOURCE_STORE_BIT | HM_DRAFT_SOURCE_NGRAM_BIT;
+        if let Some(raw) = sources
+            && !raw.is_empty()
+        {
+            suffix_sources = 0;
+            for token in raw.split(',') {
+                let bit = match token {
+                    "template" => HM_DRAFT_SOURCE_TEMPLATE_BIT,
+                    "suffix_store" => HM_DRAFT_SOURCE_STORE_BIT,
+                    "native_ngram" => HM_DRAFT_SOURCE_NGRAM_BIT,
+                    "" => return Err("empty token in HALOMESH_DRAFT_SUFFIX_SOURCES".to_owned()),
+                    other => {
+                        return Err(format!(
+                            "unknown HALOMESH_DRAFT_SUFFIX_SOURCES token: {other}"
+                        ));
+                    }
+                };
+                if suffix_sources & bit != 0 {
+                    return Err(format!(
+                        "duplicate HALOMESH_DRAFT_SUFFIX_SOURCES token: {token}"
+                    ));
+                }
+                suffix_sources |= bit;
+            }
+            if suffix_sources == 0 {
+                return Err(
+                    "HALOMESH_DRAFT_SUFFIX_SOURCES must name at least one source".to_owned(),
+                );
+            }
+        }
+        if sources_set && mode != DraftMode::SuffixOnly && mode != DraftMode::Hybrid {
+            return Err(format!(
+                "{} mode forbids HALOMESH_DRAFT_SUFFIX_SOURCES",
+                match mode {
+                    DraftMode::Legacy => "legacy",
+                    DraftMode::Off => "off",
+                    DraftMode::LearnedDspine2Only => "learned_dspine2_only",
+                    _ => "draft",
+                }
+            ));
+        }
+        let configured = parse_suffix_limit(suffix_k)?;
+        let suffix_limit = match mode {
+            DraftMode::Legacy => configured,
+            DraftMode::Off | DraftMode::LearnedDspine2Only => 0,
+            DraftMode::SuffixOnly | DraftMode::Hybrid => {
+                if configured == 0 {
+                    return Err(format!(
+                        "{} mode requires 1 <= HALOMESH_SUFFIX_MAX_K <= {MAX_SUFFIX_K}",
+                        if mode == DraftMode::Hybrid {
+                            "hybrid"
+                        } else {
+                            "suffix_only"
+                        }
+                    ));
+                }
+                configured
+            }
+        };
+        Ok(Self {
+            mode,
+            suffix_sources,
+            suffix_limit,
+        })
+    }
+
+    pub fn gateway_spec_enabled(&self, legacy_spec_enabled: bool) -> bool {
+        match self.mode {
+            DraftMode::Legacy => legacy_spec_enabled,
+            DraftMode::Off => false,
+            DraftMode::SuffixOnly | DraftMode::LearnedDspine2Only | DraftMode::Hybrid => true,
+        }
+    }
+
+    pub fn gateway_template_enabled(&self, legacy_spec_enabled: bool) -> bool {
+        match self.mode {
+            DraftMode::Legacy => legacy_spec_enabled,
+            DraftMode::SuffixOnly | DraftMode::Hybrid => {
+                self.suffix_sources & HM_DRAFT_SOURCE_TEMPLATE_BIT != 0
+            }
+            DraftMode::Off | DraftMode::LearnedDspine2Only => false,
+        }
+    }
+
+    pub fn gateway_suffix_store_enabled(&self, legacy_spec_enabled: bool) -> bool {
+        match self.mode {
+            DraftMode::Legacy => legacy_spec_enabled,
+            DraftMode::SuffixOnly | DraftMode::Hybrid => {
+                self.suffix_sources & HM_DRAFT_SOURCE_STORE_BIT != 0
+            }
+            DraftMode::Off | DraftMode::LearnedDspine2Only => false,
+        }
+    }
+
+    pub fn gateway_seed_enabled(&self, legacy_spec_enabled: bool) -> bool {
+        self.gateway_template_enabled(legacy_spec_enabled)
+            || self.gateway_suffix_store_enabled(legacy_spec_enabled)
+    }
+
+    pub fn gateway_store_commit_enabled(&self, legacy_spec_enabled: bool) -> bool {
+        self.gateway_suffix_store_enabled(legacy_spec_enabled)
+    }
+
+    pub fn scheduler_suffix_max_k(&self, legacy_cp_suffix_k: u32) -> u32 {
+        match self.mode {
+            DraftMode::Legacy => legacy_cp_suffix_k,
+            DraftMode::SuffixOnly | DraftMode::Hybrid => self.suffix_limit,
+            DraftMode::Off | DraftMode::LearnedDspine2Only => MAX_SUFFIX_K,
+        }
+    }
+}
 pub const HM_ENGINE_WORLD_RANK: u32 = 0;
 pub const HM_ARMOR_MAX_CALLS: usize = 8;
 pub const HM_ARMOR_MAX_CHOICE_CALLS: usize = 16;
@@ -526,6 +717,7 @@ pub type HmSeedDraftsFn = unsafe extern "C" fn(
     count: u32,
     source: u32,
 ) -> c_int;
+pub type HmResetDraftStateFn = unsafe extern "C" fn(engine: *mut c_void, seq_id: u32) -> c_int;
 pub type HmSetTextModeFn = unsafe extern "C" fn(engine: *mut c_void, mode: u32) -> c_int;
 pub type HmEngineHealthFn = unsafe extern "C" fn(engine: *const c_void) -> c_int;
 pub type HmArmorOpenFn = unsafe extern "C" fn(
@@ -1407,6 +1599,11 @@ pub trait Backend: Send + Sync {
         true
     }
 
+    /// Can this backend accept a gateway template plan for seed drafts?
+    fn supports_template_drafts(&self) -> bool {
+        self.supports_seed_drafts()
+    }
+
     fn attach_speculator(&self, _speculator: Arc<Mutex<SuffixSpeculator>>) {}
 
     fn fabric_gate(&self) -> Option<Arc<FabricGate>> {
@@ -1929,6 +2126,7 @@ pub struct FfiBackend {
     ctx: *mut c_void,
     step_batch: HmStepBatchFn,
     ext: FfiExtensions,
+    reset_draft_state: Option<HmResetDraftStateFn>,
     attach_prefix_ex: Option<AttachPrefixExFn>,
     set_seq_images_scoped: Option<HmSetSeqImagesScopedFn>,
     purge_scope: Option<HmPurgeScopeFn>,
@@ -1936,12 +2134,14 @@ pub struct FfiBackend {
     destroy: Option<HmEngineDestroyFn>,
     eos_token_id: u32,
     spec_enabled: bool,
+    draft_policy: DraftPolicy,
     prefix_cache_enabled: bool,
     mixed_batch_enabled: bool,
     max_batch_seqs: usize,
     latency_budget: LatencyBudget,
     solo_prefill_chunk: usize,
     text_mode: bool,
+    tail_pinned: bool,
     broken: Arc<AtomicBool>,
     queue: Arc<JobQueue>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -2011,6 +2211,7 @@ impl FfiBackend {
             ctx,
             step_batch,
             ext: FfiExtensions::default(),
+            reset_draft_state: None,
             attach_prefix_ex: None,
             set_seq_images_scoped: None,
             purge_scope: None,
@@ -2018,12 +2219,14 @@ impl FfiBackend {
             destroy: None,
             eos_token_id: 0,
             spec_enabled: false,
+            draft_policy: DraftPolicy::legacy(),
             prefix_cache_enabled: true,
             mixed_batch_enabled: false,
             max_batch_seqs: DEFAULT_MAX_BATCH_SEQS,
             latency_budget: LatencyBudget::default(),
             solo_prefill_chunk: DEFAULT_SOLO_PREFILL_CHUNK,
             text_mode: false,
+            tail_pinned: false,
             broken: Arc::new(AtomicBool::new(false)),
             queue: JobQueue::new(),
             worker: Mutex::new(None),
@@ -2095,6 +2298,14 @@ impl FfiBackend {
         self
     }
 
+    pub fn with_draft_policy(mut self, draft_policy: DraftPolicy) -> Self {
+        if !draft_policy.gateway_seed_enabled(self.spec_enabled) {
+            self.ext.seed_drafts = None;
+        }
+        self.draft_policy = draft_policy;
+        self
+    }
+
     pub fn with_prefix_cache(mut self, prefix_cache_enabled: bool) -> Self {
         self.prefix_cache_enabled = prefix_cache_enabled;
         self
@@ -2137,6 +2348,16 @@ impl FfiBackend {
         self
     }
 
+    pub fn with_tail_pinned(mut self, tail_pinned: bool) -> Self {
+        self.tail_pinned = tail_pinned;
+        self
+    }
+
+    pub fn with_reset_draft_state(mut self, reset: HmResetDraftStateFn) -> Self {
+        self.reset_draft_state = Some(reset);
+        self
+    }
+
     pub fn with_session_config(mut self, max_parked: usize, ttl: Duration) -> Self {
         self.session_max_parked = max_parked.min(crate::session::MAX_PARKED_SESSION_CEILING);
         self.session_ttl = ttl.max(Duration::from_millis(1));
@@ -2173,18 +2394,21 @@ impl FfiBackend {
                 step_batch: self.step_batch,
             },
             ext: self.ext,
+            reset_draft_state: self.reset_draft_state,
             attach_prefix_ex: self.attach_prefix_ex,
             set_seq_images_scoped: self.set_seq_images_scoped,
             purge_scope: self.purge_scope,
             engine_health: self.engine_health,
             eos_token_id: self.eos_token_id,
             spec_enabled: self.spec_enabled,
+            draft_policy: self.draft_policy,
             prefix_cache_enabled: self.prefix_cache_enabled,
             mixed_batch_enabled: self.mixed_batch_enabled,
             max_batch_seqs: self.max_batch_seqs,
             latency_budget: self.latency_budget,
             solo_prefill_chunk: self.solo_prefill_chunk,
             text_mode: self.text_mode,
+            tail_pinned: self.tail_pinned,
             broken: self.broken.clone(),
             queue: self.queue.clone(),
             fabric_gate: self.fabric_gate.clone(),
@@ -2279,18 +2503,21 @@ unsafe impl Send for EngineHandle {}
 struct WorkerConfig {
     engine: EngineHandle,
     ext: FfiExtensions,
+    reset_draft_state: Option<HmResetDraftStateFn>,
     attach_prefix_ex: Option<AttachPrefixExFn>,
     set_seq_images_scoped: Option<HmSetSeqImagesScopedFn>,
     purge_scope: Option<HmPurgeScopeFn>,
     engine_health: Option<HmEngineHealthFn>,
     eos_token_id: u32,
     spec_enabled: bool,
+    draft_policy: DraftPolicy,
     prefix_cache_enabled: bool,
     mixed_batch_enabled: bool,
     max_batch_seqs: usize,
     latency_budget: LatencyBudget,
     solo_prefill_chunk: usize,
     text_mode: bool,
+    tail_pinned: bool,
     broken: Arc<AtomicBool>,
     queue: Arc<JobQueue>,
     fabric_gate: Arc<FabricGate>,
@@ -2332,6 +2559,7 @@ struct ActiveSeq {
     session_hasher: Option<SessionHasher>,
     tail: Vec<u32>,
     template: Option<Arc<DsmlTemplatePlan>>,
+    tail_pinned: bool,
 }
 
 impl ActiveSeq {
@@ -2379,7 +2607,7 @@ impl ActiveSeq {
         if let Some(hasher) = &mut self.session_hasher {
             hasher.extend(tokens);
         }
-        if track_suffix {
+        if track_suffix && !self.tail_pinned {
             let tokens = &tokens[tokens.len().saturating_sub(64)..];
             let drop = (self.tail.len() + tokens.len()).saturating_sub(64);
             self.tail.drain(..drop);
@@ -2514,18 +2742,21 @@ impl Drop for WorkerPanicGuard {
 struct EngineWorker {
     engine: EngineHandle,
     ext: FfiExtensions,
+    reset_draft_state: Option<HmResetDraftStateFn>,
     attach_prefix_ex: Option<AttachPrefixExFn>,
     set_seq_images_scoped: Option<HmSetSeqImagesScopedFn>,
     purge_scope: Option<HmPurgeScopeFn>,
     engine_health: Option<HmEngineHealthFn>,
     eos_token_id: u32,
     spec_enabled: bool,
+    draft_policy: DraftPolicy,
     prefix_cache_enabled: bool,
     mixed_batch_enabled: bool,
     max_batch_seqs: usize,
     latency_budget: LatencyBudget,
     solo_prefill_chunk: usize,
     text_mode: bool,
+    tail_pinned: bool,
     broken: Arc<AtomicBool>,
     queue: Arc<JobQueue>,
     fabric_gate: Arc<FabricGate>,
@@ -2550,18 +2781,21 @@ impl EngineWorker {
         Self {
             engine: config.engine,
             ext: config.ext,
+            reset_draft_state: config.reset_draft_state,
             attach_prefix_ex: config.attach_prefix_ex,
             set_seq_images_scoped: config.set_seq_images_scoped,
             purge_scope: config.purge_scope,
             engine_health: config.engine_health,
             eos_token_id: config.eos_token_id,
             spec_enabled: config.spec_enabled,
+            draft_policy: config.draft_policy,
             prefix_cache_enabled: config.prefix_cache_enabled,
             mixed_batch_enabled: config.mixed_batch_enabled,
             max_batch_seqs: config.max_batch_seqs,
             latency_budget: config.latency_budget.clamped(),
             solo_prefill_chunk: config.solo_prefill_chunk,
             text_mode: config.text_mode,
+            tail_pinned: config.tail_pinned,
             broken: config.broken,
             queue: config.queue,
             fabric_gate: config.fabric_gate,
@@ -3015,8 +3249,12 @@ impl EngineWorker {
             return;
         }
         let emitted = std::mem::take(&mut track.emitted_tokens);
-        seq.note_emitted(&emitted, self.speculator.is_some());
-        if let Some(speculator) = &self.speculator
+        let track_suffix = self.draft_policy.gateway_seed_enabled(self.spec_enabled);
+        seq.note_emitted(&emitted, track_suffix);
+        if self
+            .draft_policy
+            .gateway_store_commit_enabled(self.spec_enabled)
+            && let Some(speculator) = &self.speculator
             && let Ok(mut guard) = speculator.lock()
         {
             guard.commit_tokens(seq.scope, &emitted);
@@ -3028,6 +3266,9 @@ impl EngineWorker {
     }
 
     fn seed_drafts_for(&mut self, seq: &ActiveSeq, active_decodes: usize) {
+        if !self.draft_policy.gateway_seed_enabled(self.spec_enabled) {
+            return;
+        }
         let Some(seed) = self.ext.seed_drafts else {
             return;
         };
@@ -3040,7 +3281,10 @@ impl EngineWorker {
         let mut max_k = guard.config().max_spec.clamp(1, MAX_SUFFIX_K as usize);
         let mut drafts: Vec<u32>;
         let source;
-        if let Some(template) = &seq.template
+        if self
+            .draft_policy
+            .gateway_template_enabled(self.spec_enabled)
+            && let Some(template) = &seq.template
             && let Some(draft) = template.match_tail(&seq.tail)
             && !draft.is_empty()
         {
@@ -3049,7 +3293,11 @@ impl EngineWorker {
             }
             drafts = draft.to_vec();
             source = HM_DRAFT_SOURCE_TEMPLATE;
-        } else if let Some(plan) = guard.query(seq.scope, &seq.tail) {
+        } else if self
+            .draft_policy
+            .gateway_suffix_store_enabled(self.spec_enabled)
+            && let Some(plan) = guard.query(seq.scope, &seq.tail)
+        {
             if plan.draft_tokens.is_empty() {
                 return;
             }
@@ -3175,6 +3423,23 @@ impl EngineWorker {
                     id
                 }
             };
+            if let Some(reset) = self.reset_draft_state {
+                // SAFETY: `self.engine.ctx` validity is a constructor invariant
+                // and the call is synchronous on this worker thread.
+                let status = unsafe { reset(self.engine.ctx, seq_id) };
+                if status != 0 {
+                    if status_is_fatal(status) {
+                        self.broken.store(true, Ordering::Release);
+                    }
+                    Self::complete(
+                        job,
+                        Err(BackendError::Rejected(format!(
+                            "hm_engine_reset_draft_state failed with status {status}"
+                        ))),
+                    );
+                    continue;
+                }
+            }
             if request.scope_hash != 0 {
                 self.user_scopes
                     .entry(request.user_id)
@@ -3310,7 +3575,10 @@ impl EngineWorker {
                 model_id: request.model_id,
                 tokenizer_hash: request.tokenizer_hash,
             };
-            if let Some(speculator) = &self.speculator
+            if self
+                .draft_policy
+                .gateway_store_commit_enabled(self.spec_enabled)
+                && let Some(speculator) = &self.speculator
                 && let Ok(mut guard) = speculator.lock()
             {
                 let cap = guard.config().capacity_tokens.max(1);
@@ -3331,12 +3599,17 @@ impl EngineWorker {
                 hasher.extend(&request.input_tokens);
                 hasher
             });
-            let (tail, template) = if self.speculator.is_some() {
+            let (tail, template) = if self.draft_policy.gateway_seed_enabled(self.spec_enabled) {
                 let tail_start = input_len.saturating_sub(64);
-                (
-                    request.input_tokens[tail_start..].to_vec(),
-                    request.template.clone(),
-                )
+                let template = if self
+                    .draft_policy
+                    .gateway_template_enabled(self.spec_enabled)
+                {
+                    request.template.clone()
+                } else {
+                    None
+                };
+                (request.input_tokens[tail_start..].to_vec(), template)
             } else {
                 (Vec::new(), None)
             };
@@ -3375,6 +3648,7 @@ impl EngineWorker {
                 session_hasher,
                 tail,
                 template,
+                tail_pinned: self.tail_pinned,
             });
         }
     }
@@ -4300,7 +4574,16 @@ impl Backend for FfiBackend {
     }
 
     fn supports_seed_drafts(&self) -> bool {
-        self.spec_enabled && self.ext.seed_drafts.is_some()
+        self.spec_enabled
+            && self.draft_policy.gateway_seed_enabled(self.spec_enabled)
+            && self.ext.seed_drafts.is_some()
+    }
+
+    fn supports_template_drafts(&self) -> bool {
+        self.supports_seed_drafts()
+            && self
+                .draft_policy
+                .gateway_template_enabled(self.spec_enabled)
     }
 
     fn attach_speculator(&self, speculator: Arc<Mutex<SuffixSpeculator>>) {
@@ -4592,6 +4875,9 @@ fn load_revoke_scope_symbol(lib: &DlLibrary) -> Result<HmRevokeScopeFn, String> 
 
 impl LiveRuntimeBackend {
     pub fn open(config: &LiveRuntimeConfig) -> Result<Self, String> {
+        let draft_policy = DraftPolicy::from_env()
+            .map_err(|err| format!("invalid HALOMESH_DRAFT_MODE configuration: {err}"))?;
+        let spec_enabled = draft_policy.gateway_spec_enabled(config.spec_enabled);
         let lib = DlLibrary::open(&config.lib_path)?;
         let create: HmEngineCreateFn = lib.required_symbol(c"hm_engine_create")?;
         let destroy: HmEngineDestroyFn = lib.required_symbol(c"hm_engine_destroy")?;
@@ -4607,6 +4893,8 @@ impl LiveRuntimeBackend {
             seed_drafts: lib.optional_symbol(c"hm_engine_seed_drafts")?,
             set_text_mode: lib.optional_symbol(c"hm_engine_set_text_mode")?,
         };
+        let reset_draft_state: Option<HmResetDraftStateFn> =
+            lib.optional_symbol(c"hm_engine_reset_draft_state")?;
         let attach_prefix_ex: Option<AttachPrefixExFn> =
             lib.optional_symbol(c"hm_engine_attach_prefix_ex")?;
         let set_seq_images_scoped: Option<HmSetSeqImagesScopedFn> =
@@ -4761,7 +5049,8 @@ impl LiveRuntimeBackend {
                 .with_extensions(ext)
                 .with_destroy(destroy)
                 .with_eos_token_id(shards_out.eos_token_id)
-                .with_spec_enabled(config.spec_enabled)
+                .with_spec_enabled(spec_enabled)
+                .with_draft_policy(draft_policy)
                 .with_prefix_cache(prefix_cache_enabled)
                 .with_mixed_batch(config.mixed_batch)
                 .with_max_batch_seqs(config.max_batch_seqs)
@@ -4772,6 +5061,9 @@ impl LiveRuntimeBackend {
         };
         if let Some(attach_prefix_ex) = attach_prefix_ex {
             inner = inner.with_attach_prefix_ex(attach_prefix_ex);
+        }
+        if let Some(reset_draft_state) = reset_draft_state {
+            inner = inner.with_reset_draft_state(reset_draft_state);
         }
         if let Some(set_seq_images_scoped) = set_seq_images_scoped {
             inner = inner.with_set_seq_images_scoped(set_seq_images_scoped);
@@ -4811,6 +5103,10 @@ impl Backend for LiveRuntimeBackend {
 
     fn supports_seed_drafts(&self) -> bool {
         self.inner.supports_seed_drafts()
+    }
+
+    fn supports_template_drafts(&self) -> bool {
+        self.inner.supports_template_drafts()
     }
 
     fn attach_speculator(&self, speculator: Arc<Mutex<SuffixSpeculator>>) {
@@ -8400,5 +8696,18 @@ mod tests {
             };
             assert_eq!(classify_rejection(&msg), expected);
         }
+    }
+
+    #[test]
+    fn draft_policy_hybrid_respects_selected_sources_and_rejects_zero() {
+        let p = DraftPolicy::parse(Some("hybrid"), Some("native_ngram"), Some("32")).unwrap();
+        assert!(!p.gateway_template_enabled(true));
+        assert!(!p.gateway_suffix_store_enabled(true));
+        assert!(!p.gateway_seed_enabled(true));
+        let p = DraftPolicy::parse(Some("hybrid"), Some("template"), Some("32")).unwrap();
+        assert!(p.gateway_template_enabled(true));
+        assert!(!p.gateway_suffix_store_enabled(true));
+        assert!(DraftPolicy::parse(Some("hybrid"), None, Some("0")).is_err());
+        assert!(DraftPolicy::parse(Some("suffix_only"), None, Some("0")).is_err());
     }
 }

@@ -24,7 +24,7 @@ use crate::prefix::{
     POOL_ENGRAM, POOL_KV,
 };
 use crate::session::SessionRequest;
-use crate::speculation::{SpecConfig, SuffixSpeculator};
+use crate::speculation::{SpecConfig, SpecScope, SuffixSpeculator};
 use crate::template::DsmlTemplatePlan;
 
 /// Per-active-sequence resident state (sliding-window ring + compressor state).
@@ -818,6 +818,28 @@ impl Scheduler {
 
     pub fn supports_seed_drafts(&self) -> bool {
         self.backend.supports_seed_drafts()
+    }
+
+    pub fn supports_template_drafts(&self) -> bool {
+        self.backend.supports_template_drafts()
+    }
+
+    pub fn reset_draft_scope(&self, scope: &SpecScope) {
+        if let Ok(mut speculator) = self.speculator.lock() {
+            speculator.reset_scope(scope);
+        }
+    }
+
+    pub fn freeze_draft_scope(&self, scope: SpecScope) {
+        if let Ok(mut speculator) = self.speculator.lock() {
+            speculator.freeze_scope(scope);
+        }
+    }
+
+    pub fn unfreeze_draft_scope(&self, scope: &SpecScope) {
+        if let Ok(mut speculator) = self.speculator.lock() {
+            speculator.unfreeze_scope(scope);
+        }
     }
 
     pub fn backend_uses_live_prefix_cache(&self) -> bool {
