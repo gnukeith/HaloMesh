@@ -1,7 +1,4 @@
 #include "runtime_internal.hpp"
-#if HM_NEMO_NANO
-#include "../../hip/grouped.hpp"
-#endif
 #include <hip/hip_runtime.h>
 #include "clock_window.hpp"
 
@@ -1023,12 +1020,10 @@ static hm_engine_status_t lin_f32x(Engine &e, NemoScratch &ws, const TensorRef &
 static hm_engine_status_t lin_f32w(Engine &e, NemoScratch &ws, const TensorRef &w,
                                    const float *x, uint32_t rows, float *full) {
     if (w.replicated) {
-        if (!ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), full, rows, w.rows, w.cols))
-            return HM_ENGINE_E_HIP;
+        ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), full, rows, w.rows, w.cols);
         return HM_ENGINE_OK;
     }
-    if (!ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), ws.f32_local, rows, w.rows, w.cols))
-        return HM_ENGINE_E_HIP;
+    ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), ws.f32_local, rows, w.rows, w.cols);
     return nemo_gather(e, ws, ws.f32_local, w.rows, 0, rows, w.glob_rows, full, w.glob_rows);
 }
 
@@ -1254,8 +1249,7 @@ static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_toke
                 if (!ops::nemo_linear(ws.x, L.idx_proj.ptr, ws.idx_w, rows, nemo::kIdxHeads,
                                   nemo::kD, nemo::kIdxHeads)) return HM_ENGINE_E_HIP;
 #else
-                if (!ops::f32w_mm(ws.x, pf(L.idx_proj), ws.idx_w, rows, nemo::kIdxHeads, nemo::kD))
-                    return HM_ENGINE_E_HIP;
+                ops::f32w_mm(ws.x, pf(L.idx_proj), ws.idx_w, rows, nemo::kIdxHeads, nemo::kD);
 #endif
                 ops::scale_f32(ws.idx_w, size_t(rows) * nemo::kIdxHeads, nemo::kIdxProjScale);
             }
@@ -1373,24 +1367,16 @@ static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_toke
                             const unsigned n = down ? nemo::kLatent : nemo::kMoeF;
                             const unsigned k = down ? nemo::kMoeF : nemo::kLatent;
 #if HM_NEMO_NANO
-                            // expert_batch_end caps m at kMaxRows. Both buffers hold
-                            // kMaxRows*kLatent floats. The same stream finishes all
-                            // up reads before down overwrites its output buffer.
-                            const hm::ExpertGather gather{rows, ri + off, ws.expert_in, ws.expert_down};
-                            return hm::project_experts_f32(ctx, x, L.experts.data() + ei,
-                                host.offset + ei, end - ei, y, m, n, k, down, down ? nullptr : &gather);
+                            return hm_mxfp4_experts_f32(ctx, x, L.experts.data() + ei,
+                                                        host.offset + ei, end - ei, y, m, n, k, down);
 #else
                             const auto w = down ? L.experts[ei].w2 : L.experts[ei].w1;
                             return m == 1 ? hm_mxfp4_gemv_f32(ctx, x, w, {}, y, HM_FP32, n, k)
                                           : hm_mxfp4_gemm_wmma_f32(ctx, x, w, y, HM_FP32, m, n, k);
 #endif
                         };
-#if HM_NEMO_NANO
-                        if (project(ws.mixed, ws.expert_mid, false) != HM_OK) return HM_ENGINE_E_HIP;
-#else
                         ops::gather_rows_f32(ws.mixed, nemo::kLatent, ri + off, m, ws.expert_in);
                         if (project(ws.expert_in, ws.expert_mid, false) != HM_OK) return HM_ENGINE_E_HIP;
-#endif
                         ops::relu2_f32_inplace(ws.expert_mid, size_t(m) * nemo::kMoeF);
                         if (project(ws.expert_mid, ws.expert_down, true) != HM_OK) return HM_ENGINE_E_HIP;
                         ops::store_weighted_slots(ws.expert_down, rd + off, rw + off,

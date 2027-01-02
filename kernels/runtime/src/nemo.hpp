@@ -142,7 +142,7 @@ hm_engine_status_t tokenizer_load_nemo(Engine &e, const nemo::TokenizerMeta &met
 
 // device glue (runtime_ops.hip)
 namespace ops {
-bool f32w_mm(const float *x, const float *w, float *y, uint32_t m, uint32_t n, uint32_t k);
+void f32w_mm(const float *x, const float *w, float *y, uint32_t m, uint32_t n, uint32_t k);
 #if HM_NEMO_NANO
 void weighted_row(const float *down, const float *host_weights, float *dst);
 void q8_embed(const TensorRef &w, const uint32_t *tokens, float *out, uint32_t rows);
