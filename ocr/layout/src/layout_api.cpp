@@ -207,6 +207,14 @@ hm_ocr_status_t vtable_detect_page(void *ctx,
         scrub_vector(fwd.relative_order_logits);
         scrub_vector(fwd.successor_order_logits);
 
+        if (!hm::layout::validate_postprocess_finite(post, err_str)) {
+            for (auto &dr : post.regions) scrub_vector(dr.rectified_rgb);
+            post.regions.clear();
+            scrub_bytes(&post.warp_params, sizeof(post.warp_params));
+            write_err(err, err_len, err_str);
+            return HM_OCR_ERR_NUMERIC;
+        }
+
         auto tok = std::make_unique<ResultToken>();
         tok->owner_id = owner_id;
         tok->warp_params = post.warp_params;
@@ -215,7 +223,8 @@ hm_ocr_status_t vtable_detect_page(void *ctx,
 
         for (auto &dr : post.regions) {
             hm_ocr_layout_region_t reg{};
-            reg.reading_order = dr.reading_order;
+            // The OCR ABI requires contiguous region indices even for tied query ranks.
+            reg.reading_order = static_cast<uint32_t>(tok->regions.size());
             reg.class_id = dr.class_id;
             reg.suggested_task = dr.suggested_task;
             reg.score = dr.score;

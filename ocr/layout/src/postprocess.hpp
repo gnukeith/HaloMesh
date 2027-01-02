@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace hm::layout {
@@ -82,5 +83,8 @@ PostprocessResult postprocess_layout(const ForwardOutput &fwd,
                                      uint32_t page_w,
                                      uint32_t page_h,
                                      uint32_t src_stride);
+
+// Reject any non-finite score, box, quad coordinate, or warp parameter before publishing output.
+bool validate_postprocess_finite(const PostprocessResult &post, std::string &err);
 
 } // namespace hm::layout

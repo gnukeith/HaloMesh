@@ -799,7 +799,9 @@ PostprocessResult postprocess_layout(const ForwardOutput &fwd,
 
     std::vector<std::pair<float, size_t>> scored(total);
     for (size_t idx = 0; idx < total; ++idx) {
-        scored[idx] = {ops::sigmoid_f32(fwd.logits[idx]), idx};
+        // Torch scores negative logits using the same reciprocal form as
+        // positive logits. Rewriting the ratio can flip a threshold tie.
+        scored[idx] = {ops::sigmoid_element_f32(fwd.logits[idx], idx, total), idx};
     }
     std::partial_sort(scored.begin(), scored.begin() + static_cast<ptrdiff_t>(nq), scored.end(),
                       [](const auto &a, const auto &b) {
@@ -812,7 +814,7 @@ PostprocessResult postprocess_layout(const ForwardOutput &fwd,
     const float fw = static_cast<float>(page_w);
     const float fh = static_cast<float>(page_h);
     for (size_t i = 0; i < nq; ++i) {
-        if (scored[i].first <= opt.score_threshold) break;
+        if (scored[i].first < opt.score_threshold) break;
         const size_t flat = scored[i].second;
         const uint32_t qidx = static_cast<uint32_t>(flat / nc);
         const uint32_t cid = static_cast<uint32_t>(flat % nc);
@@ -1008,10 +1010,13 @@ PostprocessResult postprocess_layout(const ForwardOutput &fwd,
 
     const uint32_t stride = (src_stride == 0) ? (page_w * 3u) : src_stride;
     res.regions.reserve(cands.size());
-    uint32_t final_order = 0;
+    // Labels from the same query share a rank. Compact gaps left by filters.
+    uint32_t final_order = 0, previous_rank = 0;
     for (const auto &c : cands) {
+        if (!res.regions.empty() && c.order_rank != previous_rank) ++final_order;
+        previous_rank = c.order_rank;
         DecodedRegion dr;
-        dr.reading_order = final_order++;
+        dr.reading_order = final_order;
         dr.class_id = c.class_id;
         dr.suggested_task = hm_layout_suggested_task(
             c.class_id, opt.use_chart_recognition ? 1u : 0u, opt.use_seal_recognition ? 1u : 0u);
@@ -1034,6 +1039,43 @@ PostprocessResult postprocess_layout(const ForwardOutput &fwd,
     }
 
     return res;
+}
+
+bool validate_postprocess_finite(const PostprocessResult &post, std::string &err) {
+    if (post.warp_params.valid) {
+        const float wp[5] = {
+            post.warp_params.roll_deg,
+            post.warp_params.quadrant_conf,
+            post.warp_params.shear_deg,
+            post.warp_params.kx,
+            post.warp_params.ky,
+        };
+        for (float v : wp) {
+            if (!std::isfinite(v)) {
+                err = "non-finite postprocess warp_params";
+                return false;
+            }
+        }
+    }
+    for (const auto &r : post.regions) {
+        if (!std::isfinite(r.score)) {
+            err = "non-finite postprocess region score";
+            return false;
+        }
+        for (float v : r.bbox_xyxy) {
+            if (!std::isfinite(v)) {
+                err = "non-finite postprocess bbox_xyxy";
+                return false;
+            }
+        }
+        for (float v : r.quad_xy) {
+            if (!std::isfinite(v)) {
+                err = "non-finite postprocess quad_xy";
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 } // namespace hm::layout

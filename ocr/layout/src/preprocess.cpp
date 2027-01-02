@@ -9,15 +9,14 @@ namespace hm::layout {
 
 namespace {
 
-// Keys cubic kernel with a = -0.75 (matches PyTorch/torchvision bicubic antialias=False
-// and OpenCV INTER_CUBIC).
-inline float cubic_weight_m075(float x) noexcept {
-    const float ax = std::fabs(x);
+// Match the CPU float32 bicubic path. Fusing the final addition or normalizing
+// the four weights can change which side of a half-integer a pixel lands on.
+inline float cubic_weight_m075(float ax) noexcept {
     if (ax <= 1.0f) {
-        return ((1.25f * ax - 2.25f) * ax) * ax + 1.0f;
+        return std::fma(1.25f, ax, -2.25f) * ax * ax + 1.0f;
     }
     if (ax < 2.0f) {
-        return (((-0.75f * ax + 3.75f) * ax) - 6.0f) * ax + 3.0f;
+        return std::fma(std::fma(-0.75f, ax, 3.75f), ax, -6.0f) * ax + 3.0f;
     }
     return 0.0f;
 }
@@ -29,27 +28,28 @@ struct CubicTap4 {
 
 std::vector<CubicTap4> build_cubic_taps(uint32_t in_size, uint32_t out_size) {
     std::vector<CubicTap4> taps(out_size);
-    const double scale = static_cast<double>(in_size) / static_cast<double>(out_size);
+    const float scale = static_cast<float>(in_size) / static_cast<float>(out_size);
     const int32_t max_idx = static_cast<int32_t>(in_size) - 1;
     for (uint32_t o = 0; o < out_size; ++o) {
-        const double src = (static_cast<double>(o) + 0.5) * scale - 0.5;
+        const float src = std::fma(static_cast<float>(o) + 0.5f, scale, -0.5f);
         const int32_t base = static_cast<int32_t>(std::floor(src));
-        const float u = static_cast<float>(src - static_cast<double>(base));
+        const float u = src - static_cast<float>(base);
+        const float v = 1.0f - u;
+        const float distance[4] = {1.0f + u, u, v, 1.0f + v};
         CubicTap4 t{};
-        float wsum = 0.0f;
         for (int k = 0; k < 4; ++k) {
             const int32_t raw = base + (k - 1);
             t.idx[k] = std::clamp(raw, int32_t{0}, max_idx);
-            t.w[k] = cubic_weight_m075(u - static_cast<float>(k - 1));
-            wsum += t.w[k];
-        }
-        if (wsum != 0.0f) {
-            const float inv = 1.0f / wsum;
-            for (int k = 0; k < 4; ++k) t.w[k] *= inv;
+            t.w[k] = cubic_weight_m075(distance[k]);
         }
         taps[o] = t;
     }
     return taps;
+}
+
+inline float dot4(float w0, float w1, float w2, float w3,
+                  float p0, float p1, float p2, float p3) noexcept {
+    return std::fma(w3, p3, std::fma(w2, p2, std::fma(w0, p0, w1 * p1)));
 }
 
 void resample_row_h(const uint8_t *src_row,
@@ -63,12 +63,9 @@ void resample_row_h(const uint8_t *src_row,
         const uint8_t *p2 = src_row + static_cast<size_t>(t.idx[2]) * 3u;
         const uint8_t *p3 = src_row + static_cast<size_t>(t.idx[3]) * 3u;
         const float w0 = t.w[0], w1 = t.w[1], w2 = t.w[2], w3 = t.w[3];
-        dst_row[x * 3u + 0u] = w0 * static_cast<float>(p0[0]) + w1 * static_cast<float>(p1[0]) +
-                               w2 * static_cast<float>(p2[0]) + w3 * static_cast<float>(p3[0]);
-        dst_row[x * 3u + 1u] = w0 * static_cast<float>(p0[1]) + w1 * static_cast<float>(p1[1]) +
-                               w2 * static_cast<float>(p2[1]) + w3 * static_cast<float>(p3[1]);
-        dst_row[x * 3u + 2u] = w0 * static_cast<float>(p0[2]) + w1 * static_cast<float>(p1[2]) +
-                               w2 * static_cast<float>(p2[2]) + w3 * static_cast<float>(p3[2]);
+        for (size_t c = 0; c < 3; ++c) {
+            dst_row[x * 3u + c] = dot4(w0, w1, w2, w3, p0[c], p1[c], p2[c], p3[c]);
+        }
     }
 }
 
@@ -175,9 +172,9 @@ hm_ocr_status_t preprocess_rgb8_to_chw_f32(const uint8_t *rgb,
 
         for (uint32_t x = 0; x < out_w; ++x) {
             const size_t i0 = static_cast<size_t>(x) * 3u;
-            const float vr = wy0 * r0[i0 + 0u] + wy1 * r1[i0 + 0u] + wy2 * r2[i0 + 0u] + wy3 * r3[i0 + 0u];
-            const float vg = wy0 * r0[i0 + 1u] + wy1 * r1[i0 + 1u] + wy2 * r2[i0 + 1u] + wy3 * r3[i0 + 1u];
-            const float vb = wy0 * r0[i0 + 2u] + wy1 * r1[i0 + 2u] + wy2 * r2[i0 + 2u] + wy3 * r3[i0 + 2u];
+            const float vr = dot4(wy0, wy1, wy2, wy3, r0[i0], r1[i0], r2[i0], r3[i0]);
+            const float vg = dot4(wy0, wy1, wy2, wy3, r0[i0 + 1u], r1[i0 + 1u], r2[i0 + 1u], r3[i0 + 1u]);
+            const float vb = dot4(wy0, wy1, wy2, wy3, r0[i0 + 2u], r1[i0 + 2u], r2[i0 + 2u], r3[i0 + 2u]);
 
             // Match PPDocLayoutV4ImageProcessor: round-to-even + clamp [0, 255] uint8 before rescale.
             const float qr = std::clamp(std::nearbyintf(vr), 0.0f, 255.0f);
