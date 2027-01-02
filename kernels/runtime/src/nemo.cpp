@@ -878,15 +878,9 @@ static hm_engine_status_t nemo_gather_qkvg(Engine &e, NemoScratch &ws, const Nem
                           {l.wg, ws.f32_gate, gate}};
     uint32_t col = 0;
     for (const auto &p : parts) {
-        const auto &w = p.w;
-        if (!w.replicated || w.rows % 96) return HM_ENGINE_E_PROTOCOL;
-        const auto view = nemo::projection_rows(w.rows, w.bytes, e.cfg.rank, rows);
-        const bool local = rows == 1;
-        ops::nemo_linear(ws.x, w.ptr + view.byte_offset, local ? p.dst : ws.mixed + col,
-                         rows, view.count, w.cols, local ? p.stride : nemo::kConvCh);
-        col += view.count;
+        ops::nemo_linear(ws.x, p.w.ptr, ws.mixed + col, rows, p.w.rows, p.w.cols, nemo::kConvCh);
+        col += p.w.rows;
     }
-    if (rows == 1) return HM_ENGINE_OK;
     auto stream = static_cast<hipStream_t>(e.stream);
     for (uint32_t start = 0; start < rows; start += chunk) {
         const uint32_t n = std::min(chunk, rows - start);
@@ -902,14 +896,14 @@ static hm_engine_status_t nemo_gather_qkvg(Engine &e, NemoScratch &ws, const Nem
         const auto *src = ws.ag_host;
         for (const auto &p : parts) {
             float *dst = p.dst + size_t(start) * p.stride;
-            const size_t width = (p.w.rows / 3) * sizeof(float);
+            const size_t width = p.w.rows * sizeof(float);
             // One row turns the three rank slices into a single pitched copy.
             if (n == 1) {
                 if (hipMemcpy2DAsync(dst, width, src, pitch, width, 3, hipMemcpyHostToDevice,
                                      stream) != hipSuccess) return HM_ENGINE_E_HIP;
             } else {
                 for (unsigned r = 0; r < 3; ++r)
-                    if (hipMemcpy2DAsync(dst + r * (p.w.rows / 3), p.stride * sizeof(float),
+                    if (hipMemcpy2DAsync(dst + r * p.w.rows, p.stride * sizeof(float),
                                          src + offsets[r], pitch, width, n, hipMemcpyHostToDevice,
                                          stream) != hipSuccess) return HM_ENGINE_E_HIP;
             }
@@ -993,29 +987,24 @@ static hm_engine_status_t nemo_ordered_route_reduce(Engine &e, NemoScratch &ws,
 static hm_engine_status_t lin_f32x(Engine &e, NemoScratch &ws, const TensorRef &w,
                                    const float *x, uint32_t rows, float *full,
                                    uint32_t dst_stride, uint32_t dst_col) {
-    if (HM_NEMO_NANO && !w.replicated) return HM_ENGINE_E_PROTOCOL;
-    const auto view = nemo::projection_rows(w.rows, w.bytes, e.cfg.rank, rows);
-    const auto *wp = w.ptr + view.byte_offset;
-    if (w.replicated && view.count == w.rows) {
+    const auto *wp = w.ptr;
+    if (w.replicated) {
         ops::nemo_linear(x, wp, full + dst_col, rows, w.rows, w.cols, dst_stride);
         return HM_ENGINE_OK;
     }
-    ops::nemo_linear(x, wp, ws.f32_local, rows, view.count, w.cols, view.count);
-    return nemo_gather(e, ws, ws.f32_local, view.count, 0, rows, w.glob_rows, full + dst_col,
+    ops::nemo_linear(x, wp, ws.f32_local, rows, w.rows, w.cols, w.rows);
+    return nemo_gather(e, ws, ws.f32_local, w.rows, 0, rows, w.glob_rows, full + dst_col,
                        dst_stride);
 }
 
 static hm_engine_status_t lin_f32w(Engine &e, NemoScratch &ws, const TensorRef &w,
                                    const float *x, uint32_t rows, float *full) {
-    if (HM_NEMO_NANO && !w.replicated) return HM_ENGINE_E_PROTOCOL;
-    const auto view = nemo::projection_rows(w.rows, w.bytes, e.cfg.rank, rows);
-    const auto *wp = reinterpret_cast<const float *>(w.ptr + view.byte_offset);
-    if (w.replicated && view.count == w.rows) {
-        ops::f32w_mm(x, wp, full, rows, w.rows, w.cols);
+    if (w.replicated) {
+        ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), full, rows, w.rows, w.cols);
         return HM_ENGINE_OK;
     }
-    ops::f32w_mm(x, wp, ws.f32_local, rows, view.count, w.cols);
-    return nemo_gather(e, ws, ws.f32_local, view.count, 0, rows, w.glob_rows, full, w.glob_rows);
+    ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), ws.f32_local, rows, w.rows, w.cols);
+    return nemo_gather(e, ws, ws.f32_local, w.rows, 0, rows, w.glob_rows, full, w.glob_rows);
 }
 
 static hm_engine_status_t nemo_ensure_pages(Engine &e, SeqState &s, uint32_t p0, uint32_t cnt) {

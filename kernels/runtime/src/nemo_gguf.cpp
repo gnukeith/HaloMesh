@@ -479,36 +479,36 @@ std::vector<BindSpec> expected_2d_binds() {
     const uint32_t D = kD;
     // Nano can compute these complete rows locally. Their dot products keep
     // the same input order while avoiding a gather after each projection.
-    constexpr S projection = HM_NEMO_NANO ? S::Full : S::Row32;
+    constexpr S small = HM_NEMO_NANO ? S::Full : S::Row32;
     add("token_embd.weight", kWeightDt, kV, D, S::Col32);
     add("output.weight", kWeightDt, kV, D, S::Row32);
     for (int i = 0; i < kLayers; ++i) {
         auto p = "blk." + std::to_string(i) + ".";
         const auto &ls = layer_shapes()[i];
         if (ls.recurrent) {
-            add(p + "attn_q.weight", kWeightDt, kGdpH * kGdpD, D, projection);
-            add(p + "attn_k.weight", kWeightDt, kGdpH * kGdpD * kGdpR, D, projection);
-            add(p + "attn_v.weight", kWeightDt, kGdpH * kGdpV * kGdpR, D, projection);
-            add(p + "attn_output.weight", kWeightDt, D, kGdpH * kGdpV, projection);
-            add(p + "attn_gate.weight", kWeightDt, kGdpH * kGdpV, D, projection);
+            add(p + "attn_q.weight", kWeightDt, kGdpH * kGdpD, D, S::Row32);
+            add(p + "attn_k.weight", kWeightDt, kGdpH * kGdpD * kGdpR, D, S::Row32);
+            add(p + "attn_v.weight", kWeightDt, kGdpH * kGdpV * kGdpR, D, S::Row32);
+            add(p + "attn_output.weight", kWeightDt, D, kGdpH * kGdpV, small);
+            add(p + "attn_gate.weight", kWeightDt, kGdpH * kGdpV, D, S::Row32);
             // alpha/beta are replicated: their row counts are not multiples of 32.
         } else {
-            add(p + "attn_q.weight", kWeightDt, kHeads * kHeadDim, D, projection);
-            add(p + "attn_k.weight", kWeightDt, kHeadDim, D, projection);
-            add(p + "attn_v.weight", kWeightDt, kHeadDim, D, projection);
-            add(p + "attn_output.weight", kWeightDt, D, kHeads * kHeadDim, projection);
-            add(p + "indexer.attn_q_b.weight", kWeightDt, kIdxDim * kIdxHeads, D, projection);
-            add(p + "indexer.attn_k.weight", kWeightDt, kIdxDim, D, projection);
+            add(p + "attn_q.weight", kWeightDt, kHeads * kHeadDim, D, S::Row32);
+            add(p + "attn_k.weight", kWeightDt, kHeadDim, D, small);
+            add(p + "attn_v.weight", kWeightDt, kHeadDim, D, small);
+            add(p + "attn_output.weight", kWeightDt, D, kHeads * kHeadDim, S::Row32);
+            add(p + "indexer.attn_q_b.weight", kWeightDt, kIdxDim * kIdxHeads, D, S::Row32);
+            add(p + "indexer.attn_k.weight", kWeightDt, kIdxDim, D, small);
         }
         if (ls.moe) {
-            add(p + "ffn_gate_inp.weight", kGgufF32, kExperts, D, projection);
-            add(p + "ffn_latent_down.weight", kWeightDt, kLatent, D, projection);
-            add(p + "ffn_latent_up.weight", kWeightDt, D, kLatent, projection);
+            add(p + "ffn_gate_inp.weight", kGgufF32, kExperts, D, small);
+            add(p + "ffn_latent_down.weight", kWeightDt, kLatent, D, small);
+            add(p + "ffn_latent_up.weight", kWeightDt, D, kLatent, small);
             add(p + "ffn_up_shexp.weight", kWeightDt, kMoeF, D, S::Row32);
             add(p + "ffn_down_shexp.weight", kWeightDt, D, kMoeF, S::Col32);
         } else if (ls.dense) {
-            add(p + "ffn_up.weight", kWeightDt, kDenseF, D, projection);
-            add(p + "ffn_down.weight", kWeightDt, D, kDenseF, projection);
+            add(p + "ffn_up.weight", kWeightDt, kDenseF, D, S::Row32);
+            add(p + "ffn_down.weight", kWeightDt, D, kDenseF, S::Row32);
         }
     }
     return v;
@@ -825,6 +825,11 @@ RankSlice plan_slice(const TensorMeta &t, uint32_t rank, Split split) {
     s.glob_rows = N;
     s.glob_cols = K;
     if (!row) return s; // this dtype cannot store a row of K values
+    auto ext = [&](uint32_t total, uint32_t &local, uint32_t &off) {
+        uint32_t blocks = total / 32, base = blocks / 3, rem = blocks % 3;
+        local = (base + (rank < rem ? 1u : 0u)) * 32;
+        off = (rank * base + (rank < rem ? rank : rem)) * 32;
+    };
     if (split == Split::Full) {
         s.replicated = true;
         s.rows = N; s.cols = K; s.row_off = 0; s.col_off = 0;
@@ -835,7 +840,7 @@ RankSlice plan_slice(const TensorMeta &t, uint32_t rank, Split split) {
         return s;
     }
     if (split == Split::Row32) {
-        split_blocks(N, rank, s.rows, s.row_off);
+        ext(N, s.rows, s.row_off);
         s.cols = K;
         s.col_off = 0;
         s.src_off = t.abs_off + uint64_t(s.row_off) * row;
@@ -849,7 +854,7 @@ RankSlice plan_slice(const TensorMeta &t, uint32_t rank, Split split) {
     s.rows = N;
     s.col_off = 0;
     uint32_t lc = 0;
-    split_blocks(K, rank, lc, s.col_off);
+    ext(K, lc, s.col_off);
     s.cols = lc;
     s.src_off = t.abs_off + row_bytes(t.dtype, s.col_off);
     s.src_row_bytes = row_bytes(t.dtype, lc);
