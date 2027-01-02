@@ -151,9 +151,7 @@ impl AudioBackend for MockAudio {
                 bytes.to_vec(),
             ));
         }
-        Ok(AudioResult {
-            text: self.reply.clone(),
-        })
+        Ok(AudioResult::from_text(self.reply.clone()))
     }
 }
 
@@ -1475,6 +1473,155 @@ async fn armor_timeout_cancels_worker_and_releases_burst_guard() {
     assert!(!scheduler.fabric_gate().burst_active());
     assert_eq!(scheduler.fabric_gate().burst_waiting(), 0);
     assert!(scheduler.fabric_gate().try_enter_decode().is_some());
+    server.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct RejectingBackend {
+    detail: String,
+    calls: AtomicU64,
+}
+
+impl Backend for RejectingBackend {
+    fn submit_batch(
+        &self,
+        _ticket: &DispatchTicket,
+        _request: &BatchRequest,
+        _sink: &dyn TokenSink,
+    ) -> Result<BatchResult, BackendError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Err(BackendError::Rejected(self.detail.clone()))
+    }
+}
+
+fn rejection_reference(message: &str) -> String {
+    let reference = message
+        .strip_prefix("model backend rejected request (reference ")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .expect("rejection message must use generic prefix with reference wrapper");
+    let hex = reference
+        .strip_prefix("chatcmpl-")
+        .expect("rejection reference must use completion id prefix");
+    assert_eq!(hex.len(), 24, "rejection reference hex must be 24 chars");
+    assert!(
+        hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "rejection reference must be lowercase hex"
+    );
+    reference.to_owned()
+}
+
+#[tokio::test]
+async fn backend_rejection_contract_for_vision_requests() {
+    let dir = temp_dir("reject-contract");
+    let keys =
+        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
+    let user = keys.add_key(Some(94), true, false).expect("user");
+    let key = user.raw_key.clone();
+    let detail = "SECRET_BACKEND_DETAIL /srv/private/model.bin data:image/png;base64,AAAA x-request-id=HEADER_ID_CANARY";
+    let backend = Arc::new(RejectingBackend {
+        detail: detail.to_owned(),
+        calls: AtomicU64::new(0),
+    });
+    let state = make_state(
+        keys,
+        backend.clone(),
+        Arc::new(UnavailableArmor),
+        Arc::new(UnavailableAudio),
+        AppConfig {
+            vision_enabled: true,
+            ..AppConfig::default()
+        },
+    );
+    let (addr, server) = spawn(state).await;
+    let bearer = format!("Bearer {key}");
+    let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let canaries = [
+        ("backend_detail", detail),
+        ("backend_detail_marker", "SECRET_BACKEND_DETAIL"),
+        ("prompt", "PROMPT_SECRET_CANARY"),
+        ("model", "MODEL_SECRET_CANARY"),
+        ("header_id", "HEADER_ID_CANARY"),
+        ("media_type", "data:image/png"),
+        ("encoding", "base64"),
+        ("path", "/srv/private"),
+        ("api_key", key.as_str()),
+    ];
+    let assert_absent = |text: &str, include_model: bool| {
+        for &(label, needle) in &canaries {
+            if !include_model && label == "model" {
+                continue;
+            }
+            assert!(!text.contains(needle), "sensitive field leaked: {label}");
+        }
+    };
+
+    let mut references = Vec::new();
+    for stream in [false, true] {
+        let req_body = format!(
+            r#"{{"model":"MODEL_SECRET_CANARY","messages":[{{"role":"user","content":[{{"type":"text","text":"PROMPT_SECRET_CANARY describe"}},{{"type":"image_url","image_url":{{"url":"{png}","detail":"high"}}}}]}}],"max_tokens":4,"stream":{stream}}}"#
+        );
+        let (status, head, response) = http_request(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[
+                ("Authorization", bearer.as_str()),
+                ("X-Request-Id", "HEADER_ID_CANARY"),
+            ],
+            "application/json",
+            req_body.as_bytes(),
+        )
+        .await;
+        assert_eq!(status, if stream { 200 } else { 500 });
+        assert_absent(&head, true);
+        let body = String::from_utf8(response).expect("utf8 response");
+        assert_absent(&format!("{head}\n{body}"), !stream);
+
+        let (error_obj, role_id) = if stream {
+            assert!(
+                head.to_ascii_lowercase().contains("text/event-stream"),
+                "streaming response must be SSE"
+            );
+            let events: Vec<serde_json::Value> = sse_events(&body)
+                .into_iter()
+                .filter(|event| event != "[DONE]")
+                .map(|event| serde_json::from_str(&event).expect("SSE event JSON"))
+                .collect();
+            let role = events
+                .iter()
+                .find(|event| event["choices"][0]["delta"]["role"] == "assistant")
+                .expect("SSE role event present");
+            assert_eq!(role["model"].as_str(), Some("MODEL_SECRET_CANARY"));
+            let error = events
+                .iter()
+                .find_map(|event| event.get("error"))
+                .expect("SSE error object present")
+                .clone();
+            assert!(error.get("model").is_none());
+            assert!(!error.to_string().contains("MODEL_SECRET_CANARY"));
+            (error, role["id"].as_str().map(str::to_owned))
+        } else {
+            let json: serde_json::Value = serde_json::from_str(&body).expect("error json");
+            (json["error"].clone(), None)
+        };
+        assert_eq!(error_obj["type"], "server_error");
+        assert_eq!(error_obj["code"], 500);
+        let reference = rejection_reference(
+            error_obj["message"]
+                .as_str()
+                .expect("rejection error message string"),
+        );
+        if let Some(id) = role_id {
+            assert_eq!(
+                id, reference,
+                "SSE rejection reference must match role chunk completion id"
+            );
+        }
+        references.push(reference);
+    }
+    assert_ne!(references[0], references[1]);
+    assert_eq!(backend.calls.load(Ordering::Relaxed), 2);
+
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
