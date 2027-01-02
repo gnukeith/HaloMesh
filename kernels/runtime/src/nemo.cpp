@@ -1403,8 +1403,13 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
                                       s->rng);
             } else {
                 Rng rng = filtered_rng(sp.seed, plan.step_id, s->seq_id, s->emitted);
-                token = sample_logits(head_h + size_t(i) * nemo::kV, nemo::kV,
-                                      sp.temperature, sp.top_k, sp.top_p, rng);
+                const auto *logits = head_h + size_t(i) * nemo::kV;
+#if HM_NEMO_NANO
+                if (spec_unfiltered(sp))
+                    token = host.sample_full(logits, sp.temperature, rng);
+                else
+#endif
+                    token = sample_logits(logits, nemo::kV, sp.temperature, sp.top_k, sp.top_p, rng);
             }
             if (token >= uint32_t(nemo::kV)) return HM_ENGINE_E_PROTOCOL;
             sink.emit(*s, plan.rows[r].slot_index, token);

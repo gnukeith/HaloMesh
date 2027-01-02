@@ -203,6 +203,60 @@ double Rng::exponential() {
     return -std::log(u);
 }
 
+#if HM_NEMO_NANO
+// For unfiltered Nano sampling the reference visits every token in
+// descending score order. A positive temperature preserves the ordering
+// of finite binary32 scores when scaled in binary64. Equal keys retain
+// ascending token IDs, including the two encodings of zero.
+uint32_t NemoHost::sample_full(const float *logits, float temperature, Rng &rng) {
+    static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559);
+    if (!(temperature > 0.f) || !std::isfinite(temperature)) return nemo::kV;
+    auto key = [](float x) {
+        uint32_t bits;
+        std::memcpy(&bits, &x, sizeof bits);
+        if (x == 0.f) bits = 0;
+        return (bits >> 31) ? bits : (~bits ^ 0x80000000u);
+    };
+    constexpr unsigned n = nemo::kV;
+    uint32_t counts[3][2048]{};
+    for (unsigned i = 0; i < n; ++i) {
+        if (!std::isfinite(logits[i])) return n;
+        uint32_t k = key(logits[i]);
+        ++counts[0][k & 2047];
+        ++counts[1][(k >> 11) & 2047];
+        ++counts[2][k >> 22];
+    }
+    for (auto &row : counts) {
+        uint32_t base = 0;
+        for (auto &count : row) {
+            const auto size = count;
+            count = base;
+            base += size;
+        }
+    }
+    for (unsigned i = 0; i < n; ++i)
+        sort_a[counts[0][key(logits[i]) & 2047]++] = i;
+    for (uint32_t i : sort_a)
+        sort_b[counts[1][(key(logits[i]) >> 11) & 2047]++] = i;
+    for (uint32_t i : sort_b)
+        sort_a[counts[2][key(logits[i]) >> 22]++] = i;
+    const double inv = 1.0 / double(std::max(temperature, 1e-5f));
+    const double largest = double(logits[sort_a[0]]) * inv;
+    double total = 0.0;
+    for (unsigned j = 0; j < n; ++j) {
+        full_weight[j] = std::exp(double(logits[sort_a[j]]) * inv - largest);
+        total += full_weight[j];
+    }
+    const double u = rng.uniform01() * total;
+    double acc = 0.0;
+    for (unsigned j = 0; j < n; ++j) {
+        acc += full_weight[j];
+        if (u < acc) return sort_a[j];
+    }
+    return sort_a[n - 1];
+}
+#endif
+
 uint32_t sample_logits(const float *logits, int n, float temperature, uint32_t top_k, float top_p,
                        Rng &rng, uint32_t *tie_token) {
     if (n <= 0) return 0;
@@ -220,39 +274,67 @@ uint32_t sample_logits(const float *logits, int n, float temperature, uint32_t t
     };
     if (!(temperature > 0.f)) return argmax();
     double inv_t = 1.0 / double(std::max(temperature, 1e-5f));
-    double maxv = double(logits[0]) * inv_t;
-    for (int i = 1; i < n; ++i) {
-        double v = double(logits[i]) * inv_t;
-        if (v > maxv) maxv = v;
-    }
     int keep = n;
     if (top_k > 0 && int(top_k) < keep) keep = int(top_k);
     if (keep < 1) keep = 1;
     bool use_top_p = (top_p > 0.f && top_p < 1.f);
     struct Cand { double k; double w; int id; };
-    std::vector<Cand> hot;
-    hot.reserve(512);
-    double sum_all = 0.0;
-    double hot_cut = maxv - 18.0;
-    for (int i = 0; i < n; ++i) {
-        double kv = double(logits[i]) * inv_t;
-        double d = kv - maxv;
-        double w = std::exp(d);
-        sum_all += w;
-        if (kv >= hot_cut) hot.push_back({kv, w, i});
-    }
     auto cmp_cand = [](const Cand &a, const Cand &b) {
         if (a.k != b.k) return a.k > b.k;
         return a.id < b.id;
     };
+    constexpr int small_k = 64;
+    std::array<Cand, 4 * small_k> top;
+    std::vector<Cand> storage;
+    std::span<Cand> hot;
+    double maxv, sum_all = 0.0;
+    // With strict top-k truncation the top-p denominator uses only the
+    // sorted prefix. Compact in batches to bound work on ascending logits.
+    const bool sorted = keep < n && keep <= small_k &&
+        std::all_of(logits, logits + n, [](float x) { return std::isfinite(x); });
+    if (sorted) {
+        double cutoff = -std::numeric_limits<double>::infinity();
+        size_t count = 0;
+        for (int i = 0; i < n; ++i) {
+            double key = double(logits[i]) * inv_t;
+            if (key <= cutoff) continue; // Later ids lose equal-key ties.
+            top[count++] = {key, 0.0, i};
+            if (count == top.size()) {
+                std::nth_element(top.begin(), top.begin() + keep - 1, top.end(), cmp_cand);
+                count = keep;
+                cutoff = top[keep - 1].k;
+            }
+        }
+        std::partial_sort(top.begin(), top.begin() + keep, top.begin() + count, cmp_cand);
+        hot = std::span(top).first(keep);
+        maxv = hot.front().k;
+        for (auto &c : hot) c.w = std::exp(c.k - maxv);
+    } else {
+        maxv = double(logits[0]) * inv_t;
+        for (int i = 1; i < n; ++i) {
+            double v = double(logits[i]) * inv_t;
+            if (v > maxv) maxv = v;
+        }
+        storage.reserve(512);
+        double hot_cut = maxv - 18.0;
+        for (int i = 0; i < n; ++i) {
+            double kv = double(logits[i]) * inv_t;
+            double w = std::exp(kv - maxv);
+            sum_all += w;
+            if (kv >= hot_cut) storage.push_back({kv, w, i});
+        }
+        hot = storage;
+    }
     bool exact_hot = false;
     if (int(hot.size()) >= keep && !use_top_p) {
-        std::nth_element(hot.begin(), hot.begin() + keep, hot.end(), cmp_cand);
-        std::sort(hot.begin(), hot.begin() + keep, cmp_cand);
-        hot.resize(size_t(keep));
+        if (!sorted) {
+            std::nth_element(hot.begin(), hot.begin() + keep, hot.end(), cmp_cand);
+            std::sort(hot.begin(), hot.begin() + keep, cmp_cand);
+        }
+        hot = hot.first(keep);
         exact_hot = true;
     } else if (use_top_p && !hot.empty() && (keep == n || int(hot.size()) >= keep)) {
-        std::sort(hot.begin(), hot.end(), cmp_cand);
+        if (!sorted) std::sort(hot.begin(), hot.end(), cmp_cand);
         int lim = std::min(int(hot.size()), keep);
         double total_for_p = sum_all;
         if (keep < n) {
@@ -266,7 +348,7 @@ uint32_t sample_logits(const float *logits, int n, float temperature, uint32_t t
             if (cum >= need) { kp = i + 1; break; }
         }
         if (kp >= 1) {
-            hot.resize(size_t(kp));
+            hot = hot.first(kp);
             exact_hot = true;
         }
     }

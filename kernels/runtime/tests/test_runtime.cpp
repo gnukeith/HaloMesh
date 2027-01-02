@@ -375,6 +375,36 @@ static void legacy_distribution(const float *logits, int n, float temperature, u
 }
 
 static void test_sampling() {
+#if HM_NEMO_NANO
+    {
+        auto host = std::make_unique<NemoHost>();
+        std::vector<float> row(nemo::kV);
+        Rng gen(4827);
+        for (unsigned j = 0; j < 12; ++j) {
+            for (int i = 0; i < nemo::kV; ++i) {
+                switch (j % 4) {
+                case 0: row[i] = float(gen.uniform01() * 25.0 - 12.0); break;
+                case 1: row[i] = i % 2 ? -0.f : 0.f; break;
+                case 2: row[i] = float(int(gen.next() % 11) - 5); break;
+                default: row[i] = i % 2 ? float(i) : -float(i); break;
+                }
+            }
+            const float temp = j < 4 ? 1.f : (j < 8 ? 2.f : .000001f);
+            Rng a(gen.next()), b = a;
+            const uint32_t ref = sample_logits(row.data(), nemo::kV, temp, 0, 1.f, a);
+            CHECK(host->sample_full(row.data(), temp, b) == ref && b.state == a.state);
+            for (int i = 1; i < nemo::kV; ++i) {
+                const auto x = host->sort_a[i-1], y = host->sort_a[i];
+                CHECK(row[x] > row[y] || (row[x] == row[y] && x < y));
+            }
+        }
+        const auto state = gen.state;
+        for (float invalid : {NAN, INFINITY, -INFINITY}) {
+            row.back() = invalid;
+            CHECK(host->sample_full(row.data(), 1.f, gen) == nemo::kV && gen.state == state);
+        }
+    }
+#endif
     float logits[4] = {1.f, 2.f, 2.f, 0.f};
     Rng rng(1);
     uint32_t tok = 0;
