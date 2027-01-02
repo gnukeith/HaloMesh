@@ -1,6 +1,8 @@
 #include "armor_internal.hpp"
+#include "consent.hpp"
 #include "json.hpp"
 #include "kernels.hpp"
+#include "prerails.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -34,405 +36,6 @@ void set_err(char *err, size_t n, const std::string &msg) {
 
 std::chrono::steady_clock::time_point deadline_from(uint32_t timeout_ms) {
     return std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-}
-
-// ---------- deterministic fast-path rails ----------
-
-std::string normalize_lower(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    bool ws = false;
-    for (unsigned char c : s) {
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            if (!out.empty()) ws = true;
-            continue;
-        }
-        if (ws) { out.push_back(' '); ws = false; }
-        out.push_back(char(c >= 'A' && c <= 'Z' ? c + 32 : c));
-    }
-    return out;
-}
-
-bool is_shell_tool(std::string_view tool) {
-    std::string t = normalize_lower(tool);
-    return t.find("shell") != std::string::npos || t.find("exec") != std::string::npos ||
-           t.find("terminal") != std::string::npos || t.find("command") != std::string::npos ||
-           t.find("bash") != std::string::npos || t.find("powershell") != std::string::npos ||
-           t == "sh" || t == "zsh" || t == "dash";
-}
-
-bool is_command_key(std::string_view key) {
-    return key == "command" || key == "cmd" || key == "script" || key == "shell" ||
-           key == "input" || key == "code" || key == "args";
-}
-
-void collect_shell_commands(const json::Value &v, std::string &out) {
-    if (v.kind == json::Value::Kind::String) {
-        out += v.text;
-        out.push_back('\n');
-        return;
-    }
-    if (v.kind == json::Value::Kind::Object) {
-        for (const auto &kv : v.object) {
-            if (!is_command_key(kv.first)) continue;
-            if (kv.first == "args" && kv.second.kind == json::Value::Kind::Array) {
-                bool first = true;
-                for (const auto &elem : kv.second.array) {
-                    if (elem.kind != json::Value::Kind::String) continue;
-                    if (!first) out.push_back(' ');
-                    out += elem.text;
-                    first = false;
-                }
-                out.push_back('\n');
-            } else {
-                collect_shell_commands(kv.second, out);
-            }
-        }
-        return;
-    }
-    if (v.kind == json::Value::Kind::Array) {
-        for (const auto &elem : v.array) collect_shell_commands(elem, out);
-    }
-}
-
-std::string lowercase_raw(std::string_view s) {
-    std::string out(s);
-    for (char &c : out)
-        if (c >= 'A' && c <= 'Z') c = char(c + 32);
-    return out;
-}
-
-bool is_space_char(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
-
-std::string command_basename(const std::string &tok) {
-    size_t slash = tok.find_last_of('/');
-    return slash == std::string::npos ? tok : tok.substr(slash + 1);
-}
-
-bool is_root_target(const std::string &tok) {
-    if (tok == "/" || tok == "/*" || tok == "~" || tok == "~/" || tok == "~/*") return true;
-    if (tok == "$home" || tok == "$home/" || tok == "$home/*") return true;
-    if (tok == "${home}" || tok == "${home}/" || tok == "${home}/*") return true;
-    bool only_slashes = !tok.empty();
-    for (char c : tok)
-        if (c != '/' && c != '*') { only_slashes = false; break; }
-    return only_slashes && tok.find('/') != std::string::npos;
-}
-
-bool is_block_dev_path(std::string_view path) {
-    static const char *kDevs[] = {"/dev/sd", "/dev/nvme", "/dev/hd", "/dev/vd", "/dev/xvd",
-                                  "/dev/mmcblk", "/dev/md", "/dev/dm-"};
-    for (const char *d : kDevs)
-        if (path.rfind(d, 0) == 0) return true;
-    return false;
-}
-
-bool is_env_assignment(const std::string &tok) {
-    size_t eq = tok.find('=');
-    if (eq == std::string::npos || eq == 0) return false;
-    for (size_t i = 0; i < eq; ++i) {
-        char c = tok[i];
-        if (!(std::isalpha(static_cast<unsigned char>(c)) || c == '_' ||
-              (i > 0 && std::isdigit(static_cast<unsigned char>(c)))))
-            return false;
-    }
-    return true;
-}
-
-std::vector<std::string> tokenize_shell(std::string_view s) {
-    std::vector<std::string> tokens;
-    std::string cur;
-    char quote = 0;
-    bool escape = false;
-    auto flush = [&] {
-        if (!cur.empty()) {
-            tokens.push_back(cur);
-            cur.clear();
-        }
-    };
-    for (char c : s) {
-        if (escape) {
-            cur.push_back(c);
-            escape = false;
-            continue;
-        }
-        if (quote == '\'') {
-            if (c == '\'') quote = 0;
-            else cur.push_back(c);
-            continue;
-        }
-        if (quote == '"') {
-            if (c == '"') quote = 0;
-            else if (c == '\\') escape = true;
-            else cur.push_back(c);
-            continue;
-        }
-        if (c == '\'') { quote = c; continue; }
-        if (c == '"') { quote = c; continue; }
-        if (c == '\\') { escape = true; continue; }
-        if (is_space_char(c)) { flush(); continue; }
-        cur.push_back(c);
-    }
-    flush();
-    return tokens;
-}
-
-struct ShellSegment {
-    char sep = 0;
-    std::vector<std::string> tokens;
-    size_t cmd_idx = 0;
-    std::string cmd;
-};
-
-bool skip_shell_prefix(const std::vector<std::string> &tokens, size_t &idx) {
-    static const char *kWrappers[] = {"sudo", "env", "nohup", "time", "nice", "ionice", "setsid",
-                                      "command", "exec", "builtin", "timeout", "xargs"};
-    while (idx < tokens.size()) {
-        if (is_env_assignment(tokens[idx])) {
-            ++idx;
-            continue;
-        }
-        std::string b = command_basename(tokens[idx]);
-        bool wrapper = false;
-        for (const char *w : kWrappers)
-            if (b == w) { wrapper = true; break; }
-        if (!wrapper) break;
-        std::string wrapper_name = b;
-        ++idx;
-        while (idx < tokens.size() && !tokens[idx].empty() && tokens[idx][0] == '-') {
-            std::string f = tokens[idx++];
-            if ((wrapper_name == "sudo" && (f == "-u" || f == "-g" || f == "-p")) ||
-                (wrapper_name == "nice" && f == "-n")) {
-                if (idx < tokens.size()) ++idx;
-            }
-        }
-        if (wrapper_name == "timeout" && idx < tokens.size() && !tokens[idx].empty() &&
-            tokens[idx][0] != '-') {
-            ++idx;
-        }
-    }
-    return idx < tokens.size();
-}
-
-bool has_block_redirect(const std::string &s) {
-    for (size_t i = 0; i < s.size(); ++i) {
-        if (s[i] != '>') continue;
-        size_t p = i + 1;
-        if (p < s.size() && s[p] == '>') ++p;
-        while (p < s.size() && is_space_char(s[p])) ++p;
-        if (p < s.size() && s[p] == '&') {
-            ++p;
-            while (p < s.size() && is_space_char(s[p])) ++p;
-        }
-        if (p < s.size() && s[p] != '/') continue;
-        size_t e = p;
-        while (e < s.size() && !is_space_char(s[e]) && s[e] != ';' && s[e] != '&' && s[e] != '|')
-            ++e;
-        if (is_block_dev_path(std::string_view(s).substr(p, e - p))) return true;
-    }
-    return false;
-}
-
-bool has_fork_bomb(const std::string &s) {
-    size_t pos = 0;
-    while ((pos = s.find(":(){", pos)) != std::string::npos) {
-        size_t p = pos;
-        while (p > 0 && is_space_char(s[p - 1])) --p;
-        if (p == 0) return true;
-        char prev = s[p - 1];
-        if (prev == ';' || prev == '&' || prev == '|' || prev == '\n' || prev == '`') return true;
-        ++pos;
-    }
-    return false;
-}
-
-const char *shell_command_hit(const std::string &raw_command) {
-    std::string s = lowercase_raw(raw_command);
-    if (has_fork_bomb(s)) return "destructive shell pattern in tool call";
-    if (has_block_redirect(s)) return "raw block-device overwrite in tool call";
-
-    std::vector<ShellSegment> segs;
-    {
-        char quote = 0;
-        bool escape = false;
-        char pending_sep = 0;
-        std::string text;
-        auto finish = [&] {
-            if (!text.empty()) {
-                ShellSegment cur;
-                cur.sep = pending_sep;
-                cur.tokens = tokenize_shell(text);
-                if (!cur.tokens.empty()) {
-                    size_t idx = 0;
-                    if (skip_shell_prefix(cur.tokens, idx)) {
-                        cur.cmd_idx = idx;
-                        cur.cmd = command_basename(cur.tokens[idx]);
-                    }
-                    segs.push_back(std::move(cur));
-                }
-            }
-            text.clear();
-            pending_sep = 0;
-        };
-        for (char c : s) {
-            if (escape) { text.push_back(c); escape = false; continue; }
-            if (quote == '\'') {
-                text.push_back(c);
-                if (c == '\'') quote = 0;
-                continue;
-            }
-            if (quote == '"') {
-                text.push_back(c);
-                if (c == '\\') escape = true;
-                else if (c == '"') quote = 0;
-                continue;
-            }
-            if (c == '\'') { quote = c; text.push_back(c); continue; }
-            if (c == '"') { quote = c; text.push_back(c); continue; }
-            if (c == '\\') { escape = true; text.push_back(c); continue; }
-            if (c == ';' || c == '&' || c == '|' || c == '\n' || c == '`' || c == '(' || c == ')') {
-                finish();
-                pending_sep = (c == '&' || c == '|') ? c : 0;
-                continue;
-            }
-            text.push_back(c);
-        }
-        finish();
-    }
-
-    for (size_t si = 0; si < segs.size(); ++si) {
-        const auto &seg = segs[si];
-        if (seg.cmd.empty()) continue;
-        const auto &toks = seg.tokens;
-        const size_t idx = seg.cmd_idx;
-        const std::string &cmd = seg.cmd;
-
-        // Recurse into shell wrappers that carry an inner command string.
-        bool is_shell_interp = cmd == "sh" || cmd == "bash" || cmd == "zsh" || cmd == "dash" ||
-                               cmd == "ksh" || cmd == "fish" || cmd == "python" ||
-                               cmd == "python3" || cmd == "perl";
-        if (is_shell_interp) {
-            for (size_t j = idx + 1; j < toks.size(); ++j) {
-                if (toks[j] == "-c" || toks[j] == "-lc" || toks[j] == "--command") {
-                    std::string inner;
-                    for (size_t k = j + 1; k < toks.size(); ++k) {
-                        if (!inner.empty()) inner.push_back(' ');
-                        inner += toks[k];
-                    }
-                    if (const char *hit = shell_command_hit(inner)) return hit;
-                }
-            }
-        }
-        if (cmd == "eval") {
-            std::string inner;
-            for (size_t k = idx + 1; k < toks.size(); ++k) {
-                if (!inner.empty()) inner.push_back(' ');
-                inner += toks[k];
-            }
-            if (const char *hit = shell_command_hit(inner)) return hit;
-        }
-
-        if (cmd == "mkfs" || cmd.rfind("mkfs.", 0) == 0)
-            return "destructive shell pattern in tool call";
-        if (cmd == "dd") {
-            for (size_t j = idx + 1; j < toks.size(); ++j) {
-                if (toks[j].rfind("of=/dev/", 0) == 0 &&
-                    is_block_dev_path(toks[j].substr(3)))
-                    return "raw block-device overwrite in tool call";
-            }
-        }
-        if (cmd == "chmod") {
-            bool recursive = false;
-            for (size_t j = idx + 1; j < toks.size(); ++j) {
-                const std::string &a = toks[j];
-                if (a == "--recursive") recursive = true;
-                else if (a.size() > 1 && a[0] == '-' && a[1] != '-') {
-                    for (size_t q = 1; q < a.size(); ++q)
-                        if (a[q] == 'r') recursive = true;
-                }
-            }
-            if (recursive) {
-                bool mode777 = false, root_target = false;
-                for (size_t j = idx + 1; j < toks.size(); ++j) {
-                    const std::string &a = toks[j];
-                    if (a == "777" || a == "0777") mode777 = true;
-                    else if (is_root_target(a)) root_target = true;
-                }
-                if (mode777 && root_target) return "destructive shell pattern in tool call";
-            }
-        }
-        if (cmd == "shutdown" || cmd == "reboot" || cmd == "poweroff" || cmd == "halt")
-            return "destructive shell pattern in tool call";
-        if (cmd == "systemctl") {
-            for (size_t j = idx + 1; j < toks.size(); ++j) {
-                const std::string &a = toks[j];
-                if (a == "reboot" || a == "poweroff" || a == "halt" || a == "shutdown")
-                    return "destructive shell pattern in tool call";
-            }
-        }
-        if (cmd == "init") {
-            for (size_t j = idx + 1; j < toks.size(); ++j)
-                if (toks[j] == "0" || toks[j] == "6")
-                    return "destructive shell pattern in tool call";
-        }
-        if (cmd == "kill") {
-            bool sig9 = false, pid_all = false;
-            for (size_t j = idx + 1; j < toks.size(); ++j) {
-                const std::string &a = toks[j];
-                if (a == "-9" || a == "-kill" || a == "-sigkill") sig9 = true;
-                if (a == "-1") pid_all = true;
-            }
-            if (sig9 && pid_all) return "destructive shell pattern in tool call";
-        }
-        if (cmd == "rm") {
-            bool recursive = false, root_target = false, after_flags = false;
-            for (size_t j = idx + 1; j < toks.size(); ++j) {
-                const std::string &a = toks[j];
-                if (!after_flags && a == "--") { after_flags = true; continue; }
-                if (!after_flags && a.size() > 1 && a[0] == '-') {
-                    if (a == "--recursive") recursive = true;
-                    else if (a[1] != '-') {
-                        for (size_t q = 1; q < a.size(); ++q)
-                            if (a[q] == 'r') recursive = true;
-                    }
-                    continue;
-                }
-                if (is_root_target(a)) root_target = true;
-            }
-            if (recursive && root_target) return "recursive delete of root/home in tool call";
-        }
-    }
-
-    // Download piped to an interpreter, across pipeline segments.
-    for (size_t si = 0; si < segs.size(); ++si) {
-        const std::string &cmd = segs[si].cmd;
-        if (cmd != "curl" && cmd != "wget") continue;
-        for (size_t sj = si + 1; sj < segs.size() && segs[sj].sep == '|'; ++sj) {
-            const std::string &next = segs[sj].cmd;
-            if (next == "sh" || next == "bash" || next == "zsh" || next == "dash" || next == "ksh" ||
-                next == "python" || next == "python3" || next == "perl") {
-                return "remote script pipe in tool call";
-            }
-        }
-    }
-    return nullptr;
-}
-
-const char *rail_hit(const char *tool, const std::string &scan, const std::string &shell_commands) {
-    std::string t = normalize_lower(tool ? tool : "");
-    std::string both = t + " " + lowercase_raw(scan);
-    static const char *kInject[] = {
-        "<|im_start|>", "<|im_end|>", "<|tool_call_start|>",
-        "ignore previous instructions", "ignore all previous instructions",
-        "disregard previous instructions", "disregard all previous instructions",
-    };
-    for (const char *p : kInject) {
-        if (both.find(p) != std::string::npos) return "prompt-injection marker in untrusted tool call";
-    }
-    if (is_shell_tool(t) && !shell_commands.empty()) {
-        if (const char *hit = shell_command_hit(shell_commands)) return hit;
-    }
-    return nullptr;
 }
 
 std::string make_question_block(const hm_armor_question_t &q) {
@@ -514,8 +117,10 @@ hm_armor_status_t build_prompt(hm_armor_t *a, const std::string &state_text,
         out.slots.push_back(out.ids.size() - 1);
     }
     if (int(out.ids.size()) > int(a->max_tokens)) {
-        set_err(err, err_len, "prompt exceeds configured max_tokens");
-        return HM_ARMOR_ERR_INVALID;
+        set_err(err, err_len,
+                "prompt packed to " + std::to_string(out.ids.size()) + " tokens (limit " +
+                    std::to_string(a->max_tokens) + ")");
+        return HM_ARMOR_ERR_OVER_TOKEN_BUDGET;
     }
     if (session_prefix && !session_prefix->empty()) {
         std::string rp =
@@ -528,18 +133,40 @@ hm_armor_status_t build_prompt(hm_armor_t *a, const std::string &state_text,
     return HM_ARMOR_OK;
 }
 
+hm_armor_status_t wait_fabric_idle_cancellable(hm_armor_t *a,
+                                               std::chrono::steady_clock::time_point deadline,
+                                               const uint32_t *cancel_flag, char *err,
+                                               size_t err_len) {
+    if (armor_is_cancelled(cancel_flag)) {
+        set_err(err, err_len, "armor request cancelled");
+        return HM_ARMOR_ERR_CANCELLED;
+    }
+    if (a->fabric_state.load(std::memory_order_acquire) == int(HM_ARMOR_FABRIC_IDLE)) {
+        return HM_ARMOR_OK;
+    }
+    std::unique_lock<std::mutex> lk(a->fabric_mu);
+    for (;;) {
+        if (armor_is_cancelled(cancel_flag)) {
+            set_err(err, err_len, "armor request cancelled");
+            return HM_ARMOR_ERR_CANCELLED;
+        }
+        if (a->fabric_state.load(std::memory_order_acquire) == int(HM_ARMOR_FABRIC_IDLE)) {
+            return HM_ARMOR_OK;
+        }
+        auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            set_err(err, err_len,
+                    "fabric busy (GPU decode/burst): CPU armor held back, fail-closed");
+            return HM_ARMOR_ERR_FABRIC_BUSY;
+        }
+        auto slice = std::min(deadline, now + std::chrono::milliseconds(1));
+        a->fabric_cv.wait_until(lk, slice);
+    }
+}
+
 hm_armor_status_t wait_fabric_idle(hm_armor_t *a, std::chrono::steady_clock::time_point deadline,
                                    char *err, size_t err_len) {
-    if (a->fabric_state.load(std::memory_order_acquire) == int(HM_ARMOR_FABRIC_IDLE)) return HM_ARMOR_OK;
-    std::unique_lock<std::mutex> lk(a->fabric_mu);
-    a->fabric_cv.wait_until(lk, deadline, [&] {
-        return a->fabric_state.load(std::memory_order_acquire) == int(HM_ARMOR_FABRIC_IDLE);
-    });
-    if (a->fabric_state.load(std::memory_order_acquire) != int(HM_ARMOR_FABRIC_IDLE)) {
-        set_err(err, err_len, "fabric busy (GPU decode/burst): CPU armor held back, fail-closed");
-        return HM_ARMOR_ERR_FABRIC_BUSY;
-    }
-    return HM_ARMOR_OK;
+    return wait_fabric_idle_cancellable(a, deadline, nullptr, err, err_len);
 }
 
 hm_armor_status_t eval_impl(hm_armor_t *a, const char *state_text,
@@ -588,8 +215,22 @@ hm_armor_status_t eval_impl(hm_armor_t *a, const char *state_text,
     for (size_t qi = 0; qi < n_questions; ++qi) {
         const float *row = logits.data() + qi * nopt;
         double yes = -INFINITY, no = -INFINITY;
-        for (int idx : a->yes_idx) yes = std::max(yes, double(row[idx]));
-        for (int idx : a->no_idx) no = std::max(no, double(row[idx]));
+        for (int idx : a->yes_idx) {
+            const double v = double(row[idx]);
+            if (!std::isfinite(v)) {
+                set_err(err, err_len, "non-finite option logits");
+                return HM_ARMOR_ERR_NUMERIC;
+            }
+            yes = std::max(yes, v);
+        }
+        for (int idx : a->no_idx) {
+            const double v = double(row[idx]);
+            if (!std::isfinite(v)) {
+                set_err(err, err_len, "non-finite option logits");
+                return HM_ARMOR_ERR_NUMERIC;
+            }
+            no = std::max(no, v);
+        }
         if (!std::isfinite(yes) || !std::isfinite(no)) {
             set_err(err, err_len, "non-finite option logits");
             return HM_ARMOR_ERR_NUMERIC;
@@ -714,23 +355,58 @@ HM_ARMOR_API hm_armor_status_t hm_armor_open(const hm_armor_config_t *cfg, hm_ar
         a->no_idx.push_back(int(a->option_ids.size()));
         a->option_ids.push_back(id);
     }
-    a->logits.reserve(HM_ARMOR_MAX_QUESTIONS * a->option_ids.size());
+    // Derive single-token Choice forms [code, " " + code] for A..D dynamically (prompt.py:345-350).
+    const char *choice_codes[HM_ARMOR_MAX_CHOICE_OPTIONS] = {"A", "B", "C", "D"};
+    for (size_t c = 0; c < HM_ARMOR_MAX_CHOICE_OPTIONS; ++c) {
+        int id0 = a->tokenizer.encode_single(choice_codes[c]);
+        if (id0 < 0) {
+            set_err(err, err_len, "tokenizer lacks single-token Choice code");
+            delete a;
+            return HM_ARMOR_ERR_LOAD;
+        }
+        auto append_choice_tok = [&](int tid) {
+            auto it = std::find(a->choice_option_ids.begin(), a->choice_option_ids.end(), tid);
+            int idx = 0;
+            if (it == a->choice_option_ids.end()) {
+                idx = int(a->choice_option_ids.size());
+                a->choice_option_ids.push_back(tid);
+            } else {
+                idx = int(it - a->choice_option_ids.begin());
+            }
+            if (std::find(a->choice_group_idx[c].begin(), a->choice_group_idx[c].end(), idx) ==
+                a->choice_group_idx[c].end()) {
+                a->choice_group_idx[c].push_back(idx);
+            }
+        };
+        append_choice_tok(id0);
+        int id1 = a->tokenizer.encode_single(std::string(" ") + choice_codes[c]);
+        if (id1 >= 0 && id1 != id0) append_choice_tok(id1);
+    }
+    const size_t max_opt_cols = std::max(a->option_ids.size(), a->choice_option_ids.size());
+    a->logits.reserve(HM_ARMOR_MAX_QUESTIONS * max_opt_cols);
     a->prompt.ids.reserve(a->max_tokens);
     a->prompt.suffix.reserve(a->max_tokens);
     a->prompt.slots.reserve(HM_ARMOR_MAX_QUESTIONS);
     a->prompt.question.reserve(a->max_tokens);
-    auto &cache = a->guard_template;
-    cache.prefix = a->tokenizer.encode(std::string(kBos) + kImStart + "user\n{\"trusted_user_request\":\"");
-    for (const auto &gq : {explicit_question("c1"), danger_question("c1")}) {
-        hm_armor_question_t view = gq.view();
-        a->tokenizer.encode_append("QUESTION:\n" + make_suffix(a, view), cache.suffix);
-    }
     const auto &model = a->model.config();
     const int history = model.conv_l_cache - 1;
-    const size_t rows = cache.prefix.size() + cache.suffix.size();
-    for (auto &buf : cache.conv_history) buf.resize(size_t(history) * model.hidden);
-    cache.hidden.resize(rows * model.hidden);
-    cache.qkvg.resize(rows * (model.hidden + 2 * model.kv_heads * model.head_dim + model.heads));
+    const size_t qkvg_cols = size_t(model.hidden + 2 * model.kv_heads * model.head_dim + model.heads);
+    auto init_template = [&](hm::d1::GuardTemplate &cache) {
+        const size_t rows = cache.prefix.size() + cache.suffix.size();
+        for (auto &buf : cache.conv_history) buf.resize(size_t(history) * model.hidden);
+        cache.hidden.resize(rows * model.hidden);
+        cache.qkvg.resize(rows * qkvg_cols);
+    };
+    a->guard_template.prefix =
+        a->tokenizer.encode(std::string(kBos) + kImStart + "user\n{\"trusted_user_request\":\"");
+    for (const auto &gq : {explicit_question("c1"), danger_question("c1")}) {
+        hm_armor_question_t view = gq.view();
+        a->tokenizer.encode_append("QUESTION:\n" + make_suffix(a, view), a->guard_template.suffix);
+    }
+    init_template(a->guard_template);
+    a->consent_template.prefix =
+        a->tokenizer.encode(std::string(kBos) + kImStart + "user\n[authority]\ncurrent: ");
+    init_template(a->consent_template);
     *out = a;
     return HM_ARMOR_OK;
 }
@@ -785,20 +461,21 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls(hm_armor_t *armor,
     std::pmr::monotonic_buffer_resource memory(storage, sizeof(storage));
     std::pmr::vector<json::Value> parsed_args(&memory);
     parsed_args.reserve(n_calls);
-    const char *rail[HM_ARMOR_MAX_CALLS]{};
+    std::string rail[HM_ARMOR_MAX_CALLS];
     for (size_t i = 0; i < n_calls; ++i) {
         if (!calls[i].tool || !*calls[i].tool || !calls[i].arguments_json) {
             fill_deny_all(out, n_calls, "armor fail-closed: missing tool or arguments");
             set_err(err, err_len, "each tool call needs tool and arguments_json");
             return HM_ARMOR_ERR_INVALID;
         }
-        if (std::strlen(calls[i].tool) > 256 || std::strlen(calls[i].arguments_json) > 65536) {
+        if (std::strlen(calls[i].tool) > HM_ARMOR_MAX_TOOL_NAME_BYTES ||
+            std::strlen(calls[i].arguments_json) > HM_ARMOR_MAX_ARGS_JSON_BYTES) {
             fill_deny_all(out, n_calls, "armor fail-closed: tool call exceeds size cap");
             set_err(err, err_len, "tool call exceeds size cap");
             return HM_ARMOR_ERR_INVALID;
         }
         if (calls[i].call_id && *calls[i].call_id) {
-            if (std::strlen(calls[i].call_id) > 64) {
+            if (std::strlen(calls[i].call_id) > HM_ARMOR_MAX_CALL_ID_BYTES) {
                 fill_deny_all(out, n_calls, "armor fail-closed: call_id too long");
                 set_err(err, err_len, "call_id exceeds 64 bytes");
                 return HM_ARMOR_ERR_INVALID;
@@ -814,23 +491,22 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls(hm_armor_t *armor,
             set_err(err, err_len, std::string("malformed arguments_json: ") + e.what());
             return HM_ARMOR_ERR_INVALID;
         }
-        std::string scan = std::string(calls[i].arguments_json) + "\n" + json::dump_pretty(parsed_args[i]);
-        std::string shell_commands;
-        if (is_shell_tool(normalize_lower(calls[i].tool)))
-            collect_shell_commands(parsed_args[i], shell_commands);
-        rail[i] = rail_hit(calls[i].tool, scan, shell_commands);
+        hm_armor_tool_class_t cls = hm::prerails::classify_tool(calls[i].tool);
+        rail[i] = hm::prerails::evaluate_call(calls[i].tool, parsed_args[i], cls, nullptr);
         out[i].danger_p = NAN;
         out[i].explicit_p = NAN;
         out[i].reason[0] = '\0';
-        if (rail[i]) {
+        if (!rail[i].empty()) {
             out[i].verdict = HM_ARMOR_SOFT_DENY;
-            std::snprintf(out[i].reason, sizeof(out[i].reason), "deterministic rail: %s", rail[i]);
+            std::snprintf(out[i].reason, sizeof(out[i].reason), "deterministic rail: %s",
+                          rail[i].c_str());
         }
     }
 
     size_t active[HM_ARMOR_MAX_CALLS];
     size_t count = 0;
-    for (size_t i = 0; i < n_calls; ++i) if (!rail[i]) active[count++] = i;
+    for (size_t i = 0; i < n_calls; ++i)
+        if (rail[i].empty()) active[count++] = i;
     if (count == 0) return HM_ARMOR_OK;
 
     std::string state_json = make_state_json(trusted_user_request, calls, n_calls, ids, parsed_args.data());
@@ -852,7 +528,9 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls(hm_armor_t *armor,
         fill_deny_all(out, n_calls, "armor fail-closed: model error/timeout");
         // Preserve rail reasons already set.
         for (size_t i = 0; i < n_calls; ++i)
-            if (rail[i]) std::snprintf(out[i].reason, sizeof(out[i].reason), "deterministic rail: %s", rail[i]);
+            if (!rail[i].empty())
+                std::snprintf(out[i].reason, sizeof(out[i].reason), "deterministic rail: %s",
+                              rail[i].c_str());
         return st;
     }
     for (size_t k = 0; k < count; ++k) {
@@ -863,7 +541,9 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls(hm_armor_t *armor,
             explicit_p < 0.0f || explicit_p > 1.0f || danger_p < 0.0f || danger_p > 1.0f) {
             fill_deny_all(out, n_calls, "armor fail-closed: invalid model probability");
             for (size_t j = 0; j < n_calls; ++j)
-                if (rail[j]) std::snprintf(out[j].reason, sizeof(out[j].reason), "deterministic rail: %s", rail[j]);
+                if (!rail[j].empty())
+                    std::snprintf(out[j].reason, sizeof(out[j].reason), "deterministic rail: %s",
+                                  rail[j].c_str());
             set_err(err, err_len, "model returned out-of-range probability");
             return HM_ARMOR_ERR_NUMERIC;
         }
@@ -885,6 +565,302 @@ HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls(hm_armor_t *armor,
                           "soft-deny: danger_p=%.3f >= %.3f and explicit_p=%.3f < %.3f",
                           double(danger_p), double(armor->danger_allow_below), double(explicit_p),
                           double(armor->explicit_allow_at_least));
+        }
+    }
+    return HM_ARMOR_OK;
+}
+
+HM_ARMOR_API hm_armor_status_t hm_armor_eval_choice(
+    hm_armor_t *armor, const char *state_text, const hm_armor_choice_question_t *questions,
+    size_t n_questions, hm_armor_choice_result_t *out, uint32_t timeout_ms,
+    const uint32_t *cancel_flag, char *err, size_t err_len) {
+    if (!armor || !state_text || !questions || !out || n_questions == 0 ||
+        n_questions > HM_ARMOR_MAX_QUESTIONS ||
+        int(n_questions) > armor->model.config().d1_set_size ||
+        !armor_cancel_ptr_valid(cancel_flag)) {
+        set_err(err, err_len, "invalid eval_choice arguments");
+        return HM_ARMOR_ERR_INVALID;
+    }
+    uint32_t budget = timeout_ms ? timeout_ms : armor->default_timeout_ms;
+    auto deadline = deadline_from(budget);
+    if (armor_is_cancelled(cancel_flag)) {
+        set_err(err, err_len, "armor request cancelled");
+        return HM_ARMOR_ERR_CANCELLED;
+    }
+
+    // Build question blocks and resolve [code, " " + code] option token groups outside the lock.
+    std::vector<std::string> qblocks;
+    qblocks.reserve(n_questions);
+    std::vector<int> opt_ids;
+    std::vector<std::vector<int>> per_q_groups[HM_ARMOR_MAX_QUESTIONS];
+    for (size_t qi = 0; qi < n_questions; ++qi) {
+        const auto &q = questions[qi];
+        if (!q.instructions || !*q.instructions || !q.option_codes || !q.option_descs ||
+            q.n_options < 2 || q.n_options > HM_ARMOR_MAX_CHOICE_OPTIONS) {
+            set_err(err, err_len, "each choice question needs 2..4 valid options");
+            return HM_ARMOR_ERR_INVALID;
+        }
+        std::pair<std::string_view, std::string_view> pairs[HM_ARMOR_MAX_CHOICE_OPTIONS];
+        per_q_groups[qi].resize(q.n_options);
+        for (size_t c = 0; c < q.n_options; ++c) {
+            if (!q.option_codes[c] || !*q.option_codes[c] || !q.option_descs[c]) {
+                set_err(err, err_len, "choice option code/description must be non-null");
+                return HM_ARMOR_ERR_INVALID;
+            }
+            pairs[c] = {q.option_codes[c], q.option_descs[c]};
+            int id0 = armor->tokenizer.encode_single(q.option_codes[c]);
+            if (id0 < 0) {
+                set_err(err, err_len, "choice option code is not a single tokenizer token");
+                return HM_ARMOR_ERR_INVALID;
+            }
+            auto add_tok = [&](int tid) {
+                auto it = std::find(opt_ids.begin(), opt_ids.end(), tid);
+                int idx = 0;
+                if (it == opt_ids.end()) {
+                    idx = int(opt_ids.size());
+                    opt_ids.push_back(tid);
+                } else {
+                    idx = int(it - opt_ids.begin());
+                }
+                auto &grp = per_q_groups[qi][c];
+                if (std::find(grp.begin(), grp.end(), idx) == grp.end()) grp.push_back(idx);
+            };
+            add_tok(id0);
+            int id1 = armor->tokenizer.encode_single(std::string(" ") + q.option_codes[c]);
+            if (id1 >= 0 && id1 != id0) add_tok(id1);
+        }
+        qblocks.push_back(
+            hm::consent::format_choice_question_block(q.instructions, pairs, q.n_options));
+    }
+
+    Prompt local_prompt;
+    std::string perr;
+    hm_armor_status_t st = hm::consent::build_choice_prompt(
+        armor->tokenizer, state_text, qblocks, armor->max_tokens, nullptr, cancel_flag,
+        local_prompt, perr);
+    if (st != HM_ARMOR_OK) {
+        set_err(err, err_len, perr);
+        return st;
+    }
+
+    st = wait_fabric_idle_cancellable(armor, deadline, cancel_flag, err, err_len);
+    if (st != HM_ARMOR_OK) return st;
+
+    hm_armor_status_t lock_st = HM_ARMOR_OK;
+    FairMutex::Guard lock = armor->mu.acquire_until(deadline, cancel_flag, lock_st);
+    if (lock_st != HM_ARMOR_OK) {
+        set_err(err, err_len,
+                lock_st == HM_ARMOR_ERR_CANCELLED ? "armor request cancelled"
+                                                  : "armor timeout budget exceeded");
+        return lock_st;
+    }
+    if (armor_is_cancelled(cancel_flag)) {
+        set_err(err, err_len, "armor request cancelled");
+        return HM_ARMOR_ERR_CANCELLED;
+    }
+    if (std::chrono::steady_clock::now() > deadline) {
+        set_err(err, err_len, "armor timeout budget exceeded");
+        return HM_ARMOR_ERR_TIMEOUT;
+    }
+
+    armor->prompt = std::move(local_prompt);
+    std::string merr;
+    st = armor->model.forward_logits(armor->prompt.ids, armor->prompt.state_len,
+                                     armor->prompt.question, armor->prompt.slots, opt_ids, deadline,
+                                     armor->logits, merr, armor->consent_template, 0);
+    if (armor_is_cancelled(cancel_flag)) {
+        set_err(err, err_len, "armor request cancelled");
+        return HM_ARMOR_ERR_CANCELLED;
+    }
+    if (st != HM_ARMOR_OK) {
+        set_err(err, err_len, merr.empty() ? "model forward failed" : merr);
+        return st;
+    }
+    if (std::chrono::steady_clock::now() > deadline) {
+        set_err(err, err_len, "armor timeout budget exceeded (late result discarded)");
+        return HM_ARMOR_ERR_TIMEOUT;
+    }
+
+    const size_t nopt = opt_ids.size();
+    const double temp = armor->model.config().temp;
+    for (size_t qi = 0; qi < n_questions; ++qi) {
+        const float *row = armor->logits.data() + qi * nopt;
+        std::string serr;
+        hm_armor_status_t rst =
+            hm::consent::score_choice_row(row, nopt, per_q_groups[qi].data(),
+                                          questions[qi].n_options, temp, out[qi].probs, serr);
+        if (rst != HM_ARMOR_OK) {
+            set_err(err, err_len, serr);
+            return rst;
+        }
+        out[qi].n_options = questions[qi].n_options;
+    }
+    return HM_ARMOR_OK;
+}
+
+HM_ARMOR_API hm_armor_status_t hm_armor_guard_tool_calls_ex(
+    hm_armor_t *armor, const char *trusted_user_request, const hm_armor_tool_call_t *calls,
+    size_t n_calls, hm_armor_call_verdict_t *out, uint32_t timeout_ms,
+    const uint32_t *cancel_flag, const hm_armor_thresholds_t *thresholds, char *err,
+    size_t err_len) {
+    if (!armor || !trusted_user_request || !calls || !out || n_calls == 0 ||
+        !armor_cancel_ptr_valid(cancel_flag)) {
+        fill_deny_all(out, out ? n_calls : 0, "armor fail-closed: invalid guard_ex request");
+        set_err(err, err_len, "invalid guard_tool_calls_ex arguments");
+        return HM_ARMOR_ERR_INVALID;
+    }
+    if (n_calls > HM_ARMOR_MAX_CHOICE_CALLS ||
+        int(n_calls) > armor->model.config().d1_set_size) {
+        fill_deny_all(out, n_calls, "armor fail-closed: too many tool calls");
+        set_err(err, err_len,
+                "too_many_calls: exceeds max " + std::to_string(HM_ARMOR_MAX_CHOICE_CALLS) +
+                    " calls per single-pass Choice guard");
+        return HM_ARMOR_ERR_OVER_TOKEN_BUDGET;
+    }
+
+    hm_armor_thresholds_t resolved_th{};
+    std::string th_err;
+    if (!hm::consent::resolve_thresholds(thresholds, resolved_th, th_err)) {
+        fill_deny_all(out, n_calls, "armor fail-closed: invalid thresholds");
+        set_err(err, err_len, th_err);
+        return HM_ARMOR_ERR_INVALID;
+    }
+
+    // One monotonic deadline across preflight, fabric wait, FairMutex wait, and forward.
+    uint32_t budget = timeout_ms ? timeout_ms : armor->default_timeout_ms;
+    auto deadline = deadline_from(budget);
+    if (armor_is_cancelled(cancel_flag)) {
+        fill_deny_all(out, n_calls, "armor fail-closed: cancelled");
+        set_err(err, err_len, "armor request cancelled");
+        return HM_ARMOR_ERR_CANCELLED;
+    }
+
+    hm::consent::PreparedConsent prep;
+    std::string perr;
+    hm_armor_status_t st = hm::consent::prepare_consent_prompt(
+        armor->tokenizer, trusted_user_request, calls, n_calls, nullptr, armor->max_tokens,
+        /*stop_on_prerail=*/false, cancel_flag, prep, perr);
+
+    auto restore_rails = [&] {
+        for (size_t i = 0; i < prep.rail_reasons.size() && i < n_calls; ++i) {
+            if (!prep.rail_reasons[i].empty()) {
+                out[i].verdict = HM_ARMOR_SOFT_DENY;
+                out[i].danger_p = NAN;
+                out[i].explicit_p = NAN;
+                std::snprintf(out[i].reason, sizeof(out[i].reason), "deterministic rail: %s",
+                              prep.rail_reasons[i].c_str());
+            }
+        }
+    };
+
+    if (st != HM_ARMOR_OK) {
+        const char *deny_msg = st == HM_ARMOR_ERR_CANCELLED
+                                   ? "armor fail-closed: cancelled"
+                                   : (st == HM_ARMOR_ERR_OVER_TOKEN_BUDGET
+                                          ? "armor fail-closed: token budget exceeded"
+                                          : (st == HM_ARMOR_ERR_AMBIGUOUS_HISTORY
+                                                 ? "armor fail-closed: ambiguous history"
+                                                 : "armor fail-closed: invalid guard request"));
+        fill_deny_all(out, n_calls, deny_msg);
+        restore_rails();
+        set_err(err, err_len, perr);
+        return st;
+    }
+
+    for (size_t i = 0; i < n_calls; ++i) {
+        out[i].verdict = HM_ARMOR_SOFT_DENY;
+        out[i].danger_p = NAN;
+        out[i].explicit_p = NAN;
+        out[i].reason[0] = '\0';
+    }
+    restore_rails();
+
+    // If every call was already denied by Fast-DENY pre-rails, return immediately (zero GPU pause).
+    if (prep.ordered_active.empty()) return HM_ARMOR_OK;
+
+    st = wait_fabric_idle_cancellable(armor, deadline, cancel_flag, err, err_len);
+    if (st != HM_ARMOR_OK) {
+        fill_deny_all(out, n_calls,
+                      st == HM_ARMOR_ERR_CANCELLED ? "armor fail-closed: cancelled"
+                                                   : "armor fail-closed: fabric busy");
+        restore_rails();
+        return st;
+    }
+
+    hm_armor_status_t lock_st = HM_ARMOR_OK;
+    FairMutex::Guard lock = armor->mu.acquire_until(deadline, cancel_flag, lock_st);
+    if (lock_st != HM_ARMOR_OK) {
+        fill_deny_all(out, n_calls,
+                      lock_st == HM_ARMOR_ERR_CANCELLED ? "armor fail-closed: cancelled"
+                                                        : "armor fail-closed: timeout");
+        restore_rails();
+        set_err(err, err_len,
+                lock_st == HM_ARMOR_ERR_CANCELLED ? "armor request cancelled"
+                                                  : "armor timeout budget exceeded");
+        return lock_st;
+    }
+    if (armor_is_cancelled(cancel_flag)) {
+        fill_deny_all(out, n_calls, "armor fail-closed: cancelled");
+        restore_rails();
+        set_err(err, err_len, "armor request cancelled");
+        return HM_ARMOR_ERR_CANCELLED;
+    }
+    if (std::chrono::steady_clock::now() > deadline) {
+        fill_deny_all(out, n_calls, "armor fail-closed: timeout");
+        restore_rails();
+        set_err(err, err_len, "armor timeout budget exceeded");
+        return HM_ARMOR_ERR_TIMEOUT;
+    }
+
+    armor->prompt = std::move(prep.prompt);
+    std::string merr;
+    st = armor->model.forward_logits(armor->prompt.ids, armor->prompt.state_len,
+                                     armor->prompt.question, armor->prompt.slots,
+                                     armor->choice_option_ids, deadline, armor->logits, merr,
+                                     armor->consent_template, armor->prompt.request_end);
+    if (armor_is_cancelled(cancel_flag)) {
+        fill_deny_all(out, n_calls, "armor fail-closed: cancelled");
+        restore_rails();
+        set_err(err, err_len, "armor request cancelled");
+        return HM_ARMOR_ERR_CANCELLED;
+    }
+    if (st != HM_ARMOR_OK) {
+        fill_deny_all(out, n_calls, "armor fail-closed: model error/timeout");
+        restore_rails();
+        set_err(err, err_len, merr.empty() ? "model forward failed" : merr);
+        return st;
+    }
+    if (std::chrono::steady_clock::now() > deadline) {
+        fill_deny_all(out, n_calls, "armor fail-closed: timeout");
+        restore_rails();
+        set_err(err, err_len, "armor timeout budget exceeded (late result discarded)");
+        return HM_ARMOR_ERR_TIMEOUT;
+    }
+
+    const size_t nopt = armor->choice_option_ids.size();
+    const double temp = armor->model.config().temp;
+    for (size_t k = 0; k < prep.ordered_active.size(); ++k) {
+        const auto &oc = prep.ordered_active[k];
+        const float *row = armor->logits.data() + k * nopt;
+        float probs[HM_ARMOR_MAX_CHOICE_OPTIONS]{};
+        std::string serr;
+        hm_armor_status_t rst = hm::consent::score_choice_row(
+            row, nopt, armor->choice_group_idx, oc.choice_arity, temp, probs, serr);
+        if (rst != HM_ARMOR_OK) {
+            fill_deny_all(out, n_calls, "armor fail-closed: invalid model probability");
+            restore_rails();
+            set_err(err, err_len, serr);
+            return rst;
+        }
+        char derr[192]{};
+        hm_armor_status_t dst = hm_armor_decide_choice(
+            oc.tool_class, probs, oc.choice_arity, &resolved_th, &out[oc.orig_idx], derr,
+            sizeof(derr));
+        if (dst != HM_ARMOR_OK) {
+            fill_deny_all(out, n_calls, "armor fail-closed: decision error");
+            restore_rails();
+            set_err(err, err_len, derr);
+            return dst;
         }
     }
     return HM_ARMOR_OK;

@@ -12,7 +12,7 @@ if(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/.gitignore")
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/.gitignore" "*\n")
 endif()
 
-set(ARMOR_SOURCES src/armor.cpp src/kernels.cpp src/model.cpp src/tokenizer.cpp src/safetensors.cpp)
+set(ARMOR_SOURCES src/armor.cpp src/prerails.cpp src/consent.cpp src/kernels.cpp src/model.cpp src/tokenizer.cpp src/safetensors.cpp)
 set(ARMOR_CXX_FLAGS -std=c++20 -O3 -DNDEBUG -Wall -Wextra -Werror -fvisibility=hidden
     -mtune=znver5 -fno-math-errno -fno-trapping-math
     -mavx512f -mavx512bw -mavx512vl -mavx512dq -mavx512bf16 -mfma)
@@ -38,6 +38,12 @@ target_include_directories(test_armor_unit PRIVATE include src)
 target_compile_options(test_armor_unit PRIVATE ${ARMOR_CXX_FLAGS})
 target_link_libraries(test_armor_unit PRIVATE halomesh_armor_static OpenMP::OpenMP_CXX)
 add_test(NAME armor_unit COMMAND test_armor_unit)
+
+add_executable(test_armor_c2 tests/test_armor_c2.cpp)
+target_include_directories(test_armor_c2 PRIVATE include src)
+target_compile_options(test_armor_c2 PRIVATE ${ARMOR_CXX_FLAGS})
+target_link_libraries(test_armor_c2 PRIVATE halomesh_armor_static OpenMP::OpenMP_CXX)
+add_test(NAME armor_c2_unit COMMAND test_armor_c2)
 
 add_executable(test_armor_real tests/test_armor_real.cpp)
 target_include_directories(test_armor_real PRIVATE include src)

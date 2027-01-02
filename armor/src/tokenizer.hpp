@@ -11,6 +11,7 @@ namespace hm::tok {
 class Tokenizer {
 public:
     bool load(const std::string &path, std::string &err);
+    bool load_json(std::string_view raw, std::string &err);
 
     // Byte-level BPE encode without adding special tokens (matches tokenizer.json).
     std::vector<int> encode(std::string_view text) const;
@@ -47,6 +48,7 @@ private:
     std::unordered_map<uint64_t, Merge> merges_;
     std::unordered_map<std::string, int> added_;
     std::vector<AddedToken> added_sorted_;
+    std::vector<size_t> added_starts_[256];
     std::vector<std::string> specials_;
     uint32_t byte_symbol_id_[256]{};
     std::string byte_symbol_utf8_[256];
