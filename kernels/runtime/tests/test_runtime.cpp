@@ -5284,6 +5284,132 @@ static void test_shortlist() {
     }
 }
 
+static void test_bf16_one_round_73728() {
+    CHECK(kOneRoundCutoffBytes == 73728u);
+    CHECK(bf16_mode(16384, true) == HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16);
+    CHECK(bf16_mode(18431, true) == HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16);
+    CHECK(bf16_mode(18432, true) == HM_RDMA_MODE_PREFILL_RS_BF16_AG);
+    CHECK(bf16_mode(3 * kHidden, true) == HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16);
+    CHECK(bf16_mode(4 * kHidden, true) == HM_RDMA_MODE_PREFILL_RS_BF16_AG);
+    CHECK(bf16_mode(32768, false) == HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16);
+    CHECK(bf16_mode(7 * kHidden, false) == HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16);
+    CHECK(bf16_mode(36863, false) == HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16);
+    CHECK(bf16_mode(36864, false) == HM_RDMA_MODE_PREFILL_BF16_RS_AG);
+    CHECK(bf16_mode(8 * kHidden, false) == HM_RDMA_MODE_PREFILL_BF16_RS_AG);
+    CHECK(!use_two_round_mode(18431, 4u) && use_two_round_mode(18432, 4u));
+    CHECK(!use_two_round_mode(36863, 2u) && use_two_round_mode(36864, 2u));
+
+    // Verify RX framing and canonical reduction parity across the raised 73728B cutoff for BF16 and FP32.
+    for (uint32_t elems : {uint32_t(6 * kHidden), uint32_t(7 * kHidden), 36863u, 36864u, uint32_t(8 * kHidden)}) {
+        const uint32_t mode = bf16_mode(elems, false);
+        const uint32_t wire_bytes = elems * 2u;
+        CHECK(size_t(elems) * 4u <= kRdmaMaxPayload);
+        hm_rdma_rx_state_t rx{};
+        hm_rdma_rx_init(&rx, 4);
+        hm_rdma_rx_begin_params_t params{};
+        params.seq = 0;
+        params.mode = mode;
+        params.wire_bytes = wire_bytes;
+        params.tile_count = 1;
+        params.local_rank = 0;
+        params.peer_id = 1;
+        params.qps = 2;
+        params.stripe_min_bytes = 262144u;
+        CHECK(hm_rdma_rx_begin(&rx, &params) == HM_TRANSPORT_OK);
+        if (mode == HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16) {
+            CHECK(rx.data_expected_bytes == wire_bytes);
+            CHECK(rx.data_expected_mask == 1u);
+            const uint32_t tag = hm_rdma_tag_encode(HM_RDMA_TAG_OP_DATA, 0, 0, 0);
+            CHECK(hm_rdma_rx_accept(&rx, 0, tag, wire_bytes, 0, 1) == HM_TRANSPORT_OK);
+            CHECK(rx.slot[0].data_done == 1);
+            CHECK(rx.last_rx_seq == 0);
+        } else {
+            uint64_t bounds[4]{};
+            CHECK(hm_rdma_shard_bounds(wire_bytes, bounds) == HM_TRANSPORT_OK);
+            const uint32_t rs_len = uint32_t(bounds[1] - bounds[0]);
+            const uint32_t ag_len = uint32_t(bounds[2] - bounds[1]);
+            CHECK(rx.data_expected_bytes == rs_len);
+            CHECK(rx.phase2_expected_bytes == ag_len);
+            CHECK(hm_rdma_rx_accept(&rx, 0, hm_rdma_tag_encode(HM_RDMA_TAG_OP_DATA, 0, 0, 0), rs_len, 0, 1) == HM_TRANSPORT_OK);
+            CHECK(hm_rdma_rx_accept(&rx, 0, hm_rdma_tag_encode(HM_RDMA_TAG_OP_PHASE2, 0, 1, 0), ag_len, 0, 1) == HM_TRANSPORT_OK);
+            CHECK(rx.slot[0].phase2_done == 1);
+            CHECK(rx.last_rx_seq == 0);
+        }
+
+        // Bit-exact parity between 1-round full reduce3 and 2-round shard-wise reduce3.
+        std::vector<uint16_t> p0(elems), p1(elems), p2(elems), one_round(elems), two_round(elems);
+        for (uint32_t i = 0; i < elems; ++i) {
+            p0[i] = f32_to_bf16(float(int((i * 17u) % 251u) - 125) * 0.03125f);
+            p1[i] = f32_to_bf16(float(int((i * 31u + 7u) % 257u) - 128) * 0.0625f);
+            p2[i] = f32_to_bf16(float(int((i * 53u + 13u) % 263u) - 131) * 0.015625f);
+        }
+        hm_rdma_reduce3_bf16_to_bf16(p0.data(), p1.data(), p2.data(), one_round.data(), elems);
+        uint64_t bounds[4]{};
+        CHECK(hm_rdma_shard_bounds(wire_bytes, bounds) == HM_TRANSPORT_OK);
+        for (unsigned r = 0; r < 3; ++r) {
+            const size_t off = size_t(bounds[r] / 2);
+            const size_t cnt = size_t((bounds[r + 1] - bounds[r]) / 2);
+            hm_rdma_reduce3_bf16_to_bf16(p0.data() + off, p1.data() + off, p2.data() + off,
+                                         two_round.data() + off, cnt);
+        }
+        CHECK(one_round == two_round);
+    }
+
+    for (uint32_t elems : {16384u, 17920u, 18431u, 18432u, uint32_t(4 * kHidden)}) {
+        const uint32_t mode = bf16_mode(elems, true);
+        const uint32_t wire_bytes = elems * 4u;
+        CHECK(size_t(wire_bytes) <= kRdmaMaxPayload);
+        hm_rdma_rx_state_t rx{};
+        hm_rdma_rx_init(&rx, 4);
+        hm_rdma_rx_begin_params_t params{};
+        params.seq = 0;
+        params.mode = mode;
+        params.wire_bytes = wire_bytes;
+        params.tile_count = 1;
+        params.local_rank = 0;
+        params.peer_id = 1;
+        params.qps = 2;
+        params.stripe_min_bytes = 262144u;
+        CHECK(hm_rdma_rx_begin(&rx, &params) == HM_TRANSPORT_OK);
+        if (mode == HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16) {
+            CHECK(rx.data_expected_bytes == wire_bytes);
+            CHECK(hm_rdma_rx_accept(&rx, 0, hm_rdma_tag_encode(HM_RDMA_TAG_OP_DATA, 0, 0, 0), wire_bytes, 0, 1) == HM_TRANSPORT_OK);
+            CHECK(rx.slot[0].data_done == 1);
+        } else {
+            uint64_t bounds[4]{};
+            CHECK(hm_rdma_shard_bounds(wire_bytes, bounds) == HM_TRANSPORT_OK);
+            const uint32_t rs_len = uint32_t(bounds[1] - bounds[0]);
+            const uint32_t ag_len = uint32_t((bounds[2] - bounds[1]) / 2);
+            CHECK(rx.data_expected_bytes == rs_len);
+            CHECK(rx.phase2_expected_bytes == ag_len);
+            CHECK(hm_rdma_rx_accept(&rx, 0, hm_rdma_tag_encode(HM_RDMA_TAG_OP_DATA, 0, 0, 0), rs_len, 0, 1) == HM_TRANSPORT_OK);
+            CHECK(hm_rdma_rx_accept(&rx, 0, hm_rdma_tag_encode(HM_RDMA_TAG_OP_PHASE2, 0, 1, 0), ag_len, 0, 1) == HM_TRANSPORT_OK);
+            CHECK(rx.slot[0].phase2_done == 1);
+        }
+        std::vector<float> p0(elems), p1(elems), p2(elems), one_f32(elems), two_f32(elems);
+        std::vector<uint16_t> one_bf16(elems), two_bf16(elems);
+        for (uint32_t i = 0; i < elems; ++i) {
+            p0[i] = float(int((i * 19u) % 251u) - 125) * 0.03125f;
+            p1[i] = float(int((i * 37u + 5u) % 257u) - 128) * 0.0625f;
+            p2[i] = float(int((i * 59u + 11u) % 263u) - 131) * 0.015625f;
+        }
+        hm_rdma_reduce3_to_bf16(p0.data(), p1.data(), p2.data(), one_bf16.data(), elems);
+        hm_rdma_reduce3_fp32(p0.data(), p1.data(), p2.data(), one_f32.data(), elems);
+        uint64_t bounds[4]{};
+        CHECK(hm_rdma_shard_bounds(wire_bytes, bounds) == HM_TRANSPORT_OK);
+        for (unsigned r = 0; r < 3; ++r) {
+            const size_t off = size_t(bounds[r] / 4);
+            const size_t cnt = size_t((bounds[r + 1] - bounds[r]) / 4);
+            hm_rdma_reduce3_to_bf16(p0.data() + off, p1.data() + off, p2.data() + off,
+                                    two_bf16.data() + off, cnt);
+            hm_rdma_reduce3_fp32(p0.data() + off, p1.data() + off, p2.data() + off,
+                                 two_f32.data() + off, cnt);
+        }
+        CHECK(one_bf16 == two_bf16);
+        CHECK(std::memcmp(one_f32.data(), two_f32.data(), elems * sizeof(float)) == 0);
+    }
+}
+
 int run_fabric_parity();
 
 int main(int argc, char **argv) {
@@ -5301,10 +5427,7 @@ int main(int argc, char **argv) {
     CHECK(bf16_mode(4096*kHidden, false) == HM_RDMA_MODE_PREFILL_BF16_RS_AG);
     test_coherent_pool();
     test_shortlist();
-    CHECK(bf16_mode(16383, true) == HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16);
-    CHECK(bf16_mode(16384, true) == HM_RDMA_MODE_PREFILL_RS_BF16_AG);
-    CHECK(bf16_mode(32767, false) == HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16);
-    CHECK(bf16_mode(32768, false) == HM_RDMA_MODE_PREFILL_BF16_RS_AG);
+    test_bf16_one_round_73728();
     CHECK(HM_STEP_PREFILL_RING_TOKENS == 8192u);
     test_v16_protocol();
     test_tokenizer();

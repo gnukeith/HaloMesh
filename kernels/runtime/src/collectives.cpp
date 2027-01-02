@@ -10,7 +10,6 @@
 namespace hmrt {
 
 static constexpr uint32_t kChunkElems = kRdmaMaxPayload / 4;
-static constexpr size_t kPrefillModeBytes = 65536;
 
 static hm_engine_status_t map_t_at(hm_transport_status_t st, const char *where, uint32_t bytes,
                                    uint32_t mode) {
@@ -347,7 +346,7 @@ static hm_engine_status_t reduce(Engine &e, const Input *src, Output *dst, uint3
         uint32_t pad = (n + 31u) & ~31u;
         uint32_t mode;
         if constexpr (sizeof(Output) == 2) mode = bf16_mode(n, sizeof(Input) == 4);
-        else mode = n * 4 >= kPrefillModeBytes ? HM_RDMA_MODE_TWO_ROUND_FP32 : HM_RDMA_MODE_ONE_ROUND_FP32;
+        else mode = use_two_round_mode(n, 4u) ? HM_RDMA_MODE_TWO_ROUND_FP32 : HM_RDMA_MODE_ONE_ROUND_FP32;
         if (e.pipe) {
             auto st = post_transfer(e,src+off,dst+off,n*sizeof(Input),n*sizeof(Output),pad*4,mode);
             if (st != HM_ENGINE_OK) return st;

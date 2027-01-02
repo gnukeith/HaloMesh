@@ -80,8 +80,13 @@ constexpr int kMtpStages = 3;
 constexpr size_t kGatherBytes = size_t(kAttnBatchRows)*kQLora*2;
 constexpr size_t kRdmaMaxPayload = size_t(kAttnBatchRows) * kHidden * sizeof(float);
 static_assert(kRdmaMaxPayload <= HM_RDMA_MAX_PAYLOAD_BYTES && !(kRdmaMaxPayload % 4096));
+constexpr size_t kOneRoundCutoffBytes = 73728u;
+static_assert(kOneRoundCutoffBytes <= kRdmaMaxPayload / 2);
+inline bool use_two_round_mode(uint32_t n, size_t elem_bytes) {
+    return size_t(n) * elem_bytes >= kOneRoundCutoffBytes;
+}
 inline uint32_t bf16_mode(uint32_t n, bool fp32) {
-    if (size_t(n) * (fp32 ? 4u : 2u) >= 65536u)
+    if (use_two_round_mode(n, fp32 ? 4u : 2u))
         return fp32 ? HM_RDMA_MODE_PREFILL_RS_BF16_AG : HM_RDMA_MODE_PREFILL_BF16_RS_AG;
     return fp32 ? HM_RDMA_MODE_ONE_ROUND_FP32_TO_BF16 : HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16;
 }
