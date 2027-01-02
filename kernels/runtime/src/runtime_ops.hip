@@ -449,8 +449,18 @@ __global__ void k_copy_cols_f(const float *src, uint32_t rows, uint32_t cols, ui
     for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x)
         dst[size_t(r) * total_cols + col_off + c] = src[size_t(r) * cols + c];
 }
-__global__ void k_dequant_engram(const uint8_t *payload, uint16_t *out) {
+__global__ void k_dequant_engram(const uint8_t *payload, uint16_t *out, const DecodeState *decode,
+                                 unsigned layer, const uint64_t *guard, uint32_t *err) {
     uint32_t r = blockIdx.x;
+    if (decode) {
+        auto seen = __hip_atomic_load(guard,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM);
+        if (!valid_signal(seen,1)) {
+            if (!threadIdx.x) hm::reject(err);
+            for (unsigned i = threadIdx.x; i < 2048; i += blockDim.x) out[r*2048+i] = 0;
+            return;
+        }
+        payload = decode->engram[layer];
+    }
     for (int col = 0; col < 8; ++col) {
         const uint8_t *p = payload + (size_t(r) * 8 + col) * HM_ENGRAM_ROW_SLOT_BYTES;
         uint16_t *dst = out + size_t(r) * 2048 + col * 256;
@@ -586,15 +596,37 @@ __global__ void k_decode_groups(const DecodeState *d, unsigned cr, unsigned coun
 
 __global__ void k_shared_kv_indices(int32_t *out, const uint32_t *positions, uint32_t width,
                                     uint32_t w_start, uint32_t win_span, uint32_t cr,
-                                    const uint32_t *picks, const int32_t *unpacked) {
+                                    const uint32_t *picks, const int32_t *unpacked, unsigned *err) {
     unsigned r = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c < width)
-        out[size_t(r)*width+c] = shared_kv_index(positions[r], c, w_start, win_span, cr,
-                                               picks ? picks + r*kIndexTopK : nullptr, unpacked);
+    if (c >= width) return;
+    int index = shared_kv_index(positions[r],c,w_start,win_span,cr,
+                                picks ? picks+r*kIndexTopK : nullptr,unpacked);
+    if (index == kInvalidScale) hm::reject(err);
+    out[size_t(r)*width+c] = index < 0 ? -1 : index;
 }
 __global__ void k_signal_seq(uint64_t *flag, uint64_t seq) {
     __threadfence_system();
     __hip_atomic_store(flag,seq,__ATOMIC_RELEASE,__HIP_MEMORY_SCOPE_SYSTEM);
+}
+__global__ void k_wait_flag(const uint64_t *flag, uint64_t seq, uint32_t *err) {
+    uint64_t seen;
+    while ((seen = __hip_atomic_load(flag,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM)) < seq)
+        __builtin_amdgcn_s_sleep(1);
+    if (!valid_signal(seen,seq)) hm::reject(err);
+}
+__global__ void k_cp_transfer(const CpBuffers *slot, const uint64_t *guard, const uint4 *src,
+                              uint4 *dst, unsigned words, uint32_t *err) {
+    auto seen = __hip_atomic_load(guard,__ATOMIC_ACQUIRE,__HIP_MEMORY_SCOPE_SYSTEM);
+    unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (!valid_signal(seen,1)) {
+        if (!i) hm::reject(err);
+        if (dst && i < words) dst[i] = {};
+        return;
+    }
+    if (i < words) {
+        if (src) static_cast<uint4 *>(slot->tx)[i] = src[i];
+        else dst[i] = static_cast<const uint4 *>(slot->result)[i];
+    }
 }
 __global__ void k_store_u32(uint32_t *dst, uint32_t value) { *dst = value; }
 __global__ void k_gather_rows(const uint16_t *src, uint32_t cols, const uint32_t *rows,
@@ -618,17 +650,17 @@ __global__ void k_scatter_add_rows_f32(const uint16_t *src, uint32_t cols, const
     for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) d[c] += expand(s[c]);
 }
 __global__ void k_window_temp(uint8_t *temp, const uint8_t *ring, const uint8_t *cur,
-                              uint32_t w_start, uint32_t p0, uint32_t *anchor, uint8_t *save) {
+                              uint32_t w_start, uint32_t p0, uint8_t *save) {
     uint32_t t = blockIdx.x, pos = w_start + t;
     const uint32_t *src;
     if (pos < p0) src = reinterpret_cast<const uint32_t *>(ring + size_t(pos % kWindow) * kWindowBytes);
     else src = reinterpret_cast<const uint32_t *>(cur + size_t(pos - p0) * kWindowBytes);
     uint32_t *dst = reinterpret_cast<uint32_t *>(temp + size_t(t) * kWindowBytes);
     if (threadIdx.x < kWindowBytes / 4) dst[threadIdx.x] = src[threadIdx.x];
-    if (anchor && pos == p0) anchor[threadIdx.x] = src[threadIdx.x];
     if (save && pos >= p0) {
         auto *saved = reinterpret_cast<uint32_t *>(save + size_t(pos-p0)*kWindowBytes);
-        auto *old = reinterpret_cast<const uint32_t *>(ring + size_t(pos%kWindow)*kWindowBytes);
+        auto *old = reinterpret_cast<const uint32_t *>(pos-p0 < kWindow ?
+            ring + size_t(pos%kWindow)*kWindowBytes : cur + size_t(pos-p0-kWindow)*kWindowBytes);
         saved[threadIdx.x] = pos < kWindow ? 0 : old[threadIdx.x];
     }
 }
@@ -638,27 +670,15 @@ __global__ void k_window_update(uint8_t *ring, const uint8_t *cur, uint32_t p0) 
     uint32_t *dst = reinterpret_cast<uint32_t *>(ring + size_t(pos % kWindow) * kWindowBytes);
     if (threadIdx.x < kWindowBytes / 4) dst[threadIdx.x] = src[threadIdx.x];
 }
-__global__ void k_window_snap(uint8_t *snap, uint8_t *ring, uint32_t p0, int save) {
-    uint32_t r = blockIdx.x, cnt = gridDim.x;
-    uint32_t slot = (p0 + r) % kWindow;
-    uint32_t *sn = reinterpret_cast<uint32_t *>(snap + size_t(r) * kWindowBytes);
-    uint32_t *rg = reinterpret_cast<uint32_t *>(ring + size_t(slot) * kWindowBytes);
-    if (threadIdx.x < kWindowBytes / 4) {
-        if (save) sn[threadIdx.x] = rg[threadIdx.x];
-        else rg[threadIdx.x] = sn[threadIdx.x];
-    }
-    (void)cnt;
-}
 /* Restores only the ring slots written by speculative rows past valid_rows,
- * across all 40 layers in one launch. ring/snap layout: [kLayers][kWindow][528]. */
+ * across all 40 layers in one launch. journal layout: [kLayers][kSpecBatchRows][528]. */
 __global__ void k_window_restore_span(uint8_t *ring, const uint8_t *snap, uint32_t p0,
                                       uint32_t row_start, uint32_t rows, uint32_t packed_start) {
     uint32_t layer = blockIdx.y, j = blockIdx.x;
     if (j >= rows) return;
     uint32_t slot = (p0 + row_start + j) % uint32_t(kWindow);
     const uint32_t *s = reinterpret_cast<const uint32_t *>(
-        snap + (size_t(layer)*kWindow +
-                (packed_start == UINT32_MAX ? slot : packed_start+row_start+j))*kWindowBytes);
+        snap + (size_t(layer)*kSpecBatchRows + packed_start+row_start+j)*kWindowBytes);
     uint32_t *d = reinterpret_cast<uint32_t *>(
         ring + (size_t(layer) * kWindow + slot) * kWindowBytes);
     if (threadIdx.x < kWindowBytes / 4) d[threadIdx.x] = s[threadIdx.x];
@@ -680,16 +700,24 @@ __global__ void k_unpack_fp8(const uint8_t *src, uint16_t *dst, uint32_t rows) {
 }
 /* 256-thread blocks: lane t unpacks outputs 2t and 2t+1, sharing the scale
  * byte (one UE8M0 scale per 32 FP8 values, one E4M3 scale per 16 FP4). */
-__device__ __forceinline__ void unpack_window_row(const uint8_t *s, uint16_t *d, uint32_t t) {
+__device__ __forceinline__ void unpack_window_row(const uint8_t *s, uint16_t *d, uint32_t t, unsigned *err) {
     uint16_t two;
     __builtin_memcpy(&two, s + 2u * t, sizeof(two));
     float sc = e8m0(s[512u + t / 16u]);
-    d[2u * t] = bf16(fp8(two & 0xffu) * sc);
-    d[2u * t + 1u] = bf16(fp8(two >> 8) * sc);
+    float x = fp8(two & 0xffu)*sc, y = fp8(two >> 8)*sc;
+    if (!isfinite(x) || !isfinite(y)) hm::reject(err);
+    d[2u * t] = bf16(x);
+    d[2u * t + 1u] = bf16(y);
 }
-__device__ __forceinline__ void unpack_latent_row(const uint8_t *lat, uint16_t *d, uint32_t t) {
+__device__ __forceinline__ void unpack_latent_row(const uint8_t *lat, uint16_t *d, uint32_t t, unsigned *err) {
     uint8_t byte = lat[t];
-    float sc = fp8(lat[256u + t / 8u]);
+    unsigned code = lat[256u + t / 8u];
+    if (!valid_latent_scale(code)) {
+        if (err && !(t%8)) hm::reject(err);
+        d[2*t] = d[2*t+1] = 0x7fc0;
+        return;
+    }
+    float sc = fp8(code);
     d[2u * t] = bf16(fp4(byte & 15u) * sc);
     d[2u * t + 1u] = bf16(fp4(byte >> 4) * sc);
 }
@@ -700,7 +728,8 @@ __device__ __forceinline__ void zero_kv_row(uint16_t *kv, int32_t *idx) {
     if (t == 0) *idx = -1;
 }
 __device__ __forceinline__ void gather_latent(const uint8_t *pages, const uint32_t *table,
-        unsigned page_count, unsigned source, unsigned pos, uint16_t *d, int32_t *idx, unsigned row) {
+        unsigned page_count, unsigned source, unsigned pos, uint16_t *d, int32_t *idx, unsigned row,
+        unsigned *err, bool deferred) {
     uint32_t ratio = source == HM_SOURCE_20 ? 1u : 2u;
     uint32_t rows_per_page = kWindow / ratio;
     uint32_t group = uint32_t(pos);
@@ -713,67 +742,183 @@ __device__ __forceinline__ void gather_latent(const uint8_t *pages, const uint32
     size_t base = size_t(page) * HM_KV_PAGE_BYTES;
     uint32_t rp = 64 * source + group % rows_per_page;
     const uint8_t *lat = pages + base + size_t(rp) * HM_LATENT_BYTES;
-    unpack_latent_row(lat, d, threadIdx.x);
-    if (threadIdx.x == 0) *idx = int32_t(row);
+    unpack_latent_row(lat,d,threadIdx.x,deferred ? nullptr : err);
+    // Dense banks may contain unused latent rows. Mark their signed map
+    // entries here and reject only when a causal query selects the row.
+    if (threadIdx.x < 32) {
+        bool malformed = deferred && __any(!valid_latent_scale(lat[256+threadIdx.x]));
+        if (!threadIdx.x) *idx = malformed ? kInvalidScale : int32_t(row);
+    }
 }
 
-template<bool Keys>
+template<bool Keys, bool Groups = false, bool Windows = false>
 __device__ __forceinline__ const AttentionBatch::Entry &find_run(const AttentionBatch &batch,
                                                                  unsigned id) {
     unsigned lo = 0, hi = batch.size;
     while (lo+1 < hi) {
         unsigned mid = (lo+hi)/2;
         const auto &run = batch.entries[mid];
-        if ((Keys ? run.offset : run.row) <= id) lo = mid;
+        if ((Windows ? run.window_offset : Groups ? run.first_group : Keys ? run.offset : run.row) <= id) lo = mid;
         else hi = mid;
     }
     return batch.entries[lo];
 }
 
+// A pair ends at every odd absolute position. Only the first row of a
+// run may need the incoming half pair. Its threads also own the state update,
+// so a later block cannot race the read. Match hm_compress's BF16 rounding,
+// two channels per lane, wave sum, then eight wave partials in order.
+__global__ void k_compress_multi(const AttentionBatch *batch, const float *kv, const float *gate,
+        float *state, unsigned compressor, const uint16_t *norm, uint16_t *latent,
+        unsigned *last, unsigned *start, unsigned *err) {
+    const unsigned r = blockIdx.x, t = threadIdx.x;
+    const auto &a = find_run<false>(*batch,r);
+    unsigned j = r-a.row, pos = a.pos+j, group = a.first_group+j/2;
+    auto *s = state+(a.slot*3+compressor)*4*kKVDim;
+    float v[2]{}, ss = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        unsigned d = t+256*i, k = r*kKVDim+d;
+        if (pos & 1) {
+            float x0 = j ? kv[k-kKVDim] : s[d], x1 = kv[k];
+            float g0 = j ? gate[k-kKVDim] : s[2*kKVDim+d], g1 = gate[k];
+            if (!isfinite(g0) || !isfinite(g1)) hm::reject(err);
+            v[i] = expand(bf16(hm::pool(x0,x1,g0,g1)));
+            ss += v[i]*v[i];
+            if (a.prefix && pos+1 == a.prefix_end) {
+                auto *out = reinterpret_cast<float *>(a.prefix+kSpecSnapWinBytes)+compressor*4*kKVDim;
+                out[d] = x0;
+                out[kKVDim+d] = x1;
+                out[2*kKVDim+d] = g0;
+                out[3*kKVDim+d] = g1;
+            }
+        }
+        if (!j) {
+            for (unsigned u = a.count > 1 ? a.count-2 : 0; u < a.count; ++u) {
+                unsigned dst = ((a.pos+u)&1)*kKVDim+d, src = (a.row+u)*kKVDim+d;
+                s[dst] = kv[src];
+                s[2*kKVDim+dst] = gate[src];
+            }
+        }
+    }
+    if (!(pos&1)) return;
+    if (!t) {
+        last[group] = pos;
+        start[group] = pos-1;
+    }
+    __shared__ float sums[8];
+    ss = hm::sum_wave(ss);
+    if (!(t%32)) sums[t/32] = ss;
+    __syncthreads();
+    float total = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) total += sums[i];
+    if (!isfinite(total) || !isfinite(total/512+1e-20f)) return hm::reject(err);
+    float inv = rsqrtf(total/512+1e-20f);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        unsigned d = t+256*i;
+        hm::store(latent,HM_BF16,group*kKVDim+d,v[i]*inv*expand(norm[d]),err);
+    }
+}
+
+template<bool Groups>
+__global__ void k_multi_tables(const AttentionBatch *batch, const unsigned *tables, unsigned first,
+        unsigned stride, unsigned *out, uint16_t *pool, unsigned cap, const uint16_t *latent) {
+    unsigned id = first+blockIdx.x;
+    const auto &a = find_run<false,Groups>(*batch,id);
+    auto *table = tables+a.slot*kPageTableStride;
+    unsigned used = (a.pos+a.count+kWindow-1)/kWindow;
+    for (unsigned j = threadIdx.x; j < stride; j += blockDim.x)
+        out[blockIdx.x*stride+j] = j < used ? table[j] : UINT32_MAX;
+    // Only L20 (ratio one) supplies the DFly2 global side cache.
+    if (pool && threadIdx.x < kKVDim/8) {
+        unsigned pos = a.pos+id-a.first_group;
+        auto *dst = dfly_global_row(pool,cap,table[pos/kWindow],pos);
+        if (dst) reinterpret_cast<Bf8 *>(dst)[threadIdx.x] =
+            reinterpret_cast<const Bf8 *>(latent+id*kKVDim)[threadIdx.x];
+    }
+}
+
+__global__ void k_multi_picks(const AttentionBatch *batch, unsigned stage, const unsigned *topk,
+                              int32_t *saved, int32_t *previous) {
+    unsigned r = blockIdx.x;
+    const auto &a = find_run<false>(*batch,r);
+    bool end = r+1 == a.row+a.count, capture = a.prefix && a.pos+r+1-a.row == a.prefix_end;
+    if (!saved && !end && !capture) return;
+    for (unsigned j = threadIdx.x; j < kIndexTopK; j += blockDim.x) {
+        int pick = int(topk[r*kIndexTopK+j]);
+        if (saved) saved[r*kIndexTopK+j] = pick;
+        else if (end) previous[(a.slot*3+stage)*kIndexTopK+j] = pick;
+        if (capture) {
+            auto *dst = reinterpret_cast<int32_t *>(a.prefix+kPrefixDraftOffset+kHidden*2);
+            dst[stage*kIndexTopK+j] = pick;
+        }
+    }
+}
+
 // Unpack the union before any ring slot can be overwritten. Keep indices
 // local until the query pass so a missing page stays masked at every offset.
-__global__ void k_multi_kv(AttentionBatch batch, const uint8_t *ring, const uint8_t *packed,
+__global__ void k_multi_kv(const AttentionBatch *desc, const uint8_t *ring, const uint8_t *packed,
         const uint8_t *pages, const unsigned *tables, unsigned page_count, unsigned source,
-        unsigned layer, uint16_t *kv, int32_t *idx) {
+        unsigned layer, uint16_t *kv, int32_t *idx, uint8_t *journal, unsigned cr,
+        const unsigned *topk, bool reuse, unsigned *err) {
+    const auto &batch = *desc;
     unsigned key = blockIdx.x, t = threadIdx.x;
-    const auto &a = find_run<true>(batch,key);
-    unsigned local = key-a.offset;
+    const auto &a = reuse ? find_run<true,false,true>(batch,key) : find_run<true>(batch,key);
+    unsigned local = key-(reuse ? a.window_offset : a.offset);
+    key = a.offset+local;
     auto *d = kv+key*kHeadDim;
     if (local >= a.span) {
-        gather_latent(pages,tables+a.slot*kPageTableStride,page_count,source,local-a.span,
-                      d,idx+key,local);
+        if (reuse) return;
+        unsigned group = local-a.span;
+        if (a.selected) {
+            unsigned q = group/kIndexTopK;
+            group = topk[a.row*kIndexTopK+group];
+            if (group >= (a.pos+q+1)/cr) {
+                zero_kv_row(d,idx+key);
+                return;
+            }
+        }
+        gather_latent(pages,tables+a.slot*kPageTableStride,page_count,source,group,d,idx+key,local,err,a.dense);
         return;
     }
     unsigned pos = a.start+local;
     auto *src = pos < a.pos
         ? ring+((a.slot*kLayers+layer)*kWindow+pos%kWindow)*kWindowBytes
         : packed+(a.row+pos-a.pos)*kWindowBytes;
-    unpack_window_row(src,d,t);
+    unpack_window_row(src,d,t,err);
     if (!t) idx[key] = local;
+    if (a.save && pos >= a.pos && t < kWindowBytes/4) {
+        const unsigned r = a.row+pos-a.pos;
+        auto *dst = journal + (layer*kSpecBatchRows+r)*kWindowBytes;
+        const auto *old = pos-a.pos < kWindow ?
+            ring+((a.slot*kLayers+layer)*kWindow+pos%kWindow)*kWindowBytes :
+            packed+(r-kWindow)*kWindowBytes;
+        reinterpret_cast<unsigned *>(dst)[t] = pos < kWindow ? 0 :
+            reinterpret_cast<const unsigned *>(old)[t];
+    }
     if (a.prefix && pos < a.prefix_end && pos+kWindow >= a.prefix_end && t < kWindowBytes/4) {
         auto *dst = a.prefix+(layer*kWindow+pos%kWindow)*kWindowBytes;
         reinterpret_cast<unsigned *>(dst)[t] = reinterpret_cast<const unsigned *>(src)[t];
     }
 }
 
-__global__ void k_multi_window(AttentionBatch batch, uint8_t *ring, const uint8_t *packed,
-        uint8_t *snap, unsigned layer, unsigned cr, const unsigned *topk,
-        const int32_t *idx, int32_t *out) {
+__global__ void k_multi_window(const AttentionBatch *desc, uint8_t *ring, const uint8_t *packed,
+        unsigned layer, unsigned cr, const int32_t *idx, int32_t *out, const unsigned *topk, unsigned *err) {
+    const auto &batch = *desc;
     unsigned r = blockIdx.x, t = threadIdx.x;
     const auto &a = find_run<false>(batch,r);
     unsigned pos = a.pos+r-a.row;
     if (t < kWindowBytes/4 && pos+kWindow >= a.pos+a.count) {
         auto *dst = reinterpret_cast<unsigned *>(ring+
             ((a.slot*kLayers+layer)*kWindow+pos%kWindow)*kWindowBytes);
-        if (a.save) {
-            auto *save = reinterpret_cast<unsigned *>(snap+(layer*kWindow+r)*kWindowBytes);
-            save[t] = pos < kWindow ? 0 : dst[t];
-        }
         dst[t] = reinterpret_cast<const unsigned *>(packed+r*kWindowBytes)[t];
     }
-    const auto *picks = a.groups > kIndexTopK ? topk+r*kIndexTopK : nullptr;
+    const unsigned span = a.span + (a.selected ? (r-a.row)*kIndexTopK : 0);
     for (unsigned c = t; c < batch.width; c += blockDim.x) {
-        int local = shared_kv_index(pos,c,a.start,a.span,cr,picks,idx+a.offset);
+        int local = shared_kv_index(pos,c,a.start,span,cr,a.dense ? topk+r*kIndexTopK : nullptr,idx+a.offset);
+        if (local == kInvalidScale) hm::reject(err);
         out[r*batch.width+c] = local < 0 ? -1 : int(a.offset)+local;
     }
 }
@@ -782,12 +927,12 @@ template<bool Decode = false>
 __global__ void k_attn_kv_build(const uint8_t *win, uint32_t win_count, const uint8_t *pages,
                                 const uint32_t *table, uint32_t page_count, uint32_t source,
                                 const int32_t *topk, uint32_t topk_n, uint16_t *kv, int32_t *idx,
-                                const DecodeState *desc, unsigned layer, unsigned cr) {
+                                const DecodeState *desc, unsigned layer, unsigned cr, bool reuse, unsigned *err) {
     uint32_t row = blockIdx.x;
     if constexpr (Decode) {
         win_count = desc->span;
         topk_n = desc->groups(cr);
-        if (row >= win_count+topk_n) return;
+        if (row >= win_count+(reuse ? 0 : topk_n)) return;
         table = desc->table;
     }
     uint16_t *d = kv + size_t(row) * 512;
@@ -798,7 +943,7 @@ __global__ void k_attn_kv_build(const uint8_t *win, uint32_t win_count, const ui
             s = pos < desc->p0 ? desc->ring + (layer*kWindow+pos%kWindow)*kWindowBytes
                                : win + (pos-desc->p0)*kWindowBytes;
         } else s = win + size_t(row)*kWindowBytes;
-        unpack_window_row(s, d, threadIdx.x);
+        unpack_window_row(s,d,threadIdx.x,err);
         if (threadIdx.x == 0) idx[row] = int32_t(row);
         return;
     }
@@ -812,16 +957,21 @@ __global__ void k_attn_kv_build(const uint8_t *win, uint32_t win_count, const ui
         zero_kv_row(d, idx + row);
         return;
     }
-    gather_latent(pages,table,page_count,source,pos,d,idx+row,row);
+    gather_latent(pages,table,page_count,source,pos,d,idx+row,row,err,!Decode && !topk);
 }
 /* Consecutive queries share one unpacked window span, followed by private top-k rows. */
 // Every old window read has completed before this launch overwrites the ring.
 __global__ void k_decode_update(const DecodeState *d, unsigned layer, unsigned cr, unsigned width,
                                 const uint8_t *packed, const int32_t *index, int32_t *out,
-                                int stage, int32_t *saved) {
+                                int stage, int32_t *saved, uint8_t *journal) {
     unsigned r = blockIdx.x, t = threadIdx.x, pos = d->p0+r;
     if (t < kWindowBytes/4) {
         auto *dst = d->ring+(layer*kWindow+pos%kWindow)*kWindowBytes;
+        if (journal && d->rows > 1) {
+            auto *save = journal+(layer*kSpecBatchRows+r)*kWindowBytes;
+            reinterpret_cast<unsigned *>(save)[t] = pos < kWindow ? 0 :
+                reinterpret_cast<const unsigned *>(dst)[t];
+        }
         reinterpret_cast<uint32_t *>(dst)[t] = reinterpret_cast<const uint32_t *>(packed+r*kWindowBytes)[t];
     }
     for (unsigned i = t; i < width; i += blockDim.x)
@@ -836,14 +986,14 @@ __global__ void k_decode_update(const DecodeState *d, unsigned layer, unsigned c
 __global__ void k_attn_kv_build_batch(const uint8_t *win, LongKvBatch batch,
                                       const uint8_t *pages, const uint32_t *table,
                                       uint32_t page_count, uint32_t source,
-                                      const int32_t *topk, uint16_t *kv, int32_t *idx) {
-    uint32_t bi = blockIdx.y, t = blockIdx.x;
+                                      const int32_t *topk, uint16_t *kv, int32_t *idx, bool reuse, unsigned *err) {
+    uint32_t bi = blockIdx.y, t = blockIdx.x + (reuse ? batch.max_picks : 0);
     auto row = batch.row(bi);
     int32_t *indices = idx + bi * batch.stride;
     if (t >= batch.max_picks) {
         uint32_t slot = (t - batch.max_picks) * batch.rows + bi;
         if (slot >= batch.span) return;
-        unpack_window_row(win + slot * kWindowBytes, kv + slot * kHeadDim, threadIdx.x);
+        unpack_window_row(win + slot * kWindowBytes, kv + slot * kHeadDim, threadIdx.x,err);
         if (t == batch.max_picks) {
             uint32_t col = threadIdx.x;
             if (col < row.windows) indices[col] = int32_t(row.window + col);
@@ -874,7 +1024,7 @@ __global__ void k_attn_kv_build_batch(const uint8_t *win, LongKvBatch batch,
     size_t base = size_t(page) * HM_KV_PAGE_BYTES;
     uint32_t rp = 64 * source + uint32_t(group) % rows_per_page;
     const uint8_t *lat = pages + base + size_t(rp) * HM_LATENT_BYTES;
-    unpack_latent_row(lat, d, threadIdx.x);
+    unpack_latent_row(lat,d,threadIdx.x,err);
     if (threadIdx.x == 0) *out_idx = int32_t(slot);
 }
 __global__ void k_moe_route(const float *logits, const float *bias, const float *bias_vl,
@@ -933,6 +1083,38 @@ __global__ void k_moe_route(const float *logits, const float *bias, const float 
         weights[size_t(r) * topk + lane] = round_bf16 ? expand(bf16(route)) : route;
     }
 }
+__global__ void k_moe_count(const uint32_t *ids, uint32_t *counts, uint32_t size,
+                            uint32_t experts, uint32_t *err) {
+    uint32_t i = blockIdx.x * 128u + threadIdx.x;
+    if (i >= size) return;
+    uint32_t e = ids[i];
+    if (e < experts) atomicAdd(counts + e, 1u);
+    else if (err) atomicOr(err, 1u);
+}
+__global__ void k_moe_scan(uint32_t *counts, uint32_t *offsets, uint32_t experts) {
+    uint32_t lane = threadIdx.x, start = lane * 16u, end = min(start + 16u, experts);
+    uint32_t sum = 0;
+    for (uint32_t e = start; e < end; ++e) sum += counts[e];
+    uint32_t incl = sum;
+    for (uint32_t delta = 1; delta < 32; delta <<= 1) {
+        uint32_t prev = __shfl_up(incl, delta, 32);
+        if (lane >= delta) incl += prev;
+    }
+    uint32_t pos = incl - sum;
+    for (uint32_t e = start; e < end; ++e) {
+        offsets[e] = pos;
+        pos += counts[e];
+        counts[e] = 0;
+    }
+    if (lane == 31u) offsets[experts] = incl;
+}
+__global__ void k_moe_scatter(const uint32_t *ids, uint32_t *counts, const uint32_t *offsets,
+                              uint32_t *jobs, uint32_t size, uint32_t experts) {
+    uint32_t i = blockIdx.x * 128u + threadIdx.x;
+    if (i >= size) return;
+    uint32_t e = ids[i];
+    if (e < experts) jobs[offsets[e] + atomicAdd(counts + e, 1u)] = i;
+}
 __global__ void k_logits_argmax(const float *logits, uint32_t n_local, uint32_t col_off,
                                 uint32_t *tokens, float *vals, const uint32_t *ids,
                                 const uint32_t *error) {
@@ -943,7 +1125,7 @@ __global__ void k_logits_argmax(const float *logits, uint32_t n_local, uint32_t 
     uint32_t bt = UINT32_MAX;
     for (uint32_t c = threadIdx.x; c < n_local; c += blockDim.x) {
         float v = logits[size_t(r) * n_local + c];
-        uint32_t t = col_off + (ids ? ids[c] : c);
+        uint32_t t = col_off + (ids ? ids[size_t(r)*n_local+c] : c);
         if (v > bv || (v == bv && t < bt)) {
             bv = v;
             bt = t;
@@ -992,9 +1174,7 @@ __global__ void k_logits_gumbel(const float *logits, uint32_t n_local, uint32_t 
         uint32_t t = col_off + c;
         uint64_t h = splitmix(seed ^ (step * 0x9e3779b97f4a7c15ULL) ^
                               (uint64_t(rank) << 48) ^ (uint64_t(r) << 32) ^ uint64_t(t));
-        float u = float((h >> 40) & 0xffffffu) * 0x1p-24f + 0x1p-24f;
-        if (u >= 1.f) u = 0x1.fffffep-1f;
-        float g = -logf(-logf(u));
+        float g = gumbel_noise(h);
         float s = logits[size_t(r) * n_local + c] * inv_temp + g;
         if (s > bs || (s == bs && t < bt)) {
             bs = s;
@@ -1032,7 +1212,7 @@ __global__ void k_logits_gumbel(const float *logits, uint32_t n_local, uint32_t 
         }
     }
 }
-__global__ void k_draft_metadata(DraftBatch batch, unsigned *tokens, unsigned *positions) {
+__global__ void k_draft_metadata(DsparkBatch batch, unsigned *tokens, unsigned *positions) {
     auto s = batch.slots[blockIdx.x];
     unsigned i = threadIdx.x;
     if (i >= s.count) return;
@@ -1040,7 +1220,7 @@ __global__ void k_draft_metadata(DraftBatch batch, unsigned *tokens, unsigned *p
     positions[s.base+i] = s.pos+i;
 }
 
-__global__ void k_draft_context(DraftBatch batch, const uint16_t *rings, unsigned stage,
+__global__ void k_draft_context(DsparkBatch batch, const uint16_t *rings, unsigned stage,
                                 const uint16_t *values, uint16_t *keys, int32_t *indices) {
     auto s = batch.slots[blockIdx.y];
     unsigned c = blockIdx.x, t = threadIdx.x, key = s.key(c);
@@ -1169,6 +1349,185 @@ __global__ void k_vision_attn(const uint16_t *qkv, uint16_t *out, uint32_t n_tok
         for (int d = 0; d < 4; ++d) op[d] = bf16(acc[qi][d] * inv);
     }
 }
+// One dword per lane. Rotate each row so columns occupy different LDS
+// banks and both half waves can read identical WMMA fragments by broadcast.
+__device__ inline unsigned vision_word(unsigned r, unsigned j) {
+    return 32*r+((r+j)&31);
+}
+__device__ inline void vision_tile(unsigned *tile, const uint16_t *qkv, unsigned base,
+                                   unsigned n, unsigned h) {
+    unsigned lane = threadIdx.x%32;
+#pragma unroll 1
+    for (unsigned r = threadIdx.x/32; r < 32; r += 4) {
+        unsigned j = vision_word(r,lane);
+        unsigned i = (base+r)*1536+512+h*32+lane;
+        auto *words = reinterpret_cast<const unsigned *>(qkv);
+        tile[j] = base+r < n ? words[i] : 0;
+        tile[1024+r*32+lane] = base+r < n ? words[i+512] : 0;
+    }
+}
+
+__global__ void k_vision_attn_tiled_strict(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens,
+                              uint32_t heads, uint32_t head_dim, unsigned *err) {
+    __shared__ unsigned tile[2][2048];
+    unsigned h = blockIdx.y, lane = threadIdx.x%16;
+    unsigned q0 = blockIdx.x*32+(threadIdx.x/16)*4;
+    float q[4][4], acc[4][4], m[4], l[4];
+#pragma unroll
+    for (int qi = 0; qi < 4; ++qi) {
+        uint32_t qt = q0 + qi;
+        if (qt < n_tokens) {
+            const uint16_t *qp = qkv + size_t(qt) * 3 * heads * head_dim + h * head_dim +
+                                 lane * 4;
+            for (int d = 0; d < 4; ++d) q[qi][d] = expand(qp[d]);
+        } else {
+            for (int d = 0; d < 4; ++d) q[qi][d] = 0.f;
+        }
+        m[qi] = -INFINITY;
+        l[qi] = 0.f;
+        for (int d = 0; d < 4; ++d) acc[qi][d] = 0.f;
+    }
+    const float scale = 0.125f;
+    vision_tile(tile[0],qkv,0,n_tokens,h);
+    hm::sync_lds();
+    for (unsigned base = 0; base < n_tokens; base += 32) {
+        unsigned slot = (base/32)%2;
+        if (base+32 < n_tokens) vision_tile(tile[slot^1],qkv,base+32,n_tokens,h);
+        for (unsigned k = 0; k < 32 && base+k < n_tokens; ++k) {
+            float kv[4], vv[4];
+#pragma unroll
+            for (int d = 0; d < 4; ++d) {
+                unsigned j = vision_word(k,lane*2+d/2);
+                kv[d] = expand(uint16_t(tile[slot][j] >> (16*(d%2))));
+                vv[d] = expand(uint16_t(tile[slot][1024+32*k+lane*2+d/2] >> (16*(d%2))));
+            }
+#pragma unroll
+            for (int qi = 0; qi < 4; ++qi) {
+                if (q0 + qi >= n_tokens) continue;
+                float dot = 0.f;
+                for (int d = 0; d < 4; ++d) dot += q[qi][d] * kv[d];
+                for (int o = 8; o; o >>= 1) dot += __shfl_xor(dot, o, 16);
+                float sc = dot * scale;
+                float nm = fmaxf(m[qi], sc);
+                float alpha = expf(m[qi] - nm);
+                float p = expf(sc - nm);
+                l[qi] = l[qi] * alpha + p;
+                for (int d = 0; d < 4; ++d) acc[qi][d] = acc[qi][d] * alpha + p * vv[d];
+                m[qi] = nm;
+            }
+        }
+        hm::sync_lds();
+    }
+#pragma unroll
+    for (int qi = 0; qi < 4; ++qi) {
+        uint32_t qt = q0 + qi;
+        if (qt >= n_tokens) continue;
+        uint16_t *op = out + size_t(qt) * heads * head_dim + h * head_dim + lane * 4;
+        bool invalid = !isfinite(l[qi]) || !isfinite(m[qi]);
+        float inv = l[qi] > 0.f ? 1.f / l[qi] : 0.f;
+        for (int d = 0; d < 4; ++d) {
+            float value = acc[qi][d]*inv;
+            invalid |= !isfinite(value);
+            op[d] = bf16(value);
+        }
+        if (invalid) atomicExch(err,unsigned(HM_INVALID_ARGUMENT));
+    }
+}
+
+using VisionAcc = float __attribute__((ext_vector_type(8)));
+using VisionWords = unsigned __attribute__((ext_vector_type(8)));
+
+__device__ inline hm::BfFragment vision_fragment(const unsigned *tile, unsigned r, unsigned panel) {
+    asm volatile("" : "+v"(r));
+    VisionWords a;
+#pragma unroll
+    for (unsigned i = 0; i < 8; ++i) a[i] = tile[vision_word(r,panel*8+i)];
+    return __builtin_bit_cast(hm::BfFragment,a);
+}
+
+// K Q^T leaves even/odd keys of each query in opposite half waves.
+// The same layout in V^T P yields even/odd output channels.
+__global__ __launch_bounds__(128)
+void k_vision_attn_wmma(const uint16_t *qkv, uint16_t *out, unsigned n, unsigned *err) {
+    __shared__ unsigned tile[2][2048];
+    unsigned wave = threadIdx.x/32, lane = threadIdx.x%32, l = lane%16, f = lane/16;
+    unsigned head = blockIdx.y, first = blockIdx.x*64, query = first+wave*16+l;
+    for (unsigned r = wave; r < 64; r += 4)
+        tile[0][vision_word(r,lane)] = first+r < n ?
+            reinterpret_cast<const unsigned *>(qkv)[(first+r)*1536+head*32+lane] : 0;
+    hm::sync_lds();
+    VisionAcc acc[4]{};
+    float peak = -INFINITY, denom = 0;
+    for (unsigned base = 0; base < n; base += 32) {
+        constexpr unsigned slot = 1;
+        vision_tile(tile[slot],qkv,base,n,head);
+        hm::sync_lds();
+        VisionAcc scores[2]{};
+        float high = peak;
+#pragma unroll
+        for (unsigned g = 0; g < 2; ++g) {
+#pragma unroll
+            for (unsigned z = 0; z < 4; ++z) {
+                scores[g] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                    vision_fragment(tile[slot],16*g+l,z),vision_fragment(tile[0],wave*16+l,z),scores[g]);
+                asm volatile("" : "+v"(scores[g]) : : "memory");
+            }
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                scores[g][i] = base+16*g+2*i+f < n ? scores[g][i]*0.125f : -INFINITY;
+                high = fmaxf(high,scores[g][i]);
+            }
+        }
+        high = fmaxf(high,__shfl_xor(high,16));
+        float alpha = exp2f((peak-high)*0x1.715476p+0f);
+        peak = high;
+#pragma unroll
+        for (unsigned c = 0; c < 4; ++c) acc[c] *= alpha;
+        float sum = 0;
+#pragma unroll
+        for (unsigned g = 0; g < 2; ++g) {
+            VisionWords packed;
+#pragma unroll
+            for (unsigned i = 0; i < 8; ++i) {
+                float prob = exp2f((scores[g][i]-high)*0x1.715476p+0f);
+                sum += prob;
+                unsigned p = unsigned(bf16(prob)) << (16*f);
+                packed[i] = p | __shfl_xor(p,16);
+            }
+#pragma unroll
+            for (unsigned c = 0; c < 4; ++c) {
+                hm::BfFragment v;
+                unsigned col = c*8+l/2;
+                asm volatile("" : "+v"(col));
+#pragma unroll
+                for (unsigned j = 0; j < 16; ++j)
+                    v[j] = short(tile[slot][1024+32*(g*16+j)+col] >> (16*(l%2)));
+                acc[c] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+                    v,__builtin_bit_cast(hm::BfFragment,packed),acc[c]);
+                asm volatile("" : "+v"(acc[c]) : : "memory");
+            }
+        }
+        denom = denom*alpha + (sum+__shfl_xor(sum,16));
+        hm::sync_lds();
+    }
+    float inv = 1.f/denom;
+    bool invalid = !isfinite(denom) || !isfinite(peak);
+#pragma unroll
+    for (unsigned c = 0; c < 4; ++c) {
+#pragma unroll
+        for (unsigned i = 0; i < 8; ++i) {
+            float x = acc[c][i]*inv;
+            invalid |= !isfinite(x);
+            unsigned word = unsigned(bf16(x)) << (f*16);
+            word |= __shfl_xor(word,16);
+            if (!f) tile[0][vision_word(wave*16+l,c*8+i)] = word;
+        }
+    }
+    if (invalid && query < n) atomicExch(err,unsigned(HM_INVALID_ARGUMENT));
+    hm::sync_lds();
+    for (unsigned r = wave; r < 64 && first+r < n; r += 4)
+        reinterpret_cast<unsigned *>(out)[(first+r)*512+head*32+lane] = tile[0][vision_word(r,lane)];
+}
 __global__ void k_vision_silu(const uint16_t *w1, uint16_t *y, uint32_t inter) {
     uint32_t r = blockIdx.x;
     for (uint32_t j = threadIdx.x; j < inter; j += blockDim.x) {
@@ -1249,6 +1608,68 @@ __global__ void k_bias_gelu(const float *x, const uint16_t *bias, uint16_t *y, u
         y[size_t(r) * cols + c] = bf16(0.5f * v * (1.f + erff(v * 0.7071067811865476f)));
     }
 }
+// DFly's single-sequence projections use four independent FMA chains per
+// lane. Keep that traversal across a batch, including indexed shortlist rows.
+// Native large-M WMMA has a different accumulation tree.
+template<unsigned Rows, bool Packed>
+__global__ void k_dense_rows(const hm::ZipStrip *x, const uint16_t *raw, hm_zip3 packed,
+        const unsigned *ids, unsigned count, unsigned m, unsigned n, unsigned k, void *out,
+        hm_dtype_t type, unsigned *err) {
+    unsigned lane = threadIdx.x%32, col = blockIdx.x*4+threadIdx.x/32;
+    if (col >= count) return;
+    unsigned first = blockIdx.y*Rows;
+    unsigned row = ids ? ids[first*count+col] : col;
+    if (row >= n) return hm::reject(err,HM_INVALID_ARGUMENT);
+    float sums[Rows][4]{};
+    for (unsigned j = lane*8; j < k; j += 256) {
+        size_t w = size_t(row)*k+j;
+        hm::ZipStrip v;
+        if constexpr (Packed) v = hm::unzip8(packed,hm::zip_block(packed,w/32),w);
+        else __builtin_memcpy(&v,raw+w,sizeof(v));
+#pragma unroll
+        for (unsigned r = 0; r < Rows; ++r) {
+            if (first+r < m) hm::dense_accumulate(sums[r],v,x[((first+r)*k+j)/8]);
+        }
+    }
+#pragma unroll
+    for (unsigned r = 0; r < Rows; ++r) {
+        if (first+r >= m) break;
+        float value = hm::sum_wave(hm::dense_sum(sums[r]));
+        if (!lane) hm::store(out,type,size_t(first+r)*count+col,value,err);
+    }
+}
+
+__global__ void k_dfly_prepare(DflyBatch batch, unsigned *tokens, unsigned *positions) {
+    unsigned seq = blockIdx.x, depth = threadIdx.x;
+    if (depth >= kDflyRows) return;
+    unsigned r = seq*kDflyRows+depth;
+    tokens[r] = depth ? kNoiseToken : batch.slots[seq].anchor;
+    unsigned pos = batch.slots[seq].pos+depth;
+    positions[r] = pos;
+    positions[(kDflyRows+depth)*batch.size+seq] = pos;
+}
+
+__global__ void k_dfly_anchors(DflyBatch batch, uint16_t *x, const uint16_t *embed_norm,
+        const uint16_t *enorm, const uint16_t *hnorm, uint16_t *pairs) {
+    unsigned b = blockIdx.x, part = blockIdx.y;
+    auto *dst = part ? pairs+(2*b+part-1)*kHidden : x+(batch.size*kDflyRows+b)*kHidden;
+    if (part && !batch.slots[b].previous) {
+        for (unsigned d = threadIdx.x; d < kHidden; d += 256) dst[d] = 0;
+        return;
+    }
+    auto *src = part == 2 ? batch.slots[b].previous : x+b*kDflyRows*kHidden;
+    auto *w = part == 2 ? hnorm : part ? enorm : embed_norm;
+    __shared__ float sums[8];
+    float ss = 0;
+    for (unsigned d = threadIdx.x; d < kHidden; d += 256) {
+        float a = expand(src[d]);
+        ss = fmaf(a,a,ss);
+    }
+    float inv = rsqrtf(block_sum(ss,sums)/kHidden+1e-20f);
+    for (unsigned d = threadIdx.x; d < kHidden; d += 256)
+        dst[d] = dfly_norm_value(src[d],inv,w[d]);
+}
+
 __global__ void k_dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out) {
     __shared__ float sums[8];
     x += blockIdx.x * kHidden;
@@ -1288,9 +1709,18 @@ __global__ void k_dfly_pre_norm(const uint16_t *x, const float *pre, const uint1
     }
 }
 
-__global__ void k_dfly_fuse(uint16_t *x, const uint16_t *gate, const uint16_t *y) {
-    unsigned i = blockIdx.x * 256 + threadIdx.x;
-    x[i] = bf16(expand(x[i]) + expand(bf16(expand(gate[i])*expand(y[i]))));
+__global__ void k_dfly_fuse(DflyBatch batch, uint16_t *x, const uint16_t *gate, const uint16_t *y) {
+    unsigned b = blockIdx.y, i = blockIdx.x*256+threadIdx.x;
+    if (!batch.slots[b].previous) return;
+    x += b*kDflyRows*kHidden;
+    x[i] = bf16(expand(x[i])+expand(bf16(expand(gate[i])*expand(y[b*kHidden+i]))));
+}
+
+__global__ void k_dfly_combine(const uint16_t *x, const uint16_t *result, uint16_t *out,
+                               unsigned slot) {
+    unsigned b = blockIdx.y, i = blockIdx.x*256+threadIdx.x, dst = b*kHidden+i;
+    auto delta = bf16(expand(result[dst])+expand(result[gridDim.y*kHidden+dst]));
+    out[dst] = bf16(expand(x[(b*kDflyRows+slot)*kHidden+i])+expand(delta));
 }
 
 constexpr unsigned context_rows = kIndexTopK + kWindow;
@@ -1307,15 +1737,21 @@ __global__ void k_dfly_global_kv_store(uint16_t *pool, unsigned cap, const unsig
 }
 
 // Global picks and the window are distinct records even at identical positions.
-__global__ void k_dfly_context(const int32_t *picks, const uint16_t *ring, const uint8_t *pages,
-                               const uint32_t *table, uint32_t page_count, uint32_t pos,
+__global__ void k_dfly_context(DflyBatch batch, unsigned stage, const uint16_t *windows,
+                               const uint8_t *pages, const uint32_t *tables, uint32_t page_count,
                                const uint16_t *side, unsigned cap, const uint16_t *local,
                                uint16_t *kv, int32_t *idx, uint32_t *err) {
-    unsigned r = blockIdx.x, lane = threadIdx.x;
-    uint16_t *dst = kv + r * kHeadDim;
+    unsigned b = blockIdx.y, r = blockIdx.x, lane = threadIdx.x;
+    const auto &s = batch.slots[b];
+    auto *ring = windows+(size_t(s.slot)*3+stage)*kWindow*kHeadDim;
+    auto *table = tables+size_t(s.slot)*kPageTableStride;
+    unsigned pos = s.picks ? s.pos : 0;
+    local += b*kDflyRows*kHeadDim;
+    idx += b*kDflyRows*draft_width;
+    uint16_t *dst = kv + (b*draft_width+r)*kHeadDim;
     bool valid = true;
     if (r < kIndexTopK) {
-        int32_t t = pos ? picks[r] : -1;
+        int32_t t = pos ? s.picks[stage*kIndexTopK+r] : -1;
         valid = t >= 0 && unsigned(t) < pos;
         if (valid) {
             unsigned page = table[t / kWindow];
@@ -1328,7 +1764,7 @@ __global__ void k_dfly_context(const int32_t *picks, const uint16_t *ring, const
             } else {
                 auto *record = pages + size_t(page)*HM_KV_PAGE_BYTES +
                                (64*HM_SOURCE_20 + t % kWindow)*HM_LATENT_BYTES;
-                unpack_latent_row(record, dst, lane);
+                unpack_latent_row(record,dst,lane,err);
             }
         } else if (t != -1 && !lane) atomicExch(err, uint32_t(HM_INVALID_ARGUMENT));
     } else if (r < context_rows) {
@@ -1356,27 +1792,36 @@ struct Projection {
 
 struct Correction {
     Projection kv, query, gate, up, block;
-    unsigned intermediate, width;
+    unsigned intermediate, width, v2_mask;
 
-    __device__ Projection select(unsigned &row) const {
-        if (row < kKVDim) return kv;
+    __device__ Projection select(unsigned &row, bool &is_v2) const {
+        if (row < kKVDim) { is_v2 = (v2_mask & 1u) != 0u; return kv; }
         row -= kKVDim;
-        if (row < kQLora) return query;
+        if (row < kQLora) { is_v2 = (v2_mask & 2u) != 0u; return query; }
         row -= kQLora;
-        if (row < intermediate) return gate;
+        if (row < intermediate) { is_v2 = (v2_mask & 4u) != 0u; return gate; }
         row -= intermediate;
-        if (row < intermediate) return up;
+        if (row < intermediate) { is_v2 = (v2_mask & 8u) != 0u; return up; }
         row -= intermediate;
+        is_v2 = (v2_mask & 16u) != 0u;
         return block;
     }
 };
 
-template<bool Hidden>
+template<bool Hidden, bool HasV2>
 __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *partial,
                                unsigned slot, unsigned *err) {
     unsigned out = blockIdx.x*4 + threadIdx.x/32, lane = threadIdx.x%32;
-    unsigned row = out;
-    Projection w = p.select(row);
+    unsigned row = out, b = blockIdx.y;
+    p.kv.output += b*kKVDim;
+    p.query.output += b*kQLora;
+    p.gate.output += b*2*p.intermediate;
+    p.up.output += b*2*p.intermediate;
+    p.block.output += b*(p.width-kKVDim-kQLora-2*p.intermediate);
+    bool is_v2 = false;
+    Projection w = p.select(row, is_v2);
+    partial += b*kDflyRows*p.width*32;
+    input += b*(Hidden ? kDflyRows : 1)*(kHidden/8);
     constexpr unsigned rows = Hidden ? kDflyRows : 1;
     float acc[rows][4]{};
     if constexpr (!Hidden) {
@@ -1384,7 +1829,17 @@ __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *par
         __builtin_memcpy(acc[0], &initial, sizeof(initial));
     }
     for (unsigned c = lane*8; c < kHidden; c += 256) {
-        auto v = correction_weights(w.raw, w.packed, row, c, !Hidden);
+        hm::ZipStrip v;
+        if constexpr (HasV2) {
+            hm_zip3 z1 = is_v2 ? hm_zip3{} : w.packed;
+            hm_zip3_v2 z2 = is_v2
+                ? hm_zip3_v2{w.packed.sign_mantissa, w.packed.planes, w.packed.prefix,
+                             w.packed.exponents, w.packed.first}
+                : hm_zip3_v2{};
+            v = correction_weights(w.raw, z1, z2, row, c, !Hidden);
+        } else {
+            v = correction_weights(w.raw, w.packed, row, c, !Hidden);
+        }
 #pragma unroll
         for (unsigned j = 0; j < rows; ++j) {
             if (Hidden && !j && out >= kKVDim) continue;
@@ -1408,9 +1863,13 @@ __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *par
 // instead uses a separate, causal distribution over the corrected prefix.
 template<bool Correct>
 __global__ void k_dfly_scores(const uint16_t *query, const uint16_t *context, const int32_t *idx,
-                               const uint16_t *keys, const float *rel, unsigned slot, float *scores) {
-    unsigned h = blockIdx.y, t = threadIdx.x, lane = t%32;
-    scores += h*draft_width;
+                               const uint16_t *keys, const float *rel, unsigned slot, float *scores,
+                               unsigned sequences) {
+    unsigned b = blockIdx.z, h = blockIdx.y, t = threadIdx.x, lane = t%32;
+    context += b*draft_width*kHeadDim;
+    idx += b*kDflyRows*draft_width;
+    query += b*gridDim.y*kHeadDim;
+    scores += (b*gridDim.y+h)*draft_width;
     float q[kHeadDim/32];
 #pragma unroll
     for (unsigned i = 0; i < kHeadDim/32; ++i) q[i] = expand(query[h*kHeadDim+lane+i*32]);
@@ -1419,7 +1878,7 @@ __global__ void k_dfly_scores(const uint16_t *query, const uint16_t *context, co
         bool valid = block ? r - context_rows <= slot : idx[r] >= 0;
         float dot = 0;
         if (valid) {
-            auto *k = block ? keys + (r-context_rows)*kHeadDim : context + r*kHeadDim;
+            auto *k = block ? keys + ((r-context_rows)*sequences+b)*kHeadDim : context + r*kHeadDim;
 #pragma unroll
             for (unsigned i = 0; i < kHeadDim/32; ++i) dot = fmaf(q[i], expand(k[lane+i*32]), dot);
             dot = hm::sum_wave(dot);
@@ -1435,7 +1894,7 @@ __global__ void k_dfly_normalize(float *weights, const float *sink, const float 
                                   unsigned slot, unsigned heads) {
     __shared__ float scores[draft_width], sums[8], peak[2], denom[2];
     unsigned h = blockIdx.x, t = threadIdx.x, lane = t%32;
-    weights += h*draft_width;
+    weights += (blockIdx.y*gridDim.x+h)*draft_width;
     for (unsigned r = t; r < draft_width; r += 256) scores[r] = weights[r];
     __syncthreads();
     constexpr unsigned length = Correct ? context_rows : draft_width;
@@ -1479,10 +1938,14 @@ __global__ void k_dfly_normalize(float *weights, const float *sink, const float 
 template<bool Correct>
 __global__ void k_dfly_correction(uint16_t *query, const uint16_t *context, const int32_t *idx,
                                   const uint16_t *keys, const uint16_t *gate, const float *scores,
-                                  const float *bias, unsigned slot, unsigned pos, unsigned heads) {
-    unsigned h = blockIdx.y, t = blockIdx.x*blockDim.x+threadIdx.x;
-    uint16_t *row = query + h*kHeadDim;
-    scores += h*draft_width;
+                                  const float *bias, unsigned slot, unsigned pos, unsigned heads,
+                                  const unsigned *positions, unsigned sequences) {
+    unsigned b = blockIdx.z, h = blockIdx.y, t = blockIdx.x*blockDim.x+threadIdx.x;
+    if (positions) pos = positions[b*kDflyRows]+slot;
+    context += b*draft_width*kHeadDim;
+    idx += b*kDflyRows*draft_width;
+    uint16_t *row = query + (b*gridDim.y+h)*kHeadDim;
+    scores += (b*gridDim.y+h)*draft_width;
     constexpr unsigned length = Correct ? context_rows : draft_width;
     float c0 = 0, c1 = 0;
     for (unsigned r = 0; r < length; ++r) {
@@ -1497,11 +1960,11 @@ __global__ void k_dfly_correction(uint16_t *query, const uint16_t *context, cons
         float p0 = 0, p1 = 0;
         for (unsigned r = 0; r <= slot; ++r) {
             float a = scores[context_rows+r];
-            const auto *v = keys + r*kHeadDim + 2*t;
+            const auto *v = keys + (r*sequences+b)*kHeadDim + 2*t;
             p0 = fmaf(a, expand(v[0]), p0);
             p1 = fmaf(a, expand(v[1]), p1);
         }
-        float g = tanhf(expand(gate[h]) + bias[h*16 + slot]);
+        float g = tanhf(expand(gate[b*heads+h]) + bias[h*16 + slot]);
         x = expand(bf16(x + g*p0));
         y = expand(bf16(y + g*p1));
     } else {
@@ -1564,6 +2027,11 @@ bool signal_seq(void *stream, uint64_t *flag, uint64_t seq) {
     return hipGetLastError() == hipSuccess;
 }
 
+bool wait_flag(void *stream, const uint64_t *flag, uint64_t seq, uint32_t *device_error) {
+    k_wait_flag<<<1,1,0,static_cast<hipStream_t>(stream)>>>(flag,seq,device_error);
+    return hipGetLastError() == hipSuccess;
+}
+
 void set_ctx(void *stream, uint32_t *device_error) {
     g_stream = static_cast<hipStream_t>(stream);
     g_err = device_error;
@@ -1572,11 +2040,49 @@ void set_ctx(void *stream, uint32_t *device_error) {
 void dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t rows) {
     k_dfly_norm<<<rows, 256, 0, g_stream>>>(x, w, out);
 }
-void dfly_fuse(uint16_t *anchor, const uint16_t *gate, const uint16_t *projection) {
-    k_dfly_fuse<<<kHidden/256, 256, 0, g_stream>>>(anchor, gate, projection);
+hm_engine_status_t dense_rows(const TensorRef &w, const uint16_t *x, unsigned rows, void *out,
+                              hm_dtype_t dtype, const unsigned *ids, unsigned count) {
+    if (!rows || !w.rows || !w.cols || w.cols%32 || !w.ptr || !out || !x || (ids && !count))
+        return HM_ENGINE_E_INVALID;
+    if (!ids) count = w.rows;
+    if (w.is_zip3_v2) {
+        hm_context ctx{g_stream, g_err};
+        return hm_zip3_v2_dense_rows(ctx, x, w.zip3_v2, ids, count, out, dtype, rows, w.rows, w.cols)
+                   == HM_OK ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+    }
+    auto launch = [&]<unsigned Rows, bool Packed>() {
+        dim3 grid((count+3)/4,(rows+Rows-1)/Rows);
+        k_dense_rows<Rows,Packed><<<grid,128,0,g_stream>>>(reinterpret_cast<const hm::ZipStrip *>(x),
+            reinterpret_cast<const uint16_t *>(w.ptr),w.zip3,ids,count,rows,w.rows,w.cols,out,dtype,g_err);
+    };
+    if (ids) {
+        if (w.is_zip3) launch.template operator()<1,true>();
+        else launch.template operator()<1,false>();
+    } else {
+        if (w.is_zip3) launch.template operator()<8,true>();
+        else launch.template operator()<8,false>();
+    }
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 }
-void dfly_pre_norm(const uint16_t *x, const float *pre, const uint16_t *weight, uint16_t *out) {
-    k_dfly_pre_norm<<<kDflyRows, 256, 0, g_stream>>>(x, pre, weight, out);
+void dfly_prepare(Engine &e, const DflyBatch &batch) {
+    k_dfly_prepare<<<batch.size,32,0,g_stream>>>(batch,e.group_start_dev,e.group_last_dev);
+}
+void dfly_anchors(Engine &e, const DflyBatch &batch) {
+    auto &w = *e.w.dfly;
+    k_dfly_anchors<<<dim3(batch.size,3),256,0,g_stream>>>(batch,e.x_norm,
+        reinterpret_cast<const uint16_t *>(w.embed_norm.ptr),reinterpret_cast<const uint16_t *>(w.enorm.ptr),
+        reinterpret_cast<const uint16_t *>(w.hnorm.ptr),e.ffn_out_x);
+}
+void dfly_fuse(Engine &e, const DflyBatch &batch, const uint16_t *projection) {
+    k_dfly_fuse<<<dim3(kHidden/256,batch.size),256,0,g_stream>>>(batch,e.x_norm,
+        reinterpret_cast<const uint16_t *>(e.w.dfly->gate.ptr),projection);
+}
+void dfly_combine(Engine &e, const uint16_t *result, unsigned live, unsigned slot) {
+    k_dfly_combine<<<dim3(kHidden/256,live),256,0,g_stream>>>(e.x_norm,result,e.ffn_out_x,slot);
+}
+void dfly_pre_norm(const uint16_t *x, const float *pre, const uint16_t *weight, uint16_t *out,
+                   unsigned rows) {
+    k_dfly_pre_norm<<<rows,256,0,g_stream>>>(x,pre,weight,out);
 }
 void dfly_global_kv_store(Engine &e, uint32_t slot, uint32_t rows, bool decode) {
     auto *table = decode ? e.seq_page_table_tmp : e.page_table_dev + size_t(slot)*kPageTableStride;
@@ -1584,66 +2090,96 @@ void dfly_global_kv_store(Engine &e, uint32_t slot, uint32_t rows, bool decode) 
         table, e.group_last_dev, e.comp_latent);
 }
 void dfly_context(Engine &e, const SeqState &s, uint32_t stage, uint32_t pos) {
-    const auto *ring = e.dfly_window + (size_t(s.slot)*3+stage)*kWindow*kHeadDim;
-    k_dfly_context<<<draft_width, 256, 0, g_stream>>>(
-        s.dfly_prev_topk + stage*kIndexTopK, ring, e.kv_pages,
-        e.page_table_dev + size_t(s.slot)*kPageTableStride, e.kv_page_slot_count, s.dfly_prev_valid ? pos : 0,
-        e.dfly_global_kv, e.dfly_kv_page_cap, e.kv_full, e.attn_kv, e.attn_idx_batch, g_err);
+    DflyBatch batch{};
+    batch.add({0,1,0,unsigned(s.slot),pos},nullptr,s.dfly_prev_valid ? s.dfly_prev_topk : nullptr);
+    dfly_context(e,batch,stage);
 }
-hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot) {
+void dfly_context(Engine &e, const DflyBatch &batch, unsigned stage) {
+    static_assert(size_t(kDflySlots)*draft_width*kHeadDim*2 <= kAttnKvBytes);
+    static_assert(size_t(kDflySlots)*kDflyRows*draft_width*4 <= kAttnIdxBatchBytes);
+    k_dfly_context<<<dim3(draft_width,batch.size),256,0,g_stream>>>(batch,stage,e.dfly_window,
+        e.kv_pages,e.page_table_dev,e.kv_page_slot_count,e.dfly_global_kv,e.dfly_kv_page_cap,
+        e.kv_full,e.attn_kv,e.attn_idx_batch,g_err);
+}
+hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot,
+                                unsigned live, unsigned sequences) {
     const auto &w = *e.w.dfly;
     const auto &l = w.correction;
     auto matrix = [](const TensorRef &t, uint16_t *dest) {
-        return Projection{reinterpret_cast<const uint16_t *>(t.ptr), t.zip3, dest};
+        hm_zip3 z = t.is_zip3_v2
+            ? hm_zip3{t.zip3_v2.sign_mantissa, t.zip3_v2.planes, t.zip3_v2.super_prefix,
+                      t.zip3_v2.exponents, t.zip3_v2.first}
+            : t.zip3;
+        return Projection{reinterpret_cast<const uint16_t *>(t.ptr), z, dest};
     };
+    unsigned v2_mask = (l.wkv.is_zip3_v2 ? 1u : 0u) | (l.wq_a.is_zip3_v2 ? 2u : 0u) |
+                       (w.gate_proj.is_zip3_v2 ? 4u : 0u) | (w.up_proj.is_zip3_v2 ? 8u : 0u) |
+                       (w.block_gate.is_zip3_v2 ? 16u : 0u);
     unsigned j = slot < 0 ? 0 : unsigned(slot);
     unsigned width = kKVDim + kQLora + 2*w.gate_proj.rows + l.local_heads;
-    // Every local matrix has a multiple of four output rows. MoE scratch is dead
-    // from the end of backbone until the next target step.
-    static_assert(size_t(kDflyRows)*(kKVDim+kQLora+2*kHidden+kHeads)*32*4 <= size_t(kMaxRows)*kHidden);
-    Correction p{matrix(l.wkv, e.kv_full+j*kKVDim), matrix(l.wq_a, e.qr_full),
+    // Four accumulators per lane remain live across correction depths.
+    // Grouped MoE storage is idle after the last backbone reduction.
+    if (!live || live > sequences || sequences > kDflySlots || j >= kDflyRows ||
+        width%4 || !e.moe_grouped_scratch ||
+        dfly_partial_bytes(sequences,width) > e.moe_grouped_scratch_bytes)
+        return HM_ENGINE_E_CAPACITY;
+    Correction p{matrix(l.wkv, e.kv_full+j*sequences*kKVDim), matrix(l.wq_a, e.qr_full),
                  matrix(w.gate_proj, e.comp_in), matrix(w.up_proj, e.comp_in+w.gate_proj.rows),
-                 matrix(w.block_gate, e.comp_key), w.gate_proj.rows, width};
+                 matrix(w.block_gate, e.comp_key), w.gate_proj.rows, width, v2_mask};
     auto *x = reinterpret_cast<const hm::ZipStrip *>(input);
-    auto *partial = reinterpret_cast<Fl4 *>(e.moe_f32);
-    if (slot < 0)
-        k_dfly_project<true><<<width/4, 128, 0, g_stream>>>(p, x, partial, j, g_err);
-    else
-        k_dfly_project<false><<<(j ? width : kKVDim)/4, 128, 0, g_stream>>>(p, x, partial, j, g_err);
+    auto *partial = reinterpret_cast<Fl4 *>(e.moe_grouped_scratch);
+    if (slot < 0) {
+        if (v2_mask) k_dfly_project<true, true><<<dim3(width/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
+        else k_dfly_project<true, false><<<dim3(width/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
+    } else {
+        if (v2_mask) k_dfly_project<false, true><<<dim3((j ? width : kKVDim)/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
+        else k_dfly_project<false, false><<<dim3((j ? width : kKVDim)/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
+    }
     return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 }
-void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos) {
+void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos, unsigned sequences) {
     unsigned n = kDflyRows*l.local_heads;
     auto *scores = e.comp_gate_f32;
-    k_dfly_scores<false><<<dim3(16,n),128,0,g_stream>>>(
-        e.q_buf,e.attn_kv,e.attn_idx_batch,nullptr,nullptr,0,scores);
-    k_dfly_normalize<false><<<n,256,0,g_stream>>>(
+    static_assert(size_t(kDflySlots)*kDflyRows*24*draft_width <= size_t(kMaxRows)*kKVDim);
+    k_dfly_scores<false><<<dim3(16,n,sequences),128,0,g_stream>>>(
+        e.q_buf,e.attn_kv,e.attn_idx_batch,nullptr,nullptr,0,scores,sequences);
+    k_dfly_normalize<false><<<dim3(n,sequences),256,0,g_stream>>>(
         scores,reinterpret_cast<const float *>(l.sink.ptr),nullptr,0,l.local_heads);
-    k_dfly_correction<false><<<dim3(4,n),64,0,g_stream>>>(
-        e.q_buf,e.attn_kv,e.attn_idx_batch,nullptr,nullptr,scores,nullptr,0,pos,l.local_heads);
+    k_dfly_correction<false><<<dim3(4,n,sequences),64,0,g_stream>>>(
+        e.q_buf,e.attn_kv,e.attn_idx_batch,nullptr,nullptr,scores,nullptr,0,pos,l.local_heads,
+        sequences > 1 ? e.group_last_dev : nullptr,sequences);
 }
-void dfly_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gate) {
+void dfly_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gate,
+                     unsigned live, unsigned sequences) {
     const auto &w = *e.w.dfly;
     unsigned heads = w.correction.local_heads;
     auto *scores = e.comp_gate_f32;
-    k_dfly_scores<true><<<dim3(16, heads), 128, 0, g_stream>>>(
-        e.q_buf, e.attn_kv, e.attn_idx_batch, e.kv_full,
-        reinterpret_cast<const float *>(w.rel_bias.ptr), slot, scores);
-    k_dfly_normalize<true><<<heads, 256, 0, g_stream>>>(scores,
+    k_dfly_scores<true><<<dim3(16,heads,live),128,0,g_stream>>>(e.q_buf,e.attn_kv,e.attn_idx_batch,
+        e.kv_full,reinterpret_cast<const float *>(w.rel_bias.ptr),slot,scores,sequences);
+    k_dfly_normalize<true><<<dim3(heads,live),256,0,g_stream>>>(scores,
         reinterpret_cast<const float *>(w.correction.sink.ptr),
-        reinterpret_cast<const float *>(w.block_sink.ptr), slot, heads);
-    k_dfly_correction<true><<<dim3(4, heads), 64, 0, g_stream>>>(
-        e.q_buf, e.attn_kv, e.attn_idx_batch, e.kv_full, gate, scores,
-        reinterpret_cast<const float *>(w.gate_bias.ptr), slot, pos, heads);
+        reinterpret_cast<const float *>(w.block_sink.ptr),slot,heads);
+    k_dfly_correction<true><<<dim3(4,heads,live),64,0,g_stream>>>(
+        e.q_buf,e.attn_kv,e.attn_idx_batch,e.kv_full,gate,scores,
+        reinterpret_cast<const float *>(w.gate_bias.ptr),slot,pos,heads,
+        sequences > 1 ? e.group_last_dev : nullptr,sequences);
 }
-void dfly_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids) {
-    k_shortlist<<<5, 256, 0, g_stream>>>(logits, n, k, ids, g_err);
+void dfly_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids, unsigned rows) {
+    k_shortlist<<<rows,256,0,g_stream>>>(logits,n,k,ids,g_err);
 }
-void embed_gather(const TensorRef &w, uint32_t rows, const uint32_t *tokens, uint16_t *out,
-                  uint32_t out_cols, uint32_t token) {
-    if (rows)
-        k_embed<<<rows, 256, 0, g_stream>>>(reinterpret_cast<const uint16_t *>(w.ptr), w.zip3,
-                                            w.cols, w.rows, tokens, out, w.col_off, out_cols, token);
+hm_engine_status_t embed_gather(const TensorRef &w, uint32_t rows, const uint32_t *tokens,
+                                uint16_t *out, uint32_t out_cols, uint32_t token) {
+    if (!rows) return HM_ENGINE_OK;
+    if (w.is_zip3_v2) {
+        hm_context ctx{g_stream, g_err};
+        const hm_status_t st = hm_zip3_v2_embed_gather(
+            ctx, w.zip3_v2, w.cols, w.rows, tokens, rows, out, w.col_off, out_cols, token);
+        if (st == HM_OK) return HM_ENGINE_OK;
+        return st == HM_INVALID_ARGUMENT ? HM_ENGINE_E_INVALID : HM_ENGINE_E_HIP;
+    }
+    k_embed<<<rows, 256, 0, g_stream>>>(reinterpret_cast<const uint16_t *>(w.ptr), w.zip3,
+                                        w.cols, w.rows, tokens, out, w.col_off, out_cols, token);
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 }
 void pack_group_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t src_stride,
                           uint32_t col_off, uint32_t cols, uint16_t *dst) {
@@ -1681,17 +2217,19 @@ void fill_zero(void *dst, size_t bytes) {
 }
 void hc_proj(const uint16_t *x, const float *fn, uint32_t local_rows, uint32_t n_rows,
              uint32_t col_off, uint32_t out_cols, float *out, float *partial,
-             uint32_t *counters) {
+             uint32_t *counters, unsigned original) {
     if (!n_rows || !local_rows) return;
     // Loader tensor offsets and workspace rows are all 16-byte aligned.
     auto *a = reinterpret_cast<const Bf8 *>(x);
     auto *w = reinterpret_cast<const Fl4 *>(fn);
-    if (n_rows > 64) {
+    if (n_rows > 64 || original > 64) {
         k_hc_proj_prefill<<<(n_rows+3)/4, 512, 0, g_stream>>>(
             a, w, local_rows, n_rows, col_off, out_cols, out);
         return;
     }
-    if (n_rows > 8) {
+    // The single-row specialization partitions the K dimension differently.
+    // A single retained row from a larger batch keeps the eight wave sums.
+    if (n_rows > 8 || original > 8 || (n_rows == 1 && original > 1)) {
         dim3 grid((n_rows+7)/8, (local_rows+1)/2, 8);
         k_hc_proj_rows<2><<<grid, 64, 0, g_stream>>>(a, w, local_rows, n_rows, partial);
         k_hc_proj_finish<<<n_rows, 32, 0, g_stream>>>(partial, local_rows, col_off, out_cols, out);
@@ -1760,8 +2298,18 @@ void copy_cols_f32(const float *src, uint32_t rows, uint32_t cols, uint32_t col_
                    uint32_t total_cols, float *dst) {
     if (rows) k_copy_cols_f<<<rows, 256, 0, g_stream>>>(src, rows, cols, col_off, total_cols, dst);
 }
-void dequant_engram_rows(const uint8_t *payload, uint16_t *out, uint32_t rows) {
-    if (rows) k_dequant_engram<<<rows, 256, 0, g_stream>>>(payload, out);
+void dequant_engram_rows(const uint8_t *payload, uint16_t *out, uint32_t rows,
+                         const DecodeState *decode, unsigned layer, const uint64_t *guard) {
+    if (rows) k_dequant_engram<<<rows,256,0,g_stream>>>(payload,out,decode,layer,guard,g_err);
+}
+
+bool cp_transfer(const CpBuffers *slot, const uint64_t *guard, const void *src, void *dst,
+                 unsigned bytes) {
+    if (!bytes || bytes%sizeof(uint4) || bool(src) == bool(dst)) return false;
+    unsigned words = bytes/sizeof(uint4);
+    k_cp_transfer<<<(words+255)/256,256,0,g_stream>>>(slot,guard,static_cast<const uint4 *>(src),
+                                                   static_cast<uint4 *>(dst),words,g_err);
+    return hipGetLastError() == hipSuccess;
 }
 void engram_gate(const uint16_t *x, const uint16_t *kv, const uint16_t *qw, const uint16_t *kw,
                  const uint8_t *mask, uint32_t rows, uint16_t *out) {
@@ -1803,7 +2351,7 @@ void shared_kv_indices(int32_t *out, const uint32_t *positions, uint32_t rows, u
                        const uint32_t *picks, const int32_t *unpacked) {
     if (rows && width)
         k_shared_kv_indices<<<dim3((width + 255) / 256, rows), 256, 0, g_stream>>>(
-            out, positions, width, w_start, win_span, cr, picks, unpacked);
+            out, positions, width, w_start, win_span, cr, picks, unpacked,g_err);
 }
 void store_u32(uint32_t *dst, uint32_t value) { k_store_u32<<<1, 1, 0, g_stream>>>(dst, value); }
 void gather_rows_bf16(const uint16_t *src, uint32_t src_cols, const uint32_t *rows,
@@ -1815,11 +2363,11 @@ void scatter_add_rows_bf16_to_f32(const uint16_t *src, uint32_t cols, const uint
     if (count) k_scatter_add_rows_f32<<<count, 256, 0, g_stream>>>(src, cols, rows, dst);
 }
 void window_build_temp(uint8_t *packed_window, const uint8_t *ring, const uint8_t *cur_packed,
-                       uint32_t w_start, uint32_t p0, uint32_t rows, uint8_t *anchor, uint8_t *save) {
+                       uint32_t w_start, uint32_t p0, uint32_t rows, uint8_t *save) {
     if (!rows) return;
     uint32_t total = p0 + rows - w_start;
     k_window_temp<<<total, kWindowBytes / 4, 0, g_stream>>>(
-        packed_window, ring, cur_packed, w_start, p0, reinterpret_cast<uint32_t *>(anchor), save);
+        packed_window, ring, cur_packed, w_start, p0, save);
 }
 void window_ring_update(uint8_t *ring, const uint8_t *cur_packed, uint32_t p0, uint32_t rows) {
     if (!rows) return;
@@ -1828,11 +2376,9 @@ void window_ring_update(uint8_t *ring, const uint8_t *cur_packed, uint32_t p0, u
     k_window_update<<<tail, kWindowBytes / 4, 0, g_stream>>>(
         ring, cur_packed + size_t(skip) * kWindowBytes, p0 + skip);
 }
-void window_snapshot(uint8_t *snap, uint8_t *ring, uint32_t p0, uint32_t rows, int save) {
-    if (rows) k_window_snap<<<rows, kWindowBytes / 4, 0, g_stream>>>(snap, ring, p0, save);
-}
 void window_restore_span(uint8_t *ring, const uint8_t *snap, uint32_t p0, uint32_t row_start,
                          uint32_t rows, uint32_t packed_start) {
+    rows = journal_restore_count(rows);
     if (rows) k_window_restore_span<<<dim3(rows, kLayers), kWindowBytes / 4, 0, g_stream>>>(
         ring, snap, p0, row_start, rows, packed_start);
 }
@@ -1844,21 +2390,40 @@ void spec_comp_save(float *save_kv, float *save_gate, const float *kv_cur, const
 void unpack_fp8_rows(const uint8_t *src, uint16_t *dst, uint32_t rows) {
     if (rows) k_unpack_fp8<<<rows, 256, 0, g_stream>>>(src, dst, rows);
 }
+void compress_multi(Engine &e, const AttentionBatch *batch, unsigned compressor, const uint16_t *norm) {
+    k_compress_multi<<<batch->rows,256,0,g_stream>>>(batch,e.comp_kv_f32,e.comp_gate_f32,
+        e.comp_state,compressor,norm,e.comp_latent,e.group_last_dev,e.group_start_dev,g_err);
+}
+void multi_tables(Engine &e, const AttentionBatch *batch, unsigned first, unsigned count,
+                  unsigned stride, bool groups, bool store_dfly) {
+    auto run = [&]<bool Groups>() {
+        k_multi_tables<Groups><<<count,256,0,g_stream>>>(batch,e.page_table_dev,first,stride,
+            e.seq_page_table_tmp,store_dfly ? e.dfly_global_kv : nullptr,e.dfly_kv_page_cap,e.comp_latent);
+    };
+    if (groups) run.template operator()<true>();
+    else run.template operator()<false>();
+}
+void multi_picks(Engine &e, const AttentionBatch *batch, unsigned stage, unsigned base) {
+    auto *saved = e.plan.spec_verify ? e.dfly_topk_save+(stage*kSpecCompMaxRows+base)*kIndexTopK : nullptr;
+    k_multi_picks<<<batch->rows,256,0,g_stream>>>(batch,stage,e.topk_pos+base*kIndexTopK,saved,e.dfly_picks);
+}
 void attention_kv_build_multi(Engine &e, const AttentionBatch &batch, unsigned layer,
-                              unsigned source, unsigned cr, unsigned base) {
-    k_multi_kv<<<batch.keys,256,0,g_stream>>>(batch,e.window_ring,e.packed_qkv,e.kv_pages,
-        e.page_table_dev,e.kv_page_slot_count,source,layer,e.attn_kv,e.attn_idx);
-    k_multi_window<<<batch.rows,256,0,g_stream>>>(batch,e.window_ring,e.packed_qkv,e.spec_snap,
-        layer,cr,e.topk_pos+base*kIndexTopK,e.attn_idx,e.attn_idx_batch);
+                              unsigned source, unsigned cr, unsigned base, bool reuse) {
+    auto *desc = e.attention_batches+layer+(base ? kLayers : 0);
+    k_multi_kv<<<reuse ? batch.windows : batch.keys,256,0,g_stream>>>(desc,e.window_ring,e.packed_qkv,e.kv_pages,
+        e.page_table_dev,e.kv_page_slot_count,source,layer,e.attn_kv,e.attn_idx,e.spec_snap,
+        cr,e.topk_pos+base*kIndexTopK,reuse,g_err);
+    k_multi_window<<<batch.rows,256,0,g_stream>>>(desc,e.window_ring,e.packed_qkv,
+        layer,cr,e.attn_idx,e.attn_idx_batch,e.topk_pos+base*kIndexTopK,g_err);
 }
 
 void attention_kv_build(const uint8_t *window_packed, uint32_t win_count, const uint8_t *pages,
                         const uint32_t *table, uint32_t page_count, uint32_t source,
                         const int32_t *topk_pos, uint32_t topk_n, uint16_t *kv_out,
-                        int32_t *idx_out) {
-    k_attn_kv_build<<<win_count + topk_n, 256, 0, g_stream>>>(
+                        int32_t *idx_out, bool reuse) {
+    k_attn_kv_build<<<win_count + (reuse ? 0 : topk_n), 256, 0, g_stream>>>(
         window_packed, win_count, pages, table, page_count, source, topk_pos, topk_n, kv_out,
-        idx_out, nullptr, 0, 0);
+        idx_out, nullptr, 0, 0, false,g_err);
 }
 
 void decode_groups(Engine &e, unsigned cr, unsigned groups) {
@@ -1866,22 +2431,22 @@ void decode_groups(Engine &e, unsigned cr, unsigned groups) {
                                         e.group_last_dev,e.group_start_dev,e.seq_page_table_tmp);
 }
 
-void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage) {
+void decode_gather(Engine &e, unsigned layer, unsigned source, unsigned rows, int stage, bool reuse) {
     unsigned cr = compress_ratio(layer), width = decode_width(cr);
-    k_attn_kv_build<true><<<width+rows-1,256,0,g_stream>>>(
+    k_attn_kv_build<true><<<(reuse ? kWindow : width)+rows-1,256,0,g_stream>>>(
         e.packed_qkv,0,e.kv_pages,nullptr,e.kv_page_slot_count,source,nullptr,0,
-        e.attn_kv,e.attn_idx,e.decode,layer,cr);
+        e.attn_kv,e.attn_idx,e.decode,layer,cr,reuse,g_err);
     k_decode_update<<<rows,256,0,g_stream>>>(e.decode,layer,cr,width,e.packed_qkv,e.attn_idx,
-                                            e.attn_idx_batch,stage,e.dfly_topk_save);
+                                            e.attn_idx_batch,stage,e.dfly_topk_save,e.spec_snap);
 }
 
 void attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
                               const uint8_t *pages, const uint32_t *table, uint32_t page_count,
                               uint32_t source, const int32_t *topk_pos, uint16_t *kv_out,
-                              int32_t *idx_out) {
+                              int32_t *idx_out, bool reuse) {
     uint32_t windows = (batch.span + batch.rows - 1) / batch.rows;
-    k_attn_kv_build_batch<<<dim3(batch.max_picks + windows, batch.rows), 256, 0, g_stream>>>(
-        window_packed, batch, pages, table, page_count, source, topk_pos, kv_out, idx_out);
+    k_attn_kv_build_batch<<<dim3((reuse ? 0 : batch.max_picks) + windows, batch.rows), 256, 0, g_stream>>>(
+        window_packed, batch, pages, table, page_count, source, topk_pos, kv_out, idx_out, reuse,g_err);
 }
 void moe_route(const float *logits, const float *bias, const float *bias_vl,
                const uint8_t *image_mask, uint32_t rows, uint32_t experts, uint32_t topk,
@@ -1889,6 +2454,17 @@ void moe_route(const float *logits, const float *bias, const float *bias_vl,
     if (rows)
         k_moe_route<<<(rows + 3u) / 4u, 128, 0, g_stream>>>(logits, bias, bias_vl, image_mask,
                                                             rows, experts, topk, ids, weights, round_bf16);
+}
+bool moe_bucket_jobs(const uint32_t *ids, uint32_t *counts, uint32_t *offsets, uint32_t *jobs,
+                     uint32_t rows, uint32_t topk, uint32_t experts) {
+    if (!rows || !topk || !experts || experts > 512u) return false;
+    uint32_t size = rows * topk;
+    if (hipMemsetAsync(counts, 0, size_t(experts) * sizeof(uint32_t), g_stream) != hipSuccess)
+        return false;
+    k_moe_count<<<(size + 127u) / 128u, 128, 0, g_stream>>>(ids, counts, size, experts, g_err);
+    k_moe_scan<<<1, 32, 0, g_stream>>>(counts, offsets, experts);
+    k_moe_scatter<<<(size + 127u) / 128u, 128, 0, g_stream>>>(ids, counts, offsets, jobs, size, experts);
+    return hipGetLastError() == hipSuccess;
 }
 void logits_local_argmax(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
                          uint32_t *tokens, float *vals, const uint32_t *ids) {
@@ -1902,10 +2478,10 @@ void logits_local_gumbel(const float *logits, uint32_t rows, uint32_t n_local, u
         k_logits_gumbel<<<rows, 256, 0, g_stream>>>(logits, n_local, col_off, inv_temp, seed, step,
                                                     rank, tokens, scores, g_err);
 }
-void draft_metadata(Engine &e, const DraftBatch &batch) {
+void draft_metadata(Engine &e, const DsparkBatch &batch) {
     k_draft_metadata<<<batch.size,32,0,g_stream>>>(batch,e.group_start_dev,e.group_last_dev);
 }
-void draft_context(Engine &e, const DraftBatch &batch, unsigned stage) {
+void draft_context(Engine &e, const DsparkBatch &batch, unsigned stage) {
     static_assert(size_t(kSpecSlots)*(kWindow+kMtpBlock)*kHeadDim*2 <= kAttnKvBytes);
     k_draft_context<<<dim3(batch.width,batch.size),256,0,g_stream>>>(batch,
         reinterpret_cast<const uint16_t *>(e.mtp_ring),stage,e.kv_full,e.attn_kv,e.attn_idx_batch);
@@ -1936,10 +2512,14 @@ void vision_rope(uint16_t *x, uint32_t n_h, uint32_t n_w, uint32_t heads, uint32
     uint32_t tokens = n_h * n_w;
     if (tokens) k_vision_rope<<<tokens, heads * 32, 0, g_stream>>>(x, n_h, n_w, heads, head_dim);
 }
-void vision_attention(const uint16_t *qkv, uint16_t *out, uint32_t n_tokens, uint32_t heads,
-                      uint32_t head_dim) {
-    if (n_tokens)
-        k_vision_attn<<<(n_tokens + 3) / 4, 256, 0, g_stream>>>(qkv, out, n_tokens, heads, head_dim);
+void vision_attention(const uint16_t *qkv, uint16_t *out, unsigned n, VisionAttention mode) {
+    if (!n) return;
+    if (mode == VisionAttention::Reference)
+        k_vision_attn<<<(n+3)/4,256,0,g_stream>>>(qkv,out,n,16,64);
+    else if (mode == VisionAttention::Strict)
+        k_vision_attn_tiled_strict<<<dim3((n+31)/32,16),128,0,g_stream>>>(qkv,out,n,16,64,g_err);
+    else
+        k_vision_attn_wmma<<<dim3((n+63)/64,16),128,0,g_stream>>>(qkv,out,n,g_err);
 }
 void vision_silu_mul(const uint16_t *w1out, uint16_t *y, uint32_t rows, uint32_t inter) {
     if (rows) k_vision_silu<<<rows, 256, 0, g_stream>>>(w1out, y, inter);

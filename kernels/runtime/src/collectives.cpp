@@ -1,5 +1,6 @@
 #include "runtime_internal.hpp"
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -20,6 +21,76 @@ static hm_engine_status_t map_t_at(hm_transport_status_t st, const char *where, 
 }
 
 using Worker = Engine::PrefillWorker;
+
+bool RawGather::layout(ShardSplit split, unsigned rank, unsigned rows, unsigned local_cols,
+                       unsigned col_off, unsigned total, unsigned elem_bytes) {
+    if (rank >= 3 || !rows || !total || rows > kAttnBatchRows || total > kGatherBytes ||
+        (elem_bytes != 2 && elem_bytes != 4) || size_t(rows)*total*elem_bytes > kGatherBytes ||
+        (split == ShardSplit::Kv && total != kKVDim) ||
+        (split == ShardSplit::Block32 && total%32)) return false;
+    int sizes[3];
+    if (split == ShardSplit::Rows) {
+        for (unsigned r = 0; r < 3; ++r) sizes[r] = total/3 + unsigned(r < total%3);
+    } else if (split == ShardSplit::Block32) {
+        split32_extents(total,sizes);
+    } else {
+        int q[3];
+        split32_extents(kQLora,q);
+        split32_extents(kQLora+kKVDim,sizes);
+        for (unsigned r = 0; r < 3; ++r) sizes[r] -= q[r];
+    }
+    size_t stride = size_t(rows)*elem_bytes, cursor = 0;
+    for (unsigned r = 0; r < 3; ++r) {
+        offsets[r] = cursor;
+        bytes[r] = stride*sizes[r];
+        cursor += bytes[r];
+    }
+    return offsets[rank] == stride*col_off && bytes[rank] == stride*local_cols;
+}
+
+static hm_engine_status_t gather_bytes(Engine &e, const RawGather &g) {
+    auto rc = hm_rdma_allgather_bytes(e.fabric.rdma,0,g.offsets,g.bytes,
+                                       g.buffer+g.offsets[e.cfg.rank],g.buffer);
+    return map_t_at(rc,"allgather",g.bytes[e.cfg.rank],0);
+}
+
+bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort) {
+    using Clock = std::chrono::steady_clock;
+    auto deadline = Clock::now()+std::chrono::seconds(30);
+    do {
+        for (unsigned spin = 0; spin < 256; ++spin) {
+            auto seen = __atomic_load_n(signal,__ATOMIC_ACQUIRE);
+            if (seen >= ticket) return seen != HM_RDMA_SIGNAL_ERROR;
+#if defined(__x86_64__)
+            _mm_pause();
+#endif
+        }
+    } while ((!abort || !abort->load(std::memory_order_acquire)) && Clock::now() < deadline);
+    return false;
+}
+
+static hm_engine_status_t run_pipe(Engine &e, PipeJob job, hm_rdma_collective_t &c) {
+    auto &f = *job.signals;
+    auto st = HM_ENGINE_E_HIP;
+    if (wait_ready(&f.produced,job.ticket) &&
+        valid_signal(__atomic_load_n(&f.produced,__ATOMIC_ACQUIRE),job.ticket)) {
+        if (!job.gather.buffer) {
+            if (job.input < c.input_bytes)
+                std::memset(static_cast<uint8_t *>(c.tx)+job.input,0,c.input_bytes-job.input);
+            auto *result = hm_rdma_collective_result_storage(e.fabric.rdma,&c);
+            auto rc = hm_rdma_allreduce_signal(e.fabric.rdma,&c,&f.done,job.ticket);
+            st = map_t_at(rc,"allreduce_signal",c.payload_bytes,c.mode);
+            if (st == HM_ENGINE_OK && result && result == c.result &&
+                valid_signal(__atomic_load_n(&f.done,__ATOMIC_ACQUIRE),job.ticket)) return st;
+            // Release the GPU wait even for a missing or stale transport signal.
+            st = HM_ENGINE_E_RDMA;
+        } else {
+            st = gather_bytes(e,job.gather);
+        }
+    }
+    __atomic_store_n(&f.done,st == HM_ENGINE_OK ? job.ticket : HM_RDMA_SIGNAL_ERROR,__ATOMIC_RELEASE);
+    return st;
+}
 
 bool sync_producer(Engine &e, unsigned count) {
     if (e.gpu_spin_sync && e.rdma_zero_copy && e.gpu_sync_flag && count <= 65536) {
@@ -100,6 +171,10 @@ void start_prefill_worker(Engine &e) {
             if (state == Worker::Stop) return;
             if (state == Worker::Acquire) {
                 w.status = take_slot(e, w.collective.payload_bytes, w.collective.mode, w.collective);
+            } else if (state == Worker::Graph) {
+                w.status = e.cp->progress(e);
+            } else if (state == Worker::Async) {
+                w.status = run_pipe(e,w.job,w.collective);
             } else if (state == Worker::Posted) {
                 // Only wait for this producer. The next microbatch can already be queued.
                 w.status = hipEventSynchronize(static_cast<hipEvent_t>(e.produced)) == hipSuccess
@@ -111,6 +186,66 @@ void start_prefill_worker(Engine &e) {
             w.state.store(Worker::Complete);
             w.state.notify_one();
         }
+    });
+}
+
+hm_engine_status_t drain_pipe(Engine &e) {
+    auto &w = e.worker;
+    if (w.state.load() == Worker::Idle) return HM_ENGINE_OK;
+    w.state.wait(Worker::Async);
+    if (w.state.load() != Worker::Complete) return HM_ENGINE_E_PROTOCOL;
+    auto status = w.status;
+    w.state.store(Worker::Idle);
+    w.state.notify_one();
+    return status;
+}
+
+// The only outstanding descriptor belongs to the RDMA worker. Both streams
+// can queue dependent work immediately after posting their producer signal.
+static hm_engine_status_t post_transfer(Engine &lane, const void *src, void *dst, size_t input,
+        size_t output, unsigned payload, unsigned mode, const RawGather &g = {}) {
+    auto &e = lane.owner ? *lane.owner : lane;
+    auto &pipe = *lane.pipe;
+    auto &w = e.worker;
+    auto stream = static_cast<hipStream_t>(lane.stream);
+    return pipe.turns.submit(lane.owner != nullptr,[&] {
+        auto st = drain_pipe(e);
+        if (st != HM_ENGINE_OK) return st;
+        if (!e.fabric_slots || !w.thread.joinable() || lane.ticket >= HM_RDMA_SIGNAL_ERROR-1)
+            return HM_ENGINE_E_PROTOCOL;
+        auto &old = pipe.reads[pipe.cursor++ % e.fabric_slots];
+        if (old.consumed && !wait_ready(old.consumed,old.ticket)) return HM_ENGINE_E_HIP;
+        auto &c = w.collective;
+        const void *result = nullptr;
+        void *tx = nullptr;
+        if (g.buffer) {
+            tx = g.buffer+g.offsets[e.cfg.rank];
+        } else {
+            st = take_slot(e,payload,mode,c);
+            if (st != HM_ENGINE_OK) return st;
+            tx = c.tx;
+            result = hm_rdma_collective_result_storage(e.fabric.rdma,&c);
+            if (!tx || !result || input > c.input_bytes || output > c.output_bytes)
+                return HM_ENGINE_E_PROTOCOL;
+        }
+        const auto ticket = ++lane.ticket;
+        auto &f = *lane.signals;
+        auto copy = g.buffer || e.rdma_zero_copy ? hipMemcpyDeviceToDevice : hipMemcpyDeviceToHost;
+        if (hipMemcpyAsync(tx,src,input,copy,stream) != hipSuccess ||
+            !ops::signal_seq(lane.stream,&f.produced,ticket)) return HM_ENGINE_E_HIP;
+        // Publish first so every enqueued wait has an owner, even on a HIP error.
+        w.job = {&f,ticket,input,g};
+        w.state.store(Worker::Async);
+        w.state.notify_one();
+        if (!ops::wait_flag(lane.stream,&f.done,ticket,e.device_error)) return HM_ENGINE_E_HIP;
+        old = {};
+        if (result) {
+            copy = e.rdma_zero_copy ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice;
+            if (hipMemcpyAsync(dst,result,output,copy,stream) != hipSuccess ||
+                !ops::signal_seq(lane.stream,&f.consumed,ticket)) return HM_ENGINE_E_HIP;
+            old = {&f.consumed,ticket};
+        }
+        return HM_ENGINE_OK;
     });
 }
 
@@ -138,6 +273,13 @@ void stop_prefill_worker(Engine &e) {
 }
 
 hm_engine_status_t OutputReduction::begin(Engine &e, uint32_t count, bool fp32, bool overlap) {
+    if (e.pipe) return HM_ENGINE_OK;
+    if (e.cp_capture()) {
+        if (overlap || count > kChunkElems) return HM_ENGINE_E_PROTOCOL;
+        slot.payload_bytes = count*4;
+        slot.input_dtype = fp32 ? HM_RDMA_DTYPE_FP32 : HM_RDMA_DTYPE_BF16;
+        return HM_ENGINE_OK;
+    }
     if (count > kChunkElems) return overlap ? HM_ENGINE_E_CAPACITY : HM_ENGINE_OK;
     if (overlap) {
         deferred_count = count;
@@ -160,6 +302,11 @@ hm_engine_status_t OutputReduction::reserve(Engine &e, uint32_t count, bool fp32
 
 hm_engine_status_t OutputReduction::finish(Engine &e, const void *input, uint16_t *output,
                                             const uint16_t **direct) {
+    if (e.cp_capture()) {
+        if (!direct) return HM_ENGINE_E_PROTOCOL;
+        *direct = output;
+        return e.cp->reduce(e,input,output,slot.payload_bytes/4,slot.input_dtype == HM_RDMA_DTYPE_FP32);
+    }
     // Split producers are already queued on this stream when acquire drains the other batch.
     if (deferred_count) {
         auto st = reserve(e, deferred_count, deferred_fp32, true);
@@ -200,8 +347,12 @@ static hm_engine_status_t reduce(Engine &e, const Input *src, Output *dst, uint3
         uint32_t pad = (n + 31u) & ~31u;
         uint32_t mode;
         if constexpr (sizeof(Output) == 2) mode = bf16_mode(n, sizeof(Input) == 4);
-        else if constexpr (sizeof(Input) == 2) mode = HM_RDMA_MODE_ONE_ROUND_BF16;
         else mode = n * 4 >= kPrefillModeBytes ? HM_RDMA_MODE_TWO_ROUND_FP32 : HM_RDMA_MODE_ONE_ROUND_FP32;
+        if (e.pipe) {
+            auto st = post_transfer(e,src+off,dst+off,n*sizeof(Input),n*sizeof(Output),pad*4,mode);
+            if (st != HM_ENGINE_OK) return st;
+            continue;
+        }
         hm_rdma_collective_t c{};
         auto st = acquire(e, pad * 4, mode, c);
         if (st != HM_ENGINE_OK) return st;
@@ -224,116 +375,92 @@ hm_engine_status_t allreduce_f32(Engine &e, float *dev, uint32_t count) {
 hm_engine_status_t allreduce_f32_to_bf16(Engine &e, const float *dev, uint16_t *out, uint32_t count) {
     return reduce(e, dev, out, count);
 }
-hm_engine_status_t allreduce_bf16_to_f32(Engine &e, const uint16_t *dev, float *out, uint32_t count) {
-    return reduce(e, dev, out, count);
-}
 hm_engine_status_t allreduce_bf16_inplace(Engine &e, uint16_t *dev, uint32_t count, uint16_t *out) {
     return reduce(e, dev, out ? out : dev, count);
+}
+
+template<class T>
+static hm_engine_status_t gather_columns(Engine &e, const T *local, unsigned rows,
+        unsigned cols, unsigned offset, unsigned total, T *full, ShardSplit split) {
+    RawGather g{};
+    auto r = e.cfg.rank;
+    if (!e.gather_buf || !local || !full || !g.layout(split,r,rows,cols,offset,total,sizeof(T)))
+        return HM_ENGINE_E_LOAD;
+    g.buffer = e.gather_buf;
+    hm_engine_status_t st;
+    if (e.pipe) {
+        st = post_transfer(e,local,nullptr,g.bytes[r],0,0,0,g);
+    } else {
+        if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
+        if (hipMemcpyAsync(g.buffer+g.offsets[r],local,g.bytes[r],hipMemcpyDeviceToDevice,
+                           static_cast<hipStream_t>(e.stream)) != hipSuccess ||
+            !sync_producer(e,rows*cols)) return HM_ENGINE_E_HIP;
+        st = gather_bytes(e,g);
+    }
+    if (st != HM_ENGINE_OK) return st;
+    for (unsigned i = 0; i < 3; ++i) {
+        auto *slice = reinterpret_cast<T *>(g.buffer+g.offsets[i]);
+        unsigned n = g.bytes[i]/(rows*sizeof(T)), off = g.offsets[i]/(rows*sizeof(T));
+        if constexpr (sizeof(T) == 2) ops::copy_cols_bf16(slice,rows,n,off,total,full);
+        else ops::copy_cols_f32(slice,rows,n,off,total,full);
+    }
+    return HM_ENGINE_OK;
+}
+
+hm_engine_status_t allgather_columns(Engine &e, const uint16_t *local, uint32_t rows,
+        uint32_t cols, uint32_t offset, uint32_t total, uint16_t *full, ShardSplit split) {
+    return gather_columns(e,local,rows,cols,offset,total,full,split);
+}
+hm_engine_status_t allgather_columns(Engine &e, const float *local, uint32_t rows,
+        uint32_t cols, uint32_t offset, uint32_t total, float *full, ShardSplit split) {
+    return gather_columns(e,local,rows,cols,offset,total,full,split);
 }
 
 hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t local_rows,
                                       uint32_t cols, uint32_t row_off, uint32_t total_rows,
                                       float *full) {
-    ops::fill_zero(full, size_t(total_rows) * cols * 4);
-    if (local_rows)
-        ops::copy_cols_f32(local, local_rows, cols, 0, cols, full + size_t(row_off) * cols);
-    return allreduce_f32(e, full, total_rows * cols);
-}
-
-hm_engine_status_t allgather_bf16_from_slice(Engine &e, const uint16_t *local, uint32_t local_elems,
-                                             uint32_t elem_off, uint32_t total_elems,
-                                             uint16_t *full) {
-    ops::fill_zero(full, size_t(total_elems) * 2);
-    if (local_elems)
-        hipMemcpyAsync(full + elem_off, local, size_t(local_elems) * 2, hipMemcpyDeviceToDevice,
-                       static_cast<hipStream_t>(e.stream));
-    return allreduce_bf16_inplace(e, full, total_elems, full);
+    if (cols != 1) return HM_ENGINE_E_PROTOCOL;
+    return gather_columns(e,local,1,local_rows,row_off,total_rows,full,ShardSplit::Rows);
 }
 
 hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0) {
-    const uint32_t chunk_words = 262144; /* 2 MB of floats */
-    for (uint32_t off = 0; off < n_words; off += chunk_words) {
-        uint32_t n = std::min(chunk_words, n_words - off);
-        uint32_t floats = n * 2;
-        uint32_t pad = (floats + 31u) & ~31u;
-        hm_rdma_collective_t c{};
-        hm_engine_status_t st = acquire(e, pad * 4u, HM_RDMA_MODE_ONE_ROUND_FP32, c);
-        if (st != HM_ENGINE_OK) return st;
-        float *tx = static_cast<float *>(c.tx);
-        if (is_rank0) {
-            for (uint32_t i = 0; i < n; ++i) {
-                uint32_t w = words[off + i];
-                tx[2 * i] = float(w & 0xffffu);
-                tx[2 * i + 1] = float(w >> 16);
-            }
-        } else {
-            std::memset(tx, 0, size_t(floats) * 4);
-        }
-        std::memset(tx + floats, 0, size_t(pad - floats) * 4);
-        st = run(e, c);
-        if (st != HM_ENGINE_OK) return st;
-        if (!is_rank0) {
-            const float *rx = static_cast<const float *>(c.result);
-            for (uint32_t i = 0; i < n; ++i) {
-                uint32_t lo = uint32_t(rx[2 * i]) & 0xffffu;
-                uint32_t hi = uint32_t(rx[2 * i + 1]) & 0xffffu;
-                words[off + i] = lo | (hi << 16);
-            }
-        }
-    }
-    return HM_ENGINE_OK;
+    if (!e.fabric.connected || !e.fabric.rdma || !n_words || n_words > kMaxPlanWords ||
+        !words || (e.cfg.rank == 0) != is_rank0) return HM_ENGINE_E_PROTOCOL;
+    const uint32_t bytes = n_words*sizeof(uint32_t);
+    return map_t_at(hm_rdma_broadcast_bytes(e.fabric.rdma,0,0,words,bytes), "broadcast",bytes,0);
 }
 
 hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count) {
-    ops::set_ctx(e.stream, e.device_error);
-    if (e.cfg.rank != 0) ops::fill_zero(dev_vals, size_t(count) * 2);
-    return allreduce_bf16_inplace(e, dev_vals, count);
-}
-
-hm_engine_status_t broadcast_f32(Engine &e, float *dev_vals, uint32_t count) {
-    for (uint32_t off = 0; off < count; off += kChunkElems) {
-        uint32_t n = std::min<uint32_t>(kChunkElems, count - off);
-        uint32_t pad = (n + 31u) & ~31u;
-        hm_rdma_collective_t c{};
-        hm_engine_status_t st = acquire(e, pad * 4u, HM_RDMA_MODE_ONE_ROUND_FP32, c);
+    if (!e.gather_buf || !e.fabric.rdma || !dev_vals || count > kMaxRows*kHidden)
+        return HM_ENGINE_E_PROTOCOL;
+    auto stream = static_cast<hipStream_t>(e.stream);
+    for (size_t offset = 0; offset < count; offset += kGatherBytes/2) {
+        size_t bytes = std::min(kGatherBytes,2*(count-offset));
+        // The registered gather buffer cannot be overwritten while a worker
+        // still copies the previous chunk into its step-local image rows.
+        if (!e.cfg.rank && hipMemcpyAsync(e.gather_buf,dev_vals+offset,bytes,
+                hipMemcpyDeviceToDevice,stream) != hipSuccess) return HM_ENGINE_E_HIP;
+        if (hipStreamSynchronize(stream) != hipSuccess) return HM_ENGINE_E_HIP;
+        auto st = map_t_at(hm_rdma_broadcast_bytes(e.fabric.rdma,0,0,e.gather_buf,bytes),
+                           "image broadcast",bytes,0);
         if (st != HM_ENGINE_OK) return st;
-        if (e.cfg.rank == 0) {
-            if (hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) != hipSuccess)
-                return HM_ENGINE_E_HIP;
-            if (hipMemcpy(c.tx, dev_vals + off, size_t(n) * 4, hipMemcpyDeviceToHost) != hipSuccess)
-                return HM_ENGINE_E_HIP;
-        } else {
-            std::memset(c.tx, 0, size_t(pad) * 4);
-        }
-        if (pad > n)
-            std::memset(static_cast<uint8_t *>(c.tx) + size_t(n) * 4, 0, size_t(pad - n) * 4);
-        st = run(e, c);
-        if (st != HM_ENGINE_OK) return st;
-        if (hipMemcpy(dev_vals + off, c.result, size_t(n) * 4, hipMemcpyHostToDevice) != hipSuccess)
-            return HM_ENGINE_E_HIP;
+        if (e.cfg.rank && hipMemcpyAsync(dev_vals+offset,e.gather_buf,bytes,
+                hipMemcpyDeviceToDevice,stream) != hipSuccess) return HM_ENGINE_E_HIP;
     }
     return HM_ENGINE_OK;
 }
 
 hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
                                       uint32_t col_off, float *host_full) {
-    uint32_t pad = (kVocab + 31u) & ~31u;
-    hm_rdma_collective_t c{};
-    hm_engine_status_t st = acquire(e, pad * 4u, HM_RDMA_MODE_ONE_ROUND_FP32, c);
-    if (st != HM_ENGINE_OK) return st;
-    if (hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) != hipSuccess)
+    RawGather g{};
+    if (!e.fabric.connected || !e.fabric.rdma || !local_dev || !host_full ||
+        !g.layout(ShardSplit::Block32,e.cfg.rank,1,n_local,col_off,kVocab,sizeof(float)))
+        return HM_ENGINE_E_PROTOCOL;
+    g.buffer = reinterpret_cast<uint8_t *>(host_full);
+    if (hipMemcpyAsync(host_full+col_off,local_dev,n_local*sizeof(float),hipMemcpyDeviceToHost,
+                       static_cast<hipStream_t>(e.stream)) != hipSuccess || !sync_producer(e,n_local))
         return HM_ENGINE_E_HIP;
-    std::memset(c.tx, 0, size_t(pad) * 4);
-    if (n_local) {
-        if (hipMemcpy(static_cast<uint8_t *>(c.tx) + size_t(col_off) * 4, local_dev,
-                      size_t(n_local) * 4, hipMemcpyDeviceToHost) != hipSuccess)
-            return HM_ENGINE_E_HIP;
-    }
-    hm_transport_status_t tst = hm_rdma_engine_allreduce(e.fabric.rdma, &c);
-    if (__builtin_expect(tst != HM_TRANSPORT_OK, 0))
-        return map_t_at(tst, "gather_logits", c.payload_bytes, c.mode);
-    std::memcpy(host_full, c.result, size_t(kVocab) * 4);
-    return HM_ENGINE_OK;
+    return gather_bytes(e,g);
 }
 
 hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uint64_t timeout_ns) {
@@ -344,23 +471,63 @@ hm_engine_status_t exchange_inline(Engine &e, hm_rdma_inline_exchange_t &ex, uin
     return HM_ENGINE_OK;
 }
 
+// Filtered sampling has already drawn from the global distribution. Every
+// peer must agree, including the rank which happens to have the smallest ID.
+hm_engine_status_t agree_token(Engine &e, uint32_t token) {
+    if (token >= kVocab) return HM_ENGINE_E_PROTOCOL;
+    hm_rdma_inline_exchange_t ex{};
+    ex.length = sizeof(token);
+    std::memcpy(ex.local,&token,sizeof(token));
+    auto st = exchange_inline(e,ex,0);
+    if (st != HM_ENGINE_OK) return st;
+    for (const auto &peer : ex.peer)
+        if (std::memcmp(peer,ex.local,sizeof(token))) return HM_ENGINE_E_PROTOCOL;
+    return HM_ENGINE_OK;
+}
+
+// GPU argmax produces FP32. Encode those exact bits and a shard-local
+// index. The incoming link identifies the shard, so a 16-way draft depth
+// fits in one 96-byte exchange even when peer links are in reverse order.
 hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint32_t *tokens,
                                      uint32_t count, uint32_t *chosen) {
+    if (!count) return HM_ENGINE_OK;
+    if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
+    const unsigned me = e.cfg.rank;
+    if (me >= HM_RDMA_WORLD_SIZE) return HM_ENGINE_E_PROTOCOL;
+    int sizes[3];
+    split32_extents(kVocab,sizes);
+    const unsigned offsets[] = {0u,unsigned(sizes[0]),unsigned(sizes[0]+sizes[1])};
+    const auto *links = e.fabric.peer_link;
+    int a = links[(me+1)%3], b = links[(me+2)%3];
+    if (a == b || unsigned(a) >= HM_RDMA_LINKS || unsigned(b) >= HM_RDMA_LINKS)
+        return HM_ENGINE_E_PROTOCOL;
     hm_rdma_inline_exchange_t ex{};
     for (uint32_t off = 0; off < count;) {
         const uint32_t n = std::min(kInlinePicks, count - off);
-        ex.length = n * HM_RDMA_SAMPLE12_BYTES;
-        for (uint32_t i = 0; i < n; ++i)
-            hm_rdma_pack_gumbel12(scores[off + i], tokens[off + i], ex.local + i * HM_RDMA_SAMPLE12_BYTES);
+        ex.length = n*kPickBytes;
+        for (unsigned i = 0; i < n; ++i) {
+            unsigned local = tokens[off+i]-offsets[me];
+            if (local >= unsigned(sizes[me]) || !std::isfinite(scores[off+i]))
+                return HM_ENGINE_E_PROTOCOL;
+            auto *dst = ex.local+i*kPickBytes;
+            std::memcpy(dst,scores+off+i,sizeof(float));
+            dst[4] = local;
+            dst[5] = local>>8;
+        }
         auto st = exchange_inline(e, ex, 0);
         if (st != HM_ENGINE_OK) return st;
         for (uint32_t i = 0; i < n; ++i) {
-            double best = scores[off + i];
+            float best = scores[off + i];
             uint32_t winner = tokens[off + i];
-            for (const auto &peer : ex.peer) {
-                double score;
-                uint32_t token;
-                hm_rdma_unpack_gumbel12(peer + i * HM_RDMA_SAMPLE12_BYTES, &score, &token);
+            for (unsigned rank = 0; rank < HM_RDMA_WORLD_SIZE; ++rank) {
+                if (rank == me) continue;
+                auto *src = ex.peer[links[rank]]+i*kPickBytes;
+                float score;
+                std::memcpy(&score,src,sizeof(float));
+                unsigned local = src[4] | unsigned(src[5])<<8;
+                if (local >= unsigned(sizes[rank]) || !std::isfinite(score))
+                    return HM_ENGINE_E_PROTOCOL;
+                unsigned token = offsets[rank]+local;
                 if (score > best || (score == best && token < winner)) {
                     best = score;
                     winner = token;

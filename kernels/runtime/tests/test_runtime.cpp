@@ -1,10 +1,14 @@
 #include "runtime_internal.hpp"
+#include "snapshot.hpp"
+#include <sys/stat.h>
+#include "../../tests/oracle.hpp"
 
 #include <algorithm>
 #include <hip/hip_runtime.h>
 #include <filesystem>
 #include <span>
 #include <optional>
+#include <numeric>
 #include <openssl/sha.h>
 #include <sys/mman.h>
 #include <fcntl.h>
@@ -28,7 +32,7 @@ using namespace hmrt;
         }                                                                        \
     } while (0)
 
-static_assert(sizeof(hm_step_batch_t) == 3576, "step batch size");
+static_assert(sizeof(hm_step_batch_t) == 13560, "step batch size");
 static_assert(sizeof(hm_runtime_link_cfg_t) == 40, "link cfg size");
 static_assert(sizeof(hm_runtime_fabric_config_t) == 136, "fabric config size");
 static_assert(offsetof(hm_runtime_fabric_config_t, links) == 24, "fabric links offset");
@@ -65,7 +69,7 @@ static void test_tokenizer() {
         std::fprintf(stderr, "note: skipping tokenizer fixture test (HALOMESH_TEST_TOKENIZER_PATH unset)\n");
         return;
     }
-    Engine e;
+    hm_engine e;
     CHECK(tokenizer_load(e, tok_path) == HM_ENGINE_OK);
     auto ids = encode(e, "hello world");
     CHECK(ids.size() == 2 && ids[0] == 33310 && ids[1] == 2058);
@@ -111,6 +115,36 @@ static void test_tokenizer() {
     piece.clear();
     for (auto id : encode(e, last)) tokenizer_text(e, seq, id, &piece);
     CHECK(piece == last && seq.pending_utf8.empty());
+    struct CheckEvent { unsigned slot, index, token, flags, calls; bool text; } expected{};
+    auto callback = [](void *ctx, const hm_token_event_t *ev) {
+        auto &x = *static_cast<CheckEvent *>(ctx);
+        CHECK(ev->slot_index == x.slot && ev->step_id == 123456 && ev->seq_id == 9001);
+        CHECK(ev->token_id == x.token && ev->index == x.index && ev->flags == x.flags);
+        if (x.text) CHECK(ev->text && ev->text_len == 1 && ev->text[0] == 'a');
+        else CHECK(!ev->text && !ev->text_len);
+        ++x.calls;
+        return 0;
+    };
+    e.plan.slots.resize(HM_STEP_MAX_SLOTS);
+    e.plan.step_id = 123456;
+    seq.seq_id = 9001;
+    TokenSink sink{e,callback,&expected};
+    for (unsigned i = 0; i < HM_STEP_MAX_SLOTS; ++i) {
+        seq.slot = 255-i;
+        e.plan.slots[i].seq_id = seq.seq_id;
+        e.plan.slots[i].kind = !i;
+        CHECK(hm_engine_set_text_mode(&e,i%2) == HM_ENGINE_OK);
+        expected = {i,i,67,i ? 0u : 9u,0,!(i%2)};
+        sink.emit(seq,i,67);
+        CHECK(expected.calls == 1 && sink.status == HM_ENGINE_OK);
+        e.plan.slots[i].seq_id = 0;
+    }
+    expected = {UINT32_MAX,256,kEosId,2,0,false};
+    sink.emit(seq,UINT32_MAX,kEosId);
+    CHECK(expected.calls == 1 && seq.finished && seq.history.at(256) == kEosId);
+    e.cfg.rank = 1;
+    sink.emit(seq,1,67);
+    CHECK(expected.calls == 1 && seq.history.end == 258);
     tokenizer_free(e);
 }
 
@@ -330,7 +364,7 @@ static void test_index_parse() {
     h.string_offset = sizeof(h) + sizeof(sec) + sizeof(ten);
     h.string_bytes = strings.size();
     h.file_bytes = h.string_offset + h.string_bytes;
-    std::string path = "/tmp/halomesh_runtime_test_" + std::to_string(getpid()) + ".hmidx";
+    std::string path = HM_TEST_BUILD_DIR "/halomesh_runtime_test_" + std::to_string(getpid()) + ".hmidx";
     {
         std::ofstream out(path, std::ios::binary);
         out.write(reinterpret_cast<const char *>(&h), sizeof(h));
@@ -360,7 +394,7 @@ static void test_index_parse() {
           idx.tensors[0].logical_len == 43104ull*5120*2 && idx.tensors[0].stored_len == 400000000);
     std::remove(path.c_str());
     /* Corrupt header fails closed. */
-    CHECK(parse_index_file("/tmp/definitely_missing_halomesh_index", 0, &idx) == HM_ENGINE_E_LOAD);
+    CHECK(parse_index_file(HM_TEST_BUILD_DIR "/definitely_missing_halomesh_index", 0, &idx) == HM_ENGINE_E_LOAD);
     /* Real V1 rank manifest. */
     const char *mdir = std::getenv("HALOMESH_TEST_MODEL_DIR");
     if (mdir && *mdir) {
@@ -420,6 +454,22 @@ static void test_packed_unpack() {
     std::vector<uint8_t> got;
     CHECK(storage_unpack(HM_HMIDX_STORAGE_UE8M0_2BIT, u2.data(), u2.size(), 64, got));
     CHECK(got == raw);
+    hm_scales2 scales{};
+    CHECK(scales2_view(u2.data(),u2.data(),u2.size(),raw.size(),scales));
+    for (unsigned i = 0; i < raw.size(); ++i) CHECK(hm::scale2(scales,i) == raw[i]);
+    CHECK(!scales2_view(u2.data(),u2.data()+1,u2.size(),64,scales));
+    CHECK(!scales2_view(u2.data(),u2.data(),u2.size()-1,64,scales));
+    for (unsigned byte : {0u,4u,8u,20u,24u,32u,40u,48u,72u,76u,80u,96u,unsigned(u2.size()-1)}) {
+        auto corrupt = u2;
+        corrupt[byte] ^= 1;
+        CHECK(!scales2_view(corrupt.data(),corrupt.data(),corrupt.size(),64,scales));
+    }
+    for (unsigned offset : {8u,24u,32u,40u,48u}) {
+        auto corrupt = u2;
+        corrupt[offset+7] |= 0x80; // a wrapped mask byte count must not pass the length check
+        CHECK(!scales2_view(corrupt.data(),corrupt.data(),corrupt.size(),64,scales));
+        CHECK(!storage_unpack(HM_HMIDX_STORAGE_UE8M0_2BIT,corrupt.data(),corrupt.size(),64,got));
+    }
     const char *z3_hex =
         "484d5a330200000020000000000000003b0000000000000001000000000000001c00000000000000"
         "254a253b6dac567b593f9f191794491d343e20e9daeeb97f7c99af13bcd4cd57f7feeffff7fffbfff"
@@ -445,8 +495,13 @@ static void test_packed_unpack() {
     CHECK(std::memcmp(digest, empty_digest, 32) == 0);
 }
 
+static const char *dfly_fixture() {
+    auto *dir = std::getenv("HALOMESH_TEST_DFLY_DIR");
+    return dir && *dir ? dir : std::getenv("HALOMESH_TEST_DFLY2_DIR");
+}
+
 static void test_dfly_shards() {
-    const char *dir = std::getenv("HALOMESH_TEST_DFLY2_DIR");
+    const char *dir = dfly_fixture();
     if (!dir) return;
     for (uint32_t rank = 0; rank < 3; ++rank) {
         std::string base = std::string(dir) + "/rank" + std::to_string(rank) + ".dfly.";
@@ -700,9 +755,11 @@ struct DeviceOracle {
             CHECK(file.seekg(it->dest_off).read(reinterpret_cast<char *>(bytes.data()), bytes.size()));
             TensorRef ref{};
             ref.rows = it->local_rows;
+            ref.cols = it->local_cols;
             ref.row_off = it->row_off;
             ref.ptr = upload(bytes);
-            if (it->storage == HM_HMIDX_STORAGE_ZIPSERV3B)
+            ref.is_zip3 = it->storage == HM_HMIDX_STORAGE_ZIPSERV3B;
+            if (ref.is_zip3)
                 CHECK(zip3_view(bytes.data(), ref.ptr, bytes.size(), it->logical_len, ref.zip3));
             else CHECK(it->storage == HM_HMIDX_STORAGE_RAW);
             return ref;
@@ -719,7 +776,8 @@ struct DeviceOracle {
         heads = l.local_heads = l.sink.rows;
         first = l.sink.row_off;
         unsigned width = kKVDim+kQLora+2*w.gate_proj.rows+heads;
-        e.moe_f32 = alloc<float>(6*width*32*4);
+        e.moe_grouped_scratch_bytes = dfly_partial_bytes(1,width);
+        e.moe_grouped_scratch = alloc<float>(e.moe_grouped_scratch_bytes/4);
         e.qr_full = alloc<uint16_t>(kQLora);
         e.comp_in = alloc<uint16_t>(2*w.gate_proj.rows);
         e.comp_key = alloc<uint16_t>(heads);
@@ -801,7 +859,142 @@ struct DeviceOracle {
         }
         CHECK(ops::dfly_project(e,bf(hidden),-1) == HM_ENGINE_OK);
         CHECK(check_device_error(e) == HM_ENGINE_OK);
+        batch_parity(seq,pos,hidden,local,q,logits,n,k);
+        ops::set_ctx(nullptr,e.device_error);
     }
+
+    // Run the real packed correction weights and oracle activations both
+    // ways. Vary position, input and depth to catch cross-sequence reads.
+    void batch_parity(const SeqState &seq, unsigned pos, View hidden, View local,
+                      View queries, View logits, unsigned n, unsigned k) {
+        using Row = std::vector<uint16_t>;
+        auto run = [&](unsigned first_slot, unsigned count) {
+            DeviceOracle device;
+            auto &x = device.e;
+            x.device_error = e.device_error;
+            ops::set_ctx(nullptr,x.device_error);
+            x.w.dfly = std::make_unique<ModelWeights::DflyW>(*e.w.dfly);
+            auto &w = *x.w.dfly;
+            auto &l = w.correction;
+            x.kv_page_slot_count = x.dfly_kv_page_cap = e.kv_page_slot_count;
+            x.page_table_dev = e.page_table_dev;
+            x.dfly_window = e.dfly_window;
+            x.dfly_global_kv = e.dfly_global_kv;
+            DflyBatch batch;
+            batch.size = count;
+            std::vector<Row> output(count);
+            for (unsigned b = 0; b < count; ++b) {
+                unsigned i = first_slot+b;
+                batch.slots[b] = {5-i/4,12+i,0,pos+i,nullptr,seq.dfly_prev_topk};
+            }
+            auto input = [&](View src) {
+                Vec all;
+                for (unsigned b = 0; b < count; ++b) {
+                    auto offset = (first_slot+b)*17;
+                    all.insert(all.end(),src.begin()+offset,src.end());
+                    all.insert(all.end(),src.begin(),src.begin()+offset);
+                }
+                return device.bf(all);
+            };
+            auto collect = [&](const uint16_t *src, unsigned dim, unsigned active) {
+                auto bits = device.download(src,dim*active);
+                for (unsigned b = 0; b < active; ++b)
+                    output[b].insert(output[b].end(),bits.begin()+b*dim,bits.begin()+(b+1)*dim);
+            };
+            x.group_start_dev = device.alloc<unsigned>(batch.rows());
+            x.group_last_dev = device.alloc<unsigned>(2*batch.rows());
+            x.attn_kv = device.alloc<uint16_t>(count*646*kHeadDim);
+            x.attn_idx_batch = device.alloc<int32_t>(batch.rows()*646);
+            x.comp_gate_f32 = device.alloc<float>(batch.rows()*heads*646);
+            x.kv_full = input(local);
+            x.q_buf = input(queries);
+            ops::dfly_prepare(x,batch);
+            ops::dfly_context(x,batch,2);
+            ops::dfly_attention(x,l,batch.slots[0].pos,count);
+            collect(x.q_buf,6*heads*kHeadDim,count);
+            x.moe_grouped_scratch_bytes = e.moe_grouped_scratch_bytes*count;
+            x.moe_grouped_scratch = device.alloc<float>(x.moe_grouped_scratch_bytes/4);
+            x.qr_full = device.alloc<uint16_t>(count*kQLora);
+            x.comp_in = device.alloc<uint16_t>(2*count*w.gate_proj.rows);
+            x.comp_key = device.alloc<uint16_t>(count*heads);
+            auto *h = input(hidden);
+            CHECK(ops::dfly_project(x,h,-1,count,count) == HM_ENGINE_OK);
+            for (unsigned j = 0; j <= batch.slots[0].count; ++j) {
+                unsigned live = batch.live(j);
+                auto *emb = input(hidden.subspan(j*kHidden,kHidden));
+                CHECK(ops::dfly_project(x,emb,j,live,count) == HM_ENGINE_OK);
+                collect(x.kv_full+j*count*kKVDim,kKVDim,live);
+                if (!j) continue;
+                collect(x.qr_full,kQLora,live);
+                collect(x.comp_in,2*w.gate_proj.rows,live);
+                collect(x.comp_key,heads,live);
+                x.q_buf = input(queries.subspan(j*heads*kHeadDim,heads*kHeadDim));
+                ops::dfly_correction(x,j,batch.slots[0].pos+j,x.comp_key,live,count);
+                collect(x.q_buf,heads*kHeadDim,live);
+            }
+            Vec scores;
+            for (unsigned b = 0; b < count; ++b) {
+                unsigned off = (b+first_slot)%5*n;
+                scores.insert(scores.end(),logits.begin()+off,logits.end());
+                scores.insert(scores.end(),logits.begin(),logits.begin()+off);
+            }
+            auto *ids = device.alloc<unsigned>(count*5*k);
+            ops::dfly_shortlist(device.upload(scores),n,k,ids,count*5);
+            auto shortlist = device.download(ids,count*5*k);
+            // Shortlist writes are unordered. Check every (ID, score) and
+            // the actual winner before comparing membership in token order.
+            Vec selected;
+            for (unsigned i = 0; i < shortlist.size(); ++i) {
+                CHECK(shortlist[i] < n);
+                selected.push_back(scores[(i/k)*n+shortlist[i]]);
+            }
+            auto *winners = device.alloc<uint32_t>(5*count);
+            auto *values = device.alloc<float>(5*count);
+            ops::logits_local_argmax(device.upload(selected),5*count,k,0,winners,values,ids);
+            auto tokens = device.download(winners,5*count);
+            auto best = device.download(values,5*count);
+            for (unsigned r = 0; r < 5*count; ++r) {
+                auto row = scores.begin()+r*n;
+                auto peak = std::max_element(row,row+n);
+                CHECK(tokens[r] == unsigned(peak-row) && best[r] == *peak);
+                auto begin = shortlist.begin()+r*k;
+                std::sort(begin,begin+k);
+                for (auto it = begin; it != begin+k; ++it) output[r/5].push_back(uint16_t(*it));
+            }
+            // Use real 10,240-column packed rows for the indexed head addressing test.
+            auto &mat = l.wq_a;
+            CHECK(mat.cols == 2*kHidden && mat.rows == kQLora);
+            auto *full = device.alloc<float>(3*count*mat.rows);
+            CHECK(ops::dense_rows(mat,h,3*count,full,HM_FP32) == HM_ENGINE_OK);
+            auto ref = device.download(full,3*count*mat.rows);
+            std::vector<unsigned> indices(3*count*17);
+            for (unsigned i = 0; i < indices.size(); ++i) indices[i] = (i*31+first_slot*17*3*31)%mat.rows;
+            CHECK(ops::dense_rows(mat,h,3*count,full,HM_FP32,device.upload(indices),17) == HM_ENGINE_OK);
+            auto picked = device.download(full,indices.size());
+            for (unsigned i = 0; i < indices.size(); ++i) {
+                CHECK(picked[i] == ref[i/17*mat.rows+indices[i]]);
+                unsigned bits = __builtin_bit_cast(unsigned,picked[i]);
+                output[i/51].push_back(uint16_t(bits));
+                output[i/51].push_back(uint16_t(bits>>16));
+            }
+            CHECK(check_device_error(x) == HM_ENGINE_OK);
+            return output;
+        };
+        auto all = run(0,kDflySlots);
+        auto pair = run(0,2);
+        auto compare_batch = [&](unsigned i, const Row &sample) {
+            auto &reference = all[i];
+            CHECK(sample.size() == reference.size());
+            auto diff = std::mismatch(sample.begin(),sample.end(),reference.begin());
+            if (diff.first != sample.end())
+                std::fprintf(stderr,"DFly2 slot %u head %u mismatch at %zu: %u vs %u\n",
+                             i,first,size_t(diff.first-sample.begin()),*diff.first,*diff.second);
+            CHECK(diff.first == sample.end());
+        };
+        for (unsigned i = 0; i < pair.size(); ++i) compare_batch(i,pair[i]);
+        for (unsigned i = 0; i < all.size(); ++i) compare_batch(i,run(i,1).front());
+    }
+
     void project(unsigned j, View emb, View kv, View qi, View gate, View up, View block) {
         ops::set_ctx(nullptr, e.device_error);
         auto &w = *e.w.dfly;
@@ -824,8 +1017,9 @@ struct DeviceOracle {
 };
 
 void test() {
-    const char *dir = std::getenv("HALOMESH_TEST_DFLY2_DIR");
-    const char *root = std::getenv("HALOMESH_TEST_DFLY2_ORACLE");
+    const char *dir = dfly_fixture();
+    const char *root = std::getenv("HALOMESH_TEST_DFLY_ORACLE");
+    if (!root || !*root) root = std::getenv("HALOMESH_TEST_DFLY2_ORACLE");
     if (gpu_tests()) {
         CHECK(dir && root && std::getenv("HALOMESH_TEST_TOKENIZER_PATH") &&
               std::getenv("HALOMESH_TEST_MODEL_DIR"));
@@ -835,8 +1029,9 @@ void test() {
     }
     if (!dir || !root) return;
     auto path = std::filesystem::path(root);
-    auto summary = text(path/"golden_dfly2_summary.json");
-    auto blob = text(path/"golden_dfly2_test.bin");
+    if (std::filesystem::is_directory(path)) path /= "golden_dfly2_test.bin";
+    auto summary = text(path.parent_path()/"golden_dfly2_summary.json");
+    auto blob = text(path);
     auto digest = from_hex("688bc64199464307cd464ff11efaa71abdbad98f7c88ea98a3375d913b96ca2e");
     uint8_t got[32];
     SHA256(reinterpret_cast<const unsigned char *>(blob.data()), blob.size(), got);
@@ -1032,6 +1227,387 @@ void test() {
 }
 } // namespace oracle
 
+// Exercise plain and exception-bearing expert matrices with the same native
+// FP4 bytes. The independent host oracle covers gate, up, SwiGLU and down.
+static void test_u2_forward(const ModelWeights &model) {
+    constexpr unsigned inter = kMoeInter/3, weights = inter*kHidden, experts = 6, rows = 2;
+    const auto &l = model.layers.front();
+    auto chosen = std::vector<hm_expert_u2>(l.experts_u2.begin(),l.experts_u2.begin()+experts);
+    auto patched = [](const hm_expert_u2 &e) {
+        return e.w1.scales.pages || e.w2.scales.pages || e.w3.scales.pages;
+    };
+    for (unsigned i : {0u,1u}) {
+        for (const auto &layer : model.layers) {
+            auto it = std::find_if(layer.experts_u2.begin(),layer.experts_u2.end(),
+                                   [&](const auto &ex) { return patched(ex) == bool(i); });
+            if (it != layer.experts_u2.end()) { chosen[i] = *it; break; }
+        }
+        CHECK(patched(chosen[i]) == bool(i));
+    }
+    const bool device = gpu_tests();
+    oracle::DeviceOracle gpu;
+    auto transfer = [&](const uint8_t *src, size_t len) {
+        auto *dest = gpu.alloc<uint8_t>(len);
+        CHECK(hipMemcpy(dest,src,len,hipMemcpyHostToDevice) == hipSuccess);
+        return dest;
+    };
+    std::vector<hm_bf16> x(rows*kHidden);
+    for (unsigned i = 0; i < x.size(); ++i) x[i] = ref::bf((int(i%127)-63)/64.f);
+    std::vector<hm_expert> raw(experts+1), shared(experts+1);
+    std::vector<hm_expert_u2> native(experts);
+    for (unsigned i = 0; i < (device ? experts : 2); ++i) {
+        struct Matrix { std::vector<uint8_t> data, scales; };
+        Matrix full[3], direct[3];
+        auto bind = [&](unsigned which, hm_weights_u2 matrix, hm_weights &r, hm_weights_u2 &u) {
+            const auto *header = reinterpret_cast<const uint8_t *>(matrix.scales.codes)-56;
+            uint64_t sizes[4];
+            std::memcpy(sizes,header+24,32);
+            const size_t bytes = 56+sizes[0]*4+sizes[1]*4+sizes[2]*8+sizes[3];
+            auto &unpacked = full[which].scales;
+            CHECK(storage_unpack(HM_HMIDX_STORAGE_UE8M0_2BIT,header,bytes,weights/32,unpacked));
+            if (i < 2) {
+                full[which].data.assign(matrix.data,matrix.data+weights/2);
+                direct[which].data = full[which].data;
+                auto &scales = direct[which].scales;
+                scales.resize(weights/32);
+                for (unsigned j = 0; j < scales.size(); ++j) scales[j] = hm::scale2(matrix.scales,j);
+                CHECK(unpacked == scales);
+            }
+            if (!device) return;
+            r = {transfer(matrix.data,weights/2),gpu.upload(unpacked)};
+            u.data = r.data;
+            CHECK(scales2_view(header,transfer(header,bytes),bytes,weights/32,u.scales));
+        };
+        bind(0,chosen[i].w1,raw[i].w1,native[i].w1);
+        bind(1,chosen[i].w3,raw[i].w3,native[i].w3);
+        bind(2,chosen[i].w2,raw[i].w2,native[i].w2);
+        if (i >= 2) continue;
+        auto project = [&](const Matrix *m) {
+            std::vector<hm_bf16> row(x.begin()+i*kHidden,x.begin()+(i+1)*kHidden);
+            std::vector<float> y(kHidden);
+            ref::expert(row,m[0],m[1],m[2],inter,false,0.25f,y);
+            return y;
+        };
+        auto expected = project(full), actual = project(direct);
+        CHECK(std::any_of(actual.begin(),actual.end(),[](float v) { return v != 0.f; }));
+        CHECK(std::all_of(actual.begin(),actual.end(),[](float v) { return std::isfinite(v); }));
+        CHECK(!std::memcmp(expected.data(),actual.data(),kHidden*sizeof(float)));
+    }
+    if (!device) return;
+    auto upload = [&](const TensorRef &w, const TensorRef &scale) {
+        return hm_weights{transfer(w.ptr,w.bytes),transfer(scale.ptr,scale.bytes)};
+    };
+    raw.back() = shared.back() = {upload(l.sh_w1,l.sh_s1),upload(l.sh_w3,l.sh_s3),upload(l.sh_w2,l.sh_s2)};
+    const size_t bytes = std::max(hm_moe_decode_dedup_scratch_bytes(rows,kHidden,inter,experts,6),
+                                  hm_moe_grouped_scratch_bytes(rows,kHidden,inter,experts));
+    CHECK(bytes);
+    auto *error = gpu.upload(std::vector<uint32_t>{0});
+    hm_context ctx{nullptr,error};
+    auto *weights_raw = gpu.upload(raw), *only_shared = gpu.upload(shared);
+    auto *packed = gpu.upload(native);
+    auto *scratch = gpu.alloc<uint8_t>(bytes);
+    auto *input = gpu.upload(x);
+    auto *ids = gpu.upload(std::vector<unsigned>{0,1,2,3,4,5, 5,4,3,2,1,0});
+    auto *routes = gpu.upload(std::vector<float>(rows*experts,0.25f));
+    auto *out = gpu.alloc<float>(rows*kHidden);
+    auto parity = [&](auto base, auto control, auto compressed) {
+        CHECK(control(ctx,base) == HM_OK);
+        auto expected = gpu.download(out,base.m*kHidden);
+        CHECK(hipMemset(out,0xff,rows*kHidden*sizeof(float)) == hipSuccess);
+        base.expert = only_shared;
+        CHECK(compressed(ctx,{base,packed}) == HM_OK);
+        auto actual = gpu.download(out,base.m*kHidden);
+        CHECK(!gpu.download(error,1)[0]);
+        CHECK(!std::memcmp(expected.data(),actual.data(),actual.size()*sizeof(float)));
+    };
+    hm_moe p{input,weights_raw,ids,routes,scratch,out,1,kHidden,inter,experts,1u<<26};
+    parity(p,[](hm_context c, hm_moe args) { return hm_moe_persistent_fast(c,args,160); },
+             [](hm_context c, hm_moe_u2 args) { return hm_moe_persistent_fast_u2(c,args,160); });
+    hm_moe_dedup d{input,weights_raw,nullptr,nullptr,nullptr,ids,routes,scratch,bytes,out,
+                   rows,kHidden,inter,experts,6};
+    parity(d,hm_moe_decode_dedup,hm_moe_decode_dedup_u2);
+    auto *offsets = gpu.upload(std::vector<unsigned>{0,2,4,6,8,10,12});
+    auto *jobs = gpu.upload(std::vector<unsigned>{0,11,1,10,2,9,3,8,4,7,5,6});
+    hm_moe_grouped g{input,weights_raw,offsets,jobs,routes,scratch,bytes,out,rows,kHidden,inter,experts};
+    parity(g,hm_moe_grouped_prefill,hm_moe_grouped_prefill_u2);
+}
+
+// Validate each rank's actual manifest slices against the wire layout. KV
+// takes the remainder of the joint Q/KV split, unlike compressor projections.
+static void check_gather_layout(const Engine &e) {
+    auto check = [&](const TensorRef &w, ShardSplit split, unsigned width, unsigned bytes, unsigned rows) {
+        if (w.replicated) {
+            CHECK(w.rows == width && !w.row_off);
+            return;
+        }
+        RawGather g;
+        CHECK(g.layout(split,e.cfg.rank,rows,w.rows,w.row_off,width,bytes));
+        CHECK(g.offsets[2]+g.bytes[2] == size_t(width)*rows*bytes);
+    };
+    check(e.w.head,ShardSplit::Block32,kVocab,4,1);
+    for (const auto &l : e.w.layers) {
+        check(l.hc_attn_fn,ShardSplit::Rows,24,4,kAttnBatchRows);
+        check(l.hc_ffn_fn,ShardSplit::Rows,24,4,kAttnBatchRows);
+        check(l.wq_a,ShardSplit::Block32,kQLora,2,kAttnBatchRows);
+        check(l.wkv,ShardSplit::Kv,kKVDim,2,kAttnBatchRows);
+        check(l.gate_w,ShardSplit::Rows,l.experts_count,4,kAttnBatchRows);
+        check(l.gate_bias,ShardSplit::Rows,l.experts_count,4,1);
+        check(l.gate_bias_vl,ShardSplit::Rows,l.experts_count,4,1);
+        if (l.comp_wkv.ptr) check(l.comp_wkv,ShardSplit::Block32,kKVDim,4,kAttnBatchRows);
+        if (l.comp_wgate.ptr) check(l.comp_wgate,ShardSplit::Block32,kKVDim,4,kAttnBatchRows);
+    }
+}
+
+// Check publication against independent file reads while the gather is still
+// running. A block has 15 rows of 272 bytes followed by 16 bytes of padding.
+static void test_engram_file(const std::filesystem::path &path, unsigned rank, unsigned layer,
+                             uint64_t first) {
+    constexpr unsigned block = HM_ENGRAM_BLOCK_BYTES, per = HM_ENGRAM_ROWS_PER_BLOCK;
+    constexpr unsigned row = HM_ENGRAM_ROW_SLOT_BYTES, columns = HM_ENGRAM_COLS_PER_RANK;
+    constexpr unsigned n = 4096;
+    auto bytes = std::vector<uint8_t>(((first%per+n+per-1)/per)*block);
+    int fd = open(path.c_str(),O_RDONLY|O_CLOEXEC);
+    CHECK(fd >= 0);
+    CHECK(pread(fd,bytes.data(),bytes.size(),first/per*block) == ssize_t(bytes.size()));
+    CHECK(close(fd) == 0);
+    hm_engram_reader_t *reader = nullptr;
+    CHECK(hm_engram_reader_open(path.c_str(),64,&reader) == HM_TRANSPORT_OK);
+    uint32_t flags;
+    CHECK(hm_engram_reader_ring_flags(reader,&flags) == HM_TRANSPORT_OK);
+    hm_engram_tier0_t *tier0 = nullptr;
+    hm_engram_tier0_config_t pin{layer,rank,1,first,per};
+    CHECK(hm_engram_tier0_create(&pin,&tier0) == HM_TRANSPORT_OK);
+    CHECK(hm_engram_tier0_load(tier0,path.c_str(),0) == HM_TRANSPORT_OK);
+    hm_engram_cache_t *tier1 = nullptr;
+    hm_engram_cache_config_t cfg{n+1,n,0,layer};
+    CHECK(hm_engram_cache_create(&cfg,&tier1) == HM_TRANSPORT_OK);
+    std::vector<uint64_t> ids(kMaxRows*columns);
+    std::vector<uint8_t> out(kEngramLayerBytes), expected(kEngramLayerBytes);
+    for (unsigned i = 0; i < ids.size(); ++i) {
+        ids[i] = first+(i*131)%n;
+        auto off = (ids[i]/per-first/per)*block+(ids[i]%per)*row;
+        std::memcpy(expected.data()+i*row,bytes.data()+off,row);
+    }
+    for (unsigned count : {8192u,3975u}) {
+        struct Check {
+            const uint8_t *out, *expected;
+            unsigned total, previous = 0, ready = 0;
+        } check{out.data(),expected.data(),count};
+        auto publish = [](unsigned ready, void *ptr) {
+            auto &c = *static_cast<Check *>(ptr);
+            CHECK(__atomic_load_n(&c.ready,__ATOMIC_ACQUIRE) == ready);
+            CHECK(ready == std::min(c.total,c.previous+kEngramChunkRows));
+            auto off = c.previous*columns*row;
+            CHECK(!std::memcmp(c.out+off,c.expected+off,ready*columns*row-off));
+            c.previous = ready;
+            return 0;
+        };
+        std::fill(out.begin(),out.end(),0xcc);
+        CHECK(hm_engram_gather_8col_progressive_flat(reader,tier0,tier1,ids.data(),count,
+            kEngramChunkRows,out.data(),0,&check.ready,publish,&check,nullptr) == HM_TRANSPORT_OK);
+        CHECK(check.previous == count);
+        CHECK(std::all_of(out.begin()+count*columns*row,out.end(),[](uint8_t c) { return c == 0xcc; }));
+    }
+    hm_engram_cache_stats_t stats{};
+    CHECK(hm_engram_cache_stats(tier1,&stats) == HM_TRANSPORT_OK && stats.hits && stats.misses);
+    std::printf("Engram rank%u layer%u flags=%u cold+hot rows=8192+3975 passed\n",
+                rank,kEngramLayers[layer],flags);
+    hm_engram_cache_destroy(tier1);
+    hm_engram_tier0_destroy(tier0);
+    hm_engram_reader_close(reader);
+}
+
+// Count requested storage from the actual shard directories. Keep model,
+// gathered vision and transport storage outside the workspace subtotal.
+static void test_resident_sizes(const IndexFile &idx, Engine &primary) {
+    const auto &w = primary.w;
+    auto *draft_dir = dfly_fixture();
+    if (!draft_dir) return;
+    auto path = std::filesystem::path(draft_dir)/("rank"+std::to_string(idx.rank)+".dfly.hmidx");
+    IndexFile draft;
+    CHECK(parse_index_file(path.c_str(),idx.rank,&draft) == HM_ENGINE_OK);
+    auto aligned = [](size_t n) { return (n+(2u<<20)-1)&~size_t((2u<<20)-1); };
+    size_t side[4]{};
+    size_t vision = 3*kHidden*2;
+    unsigned gathered = 0;
+    for (auto &t : idx.tensors) {
+        CHECK(t.section < 3);
+        side[t.section] += tensor_side_bytes(t);
+        if (t.name.starts_with("vision.") || t.name.starts_with("aligner.")) {
+            ++gathered;
+            if (!idx.rank) vision += size_t(t.glob_rows)*t.glob_cols*2;
+        }
+    }
+    CHECK(gathered == 7+w.vision_blocks.size()*8);
+    if (!idx.rank) vision += 1024*608*2;
+    for (auto &t : draft.tensors) {
+        CHECK(t.section == HM_HMIDX_SECTION_DFLY);
+        side[3] += tensor_side_bytes(t);
+    }
+    size_t common = aligned(idx.section_sizes[0])+aligned(idx.section_sizes[2]);
+    size_t dspark = common+aligned(idx.section_sizes[1])+aligned(side[0]+side[1]+side[2]);
+    size_t dfly = common+aligned(draft.section_sizes[3])+aligned(side[0]+side[2])+aligned(side[3]);
+    size_t pools = 4*HM_RDMA_RING_DEPTH*kRdmaMaxPayload;
+    size_t control = HM_RDMA_LINKS*5*4096+HM_RDMA_CONTROL_STEPS*HM_RDMA_CONTROL_BYTES;
+    CHECK(dspark > common && dfly > common && pools == 2560ull*1024*1024);
+
+    // Match load_shards' MTP replacement with the real ZIP3 drafter, binding
+    // all four directories without allocating a second copy of target data.
+    path.replace_extension("bin");
+    int fd = open(path.c_str(),O_RDONLY|O_CLOEXEC);
+    size_t bytes = draft.section_sizes[HM_HMIDX_SECTION_DFLY];
+    CHECK(fd >= 0 && bytes == std::filesystem::file_size(path));
+    auto *data = static_cast<uint8_t *>(mmap(nullptr,bytes,PROT_READ,MAP_PRIVATE,fd,0));
+    CHECK(data != MAP_FAILED && !close(fd));
+    Engine combined;
+    combined.cfg = primary.cfg;
+    for (auto &t : idx.tensors)
+        if (t.section != HM_HMIDX_SECTION_MTP)
+            CHECK(combined.w.tensors.emplace(t.name,w.tensors.at(t.name)).second);
+    std::vector<uint8_t> small(side[3]), scratch;
+    TensorSide extra{small.data(),small.data(),small.size()};
+    for (auto &t : draft.tensors) {
+        TensorRef ref;
+        const auto *src = data+t.dest_off;
+        CHECK(extra.bind(t,src,src,scratch,ref));
+        CHECK(combined.w.tensors.emplace(t.name,ref).second);
+    }
+    CHECK(!extra.remaining && bind_dfly(combined.w,idx.rank));
+    CHECK(build_model_table(combined) == HM_ENGINE_OK && replicated_decode(combined.w));
+    CHECK(combined.w.layers.size() == kLayers && !combined.w.mtp_main_proj.ptr);
+    CHECK(combined.w.head.ptr == w.head.ptr && combined.w.embed.ptr == w.embed.ptr);
+    for (unsigned l = 0; l < kLayers; ++l) {
+        const auto &a = combined.w.layers[l].experts_u2, &b = w.layers[l].experts_u2;
+        CHECK(a.size() == kExperts && b.size() == a.size());
+        for (unsigned i = 0; i < a.size(); ++i) {
+            CHECK(a[i].w1.scales.codes == b[i].w1.scales.codes);
+            CHECK(a[i].w2.scales.codes == b[i].w2.scales.codes);
+            CHECK(a[i].w3.scales.codes == b[i].w3.scales.codes);
+        }
+    }
+    primary.cfg.kv_pool_bytes = combined.cfg.kv_pool_bytes = 4ull<<30;
+    auto original = workspace_layout(primary), swapped = workspace_layout(combined);
+    CHECK(original.experts-swapped.experts ==
+          kMtpLayers*(sizeof(hm_expert)+kMtpExperts*sizeof(hm_expert_u2)));
+    CHECK(!munmap(data,bytes));
+    std::printf("model rank%u DSpark=%zu DFly2=%zu gathered_vision=%zu rdma=%zu control=%zu\n",
+                idx.rank,dspark,dfly,vision,pools,control);
+}
+
+static void test_u2_shards() {
+    const char *root = std::getenv("HALOMESH_TEST_U2_DIR");
+    if (!root || !*root) return;
+    auto dir = std::filesystem::path(root);
+    for (unsigned rank = 0; rank < HM_ENGINE_WORLD_SIZE; ++rank) {
+        const auto base = "rank"+std::to_string(rank);
+        IndexFile idx;
+        CHECK(parse_index_file((dir/(base+".hmidx")).c_str(),rank,&idx) == HM_ENGINE_OK && idx.binary);
+        Engine e;
+        e.cfg.rank = rank;
+        e.cfg.world_size = HM_ENGINE_WORLD_SIZE;
+        const std::string names[] = {base+".text.bin",base+".mtp.bin",base+".vision.bin"};
+        uint8_t *maps[3];
+        for (unsigned i = 0; i < 3; ++i) {
+            int fd = open((dir/names[i]).c_str(),O_RDONLY|O_CLOEXEC);
+            CHECK(fd >= 0);
+            maps[i] = static_cast<uint8_t *>(mmap(nullptr,idx.section_sizes[i],PROT_READ,MAP_PRIVATE,fd,0));
+            CHECK(maps[i] != MAP_FAILED && close(fd) == 0);
+            CHECK(!madvise(maps[i],idx.section_sizes[i],MADV_RANDOM));
+        }
+        unsigned plain = 0, patched = 0, dense = 0;
+        uint64_t logical = 0, stored = 0, side = 0;
+        size_t cap = 0;
+        for (auto &t : idx.tensors) cap += tensor_side_bytes(t);
+        std::vector<uint8_t> small(cap), scratch;
+        TensorSide extra{small.data(),small.data(),cap};
+        for (auto &t : idx.tensors) {
+            CHECK(t.section < 3);
+            auto *p = maps[t.section]+t.dest_off;
+            TensorRef r;
+            auto before = extra.remaining;
+            CHECK(extra.bind(t,p,p,scratch,r));
+            CHECK(before-extra.remaining == tensor_side_bytes(t));
+            if (t.storage == HM_HMIDX_STORAGE_UE8M0_2BIT) {
+                if (routed_u2(t)) {
+                    CHECK(r.ptr == p && before == extra.remaining);
+                    CHECK(reinterpret_cast<const uint8_t *>(r.scales2.codes) == p+56);
+                    unsigned &count = r.scales2.pages ? patched : plain;
+                    if (++count <= 16) {
+                        std::vector<uint8_t> ref;
+                        CHECK(storage_unpack(t.storage,p,t.stored_len,t.logical_len,ref));
+                        for (unsigned j = 0; j < ref.size(); ++j) CHECK(hm::scale2(r.scales2,j) == ref[j]);
+                    }
+                    logical += t.logical_len;
+                    stored += t.stored_len;
+                } else {
+                    CHECK(r.ptr != p && extra.remaining < before && !r.scales2.codes);
+                    side += r.bytes;
+                    ++dense;
+                }
+            }
+            CHECK(e.w.tensors.emplace(t.name,r).second);
+        }
+        CHECK(plain && patched && plain+patched == (40*384+3*128)*3 && dense && !extra.remaining);
+        CHECK(bind_engram_layout(e.w,idx,rank));
+        CHECK(resolve_engram_files(e.w,{std::filesystem::file_size(dir/(base+".engram.layer1.bin")),
+                                       std::filesystem::file_size(dir/(base+".engram.layer14.bin"))}));
+        CHECK(build_model_table(e) == HM_ENGINE_OK);
+        check_gather_layout(e);
+        CHECK(replicated_decode(e.w));
+        for (auto &l : e.w.layers) {
+            CHECK(l.experts_u2.size() == l.experts_count && l.experts.back().w1.scales);
+            for (auto &w : l.experts_u2)
+                CHECK(hm::valid_u2(w.w1) && hm::valid_u2(w.w3) && hm::valid_u2(w.w2));
+        }
+        std::fprintf(stderr,"HMU2 rank%u: %u plain, %u patched, %u dense, %llu stored, %llu logical, %llu dense bytes\n",
+                     rank,plain,patched,dense,(unsigned long long)stored,(unsigned long long)logical,
+                     (unsigned long long)side);
+        test_resident_sizes(idx,e);
+        test_u2_forward(e.w);
+        for (unsigned layer : {0u,1u}) {
+            unsigned col = 0;
+            while (col < 8 && e.w.engram_cols[layer][col]/8 != 1) ++col;
+            CHECK(col < 8);
+            auto path = dir/(base+".engram.layer"+std::to_string(kEngramLayers[layer])+".bin");
+            test_engram_file(path,rank,layer,e.w.engram_col_starts[layer][col]);
+        }
+        for (unsigned i = 0; i < 3; ++i) CHECK(!munmap(maps[i],idx.section_sizes[i]));
+    }
+}
+
+static void test_engram_layout() {
+    // Binary-only HMIDX lacks slice origins. A valid pair of file lengths
+    // must identify one common, sorted column set across both layers.
+    IndexFile binary;
+    binary.binary = true;
+    for (unsigned layer : {1u,14u}) {
+        auto &t = binary.tensors.emplace_back();
+        t.name = "layers."+std::to_string(layer)+".engram.wkv.weight";
+    }
+    std::array<EngramSizes,3> lengths{};
+    for (unsigned owner = 0; owner < 3; ++owner) {
+        for (unsigned li = 0; li < 2; ++li) {
+            uint64_t n = 0;
+            for (unsigned col = 0; col < 24; ++col)
+                if (hm_engram_column_owner(col) == owner) n += hm_engram_bucket_prime(li,col);
+            lengths[owner][li] = ((n+14)/15)*4096;
+        }
+    }
+    for (unsigned rank = 0; rank < 3; ++rank) {
+        for (unsigned owner = 0; owner < 3; ++owner) {
+            ModelWeights w;
+            binary.rank = rank;
+            CHECK(bind_engram_layout(w,binary,rank));
+            CHECK(resolve_engram_files(w,lengths[owner]));
+            for (unsigned li = 0; li < 2; ++li)
+                for (auto col : w.engram_cols[li]) CHECK(hm_engram_column_owner(col) == owner);
+            CHECK(!resolve_engram_files(w,{lengths[owner][0],lengths[(owner+1)%3][1]}));
+        }
+    }
+    ModelWeights empty;
+    CHECK(!resolve_engram_files(empty,{}));
+}
+
 static void test_model_table() {
     const char *model_dir = std::getenv("HALOMESH_TEST_MODEL_DIR");
     if (!model_dir || !*model_dir) {
@@ -1053,6 +1629,27 @@ static void test_model_table() {
         Engine e;
         e.cfg.rank = rank;
         e.cfg.world_size = 3;
+        CHECK(bind_engram_layout(e.w,idx,rank));
+        auto file_bytes = [&](unsigned layer) {
+            auto file = "rank"+std::to_string(rank)+".engram.layer"+std::to_string(layer)+".bin";
+            return std::filesystem::file_size(std::filesystem::path(model_dir)/file);
+        };
+        CHECK(resolve_engram_files(e.w,{file_bytes(1),file_bytes(14)}));
+        CHECK(!resolve_engram_files(e.w,{file_bytes(1)+4096,file_bytes(14)}));
+        const auto budget = uint64_t(rank ? 13 : 10)<<30;
+        auto cache = engram_policy(e.w,rank,budget);
+        CHECK(cache.pin.ngram_idx == 1 && cache.pin.layer_idx == 0);
+        uint64_t rows = 0;
+        for (auto col : kExpectedCols[rank])
+            if (col/8 == 1) rows += hm_engram_bucket_prime(0,col);
+        CHECK(cache.pin.row_count == rows);
+        std::printf("cache rank%u tier0=%zu tier1_rows_per_layer=%u tier1=%zu reserve=%zu\n",
+                    rank,size_t(rows)*HM_ENGRAM_ROW_SLOT_BYTES,cache.tier1_rows,
+                    2*kTier1BytesPerRow*cache.tier1_rows,kEngramReserve);
+        CHECK(cache.tier1_rows == (budget-(256u<<20)-rows*HM_ENGRAM_ROW_SLOT_BYTES)/2/384);
+        auto small = engram_policy(e.w,rank,4ull<<30);
+        CHECK(!small.pin.row_count && small.tier1_rows == ((4ull<<30)-(256u<<20))/2/384);
+        CHECK(!engram_policy(e.w,rank,1u<<20).tier1_rows);
         const uint8_t *dummy = reinterpret_cast<const uint8_t *>(uintptr_t(0x1000));
         bool saw_engram[2] = {false, false};
         for (const auto &t : idx.tensors) {
@@ -1081,6 +1678,15 @@ static void test_model_table() {
         CHECK(saw_engram[0] && saw_engram[1]);
         CHECK(build_model_table(e) == HM_ENGINE_OK);
         CHECK(e.w.layers.size() == 43);
+        check_gather_layout(e);
+        CHECK(replicated_decode(e.w));
+        for (auto *tensor : {&e.w.layers[2].comp_wgate,&e.w.layers[20].comp_wkv,
+                             &e.w.layers[9].gate_w,&e.w.layers[1].wq_a,&e.w.layers[39].wkv,
+                             &e.w.layers[7].hc_attn_fn,&e.w.layers[8].hc_ffn_fn}) {
+            tensor->replicated = false;
+            CHECK(!replicated_decode(e.w));
+            tensor->replicated = true;
+        }
         for (int l = 40; l < 43; ++l) {
             const auto &mtp = e.w.layers[l];
             CHECK(mtp.experts_count == 128 && mtp.moe_topk == 3 && mtp.experts.size() == 129);
@@ -1250,12 +1856,12 @@ static void test_suffix_confidence() {
         TokenHistory history;
         for (unsigned i = 0; i < 200; ++i) history.append(i+42);
         for (unsigned i = 0; i < match; ++i) history.append(i+42);
-        uint32_t drafts[128];
-        unsigned expected = match >= 10 ? 128 : match >= 6 ? 48 : 24;
-        for (unsigned limit : {0u, 17u, 48u, 128u, 129u}) {
+        uint32_t drafts[kSpecMaxDrafts];
+        unsigned expected = match >= 10 ? 200 : match >= 6 ? 48 : 24;
+        for (unsigned limit : {0u, 17u, 48u, 128u, 129u, 512u}) {
             unsigned n = ngram_draft(history, drafts, limit, 4);
             CHECK(n == std::min(limit, expected));
-            for (unsigned i = 0; i < n; ++i) CHECK(drafts[i] == 42+match+i);
+            for (unsigned i = 0; i < n; ++i) CHECK(drafts[i] == history.at(match+i));
         }
         if (match < 12) CHECK(!ngram_draft(history, drafts, 128, match+1));
     }
@@ -1312,6 +1918,46 @@ static void test_moe_buckets() {
     for (uint32_t e = 0; e <= experts; ++e) CHECK(empty.offsets[e] == 0);
 }
 
+static void test_one_hot() {
+    constexpr uint32_t drafts[] = {2,0,1};
+    const float logits[][3] = {{-1,2,1},{4,-1,2},{0,-1,2},{0,0,0}};
+    std::vector<unsigned> emitted;
+    for (unsigned seed = 1; seed <= 2000; ++seed) {
+        for (unsigned k : {0u,2u}) {
+            Rng reference(seed), live(seed);
+            const unsigned limit = 1+seed%4;
+            const unsigned eos = seed%3 ? 0 : 1;
+            unsigned drawn = 0;
+            auto sample = [&](unsigned i, uint32_t *out) {
+                CHECK(i == drawn++);
+                *out = sample_logits(logits[i],3,1.1f,k,1.f,live);
+                return HM_ENGINE_OK;
+            };
+            CHECK(verify_one_hot(drafts,limit,eos,emitted,sample) == HM_ENGINE_OK);
+            std::vector<unsigned> expected;
+            for (unsigned i = 0; i < limit; ++i) {
+                unsigned y = sample_logits(logits[i],3,1.1f,k,1.f,reference);
+                expected.push_back(y);
+                if (i == 3 || y != drafts[i] || (eos && y == eos)) break;
+            }
+            CHECK(drawn == expected.size() && emitted == expected && live.state == reference.state);
+        }
+    }
+    // Exercise the full 512-token proposal, its bonus, and all rejection positions.
+    std::vector<uint32_t> long_draft(kSpecMaxDrafts,3);
+    for (unsigned at = 0; at <= kSpecMaxDrafts; ++at) {
+        auto sample = [&](unsigned i, uint32_t *out) {
+            CHECK(i <= at);
+            *out = i == at ? 7 : 3;
+            return HM_ENGINE_OK;
+        };
+        CHECK(verify_one_hot(long_draft,kSpecMaxRows,0,emitted,sample) == HM_ENGINE_OK);
+        CHECK(emitted.size() == at+1 && emitted.back() == 7);
+    }
+    CHECK(verify_one_hot(drafts,4,0,emitted,[](unsigned, uint32_t *) { return HM_ENGINE_E_HIP; })
+          == HM_ENGINE_E_HIP && emitted.empty());
+}
+
 static void test_spec_greedy_flags() {
     SampleParams sp;
     sp.temperature = 0.f;
@@ -1325,8 +1971,8 @@ static void test_spec_greedy_flags() {
     sp.temperature = 0.7f;
     CHECK(!spec_greedy(sp));
     /* V = K + 1 rows: only the V - 1 draft rows consume proposal distributions. */
-    CHECK(spec_verify_mode(sp, true, 0, 6) == SpecVerifyMode::Missing);
-    CHECK(spec_verify_mode(sp, true, 0, 2) == SpecVerifyMode::Missing);
+    CHECK(spec_verify_mode(sp, true, 0, 6) == SpecVerifyMode::OneHot);
+    CHECK(spec_verify_mode(sp, true, 0, 2) == SpecVerifyMode::OneHot);
     CHECK(spec_verify_mode(sp, true, 0, 1) == SpecVerifyMode::Lossless);
     CHECK(spec_verify_mode(sp, false, size_t(5) * kVocab - 1, 6) == SpecVerifyMode::Missing);
     CHECK(spec_verify_mode(sp, false, size_t(5) * kVocab, 6) == SpecVerifyMode::Lossless);
@@ -1334,6 +1980,106 @@ static void test_spec_greedy_flags() {
     CHECK(spec_verify_mode(sp, false, size_t(4) * kVocab, 5) == SpecVerifyMode::Lossless);
     CHECK(spec_verify_mode(sp, false, 0, 1) == SpecVerifyMode::Lossless);
     CHECK(spec_verify_mode(sp, false, 0, 0) == SpecVerifyMode::Lossless);
+}
+
+static void test_v16_protocol() {
+    static_assert(HM_ENGINE_ABI_VERSION == 3 && HM_RUNTIME_ABI_VERSION == 3);
+    static_assert(HM_HMIDX_ENGINE_ABI_VERSION == 2);
+    static_assert(kMaxSeqSlots == 256 && kMaxRows == 8192);
+    static_assert(kSpecBatchRows == 576 && kSpecMaxDrafts == 512);
+    hm_engine e;
+    uint32_t draft[kSpecMaxDrafts];
+    for (unsigned i = 0; i < kSpecMaxDrafts; ++i) draft[i] = 100+i;
+    CHECK(hm_engine_set_text_mode(nullptr,1) == HM_ENGINE_E_INVALID);
+    CHECK(hm_engine_set_text_mode(&e,2) == HM_ENGINE_E_INVALID);
+    e.cfg.rank = 1;
+    CHECK(hm_engine_set_text_mode(&e,1) != HM_ENGINE_OK);
+    CHECK(hm_engine_seed_drafts(&e,19,draft,1,1) != HM_ENGINE_OK);
+    e.cfg.rank = 0;
+    CHECK(hm_engine_set_text_mode(&e,1) == HM_ENGINE_OK && e.omit_text);
+    CHECK(hm_engine_set_text_mode(&e,0) == HM_ENGINE_OK && !e.omit_text);
+    CHECK(hm_engine_seed_drafts(&e,19,draft,513,1) != HM_ENGINE_OK);
+    CHECK(hm_engine_seed_drafts(&e,19,draft,1,4) != HM_ENGINE_OK);
+    CHECK(hm_engine_seed_drafts(&e,19,nullptr,1,1) != HM_ENGINE_OK);
+    uint32_t invalid = kVocab;
+    CHECK(hm_engine_seed_drafts(&e,19,&invalid,1,1) != HM_ENGINE_OK);
+    CHECK(hm_engine_seed_drafts(&e,19,draft,1,1) == HM_ENGINE_OK);
+    CHECK(hm_engine_seed_drafts(&e,19,draft,512,HM_DRAFT_SOURCE_TEMPLATE) == HM_ENGINE_OK);
+    SeqState state;
+    state.seq_id = 19;
+    state.slot = 255;
+    state.sp.flags = 1;
+    e.seqs[19] = &state;
+    DraftRequest request{&state,42};
+    DraftBatch drafted;
+    e.suffix_limit = 512;
+    CHECK(plan_drafts(e,{&request,1},1,drafted) == HM_ENGINE_OK);
+    CHECK(!drafted.size && state.pending_draft_count == 512 && state.pending_q_probs.empty());
+    hm_step_batch_t b{};
+    b.abi_version = 3;
+    b.world_size = 3;
+    b.step_id = b.n_slots = b.n_inline_tokens = 1;
+    b.inline_tokens[0] = 42;
+    auto &slot = b.slots[0];
+    slot.seq_id = 19;
+    slot.token_count = slot.flags = 1;
+    StepPlan plan, parsed;
+    CHECK(step_plan_build(e,b,plan) == HM_ENGINE_OK && plan.rows.size() == 513);
+    std::vector<uint32_t> words;
+    CHECK(plan_build_words(plan,words) == HM_ENGINE_OK);
+    plan_parse_words(words,parsed);
+    CHECK(words.size() == kPlanHeaderWords+kPlanSlotWords+513*8);
+    CHECK(parsed.rows.size() == 513 && parsed.rows.back().token_id == draft[511]);
+    CHECK(parsed.slots.front().draft_source == HM_DRAFT_SOURCE_TEMPLATE);
+    words[0] = 0x484d5032u;
+    plan_parse_words(words,parsed);
+    CHECK(!parsed.step_id);
+    CHECK(hm_engine_seed_drafts(&e,19,nullptr,0,0) == HM_ENGINE_OK);
+    slot.kind = 1;
+    slot.flags = 2;
+    slot.late_flags = HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS;
+    slot.total_prompt_tokens = 69650;
+    b.flags = kPrefillRing;
+    slot.token_count = b.token_ring_count = 8192;
+    std::vector<uint32_t> tokens(8192,33);
+    CHECK(hm_engine_stage_prefill_tokens(&e,0,tokens.data(),8192) == HM_ENGINE_OK);
+    CHECK(hm_engine_stage_prefill_tokens(&e,0,tokens.data(),8193) == HM_ENGINE_E_CAPACITY);
+    CHECK(step_plan_build(e,b,plan) == HM_ENGINE_OK && plan.rows.size() == 8192);
+    CHECK(plan_build_words(plan,words) == HM_ENGINE_OK);
+    plan_parse_words(words,parsed);
+    CHECK(words.size() == kPlanHeaderWords+kPlanSlotWords+8192*7);
+    CHECK(parsed.slots.size() == 1 && parsed.slots[0].late_flags == 1 &&
+          parsed.slots[0].total_prompt_tokens == 69650);
+    slot.late_flags = 2;
+    CHECK(step_plan_build(e,b,plan) == HM_ENGINE_E_PROTOCOL);
+    slot.late_flags = 1;
+    slot.flags = 4;
+    CHECK(step_plan_build(e,b,plan) == HM_ENGINE_E_PROTOCOL); // Premature last chunk.
+    slot.flags = 0;
+    state.pruned_target = 69650;
+    state.processed = slot.pos = 8192;
+    slot.total_prompt_tokens = 69649;
+    CHECK(step_plan_build(e,b,plan) == HM_ENGINE_E_PROTOCOL);
+    slot.total_prompt_tokens = 69650;
+    CHECK(step_plan_build(e,b,plan) == HM_ENGINE_OK);
+    e.token_ring[0][27] = kImageToken;
+    CHECK(step_plan_build(e,b,plan) == HM_ENGINE_E_PROTOCOL);
+    state.pruned_target = state.processed = 0;
+    e.suffix_limit = 0;
+    state.pending_draft_count = 1;
+    state.pending_q_deterministic = false;
+    slot = {};
+    slot.seq_id = 19;
+    slot.token_count = slot.flags = 1;
+    b.flags = 0;
+    CHECK(hm_engine_seed_drafts(&e,19,draft,12,HM_DRAFT_SOURCE_POOL) == HM_ENGINE_OK);
+    CHECK(step_plan_build(e,b,plan) == HM_ENGINE_OK && plan.spec_verify);
+    CHECK(!plan.slots.front().draft_source && e.seeds.empty());
+    slot = {};
+    slot.seq_id = 19;
+    slot.kind = 3;
+    CHECK(hm_engine_seed_drafts(&e,19,draft,1,3) == HM_ENGINE_OK);
+    CHECK(step_plan_build(e,b,plan) == HM_ENGINE_OK && e.seeds.empty());
 }
 
 static void test_batched_spec() {
@@ -1349,7 +2095,7 @@ static void test_batched_spec() {
         seq[i].processed = 126+i;
         seq[i].sp.flags = 1;
         seq[i].sp.temperature = 0.f;
-        for (unsigned j = 0; j < 128; ++j) seq[i].pending_drafts[j] = 1000*i+j+100;
+        for (unsigned j = 0; j < 128; ++j) seq[i].pending_drafts[j] = 400*i+j+100;
         e.seqs[i+1] = &seq[i];
         auto &slot = batch.slots[i];
         slot.seq_id = i+1;
@@ -1358,7 +2104,7 @@ static void test_batched_spec() {
         slot.token_count = 1;
         batch.inline_tokens[i] = 100+i;
     }
-    for (unsigned n : {32u,64u}) {
+    for (unsigned n : {32u,64u,128u,256u}) {
         batch.n_slots = batch.n_inline_tokens = n;
         StepPlan plan, parsed;
         CHECK(step_plan_build(e,batch,plan) == HM_ENGINE_OK && !plan.spec_verify && plan.rows.size() == n);
@@ -1370,12 +2116,71 @@ static void test_batched_spec() {
         CHECK(parsed.rows.size() == n+1 && parsed.slots.size() == n);
         seq[0].pending_draft_count = 0;
     }
+    e.adaptive = true;
+    for (unsigned i = 0; i < 256; ++i) {
+        seq[i].pending_draft_count = 5;
+        seq[i].ema_accept = i%2 ? 3.f : 2.f;
+    }
+    {
+        StepPlan p;
+        CHECK(step_plan_build(e,batch,p) == HM_ENGINE_OK && valid_spec_batch(p));
+        CHECK(p.rows.size() == 576);
+        HeadRows h;
+        CHECK(h.build(p) && h.size == p.rows.size());
+        unsigned extra = 0;
+        for (unsigned i = 0; i < 256; ++i) {
+            CHECK(p.slots[i].token_count >= 2);
+            if (p.slots[i].token_count == 3) {
+                CHECK(i%2);
+                ++extra;
+            }
+        }
+        CHECK(extra == 64);
+        // Greedy model drafts are deterministic, just like suffixes. Equal
+        // five-token proposals must still compete by their acceptance EMA.
+        for (unsigned i = 0; i < 256; ++i) {
+            seq[i].pending_q_deterministic = true;
+            seq[i].ema_accept = i%2 ? 3.25f : 2.75f;
+        }
+        CHECK(step_plan_build(e,batch,p) == HM_ENGINE_OK && p.rows.size() == kSpecBatchRows);
+        for (unsigned i = 0; i < 256; ++i)
+            CHECK(p.slots[i].token_count == (i%2 && i < 128 ? 3u : 2u));
+        // A long external template with a poor old model EMA gets first use
+        // of the available rows, without starving any other active slot.
+        auto &suffix = seq.back();
+        suffix.pending_draft_count = 128;
+        suffix.ema_accept = 1.f;
+        suffix.suffix_hit = true;
+        CHECK(step_plan_build(e,batch,p) == HM_ENGINE_OK && p.rows.size() == kSpecBatchRows);
+        CHECK(p.slots.back().token_count == 66);
+        for (unsigned i = 0; i < 255; ++i) CHECK(p.slots[i].token_count == 2);
+        // A plain request carries only its anchor. Its old drafts must neither
+        // consume the row budget nor prevent other users from verifying.
+        suffix.sp.flags = 0;
+        suffix.sp.temperature = .8f;
+        CHECK(step_plan_build(e,batch,p) == HM_ENGINE_OK && p.spec_verify && valid_spec_batch(p));
+        CHECK(p.rows.size() == kSpecBatchRows && p.slots.back().token_count == 1);
+        CHECK(!p.slots.back().draft_source && p.rows.back().token_id == batch.inline_tokens[255]);
+        for (unsigned i = 0; i < 255; ++i) CHECK(p.slots[i].token_count >= 2);
+        std::vector<uint32_t> wire;
+        CHECK(plan_build_words(p,wire) == HM_ENGINE_OK);
+        StepPlan worker;
+        plan_parse_words(wire,worker);
+        CHECK(worker.spec_verify && worker.slots.size() == kSpecSlots);
+        CHECK(worker.slots.back().token_count == 1 && !worker.slots.back().sp.flags);
+        worker.slots[0].sp.flags = 0;
+        CHECK(!valid_spec_batch(worker));
+        for (auto &s : seq) s.sp.flags = 0;
+        CHECK(step_plan_build(e,batch,p) == HM_ENGINE_OK && !p.spec_verify && p.rows.size() == 256);
+        for (auto &s : seq) s.sp.flags = 1;
+    }
+    e.adaptive = false;
     for (unsigned n = 1; n <= 16; ++n) {
         batch.n_slots = batch.n_inline_tokens = n;
         for (unsigned i = 0; i < n; ++i) seq[i].pending_draft_count = i ? (i == 1 ? 0 : 5) : 128;
         StepPlan plan, got;
         CHECK(step_plan_build(e, batch, plan) == HM_ENGINE_OK);
-        CHECK(plan.spec_verify && plan.rows.size() == (n == 1 ? 129 : 128));
+        CHECK(plan.spec_verify && plan.rows.size() == (n == 1 ? 129 : 130+6*(n-2)));
         std::vector<uint32_t> words;
         CHECK(plan_build_words(plan, words) == HM_ENGINE_OK);
         plan_parse_words(words, got);
@@ -1383,7 +2188,7 @@ static void test_batched_spec() {
         unsigned row = 0;
         for (unsigned i = 0; i < n; ++i) {
             unsigned count = got.slots[i].token_count;
-            CHECK(count == (i == 1 ? 1 : i ? 6 : n == 1 ? 129 : 127-6*(n-2)));
+            CHECK(count == (i == 1 ? 1 : i ? 6 : 129));
             for (unsigned j = 0; j < count; ++j) {
                 auto &r = got.rows[row+j];
                 CHECK(r.slot_index == i && r.seq_id == i+1 && r.abs_pos == 126+i+j);
@@ -1495,20 +2300,20 @@ static void test_mixed_batch() {
     b.slots[7].flags = 0;
     b.slots[7].token_count = 33;
     ++b.token_ring_count;
-    CHECK(step_plan_build(e,b,plan) == HM_ENGINE_OK && plan.rows.size() == 128);
-    CHECK(plan.slots.back().token_count == 5 && plan.rows[74].flags == 1);
-    CHECK(head.build(plan) && head.size == 95 && head.source[head.offset[8]] == 75);
+    CHECK(step_plan_build(e,b,plan) == HM_ENGINE_OK && plan.rows.size() == 129);
+    CHECK(plan.slots.back().token_count == 6 && plan.rows[74].flags == 1);
+    CHECK(head.build(plan) && head.size == 96 && head.source[head.offset[8]] == 75);
     b.slots[7].token_count = 256;
     b.token_ring_count = 272;
-    CHECK(step_plan_build(e,b,plan) == HM_ENGINE_OK && !plan.spec_verify && plan.rows.size() == 272);
-    CHECK(head.build(plan) && head.size == 16 && head.source[head.offset[8]] == 263);
+    CHECK(step_plan_build(e,b,plan) == HM_ENGINE_OK && plan.spec_verify && plan.rows.size() == 352);
+    CHECK(head.build(plan) && head.size == 96 && head.source[head.offset[8]] == 298);
     --b.token_ring_count;
     CHECK(step_plan_build(e,b,plan) == HM_ENGINE_E_PROTOCOL);
 }
 
 static void test_spec_verify_plan() {
-    uint32_t drafts[129] = {};
-    for (uint32_t i = 0; i < 129; ++i) drafts[i] = i + 10;
+    uint32_t drafts[kSpecMaxRows] = {};
+    for (uint32_t i = 0; i < kSpecMaxRows; ++i) drafts[i] = i + 10;
     /* Full K = 5 drafts -> V = 6 rows with 5 draft tokens to verify. */
     SpecVerifyPlan full = spec_verify_plan(5, drafts, 100, 0, 0);
     CHECK(full.rows == 6 && full.drafts == 5);
@@ -1517,8 +2322,8 @@ static void test_spec_verify_plan() {
     SpecVerifyPlan shortp = spec_verify_plan(3, drafts, 100, 0, 0);
     CHECK(shortp.rows == 4 && shortp.drafts == 3);
     for (uint32_t i = 0; i < 3; ++i) CHECK(shortp.draft_tokens[i] == drafts[i]);
-    SpecVerifyPlan capped = spec_verify_plan(129, drafts, 100, 0, 0);
-    CHECK(capped.rows == 129 && capped.drafts == 128);
+    SpecVerifyPlan capped = spec_verify_plan(kSpecMaxRows, drafts, 100, 0, 0);
+    CHECK(capped.rows == 513 && capped.drafts == 512);
     for (uint32_t i = 0; i < capped.drafts; ++i) CHECK(capped.draft_tokens[i] == drafts[i]);
     CHECK(spec_verify_plan(128, drafts, HM_CONTEXT_MAX-128, 0, 0).drafts == 127);
     /* max_tokens clamp: rows never exceed remaining output budget. */
@@ -1778,6 +2583,92 @@ static void test_index_heads() {
     CHECK(gpu.download(input,q.size()) == gpu.download(ref,q.size()));
 }
 
+static void test_projection_slices() {
+    // Clipping may change the number of row tiles, never the split along K.
+    for (unsigned n = 1; n <= kAttnBatchRows; ++n) {
+        ProjectionSlice s{n};
+        for (unsigned live = 1; live <= std::min(n,128u); ++live) {
+            auto dense = s.launch(live,false), fp8 = s.launch(live,true);
+            CHECK(live <= dense && dense <= n && (dense <= 16) == (n <= 16));
+            CHECK(live <= fp8 && fp8 <= n && (fp8 == n || fp8 > 64));
+            if (live > 64) CHECK(dense == live && fp8 == live);
+        }
+        for (unsigned width : {kDedupChunkRows,kApplyWoAChunkRows,kEngramChunkRows}) {
+            unsigned offset = n/2;
+            ProjectionSlice tail{n,offset};
+            for (unsigned i = offset; i < n;) {
+                auto tile = tail.tile(i-offset,width);
+                CHECK(tile.original == std::min(width,n-i/width*width));
+                CHECK(tile.offset == i%width && tile.offset < tile.original);
+                i += tile.original-tile.offset;
+            }
+        }
+    }
+    for (unsigned n = 256; n <= kAttnBatchRows; ++n) {
+        PrefillSchedule batches{n,2};
+        for (unsigned lane = 0; lane < 2; ++lane) {
+            ProjectionSlice s{n,batches.begin(lane)};
+            for (unsigned row = 0; row < batches.count(lane);) {
+                auto t = s.tile(row,kEngramChunkRows);
+                unsigned live = std::min(batches.count(lane)-row,t.original-t.offset);
+                unsigned launch = t.launch(live,true);
+                CHECK(live && (launch == t.original || (launch > 64 && t.original > 64)));
+                row += live;
+            }
+        }
+    }
+    Engine empty;
+    TensorRef weight;
+    weight.rows = weight.cols = 32;
+    CHECK(linear_bf16_to_bf16(empty,nullptr,weight,nullptr,1,nullptr,128) == HM_ENGINE_E_CAPACITY);
+    if (!gpu_tests()) return;
+    oracle::DeviceOracle gpu;
+    auto &e = gpu.e;
+    constexpr unsigned n = 64, k = 2048, m = 128;
+    e.device_error = gpu.upload(std::vector<unsigned>{0});
+    e.moe_grouped_scratch_bytes = 1u<<20;
+    e.moe_grouped_scratch = gpu.alloc<uint8_t>(e.moe_grouped_scratch_bytes);
+    std::vector<uint16_t> data(m*k);
+    uint32_t state = 0x42bdc17;
+    for (auto &u : data) {
+        state = 1664525*state+1013904223;
+        u = f32_to_bf16(float(int32_t(state))*0x1p-31f);
+    }
+    auto *x = gpu.upload(data);
+    auto *y = gpu.alloc<uint16_t>(m*n);
+    auto *g = gpu.alloc<float>(m*n);
+    TensorRef scale;
+    scale.ptr = gpu.upload(std::vector<uint8_t>(n*k/32,123));
+    weight.rows = n;
+    weight.cols = k;
+    for (bool fp8 : {false,true}) {
+        weight.dtype = fp8 ? DType::F8 : DType::BF16;
+        weight.ptr = fp8 ? gpu.upload(std::vector<uint8_t>(n*k,0x35)) :
+                           reinterpret_cast<const uint8_t *>(x);
+        CHECK(linear_bf16_to_bf16(e,x,weight,&scale,m,y) == HM_ENGINE_OK);
+        auto reference = gpu.download(y,m*n);
+        std::vector<float> gates;
+        if (!fp8) {
+            CHECK(linear_bf16_to_f32(e,x,weight,m,g) == HM_ENGINE_OK);
+            gates = gpu.download(g,m*n);
+        }
+        for (unsigned live : {1u,2u,6u,16u,17u,31u,32u,33u,48u,49u,64u,65u,127u}) {
+            auto *src = x+(m-live)*k;
+            CHECK(hipMemset(y,0xfc,m*n*2) == hipSuccess);
+            CHECK(linear_bf16_to_bf16(e,src,weight,&scale,live,y,m) == HM_ENGINE_OK);
+            auto actual = gpu.download(y,live*n+1);
+            CHECK(actual.back() == 0xfcfc);
+            CHECK(std::equal(actual.begin(),actual.end()-1,reference.end()-live*n));
+            if (!fp8) {
+                CHECK(linear_bf16_to_f32(e,src,weight,live,g,m) == HM_ENGINE_OK);
+                auto values = gpu.download(g,live*n);
+                CHECK(!std::memcmp(values.data(),gates.data()+(m-live)*n,live*n*sizeof(float)));
+            }
+        }
+    }
+    CHECK(gpu.download(e.device_error,1)[0] == 0);
+}
+
 static void test_hc_projection_and_post() {
     if (!gpu_tests()) return;
     oracle::DeviceOracle gpu;
@@ -1795,10 +2686,35 @@ static void test_hc_projection_and_post() {
     auto *counts = gpu.upload(std::vector<unsigned>(cols));
     auto *dst = gpu.alloc<uint16_t>(x.size());
     auto *coef = gpu.upload(mix);
+    auto *fused = gpu.alloc<uint16_t>(x.size());
+    auto *norm = gpu.upload(std::vector<uint16_t>(kHidden,0x3f80));
+    auto *expected_norm = gpu.alloc<uint16_t>(max_rows*kHidden);
+    auto *actual_norm = gpu.alloc<uint16_t>(max_rows*kHidden);
+    auto *error = gpu.upload(std::vector<unsigned>{0});
+    // Force cancellation across the wave partitions. The one-row path has
+    // a different K split unless it is told the size of the original batch.
+    std::vector<float> uneven(weights.size());
+    for (unsigned i = 0; i < uneven.size(); ++i)
+        uneven[i] = std::ldexp(weights[i],int(i%31)-15);
+    auto *matrix = gpu.upload(uneven);
+    for (unsigned rows : {2u,8u,9u,64u,65u,127u}) {
+        ops::hc_proj(dx,matrix,cols,rows,0,cols,out,tmp,counts);
+        auto full = gpu.download(out,cols);
+        ops::hc_proj(dx,matrix,cols,1,0,cols,out,tmp,counts,rows);
+        CHECK(gpu.download(out,cols) == full);
+    }
     for (unsigned rows : {1u,6u,8u,9u,16u,32u,64u,65u,512u}) {
         ops::hc_proj(dx,fn,cols,rows,0,cols,out,tmp,counts);
         ops::hc_post(in,dx,coef,rows,dst);
         auto y = gpu.download(dst,rows*kHcDim);
+        if (rows >= 64) {
+            CHECK(ops::hc_pre_rmsnorm(dst,coef,24,norm,rows,expected_norm) == HM_ENGINE_OK);
+            CHECK(hm_hc_post_collapse_rmsnorm_bf16({nullptr,error},in,dx,coef,norm,fused,actual_norm,
+                                                    rows,kHidden,1e-20f) == HM_OK);
+            CHECK(gpu.download(fused,rows*kHcDim) == y);
+            CHECK(gpu.download(expected_norm,rows*kHidden) == gpu.download(actual_norm,rows*kHidden));
+            CHECK(gpu.download(error,1)[0] == 0);
+        }
         auto proj = gpu.download(out,rows*cols);
         for (unsigned r = 0; r < rows; ++r) {
             auto *p = mix.data()+r*cols;
@@ -1894,40 +2810,89 @@ static void test_shared_kv_indices() {
     }
 }
 
+// The opt-in parity runner uses the real V16b transport on every rank.
+static bool real_fabric = false;
+extern "C" {
+decltype(hm_rdma_engine_exchange_inline) __real_hm_rdma_engine_exchange_inline;
+decltype(hm_rdma_engine_acquire_ex) __real_hm_rdma_engine_acquire_ex;
+decltype(hm_rdma_allgather_bytes) __real_hm_rdma_allgather_bytes;
+decltype(hm_rdma_allreduce_signal) __real_hm_rdma_allreduce_signal;
+decltype(hm_rdma_engine_allreduce) __real_hm_rdma_engine_allreduce;
+}
+
 struct InlinePeers {
     uint32_t next = 0, calls = 0;
     uint32_t fail_at = 0;
+    unsigned rank = 1;
+    bool reversed = false, corrupt = false;
+    uint64_t purge = 0;
+    unsigned link(unsigned r) const { return unsigned(r > rank ? r-1 : r) ^ reversed; }
+    static float score(unsigned r, unsigned i) {
+        float v = float(i)-64.25f;
+        if (!r && !(i%4)) return std::nextafter(v,-INFINITY);
+        if (r == 2 && i%4 == 2) return std::nextafter(v,INFINITY);
+        return v;
+    }
+    static unsigned token(unsigned r, unsigned i) {
+        const unsigned start = split32_offset(kVocab,r);
+        const unsigned end = r == 2 ? kVocab : split32_offset(kVocab,r+1);
+        return i%17 ? start+i : end-1;
+    }
 };
 
 // Replace only the network call. Validate the actual wire bytes and supply two peers.
 extern "C" hm_transport_status_t __wrap_hm_rdma_engine_exchange_inline(
     hm_rdma_engine_t *engine, hm_rdma_inline_exchange_t *ex, uint64_t timeout) {
+    if (real_fabric) return __real_hm_rdma_engine_exchange_inline(engine,ex,timeout);
     auto &peers = *reinterpret_cast<InlinePeers *>(engine);
-    CHECK(!timeout && ex->length && ex->length <= 96 && ex->length % 12 == 0);
+    if (peers.purge) {
+        CHECK(ex->length == 12 && timeout);
+        unsigned call = peers.calls++;
+        uint32_t wire[] = {call == 2 ? 0x484D5344u : 0x484D5055u,
+                           uint32_t(peers.purge),uint32_t(peers.purge>>32)};
+        if (call == 1) {
+            CHECK(!std::memcmp(ex->local,&peers.purge,8) && ex->local[8] == 1);
+            for (auto &peer : ex->peer) std::memcpy(peer,ex->local,ex->length);
+            if (peers.corrupt) ex->peer[1][8] = 0;
+        } else if (!peers.rank) {
+            CHECK(!call && !std::memcmp(ex->local,wire,sizeof(wire)));
+        } else {
+            CHECK(call <= 2);
+            std::memcpy(ex->peer[peers.link(0)],wire,sizeof(wire));
+        }
+        return HM_TRANSPORT_OK;
+    }
+    if (ex->length == sizeof(uint32_t)) {
+        for (auto &peer : ex->peer) std::memcpy(peer,ex->local,ex->length);
+        if (peers.corrupt) ++ex->peer[1][0];
+        return HM_TRANSPORT_OK;
+    }
+    CHECK(!timeout && ex->length && ex->length <= 96 && ex->length % 6 == 0);
     if (++peers.calls == peers.fail_at) return HM_TRANSPORT_E_TIMEOUT;
-    for (unsigned off = 0; off < ex->length; off += 12) {
+    for (unsigned off = 0; off < ex->length; off += 6) {
         unsigned i = peers.next++;
-        double score;
-        uint32_t token;
-        hm_rdma_unpack_gumbel12(ex->local + off, &score, &token);
-        CHECK(score == double(i) - 64.25 && token == 50000 + i);
-        hm_rdma_pack_gumbel12(score - (i % 4 == 0), 100 + i, ex->peer[0] + off);
-        hm_rdma_pack_gumbel12(score + (i % 4 == 2) - (i % 4 == 0), 90000 + i,
-                              ex->peer[1] + off);
+        for (unsigned r = 0; r < 3; ++r) {
+            auto score = peers.score(r,i);
+            auto id = peers.token(r,i)-split32_offset(kVocab,r);
+            if (r == peers.rank) {
+                auto *src = ex->local+off;
+                CHECK(!std::memcmp(src,&score,4));
+                CHECK(id == (unsigned(src[4]) | (unsigned(src[5])<<8)));
+            } else {
+                auto *dst = ex->peer[peers.link(r)]+off;
+                std::memcpy(dst,&score,4);
+                dst[4] = id;
+                dst[5] = peers.corrupt ? 255 : id>>8;
+            }
+        }
     }
     return HM_TRANSPORT_OK;
 }
 
 static void test_inline_pick_batch() {
     Engine e;
-    float scores[kSpecMaxRows];
-    uint32_t tokens[kSpecMaxRows], expected[kSpecMaxRows], chosen[kSpecMaxRows + 1];
-    for (unsigned i = 0; i < kSpecMaxRows; ++i) {
-        scores[i] = float(i) - 64.25f;
-        tokens[i] = 50000 + i;
-        constexpr unsigned winners[] = {50000, 100, 90000, 100};
-        expected[i] = winners[i % 4] + i;
-    }
+    float scores[kSpecMaxRows]{};
+    uint32_t tokens[kSpecMaxRows]{}, expected[kSpecMaxRows], chosen[kSpecMaxRows + 1];
     CHECK(inline_pick_batch(e, scores, tokens, 1, chosen) == HM_ENGINE_E_RDMA);
     for (unsigned rank = 0; rank < 3; ++rank) {
         hm_rdma_config_t cfg{};
@@ -1936,14 +2901,37 @@ static void test_inline_pick_batch() {
     InlinePeers peers;
     e.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&peers);
     e.fabric.connected = true;
-    for (unsigned n : {0u, 1u, 6u, 8u, 9u, 128u, 129u}) {
-        peers = {};
-        std::fill_n(chosen, n + 1, UINT32_MAX);
-        CHECK(inline_pick_batch(e, scores, tokens, n, chosen) == HM_ENGINE_OK);
-        CHECK(peers.next == n && peers.calls == (n + 7) / 8);
-        CHECK(chosen[n] == UINT32_MAX);
-        CHECK(std::equal(chosen, chosen + n, expected));
+    for (unsigned rank : {0u,2u,1u}) for (bool reversed : {true,false}) {
+        e.cfg.rank = rank;
+        for (unsigned i = 0; i < kSpecMaxRows; ++i) {
+            scores[i] = peers.score(rank,i);
+            tokens[i] = peers.token(rank,i);
+            constexpr unsigned winners[] = {1,0,2,0};
+            expected[i] = peers.token(winners[i%4],i);
+        }
+        for (unsigned n : {0u,1u,6u,8u,9u,15u,16u,17u,128u,129u,256u,513u}) {
+            peers = {0,0,0,rank,reversed};
+            for (unsigned r = 0; r < 3; ++r)
+                e.fabric.peer_link[r] = r == rank ? -1 : int(peers.link(r));
+            std::fill_n(chosen, n + 1, UINT32_MAX);
+            CHECK(inline_pick_batch(e, scores, tokens, n, chosen) == HM_ENGINE_OK);
+            CHECK(peers.next == n && peers.calls == (n + 15) / 16);
+            CHECK(chosen[n] == UINT32_MAX);
+            CHECK(std::equal(chosen, chosen + n, expected));
+        }
     }
+    peers = {};
+    CHECK(agree_token(e,kVocab-1) == HM_ENGINE_OK);
+    peers.corrupt = true;
+    CHECK(agree_token(e,0) == HM_ENGINE_E_PROTOCOL);
+    CHECK(inline_pick_batch(e,scores,tokens,1,chosen) == HM_ENGINE_E_PROTOCOL);
+    unsigned invalid = kVocab;
+    CHECK(inline_pick_batch(e,scores,&invalid,1,chosen) == HM_ENGINE_E_PROTOCOL);
+    float bad_score = NAN;
+    CHECK(inline_pick_batch(e,&bad_score,tokens,1,chosen) == HM_ENGINE_E_PROTOCOL);
+    e.fabric.peer_link[2] = 0;
+    CHECK(inline_pick_batch(e,scores,tokens,1,chosen) == HM_ENGINE_E_PROTOCOL);
+    e.fabric.peer_link[2] = 1;
 
     uint32_t packed[2 * kSpecMaxRows];
     std::memcpy(packed, tokens, sizeof(tokens));
@@ -1955,16 +2943,17 @@ static void test_inline_pick_batch() {
     auto verify = [&](unsigned remaining, unsigned eos, unsigned emitted) {
         peers = {};
         CHECK(greedy_verify_picks(e, plan, remaining, eos) == HM_ENGINE_OK);
-        CHECK(peers.calls == (emitted + 7) / 8);
+        CHECK(peers.calls == (emitted + 15) / 16);
         CHECK(e.emitted_buf.size() == emitted);
         CHECK(std::equal(e.emitted_buf.begin(), e.emitted_buf.end(), expected));
     };
+    verify(kSpecMaxRows, 0, kSpecMaxRows);
     verify(129, 0, 129);
     verify(9, 0, 9);
     verify(129, expected[7], 8);
     for (unsigned i = 0; i < kSpecMaxDrafts; ++i) {
         ++plan.spec_drafts[i];
-        verify(129, 0, i + 1);
+        verify(kSpecMaxRows, 0, i + 1);
         --plan.spec_drafts[i];
     }
     peers = {0, 0, 2};
@@ -1972,6 +2961,15 @@ static void test_inline_pick_batch() {
 }
 
 static void test_long_kv_batches() {
+    for (unsigned scale = 0; scale < 256; ++scale) {
+        bool bad = !scale || scale >= 127;
+        CHECK(ops::valid_latent_scale(scale) == !bad);
+        int32_t map[] = {0,1,bad ? ops::kInvalidScale : 2,3};
+        unsigned picks[] = {1,0};
+        CHECK(ops::shared_kv_index(1,2,0,2,1,picks,map) == 3);
+        CHECK(ops::shared_kv_index(1,3,0,2,1,picks,map) == (bad ? ops::kInvalidScale : 2));
+        CHECK(ops::shared_kv_index(0,1,0,2,1,picks,map) == -1);
+    }
     for (unsigned cr : {0u, 1u, 2u}) {
         for (unsigned start : {0u, 96u, 127u, 490u, 1000u, 1046528u}) {
             for (unsigned count = 1; count <= 129; ++count) {
@@ -2008,11 +3006,161 @@ static void test_long_kv_batches() {
     CHECK(full.rows == 64 && full.span == 191 && full.slots() == 32959);
 }
 
+static void test_head_chunks() {
+    CHECK(kIndexLogitsBytes/(43104u*4) == 778);
+    CHECK(!head_chunk(0,100,0).count);
+    CHECK(!head_chunk(1,1,43104).count);
+    for (unsigned n : {1u,16u,17u,128u,256u,257u,513u,576u,778u,779u,1056u,2080u,8192u}) {
+        StepPlan p;
+        p.spec_verify = 1;
+        p.rows.resize(n);
+        p.slots.resize(16);
+        for (unsigned i = 0; i < n; ++i) {
+            p.rows[i].slot_index = i*16/n;
+            p.rows[i].flags = 3;
+        }
+        HeadRows head;
+        CHECK(head.build(p) && head.size == n);
+        for (unsigned width : {43072u,43104u,129280u}) {
+            unsigned written = 0, chunks = 0;
+            while (written < n) {
+                auto range = head_chunk(written,n,width);
+                CHECK(range.first == written && range.count && range.count <= 256);
+                CHECK(size_t(range.count)*width*4 <= kIndexLogitsBytes);
+                CHECK(range.count > 16 || n <= 16);
+                for (unsigned j = 0; j < range.count; ++j) {
+                    auto row = head_chunk(written+j,n,width);
+                    CHECK(row.first == written && row.count == range.count);
+                    CHECK(head.source[written+j] == written+j);
+                }
+                written += range.count;
+                ++chunks;
+            }
+            CHECK(written == n && (n <= 256 || chunks > 1));
+        }
+    }
+}
+
+static void test_workspace_layout() {
+    for (bool dfly : {false,true}) {
+        size_t previous = 0;
+        for (bool dual : {false,true}) {
+            Engine e;
+            e.cfg.kv_pool_bytes = size_t(2048)*HM_KV_PAGE_BYTES;
+            e.pingpong = dual;
+            e.w.layers.resize(dfly ? kLayers : kLayers+kMtpLayers);
+            for (unsigned i = 0; i < e.w.layers.size(); ++i) {
+                auto &l = e.w.layers[i];
+                l.experts_count = i < kLayers ? kExperts : kMtpExperts;
+                l.experts.resize(l.experts_count+1);
+                l.experts_u2.resize(l.experts_count);
+            }
+            if (dfly) {
+                e.w.dfly = std::make_unique<ModelWeights::DflyW>();
+                for (auto &l : e.w.dfly->layers) l.experts.resize(kMtpExperts);
+            }
+            auto bytes = workspace_layout(e);
+            auto target = kLayers*kExperts, draft = kMtpLayers*kMtpExperts;
+            CHECK(bytes.experts == (target+draft+e.w.layers.size())*sizeof(hm_expert)+
+                                   (target+(dfly ? 0 : draft))*sizeof(hm_expert_u2));
+            CHECK(!bytes.signals);
+            e.cp_graph = true;
+            auto cp = workspace_layout(e);
+            CHECK(cp.signals == 251*8 && cp.staging == bytes.staging+85*16);
+            CHECK(cp.total() == bytes.total()+251*8+85*16);
+            e.cp_graph = false;
+            e.cfg.kv_pool_bytes = 4ull<<30;
+            auto full = workspace_layout(e);
+            CHECK(full.arena == bytes.arena && full.staging == bytes.staging &&
+                  full.pages == size_t(HM_KV_PAGE_SLOTS+1)*HM_KV_PAGE_BYTES);
+            e.cfg.kv_pool_bytes = size_t(2048)*HM_KV_PAGE_BYTES;
+            CHECK(bytes.arena && bytes.pages == size_t(2049)*HM_KV_PAGE_BYTES);
+            CHECK(bytes.grouped >= hm_moe_grouped_scratch_bytes(kMoeGroupedMaxRows,
+                                                              kHidden,kMoeInter/3,kExperts));
+            if (dual) {
+                CHECK(bytes.arena-previous == bytes.private_lane);
+                CHECK(bytes.private_lane < (300u<<20));
+                e.lane_b = std::make_unique<Engine>();
+            }
+            previous = bytes.arena;
+            e.ws = static_cast<uint8_t *>(mmap(nullptr,bytes.arena,PROT_NONE,
+                                            MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0));
+            CHECK(e.ws != MAP_FAILED);
+            CHECK(workspace_layout(e).arena == bytes.arena);
+            CHECK(e.h_bf16 == reinterpret_cast<uint16_t *>(e.ws));
+            CHECK(e.prefix_storage+kPrefixSlots*prefix_bytes(dfly) <= e.ws+bytes.arena);
+            if (dual) {
+                auto &b = *e.lane_b;
+                CHECK(e.h_bf16 == b.h_bf16 && e.x_norm == b.x_norm && e.window_ring == b.window_ring);
+                CHECK(e.q_buf+kAttnBatchRows*24*kHeadDim == b.q_buf);
+                CHECK(e.comp_gate_pairs+kAttnBatchRows*kKVDim == b.comp_gate_pairs);
+                CHECK(e.window_tmp+(kAttnBatchRows+kWindow)*kWindowBytes == b.window_tmp);
+                CHECK(e.attn_idx_batch+kAttnIdxBatchBytes/4 == b.attn_idx_batch);
+                CHECK(e.attn_kv+size_t(kSoloKvWidth)*kHeadDim == b.attn_kv);
+                CHECK(e.attn_idx+kSoloKvWidth == b.attn_idx);
+                CHECK(e.tmp_bf16 != b.tmp_bf16 && e.index_logits != b.index_logits);
+                CHECK(b.tmp_f32 == b.hc_partial && b.index_scratch == reinterpret_cast<uint32_t *>(b.tmp_bf16));
+                PipeState pipe;
+                b.owner = &e;
+                CHECK(e.grouped_bytes() == bytes.grouped);
+                e.pipe = b.pipe = &pipe;
+                CHECK(e.grouped_bytes() == b.grouped_bytes());
+                CHECK(e.grouped_bytes() >= hm_moe_grouped_scratch_bytes(
+                      kMoeGroupedMaxRows/2,kHidden,kMoeInter/3,kExperts));
+                CHECK(static_cast<uint8_t *>(b.moe_grouped_scratch) ==
+                      static_cast<uint8_t *>(e.moe_grouped_scratch)+e.grouped_bytes());
+            }
+            CHECK(munmap(e.ws,bytes.arena) == 0);
+            std::printf("workspace %s dual=%u arena=%zu private=%zu grouped=%zu mapped+pinned=%zu "
+                        "experts=%zu pages=%zu total=%zu full_pages=%zu full_total=%zu\n",
+                        dfly ? "DFly2" : "DSpark",unsigned(dual),bytes.arena,bytes.private_lane,
+                        bytes.grouped,bytes.staging,bytes.experts,bytes.pages,bytes.total(),
+                        full.pages,full.total());
+        }
+    }
+}
+
 static void test_workspace_bounds() {
     CHECK(kAttnBatchRows == 4096 && kMoeGroupedMaxRows == 4096);
     CHECK(kAttnBatchWidth >= 2 * kAttnBatchRows);
+    for (unsigned slots = 1; slots <= 256; ++slots) {
+        AttentionBatch packed{};
+        for (unsigned i = 0; i < slots; ++i) {
+            CHECK(packed.append({i,i,1,69649,int(i)},1));
+            CHECK(packed.keys == (i+1)*640 && packed.keys <= kAttnBatchWidth);
+        }
+    }
+    for (unsigned n : {631u,632u,968u,1024u,4096u}) {
+        for (unsigned end = n; end <= 69650; ++end) {
+            unsigned span = n+std::min(end-n,127u);
+            CHECK(span+end <= kSoloKvWidth && size_t(n)*640*4 <= kAttnIdxBatchBytes);
+            CHECK(size_t(span)*kWindowBytes <= size_t(kAttnBatchRows+kWindow)*kWindowBytes);
+        }
+    }
+    UnpackedRows cache;
+    for (unsigned layer = 2; layer < 40; ++layer)
+        CHECK(cache.update(layer,255,65554,4096) == !is_index_source(layer));
+    CHECK(!cache.update(3,255,2,4096) && !cache.update(4,254,2,4096));
+    CHECK(!cache.update(5,254,2,4095) && !cache.update(6,254,3,4095));
     CHECK(hm_moe_grouped_scratch_bytes(4096, kHidden, kMoeInter/3, kExperts) > 0);
-    CHECK(index_chunk_rows(1048576, false) >= 32);
+    CHECK(index_chunk_rows(1048576, false) == 32);
+    for (unsigned cr : {1u,2u}) {
+        for (unsigned length : {513u,4096u,32768u,65536u,262144u,1048576u}) {
+            unsigned n = (length+cr-1)/cr;
+            for (bool compact : {false,true}) {
+                if (compact && cr != 1) continue;
+                const unsigned m = index_chunk_rows(n,compact,cr);
+                CHECK(m && m <= kAttnBatchRows);
+                CHECK(size_t(m)*index_stride(n,cr)*4 <= kSeqPageTableTmpBytes);
+                CHECK(size_t(m)*(compact ? std::min(n,unsigned(HM_CANDIDATE_KEYS)) : n)*4 <= kIndexLogitsBytes);
+                CHECK(hm_select_scratch_bytes(m,n,compact) <= kIndexScratchBytes);
+                CHECK(compact || size_t(m)*((n+7)/8)*5 <= kTmpF32Bytes);
+                if (length <= 32768) CHECK(m >= kSpecBatchRows);
+            }
+        }
+    }
+    CHECK(!index_chunk_rows(0,false));
+    CHECK(!index_chunk_rows(HM_CONTEXT_MAX,false,2));
     CHECK(index_chunk_rows(1048576, true) == 64);
     CHECK(hm_select_scratch_bytes(32, 1048576, 0) == 33554688);
     CHECK(hm_select_scratch_bytes(32, 1048576, 0) <= kIndexScratchBytes);
@@ -2029,12 +3177,12 @@ static void test_workspace_bounds() {
     CHECK(hm_moe_decode_dedup_scratch_bytes(kDedupChunkRows, kHidden, kMoeInter/3, kExperts, kTopK));
     CHECK(hm_moe_decode_dedup_scratch_bytes(kDflyRows, kHidden, kMoeInter/3, kMtpExperts, kMtpTopK));
     CHECK(size_t(kEngramChunkRows)*25600*4 <= kRdmaMaxPayload);
-    CHECK(kLogitBytes == size_t(129)*43104*4);
-    CHECK(kSpecSnapBytes <= 6*1024*1024);
-    CHECK(kSpecSnapCompSaveOff >= kSpecSnapWinBytes+kSpecSlots*kSpecSnapCompBytes);
+    CHECK(size_t(kHeadChunkRows)*43104*4 <= kIndexLogitsBytes);
+    CHECK(kSpecSnapBytes <= 25*1024*1024);
+    CHECK(kSpecSnapCompSaveOff >= kJournalBytes+kSpecSlots*kSpecSnapCompBytes);
     std::vector<uint8_t> snap(kSpecSnapBytes);
     auto *begin = reinterpret_cast<float *>(snap.data()+kSpecSnapCompSaveOff);
-    constexpr unsigned plane = 129*kKVDim;
+    constexpr unsigned plane = kSpecCompMaxRows*kKVDim;
     for (unsigned i = 0; i < 3; ++i) {
         CHECK(spec_comp_save_kv(snap.data(), i) == begin+i*plane);
         CHECK(spec_comp_save_gate(snap.data(), i) == begin+(3+i)*plane);
@@ -2042,7 +3190,7 @@ static void test_workspace_bounds() {
     CHECK(reinterpret_cast<uint8_t *>(begin+6*plane) == snap.data()+snap.size());
     CHECK(size_t(kEngramChunkRows) * 25600u * 4u <= kTmpF32Bytes);
     CHECK(kEngramKvBytes >= size_t(kEngramChunkRows) * 25600u * 2u);
-    CHECK(kEngramPayloadBytes >= size_t(kEngramChunkRows) * 8u * HM_ENGRAM_ROW_SLOT_BYTES);
+    CHECK(kEngramLandingBytes == 4ull*8192*8*272 && kEngramLandingBytes < kEngramReserve);
     CHECK(kEngramEmbedBytes >= size_t(kEngramChunkRows) * 2048u * 2u);
     CHECK(size_t(kAttnLongRowBatch) * size_t(kWindow + kIndexTopK) * kHeadDim * 2u <=
           kTmpBf16Bytes);
@@ -2098,6 +3246,25 @@ static void test_device_graphs() {
             pages[i] = 17*(1+i/HM_KV_PAGE_BYTES);
     e.kv_pages = gpu.upload(pages);
     auto *tables = gpu.upload(std::vector<unsigned>{3,1,0,2,1,0,2,3});
+    // A malformed dense row is inert until selected, including after reuse.
+    auto *bad_scale = e.kv_pages+3*HM_KV_PAGE_BYTES+64*HM_SOURCE_20*HM_LATENT_BYTES+256+31;
+    auto *position = gpu.upload(std::vector<unsigned>{1});
+    auto *skip = gpu.upload(std::vector<unsigned>{1,UINT32_MAX});
+    auto *take = gpu.upload(std::vector<unsigned>{1,0});
+    auto *window = gpu.upload(std::vector<uint8_t>(2*kWindowBytes,0x38));
+    for (auto code : {0,127,128,184,255}) {
+        CHECK(hipMemsetAsync(bad_scale,code,1,stream) == hipSuccess);
+        for (bool reuse : {false,true}) {
+            ops::attention_kv_build(window,2,e.kv_pages,tables,4,HM_SOURCE_20,nullptr,2,
+                                    e.attn_kv,e.attn_idx,reuse);
+            ops::shared_kv_indices(e.attn_idx_batch,position,1,4,0,2,1,skip,e.attn_idx);
+            CHECK(check_device_error(e) == HM_ENGINE_OK);
+            ops::shared_kv_indices(e.attn_idx_batch,position,1,4,0,2,1,take,e.attn_idx);
+            CHECK(check_device_error(e) == HM_ENGINE_E_HIP);
+            clear_device_error(e);
+        }
+    }
+    CHECK(hipMemsetAsync(bad_scale,0x38,1,stream) == hipSuccess);
     std::vector<uint8_t> ring(2*kSpecSnapWinBytes,127);
     for (unsigned i = 0; i < ring.size(); ++i)
         if (i%kWindowBytes < kKVDim) ring[i] = 0x20+(i/19)%30;
@@ -2132,7 +3299,7 @@ static void test_device_graphs() {
             for (unsigned r = 0; r < m; ++r) positions[r] = pos+r;
             CHECK(hipMemcpyAsync(e.row_pos_dev,positions,4*m,hipMemcpyHostToDevice,stream) == hipSuccess);
             ops::window_build_temp(e.window_tmp,d.ring+layer*kWindow*kWindowBytes,e.packed_qkv,
-                                   d.start,pos,m,nullptr,nullptr);
+                                   d.start,pos,m,nullptr);
             ops::attention_kv_build(e.window_tmp,d.span,e.kv_pages,d.table,4,src,nullptr,
                                     d.groups(cr),e.attn_kv,e.attn_idx);
             a.width = std::min(pos+m,unsigned(kWindow))+d.groups(cr);
@@ -2140,6 +3307,14 @@ static void test_device_graphs() {
             a.output = ref;
             ops::shared_kv_indices(e.attn_idx_batch,e.row_pos_dev,m,a.width,d.start,d.span,cr,nullptr,e.attn_idx);
             CHECK(hm_sparse_mla(ctx,a) == HM_OK);
+            ops::attention_kv_build(e.window_tmp,d.span,e.kv_pages,d.table,4,src,nullptr,
+                                    d.groups(cr),e.attn_kv,e.attn_idx,true);
+            a.output = out;
+            CHECK(hm_sparse_mla(ctx,a) == HM_OK && check_device_error(e) == HM_ENGINE_OK);
+            std::vector<uint8_t> cached(m*heads*kWindowBytes), fresh(cached.size());
+            CHECK(hipMemcpy(cached.data(),out,cached.size(),hipMemcpyDeviceToHost) == hipSuccess);
+            CHECK(hipMemcpy(fresh.data(),ref,fresh.size(),hipMemcpyDeviceToHost) == hipSuccess);
+            CHECK(cached == fresh);
             if (!graph.exec) {
                 CHECK(graph.begin(stream) == HM_ENGINE_OK);
                 if (cr) ops::decode_groups(e,cr,groups);
@@ -2218,8 +3393,17 @@ static void test_decode_graphs() {
     CHECK(decode_shape(1,UINT32_MAX) < 0);
 }
 
-static void test_device_draft_batch(const DraftBatch &batch) {
+static void test_device_draft_batch(const DraftBatch &input) {
     if (!gpu_tests()) return;
+    DsparkBatch batch;
+    CHECK(input.size <= kDsparkSlots);
+    batch.size = input.size;
+    batch.rows = input.rows;
+    batch.width = input.width;
+    for (unsigned i = 0; i < input.size; ++i) {
+        auto s = input.slots[i];
+        batch.slots[i] = {s.base,s.count,s.anchor,s.slot,s.pos};
+    }
     oracle::DeviceOracle gpu;
     auto &e = gpu.e;
     e.group_start_dev = gpu.alloc<unsigned>(batch.rows);
@@ -2263,6 +3447,48 @@ static void test_device_draft_batch(const DraftBatch &batch) {
     }
 }
 
+static void test_dfly_groups() {
+    for (unsigned count : {1u,2u,4u,8u,16u,17u,32u,256u}) {
+        unsigned covered = 0;
+        std::bitset<kSpecSlots> seen;
+        while (covered < count) {
+            DflyBatch batch{};
+            for (unsigned i = 0; i < kDflySlots && covered < count; ++i,++covered) {
+                const unsigned slot = (covered*127+39)%kSpecSlots;
+                const unsigned k = covered%5+1;
+                CHECK(batch.add({0,k,covered,slot,1000+covered},nullptr,nullptr));
+            }
+            if (batch.size == kDflySlots) CHECK(!batch.add({0,1,0,0,0},nullptr,nullptr));
+            CHECK(batch.live(0) == batch.size && batch.live(1) == batch.size);
+            CHECK(batch.rows() == batch.size*6 && batch.rows() <= 96);
+            unsigned index = 0;
+            for (unsigned depth = 1; depth < kDflyRows; ++depth) {
+                unsigned live = batch.live(depth);
+                for (unsigned i = 0; i < batch.size; ++i) {
+                    auto &s = batch.slots[i];
+                    if (depth == 1) {
+                        CHECK(!seen[s.slot]);
+                        seen.set(s.slot);
+                        CHECK(s.pos == s.anchor+1000 && s.count == s.anchor%5+1);
+                    }
+                    CHECK((depth <= s.count) == (i < live));
+                    if (i < live) CHECK(batch.noise_row(index++) == i*6+depth);
+                }
+            }
+            CHECK(index == batch.noise_rows && index <= 80);
+        }
+        CHECK(seen.count() == count);
+    }
+    for (unsigned r = 0; r < 3; ++r) {
+        int widths[3];
+        split32_extents(kHidden,widths);
+        unsigned width = kKVDim+kQLora+2*widths[r]+(r ? 24 : 16);
+        size_t bytes = dfly_partial_bytes(kDflySlots,width);
+        CHECK(bytes == size_t(16)*6*width*32*4*sizeof(float));
+        CHECK(bytes <= hm_moe_grouped_scratch_bytes(kMoeGroupedMaxRows,kHidden,kMoeInter/3,kExperts));
+    }
+}
+
 static void test_draft_batch() {
     Engine e;
     SeqState seq[16];
@@ -2279,7 +3505,7 @@ static void test_draft_batch() {
     }
     DraftBatch b;
     CHECK(plan_drafts(e,requests,16,b) == HM_ENGINE_OK);
-    CHECK(!b.size && !b.rows);
+    CHECK(b.size == 16 && b.rows == 80);
     e.adaptive = false;
     e.dspark_k = 2;
     CHECK(plan_drafts(e,requests,16,b) == HM_ENGINE_OK);
@@ -2303,27 +3529,26 @@ static void test_draft_batch() {
     seq[5].processed = HM_CONTEXT_MAX-1;
     for (unsigned i = 0; i < 60; ++i) seq[6].history.append(i%20);
     CHECK(plan_drafts(e,requests,16,b) == HM_ENGINE_OK);
-    CHECK(!b.size && !b.rows);
-    CHECK(seq[6].suffix_hit && seq[6].pending_draft_count == 16 && seq[6].pending_drafts[0] == 0);
+    CHECK(b.size == 14 && b.rows == 64);
+    CHECK(seq[6].suffix_hit && seq[6].pending_draft_count == 40 && seq[6].pending_drafts[0] == 0);
     CHECK(plan_drafts(e,{requests,7},7,b) == HM_ENGINE_OK);
-    CHECK(b.size == 4 && b.rows == 4 && b.slots[1].slot == 23);
-    CHECK(b.slots[2].count == 1 && b.slots[3].count == 1);
+    CHECK(b.size == 5 && b.rows == 19 && b.slots[1].slot == 24);
+    CHECK(b.slots[2].count == 5 && b.slots[3].count == 4 && b.slots[4].count == 1);
     test_device_draft_batch(b);
-    CHECK(seq[6].suffix_hit && seq[6].pending_draft_count == 1);
+    CHECK(seq[6].suffix_hit && seq[6].pending_draft_count == 40);
     CHECK(!seq[1].pending_draft_count && !seq[5].pending_draft_count);
     SeqState capped;
     for (unsigned i = 0; i < 16; ++i) capped.observe(2,2);
-    CHECK(capped.draft_cap(4,true) == 1);
+    CHECK(capped.draft_cap(4,true) == 5);
     capped.observe(2,1);
     capped.observe(2,1);
-    CHECK(capped.draft_cap(4,true) == 0);
+    CHECK(capped.draft_cap(4,true) == 4);
     seq[0].observe(3,3);
     seq[0].observe(3,3);
     CHECK(seq[0].draft_cap(1,true) == kSpecMaxDrafts);
-    CHECK(seq[0].draft_cap(2,true) == 3 && seq[0].draft_cap(3,true) == 2);
-    for (unsigned i = 4; i <= 64; ++i) CHECK(seq[0].draft_cap(i,true) == unsigned(i < 8));
+    for (unsigned i = 2; i <= 256; ++i) CHECK(seq[0].draft_cap(i,true) == 5);
     for (int i = 0; i < 6; ++i) seq[0].observe(6,1);
-    CHECK(seq[0].draft_cap(8,true) == 0 && seq[0].draft_cap(4,true) == 0);
+    CHECK(seq[0].draft_cap(8,true) == 2 && seq[0].draft_cap(4,true) == 2);
     e.adaptive = false;
     CHECK(plan_drafts(e,requests,16,b) == HM_ENGINE_OK && b.slots[0].count == 5);
     seq[5].processed = 100;
@@ -2337,18 +3562,68 @@ static void test_draft_batch() {
     CHECK(plan_drafts(e,requests,16,b) == HM_ENGINE_E_PROTOCOL);
 }
 
+static void test_draft_budget() {
+    Engine e;
+    std::vector<SeqState> seq(kSpecSlots);
+    DraftRequest requests[kSpecSlots];
+    for (unsigned i = 0; i < kSpecSlots; ++i) {
+        auto &s = seq[i];
+        s.slot = kSpecSlots-1-i;
+        s.seq_id = i+1;
+        s.processed = 123;
+        s.sp.flags = 1;
+        s.sp.temperature = 0;
+        s.ema_accept = i%2 ? 3.25f : 2.75f;
+        requests[i] = {&s,400+i};
+    }
+    for (unsigned n : {4u,16u,32u,64u,96u,128u,192u,256u}) {
+        DraftBatch b;
+        CHECK(plan_drafts(e,{requests,n},n,b) == HM_ENGINE_OK);
+        CHECK(b.size == n && b.rows == std::min(5*n,kSpecBatchRows-n));
+        unsigned first = 0;
+        for (unsigned i = 0; i < n; ++i) {
+            const auto &s = b.slots[i];
+            CHECK(s.base == first && s.slot == unsigned(seq[i].slot) && s.anchor == 400+i);
+            CHECK(s.count >= 1 && s.count <= 5);
+            if (n == 256) CHECK(s.count == (i%2 && i < 128 ? 2u : 1u));
+            first += s.count;
+        }
+        CHECK(first == b.rows);
+    }
+    for (unsigned i = 0; i < 200; ++i) seq.back().history.append(17+i%40);
+    DraftBatch b;
+    CHECK(plan_drafts(e,requests,256,b) == HM_ENGINE_OK);
+    CHECK(b.size == 255 && seq.back().suffix_hit && seq.back().pending_draft_count == 128);
+    CHECK(b.rows == 255);
+    for (unsigned i = 0; i < b.size; ++i) CHECK(b.slots[i].count == 1);
+}
+
 static void test_engram_worker() {
     Engine e;
-    auto gather = [](hm_engram_reader_t *, const hm_engram_tier0_t *, hm_engram_cache_t *,
-                     const uint64_t *ids, uint32_t rows, hm_engram_row_t *out, uint64_t) {
+    std::atomic<unsigned> advance = 0;
+    e.eng_reader[0] = reinterpret_cast<hm_engram_reader_t *>(&advance);
+    auto gather = [](hm_engram_reader_t *reader, const hm_engram_tier0_t *, hm_engram_cache_t *,
+                     const uint64_t *ids, uint32_t rows, uint32_t chunk, uint8_t *out, uint64_t,
+                     uint32_t *ready, hm_engram_chunk_callback_t publish, void *ctx, const uint32_t *) {
         if (*ids == UINT64_MAX) return HM_TRANSPORT_E_IO;
-        for (unsigned i = 0; i < rows*8; ++i) {
-            std::memset(out[i].payload, int(ids[i]&255), HM_ENGRAM_ROW_SLOT_BYTES);
+        CHECK(chunk == kEngramChunkRows);
+        for (unsigned row = 0; row < rows; ++row) {
+            for (unsigned c = 0; c < 8; ++c) {
+                unsigned i = row*8+c;
+                std::memset(out+i*HM_ENGRAM_ROW_SLOT_BYTES,int(ids[i]&255),HM_ENGRAM_ROW_SLOT_BYTES);
+            }
+            if ((row+1)%chunk == 0 || row+1 == rows) {
+                *ready = row+1;
+                CHECK(publish(*ready,ctx) == 0);
+                if (reader && rows == kMaxRows && row+1 == chunk)
+                    reinterpret_cast<std::atomic<unsigned> *>(reader)->wait(0);
+            }
         }
         return HM_TRANSPORT_OK;
     };
     auto &worker = e.prefetch;
-    worker.start(e,gather);
+    std::vector<uint8_t> host(kEngramLandingBytes);
+    CHECK(worker.start(e,gather,host) == HM_ENGINE_OK);
     const void *buffers[2]{};
     for (unsigned n = 0; n < 1000; ++n) {
         auto &job = worker.next();
@@ -2360,9 +3635,15 @@ static void test_engram_worker() {
         if (n%13 == 1) job.ids[0][0] = UINT64_MAX;
         if (n%13 == 2) job.ids[1][0] = UINT64_MAX;
         worker.post(rows);
+        if (n == 0) {
+            CHECK(job.wait(0,kEngramChunkRows));
+            CHECK(job.ready[0] == int(kEngramChunkRows) && !job.ready[1]);
+            advance.store(1);
+            advance.notify_all();
+        }
         for (unsigned li = 0; li < 2; ++li) {
             bool ok = n%13 != 1 && (!li || n%13 != 2);
-            CHECK(job.wait(li) == ok);
+            CHECK(job.wait(li,rows) == ok);
             if (ok) CHECK(job.payloads[li][rows*8*HM_ENGRAM_ROW_SLOT_BYTES-1] ==
                           uint8_t(rows*8-1+n+li));
         }
@@ -2372,12 +3653,13 @@ static void test_engram_worker() {
     worker.post(2);
     worker.stop();
     worker.stop();
-    worker.start(e,gather);
+    CHECK(worker.start(e,gather,host) == HM_ENGINE_OK);
     worker.stop();
 }
 
 static void test_switches() {
-    for (auto name : {"HALOMESH_HIP_GRAPHS", "HALOMESH_BATCH_SPEC_ADAPTIVE", "HALOMESH_GPU_SPIN_SYNC"}) {
+    for (auto name : {"HALOMESH_HIP_GRAPHS", "HALOMESH_BATCH_SPEC_ADAPTIVE", "HALOMESH_GPU_SPIN_SYNC",
+                      "HALOMESH_CP_GRAPH", "HALOMESH_YOCO_SKIP", "HALOMESH_V16_PAIR_QKV"}) {
         const char *old = std::getenv(name);
         const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
         Engine e;
@@ -2385,11 +3667,15 @@ static void test_switches() {
             CHECK(setenv(name, bad, 1) == 0);
             CHECK(!runtime_options(e));
         }
-        auto enabled = [&] { return std::string_view(name) == "HALOMESH_HIP_GRAPHS" ?
+        auto enabled = [&] {
+            if (std::string_view(name) == "HALOMESH_CP_GRAPH") return e.cp_graph;
+            if (std::string_view(name) == "HALOMESH_YOCO_SKIP") return e.yoco_skip;
+            if (std::string_view(name) == "HALOMESH_V16_PAIR_QKV") return e.pair_qkv;
+            return std::string_view(name) == "HALOMESH_HIP_GRAPHS" ?
             e.hip_graphs : std::string_view(name) == "HALOMESH_GPU_SPIN_SYNC" ? e.gpu_spin_sync : e.adaptive; };
         CHECK(setenv(name, "1", 1) == 0 && runtime_options(e) && enabled());
         CHECK(setenv(name, "0", 1) == 0 && runtime_options(e) && !enabled());
-        CHECK(unsetenv(name) == 0 && runtime_options(e) && enabled());
+        CHECK(unsetenv(name) == 0 && runtime_options(e) && enabled() == (std::string_view(name) != "HALOMESH_CP_GRAPH"));
         if (saved) CHECK(setenv(name, saved->c_str(), 1) == 0);
     }
 }
@@ -2418,7 +3704,9 @@ static void test_dspark_options() {
     const std::optional<std::string> previous = value ? std::optional<std::string>(value) : std::nullopt;
     CHECK(setenv(suffix, "128", 1) == 0);
     CHECK(runtime_options(engine) && engine.suffix_limit == 128);
-    CHECK(setenv(suffix, "129", 1) == 0);
+    CHECK(setenv(suffix, "512", 1) == 0);
+    CHECK(runtime_options(engine) && engine.suffix_limit == 512);
+    CHECK(setenv(suffix, "513", 1) == 0);
     CHECK(!runtime_options(engine));
     CHECK((previous ? setenv(suffix, previous->c_str(), 1) : unsetenv(suffix)) == 0);
 }
@@ -2428,27 +3716,66 @@ static void test_dspark_options() {
 struct LocalReduction {
     std::vector<float> tx;
     std::vector<uint16_t> result;
-    unsigned calls = 0;
+    unsigned calls = 0, fail_at = UINT32_MAX;
+    bool wrong_signal = false, omit_signal = false;
+    void *mapped[2]{};
 };
 extern "C" hm_transport_status_t __wrap_hm_rdma_engine_acquire_ex(hm_rdma_engine_t *rdma,
-        unsigned bytes, unsigned mode, unsigned, unsigned, unsigned, hm_rdma_collective_t *c) {
+        unsigned bytes, unsigned mode, unsigned rows, unsigned cols, unsigned tail, hm_rdma_collective_t *c) {
+    if (real_fabric) return __real_hm_rdma_engine_acquire_ex(rdma,bytes,mode,rows,cols,tail,c);
     auto &local = *reinterpret_cast<LocalReduction *>(rdma);
     bool fp32 = mode == bf16_mode(bytes/4,true);
     CHECK(fp32 || mode == bf16_mode(bytes/4,false));
-    local.tx.resize(bytes/4);
-    local.result.resize(bytes/4);
+    if (!local.mapped[0]) {
+        local.tx.resize(bytes/4);
+        local.result.resize(bytes/4);
+    }
     c->payload_bytes = bytes;
     c->mode = mode;
     c->input_bytes = fp32 ? bytes : bytes/2;
     c->output_bytes = bytes/2;
     c->input_dtype = fp32 ? HM_RDMA_DTYPE_FP32 : HM_RDMA_DTYPE_BF16;
     c->output_dtype = HM_RDMA_DTYPE_BF16;
-    c->tx = local.tx.data();
-    c->result = local.result.data();
+    c->slot = local.calls%2;
+    c->tx = local.mapped[c->slot] ? local.mapped[c->slot] : local.tx.data();
+    c->result_storage = local.mapped[c->slot] ? static_cast<void *>(static_cast<uint8_t *>(c->tx)+bytes) : local.result.data();
+    c->result = c->result_storage;
+    return HM_TRANSPORT_OK;
+}
+extern "C" hm_transport_status_t __wrap_hm_rdma_allgather_bytes(
+        hm_rdma_engine_t *rdma, uint32_t slot, const size_t *offset, const size_t *len,
+        const void *src, void *dst) {
+    if (real_fabric) return __real_hm_rdma_allgather_bytes(rdma,slot,offset,len,src,dst);
+    auto &local = *reinterpret_cast<LocalReduction *>(rdma);
+    CHECK(slot == 0 && offset[0] == 0 && src == dst);
+    if (local.calls++ == local.fail_at) return HM_TRANSPORT_E_FATAL;
+    for (unsigned rank = 1; rank < 3; ++rank) {
+        CHECK(offset[rank] == offset[rank-1]+len[rank-1]);
+        std::memset(static_cast<uint8_t *>(dst)+offset[rank],rank,len[rank]);
+    }
+    return HM_TRANSPORT_OK;
+}
+extern "C" hm_transport_status_t __wrap_hm_rdma_allreduce_signal(
+        hm_rdma_engine_t *rdma, hm_rdma_collective_t *c, uint64_t *done, uint64_t ticket) {
+    if (real_fabric) return __real_hm_rdma_allreduce_signal(rdma,c,done,ticket);
+    auto &local = *reinterpret_cast<LocalReduction *>(rdma);
+    if (local.calls++ == local.fail_at) {
+        if (local.omit_signal) return HM_TRANSPORT_OK;
+        __atomic_store_n(done,local.wrong_signal ? ticket+1 : HM_RDMA_SIGNAL_ERROR,__ATOMIC_RELEASE);
+        return local.wrong_signal ? HM_TRANSPORT_OK : HM_TRANSPORT_E_FATAL;
+    }
+    if (local.mapped[0]) {
+        auto *src = static_cast<const float *>(c->tx);
+        if (c->input_dtype == HM_RDMA_DTYPE_FP32)
+            std::transform(src,src+c->input_bytes/4,static_cast<uint16_t *>(c->result_storage),f32_to_bf16);
+        else std::memcpy(c->result_storage,c->tx,c->output_bytes);
+    }
+    __atomic_store_n(done,ticket,__ATOMIC_RELEASE);
     return HM_TRANSPORT_OK;
 }
 extern "C" hm_transport_status_t __wrap_hm_rdma_engine_allreduce(hm_rdma_engine_t *rdma,
         hm_rdma_collective_t *c) {
+    if (real_fabric) return __real_hm_rdma_engine_allreduce(rdma,c);
     auto &local = *reinterpret_cast<LocalReduction *>(rdma);
     ++local.calls;
     if (c->input_dtype == HM_RDMA_DTYPE_FP32)
@@ -2481,6 +3808,243 @@ struct ReductionOracle : oracle::DeviceOracle {
     }
 };
 
+static void test_pipe_progress() {
+    using Worker = Engine::PrefillWorker;
+    Engine e;
+    LocalReduction local;
+    e.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&local);
+    PipeSignals f{};
+    start_prefill_worker(e);
+    auto submit = [&](uint64_t ticket, uint64_t produced, hm_engine_status_t expected) {
+        auto &w = e.worker;
+        f.produced = produced;
+        f.done = ticket-1;
+        w.job = {&f,ticket,64,{}};
+        CHECK(hm_rdma_engine_acquire_ex(e.fabric.rdma,128,bf16_mode(32,false),0,0,0,
+                                         &w.collective) == HM_TRANSPORT_OK);
+        w.state.store(Worker::Async);
+        w.state.notify_one();
+        CHECK(drain_pipe(e) == expected);
+        CHECK(f.done == (expected == HM_ENGINE_OK ? ticket : HM_RDMA_SIGNAL_ERROR));
+    };
+    for (uint64_t seq = 1; seq <= 256; ++seq) submit(seq,seq,HM_ENGINE_OK);
+    CHECK(local.calls == 256);
+    submit(257,HM_RDMA_SIGNAL_ERROR,HM_ENGINE_E_HIP);
+    submit(258,259,HM_ENGINE_E_HIP);
+    CHECK(local.calls == 256);
+    for (unsigned fault = 0; fault < 3; ++fault) {
+        local.fail_at = local.calls;
+        local.wrong_signal = fault == 1;
+        local.omit_signal = fault == 2;
+        submit(260+fault,260+fault,HM_ENGINE_E_RDMA);
+    }
+    CHECK(local.calls == 259);
+    stop_prefill_worker(e);
+}
+
+static void test_cp_progress() {
+    static_assert(kCpOps == 85);
+    Engine e;
+    LocalReduction local;
+    e.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&local);
+    EngramPrefetch::Job job;
+    CpProgram cp;
+    std::array<CpBuffers,kCpOps> slots{};
+    uint64_t signals[kCpOps][3]{};
+    cp.slots = slots.data();
+    cp.prefetch = &job;
+    for (unsigned i = 0; i < kCpOps; ++i) {
+        auto &c = cp.calls[i];
+        c.done = signals[i];
+        if (!c.cols) continue;
+        c.acquired = signals[i]+1;
+        c.ready = signals[i]+2;
+    }
+    for (auto rows : kDecodeRows) {
+        cp.rows = rows;
+        for (unsigned fault = 0; fault <= kCpOps; ++fault) {
+            unsigned transfers = 0, engram = 0;
+            for (auto &r : job.ready) r = rows;
+            for (unsigned i = 0; i < kCpOps; ++i) {
+                auto &c = cp.calls[i];
+                *c.done = 0;
+                if (c.cols) {
+                    *c.ready = 1;
+                    *c.acquired = 0;
+                    transfers += i < fault;
+                    CHECK(c.cols == kHidden || (c.cols == 5*kHidden && c.fp32));
+                } else {
+                    CHECK(c.engram == int(engram++));
+                    if (i == fault) job.ready[c.engram] = -1;
+                }
+            }
+            CHECK(engram == 2);
+            bool wire_error = fault < kCpOps && cp.calls[fault].cols;
+            local.fail_at = wire_error ? transfers : UINT32_MAX;
+            local.calls = 0;
+            local.wrong_signal = fault%2;
+            e.fabric_fatal = false;
+            auto status = cp.progress(e);
+            CHECK(status == (wire_error ? HM_ENGINE_E_RDMA : fault < kCpOps ? HM_ENGINE_E_LOAD : HM_ENGINE_OK));
+            CHECK(local.calls == transfers+wire_error && e.fabric_fatal == (fault < kCpOps));
+            for (unsigned i = 0; i < kCpOps; ++i) {
+                auto &c = cp.calls[i];
+                CHECK(*c.done == (i < fault ? 1 : HM_RDMA_SIGNAL_ERROR));
+                CHECK(!c.cols || *c.acquired == *c.done);
+            }
+        }
+    }
+    cp.aborted = true;
+    CHECK(cp.progress(e) == HM_ENGINE_E_HIP && e.fabric_fatal);
+    for (auto &c : cp.calls) CHECK(*c.done == HM_RDMA_SIGNAL_ERROR);
+}
+
+static void test_cp_graph() {
+    if (!gpu_tests()) return;
+    ReductionOracle gpu;
+    auto &e = gpu.e;
+    auto &local = gpu.local;
+    constexpr unsigned elements = 16*5*kHidden;
+    for (auto &p : local.mapped)
+        CHECK(hipHostMalloc(&p,elements*6,hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess);
+    e.cp = std::make_unique<CpProgram>();
+    auto &cp = *e.cp;
+    CHECK(cp.init() == HM_ENGINE_OK);
+    e.fabric_slots = 2;
+    EngramPrefetch::Job job;
+    job.ready[0] = job.ready[1] = 16;
+    auto *fp32 = gpu.upload(std::vector<float>(elements,1.5f));
+    auto *bf16 = gpu.upload(std::vector<uint16_t>(elements,f32_to_bf16(-2.f)));
+    auto *out = gpu.alloc<uint16_t>(elements);
+    start_prefill_worker(e);
+    for (unsigned s = 0; s < cp.graphs.size(); ++s) {
+        auto &graph = cp.graphs[s];
+        cp.rows = kDecodeRows[s];
+        cp.cursor = 0;
+        CHECK(graph.begin(e.stream) == HM_ENGINE_OK);
+        CHECK(hipMemsetAsync(out,0,elements*2,gpu.stream) == hipSuccess);
+        for (auto &c : cp.calls) {
+            if (!c.cols) {
+                const uint64_t *guard = nullptr;
+                CHECK(cp.wait_engram(e,c.engram,&guard) == HM_ENGINE_OK && guard == c.done);
+                continue;
+            }
+            const void *src = c.fp32 ? static_cast<void *>(fp32) : static_cast<void *>(bf16);
+            CHECK(cp.reduce(e,src,out,cp.rows*c.cols,c.fp32) == HM_ENGINE_OK);
+        }
+        CHECK(cp.cursor == kCpOps && graph.end(e.stream,HM_ENGINE_OK) == HM_ENGINE_OK);
+        for (unsigned fault : {UINT32_MAX,UINT32_MAX,0u,41u,82u}) {
+            e.fabric_fatal = false;
+            local.calls = 0;
+            local.fail_at = fault;
+            clear_device_error(e);
+            auto status = cp.replay(e,s,job);
+            auto check = check_device_error(e);
+            auto values = gpu.download(out,cp.rows*kHidden);
+            bool ok = fault == UINT32_MAX;
+            CHECK(status == (ok ? HM_ENGINE_OK : HM_ENGINE_E_RDMA));
+            CHECK(check == (ok ? HM_ENGINE_OK : HM_ENGINE_E_HIP));
+            CHECK(e.fabric_fatal != ok && local.calls == (ok ? 83 : fault+1));
+            for (auto v : values) CHECK(v == (ok ? f32_to_bf16(1.5f) : 0));
+        }
+    }
+    clear_device_error(e);
+    stop_prefill_worker(e);
+    e.cp.reset();
+    for (auto p : local.mapped) CHECK(hipHostFree(p) == hipSuccess);
+}
+
+// Give the real progress worker only two reusable transport slots. Vary the
+// tensor sizes and the operation count on each lane to exercise reader fencing.
+static void test_pipe_transfers() {
+    if (!gpu_tests()) return;
+    ReductionOracle gpu;
+    auto &e = gpu.e;
+    auto &local = gpu.local;
+    e.fabric_slots = 2;
+    e.rdma_zero_copy = true;
+    Engine b;
+    b.owner = &e;
+    b.device_error = e.device_error;
+    hipStream_t second;
+    int device;
+    CHECK(hipGetDevice(&device) == hipSuccess);
+    CHECK(hipStreamCreateWithFlags(&second,hipStreamNonBlocking) == hipSuccess);
+    b.stream = second;
+    constexpr unsigned flags = hipHostMallocMapped | hipHostMallocCoherent;
+    for (auto &p : local.mapped) CHECK(hipHostMalloc(&p,6*kHidden,flags) == hipSuccess);
+    CHECK(hipHostMalloc(&e.signals,2*sizeof(PipeSignals),flags) == hipSuccess);
+    std::memset(e.signals,0,2*sizeof(PipeSignals));
+    b.signals = e.signals+1;
+    CHECK(hipHostMalloc(&e.gather_buf,4096,flags) == hipSuccess);
+    b.gather_buf = e.gather_buf+2048;
+    constexpr unsigned rounds = 32;
+    for (auto *lane : {&e,&b}) {
+        float value = lane == &e ? 1.f : -1.5f;
+        lane->tmp_f32 = gpu.upload(std::vector<float>(kHidden,value));
+        lane->tmp_bf16 = gpu.upload(std::vector<uint16_t>(kHidden,f32_to_bf16(value)));
+        lane->x_norm = gpu.alloc<uint16_t>(rounds*3*kHidden);
+    }
+    start_prefill_worker(e);
+    for (unsigned fault : {UINT32_MAX,0u,2u,17u}) {
+        PipeState pipe;
+        e.pipe = b.pipe = &pipe;
+        local.fail_at = fault;
+        local.calls = 0;
+        clear_device_error(e);
+        CHECK(hipStreamSynchronize(gpu.stream) == hipSuccess);
+        CHECK(hipStreamSynchronize(second) == hipSuccess);
+        std::memset(e.signals,0,2*sizeof(PipeSignals));
+        auto run = [&](Engine &lane) {
+            CHECK(hipSetDevice(device) == hipSuccess);
+            ops::set_ctx(lane.stream,lane.device_error);
+            for (unsigned i = 0; i < rounds; ++i) {
+                auto *dst = lane.x_norm+3*i*kHidden;
+                auto status = allreduce_f32_to_bf16(lane,lane.tmp_f32,dst,kHidden);
+                if (status == HM_ENGINE_OK && (i%3 || !lane.owner))
+                    status = allgather_columns(lane,lane.tmp_bf16,16,8,0,24,dst+kHidden,ShardSplit::Rows);
+                if (status == HM_ENGINE_OK)
+                    status = allreduce_bf16_inplace(lane,lane.tmp_bf16,kHidden/2,dst+2*kHidden);
+                if (status != HM_ENGINE_OK) return pipe.turns.cancel(status);
+                status = pipe.turns.boundary(lane.owner != nullptr);
+                if (status != HM_ENGINE_OK) return status;
+            }
+            return HM_ENGINE_OK;
+        };
+        hm_engine_status_t other = HM_ENGINE_OK;
+        std::thread thread([&] { other = run(b); });
+        auto status = run(e);
+        thread.join();
+        auto drained = drain_pipe(e);
+        CHECK(hipStreamSynchronize(second) == hipSuccess);
+        auto check = check_device_error(e);
+        e.pipe = b.pipe = nullptr;
+        if (fault != UINT32_MAX) {
+            CHECK((status == HM_ENGINE_E_RDMA || other == HM_ENGINE_E_RDMA || drained == HM_ENGINE_E_RDMA) &&
+                  local.calls == fault+1 && check == HM_ENGINE_E_HIP);
+            continue;
+        }
+        CHECK(status == HM_ENGINE_OK && other == HM_ENGINE_OK && drained == HM_ENGINE_OK && check == HM_ENGINE_OK);
+        for (auto *lane : {&e,&b}) {
+            auto out = gpu.download(lane->x_norm,rounds*3*kHidden);
+            auto expected = f32_to_bf16(lane == &e ? 1.f : -1.5f);
+            for (unsigned i = 0; i < rounds; ++i) {
+                auto *row = out.data()+3*i*kHidden;
+                for (unsigned j = 0; j < kHidden; ++j) CHECK(row[j] == expected);
+                for (unsigned j = 0; j < kHidden/2; ++j) CHECK(row[2*kHidden+j] == expected);
+                if (i%3 || !lane->owner)
+                    for (unsigned j = 0; j < 16*24; ++j)
+                        CHECK(row[kHidden+j] == (j%24 < 8 ? expected : (j%24/8)*257));
+            }
+        }
+    }
+    clear_device_error(e);
+    stop_prefill_worker(e);
+    CHECK(hipStreamDestroy(second) == hipSuccess);
+    CHECK(hipHostFree(e.gather_buf) == hipSuccess && hipHostFree(e.signals) == hipSuccess);
+    for (auto p : local.mapped) CHECK(hipHostFree(p) == hipSuccess);
+}
+
 static void test_multi_attention() {
     for (unsigned cr : {0u,1u,2u}) {
         AttentionBatch batch;
@@ -2491,28 +4055,104 @@ static void test_multi_attention() {
             CHECK(a.slot == 63-i && a.span == pos+1 && a.start == 0);
             CHECK(a.groups == (cr ? (pos+1)/cr : 0));
             CHECK(a.offset+a.span+a.groups == batch.keys && batch.width == a.span+a.groups);
+            CHECK(a.first_group == (cr == 1 ? i : 0));
+            CHECK(batch.completed == (cr == 1 ? i+1 : 0));
         }
-        CHECK(!batch.append({0,64,1,0,0},cr));
+        for (unsigned i = 64; i < 256; ++i)
+            CHECK(batch.append({i,i,1,32768,int(i)},cr));
+        CHECK(!batch.append({0,256,1,0,0},cr));
+    }
+    int lh,lw,vh,vw;
+    CHECK(plan_image_grid(1008,840,&lh,&lw,&vh,&vw) == 502);
+    for (unsigned n : {512u,513u}) {
+        AttentionBatch batch;
+        CHECK(batch.append({0,0,n,0,0},1));
+        for (unsigned i = 1; i <= 6; ++i) CHECK(batch.append({i,batch.rows,1,4095,int(i)},1));
+        CHECK(batch.keys == n*2+3840 && batch.entries[0].dense == (n == 513));
+        CHECK(batch.reserved == (n == 512 ? 4864u : 267009u));
+        auto other = batch;
+        CHECK(batch.same_layout(other));
+        std::swap(other.entries[1].slot,other.entries[2].slot);
+        CHECK(!batch.same_layout(other));
+        std::vector<int32_t> map(2*n);
+        std::iota(map.begin(),map.end(),0);
+        unsigned picks[kIndexTopK];
+        for (unsigned j = 0; j < kIndexTopK; ++j) picks[j] = n-1-j;
+        for (unsigned j = 0; j < kIndexTopK; ++j)
+            CHECK(ops::shared_kv_index(n-1,128+j,0,n,1,batch.entries[0].dense ? picks : nullptr,
+                                      map.data()) == int(n+(n == 512 ? j : picks[j])));
+    }
+    // A 622-position image plus 9 or 10 text rows crosses the joint
+    // attention limit with six 4K decoders. A rejected append must be atomic.
+    for (unsigned n : {631u,632u,968u,1024u}) {
+        for (unsigned cr : {1u,2u}) {
+            AttentionBatch batch;
+            const unsigned first = cr == 1 ? 513*n : n+n/2;
+            bool fits = batch.append({0,0,n,0,0},cr);
+            CHECK(fits == (first <= kAttnBatchWidth));
+            for (unsigned j = 1; fits && j <= 6; ++j) {
+                auto before = batch;
+                fits = batch.append({j,batch.rows,1,4095,int(j)},cr);
+                CHECK(fits == (first+640*j <= kAttnBatchWidth));
+                if (!fits) {
+                    CHECK(batch.keys == before.keys && batch.size == before.size &&
+                          batch.windows == before.windows && batch.rows == before.rows);
+                } else {
+                    CHECK(batch.reserved == first+640*j && batch.windows == n+128*j);
+                    CHECK(batch.keys == n+n/cr+640*j);
+                    CHECK(batch.entries[j].window_offset == before.windows);
+                }
+            }
+            CHECK(fits == (cr == 2 || n == 631));
+            CHECK(n+n/cr <= kSoloKvWidth);
+        }
     }
     AttentionBatch overflow;
-    CHECK(!overflow.append({0,0,1,HM_CONTEXT_MAX-1,0},2));
+    AttentionBatch long_batch;
+    for (unsigned i = 0; i < 256; ++i) {
+        unsigned count = i < 64 ? 3 : 2;
+        CHECK(long_batch.append({i,long_batch.rows,count,HM_CONTEXT_MAX-count,int(i)},2));
+        CHECK(long_batch.entries[i].groups == kIndexTopK && long_batch.entries[i].selected);
+    }
+    CHECK(long_batch.rows == 576 && long_batch.keys == kAttnBatchWidth);
     CHECK(overflow.append({0,0,3,127,0},2));
     CHECK(overflow.append({1,3,2,130,1},2));
     CHECK(overflow.entries[1].start == 3 && overflow.entries[1].span == 129);
     CHECK(overflow.keys == 130+65+129+66 && overflow.width == 194);
+    CHECK(overflow.entries[1].first_group == 2 && overflow.completed == 3 && overflow.max_groups == 66);
+    for (unsigned cr : {1u,2u}) {
+        AttentionBatch many;
+        unsigned total = 0;
+        for (unsigned slot = 0; slot < 256; ++slot) {
+            const unsigned p = 4090+slot, cnt = 1+slot%3;
+            CHECK(many.append({slot,many.rows,cnt,p,int(slot)},cr));
+            const auto &item = many.entries[slot];
+            for (unsigned j = 0; j < cnt; ++j) {
+                if ((p+j+1)%cr) continue;
+                CHECK(item.first_group+j/cr == total);
+                ++total;
+            }
+            CHECK(total == many.completed);
+        }
+    }
     if (!gpu_tests()) return;
 
     ReductionOracle gpu;
     auto &e = gpu.e;
-    constexpr unsigned rows = 6, heads = 16, slots = 3;
-    const Run runs[] = {{0,0,1,0,2},{1,1,3,127,0},{2,4,2,130,1}};
+    // Include a fresh sequence, a partial pair across a page boundary,
+    // a saturated run and a compact (more than 16K keys) late index.
+    constexpr unsigned rows = 10, heads = 16, slots = 5, max_pos = 32768;
+    const Run runs[] = {{0,0,1,0,2},{1,1,3,127,0},{2,4,2,130,1},
+                        {3,6,2,4095,4},{4,8,2,max_pos-2,3}};
     SeqState seq[slots];
+    unsigned page_count = 0;
     std::vector<unsigned> tables(slots*kPageTableStride,UINT32_MAX), pos;
     for (const auto &r : runs) {
         auto &s = seq[r.seqslot];
         s.slot = r.seqslot;
-        s.pages = {unsigned(2*s.slot),unsigned(2*s.slot+1)};
-        std::copy_n(s.pages.data(),2,tables.data()+s.slot*kPageTableStride);
+        s.pages.resize((r.p0+r.count+kWindow-1)/kWindow);
+        for (auto &p : s.pages) p = page_count++;
+        std::copy(s.pages.begin(),s.pages.end(),tables.data()+s.slot*kPageTableStride);
         for (unsigned i = 0; i < r.count; ++i) pos.push_back(r.p0+i);
     }
     for (auto &s : seq) e.slot_seq.push_back(&s);
@@ -2520,8 +4160,18 @@ static void test_multi_attention() {
     e.row_pos_dev = gpu.upload(pos);
     e.page_table_dev = gpu.upload(tables);
     e.seq_page_table_tmp = gpu.alloc<unsigned>(rows*kPageTableStride);
-    e.kv_page_slot_count = slots*2;
-    e.kv_pages = gpu.alloc<uint8_t>(slots*2*HM_KV_PAGE_BYTES);
+    e.kv_page_slot_count = page_count;
+    std::vector<uint8_t> initial(size_t(page_count)*HM_KV_PAGE_BYTES,0x38);
+    for (unsigned p = 0; p < page_count; ++p) {
+        auto *page = initial.data()+size_t(p)*HM_KV_PAGE_BYTES;
+        for (unsigned r = 0; r < HM_PAGE_ROWS; ++r) {
+            auto *key = page+HM_PAGE_KEY_OFFSET+r*HM_KEY_BYTES;
+            for (unsigned i = 0; i < 64; ++i) key[i] = (p*83+r*7+i*17)&255;
+            std::fill_n(key+64,4,122);
+            page[r*HM_LATENT_BYTES] = uint8_t(p+r);
+        }
+    }
+    e.kv_pages = gpu.upload(initial);
     e.comp_state = gpu.alloc<float>(slots*12*kKVDim);
     e.comp_in = gpu.alloc<uint16_t>(rows*kKVDim);
     e.comp_latent = gpu.alloc<uint16_t>(rows*kKVDim);
@@ -2540,13 +4190,24 @@ static void test_multi_attention() {
     e.packed_qkv = gpu.alloc<uint8_t>(rows*kWindowBytes);
     e.window_tmp = gpu.alloc<uint8_t>((rows+kWindow)*kWindowBytes);
     e.window_ring = gpu.alloc<uint8_t>(slots*kSpecSnapWinBytes);
+    CHECK(hipHostMalloc(&e.attention_batches,kLayers*sizeof(AttentionBatch),
+                        hipHostMallocMapped | hipHostMallocCoherent) == hipSuccess);
     e.spec_snap = gpu.alloc<uint8_t>(kSpecSnapBytes);
-    e.attn_kv = gpu.alloc<uint16_t>(kAttnBatchWidth*kKVDim);
-    e.attn_idx = gpu.alloc<int32_t>(kAttnBatchWidth);
+    static_assert(slots*(kWindow-1)+rows*(1+kIndexTopK) <= kSoloKvWidth);
+    e.attn_kv = gpu.alloc<uint16_t>(kSoloKvWidth*kKVDim);
+    e.attn_idx = gpu.alloc<int32_t>(kSoloKvWidth);
     e.attn_idx_batch = gpu.alloc<int32_t>(rows*(kIndexTopK+kWindow));
     e.attn_packed = gpu.alloc<uint8_t>(rows*heads*kWindowBytes);
     e.attn_out_x = gpu.alloc<uint16_t>(rows*kHidden);
-    e.tmp_bf16 = gpu.alloc<uint16_t>(rows*kHidden);
+    e.tmp_bf16 = gpu.alloc<uint16_t>(kTmpBf16Bytes/2);
+    e.tmp_f32 = gpu.alloc<float>(kTmpF32Bytes/4);
+    e.tmp_f32_bytes = kTmpF32Bytes;
+    e.index_scratch = reinterpret_cast<unsigned *>(e.tmp_bf16);
+    e.index_logits = gpu.alloc<float>(rows*max_pos);
+    e.index_lengths = gpu.alloc<unsigned>(rows);
+    e.index_q_bf16 = gpu.alloc<uint16_t>(rows*kIndexHeads*kIndexDim);
+    e.index_q_packed = gpu.alloc<unsigned>(rows*kIndexHeads*HM_KEY_BYTES/4);
+    e.index_weights = gpu.alloc<float>(rows*kIndexHeads);
     auto matrix = [&](unsigned n, unsigned k) {
         std::vector<uint16_t> data(n*k);
         for (unsigned i = 0; i < data.size(); ++i)
@@ -2555,6 +4216,7 @@ static void test_multi_attention() {
         w.ptr = reinterpret_cast<const uint8_t *>(gpu.upload(data));
         w.rows = n;
         w.cols = k;
+        w.dtype = DType::BF16;
         w.replicated = true;
         return w;
     };
@@ -2565,6 +4227,8 @@ static void test_multi_attention() {
     l.wq_b = matrix(heads*kHeadDim,kQLora);
     l.wkv = l.comp_wkv = l.comp_wgate = matrix(kKVDim,kHidden);
     l.idx_wk = matrix(kIndexDim,kKVDim);
+    l.idx_wq_b = matrix(kIndexHeads*kIndexDim,kQLora);
+    l.idx_wproj = matrix(kIndexHeads,kHidden);
     l.q_norm = l.kv_norm = l.idx_k_norm = l.comp_norm = matrix(kQLora,1);
     l.wo_a = matrix(l.n_groups*kOLora,kGroupRows);
     l.wo_b = matrix(kHidden,l.n_groups*kOLora);
@@ -2573,10 +4237,10 @@ static void test_multi_attention() {
     std::vector<uint8_t> ring(slots*kSpecSnapWinBytes);
     for (unsigned i = 0; i < ring.size(); ++i)
         ring[i] = i%kWindowBytes < 512 ? 0x28+(i/kWindowBytes)%17 : 127;
-    for (int layer : {0,2,20}) {
+    for (int layer : {0,2,20,24}) {
         auto reset = [&] {
             CHECK(hipMemcpy(e.window_ring,ring.data(),ring.size(),hipMemcpyHostToDevice) == hipSuccess);
-            CHECK(hipMemset(e.kv_pages,0x38,slots*2*HM_KV_PAGE_BYTES) == hipSuccess);
+            CHECK(hipMemcpy(e.kv_pages,initial.data(),initial.size(),hipMemcpyHostToDevice) == hipSuccess);
             CHECK(hipMemset(e.comp_state,0,slots*12*kKVDim*sizeof(float)) == hipSuccess);
         };
         reset();
@@ -2587,8 +4251,10 @@ static void test_multi_attention() {
         auto batched = gpu.download(direct,rows*kHidden);
         auto state = gpu.download(e.comp_state,slots*12*kKVDim);
         auto updated = gpu.download(e.window_ring,ring.size());
-        auto pages = gpu.download(e.kv_pages,slots*2*HM_KV_PAGE_BYTES);
-        auto saved = gpu.download(e.spec_snap+layer*kWindow*kWindowBytes,rows*kWindowBytes);
+        auto pages = gpu.download(e.kv_pages,initial.size());
+        auto picks = layer ? gpu.download(e.topk_pos,rows*kIndexTopK) : std::vector<unsigned>{};
+        auto candidates = layer == 20 ? gpu.download(e.cand_ids,rows*kCandidateBlocks) : std::vector<unsigned>{};
+        auto saved = gpu.download(e.spec_snap+layer*kSpecBatchRows*kWindowBytes,rows*kWindowBytes);
         for (const auto &r : runs) {
             if (r.count == 1) continue;
             for (unsigned j = 0; j < r.count; ++j) {
@@ -2612,7 +4278,10 @@ static void test_multi_attention() {
         CHECK(gpu.download(e.window_ring,ring.size()) == updated);
         CHECK(gpu.download(e.comp_state,state.size()) == state);
         CHECK(gpu.download(e.kv_pages,pages.size()) == pages);
+        if (layer) CHECK(gpu.download(e.topk_pos,picks.size()) == picks);
+        if (layer == 20) CHECK(gpu.download(e.cand_ids,candidates.size()) == candidates);
     }
+    CHECK(hipHostFree(e.attention_batches) == hipSuccess);
 }
 
 static void test_engram_pipeline() {
@@ -2625,7 +4294,6 @@ static void test_engram_pipeline() {
     auto &e = gpu.e;
     constexpr unsigned rows = 2*kEngramChunkRows+3, base = 7;
     e.eng_reader[0] = reinterpret_cast<hm_engram_reader_t *>(&job);
-    e.eng_payload_dev = gpu.alloc<uint8_t>(kEngramPayloadBytes);
     e.eng_embed = gpu.alloc<uint16_t>(kEngramEmbedBytes/2);
     e.eng_kv_bf16 = gpu.alloc<uint16_t>(kEngramKvBytes/2);
     e.tmp_f32 = gpu.alloc<float>(kTmpF32Bytes/4);
@@ -2636,8 +4304,12 @@ static void test_engram_pipeline() {
     w.ptr = gpu.upload(std::vector<uint8_t>(25600*2048,0x38));
     scales.ptr = gpu.upload(std::vector<uint8_t>(800*64,116));
     norm.ptr = reinterpret_cast<uint8_t *>(x);
-    job.ready[0] = 1;
-    job.payloads[0].resize((rows+base)*8*HM_ENGRAM_ROW_SLOT_BYTES);
+    job.ready[0] = rows+base;
+    const unsigned bytes = (rows+base)*8*HM_ENGRAM_ROW_SLOT_BYTES;
+    uint8_t *landing = nullptr;
+    CHECK(hipHostMalloc(&landing,bytes,hipHostMallocCoherent | hipHostMallocMapped) == hipSuccess);
+    job.payloads[0] = {landing,bytes};
+    CHECK(hipHostGetDevicePointer(reinterpret_cast<void **>(&job.mapped[0]),landing,0) == hipSuccess);
     for (unsigned i = 0; i < (rows+base)*8; ++i) {
         auto *slot = job.payloads[0].data()+i*HM_ENGRAM_ROW_SLOT_BYTES;
         std::fill_n(slot,256,0x28+(i/8)%23);
@@ -2654,6 +4326,7 @@ static void test_engram_pipeline() {
     e.pingpong = true;
     start_prefill_worker(e);
     CHECK(execute() == reference && gpu.local.calls == 6);
+    CHECK(hipHostFree(landing) == hipSuccess);
 }
 
 static void test_spin_sync() {
@@ -2682,6 +4355,233 @@ static void test_spin_sync() {
     CHECK(hipStreamDestroy(stream) == hipSuccess);
 }
 
+// A deterministic causal model exercises the same reads and ring overwrites
+// as late attention. Bitwise parity here checks the schedule independently
+// of device numerics. Dead rows stay poisoned, including across chunk edges.
+static void test_yoco() {
+    struct Case { unsigned end, first, prologue, seed_blocks; };
+    for (auto [end,first,prologue,seeds] : {Case{3975,1536,1409,3},Case{4096,1664,1537,2},
+             Case{8192,5760,5633,2},Case{65536,63104,62977,2},Case{69650,67200,67073,3}}) {
+        CHECK(YocoPlan::begin(21,end) == first && YocoPlan::begin(21,end)-127 == prologue);
+        CHECK(YocoPlan::begin(39,end) == end/128*128-128);
+        for (unsigned resume : {0u,end/128*128-128}) {
+            const unsigned prefix = end/128*128;
+            struct Trace {
+                std::vector<uint32_t> checkpoints, logits, tokens;
+                unsigned seed_blocks = 0, skipped = 0;
+            };
+            auto run = [&](bool enabled) {
+                Trace t;
+                Engine e;
+                e.yoco_skip = enabled;
+                std::array<std::array<uint32_t,kWindow>,kLayers> ring{};
+                std::array<uint32_t,kWindow> draft{};
+                std::array<uint32_t,kLayers> sum{};
+                for (unsigned start = 0; start < end;) {
+                    unsigned limit = resume && start < resume ? resume : end;
+                    unsigned stop = std::min(start+4096,limit), n = stop-start;
+                    auto &p = e.plan;
+                    p.clear();
+                    p.slots.resize(1);
+                    auto &s = p.slots[0];
+                    s.kind = 1;
+                    s.total_prompt_tokens = end;
+                    s.late_flags = 1;
+                    for (unsigned i = start; i < stop; ++i)
+                        p.rows.push_back({5,i,23,0,0,UINT32_MAX,unsigned(i+1 == end ? 3 : 1)});
+                    YocoPlan y(p,start,prefix > start ? prefix : 0,enabled && start >= resume);
+                    std::vector<uint32_t> h(n), next(n), taps(n);
+                    for (unsigned i = 0; i < n; ++i) h[i] = (start+i)*197u+17;
+                    bool late = false;
+                    for (int layer = 21; layer < kLayers; ++layer) {
+                        std::fill(next.begin(),next.end(),0xdeadbeefu);
+                        auto spans = y.spans(layer,0,n);
+                        for (auto span : spans) {
+                            late = true;
+                            for (unsigned r = span.first; r < span.first+span.count; ++r) {
+                                unsigned q = start+r, col = q%kWindow;
+                                uint32_t kv = h[r]*33u+unsigned(layer);
+                                sum[layer] += kv-ring[layer][col];
+                                ring[layer][col] = kv;
+                                if (span.kv_only) continue;
+                                next[r] = h[r]*65537u + sum[layer];
+                                if (layer >= 37) taps[r] = taps[r]*3u+h[r];
+                                if (q+1 == prefix || q+1 == end)
+                                    t.checkpoints.insert(t.checkpoints.end(),ring[layer].begin(),ring[layer].end());
+                            }
+                        }
+                        h.swap(next);
+                    }
+                    if (enabled && start >= resume) CHECK(late == (stop > prologue));
+                    if (!late) ++t.skipped;
+                    for (auto span : y.seeds(n)) {
+                        CHECK(span.first%64 == 0 && span.first+span.count <= n);
+                        if (start >= resume) t.seed_blocks += (span.count+63)/64;
+                        for (unsigned i = span.first; i < span.first+span.count; ++i) {
+                            unsigned q = start+i;
+                            draft[q%128] = taps[i];
+                            if (q+1 == prefix || q+1 == end) {
+                                t.checkpoints.insert(t.checkpoints.end(),draft.begin(),draft.end());
+                                t.logits.push_back(h[i]);
+                                t.tokens.push_back(h[i]%kVocab);
+                            }
+                        }
+                    }
+                    start = stop;
+                }
+                return t;
+            };
+            auto full = run(false), sparse = run(true);
+            CHECK(full.logits == sparse.logits && full.tokens == sparse.tokens);
+            CHECK(full.checkpoints == sparse.checkpoints);
+            if (!resume) {
+                CHECK(sparse.seed_blocks == seeds);
+                CHECK(sparse.skipped == prologue/4096);
+            }
+        }
+    }
+    StepPlan p;
+    p.slots.resize(1);
+    auto &s = p.slots[0];
+    s.kind = s.late_flags = 1;
+    s.total_prompt_tokens = 65536;
+    p.rows.resize(4096);
+    p.rows.back().flags = 3;
+    p.rows.back().abs_pos = 4095;
+    CHECK(YocoPlan(p,0,2048,true).spans(39,0,4096).size() == 4);
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        auto bad = p;
+        if (mode == 0) bad.slots[0].total_prompt_tokens = 0;
+        if (mode == 1) bad.slots[0].late_flags = 0;
+        if (mode == 2) bad.slots.emplace_back();
+        if (mode == 3) bad.spec_verify = 1;
+        if (mode == 4) bad.n_image_rows = 1;
+        CHECK(!YocoPlan(bad,0,0,true).active());
+    }
+    p.rows.back().flags = 1;
+    p.slots[0].total_prompt_tokens = 4096;
+    auto windows = YocoPlan(p,0,3968,true).seeds(4096);
+    CHECK(windows.size() == 1 && windows.begin()->first == 3840 && windows.begin()->count == 256);
+    // Even unaligned chunk starts keep the original block size and never
+    // project stale layer-39 taps at either edge of a retained block.
+    for (unsigned start = 0; start < 128; ++start) {
+        YocoPlan plan(p,start,2048,true);
+        for (auto span : plan.seeds(4096-start)) {
+            auto dead = plan.seed_padding(span);
+            for (unsigned r = span.first; r < span.first+span.count; ++r) {
+                unsigned pos = r+start;
+                bool live = (pos >= 1920 && pos < 2048) || (pos >= 3968 && pos < 4096);
+                unsigned padded = 0;
+                for (auto gap : dead) padded += r >= gap.first && r < gap.first+gap.count;
+                CHECK(padded == unsigned(!live));
+            }
+        }
+    }
+}
+
+static void test_raw_gather() {
+    for (auto split : {ShardSplit::Rows, ShardSplit::Block32, ShardSplit::Kv}) {
+        unsigned cols = split == ShardSplit::Kv ? kKVDim :
+                        split == ShardSplit::Block32 ? kQLora : kMtpExperts;
+        for (unsigned rows : {1u, 16u, 4096u}) {
+            size_t next = 0;
+            for (unsigned r = 0; r < 3; ++r) {
+                auto start = [&](unsigned rank) {
+                    if (split == ShardSplit::Rows) return split_rows_any_offset(cols,rank);
+                    if (rank == 3) return int(cols);
+                    if (split == ShardSplit::Block32) return split32_offset(cols,rank);
+                    return split32_offset(kQLora+kKVDim,rank)-split32_offset(kQLora,rank);
+                };
+                unsigned offset = start(r), n = start(r+1)-offset;
+                RawGather gather{};
+                CHECK(gather.layout(split,r,rows,n,offset,cols,2));
+                CHECK(gather.offsets[r] == next && gather.bytes[r] == size_t(n)*rows*2);
+                next += gather.bytes[r];
+                CHECK(!gather.layout(split,r,rows,n,offset+1,cols,2));
+                CHECK(!gather.layout(split,r,rows,n+1,offset,cols,2));
+            }
+            CHECK(next == size_t(cols)*rows*2);
+        }
+    }
+    RawGather gather{};
+    CHECK(!gather.layout(ShardSplit::Rows,3,1,1,0,3,4));
+    CHECK(!gather.layout(ShardSplit::Rows,0,0,1,0,3,4));
+    CHECK(!gather.layout(ShardSplit::Rows,0,kMaxRows,kHidden,0,3*kHidden,4));
+}
+
+static void test_pipe_turns() {
+    // Reproduce asymmetric Engram tails, a prefix endpoint on A and an empty
+    // A on late layers. The transport order must be independent of CPU timing.
+    for (unsigned rank = 0; rank < 3; ++rank) {
+        PipeTurns turns;
+        std::vector<unsigned> submission, expected;
+        auto length = [](unsigned phase, unsigned lane) {
+            return (phase*(lane+2)+lane)%9;
+        };
+        auto run = [&](unsigned lane) {
+            for (unsigned phase = 0; phase < 120; ++phase) {
+                for (unsigned i = 0; i < length(phase,lane); ++i) {
+                    if (rank == lane) std::this_thread::yield();
+                    CHECK(turns.submit(lane,[&] {
+                        submission.push_back(phase*100+i*2+lane);
+                        return HM_ENGINE_OK;
+                    }) == HM_ENGINE_OK);
+                }
+                CHECK(turns.boundary(lane) == HM_ENGINE_OK);
+            }
+        };
+        std::thread b(run,1);
+        run(0);
+        b.join();
+        for (unsigned phase = 0; phase < 120; ++phase)
+            for (unsigned i = 0; i < 9; ++i)
+                for (unsigned lane = 0; lane < 2; ++lane)
+                    if (i < length(phase,lane)) expected.push_back(phase*100+i*2+lane);
+        CHECK(submission == expected);
+    }
+    PipeTurns stopped;
+    std::thread b([&] {
+        CHECK(stopped.submit(1,[] { return HM_ENGINE_OK; }) == HM_ENGINE_E_RDMA);
+        CHECK(stopped.boundary(1) == HM_ENGINE_E_RDMA);
+    });
+    CHECK(stopped.submit(0,[] { return HM_ENGINE_E_RDMA; }) == HM_ENGINE_E_RDMA);
+    b.join();
+    CHECK(valid_signal(23,23) && !valid_signal(22,23) && !valid_signal(24,23));
+    CHECK(!valid_signal(HM_RDMA_SIGNAL_ERROR,23));
+    CHECK(!valid_signal(HM_RDMA_SIGNAL_ERROR,HM_RDMA_SIGNAL_ERROR));
+    CHECK(!valid_signal(0,0));
+}
+
+static void test_compute_lane() {
+    ComputeLane worker;
+    auto caller = std::this_thread::get_id();
+    std::thread::id other;
+    unsigned starts = 0;
+    CHECK(worker.start([]() noexcept { return HM_ENGINE_E_HIP; }) == HM_ENGINE_E_HIP);
+    CHECK(worker.start([&]() noexcept {
+        ++starts;
+        other = std::this_thread::get_id();
+        return HM_ENGINE_OK;
+    }) == HM_ENGINE_OK);
+    CHECK(starts == 1 && other != caller);
+    for (unsigned i = 0; i < 1000; ++i) {
+        PipeTurns turns;
+        unsigned written[2]{};
+        auto launch = [&](unsigned lane) noexcept {
+            CHECK(std::this_thread::get_id() == (lane ? other : caller));
+            written[lane] = i+1;
+            if (i%20 == lane) return turns.cancel(HM_ENGINE_E_RDMA);
+            return turns.boundary(lane);
+        };
+        CHECK(worker.run(launch) == (i%20 < 2 ? HM_ENGINE_E_RDMA : HM_ENGINE_OK));
+        CHECK(written[0] == i+1 && written[1] == i+1);
+    }
+    CHECK(starts == 1);
+    worker.stop();
+    auto stopped = [](unsigned) noexcept { return HM_ENGINE_OK; };
+    CHECK(worker.run(stopped) == HM_ENGINE_E_PROTOCOL);
+}
+
 static void test_prefill_schedule() {
     Engine e;
     uint16_t attention = 0;
@@ -2697,25 +4597,36 @@ static void test_prefill_schedule() {
         CHECK(split.finish(e, fp32 ? static_cast<void *>(&moe) : &attention,
                            &attention, nullptr) == HM_ENGINE_E_RDMA);
     }
-    CHECK(e.pingpong_min == 1024 && e.grouped_min == 65);
+    CHECK(e.pingpong_min == 256 && e.grouped_min == 65);
     e.plan.slots.resize(1);
     e.plan.slots[0].kind = 1;
-    CHECK(!split_prefill(e,1023) && split_prefill(e,1024));
+    CHECK(!split_prefill(e,255) && split_prefill(e,256));
     e.pingpong_min = 1;
-    CHECK(!split_prefill(e,1) && split_prefill(e,2));
+    CHECK(!split_prefill(e,1) && !split_prefill(e,255) && split_prefill(e,256));
     for (auto name : {"HALOMESH_MOE_GROUPED_MIN_M", "HALOMESH_PREFILL_PINGPONG_MIN"}) {
         auto *old = std::getenv(name);
         std::string saved = old ? old : "";
         bool grouped = std::strcmp(name, "HALOMESH_MOE_GROUPED_MIN_M") == 0;
         for (unsigned n : {0u, 1u, 16u, 17u, 65u, 1024u, 2048u, 4096u, 4097u}) {
             CHECK(setenv(name, std::to_string(n).c_str(), 1) == 0);
-            CHECK(runtime_options(e) == (n >= (grouped ? 17u : 1u) && n <= 4096));
+            CHECK(runtime_options(e) == (n >= (grouped ? 17u : 1u) && n <= (grouped ? 4096u : 8192u)));
         }
         CHECK((old ? setenv(name, saved.c_str(), 1) : unsetenv(name)) == 0);
     }
-    for (uint32_t rows : {1024u, 1025u, 1971u, 2048u, 2049u, 4095u, 4096u}) {
+    // Leave at least one full page of work on each lane, even one row past a page.
+    for (unsigned rows = 2*kWindow; rows <= kMaxRows; ++rows) {
+        PrefillSchedule schedule{rows,2};
+        for (unsigned b = 0; b < 2; ++b)
+            CHECK(schedule.count(b) >= kWindow && schedule.count(b) <= kAttnBatchRows);
+        CHECK(schedule.count(0)%kWindow == 0);
+        CHECK(schedule.count(0)+schedule.count(1) == rows);
+        CHECK(std::abs(int(schedule.count(0))-int(schedule.count(1))) <= kWindow);
+    }
+    for (uint32_t rows : {256u, 257u, 1024u, 1025u, 1971u, 2048u, 2049u, 3975u, 4095u, 4096u, 8192u}) {
         PrefillSchedule schedule{rows, 2};
         CHECK(schedule.begin(0) == 0 && schedule.begin(1) == schedule.count(0));
+        CHECK(schedule.begin(1)%128 == 0);
+        if (rows == 3975) CHECK(schedule.count(0) == 2048 && schedule.count(1) == 1927);
         CHECK(schedule.count(0) <= kAttnBatchRows && schedule.count(1) <= kAttnBatchRows);
         CHECK(schedule.begin(1) + schedule.count(1) == rows);
         int pending = -1, completed[2] = {-1, -1}, kv_layer = -1, calls = 0;
@@ -2746,27 +4657,418 @@ static void test_prefill_schedule() {
 }
 
 static void test_spec_window_rollback() {
-    std::vector<uint8_t> snap(kSpecSnapWinBytes);
-    for (unsigned start = kWindow; start < 2*kWindow; ++start) {
-        for (unsigned rows : {128u, 129u}) {
-            unsigned layer = start%kLayers;
-            auto *base = snap.data() + size_t(layer)*kWindow*kWindowBytes;
-            for (unsigned i = 0; i < kWindow; ++i) base[i*kWindowBytes] = 255-i;
-            auto *anchor = spec_window_anchor(snap.data(), layer, start, rows);
-            if (anchor) *anchor = 1;
-            for (unsigned keep = 1; keep <= rows; ++keep) {
-                uint8_t ring[kWindow]{}, expected[kWindow]{};
-                for (unsigned i = 0; i < kWindow; ++i) ring[i] = expected[i] = 255-i;
-                for (unsigned i = 0; i < rows; ++i) {
-                    ring[(start+i)%kWindow] = i+1;
-                    if (i < keep) expected[(start+i)%kWindow] = i+1;
-                }
-                for (unsigned i = keep; i < rows; ++i) {
-                    unsigned slot = (start+i)%kWindow;
-                    ring[slot] = base[slot*kWindowBytes];
-                }
-                CHECK(!std::memcmp(ring, expected, sizeof(ring)));
+    for (unsigned start = 0; start < 2*kWindow; ++start) {
+        for (unsigned rows : {2u,128u,129u,255u,256u,257u,513u}) {
+            std::array<unsigned,kWindow> initial{};
+            for (unsigned i = 0; i < std::min<unsigned>(kWindow,start); ++i)
+                initial[(start-1-i)%kWindow] = start-i;
+            auto all = initial;
+            unsigned journal[kSpecMaxRows];
+            for (unsigned i = 0; i < rows; ++i) {
+                auto &t = all[(start+i)%kWindow];
+                journal[i] = i < kWindow ? initial[(start+i)%kWindow] : start+i+1-kWindow;
+                CHECK(t == journal[i]);
+                t = start+i+1;
             }
+            auto expected = initial;
+            for (unsigned keep = 1; keep <= rows; ++keep) {
+                expected[(start+keep-1)%kWindow] = start+keep;
+                auto ring = all;
+                for (unsigned j = 0; j < journal_restore_count(rows-keep); ++j)
+                    ring[(start+keep+j)%kWindow] = journal[keep+j];
+                CHECK(ring == expected);
+            }
+        }
+    }
+    Engine e;
+    std::vector<uint32_t> pages(5,UINT32_MAX);
+    e.kv_page_refcount.assign(5,1);
+    pages[0] = 0;
+    SpecPages saved(pages,127,513);
+    for (unsigned p = 1; p < 5; ++p) pages[p] = p;
+    CHECK(saved.rollback(pages,e,1) && e.kv_free_pages.size() == 4);
+    for (unsigned p = 1; p < 5; ++p) CHECK(pages[p] == UINT32_MAX);
+}
+
+static void test_snapshot_files() {
+    namespace fs = std::filesystem;
+    char name[] = HM_TEST_BUILD_DIR "/prefix-XXXXXX";
+    CHECK(mkdtemp(name));
+    fs::path root(name);
+    Engine e;
+    e.w.dfly = std::make_unique<ModelWeights::DflyW>();
+    SnapshotFiles files(name,e);
+    CHECK(files.root >= 0);
+    PrefixKey key{0xa5};
+    key.digest[3] = 44;
+    SnapshotMeta meta{};
+    meta.history[2] = 123;
+    meta.side[0] = 3;
+    std::vector<unsigned> free{7,6,5,4,3,2,1,0}, picked;
+    CHECK(snapshot_pages(free,4,4,meta,picked));
+    CHECK((picked == std::vector<unsigned>{0,1,4,5}));
+    CHECK(!snapshot_pages(free,1,4,meta,picked));
+    CHECK(!snapshot_pages(free,4,8,meta,picked));
+    CHECK(free.size() == 8 && free.back() == 0);
+    auto h = files.header(key,256,meta);
+    CHECK(h.state_offset == 4096 && h.pages_offset == 4096+prefix_bytes(true));
+    CHECK(h.pages_count == 2 && h.file_bytes == h.pages_offset+2*(HM_KV_PAGE_BYTES+131072));
+    std::vector<uint8_t> payload(h.file_bytes-h.state_offset), stage(65537), restored;
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = uint8_t(i*17);
+    auto save = [&] {
+        size_t pos = 0;
+        return files.save(h,meta,stage,[&](void *buf, size_t n) {
+            CHECK(pos+n <= payload.size());
+            std::memcpy(buf,payload.data()+pos,n);
+            pos += n;
+            return true;
+        });
+    };
+    CHECK(save() && save() && files.scan(64).size() == 1 && files.scan(0).empty());
+    auto dir = root/"scope_00000000000000a5";
+    auto path = fs::directory_iterator(dir)->path();
+    CHECK(path.extension() == ".hmps" && fs::file_size(path) == h.file_bytes);
+    SnapshotMeta m{};
+    uint64_t bytes = 0;
+    auto load = [&](PrefixKey k, uint64_t budget) {
+        restored.clear();
+        return files.load(k,256,budget,m,stage,[&](void *buf, size_t n) {
+            auto p = static_cast<uint8_t *>(buf);
+            restored.insert(restored.end(),p,p+n);
+            return true;
+        },bytes);
+    };
+    CHECK(load(key,h.file_bytes) && restored == payload && bytes == h.file_bytes);
+    CHECK(m.history[2] == 123 && m.exact(0) && m.exact(1));
+    CHECK(!load(key,h.file_bytes-1));
+    auto wrong = key;
+    ++wrong.scope;
+    CHECK(!load(wrong,h.file_bytes));
+    CHECK(!chmod(path.c_str(),0640) && !load(key,h.file_bytes));
+    CHECK(!chmod(path.c_str(),0600) && !chmod(dir.c_str(),0750) && !load(key,h.file_bytes));
+    CHECK(!chmod(dir.c_str(),0700));
+    fs::rename(path,root/"copy");
+    fs::create_symlink(root/"copy",path);
+    CHECK(!load(key,h.file_bytes) && files.scan(64).empty());
+    fs::remove(path);
+    fs::rename(root/"copy",path);
+    fs::rename(dir,root/"real");
+    fs::create_directory_symlink(root/"real",dir);
+    CHECK(!load(key,h.file_bytes) && SnapshotFiles(dir.c_str(),e).root < 0);
+    fs::remove(dir);
+    fs::rename(root/"real",dir);
+    for (auto off : {size_t(500),size_t(520),size_t(h.pages_offset+31)}) {
+        int fd = open(path.c_str(),O_RDWR|O_CLOEXEC|O_NOFOLLOW);
+        uint8_t b;
+        CHECK(fd >= 0 && pread(fd,&b,1,off) == 1);
+        b ^= 1;
+        CHECK(pwrite(fd,&b,1,off) == 1 && close(fd) == 0);
+        CHECK(!load(key,h.file_bytes) && save());
+    }
+    fs::resize_file(path,h.file_bytes-1);
+    CHECK(!load(key,h.file_bytes) && save());
+    ++e.manifest[0];
+    SnapshotFiles stale(name,e);
+    CHECK(stale.scan(64).empty() && !fs::exists(path));
+    CHECK(!chmod(name,0755) && SnapshotFiles(name,e).root < 0);
+    CHECK(fs::remove_all(root) == 2);
+}
+
+static void test_rank_purge() {
+    for (unsigned rank : {0u,1u,2u}) {
+        hm_engine e;
+        InlinePeers peers;
+        peers.rank = rank;
+        peers.reversed = rank == 2;
+        peers.purge = 0x88bbccddaabbccddull;
+        e.cfg.rank = rank;
+        e.fabric.peer_link[0] = peers.link(0);
+        e.fabric.rdma = reinterpret_cast<hm_rdma_engine_t *>(&peers);
+        e.fabric.connected = e.fabric_ready = true;
+        e.kv_page_slot_count = 3;
+        init_pages(e);
+        e.prefixes[127].key.scope = peers.purge;
+        e.prefixes[127].pages = {acquire_page(e)};
+        auto status = rank ? hm_engine_run_worker_loop(&e) : hm_engine_purge_scope(&e,peers.purge);
+        CHECK(status == HM_ENGINE_OK && peers.calls == (rank ? 3u : 2u));
+        CHECK(e.prefixes[127].pages.empty() && e.kv_free_pages.size() == 3);
+        if (!rank) {
+            peers.calls = 0;
+            peers.corrupt = true;
+            CHECK(hm_engine_purge_scope(&e,peers.purge) == HM_ENGINE_E_PROTOCOL && e.fabric_fatal);
+        }
+    }
+}
+
+static void test_scope_purge() {
+    namespace fs = std::filesystem;
+    constexpr uint64_t a = 0x1111, b = 0x2222;
+    hm_engine e;
+    CHECK(hm_engine_purge_scope(nullptr,a) == HM_ENGINE_E_INVALID);
+    CHECK(hm_engine_purge_scope(&e,0) == HM_ENGINE_E_INVALID);
+    e.cfg.rank = 1;
+    CHECK(hm_engine_purge_scope(&e,a) == HM_ENGINE_E_INVALID);
+    e.cfg.rank = 0;
+    uint8_t raw[] = {1,2,3};
+    hm_runtime_image_t im{raw,sizeof(raw),"image/png",1,0};
+    CHECK(hm_engine_set_seq_images(&e,1,&im,1) == HM_ENGINE_OK);
+    auto &legacy = e.pending_images.at(1).front();
+    PrefixDigest key{};
+    CHECK(!legacy.scope_hash && !vision_key(legacy,{},0,key));
+    auto &cache = e.vision_cache;
+    cache.capacity = 2;
+    cache.entries[0].used = 1;
+    int h = 0,w = 0;
+    CHECK(vision_embed(e,legacy,0,0,h,w) == HM_ENGINE_E_INVALID && !cache.clock);
+    CHECK(!cache.enabled(legacy) && !cache.entries[1].used);
+    CHECK(!cache.lookup(0,key) && !cache.victim(0));
+    cache.entries[0] = {};
+    char path[] = HM_TEST_BUILD_DIR "/purge-XXXXXX";
+    CHECK(mkdtemp(path));
+    e.snapshot_files = std::make_shared<SnapshotFiles>(path,e);
+    auto &files = *e.snapshot_files;
+    std::vector<uint8_t> stage(65536);
+    std::vector<uint32_t> tokens(129,38);
+    e.kv_page_slot_count = 4;
+    init_pages(e);
+    for (unsigned i = 0; i < 2; ++i) {
+        uint64_t scope = i ? b : a;
+        im.seq_id = i+2;
+        CHECK(hm_engine_set_seq_images_scoped(&e,i+2,scope,&im,1) == HM_ENGINE_OK);
+        const auto &img = e.pending_images.at(i+2).front();
+        CHECK(img.scope_hash == scope && cache.enabled(img));
+        CHECK(vision_key(img,{},0,key) && !cache.lookup(scope,key));
+        *cache.victim(scope) = {key,++cache.clock,1,1,scope};
+        CHECK(e.divergence(scope,tokens) == UINT32_MAX);
+        auto &cp = e.prefixes[i];
+        cp.key.scope = scope;
+        CHECK(chain_page(cp.key.digest,tokens.data()));
+        cp.token_end = kWindow;
+        cp.pages = {acquire_page(e)};
+        CHECK(find_prefix(e,scope,tokens.data(),129) == i);
+        CHECK(files.save(files.header(cp.key,kWindow,{}),{},stage,[](void *,size_t) { return true; }));
+    }
+    CHECK(files.scan(2).size() == 2);
+    e.pending_prefix[7] = {a,kWindow,0};
+    SeqState live;
+    live.prefix.scope = a;
+    live.prefix_end = 512;
+    live.pages = {0};
+    ++e.kv_page_refcount[0];
+    e.seqs.emplace(4,&live);
+    // Revoke after the writer starts but before its atomic publication.
+    auto header = files.header(e.prefixes[0].key,kWindow,{});
+    bool purged = false;
+    CHECK(!files.save(header,{},stage,[&](void *,size_t) {
+        if (!purged) CHECK(hm_engine_purge_scope(&e,a) == HM_ENGINE_OK);
+        purged = true;
+        return true;
+    }));
+    CHECK(purged && !cache.entries[0].used && !cache.entries[0].scope_hash &&
+          cache.entries[0].digest == PrefixDigest{} && cache.lookup(b,key)->scope_hash == b);
+    CHECK(!e.pending_images.contains(2) && e.pending_images.contains(3));
+    CHECK(!e.pending_prefix.contains(7) && !live.prefix_end);
+    CHECK(find_prefix(e,a,tokens.data(),129) == kNoPrefix && find_prefix(e,b,tokens.data(),129) == 1);
+    CHECK(e.kv_page_refcount[0] == 1 && e.kv_page_refcount[1] == 1);
+    tokens[0]++;
+    CHECK(e.divergence(a,tokens) == UINT32_MAX && e.divergence(b,tokens) == 0);
+    auto hot = files.scan(2);
+    auto dir = fs::path(path)/"scope_0000000000001111";
+    CHECK(hot.size() == 1 && hot[0].scope_hash == b && fs::is_empty(dir));
+    CHECK(hm_engine_purge_scope(&e,a) == HM_ENGINE_OK);
+    fs::remove(dir);
+    fs::create_directory_symlink(fs::path(path)/"scope_0000000000002222",dir);
+    CHECK(hm_engine_purge_scope(&e,a) != HM_ENGINE_OK && files.scan(2).size() == 1);
+    fs::remove_all(path);
+}
+
+static void test_vision_reuse() {
+    VisionCache cache;
+    cache.capacity = 2;
+    ImageStore image;
+    image.scope_hash = 0x1111;
+    image.media_type = "image/png";
+    // Two valid 1x1 RGB PNGs differing by one red-channel level.
+    image.bytes = {137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1,8,2,0,0,0,144,119,83,
+                   222,0,0,0,15,73,68,65,84,120,1,1,4,0,251,255,0,0,0,0,0,4,0,1,101,
+                   73,195,96,0,0,0,0,73,69,78,68,174,66,96,130};
+    PrefixDigest a,b,c,d;
+    CHECK(vision_key(image,{},0,a) && !cache.lookup(image.scope_hash,a));
+    *cache.victim(image.scope_hash) = {a,++cache.clock,11,16,image.scope_hash};
+    auto other = image;
+    other.scope_hash = 0x2222;
+    CHECK(vision_key(other,{},0,b) && a != b && !cache.lookup(other.scope_hash,b) &&
+          !cache.lookup(other.scope_hash,a));
+    uint8_t idat[] = {120,1,1,4,0,251,255,0,1,0,0,0,7,0,2,88,113,39,55};
+    std::copy_n(idat,sizeof(idat),image.bytes.begin()+41);
+    CHECK(vision_key(image,{},0,b) && !cache.lookup(image.scope_hash,b));
+    *cache.victim(image.scope_hash) = {b,++cache.clock,10,16,image.scope_hash};
+    CHECK(cache.lookup(image.scope_hash,a)->h == 11);
+    CHECK(vision_key(image,{},1,c) && !cache.lookup(image.scope_hash,c));
+    *cache.victim(image.scope_hash) = {c,++cache.clock,12,16,image.scope_hash};
+    CHECK(!cache.lookup(image.scope_hash,b) && cache.lookup(image.scope_hash,a) && cache.lookup(image.scope_hash,c));
+    CHECK(vision_key(image,{1},1,d) && !cache.lookup(image.scope_hash,d));
+    image.media_type = "image/jpeg";
+    CHECK(vision_key(image,{},1,d) && !cache.lookup(image.scope_hash,d));
+    cache.capacity = 0;
+    CHECK(!cache.victim(image.scope_hash) && !cache.lookup(image.scope_hash,a));
+    for (auto [w,h,rows] : {std::array{1512,714,631},std::array{1218,882,632},
+                             std::array{1920,1080,968},std::array{3024,588,1024}}) {
+        int lh,lw,vh,vw;
+        CHECK(plan_image_grid(w,h,&lh,&lw,&vh,&vw) == rows);
+        CHECK(lh*lw+lh+2 == rows && vh*vw <= 10240 && lh*lw <= 1024);
+        CHECK(size_t(lh)*lw*kHidden*2 <= kVisionSlotBytes);
+    }
+    CHECK(kVisionScratchBytes >= 10240*13504+1024*18432+2048*39424);
+    for (unsigned banks : {32u,64u}) for (unsigned j = 0; j < 32; ++j) {
+        std::bitset<64> used;
+        for (unsigned r = 0; r < 16; ++r) {
+            unsigned bank = (32*r+((r+j)&31))%banks;
+            CHECK(!used[bank]);
+            used.set(bank);
+        }
+    }
+}
+
+static void test_vision_attention() {
+    for (unsigned n : {1u,15u,16u,17u,31u,32u,33u,63u,64u,65u}) {
+        std::vector<uint16_t> qkv(n*3072);
+        for (unsigned i = 0; i < qkv.size(); ++i)
+            qkv[i] = f32_to_bf16((int((i*71+i/311)%37)-18)/128.f);
+        // Mark the final value so dropping future keys changes query zero.
+        qkv[(n-1)*3072+2048] = f32_to_bf16(1.f);
+        auto read = [&](unsigned i) { return bf16_to_f32(qkv[i]); };
+        std::vector<float> expected(n*1024);
+        for (unsigned q = 0; q < n; ++q) for (unsigned h = 0; h < 1024; h += 64) {
+            float denom = 0;
+            for (unsigned k = 0; k < n; ++k) {
+                float dot = 0;
+                for (unsigned d = 0; d < 64; ++d)
+                    dot += read(q*3072+h+d)*read(k*3072+1024+h+d);
+                float w = std::exp(dot*0.125f);
+                denom += w;
+                for (unsigned d = 0; d < 64; ++d)
+                    expected[q*1024+h+d] += w*read(k*3072+2048+h+d);
+            }
+            for (unsigned d = 0; d < 64; ++d) expected[q*1024+h+d] /= denom;
+        }
+        CHECK(std::isfinite(expected[0]) && (n != 1 || expected[0] == 1));
+        if (!gpu_tests()) continue;
+        oracle::DeviceOracle gpu;
+        auto *input = gpu.upload(qkv);
+        auto *out = gpu.alloc<uint16_t>(expected.size());
+        auto *error = gpu.upload(std::vector<unsigned>{0});
+        ops::set_ctx(nullptr,error);
+        using Mode = ops::VisionAttention;
+        ops::vision_attention(input,out,n,Mode::Reference);
+        auto reference = gpu.download(out,expected.size());
+        for (auto mode : {Mode::Strict,Mode::Wmma}) {
+            ops::vision_attention(input,out,n,mode);
+            auto got = gpu.download(out,expected.size());
+            CHECK(!gpu.download(error,1)[0]);
+            if (mode == Mode::Strict) CHECK(got == reference);
+            for (unsigned i = 0; i < got.size(); ++i)
+                CHECK(std::abs(bf16_to_f32(got[i])-expected[i]) <= .001f+.008f*std::abs(expected[i]));
+        }
+    }
+}
+
+static void test_resume_and_sampling() {
+    Engine e;
+    SeqState s;
+    s.seq_id = 7;
+    s.processed = 127;
+    for (unsigned i = 0; i <= s.processed; ++i) s.history.append(i);
+    s.emitted = 1;
+    e.seqs.emplace(7,&s);
+    hm_step_batch_t batch{};
+    batch.abi_version = HM_ENGINE_ABI_VERSION;
+    batch.world_size = 3;
+    batch.step_id = batch.n_slots = 1;
+    batch.n_inline_tokens = 2;
+    batch.inline_tokens[0] = 48;
+    batch.inline_tokens[1] = 49;
+    auto &slot = batch.slots[0];
+    slot.kind = 1;
+    slot.pos = 128;
+    slot.seq_id = 7;
+    slot.token_count = 2;
+    StepPlan plan;
+    CHECK(step_plan_build(e,batch,plan) == HM_ENGINE_OK);
+    CHECK(plan.rows.size() == 3 && plan.rows[0].token_id == 127);
+    CHECK(plan.rows[1].token_id == 48 && plan.rows[2].token_id == 49);
+    for (unsigned i = 0; i < 3; ++i) CHECK(plan.rows[i].abs_pos == 127+i);
+    ++slot.pos;
+    CHECK(step_plan_build(e,batch,plan) == HM_ENGINE_E_PROTOCOL);
+    double draws[kSpecMaxRows];
+    for (unsigned i = 0; i < kSpecMaxRows; ++i) {
+        draws[i] = filtered_rng(17,2,7,i).uniform01();
+        CHECK(draws[i] == filtered_rng(17,2,7,i).uniform01());
+        CHECK(std::find(draws,draws+i,draws[i]) == draws+i);
+    }
+    CHECK(draws[0] != filtered_rng(17,3,7,2).uniform01());
+    CHECK(draws[1] != filtered_rng(17,3,7,3).uniform01());
+    float tied[] = {0,0,-1};
+    for (unsigned i = 0; i < kSpecMaxRows; ++i) {
+        auto rng = filtered_rng(17,2,7,i);
+        CHECK(sample_logits(tied,3,.75f,2,.95f,rng) == unsigned(draws[i] >= .5));
+    }
+    CHECK(std::isfinite(gumbel_noise(0)) && std::isfinite(gumbel_noise(UINT64_MAX)));
+    CHECK(gumbel_noise(UINT64_MAX)-gumbel_noise(0) > 41);
+    float logits[] = {0,-39,-40,-41};
+    std::vector<double> p;
+    build_distribution(logits,4,1,0,1,p);
+    CHECK(p[2] == std::exp(-40.) && p[3] == std::exp(-41.));
+}
+
+static void test_prefix_boundaries() {
+    hm_engine e;
+    e.fabric_ready = true;
+    std::vector<uint32_t> tokens(25000,42);
+    uint32_t cuts[] = {5888,12032,24832};
+    uint32_t matched, diff, tools;
+    auto attach = [&](unsigned seq, unsigned scope, unsigned n, unsigned count = 3) {
+        return hm_engine_attach_prefix_ex(&e,seq,scope,tokens.data(),n,cuts,count,&matched,&diff,&tools);
+    };
+    CHECK(attach(1,7,25000) == HM_ENGINE_OK && !matched && diff == UINT32_MAX && tools == 46);
+    auto req = e.pending_prefix.at(1);
+    CHECK(req.cuts[0] == 5888 && req.cuts[1] == 24832 && !req.cuts[2] && req.target == 24960);
+    CHECK(attach(2,7,25000) == HM_ENGINE_OK && diff == UINT32_MAX);
+    tokens[24999]++;
+    CHECK(attach(3,7,25000) == HM_ENGINE_OK && diff == 195);
+    CHECK(attach(4,8,25000) == HM_ENGINE_OK && diff == UINT32_MAX);
+    tokens[128]++;
+    CHECK(attach(5,7,25000) == HM_ENGINE_OK && diff == 1);
+    CHECK(attach(6,7,24960) == HM_ENGINE_OK && diff == 195);
+    cuts[0]++;
+    CHECK(attach(7,7,25000) == HM_ENGINE_E_INVALID);
+    cuts[0] = cuts[1];
+    CHECK(attach(7,7,25000) == HM_ENGINE_E_INVALID);
+    StepPlan p,decoded;
+    p.step_id = 1;
+    p.slots.resize(1);
+    auto &slot = p.slots[0];
+    slot.prefix = req;
+    slot.kind = 1;
+    slot.flags = 2;
+    slot.late_flags = HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS;
+    slot.total_prompt_tokens = 25000;
+    for (auto i : {0,63,64,127}) p.pin(i);
+    std::vector<uint32_t> words;
+    CHECK(plan_build_words(p,words) == HM_ENGINE_OK);
+    plan_parse_words(words,decoded);
+    CHECK(decoded.slots.size() == 1 && decoded.slots[0].prefix.cuts == req.cuts);
+    CHECK(decoded.prefix_pins == p.prefix_pins);
+    PrefixCuts all{256,512,2048,5888,8192,12032,24832};
+    YocoPlan y(p,0,req.target,true,all);
+    for (unsigned l = 21; l < 40; ++l) {
+        std::vector<bool> live(25000);
+        for (auto span : y.spans(l,0,25000))
+            if (!span.kv_only) std::fill_n(live.begin()+span.first,span.count,true);
+        for (unsigned row = 0; row < live.size(); ++row) {
+            bool required = row >= 24960-(40-l)*128;
+            for (auto end : all) required |= row < end && row+(40-l)*128 >= end;
+            CHECK(live[row] == required);
         }
     }
 }
@@ -2790,7 +5092,7 @@ static void test_prefix_cache() {
         auto id = reserve_prefix(e, *s);
         CHECK(id != kNoPrefix);
         pin_prefix(e, *s, id);
-        e.plan.prefix_pins = 0;
+        e.plan.prefix_pins = {};
         CHECK(e.kv_page_refcount[i] == 2);
         CHECK(find_prefix(e, 43, tokens.data(), 385) == kNoPrefix);
         CHECK(find_prefix(e, 42+(1ull << 48), tokens.data(), 385) == kNoPrefix);
@@ -2829,7 +5131,7 @@ static void test_prefix_cache() {
     plan_parse_words(words, decoded);
     CHECK(decoded.step_id && decoded.slots.size() == 1 && decoded.slots[0].pos == 384);
     CHECK(decoded.slots[0].prefix.scope == 42 && decoded.slots[0].prefix.id == id);
-    CHECK(decoded.slots[0].prefix.target == 384 && decoded.prefix_pins == (uint64_t(1) << id));
+    CHECK(decoded.slots[0].prefix.target == 384 && decoded.pinned(id));
     CHECK(decoded.rows.size() == 1 && decoded.rows[0].abs_pos == 384);
     ++decoded.slots[0].prefix.scope;
     e.plan = decoded;
@@ -2837,7 +5139,7 @@ static void test_prefix_cache() {
     batch.n_slots = 2;
     slot.kind = batch.slots[1].kind = 3;
     batch.slots[1].seq_id = 40;
-    CHECK(step_plan_build(e, batch, plan) == HM_ENGINE_OK && !plan.prefix_pins);
+    CHECK(step_plan_build(e, batch, plan) == HM_ENGINE_OK && plan.prefix_pins == PrefixPins{});
     CHECK(forward_execute(e, plan, nullptr, nullptr) == HM_ENGINE_OK);
     CHECK(e.pending_prefix.empty() && !e.seqs.contains(41));
     CHECK(e.prefixes[id].pages.size() == 3);
@@ -2860,12 +5162,12 @@ static void test_prefix_cache() {
         seq_reset(e, *attached);
         CHECK(e.kv_page_refcount[2] == 1);
     }
-    e.plan.prefix_pins = uint64_t(1) << id;
+    e.plan.pin(id);
     std::vector<uint32_t> pages;
     for (unsigned i = 0; i < kPageTableStride-3; ++i) pages.push_back(acquire_page(e));
     CHECK(acquire_page(e) == UINT32_MAX);
     CHECK(e.prefixes[id].pages.size() == 3);
-    e.plan.prefix_pins = 0;
+    e.plan.prefix_pins = {};
     for (unsigned i = 0; i < 3; ++i) pages.push_back(acquire_page(e));
     std::sort(pages.begin(), pages.end());
     for (unsigned i = 0; i < kPageTableStride; ++i) {
@@ -2882,23 +5184,23 @@ static void test_verify_pages(uint32_t rows) {
         for (uint32_t keep = 1; keep <= rows; ++keep) {
             for (bool existing : {false, true}) {
                 std::vector<uint32_t> pages(kPageTableStride, UINT32_MAX);
-                e.kv_free_pages = {1, 2};
-                e.kv_page_refcount = {0, 0, 0, 1};
+                e.kv_free_pages = {1, 2, 3, 4, 5};
+                e.kv_page_refcount = {0, 0, 0, 0, 0, 0, 1};
                 auto &free = e.kv_free_pages;
                 uint32_t first = start / kWindow, last = (start + rows - 1) / kWindow;
-                if (existing) pages[last] = 3;
+                if (existing) pages[last] = 6;
                 SpecPages snapshot(pages, start, rows);
                 for (uint32_t idx = first; idx <= last; ++idx) {
                     if (pages[idx] == UINT32_MAX) {
                         pages[idx] = acquire_page(e);
                     }
                 }
-                bool rejected = !existing && (start + keep - 1) / kWindow < last;
-                CHECK(snapshot.rollback(pages, e, keep) == rejected);
-                CHECK(pages[first] != UINT32_MAX);
-                CHECK((pages[last] == UINT32_MAX) == rejected);
-                CHECK(free.size() == 2 - (last - first + 1) + existing + rejected);
-                if (rejected) CHECK(free.back() == 1);
+                unsigned tail = (start+keep-1)/kWindow;
+                unsigned rejected = last-tail-(existing && last > tail);
+                CHECK(snapshot.rollback(pages, e, keep) == bool(rejected));
+                for (unsigned p = first; p <= last; ++p)
+                    CHECK((pages[p] != UINT32_MAX) == (p <= tail || (existing && p == last)));
+                CHECK(free.size() == 5 - (last-first+1) + existing + rejected);
             }
         }
     }
@@ -2982,7 +5284,18 @@ static void test_shortlist() {
     }
 }
 
-int main() {
+int run_fabric_parity();
+
+int main(int argc, char **argv) {
+    if (argc != 1) {
+        if (argc != 2 || std::string_view(argv[1]) != "--fabric-parity" || !gpu_tests() ||
+            !std::getenv("HALOMESH_RANK")) {
+            std::fprintf(stderr,"--fabric-parity requires HALOMESH_TEST_GPU=1 and rank configuration\n");
+            return 2;
+        }
+        real_fabric = true;
+        return run_fabric_parity();
+    }
     CHECK(kRdmaMaxPayload == 80u * 1024 * 1024);
     CHECK(bf16_mode(4096*kHidden, true) == HM_RDMA_MODE_PREFILL_RS_BF16_AG);
     CHECK(bf16_mode(4096*kHidden, false) == HM_RDMA_MODE_PREFILL_BF16_RS_AG);
@@ -2992,7 +5305,8 @@ int main() {
     CHECK(bf16_mode(16384, true) == HM_RDMA_MODE_PREFILL_RS_BF16_AG);
     CHECK(bf16_mode(32767, false) == HM_RDMA_MODE_ONE_ROUND_BF16_TO_BF16);
     CHECK(bf16_mode(32768, false) == HM_RDMA_MODE_PREFILL_BF16_RS_AG);
-    CHECK(HM_STEP_PREFILL_RING_TOKENS == 4096u);
+    CHECK(HM_STEP_PREFILL_RING_TOKENS == 8192u);
+    test_v16_protocol();
     test_tokenizer();
     test_abi_fail_closed();
     test_math();
@@ -3003,40 +5317,63 @@ int main() {
     test_loader_fail_closed();
     test_dfly_shards();
     oracle::test();
+    test_u2_shards();
+    test_engram_layout();
     test_model_table();
     test_image_asset();
     test_spec_math();
     test_suffix_confidence();
     test_mtp_ring_wrap();
     test_moe_buckets();
+    test_one_hot();
     test_spec_greedy_flags();
     test_spec_verify_plan();
     test_batched_spec();
     test_mixed_batch();
     test_decode_graphs();
     test_device_graphs();
+    test_dfly_groups();
     test_draft_batch();
+    test_draft_budget();
     test_engram_worker();
     test_switches();
     test_dspark_options();
+    test_pipe_progress();
+    test_cp_progress();
+    test_cp_graph();
+    test_pipe_transfers();
     test_multi_attention();
     test_engram_pipeline();
     test_spin_sync();
+    test_yoco();
+    test_raw_gather();
+    test_pipe_turns();
+    test_compute_lane();
     test_prefill_schedule();
     test_spec_window_rollback();
+    test_snapshot_files();
+    test_rank_purge();
+    test_scope_purge();
+    test_vision_reuse();
+    test_vision_attention();
+    test_resume_and_sampling();
+    test_prefix_boundaries();
     test_prefix_cache();
-    for (uint32_t rows : {49u, 128u, 129u}) test_verify_pages(rows);
+    for (uint32_t rows : {49u, 128u, 129u, 257u, 513u}) test_verify_pages(rows);
     test_eng_hist_rollback();
     test_dfly_pages();
     test_dfly_device_pages();
     test_device_predecessor();
     test_compression_and_pages();
     test_index_heads();
+    test_projection_slices();
     test_hc_projection_and_post();
     test_hc_pre_rmsnorm();
     test_shared_kv_indices();
     test_inline_pick_batch();
     test_long_kv_batches();
+    test_head_chunks();
+    test_workspace_layout();
     test_workspace_bounds();
     std::printf("runtime_tests: all checks passed\n");
     return 0;

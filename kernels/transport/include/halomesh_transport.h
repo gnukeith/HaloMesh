@@ -489,8 +489,7 @@ hm_transport_status_t hm_rdma_allreduce_signal(
  * registered seq-indexed slot buffers, copies exactly nbytes bytes, and never
  * expands or parses payloads. slot must be below cfg.slots; the transfer slot
  * is always seq % cfg.slots so ring reuse matches the next collective. Root
- * publishes its receive plan for the broadcast sequence, so early DATA for the
- * following collective is accepted and buffered. */
+ * waits for local writes to retire and both receivers to enter the round. */
 hm_transport_status_t hm_rdma_broadcast_bytes(
     hm_rdma_engine_t *engine,
     uint32_t slot,
@@ -499,8 +498,9 @@ hm_transport_status_t hm_rdma_broadcast_bytes(
     size_t nbytes);
 /* One-round allgather of disjoint per-rank byte slices. All ranks pass the
  * same rank_offsets/rank_bytes tables; rank r owns rank_bytes[r] bytes at
- * full_dst + rank_offsets[r]. Wire egress is only rank_bytes[r] to each peer
- * (no zero padding, no reduction). Spans must be disjoint, in bounds of
+ * full_dst + rank_offsets[r]. Each rank sends its exact slice to each peer,
+ * or an 8-byte readiness notice via the credit buffer for an empty slice.
+ * An entirely empty collective is a no-op. Spans must be disjoint, in bounds of
  * max_payload_bytes, and sum of nonzero spans <= max_payload_bytes. slot must
  * be below cfg.slots; the transfer slot is seq % cfg.slots. */
 hm_transport_status_t hm_rdma_allgather_bytes(
