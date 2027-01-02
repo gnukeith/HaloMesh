@@ -89,7 +89,8 @@ target_compile_options(halomesh_runtime PRIVATE -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off -fvisibility=hidden)
 target_compile_features(halomesh_runtime PRIVATE cxx_std_20)
 set_property(TARGET halomesh_runtime APPEND PROPERTY LINK_DEPENDS "${ROOT}/runtime.map")
-target_link_options(halomesh_runtime PRIVATE -Wl,--exclude-libs,ALL
+# A timed-out writer can finish after the gateway releases its dlopen handle.
+target_link_options(halomesh_runtime PRIVATE -Wl,--exclude-libs,ALL -Wl,-z,nodelete
     "-Wl,--version-script=${ROOT}/runtime.map" -Wl,-z,defs)
 target_link_libraries(halomesh_runtime PRIVATE
     "${HALOMESH_KERNEL_ARCHIVE}"

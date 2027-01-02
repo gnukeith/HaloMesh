@@ -112,7 +112,19 @@ HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_images_scoped(
  * Any scope purge clears shared scratch and invalidates outstanding cursors. */
 HM_RUNTIME_API hm_engine_status_t hm_engine_vision_slice(
     hm_engine_t *eng, uint32_t seq_id, uint64_t *cursor, uint32_t *ready);
+/* Rank zero. Cache invalidation for scope_hash across connected ranks during
+ * live work: drops cached prefix/vision entries and cancels future captures
+ * without failing on in-flight sequences. Do not use as key revocation. */
 HM_RUNTIME_API hm_engine_status_t hm_engine_purge_scope(
+    hm_engine_t *eng, uint64_t scope_hash);
+/* Rank zero, mandatory for administrative key/scope revocation. Caller must
+ * cancel and drain every active, queued, and parked sequence of scope_hash
+ * before calling. Requires connected, ready multi-rank fabric (versioned
+ * kCmdRevoke v3 two-phase protocol negotiated at startup), fails closed on any violated native
+ * precondition, scrubs GPU/host/vision/checkpoint/transport residue on all
+ * ranks, and preserves unrelated live tenant state (including active unrelated
+ * vision slices and concurrent unrelated image staging). */
+HM_RUNTIME_API hm_engine_status_t hm_engine_revoke_scope(
     hm_engine_t *eng, uint64_t scope_hash);
 HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_sampling(
     hm_engine_t *eng, const hm_runtime_sample_params_t *params);

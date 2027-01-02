@@ -23,7 +23,7 @@ PrefixCuts select_cuts(uint32_t count, uint32_t matched, std::span<const uint32_
     const unsigned baseline = work();
     unsigned n = 0;
     for (auto end : boundaries) {
-        if (end <= matched || end >= count/kWindow*kWindow) continue;
+        if (end <= matched || end >= prefix_target(count)) continue;
         cuts[n] = end;
         if (work()-baseline > budget*baseline) cuts[n] = 0;
         else if (++n == cuts.size()) break;

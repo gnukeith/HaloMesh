@@ -131,6 +131,10 @@ struct hm_rdma_engine {
     hm_rdma_control_state_t control{};
     bool connected = false;
     bool in_flight = false;
+    /* Two-phase strict-revoke transport scrub state. 0 idle, 1 pre-ACK done. */
+    uint8_t scrub_phase = 0;
+    uint32_t scrub_ack_bytes = 0;
+    uint64_t scrub_ack_seq = 0;
     std::atomic<bool> api_busy{false};
     std::atomic<bool> monitor_stop{false};
     std::atomic<int> fatal_status{0};

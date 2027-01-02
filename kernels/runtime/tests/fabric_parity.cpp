@@ -318,7 +318,7 @@ hm_engine_status_t compare_rank(hm_engine_t *engine) {
                 auto cold = prefill(e,tokens,chunk,scope,++id,0);
                 auto tail = tokens;
                 if (!(length%kWindow)) tail.push_back(37);
-                auto hot = prefill(e,tail,chunk,scope,++id,length/kWindow*kWindow);
+                auto hot = prefill(e,tail,chunk,scope,++id,(length-1)/kWindow*kWindow);
                 if (!mode) {
                     reference[0] = std::move(cold);
                     reference[1] = std::move(hot);

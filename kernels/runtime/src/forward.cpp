@@ -247,34 +247,82 @@ hm_engine_status_t EngramPrefetch::start(Engine &e, Gather gather, std::span<uin
         }
     }
     cancel = 0;
+    stop_requested.store(false, std::memory_order_release);
+    exited.store(false, std::memory_order_release);
+    cleanup_state.store(kMainOwns, std::memory_order_release);
+    scrub_landing_on_exit.store(false, std::memory_order_release);
     worker = std::thread([this,&e,gather] {
+        struct ExitGuard {
+            EngramPrefetch &self;
+            ~ExitGuard() {
+                self.request.store(0, std::memory_order_seq_cst);
+                self.request.notify_all();
+                uint8_t expected = kMainOwns;
+                if (!self.cleanup_state.compare_exchange_strong(
+                        expected, kWorkerExited, std::memory_order_acq_rel)) {
+                    self.scrub_job_ids(self.current.load(std::memory_order_acquire), false);
+                    if (self.scrub_landing_on_exit.load(std::memory_order_acquire))
+                        self.scrub_payloads_in_place();
+                }
+                {
+                    std::lock_guard<std::mutex> lk(self.exit_mu);
+                    self.exited.store(true, std::memory_order_release);
+                }
+                self.exit_cv.notify_all();
+            }
+        } exit_guard{*this};
+        auto update_ready = [](std::atomic<int> &ready, int val) {
+            int cur = ready.load(std::memory_order_acquire);
+            while (cur >= 0) {
+                if (ready.compare_exchange_weak(cur, val, std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+                    ready.notify_all();
+                    return;
+                }
+            }
+        };
         for (;;) {
-            request.wait(0);
-            const auto rows = request.load();
-            if (rows == UINT32_MAX) return;
-            auto &job = jobs[current];
+            request.wait(0, std::memory_order_acquire);
+            const auto rows = request.load(std::memory_order_acquire);
+            if (rows == UINT32_MAX || stop_requested.load(std::memory_order_acquire)) return;
+            if (rows == 0) continue;
+            auto &job = jobs[current.load(std::memory_order_acquire) & 1u];
             bool ok = true;
             for (unsigned li = 0; li < 2; ++li) {
-                struct Progress { std::atomic<int> &ready; unsigned total; } progress{job.ready[li],rows};
+                struct Progress {
+                    std::atomic<int> &ready;
+                    unsigned total;
+                    const uint32_t *cancel_flag;
+                } progress{job.ready[li], rows, &cancel};
                 auto publish = [](unsigned n, void *ptr) {
                     auto &p = *static_cast<Progress *>(ptr);
+                    if (__atomic_load_n(p.cancel_flag, __ATOMIC_ACQUIRE) != 0) return 1;
                     // Do not expose the last chunk until the transport reports success.
                     if (n < p.total) {
-                        p.ready.store(int(n),std::memory_order_release);
-                        p.ready.notify_all();
+                        int cur = p.ready.load(std::memory_order_acquire);
+                        while (cur >= 0) {
+                            if (p.ready.compare_exchange_weak(cur, int(n),
+                                                              std::memory_order_acq_rel,
+                                                              std::memory_order_acquire)) {
+                                p.ready.notify_all();
+                                break;
+                            }
+                        }
                     }
                     return 0;
                 };
                 uint32_t ready_rows = 0;
-                ok = ok && gather(e.eng_reader[li],e.eng_tier0[li],e.eng_tier1[li],
-                                  job.ids[li].data(),rows,kEngramChunkRows,job.payloads[li].data(),
-                                  0,&ready_rows,publish,&progress,&cancel) == HM_TRANSPORT_OK &&
-                     __atomic_load_n(&ready_rows,__ATOMIC_ACQUIRE) == rows;
-                job.ready[li].store(ok ? int(rows) : -1,std::memory_order_release);
-                job.ready[li].notify_all();
+                ok = ok && !__atomic_load_n(&cancel, __ATOMIC_ACQUIRE) &&
+                     gather(e.eng_reader[li],e.eng_tier0[li],e.eng_tier1[li],
+                            job.ids[li].data(),rows,kEngramChunkRows,job.payloads[li].data(),
+                            0,&ready_rows,publish,&progress,&cancel) == HM_TRANSPORT_OK &&
+                     __atomic_load_n(&ready_rows,__ATOMIC_ACQUIRE) == rows &&
+                     !__atomic_load_n(&cancel, __ATOMIC_ACQUIRE);
+                update_ready(job.ready[li], ok ? int(rows) : -1);
             }
-            request.store(0);
+            request.store(0, std::memory_order_seq_cst);
             request.notify_all();
+            if (stop_requested.load(std::memory_order_seq_cst)) return;
         }
     });
     return HM_ENGINE_OK;
@@ -282,8 +330,9 @@ hm_engine_status_t EngramPrefetch::start(Engine &e, Gather gather, std::span<uin
 
 EngramPrefetch::Job &EngramPrefetch::next() {
     if (auto rows = request.load()) request.wait(rows);
-    current ^= 1;
-    auto &job = jobs[current];
+    const uint32_t next_slot = current.load(std::memory_order_relaxed) ^ 1u;
+    current.store(next_slot, std::memory_order_release);
+    auto &job = jobs[next_slot];
     for (auto &status : job.ready) status.store(0);
     return job;
 }
@@ -295,15 +344,21 @@ void EngramPrefetch::post(uint32_t rows) {
 
 void EngramPrefetch::stop() {
     if (worker.joinable()) {
-        __atomic_store_n(&cancel,1u,__ATOMIC_RELEASE);
-        if (auto rows = request.load()) request.wait(rows);
-        post(UINT32_MAX);
-        worker.join();
-        request.store(0);
+        if (!stop_bounded(std::chrono::steady_clock::now() + std::chrono::seconds(2), true) &&
+            worker.joinable()) {
+            worker.join();
+            request.store(0, std::memory_order_release);
+        }
     }
+    scrub_payloads_in_place();
     if (landing) {
         report_cleanup(hipHostFree(landing));
         landing = nullptr;
+    }
+    for (auto &job : jobs) {
+        for (auto &ids : job.ids) scrub_host_vec(ids, false);
+        for (auto &payload : job.payloads) payload = {};
+        for (auto &mapped : job.mapped) mapped = nullptr;
     }
 }
 
@@ -476,7 +531,8 @@ static hm_engine_status_t ensure_pages(Engine &e, SeqState &seq, unsigned p0, un
         if (logical >= uint32_t(kPageTableStride)) return HM_ENGINE_E_CAPACITY;
         if (seq.pages[logical] == UINT32_MAX) {
             uint32_t phys = acquire_page(e);
-            if (phys == UINT32_MAX) return HM_ENGINE_E_CAPACITY;
+            if (phys == UINT32_MAX)
+                return e.fabric_fatal ? HM_ENGINE_E_HIP : HM_ENGINE_E_CAPACITY;
             seq.pages[logical] = phys;
             ops::store_u32(
                 e.page_table_dev + size_t(seq.slot) * kPageTableStride + logical, phys);
@@ -2340,6 +2396,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             if (!chain_page(seq.prefix.digest, page)) return HM_ENGINE_E_PROTOCOL;
             if (seq.target(end)) {
                 auto id = reserve_prefix(e,seq);
+                if (id == UINT32_MAX) return HM_ENGINE_E_HIP;
                 if (id != kNoPrefix) {
                     if (seq.captures.size >= kPrefixTargets) return HM_ENGINE_E_PROTOCOL;
                     seq.captures.entries[seq.captures.size++] = {end,id};

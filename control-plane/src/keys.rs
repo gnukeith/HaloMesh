@@ -347,6 +347,16 @@ impl KeyStore {
             && halomesh_core::dispatch_gate(auth.user_id, seq_owner, record.active, record.revoked)
     }
 
+    /// Read-only key owner lookup used to serialize admin work before
+    /// tombstoning a key.
+    pub fn owner_of(&self, id: u64) -> Option<u32> {
+        let table = self.data.table.load();
+        table
+            .by_id
+            .get(&id)
+            .map(|&idx| table.entries[idx].record.user_id)
+    }
+
     pub fn revoke(&self, id: u64) -> Result<bool, KeyError> {
         Ok(self.revoke_with_user_status(id)?.is_some())
     }
@@ -395,7 +405,7 @@ impl KeyStore {
         let has_remaining = candidate
             .records
             .iter()
-            .any(|record| record.user_id == removed_user && !record.revoked);
+            .any(|record| record.user_id == removed_user && record.active && !record.revoked);
         let table = Arc::new(KeyTable::build(&candidate)?);
         self.persist_locked(&candidate)?;
         *guard = candidate;
