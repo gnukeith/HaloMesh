@@ -1705,6 +1705,8 @@ static hm_engine_status_t load_fail(Engine &e, hm_load_shards_out_t *out, hm_eng
     w.dfly.reset();
     w.arena_host = w.side_host = nullptr;
     w.arena_dev = w.side_dev = nullptr;
+    w.engram_replica.arena.release();
+    w.engram_replica = {};
     w.tensors.clear();
     w.layers.clear();
     return st;
@@ -1749,6 +1751,175 @@ bool bind_engram_layout(ModelWeights &w, const IndexFile &idx, unsigned rank) {
         engram_offsets(w,li);
     }
     return w.engram_sliced[0] == w.engram_sliced[1];
+}
+
+static bool host_mem_available_bytes(uint64_t *out) {
+    if (!out) return false;
+    FILE *f = std::fopen("/proc/meminfo", "r");
+    if (!f) return false;
+    char line[256];
+    bool found = false;
+    while (std::fgets(line, sizeof(line), f)) {
+        unsigned long long kb = 0;
+        if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+            *out = uint64_t(kb) * 1024ull;
+            found = true;
+            break;
+        }
+    }
+    std::fclose(f);
+    return found;
+}
+
+static const uint8_t *arena_host_pointer(const ModelWeights &w, const TensorRef &t,
+                                         size_t bytes) {
+    if (!t.ptr || t.bytes != bytes) return nullptr;
+    const auto contains = [&](const uint8_t *host, const uint8_t *dev, size_t total,
+                              const uint8_t **out) {
+        if (!host || !dev || !total) return false;
+        const uintptr_t p = reinterpret_cast<uintptr_t>(t.ptr);
+        const uintptr_t d = reinterpret_cast<uintptr_t>(dev);
+        if (p < d || p - d > total || total - size_t(p - d) < bytes) return false;
+        *out = host + size_t(p - d);
+        return true;
+    };
+    const uint8_t *host = nullptr;
+    if (contains(w.arena_host, w.arena_dev, w.arena_bytes, &host)) return host;
+    if (contains(w.side_host, w.side_dev, w.side_bytes, &host)) return host;
+    return nullptr;
+}
+
+hm_engine_status_t engram_replicate_weights(Engine &e) {
+    // Every rank participates so a mismatched flag or memory gate fails early
+    // instead of leaving peers blocked in an allgather.
+    uint32_t local[3] = {1u, uint32_t(e.engram_wkv_replicate), 0u};
+    if (e.engram_wkv_replicate) {
+        uint64_t available = 0;
+        const bool read = host_mem_available_bytes(&available);
+        const bool gate = read && engram_replica_memory_ok(available, kEngramReplicaPeakBytes);
+        local[2] = gate ? 1u : 0u;
+        if (!read || !gate) {
+            std::fprintf(stderr,
+                         "halomesh_runtime: Engram wkv replication needs >%.3f GiB free "
+                         "(available %.3f GiB, peak extra %.3f MiB)\n",
+                         double(kEngramReplicaMemoryFloor) / double(1ull << 30),
+                         read ? double(available) / double(1ull << 30) : 0.0,
+                         double(kEngramReplicaPeakBytes) / double(1ull << 20));
+        }
+    }
+    hm_rdma_inline_exchange_t ex{};
+    ex.length = sizeof(local);
+    std::memcpy(ex.local, local, sizeof(local));
+    hm_engine_status_t st = exchange_inline(e, ex, 30000000000ULL);
+    if (st != HM_ENGINE_OK) return st;
+    bool all_enabled = true, all_gate = true;
+    for (int p = 0; p < 2; ++p) {
+        uint32_t peer[3] = {};
+        std::memcpy(peer, ex.peer[p], sizeof(peer));
+        if (peer[0] != local[0] || peer[1] != local[1]) return HM_ENGINE_E_PROTOCOL;
+        if (!peer[1]) all_enabled = false;
+        if (!peer[2]) all_gate = false;
+    }
+    if (!all_enabled || !local[1]) return HM_ENGINE_OK;
+    if (!all_gate || !local[2]) return HM_ENGINE_E_CAPACITY;
+
+    ModelWeights &w = e.w;
+    if (w.layers.size() <= 14) return HM_ENGINE_E_LOAD;
+    const auto check_layout = [](const TensorRef &weight, const TensorRef &scale) {
+        return weight.dtype == DType::F8 && weight.rows == kEngramWkvRows &&
+               weight.cols == kEngramWkvLocalCols && weight.glob_rows == kEngramWkvRows &&
+               weight.glob_cols == kEngramWkvFullCols && weight.bytes == kEngramLocalWeightBytes &&
+               !weight.is_zip3 && !weight.scales2.codes &&
+               scale.rows == kEngramScaleRows && scale.cols == kEngramScaleLocalCols &&
+               scale.glob_rows == kEngramScaleRows && scale.glob_cols == kEngramScaleFullCols &&
+               scale.bytes == kEngramLocalScaleBytes && !scale.is_zip3 && !scale.scales2.codes;
+    };
+    const unsigned layers[2] = {1, 14};
+    const unsigned local_rank = e.cfg.rank;
+    for (unsigned li = 0; li < 2; ++li) {
+        auto &L = w.layers[layers[li]];
+        if (!L.has_engram || !check_layout(L.engram_wkv, L.engram_wkv_scale) ||
+            !arena_host_pointer(w, L.engram_wkv, kEngramLocalWeightBytes) ||
+            !arena_host_pointer(w, L.engram_wkv_scale, kEngramLocalScaleBytes))
+            return HM_ENGINE_E_LOAD;
+    }
+    auto &rep = w.engram_replica;
+    rep.arena.release();
+    rep = {};
+    if (!alloc_arena(kEngramReplicaBytes, &rep.arena.host, &rep.arena.dev,
+                     &rep.arena.host_malloc, &rep.arena.registered))
+        return HM_ENGINE_E_HIP;
+    rep.arena.bytes = kEngramReplicaBytes;
+    for (unsigned li = 0; li < 2; ++li) {
+        auto &L = w.layers[layers[li]];
+        rep.weight[li][local_rank] = L.engram_wkv;
+        rep.scale[li][local_rank] = L.engram_wkv_scale;
+        for (unsigned rank = 0; rank < HM_RDMA_WORLD_SIZE; ++rank) {
+            if (rank == local_rank) continue;
+            const unsigned slot = engram_replica_peer_slot(rank, local_rank);
+            if (slot == UINT32_MAX) return HM_ENGINE_E_PROTOCOL;
+            TensorRef weight = L.engram_wkv;
+            weight.ptr = rep.arena.dev + engram_replica_offset(li, slot, false);
+            weight.bytes = kEngramLocalWeightBytes;
+            rep.weight[li][rank] = weight;
+            TensorRef scale = L.engram_wkv_scale;
+            scale.ptr = rep.arena.dev + engram_replica_offset(li, slot, true);
+            scale.bytes = kEngramLocalScaleBytes;
+            rep.scale[li][rank] = scale;
+        }
+    }
+    std::vector<uint8_t> staging(kEngramReplicaTempBytes);
+    for (unsigned li = 0; li < 2; ++li) {
+        auto &L = w.layers[layers[li]];
+        const uint8_t *local_weight = arena_host_pointer(w, L.engram_wkv, kEngramLocalWeightBytes);
+        const uint8_t *local_scale = arena_host_pointer(w, L.engram_wkv_scale, kEngramLocalScaleBytes);
+        if (!local_weight || !local_scale) return HM_ENGINE_E_LOAD;
+        for (uint32_t r0 = 0; r0 < kEngramWkvRows; r0 += kEngramReplicaChunkRows) {
+            const uint32_t n = std::min(kEngramReplicaChunkRows, kEngramWkvRows - r0);
+            const size_t weight_chunk = size_t(n) * kEngramWkvLocalCols;
+            size_t offsets[HM_RDMA_WORLD_SIZE], bytes[HM_RDMA_WORLD_SIZE];
+            for (unsigned rank = 0; rank < HM_RDMA_WORLD_SIZE; ++rank) {
+                offsets[rank] = size_t(rank) * weight_chunk;
+                bytes[rank] = weight_chunk;
+            }
+            hm_transport_status_t tst = hm_rdma_allgather_bytes(
+                e.fabric.rdma, 0, offsets, bytes,
+                local_weight + size_t(r0) * kEngramWkvLocalCols, staging.data());
+            if (tst != HM_TRANSPORT_OK) return HM_ENGINE_E_RDMA;
+            for (unsigned rank = 0; rank < HM_RDMA_WORLD_SIZE; ++rank) {
+                if (rank == local_rank) continue;
+                const unsigned slot = engram_replica_peer_slot(rank, local_rank);
+                std::memcpy(rep.arena.host + engram_replica_offset(li, slot, false) +
+                                size_t(r0) * kEngramWkvLocalCols,
+                            staging.data() + size_t(rank) * weight_chunk, weight_chunk);
+            }
+            const uint32_t scale_r0 = r0 / 32;
+            const uint32_t scale_n = n / 32;
+            const size_t scale_chunk = size_t(scale_n) * kEngramScaleLocalCols;
+            for (unsigned rank = 0; rank < HM_RDMA_WORLD_SIZE; ++rank) {
+                offsets[rank] = size_t(rank) * scale_chunk;
+                bytes[rank] = scale_chunk;
+            }
+            tst = hm_rdma_allgather_bytes(
+                e.fabric.rdma, 0, offsets, bytes,
+                local_scale + size_t(scale_r0) * kEngramScaleLocalCols, staging.data());
+            if (tst != HM_TRANSPORT_OK) return HM_ENGINE_E_RDMA;
+            for (unsigned rank = 0; rank < HM_RDMA_WORLD_SIZE; ++rank) {
+                if (rank == local_rank) continue;
+                const unsigned slot = engram_replica_peer_slot(rank, local_rank);
+                std::memcpy(rep.arena.host + engram_replica_offset(li, slot, true) +
+                                size_t(scale_r0) * kEngramScaleLocalCols,
+                            staging.data() + size_t(rank) * scale_chunk, scale_chunk);
+            }
+        }
+    }
+    rep.ready = true;
+    w.meta.resident_bytes += kEngramReplicaBytes;
+    std::fprintf(stderr,
+                 "halomesh_runtime: Engram wkv replicated: %.3f MiB/rank (%zu B, startup staging %zu B)\n",
+                 double(kEngramReplicaBytes) / double(1ull << 20), kEngramReplicaBytes,
+                 kEngramReplicaTempBytes);
+    return HM_ENGINE_OK;
 }
 
 bool resolve_engram_files(ModelWeights &w, const EngramSizes &bytes) {

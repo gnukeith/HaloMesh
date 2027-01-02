@@ -1301,6 +1301,18 @@ __device__ __forceinline__ void grouped_dot(Acc &total, Fragment lo, Fragment hi
 template <unsigned Rows, Panel Layout>
 constexpr unsigned grouped_threads = Rows <= 32 && Layout != Panel::padded ? 128 : 256;
 
+// W32F-TZ epilogue hook for the FFN Phase-1 FP32 sum of 6 routed BF16 values
+// and 1 shared BF16 value. The lossless fixed-codebook oracle lives in
+// transport/include/halomesh_w32f_tz.h. Wire encoding stays off until a real
+// FFN Phase-1 exponent/trailing-zero histogram passes the activation gate;
+// this hook preserves the exact FP32 sums, rounding and rejection.
+template <class P>
+__device__ __forceinline__ void store_grouped_ffn_phase1(P &p, size_t i, float lo, float hi,
+                                                         float vlo, float vhi, uint32_t *err) {
+    store(p.y, HM_FP32, i, lo + vlo, err);
+    store(p.y, HM_FP32, i + 16, hi + vhi, err);
+}
+
 template <bool First, bool Shared, unsigned Rows, Panel Layout>
 __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsigned index,
                                             unsigned start) {
@@ -1474,8 +1486,7 @@ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsig
             float vlo = expand(bf16(result[0][0][d]));
             float vhi = expand(bf16(result[0][1][d]));
             if (!isfinite(vlo) || !isfinite(vhi)) reject(err);
-            store(p.y, HM_FP32, i, lo + vlo, err);
-            store(p.y, HM_FP32, i + 16, hi + vhi, err);
+            store_grouped_ffn_phase1(p, i, lo, hi, vlo, vhi, err);
         } else {
             size_t i = size_t(p.jobs[pos]) * p.k + col + lane;
             store(s.out, HM_BF16, i, result[0][0][d], err);

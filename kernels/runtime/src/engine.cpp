@@ -17,15 +17,6 @@
 
 namespace hmrt {
 
-void vision_note_purge(VisionCache &cache, uint64_t scope);
-void vision_release_cache(VisionCache &cache);
-
-static void secure_zero_host(void *ptr, size_t len) noexcept {
-    if (!ptr || !len) return;
-    volatile uint8_t *p = static_cast<volatile uint8_t *>(ptr);
-    for (size_t i = 0; i < len; ++i) p[i] = 0;
-}
-
 static constexpr uint32_t kPlanMagic = 0x484D5034u;
 static constexpr uint32_t kCmdReady = 0x484D5244u;
 static constexpr uint32_t kCmdHeartbeat = 0x484D4842u;
@@ -102,6 +93,11 @@ void workspace_free(Engine &e) {
     e.snapshot_files.reset();
     e.compute_lane.stop();
     stop_prefill_worker(e);
+    if (e.w32f_p1_stats && e.w32f_stats.count) {
+        std::fprintf(stderr, "halomesh_runtime: w32f_p1_stats %s\n",
+                     e.w32f_stats.json().c_str());
+        e.w32f_stats = {};
+    }
     if (e.stream) report_cleanup(hipStreamSynchronize(static_cast<hipStream_t>(e.stream)));
     if (e.lane_b && e.lane_b->stream) {
         auto stream = static_cast<hipStream_t>(e.lane_b->stream);
@@ -150,13 +146,8 @@ void workspace_free(Engine &e) {
     if (e.attention_batches) { report_cleanup(hipHostFree(e.attention_batches)); e.attention_batches = nullptr; }
     if (e.arg_host_buf) { report_cleanup(hipHostFree(e.arg_host_buf)); e.arg_host_buf = nullptr; }
     if (e.kv_pages) { report_cleanup(hipFree(e.kv_pages)); e.kv_pages = nullptr; }
-    if (e.vision_upload) {
-        secure_zero_host(e.vision_upload, kVisionUploadBytes);
-        report_cleanup(hipHostFree(e.vision_upload));
-        e.vision_upload = nullptr;
-    }
+    if (e.vision_upload) { report_cleanup(hipHostFree(e.vision_upload)); e.vision_upload = nullptr; }
     if (e.vision_cache.data) report_cleanup(hipFree(e.vision_cache.data));
-    vision_release_cache(e.vision_cache);
     e.vision_cache = {};
     if (e.vision_scratch) { report_cleanup(hipFree(e.vision_scratch)); e.vision_scratch = nullptr; }
     if (e.device_error_mapped) {
@@ -200,6 +191,8 @@ void workspace_free(Engine &e) {
     }
     w.dfly_arena.release();
     w.dfly_side.release();
+    w.engram_replica.arena.release();
+    w.engram_replica = {};
     w.dfly.reset();
     w.layers.clear();
     w.tensors.clear();
@@ -520,6 +513,8 @@ static hm_engine_status_t setup_engram(Engine &e, const hm_runtime_fabric_config
                      static_cast<unsigned long long>(bytes[0]),static_cast<unsigned long long>(bytes[1]));
         return HM_ENGINE_E_LOAD;
     }
+    st = engram_replicate_weights(e);
+    if (st != HM_ENGINE_OK) return st;
     e.engram_hot_bytes = std::max(cfg.engram_hot_bytes,e.cfg.hot_cache_bytes);
     const auto policy = engram_policy(e.w,e.cfg.rank,e.engram_hot_bytes);
     for (int li = 0; li < 2; ++li) {
@@ -559,6 +554,7 @@ bool runtime_options(Engine &e) {
     };
     uint32_t zero = 1, ping = 1, full = 0, graphs = 1, adaptive = 1, spin = 1;
     uint32_t yoco = 1, pair = 1, cp = 0;
+    uint32_t wkv_rep = 0;
     if (!number("HALOMESH_PREFIX_PRELOAD_MAX_FILES",e.preload_files,0,kPrefixSlots) ||
         !number("HALOMESH_VISION_WMMA_ATTN",e.vision_wmma,0,1) ||
         !number("HALOMESH_VISION_SLICE_LAYERS",e.vision_slice,0,32) ||
@@ -579,7 +575,8 @@ bool runtime_options(Engine &e) {
         !number("HALOMESH_SUFFIX_MIN_MATCH", e.suffix_min, 4, 12) ||
         !number("HALOMESH_DFLY_KV_PAGES", e.dfly_kv_page_cap, 0, HM_KV_PAGE_SLOTS) ||
         !number("HALOMESH_DFLY_SHORTLIST_K", e.shortlist, 0, kVocab) ||
-        !number("HALOMESH_DFLY_FULL_HEAD", full, 0, 1)) return false;
+        !number("HALOMESH_DFLY_FULL_HEAD", full, 0, 1) ||
+        !number("HALOMESH_ENGRAM_WKV_REPLICATE", wkv_rep, 0, 1)) return false;
     if (const char *value = std::getenv("HALOMESH_PREFIX_PRELOAD_MAX_BYTES")) {
         auto *end = value+std::strlen(value);
         auto r = std::from_chars(value,end,e.preload_bytes);
@@ -594,12 +591,21 @@ bool runtime_options(Engine &e) {
     e.yoco_skip = yoco;
     e.pair_qkv = pair;
     e.cp_graph = cp;
+    if (cp && wkv_rep) return false;
+    e.engram_wkv_replicate = wkv_rep != 0;
     e.hip_graphs = graphs;
     e.adaptive = adaptive;
     e.gpu_spin_sync = spin;
     e.rdma_zero_copy = zero;
     e.pingpong = ping;
     if (full) e.shortlist = 0;
+    if (const char *value = std::getenv("HALOMESH_W32F_P1_STATS")) {
+        uint32_t v = 0;
+        const char *end = value + std::strlen(value);
+        auto r = std::from_chars(value, end, v);
+        if (r.ec != std::errc{} || r.ptr != end || v > 1) return false;
+        e.w32f_p1_stats = v != 0;
+    }
     return true;
 }
 
@@ -723,7 +729,8 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
                              uint32_t(e.cp_graph), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.shortlist,
                              e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
                              kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
-                             uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync)})
+                             uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync),
+                             uint32_t(e.engram_wkv_replicate)})
             signature = (signature ^ opt) * 16777619u;
         uint32_t hdr[5] = {kCmdReady, cfg.qps_per_peer, signature};
         for (unsigned li = 0; li < 2; ++li)
@@ -1308,50 +1315,14 @@ hm_engine_status_t run_step(Engine &e, const hm_step_batch_t &batch, hm_token_cb
 // failure participates in the acknowledgement so a peer cannot serve stale data.
 static hm_engine_status_t purge_rank(Engine &e, uint64_t scope) {
     bool ok = true;
-    vision_note_purge(e.vision_cache, scope);
-    bool scrubbed_gpu = false;
-    auto stream = static_cast<hipStream_t>(e.stream);
-    for (auto &entry : e.vision_cache.entries) {
-        if (entry.scope_hash != scope) continue;
-        if (e.vision_cache.data) {
-            if (hipMemsetAsync(e.vision_cache.rows(&entry), 0, kVisionSlotBytes, stream) != hipSuccess)
-                ok = false;
-            scrubbed_gpu = true;
-        }
-        entry = {};
-    }
-    if (e.vision_scratch && e.vision_scratch_bytes) {
-        if (hipMemsetAsync(e.vision_scratch, 0, e.vision_scratch_bytes, stream) != hipSuccess)
-            ok = false;
-        scrubbed_gpu = true;
-    }
-    if (e.img_embed) {
-        if (hipMemsetAsync(e.img_embed, 0, size_t(kMaxRows) * kHidden * sizeof(uint16_t), stream) !=
-            hipSuccess)
-            ok = false;
-        scrubbed_gpu = true;
-    }
-    if (scrubbed_gpu || (e.stream && e.vision_upload)) {
-        if (hipStreamSynchronize(stream) != hipSuccess) ok = false;
-    }
-    if (e.vision_upload) secure_zero_host(e.vision_upload, kVisionUploadBytes);
+    for (auto &entry : e.vision_cache.entries)
+        if (entry.scope_hash == scope) entry = {};
     auto matches = [&](const auto &images) {
         return !images.empty() && images.front().scope_hash == scope;
     };
-    auto scrub_images = [](auto &images) {
-        for (auto &img : images) secure_zero_host(img.bytes.data(), img.bytes.size());
-    };
-    for (auto it = e.pending_images.begin(); it != e.pending_images.end();) {
-        if (matches(it->second)) {
-            scrub_images(it->second);
-            it = e.pending_images.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    std::erase_if(e.pending_images,[&](const auto &p) { return matches(p.second); });
     for (auto &[id,seq] : e.seqs) {
         if (!matches(seq->images)) continue;
-        scrub_images(seq->images);
         seq->images.clear();
         seq->next_image = 0;
     }

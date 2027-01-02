@@ -411,6 +411,25 @@ hm_engine_status_t allgather_columns(Engine &e, const uint16_t *local, uint32_t 
         uint32_t cols, uint32_t offset, uint32_t total, uint16_t *full, ShardSplit split) {
     return gather_columns(e,local,rows,cols,offset,total,full,split);
 }
+
+hm_engine_status_t allgather_engram_embeds(Engine &e, const uint16_t *local, uint32_t rows) {
+    // Rank-local 2048-column layout is concatenated in owner rank order. The
+    // gathered bytes remain at gather_buf + rank*rows*2048, each a contiguous
+    // [rows, 2048] BF16 matrix matching that rank's Engram wkv slice.
+    RawGather g{};
+    const unsigned rank = e.cfg.rank;
+    if (!e.gather_buf || !local ||
+        !g.layout(ShardSplit::Rows,rank,rows,kEngramWkvLocalCols,
+                  rank*kEngramWkvLocalCols,kEngramWkvFullCols,sizeof(uint16_t)))
+        return HM_ENGINE_E_LOAD;
+    g.buffer = e.gather_buf;
+    if (e.pipe) return post_transfer(e,local,nullptr,g.bytes[rank],0,0,0,g);
+    if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
+    if (hipMemcpyAsync(g.buffer+g.offsets[rank],local,g.bytes[rank],
+                       hipMemcpyDeviceToDevice,static_cast<hipStream_t>(e.stream)) != hipSuccess ||
+        !sync_producer(e,rows*kEngramWkvLocalCols)) return HM_ENGINE_E_HIP;
+    return gather_bytes(e,g);
+}
 hm_engine_status_t allgather_columns(Engine &e, const float *local, uint32_t rows,
         uint32_t cols, uint32_t offset, uint32_t total, float *full, ShardSplit split) {
     return gather_columns(e,local,rows,cols,offset,total,full,split);

@@ -468,6 +468,21 @@ __global__ void k_dequant_engram(const uint8_t *payload, uint16_t *out, const De
             dst[d] = bf16(fp8(p[d]) * e8m0(p[256 + d / 32]));
     }
 }
+__global__ void k_engram_reduce3_to_bf16(const float *a, const float *b, const float *c,
+                                        uint16_t *out, size_t n) {
+    size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const auto rank_add = [](float x, float y) { return x != x ? x + x : x + y; };
+    const float sum = rank_add(rank_add(a[i], b[i]), c[i]);
+    uint32_t u = __builtin_bit_cast(uint32_t, sum);
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0) {
+        out[i] = uint16_t((u >> 16) | 0x0040u);
+        return;
+    }
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    out[i] = uint16_t(u >> 16);
+}
 __global__ void k_engram_gate(const uint16_t *x, const uint16_t *kv, const uint16_t *qw,
                               const uint16_t *kw, const uint8_t *mask, uint16_t *out) {
     __shared__ float sh[8];
@@ -2266,6 +2281,10 @@ void copy_cols_f32(const float *src, uint32_t rows, uint32_t cols, uint32_t col_
 void dequant_engram_rows(const uint8_t *payload, uint16_t *out, uint32_t rows,
                          const DecodeState *decode, unsigned layer, const uint64_t *guard) {
     if (rows) k_dequant_engram<<<rows,256,0,g_stream>>>(payload,out,decode,layer,guard,g_err);
+}
+void engram_reduce3_to_bf16(const float *a, const float *b, const float *c, uint16_t *out,
+                            size_t n) {
+    if (n) k_engram_reduce3_to_bf16<<<unsigned((n+255)/256),256,0,g_stream>>>(a,b,c,out,n);
 }
 
 bool cp_transfer(const CpBuffers *slot, const uint64_t *guard, const void *src, void *dst,

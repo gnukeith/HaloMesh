@@ -304,16 +304,54 @@ hm_engine_status_t apply_engram(Engine &e, int layer_idx, const TensorRef &wkv,
     const uint32_t chunk = kEngramChunkRows;
     const bool overlap = rows > chunk && e.pingpong && !e.pipe;
     // The second lane can begin halfway through a 256-row Engram tile.
-    // Keep a short final FP8 projection in its serial reduction class.
-    ProjectionSlice source{rows};
-    if (e.pipe) {
-        const auto total = (e.owner ? e.owner : &e)->plan.rows.size();
-        if (total <= kAttnBatchRows) source = {unsigned(total),base};
-    }
+    // Keep the final FP8 projection in the canonical absolute slice.
+    ProjectionSlice source = prompt_shape(e,base,rows,{rows});
     auto gate = [&](unsigned first, unsigned count) {
         ops::engram_gate(x_in + size_t(first)*kHcDim, e.eng_kv_bf16, bf_ptr(qw), bf_ptr(kw),
                          e.row_mask_dev+base+first, count, y_out + size_t(first)*kHcDim);
     };
+    const Engine &owner = e.owner ? *e.owner : e;
+    if (owner.engram_wkv_replicate) {
+        auto &replica = e.weights().engram_replica;
+        if (e.cp_capture() || !replica.ready) return HM_ENGINE_E_PROTOCOL;
+        for (uint32_t r0 = 0, cnt; r0 < rows; r0 += cnt) {
+            const auto tile = source.tile(r0,chunk);
+            cnt = std::min(tile.original-tile.offset,rows-r0);
+            if (!prefetch.wait(layer_idx,base+r0+cnt)) return HM_ENGINE_E_LOAD;
+            ops::dequant_engram_rows(all_payloads+size_t(r0)*8*HM_ENGRAM_ROW_SLOT_BYTES,
+                                     e.eng_embed,cnt);
+            auto st = allgather_engram_embeds(e,e.eng_embed,cnt);
+            if (st != HM_ENGINE_OK) return st;
+            const size_t elems = size_t(cnt) * kEngramWkvRows;
+            if (elems*sizeof(float) > kTmpF32Bytes ||
+                2*elems*sizeof(float) > kTmpBf16Bytes) return HM_ENGINE_E_CAPACITY;
+            float *part[3] = {e.tmp_f32, reinterpret_cast<float *>(e.tmp_bf16),
+                              reinterpret_cast<float *>(e.tmp_bf16) + elems};
+            hm_context ctx = ctx_of(e);
+            for (unsigned rank = 0; rank < HM_RDMA_WORLD_SIZE; ++rank) {
+                const auto &W = replica.weight[layer_idx][rank];
+                const auto &S = replica.scale[layer_idx][rank];
+                if (!W.ptr || !S.ptr) return HM_ENGINE_E_LOAD;
+                hm_weights ww{W.ptr,S.ptr};
+                const uint16_t *x = reinterpret_cast<const uint16_t *>(e.gather_buf) +
+                                    size_t(rank)*cnt*kEngramWkvLocalCols;
+                auto project = [&](const uint16_t *src, unsigned n, float *out) {
+                    return hm_fp8_ue8m0_gemm_wmma_bf16(ctx,src,ww,out,HM_FP32,n,kEngramWkvRows,
+                                                       kEngramWkvLocalCols) == HM_OK
+                        ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+                };
+                const unsigned launch = tile.launch(cnt,true);
+                st = launch == cnt ? project(x,cnt,part[rank]) :
+                    padded_projection(e,x,part[rank],cnt,launch,kEngramWkvLocalCols,
+                                      kEngramWkvRows,project);
+                if (st != HM_ENGINE_OK) return st;
+            }
+            // Canonical 3-rank FP32 sum in rank order, rounded once to BF16.
+            ops::engram_reduce3_to_bf16(part[0],part[1],part[2],e.eng_kv_bf16,elems);
+            gate(r0,cnt);
+        }
+        return HM_ENGINE_OK;
+    }
     for (uint32_t r0 = 0, cnt; r0 < rows; r0 += cnt) {
         const auto tile = source.tile(r0,chunk);
         cnt = std::min(tile.original-tile.offset,rows-r0);
@@ -1106,6 +1144,27 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
 }
 
 /* ------------------------------- FFN ------------------------------------ */
+static void observe_w32f_p1(Engine &e, const float *partial, size_t n) {
+    // Diagnostic aggregate only: never retains activation values. Both lanes
+    // merge into the owner's counter set under one lock per chunk.
+    auto stream = static_cast<hipStream_t>(e.stream);
+    if (hipStreamSynchronize(stream) != hipSuccess) return;
+    std::vector<float> host(std::min<size_t>(n, 65536));
+    const bool host_alias = partial != e.moe_f32;
+    hm_w32f::EntropyStats local;
+    for (size_t off = 0; off < n;) {
+        const size_t count = std::min(host.size(), n - off);
+        if (host_alias) std::memcpy(host.data(), partial + off, count * sizeof(float));
+        else if (hipMemcpy(host.data(), partial + off, count * sizeof(float),
+                           hipMemcpyDeviceToHost) != hipSuccess) return;
+        for (size_t i = 0; i < count; ++i) local.observe(host[i]);
+        off += count;
+    }
+    Engine &owner = e.owner ? *e.owner : e;
+    std::lock_guard<std::mutex> lock(owner.w32f_stats_mutex);
+    owner.w32f_stats.merge(local);
+}
+
 static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t rows,
                                  const uint16_t *x_norm, uint32_t base, const uint16_t **direct,
                                  OutputReduction *reserved, ProjectionSlice slice) {
@@ -1214,6 +1273,10 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
     } else {
         return HM_ENGINE_E_INVALID; /* only the 40-layer backbone runs this path */
     }
+    const bool w32f_stats = e.owner ? e.owner->w32f_p1_stats : e.w32f_p1_stats;
+    if (w32f_stats && !reserved && !e.cp_capture() &&
+        experts == kExperts && topk == kTopK)
+        observe_w32f_p1(e, partial, size_t(rows) * kHidden);
     auto *out = e.ffn_out_x + size_t(base)*kHidden;
     if (reserved) return HM_ENGINE_OK;
     if (!direct || reduction.slot.tx) return reduction.finish(e, partial, out, direct);

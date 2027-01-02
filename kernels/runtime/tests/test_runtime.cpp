@@ -2583,6 +2583,198 @@ static void test_index_heads() {
     CHECK(gpu.download(input,q.size()) == gpu.download(ref,q.size()));
 }
 
+static void test_prefill_slices() {
+    for (unsigned total : {4095u, 4096u, 4097u, 8192u, 65536u}) {
+        SlotMeta slot{};
+        slot.kind = 1;
+        slot.total_prompt_tokens = total;
+        CHECK(!prompt_slice(slot,total).original);
+        for (unsigned pos = 0; pos < total; ++pos) {
+            const auto slice = prompt_slice(slot,pos);
+            const unsigned start = pos - pos%kAttnBatchRows;
+            CHECK(slice.offset == pos-start && slice.offset < slice.original);
+            CHECK(slice.original == std::min(kAttnBatchRows,total-start));
+            CHECK(slice.original-slice.offset <= total-pos);
+        }
+        slot.kind = 0;
+        CHECK(!prompt_slice(slot,0).original);
+        slot.kind = 1;
+        slot.total_prompt_tokens = 0;
+        CHECK(!prompt_slice(slot,0).original);
+    }
+    // 4K and 64K canonical slices: arbitrary within-slice offsets must keep
+    // the same K-tile boundaries and row positions as the 4096-row reference.
+    for (unsigned total : {4096u, 65536u}) {
+        SlotMeta slot{};
+        slot.kind = 1;
+        slot.total_prompt_tokens = total;
+        for (unsigned slice_start = 0; slice_start < total; slice_start += kAttnBatchRows) {
+            const unsigned slice_rows = std::min(kAttnBatchRows,total-slice_start);
+            const ProjectionSlice reference{slice_rows,0};
+            for (unsigned off = 0; off < slice_rows; off += kEngramChunkRows) {
+                const unsigned rows = slice_rows-off;
+                const auto slice = prompt_slice(slot,slice_start+off);
+                CHECK(slice.original == slice_rows && slice.offset == off);
+                for (unsigned r = 0; r < rows;) {
+                    const auto a = slice.tile(r,kEngramChunkRows);
+                    const auto b = reference.tile(off+r,kEngramChunkRows);
+                    CHECK(a.original == b.original && a.offset == b.offset &&
+                          a.offset < a.original);
+                    const unsigned live = std::min(a.original-a.offset,rows-r);
+                    CHECK(a.launch(live,true) == b.launch(live,true));
+                    r += live;
+                }
+            }
+        }
+    }
+    // prompt_shape follows absolute positions for 4K/64K chunks and fails back
+    // on a crossing chunk or a non-prefill slot instead of rebasing locally.
+    for (unsigned total : {4096u, 65536u}) {
+        Engine e;
+        e.plan.slots.resize(1);
+        e.plan.slots[0].kind = 1;
+        e.plan.slots[0].total_prompt_tokens = total;
+        for (unsigned start : {0u, 256u, 2048u, total-2048u}) {
+            const auto expected = prompt_slice(e.plan.slots[0],start);
+            const unsigned rows = std::min({2560u,total-start,expected.original-expected.offset});
+            e.plan.rows.assign(rows,RowPlan{});
+            for (unsigned i = 0; i < rows; ++i) {
+                e.plan.rows[i].slot_index = 0;
+                e.plan.rows[i].abs_pos = start+i;
+            }
+            const auto got = prompt_shape(e,0,rows,{rows});
+            CHECK(got.original == expected.original && got.offset == expected.offset);
+            const unsigned over = expected.original - expected.offset + 1;
+            const auto crossing = prompt_shape(e,0,over,{over});
+            CHECK(crossing.original == over && crossing.offset == 0);
+        }
+        e.plan.slots[0].kind = 0;
+        e.plan.rows.assign(4,RowPlan{});
+        for (unsigned i = 0; i < 4; ++i) {
+            e.plan.rows[i].slot_index = 0;
+            e.plan.rows[i].abs_pos = i;
+        }
+        const auto decode = prompt_shape(e,0,4,{4});
+        CHECK(decode.original == 4 && decode.offset == 0);
+    }
+    constexpr ProjectionSlice canonical{4096,0};
+    CHECK(canonical.launch(4096,true) == 4096);
+    CHECK(canonical.launch(1024,true) == 1024);
+    CHECK(canonical.launch(1031,true) == 1031);
+    CHECK(canonical.launch(17,false) == 17);
+    CHECK(canonical.launch(17,true) == 65);
+    CHECK(canonical.launch(64,true) == 65);
+}
+
+static void test_engram_replication_contract() {
+    // Exact resident payload: two layers times two peer slices, each
+    // 25600x2048 FP8 plus 800x64 UE8M0. A3's 206.25 MiB estimate modeled
+    // 33/32 scale overhead; the loader's actual scale stride is 1/1024.
+    CHECK(kEngramLocalWeightBytes == size_t(25600) * 2048);
+    CHECK(kEngramLocalScaleBytes == size_t(800) * 64);
+    CHECK(kEngramLocalSliceBytes == 52480000);
+    CHECK(kEngramReplicaBytes == 209920000);
+    CHECK(kEngramReplicaTempBytes == size_t(3) * 6400 * 2048);
+    CHECK(kEngramReplicaPeakBytes == kEngramReplicaBytes + kEngramReplicaTempBytes);
+    CHECK(double(kEngramReplicaBytes) / double(1ull << 20) < 206.25);
+    CHECK(!engram_replica_memory_ok(kEngramReplicaMemoryFloor, 0));
+    CHECK(!engram_replica_memory_ok(kEngramReplicaMemoryFloor + kEngramReplicaPeakBytes,
+                                    kEngramReplicaPeakBytes));
+    CHECK(engram_replica_memory_ok(kEngramReplicaMemoryFloor + kEngramReplicaPeakBytes + 1,
+                                   kEngramReplicaPeakBytes));
+    CHECK(!engram_replica_memory_ok(UINT64_MAX, UINT64_MAX));
+    bool used[2][2] = {};
+    for (unsigned local = 0; local < 3; ++local) {
+        CHECK(engram_replica_peer_slot(local,local) == UINT32_MAX);
+        for (unsigned rank = 0; rank < 3; ++rank) {
+            if (rank == local) continue;
+            const unsigned slot = engram_replica_peer_slot(rank,local);
+            CHECK(slot < 2 && !used[0][slot]);
+            // Separate per-rank tuple check below; mark only size mapping.
+            used[0][slot] = true;
+        }
+        for (unsigned i = 0; i < 2; ++i) used[0][i] = false;
+        for (unsigned li = 0; li < 2; ++li) {
+            const size_t w0 = engram_replica_offset(li,0,false);
+            const size_t s0 = engram_replica_offset(li,0,true);
+            const size_t w1 = engram_replica_offset(li,1,false);
+            const size_t s1 = engram_replica_offset(li,1,true);
+            CHECK(s0 == w0 + kEngramLocalWeightBytes);
+            CHECK(w1 == w0 + kEngramLocalSliceBytes);
+            CHECK(s1 == w1 + kEngramLocalWeightBytes);
+            CHECK(w0 % 256 == 0 && s0 % 256 == 0);
+            CHECK(w1 + kEngramLocalWeightBytes <= kEngramReplicaBytes);
+            CHECK(s1 + kEngramLocalScaleBytes <= kEngramReplicaBytes);
+        }
+    }
+    for (unsigned rows : {1u, 17u, kEngramChunkRows}) {
+        for (unsigned rank = 0; rank < 3; ++rank) {
+            RawGather g{};
+            CHECK(g.layout(ShardSplit::Rows,rank,rows,kEngramWkvLocalCols,
+                           rank*kEngramWkvLocalCols,kEngramWkvFullCols,2));
+            CHECK(g.bytes[rank] == size_t(rows)*kEngramWkvLocalCols*2);
+            CHECK(g.offsets[rank] == size_t(rank)*rows*kEngramWkvLocalCols*2);
+            CHECK(g.offsets[2]+g.bytes[2] == size_t(rows)*kEngramWkvFullCols*2);
+            CHECK(g.offsets[2]+g.bytes[2] <= kGatherBytes);
+        }
+    }
+    // Host reduction reference matches transport reduce3 bit-for-bit for
+    // finite, signed-zero, subnormal and NaN/infinity inputs.
+    const std::vector<float> specials = {
+        0.0f, -0.0f, 1.0f, -1.0f, 1.0e-40f, -1.0e-40f, 3.402823466e38f,
+        -3.402823466e38f, INFINITY, -INFINITY, NAN,
+    };
+    for (float a : specials) for (float b : specials) for (float c : specials) {
+        uint16_t expected = 0;
+        hm_rdma_reduce3_to_bf16(&a,&b,&c,&expected,1);
+        CHECK(engram_replica_combine_bf16(a,b,c) == expected);
+    }
+    std::vector<float> a(40000), b(40000), c(40000);
+    std::vector<uint16_t> expected(40000), got(40000);
+    uint64_t state = 0x123456789abcdef0ULL;
+    auto next = [&] {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        const uint32_t bits = uint32_t(state >> 32);
+        float v = 0;
+        std::memcpy(&v,&bits,sizeof(v));
+        return v;
+    };
+    for (size_t i = 0; i < a.size(); ++i) { a[i]=next(); b[i]=next(); c[i]=next(); }
+    for (size_t i = 0; i < a.size(); ++i)
+        got[i] = engram_replica_combine_bf16(a[i],b[i],c[i]);
+    hm_rdma_reduce3_to_bf16(a.data(),b.data(),c.data(),expected.data(),a.size());
+    CHECK(got == expected);
+
+    // The replication switch fails closed on malformed values and parses 0/1.
+    {
+        const char *name = "HALOMESH_ENGRAM_WKV_REPLICATE";
+        const char *old = std::getenv(name);
+        const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
+        Engine e;
+        for (auto bad : {"", "2", "-1", "true", "0x1"}) {
+            CHECK(setenv(name,bad,1) == 0 && !runtime_options(e));
+        }
+        CHECK(setenv(name,"1",1) == 0 && runtime_options(e) && e.engram_wkv_replicate);
+        CHECK(setenv(name,"0",1) == 0 && runtime_options(e) && !e.engram_wkv_replicate);
+        CHECK(unsetenv(name) == 0 && runtime_options(e) && !e.engram_wkv_replicate);
+        if (saved) CHECK(setenv(name,saved->c_str(),1) == 0);
+    }
+    {
+        Engine e;
+        const char *old_cp = std::getenv("HALOMESH_CP_GRAPH");
+        const char *old_rep = std::getenv("HALOMESH_ENGRAM_WKV_REPLICATE");
+        const std::optional<std::string> cp = old_cp ? std::optional<std::string>(old_cp) : std::nullopt;
+        const std::optional<std::string> rep = old_rep ? std::optional<std::string>(old_rep) : std::nullopt;
+        CHECK(setenv("HALOMESH_CP_GRAPH","1",1) == 0);
+        CHECK(setenv("HALOMESH_ENGRAM_WKV_REPLICATE","1",1) == 0);
+        CHECK(!runtime_options(e));
+        CHECK(unsetenv("HALOMESH_CP_GRAPH") == 0);
+        CHECK(unsetenv("HALOMESH_ENGRAM_WKV_REPLICATE") == 0);
+        if (cp) CHECK(setenv("HALOMESH_CP_GRAPH",cp->c_str(),1) == 0);
+        if (rep) CHECK(setenv("HALOMESH_ENGRAM_WKV_REPLICATE",rep->c_str(),1) == 0);
+    }
+}
+
 static void test_projection_slices() {
     // Clipping may change the number of row tiles, never the split along K.
     for (unsigned n = 1; n <= kAttnBatchRows; ++n) {
@@ -3118,6 +3310,29 @@ static void test_workspace_layout() {
                         full.pages,full.total());
         }
     }
+}
+
+static void test_w32f_stats_host() {
+    // Aggregate FFN Phase-1 instrumentation retains only counters.
+    hm_w32f::EntropyStats stats;
+    stats.observe(0x3f800000u);
+    stats.observe(0x80000000u);
+    stats.observe(0x7f800000u);
+    CHECK(stats.count == 3 && stats.low8_zero == 3 && stats.nonfinite == 1);
+    CHECK(stats.low12_zero == 3 && stats.encoded_bits == 18 + 18 + 26);
+    const std::string summary = stats.json();
+    CHECK(summary.find("\"count\":3") != std::string::npos);
+    const char *name = "HALOMESH_W32F_P1_STATS";
+    const char *old = std::getenv(name);
+    const std::optional<std::string> saved = old ? std::optional<std::string>(old) : std::nullopt;
+    Engine e;
+    for (auto bad : {"", "2", "-1", "true", "0x1"}) {
+        CHECK(setenv(name,bad,1) == 0 && !runtime_options(e));
+    }
+    CHECK(setenv(name,"1",1) == 0 && runtime_options(e) && e.w32f_p1_stats);
+    CHECK(setenv(name,"0",1) == 0 && runtime_options(e) && !e.w32f_p1_stats);
+    CHECK(unsetenv(name) == 0 && runtime_options(e) && !e.w32f_p1_stats);
+    if (saved) CHECK(setenv(name,saved->c_str(),1) == 0);
 }
 
 static void test_workspace_bounds() {
@@ -5366,6 +5581,8 @@ int main(int argc, char **argv) {
     test_device_predecessor();
     test_compression_and_pages();
     test_index_heads();
+    test_prefill_slices();
+    test_engram_replication_contract();
     test_projection_slices();
     test_hc_projection_and_post();
     test_hc_pre_rmsnorm();
@@ -5374,6 +5591,7 @@ int main(int argc, char **argv) {
     test_long_kv_batches();
     test_head_chunks();
     test_workspace_layout();
+    test_w32f_stats_host();
     test_workspace_bounds();
     std::printf("runtime_tests: all checks passed\n");
     return 0;

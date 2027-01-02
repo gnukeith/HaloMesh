@@ -52,3 +52,8 @@ target_link_libraries(test_collectives PRIVATE halomesh_transport)
 target_include_directories(test_collectives PRIVATE ${IBVERBS_INCLUDE_DIRS})
 target_compile_options(test_collectives PRIVATE -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
 add_test(NAME collective_simulation COMMAND test_collectives)
+
+add_executable(test_w32f_tz tests/test_w32f_tz.cpp)
+target_include_directories(test_w32f_tz PRIVATE include)
+target_compile_options(test_w32f_tz PRIVATE -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
+add_test(NAME w32f_tz_oracle COMMAND test_w32f_tz)

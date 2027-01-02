@@ -5,6 +5,7 @@
 #include "halomesh_kernels.h"
 #include "halomesh_hmidx.h"
 #include "halomesh_transport.h"
+#include "halomesh_w32f_tz.h"
 #include "pipeline.hpp"
 #include "../../hip/packed.hpp"
 
@@ -165,6 +166,53 @@ constexpr size_t kEngramReserve = 256u << 20;
 constexpr size_t kTier1BytesPerRow = 384;
 constexpr size_t kEngramEmbedBytes = size_t(kEngramChunkRows) * 2048u * 2u;
 constexpr size_t kEngramKvBytes = size_t(kEngramChunkRows) * 25600u * 2u;
+constexpr uint32_t kEngramWkvRows = 25600;
+constexpr uint32_t kEngramWkvFullCols = 6144;
+constexpr uint32_t kEngramWkvLocalCols = 2048;
+constexpr uint32_t kEngramScaleRows = 800;
+constexpr uint32_t kEngramScaleFullCols = 192;
+constexpr uint32_t kEngramScaleLocalCols = 64;
+constexpr size_t kEngramLocalWeightBytes = size_t(kEngramWkvRows) * kEngramWkvLocalCols;
+constexpr size_t kEngramLocalScaleBytes = size_t(kEngramScaleRows) * kEngramScaleLocalCols;
+constexpr size_t kEngramLocalSliceBytes = kEngramLocalWeightBytes + kEngramLocalScaleBytes;
+constexpr size_t kEngramReplicaSliceCount = 4; // two layers, two peers per rank
+constexpr size_t kEngramReplicaBytes = kEngramReplicaSliceCount * kEngramLocalSliceBytes;
+constexpr uint32_t kEngramReplicaChunkRows = 6400; // 25600 rows in four exact chunks
+constexpr size_t kEngramReplicaTempBytes =
+    size_t(HM_RDMA_WORLD_SIZE) * kEngramReplicaChunkRows * kEngramWkvLocalCols;
+constexpr size_t kEngramReplicaPeakBytes = kEngramReplicaBytes + kEngramReplicaTempBytes;
+constexpr uint64_t kEngramReplicaMemoryFloor = 3ull << 30;
+
+inline unsigned engram_replica_peer_slot(unsigned rank, unsigned local) {
+    if (rank >= HM_RDMA_WORLD_SIZE || local >= HM_RDMA_WORLD_SIZE || rank == local) return UINT32_MAX;
+    return rank < local ? rank : rank - 1;
+}
+
+inline size_t engram_replica_offset(unsigned layer_idx, unsigned slot, bool scale) {
+    return size_t(layer_idx) * (2 * kEngramLocalSliceBytes) +
+           size_t(slot) * kEngramLocalSliceBytes + (scale ? kEngramLocalWeightBytes : 0);
+}
+
+inline bool engram_replica_memory_ok(uint64_t available, uint64_t required) {
+    // Require strictly more than 3 GiB available after the startup peak.
+    return available > kEngramReplicaMemoryFloor &&
+           required < available - kEngramReplicaMemoryFloor;
+}
+
+inline float engram_replica_rank_add(float a, float b) {
+    return a != a ? a + a : a + b;
+}
+
+inline uint16_t engram_replica_combine_bf16(float a, float b, float c) {
+    const float sum = engram_replica_rank_add(engram_replica_rank_add(a, b), c);
+    uint32_t u = 0;
+    std::memcpy(&u, &sum, sizeof(u));
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0)
+        return uint16_t((u >> 16) | 0x0040u);
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7fffu + lsb;
+    return uint16_t(u >> 16);
+}
 constexpr size_t kAttnKvBytes =
     size_t(std::max(kAttnBatchWidth,kSpecSlots*(kWindow+kMtpBlock))) * kHeadDim * 2u;
 constexpr size_t kAttnIdxBytes = size_t(kAttnBatchWidth) * 4u;
@@ -727,6 +775,12 @@ struct ModelWeights {
         bool host_malloc = false, registered = false;
         void release();
     } dfly_arena, dfly_side;
+    struct EngramReplica {
+        Arena arena;
+        TensorRef weight[2][3];
+        TensorRef scale[2][3];
+        bool ready = false;
+    } engram_replica;
     TensorRef embed, head, norm, markov_embed, markov_head, mtp_main_proj, mtp_main_proj_scale,
         mtp_main_norm, mtp_norm, confidence_proj;
     uint32_t head_rows = 0, head_off = 0;
@@ -1058,6 +1112,7 @@ struct Engine {
     std::unique_ptr<CpProgram> cp;
     bool cp_capture() const { return cp && cp->capturing; }
     bool hip_graphs = true, adaptive = true, gpu_spin_sync = true;
+    bool engram_wkv_replicate = false;
     uint64_t *gpu_sync_flag = nullptr;
     uint64_t gpu_sync_seq = 0, gpu_sync_timeouts = 0;
     DecodeState *decode = nullptr;
@@ -1065,6 +1120,9 @@ struct Engine {
     bool warmed[std::size(kDecodeRows)]{};
     uint64_t last_rng_seq = 0;
     uint64_t boot_ns = 0;
+    bool w32f_p1_stats = false;
+    std::mutex w32f_stats_mutex;
+    hm_w32f::EntropyStats w32f_stats;
 };
 
 struct IndexTensor {
@@ -1096,6 +1154,7 @@ hm_engine_status_t build_model_table(Engine &e);
 using EngramSizes = std::array<uint64_t,2>;
 bool resolve_engram_files(ModelWeights &w, const EngramSizes &bytes);
 bool bind_engram_layout(ModelWeights &w, const IndexFile &idx, unsigned rank);
+hm_engine_status_t engram_replicate_weights(Engine &e);
 bool routed_u2(const IndexTensor &t);
 size_t tensor_side_bytes(const IndexTensor &t);
 struct TensorSide {
@@ -1368,6 +1427,26 @@ struct ProjectionSlice {
     }
 };
 
+// The reference consumes 4096 positions at a time. A physical batch can
+// arrive at any offset, even on a second lane or after a prefix hit.
+inline constexpr ProjectionSlice prompt_slice(const SlotMeta &slot, unsigned pos) {
+    if (slot.kind != 1 || pos >= slot.total_prompt_tokens) return {};
+    const unsigned offset = pos % kAttnBatchRows;
+    return {std::min(kAttnBatchRows,slot.total_prompt_tokens-(pos-offset)),offset};
+}
+
+inline ProjectionSlice prompt_shape(const Engine &e, unsigned base, unsigned rows,
+                                    ProjectionSlice fallback) {
+    const auto &plan = (e.owner ? e.owner : &e)->plan;
+    if (base >= plan.rows.size()) return fallback;
+    const auto &item = plan.rows[base];
+    if (item.slot_index >= plan.slots.size()) return fallback;
+    auto slice = prompt_slice(plan.slots[item.slot_index],item.abs_pos);
+    if (slice.original && rows <= slice.original-slice.offset) return slice;
+    if (e.pipe && plan.rows.size() <= kAttnBatchRows) return {unsigned(plan.rows.size()),base};
+    return fallback;
+}
+
 hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int layer,
                                       uint32_t rows, const uint16_t *x_norm,
                                       std::span<const Run> runs,
@@ -1530,6 +1609,8 @@ void copy_cols_f32(const float *src, uint32_t rows, uint32_t cols, uint32_t col_
 void dequant_engram_rows(const uint8_t *payload, uint16_t *out, uint32_t rows,
                          const DecodeState *decode = nullptr, unsigned layer = 0,
                          const uint64_t *guard = nullptr);
+void engram_reduce3_to_bf16(const float *a, const float *b, const float *c, uint16_t *out,
+                            size_t n);
 bool cp_transfer(const CpBuffers *slot, const uint64_t *guard, const void *src, void *dst,
                  unsigned bytes);
 void engram_gate(const uint16_t *x, const uint16_t *kv, const uint16_t *qw, const uint16_t *kw,
@@ -1669,6 +1750,7 @@ hm_engine_status_t allreduce_bf16_inplace(Engine &e, uint16_t *dev, uint32_t cou
 hm_engine_status_t drain_pipe(Engine &e);
 hm_engine_status_t allgather_columns(Engine &e, const uint16_t *local, uint32_t rows,
         uint32_t cols, uint32_t offset, uint32_t total, uint16_t *full, ShardSplit split);
+hm_engine_status_t allgather_engram_embeds(Engine &e, const uint16_t *local, uint32_t rows);
 hm_engine_status_t allgather_columns(Engine &e, const float *local, uint32_t rows,
         uint32_t cols, uint32_t offset, uint32_t total, float *full, ShardSplit split);
 hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t local_rows,

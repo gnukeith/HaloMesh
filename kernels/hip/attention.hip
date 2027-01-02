@@ -105,7 +105,7 @@ __global__ __launch_bounds__(256) void attention(hm_attention p, unsigned *err) 
         // so scaling a large numerator need not underflow prematurely.
         bool dominant = delta > 80.f;
         float s = dominant ? expf(-.5f * delta) : 1.f;
-        float div = dominant ? fmaf(denom * s, s, 1.f) : denom + expf(delta);
+        float div = dominant ? 1.f + (denom * s) * s : denom + expf(delta);
         out = {expand(bf16((acc.x * s) * s / div)), expand(bf16((acc.y * s) * s / div))};
     }
     if (t >= 224) out = rotate(out, -sine, cosine);
@@ -242,9 +242,14 @@ __global__ __launch_bounds__(512) void attention_heads(hm_attention p, unsigned 
             rescale[wave] = change;
         }
         sync_lds();
-        // Use one lane per head for the canonical FMA-first ordered FP32 sum,
-        // matching attention_prefill regardless of FP contraction flags.
-        if (t < 16) denom[t] = attention_denom(denom[t], rescale[t], partial[1][t]);
+        // Use one lane per head for the reference's ordered FP32 sum.
+        // The other waves can start preparing the value fragments.
+        if (t < 16) {
+            float sum = denom[t] * rescale[t];
+#pragma unroll
+            for (unsigned j = 0; j < 64; ++j) sum += partial[1][t][j];
+            denom[t] = sum;
+        }
 #pragma unroll
         for (unsigned i = 0; i < 8; ++i) {
             float factor = rescale[2 * i + half];
@@ -298,7 +303,7 @@ __global__ __launch_bounds__(512) void attention_heads(hm_attention p, unsigned 
             float delta = sink - peak[h];
             bool dominant = delta > 80.f;
             float s = dominant ? expf(-.5f * delta) : 1.f;
-            float div = dominant ? fmaf(denom[h] * s, s, 1.f) : denom[h] + expf(delta);
+            float div = dominant ? 1.f + (denom[h] * s) * s : denom[h] + expf(delta);
             x = expand(bf16((acc[0][i] * s) * s / div));
             y = expand(bf16((acc[1][i] * s) * s / div));
         }
