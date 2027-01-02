@@ -3,12 +3,17 @@
 // libhalomesh_audio_xdna2.so is absent.
 #include "halomesh_audio.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <new>
 #include <string>
 
 namespace {
+
+std::atomic<int> g_unloads{0};
+std::atomic<int> g_transcribe_calls{0};
+std::atomic<int> g_transcribe_after_unload{0};
 
 void set_err(char *err, size_t err_len, const char *msg) {
     if (!err || err_len == 0) return;
@@ -24,15 +29,23 @@ struct MockCtx {
 
 hm_audio_status_t mock_load(const char *, void **ctx, char *, size_t) {
     if (!ctx) return HM_AUDIO_ERR_INVALID;
+    g_unloads.store(0);
+    g_transcribe_calls.store(0);
+    g_transcribe_after_unload.store(0);
     *ctx = new (std::nothrow) MockCtx();
     return *ctx ? HM_AUDIO_OK : HM_AUDIO_ERR_BACKEND;
 }
 
-void mock_unload(void *ctx) { delete static_cast<MockCtx *>(ctx); }
+void mock_unload(void *ctx) {
+    g_unloads.fetch_add(1);
+    delete static_cast<MockCtx *>(ctx);
+}
 
 hm_audio_status_t mock_transcribe(void *, const float *log_mel, int frames, const uint8_t *mask,
                                   int num_mels, const char *language, int transcript_mode,
                                   char *out_text, size_t out_text_cap, char *err, size_t err_len) {
+    g_transcribe_calls.fetch_add(1);
+    if (g_unloads.load() != 0) g_transcribe_after_unload.fetch_add(1);
     if (!log_mel || !mask || frames < 2 || num_mels != HM_AUDIO_MEL_BINS) {
         set_err(err, err_len, "mock backend: bad feature shape");
         return HM_AUDIO_ERR_BACKEND;
@@ -59,6 +72,10 @@ hm_audio_status_t mock_transcribe(void *, const float *log_mel, int frames, cons
             return HM_AUDIO_ERR_BACKEND;
         }
     }
+    if (language && std::strcmp(language, "mock-error") == 0) {
+        set_err(err, err_len, "mock backend injected deterministic failure");
+        return HM_AUDIO_ERR_BACKEND;
+    }
     const std::string piece = "F" + std::to_string(frames) + ":" +
                               ((language && *language) ? language : "auto") + ":" +
                               std::to_string(transcript_mode);
@@ -80,3 +97,15 @@ extern "C" __attribute__((visibility("default"))) const hm_audio_npu_vtable_t
         mock_unload,
         mock_transcribe,
 };
+
+extern "C" __attribute__((visibility("default"))) int hm_mock_unload_count() {
+    return g_unloads.load();
+}
+
+extern "C" __attribute__((visibility("default"))) int hm_mock_transcribe_count() {
+    return g_transcribe_calls.load();
+}
+
+extern "C" __attribute__((visibility("default"))) int hm_mock_transcribe_after_unload_count() {
+    return g_transcribe_after_unload.load();
+}

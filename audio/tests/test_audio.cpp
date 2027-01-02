@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
@@ -779,6 +780,120 @@ void test_stream_flush_and_options(hm_audio_worker_t *worker) {
     CHECK(std::strstr(err, "fallback") != nullptr);
 }
 
+struct MockStats {
+    void *handle = nullptr;
+    int (*unload_count)() = nullptr;
+    int (*transcribe_count)() = nullptr;
+    int (*after_unload_count)() = nullptr;
+
+    MockStats() {
+        handle = ::dlopen(HALOMESH_MOCK_BACKEND, RTLD_NOW | RTLD_LOCAL);
+        CHECK(handle != nullptr);
+        unload_count = reinterpret_cast<int (*)()>(::dlsym(handle, "hm_mock_unload_count"));
+        transcribe_count = reinterpret_cast<int (*)()>(::dlsym(handle, "hm_mock_transcribe_count"));
+        after_unload_count =
+            reinterpret_cast<int (*)()>(::dlsym(handle, "hm_mock_transcribe_after_unload_count"));
+        CHECK(unload_count && transcribe_count && after_unload_count);
+    }
+
+    ~MockStats() {
+        if (handle) ::dlclose(handle);
+    }
+
+    int unloads() const { return unload_count(); }
+    int transcribes() const { return transcribe_count(); }
+    int after_unload() const { return after_unload_count(); }
+};
+
+void test_backend_error_propagation(hm_audio_worker_t *worker) {
+    std::vector<float> pcm = make_speech(size_t(16000), 440.0, 0.4f);
+    hm_audio_options_t tx{};
+    tx.language = "mock-error";
+    tx.transcript_mode = HM_AUDIO_VERBATIM;
+    char out[512] = {0};
+    size_t used = 0;
+    char err[256] = {0};
+    hm_audio_status_t st = hm_audio_transcribe_pcm(worker, pcm.data(), pcm.size(), &tx, out,
+                                                   sizeof(out), &used, err, sizeof(err));
+    CHECK(st == HM_AUDIO_ERR_BACKEND);
+    CHECK(std::strstr(err, "mock backend injected deterministic failure") != nullptr);
+
+    ChunkLog log;
+    hm_audio_stream_options_t opts{};
+    opts.target_chunk_ms = 1500;
+    opts.silence_ms = -1;
+    opts.options = &tx;
+    hm_audio_stream_t *stream = nullptr;
+    std::memset(err, 0, sizeof(err));
+    CHECK(hm_audio_stream_begin_ex(worker, &opts, record_chunk, &log, &stream, err, sizeof(err)) ==
+          HM_AUDIO_OK);
+    std::vector<float> longer = make_speech(size_t(32000), 440.0, 0.4f);
+    std::memset(err, 0, sizeof(err));
+    st = hm_audio_stream_push(stream, longer.data(), longer.size(), err, sizeof(err));
+    CHECK(st == HM_AUDIO_ERR_BACKEND);
+    CHECK(std::strstr(err, "mock backend injected deterministic failure") != nullptr);
+    hm_audio_stream_free(stream);
+}
+
+void test_auto_lid_default_chunk_floor(hm_audio_worker_t *worker) {
+    ChunkLog log;
+    hm_audio_stream_t *stream = nullptr;
+    char err[256] = {0};
+    CHECK(hm_audio_stream_begin_ex(worker, nullptr, record_chunk, &log, &stream, err,
+                                   sizeof(err)) == HM_AUDIO_OK);
+    CHECK(stream != nullptr);
+    std::vector<float> pcm = make_speech(size_t(12 * 16000), 440.0, 0.35f);
+    constexpr size_t kPacket = 1600;
+    for (size_t pos = 0; pos < pcm.size(); pos += kPacket) {
+        const size_t n = std::min(kPacket, pcm.size() - pos);
+        CHECK(hm_audio_stream_push(stream, pcm.data() + pos, n, err, sizeof(err)) == HM_AUDIO_OK);
+    }
+    CHECK(!log.pieces.empty());
+    for (const std::string &piece : log.pieces) {
+        const int frames = chunk_frames(piece);
+        const size_t duration_ms = size_t(frames - 1) * 10;
+        CHECK(duration_ms >= 4000);
+    }
+    char out[1024] = {0};
+    size_t used = 0;
+    CHECK(hm_audio_stream_finish(stream, out, sizeof(out), &used, err, sizeof(err)) == HM_AUDIO_OK);
+    hm_audio_stream_free(stream);
+}
+
+void test_safe_close_free_order() {
+    MockStats stats;
+    FakeModel fm = make_fake_model();
+    hm_audio_config_t acfg{};
+    acfg.model_dir = fm.dir.c_str();
+    acfg.npu_backend_lib = HALOMESH_MOCK_BACKEND;
+    acfg.device_path = "/dev/null";
+    char err[256] = {0};
+    hm_audio_worker_t *worker = nullptr;
+    CHECK(hm_audio_worker_open(&acfg, &worker, err, sizeof(err)) == HM_AUDIO_OK);
+    CHECK(worker != nullptr);
+    hm_audio_stream_t *stream = nullptr;
+    CHECK(hm_audio_stream_begin(worker, nullptr, nullptr, &stream, err, sizeof(err)) ==
+          HM_AUDIO_OK);
+    CHECK(stream != nullptr);
+    hm_audio_worker_close(worker);
+
+    // The stream may outlive its worker reference; it must either fail closed
+    // or stay safely backed by a live worker, and it must never call the
+    // unloaded backend or touch freed worker state.
+    std::vector<float> pcm = make_speech(size_t(8000), 440.0, 0.4f);
+    (void)hm_audio_stream_push(stream, pcm.data(), pcm.size(), err, sizeof(err));
+    char out[512] = {0};
+    size_t used = 0;
+    (void)hm_audio_stream_finish(stream, out, sizeof(out), &used, err, sizeof(err));
+    CHECK(stats.after_unload() == 0);
+    hm_audio_stream_free(stream);
+    CHECK(stats.unloads() == 1);
+
+    std::error_code ec;
+    std::filesystem::remove_all(fm.dir, ec);
+    CHECK(!ec);
+}
+
 void test_streaming() {
     FakeModel fm = make_fake_model();
     hm_audio_config_t acfg{};
@@ -793,6 +908,8 @@ void test_streaming() {
     test_stream_continuous_cap(worker);
     test_stream_legacy_parity(worker);
     test_stream_flush_and_options(worker);
+    test_auto_lid_default_chunk_floor(worker);
+    test_backend_error_propagation(worker);
     hm_audio_worker_close(worker);
     std::error_code ec;
     std::filesystem::remove_all(fm.dir, ec);
@@ -889,6 +1006,7 @@ int main() {
     test_chunking(cfg);
     test_tts_hook();
     test_streaming();
+    test_safe_close_free_order();
 
     const char *env = std::getenv("HALOMESH_COHERE_MODEL");
     if (env && *env) {
