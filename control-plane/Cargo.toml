@@ -26,7 +26,11 @@ bytes = "1"
 futures-util = "0.3"
 base64 = "0.22"
 tokenizers = { version = "1.0.0", features = ["regex"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 halomesh_core = { path = "core" }
+
+[dev-dependencies]
+ring = "0.17"
 
 # Pin release profile to match the Anneal receipt configuration
 # (`panic = "unwind"`, `overflow_checks = false`, `debug_assertions = false`).

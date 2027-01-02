@@ -4,7 +4,6 @@
 
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
@@ -27,13 +26,9 @@ const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 const MAX_DSML_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-// Bounded display snippets; complete trusted authority is kept separately so
-// tool output can never evict or authorize a call.
+// Strictly below armor/src/armor.cpp's 8,192-byte trusted_user_request cap.
+// Bounded so d1-2B prefill stays around 60-80 ms instead of multi-second.
 const MAX_ARMOR_CONTEXT_BYTES: usize = 1536;
-/// Complete trusted user authority (ordered current + prior turns, zero
-/// untrusted tool text). Never silently truncated; larger history fails
-/// closed with `ArmorAuthorityError::OverTokenBudget`.
-pub const MAX_ARMOR_AUTHORITY_BYTES: usize = 8 * 1024;
 /// Protected budget for the user's latest instruction. Tool output and static
 /// system/skill catalogs can never evict or truncate it.
 const MAX_ARMOR_INSTRUCTION_BYTES: usize = 768;
@@ -41,42 +36,6 @@ const MAX_ARMOR_PRIOR_USER_BYTES: usize = 160;
 const MAX_ARMOR_TOOL_RESULTS: usize = 3;
 const MAX_ARMOR_TOOL_SNIPPET_BYTES: usize = 160;
 const MAX_ARMOR_TOOL_SECTION_BYTES: usize = 320;
-
-/// Fail-closed Tool Armor authority errors decided before any FabricGate or
-/// model work.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ArmorAuthorityError {
-    /// Blank, invisible-Unicode, image, or malformed user turn.
-    AmbiguousHistory(String),
-    /// Complete authority exceeds the 8 KiB state cap before tokenization.
-    OverTokenBudget(String),
-}
-
-impl fmt::Display for ArmorAuthorityError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AmbiguousHistory(reason) => write!(f, "ambiguous Tool Armor history: {reason}"),
-            Self::OverTokenBudget(reason) => {
-                write!(f, "Tool Armor token budget exceeded: {reason}")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ArmorAuthorityError {}
-
-/// Complete, ordered Tool Armor authority with zero untrusted tool text.
-/// `current` has highest precedence; `prior_k` are chronological user turns.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ArmorAuthority {
-    rendered: String,
-}
-
-impl ArmorAuthority {
-    pub fn as_str(&self) -> &str {
-        &self.rendered
-    }
-}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatRequest {
@@ -192,10 +151,7 @@ pub struct PromptPlan {
     pub tokens: Vec<u32>,
     pub canonical: String,
     pub user_prompt: String,
-    /// Bounded display snippets, never sent to d1-2B as authorization.
     pub armor_context: String,
-    /// Complete ordered user authority for d1-2B, or a fail-closed error.
-    pub armor_authority: Result<ArmorAuthority, ArmorAuthorityError>,
     pub image_hashes: Vec<[u8; 32]>,
     pub images: Vec<ImageRecord>,
     pub thinking_enabled: bool,
@@ -918,135 +874,6 @@ fn build_armor_context(messages: &[ChatMessage]) -> String {
     out
 }
 
-fn is_blank_or_invisible_armor_text(text: &str) -> bool {
-    text.chars().all(|c| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '\u{200B}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{2069}'
-                    | '\u{FEFF}'
-            )
-    })
-}
-
-fn armor_ambiguous(reason: &str) -> ArmorAuthorityError {
-    ArmorAuthorityError::AmbiguousHistory(reason.to_owned())
-}
-
-/// Strict `guard-context8` P3 turn classifier. Returns `Ok(None)` only for a
-/// valid `tool_result` carrier (every `tool_result` has a non-empty
-/// `tool_use_id`, no image/unsupported blocks, and only plain-whitespace text
-/// padding). Any standalone blank, invisible-Unicode, image, null, empty, or
-/// malformed user turn fails closed so a prior grant can never be resurrected.
-fn classify_user_message(message: &ChatMessage) -> Result<Option<String>, ArmorAuthorityError> {
-    let blocks = if let Some(blocks) = &message.content_blocks {
-        Some(blocks.as_slice())
-    } else if let Some(Value::Array(blocks)) = &message.content {
-        Some(blocks.as_slice())
-    } else {
-        None
-    };
-    if let Some(blocks) = blocks {
-        if blocks.is_empty() {
-            return Err(armor_ambiguous("empty user content array"));
-        }
-        let mut texts: Vec<String> = Vec::new();
-        let mut has_valid_tool_result = false;
-        for block in blocks {
-            let Some(object) = block.as_object() else {
-                return Err(armor_ambiguous("non-object content block"));
-            };
-            match object.get("type").and_then(Value::as_str) {
-                Some("text") => {
-                    let Some(Value::String(text)) = object.get("text") else {
-                        return Err(armor_ambiguous("non-string text block"));
-                    };
-                    if !text.trim().is_empty() {
-                        if is_blank_or_invisible_armor_text(text) {
-                            return Err(armor_ambiguous("invisible-Unicode text block"));
-                        }
-                        texts.push(text.clone());
-                    } else if text.chars().any(|ch| (ch as u32) >= 0x80) {
-                        return Err(armor_ambiguous("invisible non-ASCII padding in text block"));
-                    }
-                }
-                Some("tool_result") => {
-                    let valid = object
-                        .get("tool_use_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| !id.trim().is_empty());
-                    if !valid {
-                        return Err(armor_ambiguous("malformed tool_result missing tool_use_id"));
-                    }
-                    has_valid_tool_result = true;
-                }
-                Some(kind) => {
-                    return Err(armor_ambiguous(&format!(
-                        "unsupported or opaque user block: {kind}"
-                    )));
-                }
-                None => return Err(armor_ambiguous("unsupported or opaque user block: null")),
-            }
-        }
-        if !texts.is_empty() {
-            return Ok(Some(texts.join("\n")));
-        }
-        if has_valid_tool_result {
-            return Ok(None);
-        }
-        return Err(armor_ambiguous(
-            "blank-only block array without valid tool_result",
-        ));
-    }
-    match &message.content {
-        Some(Value::String(text)) => {
-            if is_blank_or_invisible_armor_text(text) {
-                return Err(armor_ambiguous(
-                    "standalone blank or invisible-Unicode user turn",
-                ));
-            }
-            Ok(Some(text.clone()))
-        }
-        Some(Value::Null) | None => Err(armor_ambiguous("null or missing user content")),
-        Some(Value::Array(_)) => Err(armor_ambiguous("unexpected user content array")),
-        Some(_) => Err(armor_ambiguous("unsupported user content shape")),
-    }
-}
-
-/// Build the exact, ordered Tool Armor authority: `current` latest user turn
-/// followed by every prior user turn chronologically. Untrusted tool output
-/// never enters this string.
-fn build_armor_authority(messages: &[ChatMessage]) -> Result<ArmorAuthority, ArmorAuthorityError> {
-    let mut turns: Vec<String> = Vec::new();
-    for message in messages {
-        if message.role != "user" {
-            continue;
-        }
-        if let Some(turn) = classify_user_message(message)? {
-            turns.push(turn);
-        }
-    }
-    let Some(current) = turns.pop() else {
-        return Err(armor_ambiguous("no trusted user turn"));
-    };
-    let mut rendered = String::from("[authority]\ncurrent: ");
-    rendered.push_str(&current);
-    for (index, prior) in turns.iter().enumerate() {
-        rendered.push_str(&format!("\nprior_{}: ", index + 1));
-        rendered.push_str(prior);
-    }
-    if rendered.len() > MAX_ARMOR_AUTHORITY_BYTES {
-        return Err(ArmorAuthorityError::OverTokenBudget(format!(
-            "oversized_user_turn: complete user authority is {} bytes (limit {} bytes)",
-            rendered.len(),
-            MAX_ARMOR_AUTHORITY_BYTES
-        )));
-    }
-    Ok(ArmorAuthority { rendered })
-}
-
 pub fn build_prompt(
     tokenizer: &HfTokenizer,
     request: &ChatRequest,
@@ -1106,7 +933,6 @@ pub fn build_prompt(
         }
     }
     let armor_context = build_armor_context(&request.messages);
-    let armor_authority = build_armor_authority(&request.messages);
 
     // 1. Merge consecutive user turns and tool results (template preprocessing).
     let mut merged: Vec<Msg> = Vec::new();
@@ -1575,7 +1401,6 @@ pub fn build_prompt(
         canonical: prompt,
         user_prompt,
         armor_context,
-        armor_authority,
         image_hashes,
         images,
         thinking_enabled: thinking,
