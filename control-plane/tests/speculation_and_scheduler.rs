@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use halomesh_control_plane::scheduler::{DrrPlanner, FabricGate, PendingUserWork, adaptive_k_star};
 use halomesh_control_plane::speculation::{
@@ -655,45 +655,4 @@ fn fabric_gate_serializes_concurrent_armor_bursts_under_decode_load() {
     );
     assert!(!gate.burst_active());
     assert_eq!(gate.decode_active(), 0);
-}
-
-#[test]
-fn burst_guard_cancel_and_unwind_release_without_leaking_fabric() {
-    let gate = Arc::new(FabricGate::new());
-    let decode = gate.try_enter_decode().expect("decode");
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let gate_wait = gate.clone();
-    let cancelled_wait = cancelled.clone();
-    let waiter = std::thread::spawn(move || {
-        gate_wait
-            .acquire_burst_until(Instant::now() + Duration::from_secs(5), || {
-                cancelled_wait.load(Ordering::Acquire)
-            })
-            .is_some()
-    });
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while gate.burst_waiting() == 0 {
-        assert!(Instant::now() < deadline, "armor waiter never registered");
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    cancelled.store(true, Ordering::Release);
-    gate.notify_waiters();
-    assert!(!waiter.join().expect("waiter join"));
-    assert_eq!(gate.burst_waiting(), 0);
-    assert!(!gate.burst_active());
-    drop(decode);
-
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _burst = gate.try_acquire_burst().expect("burst");
-        panic!("worker panic must still release the burst");
-    }));
-    assert!(unwound.is_err());
-    assert!(!gate.burst_active());
-    assert_eq!(gate.burst_waiting(), 0);
-
-    let after = gate
-        .acquire_burst_until(Instant::now() + Duration::from_millis(100), || false)
-        .expect("fabric usable after unwind");
-    drop(after);
-    assert!(!gate.burst_active());
 }

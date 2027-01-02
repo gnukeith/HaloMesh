@@ -1,0 +1,134 @@
+cmake_minimum_required(VERSION 3.22)
+project(halomesh_ocr_layout LANGUAGES C CXX)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_CURRENT_BINARY_DIR)
+    message(FATAL_ERROR "out-of-source build required")
+endif()
+if(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/.gitignore")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/.gitignore" "*\n")
+endif()
+
+option(HALOMESH_LAYOUT_SANITIZERS "Enable ASan + UBSan instrumentation" OFF)
+option(HALOMESH_LAYOUT_ENABLE_AVX512 "Enable AVX-512F + FMA FP32 CPU kernels on x86_64" ON)
+
+set(HALOMESH_OCR_ABI_DIR "" CACHE PATH "Directory containing halomesh_ocr.h")
+if(HALOMESH_OCR_ABI_DIR STREQUAL "")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../include/halomesh_ocr.h")
+        set(HALOMESH_OCR_ABI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../include")
+    else()
+        message(FATAL_ERROR
+            "halomesh_ocr.h not found in ../include; set -DHALOMESH_OCR_ABI_DIR=<dir>")
+    endif()
+endif()
+if(NOT EXISTS "${HALOMESH_OCR_ABI_DIR}/halomesh_ocr.h")
+    message(FATAL_ERROR "halomesh_ocr.h missing in HALOMESH_OCR_ABI_DIR=${HALOMESH_OCR_ABI_DIR}")
+endif()
+
+set(LAYOUT_SOURCES
+    src/safetensors.cpp
+    src/config.cpp
+    src/preprocess.cpp
+    src/ops.cpp
+    src/model.cpp
+    src/postprocess.cpp
+    src/layout_api.cpp
+)
+
+set(LAYOUT_CXX_FLAGS
+    -std=c++20
+    -Wall
+    -Wextra
+    -Werror
+    -fvisibility=hidden
+    -fno-math-errno
+    -fno-trapping-math
+)
+
+set(LAYOUT_LINK_FLAGS "")
+
+if(HALOMESH_LAYOUT_SANITIZERS)
+    list(APPEND LAYOUT_CXX_FLAGS -O2 -g -fno-omit-frame-pointer -fsanitize=address,undefined)
+    if(HALOMESH_LAYOUT_ENABLE_AVX512 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        list(APPEND LAYOUT_CXX_FLAGS -mavx512f -mfma)
+    endif()
+    list(APPEND LAYOUT_LINK_FLAGS -fsanitize=address,undefined)
+else()
+    list(APPEND LAYOUT_CXX_FLAGS -O3 -DNDEBUG)
+    if(HALOMESH_LAYOUT_ENABLE_AVX512 AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        list(APPEND LAYOUT_CXX_FLAGS -mavx512f -mfma)
+    endif()
+endif()
+
+add_library(halomesh_ocr_layout SHARED ${LAYOUT_SOURCES})
+target_include_directories(halomesh_ocr_layout
+    PUBLIC include "${HALOMESH_OCR_ABI_DIR}"
+    PRIVATE src
+)
+target_compile_options(halomesh_ocr_layout PRIVATE ${LAYOUT_CXX_FLAGS})
+target_link_options(halomesh_ocr_layout PRIVATE ${LAYOUT_LINK_FLAGS})
+target_link_libraries(halomesh_ocr_layout PRIVATE pthread)
+
+add_library(halomesh_ocr_layout_static STATIC ${LAYOUT_SOURCES})
+target_include_directories(halomesh_ocr_layout_static
+    PUBLIC include "${HALOMESH_OCR_ABI_DIR}"
+    PRIVATE src
+)
+target_compile_options(halomesh_ocr_layout_static PRIVATE ${LAYOUT_CXX_FLAGS})
+target_link_options(halomesh_ocr_layout_static PRIVATE ${LAYOUT_LINK_FLAGS})
+target_link_libraries(halomesh_ocr_layout_static PRIVATE pthread)
+
+enable_testing()
+
+add_executable(test_layout_slice1 tests/test_layout_slice1.cpp)
+target_include_directories(test_layout_slice1 PRIVATE include src "${HALOMESH_OCR_ABI_DIR}")
+target_compile_options(test_layout_slice1 PRIVATE ${LAYOUT_CXX_FLAGS})
+target_link_options(test_layout_slice1 PRIVATE ${LAYOUT_LINK_FLAGS})
+target_link_libraries(test_layout_slice1 PRIVATE halomesh_ocr_layout_static pthread)
+add_test(NAME layout_slice1 COMMAND test_layout_slice1)
+if(DEFINED ENV{HALOMESH_LAYOUT_MODEL_DIR} AND NOT "$ENV{HALOMESH_LAYOUT_MODEL_DIR}" STREQUAL "")
+    set_tests_properties(layout_slice1 PROPERTIES
+        ENVIRONMENT "HALOMESH_LAYOUT_MODEL_DIR=$ENV{HALOMESH_LAYOUT_MODEL_DIR}")
+endif()
+
+add_executable(test_layout_slice2 tests/test_layout_slice2.cpp)
+target_include_directories(test_layout_slice2 PRIVATE include src "${HALOMESH_OCR_ABI_DIR}")
+target_compile_options(test_layout_slice2 PRIVATE ${LAYOUT_CXX_FLAGS})
+target_link_options(test_layout_slice2 PRIVATE ${LAYOUT_LINK_FLAGS})
+target_link_libraries(test_layout_slice2 PRIVATE halomesh_ocr_layout_static pthread)
+add_test(NAME layout_slice2 COMMAND test_layout_slice2)
+
+add_executable(test_layout_slice3 tests/test_layout_slice3.cpp)
+target_include_directories(test_layout_slice3 PRIVATE include src "${HALOMESH_OCR_ABI_DIR}")
+target_compile_options(test_layout_slice3 PRIVATE ${LAYOUT_CXX_FLAGS})
+target_link_options(test_layout_slice3 PRIVATE ${LAYOUT_LINK_FLAGS})
+target_link_libraries(test_layout_slice3 PRIVATE halomesh_ocr_layout_static pthread)
+add_test(NAME layout_slice3 COMMAND test_layout_slice3)
+if(DEFINED ENV{HALOMESH_LAYOUT_MODEL_DIR} AND NOT "$ENV{HALOMESH_LAYOUT_MODEL_DIR}" STREQUAL "")
+    set_tests_properties(layout_slice3 PROPERTIES
+        ENVIRONMENT "HALOMESH_LAYOUT_MODEL_DIR=$ENV{HALOMESH_LAYOUT_MODEL_DIR}")
+endif()
+
+add_executable(test_layout_slice4 tests/test_layout_slice4.cpp)
+target_include_directories(test_layout_slice4 PRIVATE include src "${HALOMESH_OCR_ABI_DIR}")
+target_compile_options(test_layout_slice4 PRIVATE ${LAYOUT_CXX_FLAGS})
+target_link_options(test_layout_slice4 PRIVATE ${LAYOUT_LINK_FLAGS})
+target_link_libraries(test_layout_slice4 PRIVATE halomesh_ocr_layout_static pthread)
+add_test(NAME layout_slice4 COMMAND test_layout_slice4)
+if(DEFINED ENV{HALOMESH_LAYOUT_MODEL_DIR} AND NOT "$ENV{HALOMESH_LAYOUT_MODEL_DIR}" STREQUAL "")
+    set_tests_properties(layout_slice4 PROPERTIES
+        ENVIRONMENT "HALOMESH_LAYOUT_MODEL_DIR=$ENV{HALOMESH_LAYOUT_MODEL_DIR}")
+endif()
+
+add_executable(test_layout_c_abi tests/test_c_abi.c)
+target_include_directories(test_layout_c_abi PRIVATE include "${HALOMESH_OCR_ABI_DIR}")
+if(HALOMESH_LAYOUT_SANITIZERS)
+    target_compile_options(test_layout_c_abi PRIVATE -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined)
+else()
+    target_compile_options(test_layout_c_abi PRIVATE -std=c11 -O3 -DNDEBUG -Wall -Wextra -Werror)
+endif()
+target_link_options(test_layout_c_abi PRIVATE ${LAYOUT_LINK_FLAGS})
+target_link_libraries(test_layout_c_abi PRIVATE halomesh_ocr_layout pthread)
+add_test(NAME layout_c_abi COMMAND test_layout_c_abi)
