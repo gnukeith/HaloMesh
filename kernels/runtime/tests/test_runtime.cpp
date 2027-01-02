@@ -2583,6 +2583,152 @@ static void test_index_heads() {
     CHECK(gpu.download(input,q.size()) == gpu.download(ref,q.size()));
 }
 
+static void test_absolute_prefill() {
+    Engine e, b;
+    b.owner = &e;
+    PipeState pipe;
+    b.pipe = &pipe;
+    auto &p = e.plan;
+    p.slots.resize(1);
+    auto &s = p.slots.front();
+    s.kind = 1;
+    CHECK(!prompt_slice(s,0).original);
+    s.total_prompt_tokens = 16384;
+    CHECK(!prompt_slice(s,16384).original);
+    s.kind = 0;
+    CHECK(!prompt_slice(s,0).original);
+    s.kind = 1;
+    p.rows.resize(8192);
+    for (unsigned offset = 0; offset < 4096; ++offset) {
+        const unsigned start = 4096+offset, left = 4096-offset;
+        p.rows[0].abs_pos = start;
+        auto shape = prompt_shape(b,0,left,{});
+        CHECK(shape.original == 4096 && shape.offset == offset);
+        CHECK(!prompt_shape(e,0,left+1,{}).original);
+        auto tile = shape.tile(0,kEngramChunkRows);
+        CHECK(tile.original == 256 && tile.offset == offset%256);
+        for (unsigned count : {left,left+1,left+4096,8192u}) {
+            Run r{0,0,count,start,0};
+            auto pair = prompt_partition(p,{&r,1},count,false);
+            CHECK(pair.ordered == (count > left+4096));
+            CHECK(pair.cut == left);
+            if (!pair.ordered) CHECK(count-pair.cut <= 4096);
+        }
+        s.total_prompt_tokens = start+1;
+        shape = prompt_shape(e,0,1,{});
+        CHECK(shape.original == offset+1 && shape.offset == offset);
+        CHECK(shape.launch(1,true) == std::min(65u,offset+1));
+        CHECK(shape.launch(1,false) == (offset >= 16 ? 17u : 1u));
+        s.total_prompt_tokens = 16384;
+    }
+    b.pipe = nullptr;
+    for (unsigned i = 0; i < 8192; ++i) p.rows[i].abs_pos = i;
+    Run aligned{0,0,8192,0,0};
+    auto pair = prompt_partition(p,{&aligned,1},8192,true);
+    CHECK(!pair.ordered && pair.cut == 4096);
+    s.total_prompt_tokens = 0;
+    CHECK(prompt_partition(p,{&aligned,1},8192,false).cut == 4096);
+    CHECK(prompt_tile_end(p,0) == 4096);
+    p.slots.resize(4);
+    p.slots[0].kind = 0;
+    p.slots[2].kind = 1;
+    p.slots[2].total_prompt_tokens = 8193;
+    p.rows.resize(4108);
+    Run mixed[] = {{0,0,3,0,0},{1,3,2,17,1},{2,5,4100,4093,2},{3,4105,3,22,3}};
+    for (auto r : mixed)
+        for (unsigned j = 0; j < r.count; ++j) {
+            p.rows[r.row0+j].slot_index = r.slot_index;
+            p.rows[r.row0+j].abs_pos = r.p0+j;
+        }
+    CHECK(prompt_partition(p,mixed,4108,false).ordered);
+    CHECK(!split_prefill(e,4108) && !YocoPlan(p,0,0,true).active());
+    unsigned first = 0;
+    for (unsigned stop : {5u,8u,4104u,4105u,4108u}) {
+        CHECK(prompt_tile_end(p,first) == stop);
+        first = stop;
+    }
+    CHECK(prompt_shape(e,5,3,{}).offset == 4093);
+    CHECK(prompt_shape(e,4104,1,{}).original == 1);
+    CHECK(!prompt_shape(e,4105,3,{}).original);
+}
+
+// Check window liveness at every query. A missing prologue row can age
+// out before the next checkpoint, even when the first query read stale KV.
+static void test_prefill_checkpoints() {
+    for (unsigned end : {257u,3975u,4096u,4097u,4352u,6529u,8191u,8192u,8193u,
+                         12288u,16384u,65536u,69650u}) {
+        auto trace = [&](unsigned chunk, unsigned resume, bool prune) {
+            std::array<std::array<unsigned,kWindow>,kLayers> ring{};
+            std::array<unsigned,kLayers> sum{}, next{}, live{};
+            std::array<unsigned,kWindow> seed{};
+            std::array<std::vector<unsigned>,kLayers+1> checkpoints;
+            const unsigned prefix = end/128*128;
+            PrefixCuts cuts{128,256};
+            auto endpoint = [&](unsigned pos) {
+                return pos == end || pos == prefix || pos == 128 || pos == 256;
+            };
+            StepPlan p;
+            p.slots.resize(1);
+            p.slots[0].kind = p.slots[0].late_flags = 1;
+            p.slots[0].total_prompt_tokens = end;
+            for (unsigned start = 0; start < end;) {
+                const unsigned n = std::min(chunk,(start < resume ? resume : end)-start);
+                p.rows.resize(n);
+                std::vector<unsigned> h(n), taps(n);
+                for (unsigned i = 0; i < n; ++i) {
+                    p.rows[i].abs_pos = start+i;
+                    h[i] = (start+i)*197u+17;
+                }
+                YocoPlan y(p,start,prefix,prune && start >= resume,cuts);
+                Run run{0,0,n,start,0};
+                auto pair = prompt_partition(p,{&run,1},n,n >= 256);
+                for (unsigned first = 0; first < n;) {
+                    const unsigned stop = !prune ? n : pair.ordered ? prompt_tile_end(p,first) :
+                                          first ? n : pair.cut;
+                    CHECK(stop > first && stop-first <= 4096);
+                    for (unsigned layer = 21; layer < kLayers; ++layer) {
+                        for (auto span : y.spans(layer,first,stop-first)) {
+                            for (unsigned r = span.first; r < span.first+span.count; ++r) {
+                                const unsigned pos = start+r;
+                                auto &value = ring[layer][pos%kWindow];
+                                unsigned kv = h[r]*33u+layer;
+                                sum[layer] += kv-value;
+                                value = kv;
+                                live[layer] = next[layer] == pos ? live[layer]+1 : 1;
+                                next[layer] = pos+1;
+                                if (span.kv_only) continue;
+                                CHECK(live[layer] >= std::min(unsigned(kWindow),pos+1));
+                                if (layer >= 37) taps[r] = taps[r]*3u+h[r];
+                                h[r] = h[r]*65537u+sum[layer];
+                                if (endpoint(pos+1)) {
+                                    auto &out = checkpoints[layer];
+                                    out.insert(out.end(),ring[layer].begin(),ring[layer].end());
+                                    out.push_back(h[r]);
+                                }
+                            }
+                        }
+                    }
+                    first = stop;
+                }
+                for (auto span : y.seeds(n))
+                    for (unsigned r = span.first; r < span.first+span.count; ++r) {
+                        seed[(start+r)%kWindow] = taps[r];
+                        if (endpoint(start+r+1)) {
+                            auto &out = checkpoints.back();
+                            out.insert(out.end(),seed.begin(),seed.end());
+                        }
+                    }
+                start += n;
+            }
+            return checkpoints;
+        };
+        const auto full = trace(4096,0,false);
+        for (unsigned chunk : {2051u,4096u,7925u,8192u})
+            for (unsigned resume : {0u,128u})
+                CHECK(trace(chunk,resume,true) == full);
+    }
+}
+
 static void test_projection_slices() {
     // Clipping may change the number of row tiles, never the split along K.
     for (unsigned n = 1; n <= kAttnBatchRows; ++n) {
@@ -3075,10 +3221,15 @@ static void test_workspace_layout() {
                   full.pages == size_t(HM_KV_PAGE_SLOTS+1)*HM_KV_PAGE_BYTES);
             e.cfg.kv_pool_bytes = size_t(2048)*HM_KV_PAGE_BYTES;
             CHECK(bytes.arena && bytes.pages == size_t(2049)*HM_KV_PAGE_BYTES);
-            CHECK(bytes.grouped >= hm_moe_grouped_scratch_bytes(kMoeGroupedMaxRows,
-                                                              kHidden,kMoeInter/3,kExperts));
+            const auto needed = hm_moe_grouped_scratch_bytes(4096,kHidden,kMoeInter/3,kExperts);
+            CHECK(needed && bytes.grouped == ((needed+255)&~size_t(255)));
+            CHECK(hm_moe_grouped_scratch_bytes(4097,kHidden,kMoeInter/3,kExperts) > bytes.grouped);
+            for (unsigned m = 1; m <= 4096; ++m) {
+                const auto used = hm_moe_grouped_scratch_bytes(m,kHidden,kMoeInter/3,kExperts);
+                CHECK(used && used <= bytes.grouped);
+            }
             if (dual) {
-                CHECK(bytes.arena-previous == bytes.private_lane);
+                CHECK(bytes.arena-previous == bytes.private_lane+bytes.grouped);
                 CHECK(bytes.private_lane < (300u<<20));
                 e.lane_b = std::make_unique<Engine>();
             }
@@ -3088,6 +3239,9 @@ static void test_workspace_layout() {
             CHECK(e.ws != MAP_FAILED);
             CHECK(workspace_layout(e).arena == bytes.arena);
             CHECK(e.h_bf16 == reinterpret_cast<uint16_t *>(e.ws));
+            CHECK(e.grouped_bytes() == bytes.grouped);
+            CHECK(static_cast<uint8_t *>(e.moe_grouped_scratch)+(dual ? 2 : 1)*bytes.grouped ==
+                  e.moe_dedup_scratch);
             CHECK(e.prefix_storage+kPrefixSlots*prefix_bytes(dfly) <= e.ws+bytes.arena);
             if (dual) {
                 auto &b = *e.lane_b;
@@ -3102,11 +3256,11 @@ static void test_workspace_layout() {
                 CHECK(b.tmp_f32 == b.hc_partial && b.index_scratch == reinterpret_cast<uint32_t *>(b.tmp_bf16));
                 PipeState pipe;
                 b.owner = &e;
-                CHECK(e.grouped_bytes() == bytes.grouped);
+                CHECK(b.grouped_bytes() == bytes.grouped);
                 e.pipe = b.pipe = &pipe;
                 CHECK(e.grouped_bytes() == b.grouped_bytes());
                 CHECK(e.grouped_bytes() >= hm_moe_grouped_scratch_bytes(
-                      kMoeGroupedMaxRows/2,kHidden,kMoeInter/3,kExperts));
+                      kMoeGroupedMaxRows,kHidden,kMoeInter/3,kExperts));
                 CHECK(static_cast<uint8_t *>(b.moe_grouped_scratch) ==
                       static_cast<uint8_t *>(e.moe_grouped_scratch)+e.grouped_bytes());
             }
@@ -3828,17 +3982,43 @@ static void test_pipe_progress() {
         CHECK(f.done == (expected == HM_ENGINE_OK ? ticket : HM_RDMA_SIGNAL_ERROR));
     };
     for (uint64_t seq = 1; seq <= 256; ++seq) submit(seq,seq,HM_ENGINE_OK);
-    CHECK(local.calls == 256);
+    CHECK(local.calls == 256 && !e.fabric_fatal);
     submit(257,HM_RDMA_SIGNAL_ERROR,HM_ENGINE_E_HIP);
+    CHECK(e.fabric_fatal);
+    e.fabric_fatal = false;
     submit(258,259,HM_ENGINE_E_HIP);
-    CHECK(local.calls == 256);
+    CHECK(local.calls == 256 && e.fabric_fatal);
     for (unsigned fault = 0; fault < 3; ++fault) {
+        e.fabric_fatal = false;
         local.fail_at = local.calls;
         local.wrong_signal = fault == 1;
         local.omit_signal = fault == 2;
         submit(260+fault,260+fault,HM_ENGINE_E_RDMA);
+        CHECK(e.fabric_fatal);
     }
     CHECK(local.calls == 259);
+    // A fresh pair must not acquire another slot after the worker failed.
+    float src[32]{};
+    uint16_t dst[32]{};
+    PipeState next;
+    e.pipe = &next;
+    CHECK(allreduce_f32_to_bf16(e,src,dst,32) == HM_ENGINE_E_RDMA);
+    CHECK(!next.cursor && !e.ticket && local.calls == 259);
+
+    // Even with a healthy worker a failed consumer must cancel both lanes
+    // before slot reuse, without queueing any device work.
+    e.fabric_fatal = false;
+    e.fabric_slots = 1;
+    PipeState pipe;
+    e.pipe = &pipe;
+    uint64_t failed = HM_RDMA_SIGNAL_ERROR;
+    pipe.reads[0] = {&failed,1};
+    CHECK(allreduce_f32_to_bf16(e,src,dst,32) == HM_ENGINE_E_HIP);
+    CHECK(e.fabric_fatal && !e.ticket && local.calls == 259);
+    CHECK(pipe.turns.submit(1,[] { return HM_ENGINE_OK; }) == HM_ENGINE_E_HIP);
+    CHECK(pipe.turns.boundary(0) == HM_ENGINE_E_HIP);
+    CHECK(pipe.turns.cancel(HM_ENGINE_E_PROTOCOL) == HM_ENGINE_E_HIP);
+    e.pipe = nullptr;
     stop_prefill_worker(e);
 }
 
@@ -3989,6 +4169,7 @@ static void test_pipe_transfers() {
     for (unsigned fault : {UINT32_MAX,0u,2u,17u}) {
         PipeState pipe;
         e.pipe = b.pipe = &pipe;
+        e.fabric_fatal = false; // independent injected failure
         local.fail_at = fault;
         local.calls = 0;
         clear_device_error(e);
@@ -4019,6 +4200,7 @@ static void test_pipe_transfers() {
         CHECK(hipStreamSynchronize(second) == hipSuccess);
         auto check = check_device_error(e);
         e.pipe = b.pipe = nullptr;
+        CHECK(e.fabric_fatal == (fault != UINT32_MAX));
         if (fault != UINT32_MAX) {
             CHECK((status == HM_ENGINE_E_RDMA || other == HM_ENGINE_E_RDMA || drained == HM_ENGINE_E_RDMA) &&
                   local.calls == fault+1 && check == HM_ENGINE_E_HIP);
@@ -5366,6 +5548,8 @@ int main(int argc, char **argv) {
     test_device_predecessor();
     test_compression_and_pages();
     test_index_heads();
+    test_absolute_prefill();
+    test_prefill_checkpoints();
     test_projection_slices();
     test_hc_projection_and_post();
     test_hc_pre_rmsnorm();

@@ -15,6 +15,31 @@ static inline hm_context ctx_of(Engine &e) {
 static inline uint16_t *bf_ptr(const TensorRef &t) { return const_cast<uint16_t *>(reinterpret_cast<const uint16_t *>(t.ptr)); }
 static inline float *f32_ptr(const TensorRef &t) { return const_cast<float *>(reinterpret_cast<const float *>(t.ptr)); }
 
+// A single-step prefix-resumed tail within one canonical 4,096-row slice was
+// never split from an earlier chunk in this run; keep its live step shape
+// instead of padding short rows up to the restored prefix's slice width.
+static ProjectionSlice step_prompt_slice(const SlotMeta &slot, unsigned pos) {
+    const auto slice = prompt_slice(slot, pos);
+    if (!slice.original) return {};
+    const unsigned start_off = slot.pos % kAttnBatchRows;
+    if (slot.prefix.id != kNoPrefix && start_off &&
+        start_off + slot.token_count <= kAttnBatchRows &&
+        uint64_t(slot.pos) + slot.token_count == slot.total_prompt_tokens)
+        return {};
+    return slice;
+}
+
+static ProjectionSlice step_prompt_shape(const Engine &e, unsigned base, unsigned rows,
+                                         ProjectionSlice fallback) {
+    const auto &plan = (e.owner ? e.owner : &e)->plan;
+    if (base >= plan.rows.size()) return fallback;
+    const auto &item = plan.rows[base];
+    const auto slice = step_prompt_slice(plan.slots[item.slot_index], item.abs_pos);
+    if (slice.original && rows <= slice.original - slice.offset) return slice;
+    if (e.pipe && plan.rows.size() <= kAttnBatchRows) return {unsigned(plan.rows.size()), base};
+    return fallback;
+}
+
 // Only a clipped short span needs padding. The grouped expert arena is
 // idle during projections. Neither the collective nor the cache sees padding.
 template<class T, class Compute>
@@ -303,13 +328,8 @@ hm_engine_status_t apply_engram(Engine &e, int layer_idx, const TensorRef &wkv,
     const auto *all_payloads = prefetch.mapped[layer_idx]+size_t(base)*8*HM_ENGRAM_ROW_SLOT_BYTES;
     const uint32_t chunk = kEngramChunkRows;
     const bool overlap = rows > chunk && e.pingpong && !e.pipe;
-    // The second lane can begin halfway through a 256-row Engram tile.
-    // Keep a short final FP8 projection in its serial reduction class.
-    ProjectionSlice source{rows};
-    if (e.pipe) {
-        const auto total = (e.owner ? e.owner : &e)->plan.rows.size();
-        if (total <= kAttnBatchRows) source = {unsigned(total),base};
-    }
+    const auto source = step_prompt_shape(e,base,rows,{rows});
+    unsigned previous = 0;
     auto gate = [&](unsigned first, unsigned count) {
         ops::engram_gate(x_in + size_t(first)*kHcDim, e.eng_kv_bf16, bf_ptr(qw), bf_ptr(kw),
                          e.row_mask_dev+base+first, count, y_out + size_t(first)*kHcDim);
@@ -349,7 +369,9 @@ hm_engine_status_t apply_engram(Engine &e, int layer_idx, const TensorRef &wkv,
         auto status = reduction.begin(e,cnt*25600,true,true);
         if (status == HM_ENGINE_OK) status = reduction.finish(e,e.tmp_f32,e.eng_kv_bf16,nullptr);
         if (status != HM_ENGINE_OK) return status;
-        if (r0) gate(r0-chunk,chunk);
+        // A prefix hit can leave less than a full chunk in the first tile.
+        if (previous) gate(r0-previous,previous);
+        previous = cnt;
         if (r0+cnt == rows) {
             status = drain_reduction(e);
             if (status != HM_ENGINE_OK) return status;
@@ -480,14 +502,20 @@ template<class T>
 static hm_engine_status_t project_runs(Engine &e, const TensorRef &w, const uint16_t *x,
         T *out, std::span<const Run> runs, unsigned ratio) {
     unsigned first = 0, pending = 0;
+    unsigned original = 0;
+    const auto &plan = (e.owner ? e.owner : &e)->plan;
+    if (runs.size() == 1 && runs.front().slot_index < plan.slots.size()) {
+        const auto &run = runs.front();
+        original = step_prompt_slice(plan.slots[run.slot_index],run.p0).original/ratio;
+    }
     auto project = [&](unsigned n, bool independent) {
         const auto *src = x+size_t(first)*w.cols;
         auto *dst = out+size_t(first)*w.rows;
         first += n;
         if (independent && n > 16)
             return ops::dense_rows(w,src,n,dst,sizeof(T) == 2 ? HM_BF16 : HM_FP32);
-        if constexpr (sizeof(T) == 2) return linear_bf16_to_bf16(e,src,w,nullptr,n,dst);
-        else return linear_bf16_to_f32(e,src,w,n,dst);
+        if constexpr (sizeof(T) == 2) return linear_bf16_to_bf16(e,src,w,nullptr,n,dst,original);
+        else return linear_bf16_to_f32(e,src,w,n,dst,original);
     };
     for (const auto &r : runs) {
         unsigned n = (r.p0+r.count)/ratio-r.p0/ratio;
@@ -747,7 +775,8 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
         if (st != HM_ENGINE_OK) return st;
     }
     AttentionBatch batch{};
-    bool multi = !graph && runs.size() > 1;
+    // The multi-run descriptor and its rollback journal start at step row zero.
+    bool multi = !graph && !base && runs.size() > 1;
     if (multi) {
         std::bitset<kMaxSeqSlots> seen;
         for (const auto &run : runs) {
@@ -820,7 +849,7 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
             uint8_t *ring = e.window_ring +
                             ((size_t(slot) * kLayers + size_t(layer)) * kWindow) * kWindowBytes;
             auto *save = e.plan.spec_verify && !e.plan.slots[run.slot_index].kind && cnt > 1
-                ? e.spec_snap + (size_t(layer)*kSpecBatchRows + r0)*kWindowBytes : nullptr;
+                ? e.spec_snap + (size_t(layer)*kSpecBatchRows + base + r0)*kWindowBytes : nullptr;
             ops::window_build_temp(e.window_tmp, ring, e.packed_qkv + size_t(r0) * kWindowBytes,
                                    w_start, p0, cnt, save);
             // At a page boundary the last 128 consecutive rows are in ring order.
@@ -847,10 +876,10 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
                 /* ratio 2: FP32 projections, learned softmax pooling in state */
                 float *ck = e.comp_kv_f32+r0*kKVDim, *cg = e.comp_gate_f32+r0*kKVDim;
                 int comp_idx = layer == 2 ? 0 : layer == 8 ? 1 : 2;
-                if (e.plan.spec_verify && r0 + cnt <= kSpecCompMaxRows)
+                if (e.plan.spec_verify && base + r0 + cnt <= kSpecCompMaxRows)
                     ops::spec_comp_save(
                         spec_comp_save_kv(e.spec_snap, uint32_t(comp_idx)),
-                        spec_comp_save_gate(e.spec_snap, uint32_t(comp_idx)), ck, cg, r0, cnt);
+                        spec_comp_save_gate(e.spec_snap, uint32_t(comp_idx)), ck, cg, base+r0, cnt);
                 auto *state = e.comp_state + ((size_t(slot)*3 + comp_idx)*4*kKVDim);
                 ops::compression_step(ck,cg,cnt,graph ? 0 : p0,graph ? nullptr : state,
                                       graph ? nullptr : state+2*kKVDim,e.comp_kv_pairs,
@@ -878,7 +907,9 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
             else ops::fill_group_bounds(p0,cr,gcount,e.group_last_dev,e.group_start_dev);
             if (idx_src) {
                 /* key from pre-RoPE latent */
-                st = linear_bf16_to_bf16(e, e.comp_latent, L.idx_wk, nullptr, gcount, e.comp_key);
+                const auto prompt = step_prompt_shape(e,base+r0,cnt,{});
+                st = linear_bf16_to_bf16(e,e.comp_latent,L.idx_wk,nullptr,gcount,e.comp_key,
+                                         prompt.original/unsigned(cr));
                 if (st != HM_ENGINE_OK) return st;
                 if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.comp_key),
                                     bf_ptr(L.idx_k_norm),
@@ -1138,7 +1169,9 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
         if (!L.experts_dev) return HM_ENGINE_E_HIP;
         if (slice.original >= e.grouped_min) {
             /* Zero-sync GPU routing + fused grouped MXFP4/FP8 MoE prefill for both text and vision rows. */
-            const auto limit = e.pipe ? kMoeGroupedMaxRows/2 : kMoeGroupedMaxRows;
+            // Each 4,096-row physical half is one single-read grouped pass;
+            // dual lanes own disjoint full scratch in workspace_layout().
+            constexpr uint32_t limit = kMoeGroupedMaxRows;
             for (uint32_t r0 = 0; r0 < rows; r0 += limit) {
                 uint32_t cnt = std::min(limit, rows - r0);
                 if (e.plan.n_image_rows == 0) {
@@ -1293,11 +1326,7 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
             slice.count = n;
             runs = {&slice,1};
         }
-        // A serial step over 4096 already uses two lanes of projection
-        // scratch. A shorter step retains the serial WO and MoE tile edges.
-        const auto total = (e.owner ? e.owner : &e)->plan.rows.size();
-        ProjectionSlice source{batch.count,base-batch.start};
-        if (e.pipe && total <= kAttnBatchRows) source = {unsigned(total),base};
+        const auto source = step_prompt_shape(e,base,n,{batch.count,base-batch.start});
         auto *cur = batch.cur+size_t(base)*kHcDim;
         auto *next = batch.next+size_t(base)*kHcDim;
         auto *x = e.x_norm+size_t(base)*kHidden;
@@ -1410,6 +1439,13 @@ static hm_engine_status_t dual_prefill(Engine &e, TargetBatch (&batches)[2], con
         return HM_ENGINE_E_HIP;
     e.consuming = false;
     PipeState pipe;
+    struct PipeBinding {
+        Engine &a, &b;
+        PipeBinding(Engine &a_, Engine &b_, PipeState &state) : a(a_), b(b_) {
+            a.pipe = b.pipe = &state;
+        }
+        ~PipeBinding() { a.pipe = b.pipe = nullptr; }
+    } binding(e, b, pipe);
     auto compute = [&](unsigned index) {
         auto &lane = index ? b : e;
         ops::set_ctx(lane.stream,lane.device_error);
@@ -1427,13 +1463,11 @@ static hm_engine_status_t dual_prefill(Engine &e, TargetBatch (&batches)[2], con
         }
         return HM_ENGINE_OK;
     };
-    e.pipe = b.pipe = &pipe;
     auto launch = [&](unsigned index) noexcept {
         try { return compute(index); }
         catch (...) { return pipe.turns.cancel(HM_ENGINE_E_CAPACITY); }
     };
     st = e.compute_lane.run(launch);
-    e.pipe = b.pipe = nullptr;
     const auto last = drain_pipe(e);
     if (hipEventRecord(done,b_stream) != hipSuccess ||
         hipStreamWaitEvent(a_stream,done,0) != hipSuccess) return HM_ENGINE_E_HIP;
@@ -1482,7 +1516,8 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
                                          EngramPrefetch::Job &prefetch, const YocoPlan &yoco) {
     e.unpacked = e.serial_second = {};
     if (e.lane_b) e.lane_b->unpacked = {};
-    bool split = split_prefill(e,rows) || rows > kAttnBatchRows;
+    const bool dual = split_prefill(e,rows);
+    const auto parts = prompt_partition(e.plan,runs,rows,dual);
     int shape = graph_shape(e,rows,runs);
     if (shape >= 0) {
         const auto &run = runs.front();
@@ -1502,9 +1537,8 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
         if (hipMemcpyAsync(e.decode,e.arg_host_buf,sizeof(d),hipMemcpyHostToDevice,
                            static_cast<hipStream_t>(e.stream)) != hipSuccess) return HM_ENGINE_E_HIP;
     }
-    PrefillSchedule schedule{rows,split ? 2u : 1u};
-    TargetBatch batches[] = {{e,runs,0,schedule.count(0)},
-                              {e,runs,schedule.begin(1),split ? schedule.count(1) : 0}};
+    PrefillSchedule schedule{rows,parts.cut < rows ? 2u : 1u};
+    TargetBatch batches[] = {{e,runs,0,parts.cut},{e,runs,parts.cut,rows-parts.cut}};
     auto execute = [&] {
         return schedule.execute([&](int layer, bool ffn, unsigned b) {
             return target_stage(e,batches[b],yoco,prefetch,shape,layer,ffn);
@@ -1531,7 +1565,25 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
     }
     auto status = embed_rows(e,rows);
     if (status != HM_ENGINE_OK) return status;
-    if (split_prefill(e,rows)) {
+    if (parts.ordered) {
+        if ((runs.size() > 1 && yoco.active()) || shape >= 0 || e.pipe)
+            return HM_ENGINE_E_PROTOCOL;
+        // Complete each tile before reusing its scratch. Persistent tensors
+        // and rollback snapshots retain their indices in the original step.
+        for (unsigned first = 0; first < rows;) {
+            const unsigned stop = prompt_tile_end(e.plan,first);
+            e.unpacked = e.serial_second = {};
+            TargetBatch tile(e,runs,first,stop-first);
+            for (int layer = 0; layer < kLayers; ++layer)
+                for (bool ffn : {false,true}) {
+                    status = target_stage(e,tile,yoco,prefetch,-1,layer,ffn);
+                    if (status != HM_ENGINE_OK) return status;
+                }
+            first = stop;
+        }
+        return drain_reduction(e);
+    }
+    if (dual) {
         if (runs.size() != 1 || runs.front().count != rows) return HM_ENGINE_E_PROTOCOL;
         return dual_prefill(e,batches,runs.front(),yoco,prefetch);
     }

@@ -139,15 +139,12 @@ HM_AUDIO_API void hm_audio_stream_free(hm_audio_stream_t *stream);
  * All-zero fields select the low-latency defaults when passed to hm_audio_stream_begin_ex.
  */
 #define HM_AUDIO_STREAM_DEFAULT_TARGET_CHUNK_MS 3000
-#define HM_AUDIO_STREAM_DEFAULT_AUTO_LID_TARGET_CHUNK_MS 5000
 #define HM_AUDIO_STREAM_DEFAULT_SILENCE_MS 350
 #define HM_AUDIO_STREAM_DEFAULT_MIN_SPEECH_MS 400
 #define HM_AUDIO_STREAM_DEFAULT_SILENCE_RMS 0.01f
 
 typedef struct {
-    /* Hard chunk cap after the quietest quiet-point split; 0 = default
-     * (5000 ms for auto language detection so quiet-point lookback stays >= 3 s;
-     * 3000 ms when an explicit language is set).
+    /* Hard chunk cap after the quietest quiet-point split; 0 = default 3000 ms.
      * Valid range: 1500..35000 ms and <= max_audio_clip_s from processor_config.json. */
     int target_chunk_ms;
     /* Trailing silence that ends an utterance once min_speech_ms of speech was seen.

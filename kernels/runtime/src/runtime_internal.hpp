@@ -938,9 +938,9 @@ struct Engine {
     size_t moe_dedup_bytes = 0;
     void *moe_grouped_scratch = nullptr;
     size_t moe_grouped_scratch_bytes = 0;
-    size_t grouped_bytes() const {
-        return pipe && !owner ? moe_grouped_scratch_bytes/2 : moe_grouped_scratch_bytes;
-    }
+    // Each 4,096-row physical half owns a full single-read grouped MoE
+    // scratch, so dual lanes never alias the grouped kernel arena.
+    size_t grouped_bytes() const { return moe_grouped_scratch_bytes; }
     uint32_t *moe_counts = nullptr;
     uint32_t *moe_offsets = nullptr;
     uint32_t *moe_jobs = nullptr;
@@ -1367,6 +1367,62 @@ struct ProjectionSlice {
         return {std::min(width,original-pos/width*width),pos%width};
     }
 };
+
+// Projection order follows the absolute 4096-position prompt slice even
+// when the step starts after a prefix hit or a physical lane clips the slice.
+inline ProjectionSlice prompt_slice(const SlotMeta &slot, unsigned pos) {
+    if (slot.kind != 1 || pos >= slot.total_prompt_tokens) return {};
+    const unsigned offset = pos%kAttnBatchRows;
+    return {std::min(kAttnBatchRows,slot.total_prompt_tokens-(pos-offset)),offset};
+}
+
+inline ProjectionSlice prompt_shape(const Engine &e, unsigned base, unsigned rows,
+                                    ProjectionSlice fallback) {
+    const auto &plan = (e.owner ? e.owner : &e)->plan;
+    if (base >= plan.rows.size()) return fallback;
+    const auto &item = plan.rows[base];
+    const auto slice = prompt_slice(plan.slots[item.slot_index],item.abs_pos);
+    if (slice.original && rows <= slice.original-slice.offset) return slice;
+    if (e.pipe && plan.rows.size() <= kAttnBatchRows) return {unsigned(plan.rows.size()),base};
+    return fallback;
+}
+
+struct PromptPartition {
+    unsigned cut;
+    bool ordered;
+};
+
+inline PromptPartition prompt_partition(const StepPlan &plan, std::span<const Run> runs,
+                                        unsigned rows, bool dual) {
+    if (runs.size() == 1) {
+        const auto &lead = runs.front();
+        const auto slice = prompt_slice(plan.slots[lead.slot_index],lead.p0);
+        const unsigned left = slice.original-slice.offset;
+        // An unaligned physical ring can touch three absolute slices.
+        if (left && left < rows) return {left,rows-left > kAttnBatchRows};
+    } else if (std::any_of(runs.begin(),runs.end(),[&](const Run &r) {
+                   return plan.slots[r.slot_index].kind == 1;
+               })) {
+        return {rows,true};
+    }
+    const bool split = dual || rows > kAttnBatchRows;
+    return {PrefillSchedule{rows,split ? 2u : 1u}.count(0),false};
+}
+
+inline unsigned prompt_tile_end(const StepPlan &plan, unsigned first) {
+    const auto &row = plan.rows[first];
+    const auto &slot = plan.slots[row.slot_index];
+    unsigned stop = first+1;
+    while (stop < plan.rows.size()) {
+        const auto next = plan.rows[stop].slot_index;
+        if (slot.kind == 1 ? next != row.slot_index : plan.slots[next].kind == 1) break;
+        ++stop;
+    }
+    const auto part = prompt_slice(slot,row.abs_pos);
+    if (part.original) return std::min(stop,first+part.original-part.offset);
+    if (stop-first > kAttnBatchRows) return first+PrefillSchedule{stop-first,2}.begin(1);
+    return stop;
+}
 
 hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int layer,
                                       uint32_t rows, const uint16_t *x_norm,

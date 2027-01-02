@@ -1,5 +1,6 @@
 #include "v9_routes.hpp"
 #include "../hip/pages.hpp"
+#include <array>
 
 static void arguments() {
     size_t bytes = hm_moe_grouped_scratch_bytes(2048, 5120, 768, 384);
@@ -394,6 +395,30 @@ static void moe() {
     bad(csr);
 }
 
+static void attention_boundaries() {
+    // Dispatch helper boundaries: heads<16 plain, m<=15 ->32 keys, m>=16 ->16.
+    for (unsigned heads : {15u, 16u, 17u, 24u}) {
+        for (unsigned m : {1u, 15u, 16u, 17u}) {
+            unsigned want = heads < 16 ? 0 : (m >= 16 ? 16 : 32);
+            if (hm::attention_keys(m, heads) != want) fail("attention key dispatch boundary");
+        }
+    }
+    // Exact packed-reference parity around the m>16, heads>16, width>=256
+    // cross-shape dispatch boundary (verify rows must match decode rows).
+    for (auto [m, heads, width] :
+         {std::array{17u, 17u, 255u}, std::array{17u, 17u, 256u}, std::array{17u, 17u, 257u},
+          std::array{16u, 17u, 256u}, std::array{17u, 16u, 256u}, std::array{15u, 17u, 256u}}) {
+        paired_attention(m, heads, width);
+    }
+    // Single-row reference parity across context widths crossing 128 and 256.
+    std::mt19937 rng(1151);
+    for (unsigned width : {127u, 128u, 129u, 239u, 240u, 255u, 256u, 257u}) {
+        attention(rng, width, 24, false);
+        attention(rng, width, 17, true);
+    }
+    std::printf("attention boundaries: exact reference parity ok\n");
+}
+
 int main() {
     dense(33, 97, 48);
     dense(129, 131, 80);
@@ -414,5 +439,6 @@ int main() {
     std::printf("attention 128 trials H=24 width=640 packed max_abs=%.9g\n", max_abs);
     attention(rng, 128, 16, false);
     attention(rng, 81, 17, true);
+    attention_boundaries();
     arguments();
 }

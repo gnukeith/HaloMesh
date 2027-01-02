@@ -4,14 +4,12 @@
 #include "wav.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <memory>
-#include <mutex>
 #include <new>
 #include <string>
 #include <sys/stat.h>
@@ -83,9 +81,6 @@ struct hm_audio_worker {
     std::shared_ptr<const hm::audio::MelPlan> plan;
     LoadedBackend backend;
     void *ctx = nullptr;
-    std::mutex mu;
-    std::atomic<size_t> refs{1};
-    std::atomic<bool> closing{false};
 };
 
 struct hm_audio_stream {
@@ -118,41 +113,21 @@ struct hm_audio_stream {
 
 namespace {
 
-void worker_release(hm_audio_worker_t *worker) {
-    if (!worker) return;
-    if (worker->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        if (worker->backend.vt && worker->ctx) worker->backend.vt->unload(worker->ctx);
-        if (worker->backend.dl) ::dlclose(worker->backend.dl);
-        delete worker;
-    }
-}
-
 hm_audio_status_t transcribe_chunk(hm_audio_worker_t *w, const float *pcm, size_t n,
                                    const hm_audio_options_t *opts, std::string &text,
                                    std::string &err) {
     hm::audio::MelResult mel;
     if (!hm::audio::compute_mel(*w->plan, pcm, n, mel, err)) return HM_AUDIO_ERR_INVALID;
     char buf[16384] = {0};
-    char backend_err[512] = {0};
-    hm_audio_status_t st = HM_AUDIO_ERR_BACKEND;
-    {
-        std::lock_guard<std::mutex> lk(w->mu);
-        st = w->backend.vt->transcribe_features(
-            w->ctx, mel.data.data(), mel.frames, mel.mask.data(), mel.bins,
-            (opts && opts->language) ? opts->language : nullptr,
-            opts ? int(opts->transcript_mode) : 0, buf, sizeof(buf),
-            backend_err, sizeof(backend_err));
-    }
+    hm_audio_status_t st = w->backend.vt->transcribe_features(
+        w->ctx, mel.data.data(), mel.frames, mel.mask.data(), mel.bins,
+        (opts && opts->language) ? opts->language : nullptr,
+        opts ? int(opts->transcript_mode) : 0, buf, sizeof(buf), nullptr, 0);
     if (st != HM_AUDIO_OK) {
-        backend_err[sizeof(backend_err) - 1] = '\0';
-        if (backend_err[0] != '\0') {
-            err = backend_err;
-        } else if (err.empty()) {
-            err = "XDNA 2 NPU transcribe failed";
-        }
+        if (!err.empty()) return st;
+        err = "XDNA 2 NPU transcribe failed";
         return st;
     }
-    buf[sizeof(buf) - 1] = '\0';
     text = buf;
     return HM_AUDIO_OK;
 }
@@ -222,30 +197,12 @@ hm_audio_status_t stream_begin_impl(hm_audio_worker_t *worker,
                                     const hm_audio_stream_options_t *opts, bool legacy,
                                     hm_audio_text_cb cb, void *user, hm_audio_stream_t **out,
                                     char *err, size_t err_len) {
-    if (!worker || !out) {
+    if (!worker || !worker->backend.vt || !worker->ctx || !worker->plan || !out) {
         set_err(err, err_len, legacy ? "invalid stream_begin arguments"
                                      : "invalid stream_begin_ex arguments");
         return HM_AUDIO_ERR_INVALID;
     }
     *out = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(worker->mu);
-        if (worker->closing.load(std::memory_order_acquire) || !worker->backend.vt ||
-            !worker->ctx || !worker->plan) {
-            set_err(err, err_len,
-                    worker->closing.load(std::memory_order_acquire)
-                        ? "audio worker is closing"
-                        : (legacy ? "invalid stream_begin arguments"
-                                  : "invalid stream_begin_ex arguments"));
-            return HM_AUDIO_ERR_INVALID;
-        }
-        worker->refs.fetch_add(1, std::memory_order_relaxed);
-    }
-    struct WorkerRefGuard {
-        hm_audio_worker_t *w;
-        ~WorkerRefGuard() { worker_release(w); }
-    } worker_ref{worker};
-
     const hm::audio::MelConfig &cfg = worker->mel;
     const double sr = double(cfg.sampling_rate);
     const size_t max_samples =
@@ -315,20 +272,10 @@ hm_audio_status_t stream_begin_impl(hm_audio_worker_t *worker,
                     set_err(err, err_len, "language code too long");
                     return HM_AUDIO_ERR_INVALID;
                 }
-                if (opts->options->language[0] != '\0') {
-                    language = opts->options->language;
-                    has_language = true;
-                }
+                language = opts->options->language;
+                has_language = true;
             }
         }
-    }
-    // Auto-LID (< 3 s suffers a +2.29 pp WER cliff on Cohere Transcribe 2.0 Nano):
-    // when no explicit target_chunk_ms and no explicit language are given, lift
-    // the default cap to 5000 ms so the 20% quiet-point lookback still emits >= 4 s.
-    if (!legacy && (!opts || opts->target_chunk_ms == 0) && !has_language) {
-        const int clip_ms = int(std::llround(cfg.max_audio_clip_s * 1000.0));
-        target_ms = std::min(HM_AUDIO_STREAM_DEFAULT_AUTO_LID_TARGET_CHUNK_MS,
-                             std::max(target_ms, clip_ms));
     }
     const size_t target_samples =
         legacy ? max_samples
@@ -367,9 +314,7 @@ hm_audio_status_t stream_begin_impl(hm_audio_worker_t *worker,
         reset_vad(s);
     }
     s->buf.reserve(std::min(max_samples, target_samples + size_t(cfg.sampling_rate)));
-    worker_ref.w = nullptr;
     *out = s;
-    if (err && err_len) err[0] = '\0';
     return HM_AUDIO_OK;
 }
 
@@ -451,8 +396,9 @@ HM_AUDIO_API hm_audio_status_t hm_audio_worker_open(const hm_audio_config_t *cfg
 
 HM_AUDIO_API void hm_audio_worker_close(hm_audio_worker_t *worker) {
     if (!worker) return;
-    if (worker->closing.exchange(true, std::memory_order_acq_rel)) return;
-    worker_release(worker);
+    if (worker->backend.vt && worker->ctx) worker->backend.vt->unload(worker->ctx);
+    if (worker->backend.dl) ::dlclose(worker->backend.dl);
+    delete worker;
 }
 
 HM_AUDIO_API hm_audio_status_t hm_audio_transcribe_pcm(hm_audio_worker_t *worker,
@@ -463,10 +409,6 @@ HM_AUDIO_API hm_audio_status_t hm_audio_transcribe_pcm(hm_audio_worker_t *worker
                                                        char *err, size_t err_len) {
     if (!worker || !worker->backend.vt || !worker->ctx || !pcm || n_samples == 0) {
         set_err(err, err_len, "invalid transcribe_pcm arguments");
-        return HM_AUDIO_ERR_INVALID;
-    }
-    if (worker->closing.load(std::memory_order_acquire)) {
-        set_err(err, err_len, "audio worker is closing");
         return HM_AUDIO_ERR_INVALID;
     }
     if (opts && opts->transcript_mode != HM_AUDIO_VERBATIM && opts->transcript_mode != HM_AUDIO_CLEAN) {
@@ -593,7 +535,6 @@ HM_AUDIO_API hm_audio_status_t hm_audio_stream_push(hm_audio_stream_t *stream,
         }
         break;
     }
-    if (err && err_len) err[0] = '\0';
     return HM_AUDIO_OK;
 }
 
@@ -604,17 +545,13 @@ HM_AUDIO_API hm_audio_status_t hm_audio_stream_flush(hm_audio_stream_t *stream,
         return HM_AUDIO_ERR_INVALID;
     }
     const size_t active_n = stream->buf.size() - stream->head;
-    if (active_n == 0) {
-        if (err && err_len) err[0] = '\0';
-        return HM_AUDIO_OK;
-    }
+    if (active_n == 0) return HM_AUDIO_OK;
     std::string e;
     if (active_n < stream->min_mel_samples) {
         if (stream->vad_enabled) {
             stream->buf.clear();
             stream->head = 0;
             reset_vad(stream);
-            if (err && err_len) err[0] = '\0';
             return HM_AUDIO_OK;
         }
         set_err(err, err_len, "buffered audio too short to transcribe");
@@ -625,7 +562,6 @@ HM_AUDIO_API hm_audio_status_t hm_audio_stream_flush(hm_audio_stream_t *stream,
     stream->head += active_n;
     reset_vad(stream);
     compact_stream(stream);
-    if (err && err_len) err[0] = '\0';
     return HM_AUDIO_OK;
 }
 
@@ -658,16 +594,10 @@ HM_AUDIO_API hm_audio_status_t hm_audio_stream_finish(hm_audio_stream_t *stream,
     std::string e;
     write_text(stream->text, out_text, out_text_len, out_text_used, e, ok);
     if (!ok) { set_err(err, err_len, e); return HM_AUDIO_ERR_INVALID; }
-    if (err && err_len) err[0] = '\0';
     return HM_AUDIO_OK;
 }
 
-HM_AUDIO_API void hm_audio_stream_free(hm_audio_stream_t *stream) {
-    if (!stream) return;
-    hm_audio_worker_t *worker = stream->worker;
-    delete stream;
-    worker_release(worker);
-}
+HM_AUDIO_API void hm_audio_stream_free(hm_audio_stream_t *stream) { delete stream; }
 
 HM_AUDIO_API hm_audio_status_t hm_tts_synthesize(const hm_tts_vtable_t *vtable,
                                                  const char *text, const char *language,

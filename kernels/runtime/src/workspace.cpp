@@ -22,7 +22,7 @@ WorkspaceBytes workspace_layout(Engine &e) {
         if (e.ws) {
             auto *base = e.ws+size.arena;
             e.*member = bytes ? reinterpret_cast<T *>(base) : nullptr;
-            if (dual)
+            if (dual && e.lane_b)
                 e.lane_b.get()->*member = bytes ? reinterpret_cast<T *>(base+shift) : nullptr;
         }
         size.arena += pad(bytes);
@@ -36,13 +36,14 @@ WorkspaceBytes workspace_layout(Engine &e) {
         if (dual) size.private_lane += one;
     };
     const size_t grouped = hm_moe_grouped_scratch_bytes(kMoeGroupedMaxRows,kHidden,kMoeInter/3,kExperts);
-    const size_t half = hm_moe_grouped_scratch_bytes(kMoeGroupedMaxRows/2,kHidden,kMoeInter/3,kExperts);
     const size_t target = hm_moe_decode_dedup_scratch_bytes(
         kDedupChunkRows,kHidden,kMoeInter/3,kExperts,kTopK);
     const size_t draft = hm_moe_decode_dedup_scratch_bytes(
         kDedupChunkRows,kHidden,kMoeInter/3,kMtpExperts,kMtpTopK);
-    if (!grouped || !half || !target || !draft) return {};
-    size.grouped = 2*pad(std::max(half,(grouped+1)/2));
+    if (!grouped || !target || !draft) return {};
+    // One full 4,096-row single-read MoE scratch per lane. The second copy is
+    // allocated only when the ping-pong lanes can run concurrently.
+    size.grouped = pad(grouped);
     region(&Engine::h_bf16,rows*kHcDim*2);
     region(&Engine::h_bf16_b,rows*kHcDim*2);
     region(&Engine::x_norm,rows*kHidden*2);
@@ -67,7 +68,8 @@ WorkspaceBytes workspace_layout(Engine &e) {
     sliced(&Engine::gate_logits,kExperts*4);
     sliced(&Engine::moe_f32,kHidden*4);
     scratch(&Engine::moe_groups,1u<<20);
-    region(&Engine::moe_grouped_scratch,size.grouped,size.grouped/2);
+    region(&Engine::moe_grouped_scratch,dual ? 2*size.grouped : size.grouped,
+           dual ? size.grouped : 0);
     scratch(&Engine::moe_dedup_scratch,std::max(target,draft));
     scratch(&Engine::moe_counts,kExperts*4);
     scratch(&Engine::moe_offsets,(kExperts+1)*4);
@@ -145,7 +147,7 @@ WorkspaceBytes workspace_layout(Engine &e) {
             lane->tmp_bf16_bytes = kTmpBf16Bytes;
             lane->tmp_u32_bytes = 256u<<10;
             lane->moe_dedup_bytes = std::max(target,draft);
-            lane->moe_grouped_scratch_bytes = size.grouped/(lane == &e ? 1 : 2);
+            lane->moe_grouped_scratch_bytes = size.grouped;
             lane->dfly_kv_page_cap = global;
             lane->kv_page_slot_count = pages;
         }
