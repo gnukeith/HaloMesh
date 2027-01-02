@@ -24,11 +24,11 @@ use halomesh_control_plane::ffi::{
 use halomesh_control_plane::http::{AppConfig, build_router};
 use halomesh_control_plane::keys::{AuthContext, KeyStore};
 use halomesh_control_plane::prefix::{
-    BudgetError, IMAGE_TOKEN_ID, MemoryBudget, NEMO_SEQ_STATE_BYTES,
+    BudgetError, IMAGE_TOKEN_ID, MemoryBudget, NEMO_KV_PAGE_BYTES, NEMO_SEQ_STATE_BYTES,
 };
 use halomesh_control_plane::scheduler::{
     ACTIVE_SEQ_STATE_BYTES, DEFAULT_MAX_SEQS, DEFAULT_SUFFIX_MAX_K, MAX_SUFFIX_K,
-    MAX_VERIFY_TOKENS_PER_BATCH, Scheduler, SchedulerConfig, SchedulerError,
+    MAX_VERIFY_TOKENS_PER_BATCH, Scheduler, SchedulerCompletion, SchedulerConfig, SchedulerError,
     active_seq_state_bytes,
 };
 use halomesh_control_plane::session::{SessionKey, SessionRequest};
@@ -405,6 +405,58 @@ fn scheduler_with_budget(
 fn scheduler_for(backend: Arc<dyn Backend>) -> (PathBuf, AuthContext, Arc<Scheduler>) {
     let (dir, mut auths, scheduler) = scheduler_with_users(backend, &[7]);
     (dir, auths.remove(0), scheduler)
+}
+
+fn nemo_backend(engine: &BatchMockEngine, ext: FfiExtensions) -> Arc<dyn Backend> {
+    let ctx = engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: the test keeps `engine` alive until the backend is dropped.
+    Arc::new(
+        unsafe { FfiBackend::new(ctx, batch_mock_step) }
+            .with_extensions(ext)
+            .with_model_arch(ModelArch::NemoChonk),
+    )
+}
+
+fn nemo_scheduler_with_pool(
+    backend: Arc<dyn Backend>,
+    users: &[u32],
+    pool_pages: u64,
+    sequence_slots: u64,
+) -> (
+    PathBuf,
+    Vec<AuthContext>,
+    Arc<Scheduler>,
+    Arc<Mutex<MemoryBudget>>,
+) {
+    let dir = temp_dir("nemo-pages");
+    let keys =
+        Arc::new(KeyStore::open(dir.join("keys.db"), dir.join("pepper.bin"), None).expect("keys"));
+    let auths = users
+        .iter()
+        .map(|&user_id| {
+            let created = keys.add_key(Some(user_id), false, false).expect("key");
+            keys.verify(&created.raw_key).expect("auth")
+        })
+        .collect();
+    let budget = Arc::new(Mutex::new(
+        MemoryBudget::new(
+            500_000 + 100_000 + sequence_slots * NEMO_SEQ_STATE_BYTES,
+            500_000,
+            100_000,
+        )
+        .expect("budget"),
+    ));
+    let scheduler = Arc::new(Scheduler::new(
+        keys,
+        budget.clone(),
+        backend,
+        SchedulerConfig {
+            model_arch: ModelArch::NemoChonk,
+            native_kv_pool_bytes: NEMO_KV_PAGE_BYTES * pool_pages,
+            ..SchedulerConfig::default()
+        },
+    ));
+    (dir, auths, scheduler, budget)
 }
 
 fn repo_path(relative: &str) -> PathBuf {
@@ -1113,6 +1165,9 @@ struct BatchMockEngine {
     cv: Condvar,
     seeded: Mutex<Vec<SeedRecord>>,
     emit_override: Mutex<Option<Vec<u32>>>,
+    cancel_block: AtomicBool,
+    cancel_entered: (Mutex<bool>, Condvar),
+    cancel_release: (Mutex<bool>, Condvar),
 }
 
 impl BatchMockEngine {
@@ -1132,7 +1187,28 @@ impl BatchMockEngine {
             cv: Condvar::new(),
             seeded: Mutex::new(Vec::new()),
             emit_override: Mutex::new(None),
+            cancel_block: AtomicBool::new(false),
+            cancel_entered: (Mutex::new(false), Condvar::new()),
+            cancel_release: (Mutex::new(false), Condvar::new()),
         }
+    }
+
+    fn block_cancels(&self) {
+        self.cancel_block.store(true, Ordering::SeqCst);
+    }
+
+    fn wait_for_cancel_step(&self) {
+        let (mu, cv) = &self.cancel_entered;
+        let mut entered = mu.lock().expect("cancel_entered");
+        while !*entered {
+            entered = cv.wait(entered).expect("cancel_entered wait");
+        }
+    }
+
+    fn release_cancel_step(&self) {
+        let (mu, cv) = &self.cancel_release;
+        *mu.lock().expect("cancel_release") = true;
+        cv.notify_all();
     }
 
     fn with_emit_tokens(self, tokens: Vec<u32>) -> Self {
@@ -1298,6 +1374,22 @@ unsafe extern "C" fn batch_mock_step(
         watch.step_count += 1;
     }
     engine.cv.notify_all();
+    if engine.cancel_block.load(Ordering::SeqCst)
+        && batch.slots[..slot_count]
+            .iter()
+            .any(|slot| slot.kind == HM_STEP_KIND_CANCEL)
+    {
+        {
+            let (mu, cv) = &engine.cancel_entered;
+            *mu.lock().expect("cancel_entered") = true;
+            cv.notify_all();
+        }
+        let (mu, cv) = &engine.cancel_release;
+        let mut released = mu.lock().expect("cancel_release");
+        while !*released {
+            released = cv.wait(released).expect("cancel_release wait");
+        }
+    }
     if !engine.first_step_started.swap(true, Ordering::SeqCst) && !engine.first_step_delay.is_zero()
     {
         std::thread::sleep(engine.first_step_delay);
@@ -2385,6 +2477,515 @@ fn ffi_fatal_engine_error_fails_active_and_queued_and_closes_backend() {
         Err(SchedulerError::Backend(BackendError::Unavailable))
     ));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct TeardownMockEngine {
+    destroy_entered: (Mutex<bool>, Condvar),
+    destroy_release: (Mutex<bool>, Condvar),
+}
+
+unsafe extern "C" fn teardown_fatal_step(
+    _ctx: *mut c_void,
+    _batch: *const HmStepBatch,
+    _cb: HmTokenCb,
+    _cb_ctx: *mut c_void,
+) -> i32 {
+    -4
+}
+
+unsafe extern "C" fn teardown_panic_step(
+    _ctx: *mut c_void,
+    batch: *const HmStepBatch,
+    cb: HmTokenCb,
+    cb_ctx: *mut c_void,
+) -> i32 {
+    // SAFETY: the engine ABI supplies live batch/callback pointers for this call.
+    let batch = unsafe { &*batch };
+    let slot = &batch.slots[0];
+    if slot.kind == HM_STEP_KIND_CANCEL {
+        return 0;
+    }
+    let event = HmTokenEvent {
+        seq_id: slot.seq_id,
+        token_id: 7,
+        index: 0,
+        flags: HM_TOKEN_FLAG_FINAL,
+        step_id: batch.step_id,
+        text: std::ptr::null(),
+        text_len: 0,
+        slot_index: 0,
+    };
+    // SAFETY: `cb`/`cb_ctx` are supplied by the backend for this step.
+    let _ = unsafe { cb(cb_ctx, &event) };
+    0
+}
+
+struct PanicFlushSink;
+
+impl TokenSink for PanicFlushSink {
+    fn emit(&self, _token_id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
+        true
+    }
+
+    fn flush(&self) {
+        panic!("flush panic");
+    }
+}
+
+unsafe extern "C" fn teardown_destroy(ctx: *mut c_void) {
+    // SAFETY: `ctx` is the live test engine passed to `FfiBackend::new`.
+    let engine = unsafe { &*(ctx as *const TeardownMockEngine) };
+    {
+        let (mu, cv) = &engine.destroy_entered;
+        *mu.lock().expect("destroy_entered") = true;
+        cv.notify_all();
+    }
+    let (mu, cv) = &engine.destroy_release;
+    let mut released = mu.lock().expect("destroy_release");
+    while !*released {
+        released = cv.wait(released).expect("destroy_release wait");
+    }
+}
+
+#[test]
+fn nemo_native_lease_stays_charged_until_engine_teardown() {
+    let engine = TeardownMockEngine {
+        destroy_entered: (Mutex::new(false), Condvar::new()),
+        destroy_release: (Mutex::new(false), Condvar::new()),
+    };
+    let ctx = &engine as *const TeardownMockEngine as *mut c_void;
+    // SAFETY: `engine` outlives the backend and its teardown thread.
+    let backend: Arc<dyn Backend> = Arc::new(
+        unsafe { FfiBackend::new(ctx, teardown_fatal_step) }
+            .with_model_arch(ModelArch::NemoChonk)
+            .with_destroy(teardown_destroy),
+    );
+    let (dir, mut auths, scheduler, budget) = nemo_scheduler_with_pool(backend.clone(), &[7], 1, 2);
+    let auth = auths.remove(0);
+    let failed = scheduler.submit_batch(
+        &auth,
+        7,
+        "nemochonk",
+        vec![1, 2],
+        126,
+        false,
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        &StringSink::default(),
+    );
+    assert!(failed.is_err(), "fatal engine step must fail request");
+    assert!(!backend.is_available());
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES,
+        "native-live lease must remain charged after fatal failure"
+    );
+    let rejected = scheduler
+        .submit_batch(
+            &auth,
+            7,
+            "nemochonk",
+            vec![1, 2],
+            126,
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &StringSink::default(),
+        )
+        .expect_err("page quota must reject while native sequence awaits teardown");
+    assert_eq!(rejected, SchedulerError::Capacity);
+
+    drop(scheduler);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES
+    );
+    let teardown = std::thread::spawn(move || drop(backend));
+    {
+        let (mu, cv) = &engine.destroy_entered;
+        let mut entered = mu.lock().expect("destroy_entered");
+        while !*entered {
+            entered = cv.wait(entered).expect("destroy_entered wait");
+        }
+    }
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES,
+        "lease must remain charged while native destroy runs"
+    );
+    {
+        let (mu, cv) = &engine.destroy_release;
+        *mu.lock().expect("destroy_release") = true;
+        cv.notify_all();
+    }
+    teardown.join().expect("teardown join");
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        0,
+        "native teardown must release the retained lease"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nemo_worker_panic_keeps_lease_until_engine_teardown() {
+    let engine = TeardownMockEngine {
+        destroy_entered: (Mutex::new(false), Condvar::new()),
+        destroy_release: (Mutex::new(false), Condvar::new()),
+    };
+    let ctx = &engine as *const TeardownMockEngine as *mut c_void;
+    // SAFETY: `engine` outlives the backend and its teardown thread.
+    let backend: Arc<dyn Backend> = Arc::new(
+        unsafe { FfiBackend::new(ctx, teardown_panic_step) }
+            .with_model_arch(ModelArch::NemoChonk)
+            .with_destroy(teardown_destroy),
+    );
+    let (dir, mut auths, scheduler, budget) = nemo_scheduler_with_pool(backend.clone(), &[7], 1, 2);
+    let auth = auths.remove(0);
+    let failed = scheduler.submit_batch(
+        &auth,
+        7,
+        "nemochonk",
+        vec![1, 2],
+        126,
+        false,
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        &PanicFlushSink,
+    );
+    assert!(failed.is_err(), "worker panic must fail the request");
+    assert!(!backend.is_available());
+    drop(scheduler);
+    let teardown = std::thread::spawn(move || drop(backend));
+    {
+        let (mu, cv) = &engine.destroy_entered;
+        let mut entered = mu.lock().expect("destroy_entered");
+        while !*entered {
+            entered = cv.wait(entered).expect("destroy_entered wait");
+        }
+    }
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES,
+        "worker panic must keep the native-live lease until destroy"
+    );
+    {
+        let (mu, cv) = &engine.destroy_release;
+        *mu.lock().expect("destroy_release") = true;
+        cv.notify_all();
+    }
+    teardown.join().expect("teardown join");
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        0,
+        "native teardown must release the panicked worker's lease"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn nemo_session(scheduler: &Scheduler, auth: &AuthContext, park_on_finish: bool) -> SessionRequest {
+    SessionRequest {
+        key: SessionKey::new(
+            auth.user_id,
+            model_scope_id("nemochonk"),
+            scheduler.config().tokenizer_fingerprint,
+            [7; 16],
+        ),
+        park_on_finish,
+    }
+}
+
+fn submit_nemo_turn(
+    scheduler: &Scheduler,
+    auth: &AuthContext,
+    prompt: Vec<u32>,
+    park: bool,
+    on_complete: SchedulerCompletion,
+) -> Result<(), SchedulerError> {
+    scheduler.submit_async_with_images(
+        auth,
+        auth.user_id,
+        "nemochonk",
+        prompt,
+        1,
+        SamplingParams::default(),
+        false,
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+        Vec::new(),
+        Some(nemo_session(scheduler, auth, park)),
+        None,
+        Arc::new(StringSink::default()),
+        on_complete,
+    )
+}
+
+#[test]
+fn nemo_parked_callback_panic_keeps_lease_until_teardown() {
+    let engine = BatchMockEngine::new(1);
+    let backend = nemo_backend(&engine, batch_ext());
+    let (dir, auths, scheduler, budget) = nemo_scheduler_with_pool(backend.clone(), &[7], 1, 1);
+    let (tx, rx) = std::sync::mpsc::channel();
+    submit_nemo_turn(
+        &scheduler,
+        &auths[0],
+        vec![1, 2],
+        true,
+        Box::new(move |result| {
+            tx.send(result).expect("callback waiter");
+            panic!("parked completion panic");
+        }),
+    )
+    .expect("submit");
+    rx.recv_timeout(Duration::from_secs(3))
+        .expect("callback")
+        .expect("parked");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while backend.is_available() {
+        assert!(Instant::now() < deadline, "worker must fail closed");
+        std::thread::yield_now();
+    }
+    assert_eq!(scheduler.running(), 1);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES
+    );
+    drop(scheduler);
+    drop(backend);
+    assert_eq!(budget.lock().expect("budget").kv_used(), 0);
+    std::fs::remove_dir_all(dir).expect("remove test directory");
+}
+
+#[test]
+fn nemo_queued_failure_callbacks_run_after_worker_unwind() {
+    let engine = BatchMockEngine::new(1);
+    let backend = nemo_backend(&engine, batch_ext());
+    let (dir, auths, scheduler, budget) = nemo_scheduler_with_pool(backend.clone(), &[7], 3, 3);
+    let submit =
+        |park, completion| submit_nemo_turn(&scheduler, &auths[0], vec![1], park, completion);
+    let wait = Duration::from_secs(3);
+    let (ready, parked) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    submit(
+        true,
+        Box::new(move |result| {
+            ready.send(result).expect("park waiter");
+            blocked.recv_timeout(wait).expect("queue filled");
+            panic!("parked completion panic");
+        }),
+    )
+    .expect("park");
+    parked
+        .recv_timeout(wait)
+        .expect("callback")
+        .expect("parked");
+    let (first, failed) = std::sync::mpsc::channel();
+    let (last, drained) = std::sync::mpsc::channel();
+    submit(
+        false,
+        Box::new(move |result| {
+            // Detect a call from Drop without causing a double panic on regression.
+            let unwinding = std::thread::panicking();
+            let _ = first.send((unwinding, result));
+            if !unwinding {
+                panic!("queued completion panic");
+            }
+        }),
+    )
+    .expect("queue first");
+    submit(
+        false,
+        Box::new(move |result| {
+            let _ = last.send(result);
+        }),
+    )
+    .expect("queue last");
+    assert_eq!(scheduler.running(), 3);
+    release.send(()).expect("release worker");
+    let (unwinding, result) = failed.recv_timeout(wait).expect("first callback");
+    assert!(!unwinding, "queued callback invoked during unwind");
+    for result in [result, drained.recv_timeout(wait).expect("last callback")] {
+        assert_eq!(
+            result.expect_err("worker failed"),
+            SchedulerError::Backend(BackendError::Unavailable)
+        );
+    }
+    assert!(!backend.is_available());
+    assert_eq!(scheduler.running(), 1);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES
+    );
+    drop(scheduler);
+    drop(backend);
+    assert_eq!(budget.lock().expect("budget").kv_used(), 0);
+    std::fs::remove_dir_all(dir).expect("remove test directory");
+}
+
+struct PanicPair {
+    engine: BatchMockEngine,
+    pause_seq: u32,
+    ready: std::sync::mpsc::Sender<()>,
+    resume: Mutex<std::sync::mpsc::Receiver<()>>,
+    budget: std::sync::OnceLock<Arc<Mutex<MemoryBudget>>>,
+    at_destroy: std::sync::mpsc::Sender<u64>,
+}
+
+unsafe extern "C" fn panic_pair_step(
+    ctx: *mut c_void,
+    batch: *const HmStepBatch,
+    cb: HmTokenCb,
+    cb_ctx: *mut c_void,
+) -> i32 {
+    // SAFETY: the test owns the pair through destroy and the ABI supplies a live batch.
+    let (pair, step) = unsafe { (&*ctx.cast::<PanicPair>(), &*batch) };
+    if step.abi_version != HM_ENGINE_ABI_VERSION {
+        return -1;
+    }
+    if step.n_slots == 2
+        && step.slots[0].kind == HM_STEP_KIND_DECODE
+        && step.slots[1].kind == HM_STEP_KIND_CANCEL
+        && step.slots[1].seq_id == 2
+    {
+        return 1;
+    }
+    if step.slots[0].kind == HM_STEP_KIND_PREFILL
+        && step.slots[0].seq_id == pair.pause_seq
+        && (pair.ready.send(()).is_err()
+            || !pair
+                .resume
+                .lock()
+                .is_ok_and(|rx| rx.recv_timeout(Duration::from_secs(3)).is_ok()))
+    {
+        return -1;
+    }
+    // SAFETY: the nested mock and synchronous batch callback live for this call.
+    unsafe {
+        batch_mock_step(
+            std::ptr::from_ref(&pair.engine).cast_mut().cast(),
+            batch,
+            cb,
+            cb_ctx,
+        )
+    }
+}
+
+unsafe extern "C" fn panic_pair_destroy(ctx: *mut c_void) {
+    // SAFETY: the test owns the pair until this callback returns.
+    let pair = unsafe { &*ctx.cast::<PanicPair>() };
+    if let Some(budget) = pair.budget.get()
+        && let Ok(budget) = budget.lock()
+    {
+        let _ = pair.at_destroy.send(budget.kv_used());
+    }
+}
+
+fn panic_with_two_live_sequences(shutdown: bool) {
+    let (ready, paused) = std::sync::mpsc::channel();
+    let (resume, rx) = std::sync::mpsc::channel();
+    let (at_destroy, observed) = std::sync::mpsc::channel();
+    let pair = PanicPair {
+        engine: BatchMockEngine::new(16),
+        pause_seq: if shutdown { 2 } else { 1 },
+        ready,
+        resume: Mutex::new(rx),
+        budget: std::sync::OnceLock::new(),
+        at_destroy,
+    };
+    let ctx = std::ptr::from_ref(&pair).cast_mut().cast();
+    // SAFETY: pair is shared until the backend joins its worker and calls destroy.
+    let backend = Arc::new(
+        unsafe { FfiBackend::new(ctx, panic_pair_step) }
+            .with_model_arch(ModelArch::NemoChonk)
+            .with_destroy(panic_pair_destroy),
+    );
+    let (dir, auths, scheduler, budget) = nemo_scheduler_with_pool(backend.clone(), &[7, 8], 2, 2);
+    pair.budget.set(budget.clone()).expect("budget");
+    let wait = Duration::from_secs(3);
+    if shutdown {
+        scheduler
+            .submit_batch_with_session(
+                &auths[0],
+                7,
+                "nemochonk",
+                vec![1, 2],
+                1,
+                nemo_session(&scheduler, &auths[0], true),
+                &StringSink::default(),
+            )
+            .expect("park first");
+    } else {
+        scheduler
+            .submit_async_with_images(
+                &auths[0],
+                7,
+                "nemochonk",
+                vec![1, 2],
+                16,
+                SamplingParams::default(),
+                false,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Vec::new(),
+                None,
+                None,
+                Arc::new(StringSink::default()),
+                Box::new(|_| {}),
+            )
+            .expect("keep first decoding");
+        paused.recv_timeout(wait).expect("first prefill");
+    }
+    let (done, result) = std::sync::mpsc::channel();
+    submit_nemo_turn(
+        &scheduler,
+        &auths[1],
+        vec![3, 4],
+        false,
+        Box::new(move |outcome| {
+            done.send(outcome).expect("waiter");
+            panic!("second completion panic");
+        }),
+    )
+    .expect("second sequence");
+    if shutdown {
+        paused.recv_timeout(wait).expect("second prefill");
+        backend.begin_shutdown();
+    }
+    resume.send(()).expect("resume worker");
+    let error = result
+        .recv_timeout(wait)
+        .expect("completion")
+        .expect_err("interrupted");
+    if shutdown {
+        assert_eq!(error, SchedulerError::Backend(BackendError::Unavailable));
+    } else {
+        assert!(
+            matches!(error, SchedulerError::Backend(BackendError::Rejected(reason)) if reason.contains("decode_step failed with status 1 "))
+        );
+    }
+    drop(scheduler);
+    drop(backend);
+    assert_eq!(
+        observed.recv_timeout(wait).expect("destroy"),
+        2 * NEMO_SEQ_STATE_BYTES
+    );
+    assert_eq!(budget.lock().expect("budget").kv_used(), 0);
+    std::fs::remove_dir_all(dir).expect("remove test directory");
+}
+
+#[test]
+fn nemo_packed_cancel_panic_keeps_both_leases() {
+    panic_with_two_live_sequences(false);
+}
+
+#[test]
+fn nemo_shutdown_panic_keeps_parked_and_active_leases() {
+    panic_with_two_live_sequences(true);
 }
 
 struct RejectAfterPrefillSink;
@@ -4386,6 +4987,923 @@ fn ffi_multichunk_cold_prefill_stays_full_chunk_without_decodes() {
 }
 
 #[test]
+fn nemo_page_admission_counts_kv_rows_before_dispatch() {
+    let engine = BatchMockEngine::new(1);
+    let backend = nemo_backend(&engine, batch_ext());
+    let (dir, mut auths, scheduler, budget) = nemo_scheduler_with_pool(backend, &[7], 1, 1);
+    let auth = auths.remove(0);
+    let submit = |prompt: Vec<u32>, max_tokens: u32| {
+        scheduler.submit_batch(
+            &auth,
+            7,
+            "nemochonk",
+            prompt,
+            max_tokens,
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &StringSink::default(),
+        )
+    };
+
+    submit(vec![7, 8], 127).expect("exact one-page KV row budget must fit");
+    let dispatched = engine.records().len();
+    assert!(dispatched > 0);
+
+    let rejected_max =
+        submit(vec![7, 8], 128).expect_err("129 KV rows crossing one page must reject");
+    assert_eq!(rejected_max, SchedulerError::Capacity);
+    assert_eq!(scheduler.running(), 0);
+    assert_eq!(budget.lock().expect("budget").kv_used(), 0);
+    assert_eq!(
+        engine.records().len(),
+        dispatched,
+        "page rejection must occur before backend dispatch"
+    );
+
+    submit(vec![7; 128], 1)
+        .expect("a full final prompt page plus one output token stays on one page");
+    let dispatched = engine.records().len();
+    let rejected_prompt = submit(vec![7; 128], 2)
+        .expect_err("a full prompt page plus two output tokens needs a second page");
+    assert_eq!(rejected_prompt, SchedulerError::Capacity);
+    assert_eq!(engine.records().len(), dispatched);
+    assert_eq!(scheduler.running(), 0);
+    assert_eq!(budget.lock().expect("budget").kv_used(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deepseek_scheduler_keeps_default_native_page_behavior() {
+    let engine = BatchMockEngine::new(1);
+    let backend = batch_backend(&engine, batch_ext());
+    let (dir, mut auths, scheduler) = scheduler_with_budget(
+        backend,
+        &[7],
+        512 * 1024 * 1024,
+        SchedulerConfig {
+            native_kv_pool_bytes: NEMO_KV_PAGE_BYTES,
+            ..SchedulerConfig::default()
+        },
+    );
+    let auth = auths.remove(0);
+    let result = scheduler
+        .submit_batch(
+            &auth,
+            7,
+            "halomesh-model",
+            vec![1, 2],
+            10_000,
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &StringSink::default(),
+        )
+        .expect("non-GGUF requests must not consume the Nemo page quota");
+    assert_eq!(result.output_tokens, 1);
+    assert!(!engine.records().is_empty());
+    assert_eq!(scheduler.running(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nemo_parked_and_resumed_sessions_replace_page_budget() {
+    let engine = BatchMockEngine::new(1);
+    let backend = nemo_backend(&engine, batch_ext());
+    let (dir, mut auths, scheduler, budget) = nemo_scheduler_with_pool(backend, &[7], 7, 2);
+    let auth = auths.remove(0);
+    let model_id = model_scope_id("halomesh-model");
+    let session = SessionRequest {
+        key: SessionKey::new(
+            7,
+            model_id,
+            scheduler.config().tokenizer_fingerprint,
+            [0x5A; 16],
+        ),
+        park_on_finish: true,
+    };
+
+    // Turn 1: 2 prompt + 254 max = 255 worst-case KV rows (2 pages), but
+    // the first token ends the turn, so only 2 KV rows (1 page) stay parked.
+    let turn1_sink = StringSink::default();
+    scheduler
+        .submit_batch_with_session(
+            &auth,
+            7,
+            "halomesh-model",
+            vec![1, 2],
+            254,
+            session.clone(),
+            &turn1_sink,
+        )
+        .expect("turn 1 parks");
+    assert_eq!(scheduler.running(), 1);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES
+    );
+
+    scheduler
+        .submit_batch(
+            &auth,
+            7,
+            "halomesh-model",
+            vec![7, 8],
+            767,
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &StringSink::default(),
+        )
+        .expect("six remaining pages fit beside the parked actual page");
+    let before = engine.records().len();
+    let over_parked = scheduler
+        .submit_batch(
+            &auth,
+            7,
+            "halomesh-model",
+            vec![7, 8],
+            768,
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &StringSink::default(),
+        )
+        .expect_err("parked session page must remain charged");
+    assert_eq!(over_parked, SchedulerError::Capacity);
+    assert_eq!(engine.records().len(), before);
+    assert_eq!(scheduler.running(), 1);
+
+    // Turn 2 resumes parked history [1, 2, 1000] with 5 pages of worst-case KV.
+    let mut prompt = vec![1, 2];
+    prompt.extend(turn1_sink.token_ids.lock().expect("ids").iter().copied());
+    prompt.extend([9, 9]);
+    assert_eq!(prompt.len(), 5);
+    scheduler
+        .submit_batch_with_session(
+            &auth,
+            7,
+            "halomesh-model",
+            prompt,
+            635,
+            session.clone(),
+            &StringSink::default(),
+        )
+        .expect("turn 2 resumes");
+    assert_eq!(scheduler.running(), 1);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES,
+        "resumed lease must replace the parked lease"
+    );
+
+    let before = engine.records().len();
+    let over_resumed = scheduler
+        .submit_batch(
+            &auth,
+            7,
+            "halomesh-model",
+            vec![7, 8],
+            768,
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &StringSink::default(),
+        )
+        .expect_err("resumed parked page must remain charged");
+    assert_eq!(over_resumed, SchedulerError::Capacity);
+    assert_eq!(engine.records().len(), before);
+    scheduler
+        .submit_batch(
+            &auth,
+            7,
+            "halomesh-model",
+            vec![7, 8],
+            767,
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &StringSink::default(),
+        )
+        .expect("six remaining pages fit");
+    assert_eq!(scheduler.running(), 1);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nemo_orphan_cancel_keeps_lease_until_native_frees_sequence() {
+    let engine = BatchMockEngine::new(1);
+    engine.block_cancels();
+    let backend = nemo_backend(&engine, batch_ext());
+    let (dir, mut auths, scheduler, budget) = nemo_scheduler_with_pool(backend, &[7, 8], 1, 2);
+    let auth7 = auths.remove(0);
+    let auth8 = auths.remove(0);
+    let session = SessionRequest {
+        key: SessionKey::new(
+            7,
+            model_scope_id("halomesh-model"),
+            scheduler.config().tokenizer_fingerprint,
+            [0x33; 16],
+        ),
+        park_on_finish: true,
+    };
+    scheduler
+        .submit_batch_with_session(
+            &auth7,
+            7,
+            "halomesh-model",
+            vec![1, 2],
+            127,
+            session,
+            &StringSink::default(),
+        )
+        .expect("parked turn");
+    assert_eq!(scheduler.running(), 1);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES
+    );
+
+    let purge_scheduler = scheduler.clone();
+    let purge = std::thread::spawn(move || purge_scheduler.purge_user(7));
+    engine.wait_for_cancel_step();
+
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES,
+        "orphan cancel must keep its lease while native cancel is in flight"
+    );
+    let cancel_probe = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let probe = scheduler.submit_async_with_images(
+        &auth8,
+        8,
+        "halomesh-model",
+        vec![7, 7],
+        126,
+        SamplingParams::default(),
+        false,
+        None,
+        None,
+        cancel_probe.clone(),
+        Vec::new(),
+        None,
+        None,
+        Arc::new(StringSink::default()),
+        Box::new(move |result| {
+            let _ = tx.send(result);
+        }),
+    );
+    let admitted_before_cancel_ack = probe.is_ok();
+    if admitted_before_cancel_ack {
+        cancel_probe.store(true, Ordering::Release);
+    }
+
+    engine.release_cancel_step();
+    assert_eq!(purge.join().expect("purge join"), 1);
+    if admitted_before_cancel_ack {
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+    }
+    assert!(
+        !admitted_before_cancel_ack,
+        "native pages must stay charged until the cancel step completes"
+    );
+    assert_eq!(budget.lock().expect("budget").kv_used(), 0);
+    assert_eq!(scheduler.running(), 0);
+    assert!(
+        engine
+            .records()
+            .iter()
+            .flat_map(|r| r.slots.iter())
+            .any(|slot| slot.kind == HM_STEP_KIND_CANCEL && slot.seq_id == 1)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nemo_expired_parked_session_cancels_and_admits_non_session() {
+    let engine = BatchMockEngine::new(1);
+    let ctx = &engine as *const BatchMockEngine as *mut c_void;
+    // SAFETY: the test keeps `engine` alive until the backend/scheduler drops.
+    let backend: Arc<dyn Backend> = Arc::new(
+        unsafe { FfiBackend::new(ctx, batch_mock_step) }
+            .with_extensions(batch_ext())
+            .with_model_arch(ModelArch::NemoChonk)
+            .with_session_config(16, Duration::from_millis(50)),
+    );
+    let (dir, mut auths, scheduler, budget) = nemo_scheduler_with_pool(backend, &[7, 8], 1, 2);
+    let auth7 = auths.remove(0);
+    let auth8 = auths.remove(0);
+    let session = SessionRequest {
+        key: SessionKey::new(
+            7,
+            model_scope_id("halomesh-model"),
+            scheduler.config().tokenizer_fingerprint,
+            [0x66; 16],
+        ),
+        park_on_finish: true,
+    };
+    scheduler
+        .submit_batch_with_session(
+            &auth7,
+            7,
+            "halomesh-model",
+            vec![1, 2],
+            1,
+            session,
+            &StringSink::default(),
+        )
+        .expect("session turn parks on the one-page pool");
+    assert_eq!(scheduler.running(), 1);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let canceled = engine.records().iter().any(|record| {
+            record
+                .slots
+                .iter()
+                .any(|slot| slot.kind == HM_STEP_KIND_CANCEL && slot.seq_id == 1)
+        });
+        let released = scheduler.running() == 0 && budget.lock().expect("budget").kv_used() == 0;
+        if canceled && released {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "TTL-expired parked lease must send native cancel before idle sleep"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let result = scheduler
+        .submit_batch(
+            &auth8,
+            8,
+            "halomesh-model",
+            vec![7, 8],
+            126,
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &StringSink::default(),
+        )
+        .expect("expired parked lease must release its page for non-session traffic");
+    assert_eq!(result.output_tokens, 1);
+    assert_eq!(scheduler.running(), 0);
+    assert_eq!(budget.lock().expect("budget").kv_used(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+unsafe extern "C" fn cancel_fatal_step(
+    _ctx: *mut c_void,
+    batch: *const HmStepBatch,
+    cb: HmTokenCb,
+    cb_ctx: *mut c_void,
+) -> i32 {
+    // SAFETY: engine ABI supplies live batch/callback pointers for this call.
+    let batch = unsafe { &*batch };
+    let slot = &batch.slots[0];
+    if slot.kind == HM_STEP_KIND_CANCEL {
+        return -4;
+    }
+    let event = HmTokenEvent {
+        seq_id: slot.seq_id,
+        token_id: 7,
+        index: 0,
+        flags: HM_TOKEN_FLAG_FINAL,
+        step_id: batch.step_id,
+        text: std::ptr::null(),
+        text_len: 0,
+        slot_index: 0,
+    };
+    // SAFETY: `cb`/`cb_ctx` are supplied by the backend for this step.
+    let _ = unsafe { cb(cb_ctx, &event) };
+    0
+}
+
+#[test]
+fn nemo_divergent_session_cancel_failure_holds_lease_until_teardown() {
+    let engine = TeardownMockEngine {
+        destroy_entered: (Mutex::new(false), Condvar::new()),
+        destroy_release: (Mutex::new(false), Condvar::new()),
+    };
+    let ctx = &engine as *const TeardownMockEngine as *mut c_void;
+    // SAFETY: `engine` outlives the backend and its teardown thread.
+    let backend: Arc<dyn Backend> = Arc::new(
+        unsafe { FfiBackend::new(ctx, cancel_fatal_step) }
+            .with_model_arch(ModelArch::NemoChonk)
+            .with_destroy(teardown_destroy),
+    );
+    let (dir, mut auths, scheduler, budget) = nemo_scheduler_with_pool(backend.clone(), &[7], 2, 2);
+    let auth = auths.remove(0);
+    let session = SessionRequest {
+        key: SessionKey::new(
+            7,
+            model_scope_id("halomesh-model"),
+            scheduler.config().tokenizer_fingerprint,
+            [0x78; 16],
+        ),
+        park_on_finish: true,
+    };
+    scheduler
+        .submit_batch_with_session(
+            &auth,
+            7,
+            "halomesh-model",
+            vec![1, 2],
+            1,
+            session.clone(),
+            &StringSink::default(),
+        )
+        .expect("first turn parks");
+    assert_eq!(scheduler.running(), 1);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES
+    );
+
+    let rejected = scheduler
+        .submit_batch_with_session(
+            &auth,
+            7,
+            "halomesh-model",
+            vec![9; 128],
+            128,
+            session,
+            &StringSink::default(),
+        )
+        .expect_err("divergent request must fail while the stale sequence is live");
+    assert_eq!(rejected, SchedulerError::Capacity);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while backend.is_available() {
+        assert!(
+            Instant::now() < deadline,
+            "divergent request must attempt the stale native cancel even when reserve fails"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES,
+        "failed native cancel must keep the stale lease charged"
+    );
+
+    drop(scheduler);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES
+    );
+    let teardown = std::thread::spawn(move || drop(backend));
+    {
+        let (mu, cv) = &engine.destroy_entered;
+        let mut entered = mu.lock().expect("destroy_entered");
+        while !*entered {
+            entered = cv.wait(entered).expect("destroy_entered wait");
+        }
+    }
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES,
+        "stale lease must remain charged while native destroy runs"
+    );
+    {
+        let (mu, cv) = &engine.destroy_release;
+        *mu.lock().expect("destroy_release") = true;
+        cv.notify_all();
+    }
+    teardown.join().expect("teardown join");
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        0,
+        "native teardown must release the retained stale lease"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nemo_divergent_same_user_session_cancels_stale_and_recovers() {
+    let engine = BatchMockEngine::new(1);
+    let backend = nemo_backend(&engine, batch_ext());
+    let (dir, mut auths, scheduler, budget) = nemo_scheduler_with_pool(backend, &[7], 2, 2);
+    let auth = auths.remove(0);
+    let session = SessionRequest {
+        key: SessionKey::new(
+            7,
+            model_scope_id("halomesh-model"),
+            scheduler.config().tokenizer_fingerprint,
+            [0x77; 16],
+        ),
+        park_on_finish: true,
+    };
+    scheduler
+        .submit_batch_with_session(
+            &auth,
+            7,
+            "halomesh-model",
+            vec![1, 2],
+            1,
+            session.clone(),
+            &StringSink::default(),
+        )
+        .expect("first session turn parks one page");
+    assert_eq!(scheduler.running(), 1);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES
+    );
+
+    let mut refusals = 0u32;
+    let result = loop {
+        match scheduler.submit_batch_with_session(
+            &auth,
+            7,
+            "halomesh-model",
+            vec![9; 128],
+            128,
+            session.clone(),
+            &StringSink::default(),
+        ) {
+            Ok(result) => break result,
+            Err(SchedulerError::Capacity) => {
+                refusals += 1;
+                assert!(
+                    refusals <= 1,
+                    "divergent session retry must not starve behind the stale parked sequence"
+                );
+            }
+            Err(other) => panic!("unexpected divergent session error: {other:?}"),
+        }
+    };
+    assert_eq!(result.output_tokens, 1);
+    let records = engine.records();
+    let cancel = records
+        .iter()
+        .position(|record| {
+            record
+                .slots
+                .iter()
+                .any(|slot| slot.kind == HM_STEP_KIND_CANCEL && slot.seq_id == 1)
+        })
+        .expect("stale same-user session must be cancelled natively");
+    let prefill = records
+        .iter()
+        .position(|record| {
+            record
+                .slots
+                .iter()
+                .any(|slot| slot.kind == HM_STEP_KIND_PREFILL && slot.seq_id != 1)
+        })
+        .expect("divergent session request must be dispatched");
+    assert!(
+        cancel < prefill,
+        "native cancel must finish before the divergent request reserves its pages"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn resume_at_nemo_limit(max_seqs: u32, state_slots: u64) {
+    let engine = BatchMockEngine::new(1);
+    let backend = nemo_backend(&engine, batch_ext());
+    let (dir, auths, scheduler) = scheduler_with_budget(
+        backend,
+        &[7, 8],
+        600_000 + state_slots * NEMO_SEQ_STATE_BYTES,
+        SchedulerConfig {
+            model_arch: ModelArch::NemoChonk,
+            native_kv_pool_bytes: 2 * NEMO_KV_PAGE_BYTES,
+            max_seqs,
+            ..SchedulerConfig::default()
+        },
+    );
+    let turn = |user: usize, prompt: Vec<u32>, max_tokens, park_on_finish| {
+        let auth = &auths[user];
+        scheduler.submit_batch_with_session(
+            auth,
+            auth.user_id,
+            "nemochonk",
+            prompt,
+            max_tokens,
+            nemo_session(&scheduler, auth, park_on_finish),
+            &StringSink::default(),
+        )
+    };
+    turn(0, vec![1, 2], 1, true).expect("park");
+    assert_eq!(scheduler.running(), 1);
+    let steps = engine.records().len();
+    let mut continuation = vec![1, 2, 1000];
+    continuation.resize(128, 9);
+    for rejected in [
+        turn(1, continuation.clone(), 2, true),
+        turn(0, vec![9; 128], 2, true),
+        turn(0, continuation.clone(), 130, true),
+    ] {
+        assert_eq!(
+            rejected.expect_err("no matching capacity"),
+            SchedulerError::Capacity
+        );
+    }
+    assert_eq!(engine.records().len(), steps);
+    assert_eq!(scheduler.running(), 1);
+    let resumed = turn(0, continuation, 2, false).expect("reuse the existing slot and state");
+    assert_eq!(resumed.cache_hit_tokens, 3);
+    assert_eq!(scheduler.running(), 0);
+    turn(1, vec![9; 128], 2, false).expect("resources released after cancellation");
+    assert_eq!(scheduler.running(), 0);
+    std::fs::remove_dir_all(dir).expect("remove test directory");
+}
+
+#[test]
+fn nemo_resume_at_sequence_limit() {
+    resume_at_nemo_limit(1, 2);
+}
+
+#[test]
+fn nemo_resume_at_full_slot_and_batch_limits() {
+    resume_at_batch_limit(2, 2);
+}
+
+#[test]
+fn nemo_resume_at_batch_limit_with_spare_slot() {
+    resume_at_batch_limit(3, 2);
+}
+
+#[test]
+fn nemo_resume_at_single_token_batch_limit() {
+    resume_at_batch_limit(2, 1);
+}
+
+fn resume_at_batch_limit(max_seqs: u32, max_batch_tokens: u32) {
+    let engine = BatchMockEngine::new(1);
+    let (dir, auths, scheduler) = scheduler_with_budget(
+        nemo_backend(&engine, batch_ext()),
+        &[7, 8],
+        600_000 + u64::from(max_seqs) * NEMO_SEQ_STATE_BYTES,
+        SchedulerConfig {
+            model_arch: ModelArch::NemoChonk,
+            native_kv_pool_bytes: 2 * NEMO_KV_PAGE_BYTES,
+            max_seqs,
+            max_batch_tokens,
+            ..SchedulerConfig::default()
+        },
+    );
+    let turn = |auth: &AuthContext, prompt, park| {
+        scheduler.submit_batch_with_session(
+            auth,
+            auth.user_id,
+            "nemochonk",
+            prompt,
+            1,
+            nemo_session(&scheduler, auth, park),
+            &StringSink::default(),
+        )
+    };
+    for auth in auths.iter().take(max_batch_tokens as usize) {
+        turn(auth, vec![1], true).expect("park");
+    }
+    assert_eq!(scheduler.running(), max_batch_tokens);
+    let steps = engine.records().len();
+    assert_eq!(
+        turn(&auths[0], vec![9], false).expect_err("mismatch"),
+        SchedulerError::Capacity
+    );
+    assert_eq!(engine.records().len(), steps);
+    assert_eq!(scheduler.running(), max_batch_tokens);
+    let resumed = turn(&auths[0], vec![1, 1000, 9], false).expect("resume at batch limit");
+    assert_eq!(resumed.cache_hit_tokens, 2);
+    let step = &engine.records()[steps];
+    assert_eq!(step.n_slots, 1);
+    assert_eq!(step.slots[0].seq_id, 1);
+    assert_eq!(step.slots[0].token_count, 1, "leave room for replay");
+    assert_eq!(scheduler.running(), max_batch_tokens - 1);
+    assert_eq!(scheduler.purge_user(8), (max_batch_tokens - 1) as usize);
+    assert_eq!(scheduler.running(), 0);
+    std::fs::remove_dir_all(dir).expect("remove test directory");
+}
+
+#[test]
+fn nemo_resume_at_state_limit() {
+    resume_at_nemo_limit(2, 1);
+}
+
+#[test]
+fn nemo_binds_one_waiting_resume_to_the_existing_state() {
+    let engine = BatchMockEngine::new(1);
+    let backend = nemo_backend(&engine, batch_ext());
+    let (dir, auths, scheduler, budget) = nemo_scheduler_with_pool(backend, &[7], 1, 1);
+    let submit = |prompt, park, completion| {
+        submit_nemo_turn(&scheduler, &auths[0], prompt, park, completion)
+    };
+    let wait = Duration::from_secs(3);
+    let (ready, parked) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    submit(
+        vec![1, 2],
+        true,
+        Box::new(move |result| {
+            ready.send(result).expect("park waiter");
+            blocked.recv_timeout(wait).expect("resume queue filled");
+        }),
+    )
+    .expect("park");
+    parked
+        .recv_timeout(wait)
+        .expect("callback")
+        .expect("parked");
+
+    let (done, completed) = std::sync::mpsc::channel();
+    let first = submit(
+        vec![1, 2, 1000, 9],
+        false,
+        Box::new(move |result| {
+            done.send(result).expect("resume waiter");
+        }),
+    );
+    let competing = submit(vec![1, 2, 1000, 8], false, Box::new(|_| {}));
+    let running = scheduler.running();
+    let charged = budget.lock().expect("budget").kv_used();
+    release.send(()).expect("release worker");
+    first.expect("one resume may wait");
+    assert_eq!(
+        competing,
+        Err(SchedulerError::Budget(BudgetError::Exhausted))
+    );
+    assert_eq!(running, 1);
+    assert_eq!(charged, NEMO_SEQ_STATE_BYTES);
+    let result = completed
+        .recv_timeout(wait)
+        .expect("callback")
+        .expect("resumed");
+    assert_eq!(result.cache_hit_tokens, 3);
+    assert_eq!(scheduler.running(), 0);
+    assert_eq!(budget.lock().expect("budget").kv_used(), 0);
+    std::fs::remove_dir_all(dir).expect("remove test directory");
+}
+
+#[test]
+fn nemo_tight_pool_resume_credits_parked_pages() {
+    let engine = BatchMockEngine::new(1);
+    let backend = nemo_backend(&engine, batch_ext());
+    let (dir, mut auths, scheduler, budget) = nemo_scheduler_with_pool(backend, &[7], 2, 2);
+    let auth = auths.remove(0);
+    let session = SessionRequest {
+        key: SessionKey::new(
+            7,
+            model_scope_id("halomesh-model"),
+            scheduler.config().tokenizer_fingerprint,
+            [0x44; 16],
+        ),
+        park_on_finish: true,
+    };
+
+    let turn1_sink = StringSink::default();
+    scheduler
+        .submit_batch_with_session(
+            &auth,
+            7,
+            "halomesh-model",
+            vec![1, 2],
+            127,
+            session.clone(),
+            &turn1_sink,
+        )
+        .expect("turn 1 parks one actual page");
+    assert_eq!(scheduler.running(), 1);
+
+    let mut prompt = vec![1, 2];
+    prompt.extend(turn1_sink.token_ids.lock().expect("ids").iter().copied());
+    prompt.resize(128, 9);
+    let turn2_sink = StringSink::default();
+    scheduler
+        .submit_batch_with_session(
+            &auth,
+            7,
+            "halomesh-model",
+            prompt.clone(),
+            2,
+            session.clone(),
+            &turn2_sink,
+        )
+        .expect("two-page resume fits the two-page pool by crediting the parked page");
+    assert_eq!(scheduler.running(), 1);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES
+    );
+
+    let before = engine.records().len();
+    let mut overflow = prompt;
+    overflow.extend(turn2_sink.token_ids.lock().expect("ids").iter().copied());
+    overflow.resize(256, 9);
+    let rejected = scheduler
+        .submit_batch_with_session(
+            &auth,
+            7,
+            "halomesh-model",
+            overflow,
+            2,
+            session,
+            &StringSink::default(),
+        )
+        .expect_err("three-page resume must fail in a two-page pool");
+    assert_eq!(rejected, SchedulerError::Capacity);
+    assert_eq!(engine.records().len(), before);
+    assert_eq!(scheduler.running(), 1);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nemo_parked_final_token_shrink_does_not_starve_other_requests() {
+    let engine = BatchMockEngine::new(1);
+    let backend = nemo_backend(&engine, batch_ext());
+    let (dir, mut auths, scheduler, budget) = nemo_scheduler_with_pool(backend, &[7, 8], 2, 2);
+    let auth7 = auths.remove(0);
+    let auth8 = auths.remove(0);
+    let session = SessionRequest {
+        key: SessionKey::new(
+            7,
+            model_scope_id("halomesh-model"),
+            scheduler.config().tokenizer_fingerprint,
+            [0x55; 16],
+        ),
+        park_on_finish: true,
+    };
+    let turn1_sink = StringSink::default();
+    scheduler
+        .submit_batch_with_session(
+            &auth7,
+            7,
+            "halomesh-model",
+            vec![7; 128],
+            128,
+            session,
+            &turn1_sink,
+        )
+        .expect("two-page reservation fits, then parks one actual page");
+    assert_eq!(turn1_sink.token_ids.lock().expect("ids").len(), 1);
+    assert_eq!(scheduler.running(), 1);
+
+    scheduler
+        .submit_batch(
+            &auth8,
+            8,
+            "halomesh-model",
+            vec![8; 128],
+            1,
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &StringSink::default(),
+        )
+        .expect("one-page request must not be starved by the parked max_tokens reservation");
+    assert_eq!(scheduler.running(), 1);
+    assert_eq!(
+        budget.lock().expect("budget").kv_used(),
+        NEMO_SEQ_STATE_BYTES
+    );
+
+    let before = engine.records().len();
+    let over = scheduler
+        .submit_batch(
+            &auth8,
+            8,
+            "halomesh-model",
+            vec![8; 128],
+            2,
+            false,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &StringSink::default(),
+        )
+        .expect_err("parked actual page remains charged");
+    assert_eq!(over, SchedulerError::Capacity);
+    assert_eq!(engine.records().len(), before);
+    assert_eq!(scheduler.running(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn nemo_scheduler_treats_129264_as_ordinary_and_rejects_images() {
     let engine = BatchMockEngine::new(1);
     let ctx = &engine as *const BatchMockEngine as *mut c_void;
@@ -4470,7 +5988,11 @@ fn nemo_scheduler_reserves_native_sequence_state_and_disables_prefix_cache() {
         active_seq_state_bytes(ModelArch::NemoChonk),
         NEMO_SEQ_STATE_BYTES
     );
-    assert_eq!(NEMO_SEQ_STATE_BYTES, 118_407_168);
+    #[cfg(not(feature = "nemo-nano"))]
+    const NEMO_SEQ_STATE_EXPECTED: u64 = 118_407_168;
+    #[cfg(feature = "nemo-nano")]
+    const NEMO_SEQ_STATE_EXPECTED: u64 = 56_852_480;
+    assert_eq!(NEMO_SEQ_STATE_BYTES, NEMO_SEQ_STATE_EXPECTED);
 
     for (kv_limit, accepted) in [
         (NEMO_SEQ_STATE_BYTES - 1, false),

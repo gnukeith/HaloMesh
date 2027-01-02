@@ -1176,7 +1176,9 @@ bool runtime_options(Engine &e) {
 static uint32_t fabric_preflight_mode(const Engine &e) {
     return uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
            (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2) |
-           (uint32_t(bool(e.w.nemo)) << 3) | (8u << 16); /* Stage-3 rev 8: versioned kCmdRevoke terminal confirmation protocol */
+           (uint32_t(bool(e.w.nemo)) << 3) |
+           // Reject peers with a different Nano expert layout.
+           ((HM_NEMO_NANO && e.w.nemo ? 10u : 8u) << 16);
 }
 
 static uint32_t fabric_readiness_signature(const Engine &e) {
@@ -1370,7 +1372,7 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
         static_assert(13u * sizeof(uint32_t) <= HM_RDMA_INLINE_MAX_BYTES);
         uint32_t hdr[13] = {kCmdReady, cfg.qps_per_peer, signature};
         for (unsigned li = 0; li < 2; ++li)
-            for (auto col : e.w.engram_cols[li]) hdr[3+li] |= 1u<<col;
+            hdr[3+li] = e.w.engram_column_mask(li);
         const uint32_t hdr_words = e.w.nemo ? 13u : 5u;
         if (e.w.nemo) {
             const auto &id = e.w.nemo->meta.manifest_sha256;

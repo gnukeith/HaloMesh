@@ -1,9 +1,15 @@
 #ifndef HM_NEMO_GGUF_HPP
 #define HM_NEMO_GGUF_HPP
 
-// Native OBLITERATUS NemoChonk Flash 422B A24B GGUF (revision c6d17ad5,
-// six target split parts, no MTP block). Pure host code so it compiles and is
-// unit-tested without HIP.
+// Compile-time model profile. HM_NEMO_NANO=0 (default) is the native
+// OBLITERATUS NemoChonk Flash 422B A24B GGUF (revision c6d17ad5, six target
+// split parts, no MTP block); HM_NEMO_NANO=1 is the two-part Nano MXFP4
+// release pinned by the constants below. CMake passes 0 or 1 explicitly.
+// Pure host code so it compiles and is unit-tested without HIP.
+#ifndef HM_NEMO_NANO
+#define HM_NEMO_NANO 0
+#endif
+
 #include <array>
 #include <cmath>
 #include <cstddef>
@@ -14,6 +20,52 @@
 
 namespace nemo {
 
+#if HM_NEMO_NANO
+// Two-part Q8_0/F16/F32/MXFP4 release. Every value here is pinned to those two
+// files; parse_gguf rejects any shard that does not match it exactly.
+constexpr int kD = 3072;
+constexpr int kV = 262144;
+constexpr int kLayers = 40;
+constexpr int kHeads = 16;
+constexpr int kHeadDim = 256;
+constexpr int kAttnDim = kHeads * kHeadDim; // 4096, native attention width
+constexpr int kIdxHeads = 4;
+constexpr int kIdxDim = 128;
+constexpr int kIdxProjDim = kIdxHeads * kIdxDim; // 512
+constexpr int kIdxTopK = 2048;
+constexpr int kHc = 3;
+constexpr int kDenseF = 12288;
+constexpr int kMoeF = 4096;
+constexpr int kLatent = 768;
+constexpr int kExperts = 512;
+constexpr int kTopK = 10;
+constexpr int kGdpH = 24;
+constexpr int kGdpD = 128;
+constexpr int kGdpV = 64;
+constexpr int kGdpR = 3;
+constexpr int kGdpConv = 4;
+constexpr int kConvCh = kGdpH * kGdpD + kGdpR * (kGdpH * kGdpD + kGdpH * kGdpV);
+constexpr int kAttnLayers = 8;
+constexpr int kRecLayers = 32;
+constexpr int kMoeLayers = 28;
+constexpr int kDenseLayers = 4;
+constexpr float kRmsEps = 1e-5f;
+constexpr float kIdxEps = 1e-6f;
+constexpr float kRoutedScale = 3.16f;
+constexpr float kAttnScale = 1.0f / 16.0f; // 1/sqrtf(kHeadDim), exact binary
+// 1/sqrtf(float(kIdxDim*kIdxHeads)) = 1/sqrtf(512): not a power of two, so this
+// is the correctly rounded F32 of that single division (bits 0x3d3504f3).
+constexpr float kIdxProjScale = 0x1.6a09e6p-5f;
+constexpr float kExpertWeightSumMin = 6.103515625e-5f; // build_moe_ffn F16 min clamp
+// The shards carry no nemochonk.ssm.decay_min, so llama.cpp keeps its 0
+// default and build_gdp skips the clamp (src-models-nemochonk.cpp:16,404).
+constexpr float kDecayMin = 0.0f;
+constexpr float kReluClamp = 16.0f;
+constexpr const char *kPattern =
+    "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+constexpr int kParts = 2;
+constexpr int kTensors = 1048;
+#else
 constexpr int kD = 5632;
 constexpr int kV = 262144;
 constexpr int kLayers = 52;
@@ -38,6 +90,8 @@ constexpr int kGdpConv = 4;
 constexpr int kConvCh = kGdpH * kGdpD + kGdpR * (kGdpH * kGdpD + kGdpH * kGdpV);
 constexpr int kAttnLayers = 12;
 constexpr int kRecLayers = 40;
+constexpr int kMoeLayers = 36;
+constexpr int kDenseLayers = 4;
 constexpr float kRmsEps = 1e-5f;
 constexpr float kIdxEps = 1e-6f;
 constexpr float kRoutedScale = 3.16f;
@@ -50,19 +104,44 @@ constexpr const char *kPattern =
     "M-M-M*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEM-M-";
 constexpr int kParts = 6;
 constexpr int kTensors = 1348;
+#endif
 
-// GGUF wire dtypes used by this family.
+// GGUF wire dtypes used by this family (both profiles).
 constexpr uint32_t kGgufF32 = 0;
+constexpr uint32_t kGgufF16 = 1;
+constexpr uint32_t kGgufQ8_0 = 8; // 32 values per block: F16 scale + 32 int8
 constexpr uint32_t kGgufBF16 = 30;
 constexpr uint32_t kGgufMXFP4 = 39;
+
+// Router selection space: llama.cpp adds the expert bias to the logits when
+// nemochonk.router_bias_space is "logit" and to the sigmoid probability when
+// it is "score" (src-llama-graph.cpp:2591-2595). Routed weights always use the
+// unbiased probability.
+constexpr bool kRouterBiasOnLogits = !HM_NEMO_NANO;
+constexpr const char *kRouterBiasSpace = HM_NEMO_NANO ? "score" : "logit";
+
+// Stored bytes of one row of `cols` values for a row-sliced dtype. Q8_0 rows
+// are whole 32-value blocks, so any column slice must stay block aligned.
+// Returns 0 for dtypes that are never row sliced here (3-D MXFP4 expert
+// tables) or for a Q8_0 width that is not a multiple of 32; callers treat 0 as
+// "no valid slice" and fail closed.
+inline uint64_t row_bytes(uint32_t dtype, uint32_t cols) {
+    switch (dtype) {
+    case kGgufF32: return uint64_t(cols) * 4u;
+    case kGgufF16:
+    case kGgufBF16: return uint64_t(cols) * 2u;
+    case kGgufQ8_0: return cols % 32u ? 0u : uint64_t(cols / 32u) * 34u;
+    default: return 0;
+    }
+}
 
 struct LayerShape {
     bool recurrent = false;
     bool attention = false;
     bool moe = false;
     bool dense = false;
-    int attn_index = -1; // 0..11 for attention layers
-    int rec_index = -1;  // 0..39 for recurrent layers
+    int attn_index = -1; // index among attention layers
+    int rec_index = -1;  // index among recurrent layers
 };
 const std::array<LayerShape, kLayers> &layer_shapes();
 
@@ -180,8 +259,8 @@ bool verify_split_files(const std::array<std::string, kParts> &paths,
 bool split_fds_unchanged(const std::array<int, kParts> &fds,
                          const std::array<SplitFileStamp, kParts> &stamps);
 
-// Parse six target GGUF shards after enforcing the external manifest on the
-// same fds used for upload. require_sizes=false still verifies identities.
+// Parse all kParts target GGUF shards after enforcing the external manifest on
+// the same fds used for upload. require_sizes=false still verifies identities.
 // keep_fds transfers ownership of the open, verified fds to the caller (all -1
 // on failure); otherwise parse_gguf closes them.
 bool parse_gguf(const std::array<std::string, kParts> &paths,
@@ -242,7 +321,8 @@ void deinterleave_mxfp4_rows(const uint8_t *src, uint32_t rows, uint32_t blocks_
                              uint8_t *data, uint8_t *scales);
 
 // Host reference router: bias selects, unadjusted sigmoid weights, normalized,
-// * routed_scale. Ties prefer smaller id. Out ids descending by (logit+bias).
+// * routed_scale. Ties prefer smaller id. Out ids descending by
+// router_select_f32(logit, prob, bias).
 bool route_topk_ref(const float *logits, const float *bias, uint32_t *ids, float *weights,
                     float routed_scale);
 
@@ -343,6 +423,19 @@ NEMO_HD float squared_relu_clamp(float x) {
     const float v = kReluClamp * tanhf(x * (1.0f / kReluClamp));
     const float r = v > 0.0f ? v : 0.0f;
     return r * r;
+}
+
+// Expert selection value. build_moe_ffn adds the bias to the logits in logit
+// space and to the sigmoid probability in score space
+// (src-llama-graph.cpp:2591-2595); the routed weight never uses the bias.
+NEMO_HD float router_select_f32(float logit, float prob, float bias) {
+#if HM_NEMO_NANO
+    (void)logit;
+    return prob + bias;
+#else
+    (void)prob;
+    return logit + bias;
+#endif
 }
 
 // build_moe_ffn NORMALIZED_SIGMOID + routed_scale: clamp the selected-weight
@@ -525,7 +618,7 @@ NEMO_HD float expert_add_f32(float acc, float value) {
 constexpr uint32_t kPageTokens = 128;
 constexpr uint32_t kAttnKvBytes = kAttnLayers * kPageTokens * kHeadDim * 2u * 2u; // F16 K+V
 constexpr uint32_t kIdxKvBytes = kAttnLayers * kPageTokens * kIdxDim * 2u; // F16 index K
-constexpr uint32_t kPageBytes = kAttnKvBytes + kIdxKvBytes; // 1,966,080
+constexpr uint32_t kPageBytes = kAttnKvBytes + kIdxKvBytes;
 
 // Fixed allocation sizes of the native GGUF path.
 constexpr uint64_t kNemoArenaAlign = 2ull << 20;

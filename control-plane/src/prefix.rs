@@ -47,17 +47,28 @@ pub const CHECKPOINT_BYTES: u64 = ACTIVE_WINDOW_RING_BYTES + COMPRESSOR_STATE_BY
 pub const DEFAULT_NATIVE_KV_POOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Conservative device allocation alignment for per-sequence native state.
 pub const NATIVE_ALLOC_ALIGN_BYTES: u64 = 4_096;
-/// NemoChonk native page geometry: 12 attention layers, 128 tokens/page,
-/// F16 K+V (256 dims) and F16 indexer K (128 dims).
+/// NemoChonk native page geometry: 12 attention layers for Flash (default) or
+/// 8 for Nano (`nemo-nano`), 128 tokens/page, F16 K+V (256 dims) and F16
+/// indexer K (128 dims).
 pub const NEMO_PAGE_TOKENS: u64 = 128;
+#[cfg(not(feature = "nemo-nano"))]
 pub const NEMO_ATTN_LAYERS: u64 = 12;
+#[cfg(feature = "nemo-nano")]
+pub const NEMO_ATTN_LAYERS: u64 = 8;
 pub const NEMO_HEAD_DIM: u64 = 256;
 pub const NEMO_IDX_DIM: u64 = 128;
 pub const NEMO_KV_PAGE_BYTES: u64 = NEMO_ATTN_LAYERS * NEMO_PAGE_TOKENS * NEMO_HEAD_DIM * 2 * 2
     + NEMO_ATTN_LAYERS * NEMO_PAGE_TOKENS * NEMO_IDX_DIM * 2;
-/// NemoChonk recurrent state dimensions from nemo_gguf.hpp.
+/// NemoChonk recurrent state dimensions from nemo_gguf.hpp: 40 recurrent
+/// layers and 40 GDP heads for Flash, 32 and 24 for Nano.
+#[cfg(not(feature = "nemo-nano"))]
 pub const NEMO_REC_LAYERS: u64 = 40;
+#[cfg(feature = "nemo-nano")]
+pub const NEMO_REC_LAYERS: u64 = 32;
+#[cfg(not(feature = "nemo-nano"))]
 pub const NEMO_GDP_H: u64 = 40;
+#[cfg(feature = "nemo-nano")]
+pub const NEMO_GDP_H: u64 = 24;
 pub const NEMO_GDP_D: u64 = 128;
 pub const NEMO_GDP_V: u64 = 64;
 pub const NEMO_GDP_R: u64 = 3;
@@ -69,13 +80,13 @@ const fn align_up_native(bytes: u64) -> u64 {
     bytes.div_ceil(NATIVE_ALLOC_ALIGN_BYTES) * NATIVE_ALLOC_ALIGN_BYTES
 }
 /// Native conv + recurrent state per active NemoChonk sequence, including
-/// conservative allocation alignment (118,374,400 bytes).
+/// conservative allocation alignment (118,374,400 bytes Flash; 56,819,712 Nano).
 pub const NEMO_ACTIVE_STATE_BYTES: u64 =
     align_up_native(NEMO_CONV_BYTES) + align_up_native(NEMO_STATE_BYTES);
 /// Per-sequence host page-table mirror (`kPageTableStride = 8192` u32 entries).
 pub const NEMO_PAGE_TABLE_HOST_BYTES: u64 = 8_192 * 4;
 /// Native C++ `kNemoSequenceStateBytes`: conv + recurrent state plus the
-/// per-sequence page-table host mirror (118,407,168 bytes).
+/// per-sequence page-table host mirror (118,407,168 Flash; 56,852,480 Nano).
 pub const NEMO_SEQ_STATE_BYTES: u64 = NEMO_ACTIVE_STATE_BYTES + NEMO_PAGE_TABLE_HOST_BYTES;
 pub const WARM_TOOL_PIN_LIMIT: usize = 32;
 pub const POOL_KV: u32 = 0;
@@ -262,8 +273,19 @@ impl fmt::Display for PrefixError {
 
 impl std::error::Error for PrefixError {}
 
+/// Worst-case Nemo KV pages for one request. Native stores prompt rows plus
+/// one row per generated token except the final emitted token.
+pub(crate) fn nemo_request_pages(input_tokens: usize, max_tokens: u32) -> Option<u64> {
+    let trailing = usize::try_from(max_tokens.saturating_sub(1)).ok()?;
+    let rows = u64::try_from(input_tokens.checked_add(trailing)?).ok()?;
+    (rows > 0).then(|| rows.div_ceil(NEMO_PAGE_TOKENS))
+}
+
 /// Native KV pool page count matching the runtime's workspace checks.
-fn native_kv_pool_pages(model_arch: ModelArch, kv_pool_bytes: u64) -> Result<u64, PrefixError> {
+pub(crate) fn native_kv_pool_pages(
+    model_arch: ModelArch,
+    kv_pool_bytes: u64,
+) -> Result<u64, PrefixError> {
     let max_slots = u64::from(crate::ffi::HM_KV_PAGE_SLOTS);
     match model_arch {
         ModelArch::DeepSeekV4 => {
@@ -2366,12 +2388,41 @@ mod tests {
 
     #[test]
     fn nemo_constants_match_native_runtime_and_reject_impossible_pools() {
-        assert_eq!(NEMO_KV_PAGE_BYTES, 1_966_080);
-        assert_eq!(NEMO_CONV_BYTES, 13_516_800);
-        assert_eq!(NEMO_STATE_BYTES, 104_857_600);
-        assert_eq!(NEMO_ACTIVE_STATE_BYTES, 118_374_400);
+        assert_eq!(NEMO_PAGE_TOKENS, 128);
+        assert_eq!(NEMO_HEAD_DIM, 256);
+        assert_eq!(NEMO_IDX_DIM, 128);
+        assert_eq!(NEMO_GDP_D, 128);
+        assert_eq!(NEMO_GDP_V, 64);
+        assert_eq!(NEMO_GDP_R, 3);
         assert_eq!(NEMO_PAGE_TABLE_HOST_BYTES, 32_768);
-        assert_eq!(NEMO_SEQ_STATE_BYTES, 118_407_168);
+        #[cfg(not(feature = "nemo-nano"))]
+        {
+            assert_eq!(NEMO_ATTN_LAYERS, 12);
+            assert_eq!(NEMO_REC_LAYERS, 40);
+            assert_eq!(NEMO_ATTN_LAYERS + NEMO_REC_LAYERS, 52);
+            assert_eq!(NEMO_GDP_H, 40);
+            assert_eq!(NEMO_KV_PAGE_BYTES, 1_966_080);
+            assert_eq!(NEMO_CONV_BYTES, 13_516_800);
+            assert_eq!(NEMO_STATE_BYTES, 104_857_600);
+            assert_eq!(NEMO_ACTIVE_STATE_BYTES, 118_374_400);
+            assert_eq!(NEMO_SEQ_STATE_BYTES, 118_407_168);
+        }
+        #[cfg(feature = "nemo-nano")]
+        {
+            assert_eq!(NEMO_ATTN_LAYERS, 8);
+            assert_eq!(NEMO_REC_LAYERS, 32);
+            assert_eq!(NEMO_ATTN_LAYERS + NEMO_REC_LAYERS, 40);
+            assert_eq!(NEMO_GDP_H, 24);
+            assert_eq!(NEMO_KV_PAGE_BYTES, 1_310_720);
+            assert_eq!(NEMO_CONV_BYTES, 6_488_064);
+            assert_eq!(NEMO_STATE_BYTES, 50_331_648);
+            assert_eq!(NEMO_ACTIVE_STATE_BYTES, 56_819_712);
+            assert_eq!(NEMO_SEQ_STATE_BYTES, 56_852_480);
+        }
+        #[cfg(not(feature = "nemo-nano"))]
+        const NEMO_TWO_PAGE_CHECKPOINT_BYTES: u64 = 122_306_560;
+        #[cfg(feature = "nemo-nano")]
+        const NEMO_TWO_PAGE_CHECKPOINT_BYTES: u64 = 59_441_152;
         assert_eq!(NEMO_KV_PAGE_BYTES % NATIVE_ALLOC_ALIGN_BYTES, 0);
         assert_eq!(NEMO_CONV_BYTES % NATIVE_ALLOC_ALIGN_BYTES, 0);
         assert_eq!(NEMO_STATE_BYTES % NATIVE_ALLOC_ALIGN_BYTES, 0);
@@ -2409,7 +2460,7 @@ mod tests {
         );
         assert_eq!(
             checkpoint_delta_bytes(NEMO_ACTIVE_STATE_BYTES, NEMO_KV_PAGE_BYTES, 2),
-            Ok(122_306_560)
+            Ok(NEMO_TWO_PAGE_CHECKPOINT_BYTES)
         );
     }
 

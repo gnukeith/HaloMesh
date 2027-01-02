@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 use tokenizers::{DecodeOptions, DecodeStream, EncodeOptions};
 
 pub const TEKKEN_NUM3_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// Exact NemoChonk Tekken-num3 vocabulary size (Flash and Nano).
+pub const NEMO_VOCAB_SIZE: usize = 262_144;
 
 /// Model architecture drives token semantics that must stay explicit:
 /// DeepSeek-V4.1 keeps legacy vision image token 129264 while NemoChonk's
@@ -513,7 +515,7 @@ fn parse_gguf_tokenizer(path: &Path) -> Result<GgufTokMeta, TokenizerError> {
             "unexpected GGUF tokenizer architecture={architecture:?} model={tokenizer_model:?} pre={tokenizer_pre:?}"
         )));
     }
-    if tokens.len() != 262_144 || types.len() != tokens.len() || merges.is_empty() {
+    if tokens.len() != NEMO_VOCAB_SIZE || types.len() != tokens.len() || merges.is_empty() {
         return Err(TokenizerError::Load(format!(
             "GGUF tokenizer arrays: tokens={} types={} merges={}",
             tokens.len(),

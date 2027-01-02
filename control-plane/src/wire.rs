@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::ffi::{ImageRecord, SamplingParams};
 use crate::prefix::{IMAGE_TOKEN_ID, PAGE_TOKENS};
-use crate::tokenizer::{HfTokenizer, ModelArch};
+use crate::tokenizer::{HfTokenizer, ModelArch, NEMO_VOCAB_SIZE};
 
 pub const IMG: &str = "<｜deepseek_image｜>";
 pub const DSML: &str = "｜DSML｜";
@@ -28,6 +28,7 @@ const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
 const MAX_TOOL_BLOCK_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const DEEPSEEK_MAX_TOP_K: u32 = 129_280;
 // NemoChonk Tekken GGUF control-token text: [TOOL_CALLS] 9, [ARGS] 32,
 // [THINK] 34, [/THINK] 35, and EOS 2 (</s>).
 const NEMO_CALLS_TAG: &str = "[TOOL_CALLS]";
@@ -247,7 +248,10 @@ pub fn resolve_max_tokens(
     Ok(value)
 }
 
-pub fn resolve_sampling(request: &ChatRequest) -> Result<SamplingParams, String> {
+pub fn resolve_sampling(
+    request: &ChatRequest,
+    model_arch: ModelArch,
+) -> Result<SamplingParams, String> {
     let temperature = request.temperature.unwrap_or(1.0);
     if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
         return Err("temperature must be between 0 and 2".to_owned());
@@ -256,8 +260,12 @@ pub fn resolve_sampling(request: &ChatRequest) -> Result<SamplingParams, String>
     if !top_p.is_finite() || !(top_p > 0.0 && top_p <= 1.0) {
         return Err("top_p must be in (0, 1]".to_owned());
     }
+    let max_top_k = match model_arch {
+        ModelArch::DeepSeekV4 => DEEPSEEK_MAX_TOP_K,
+        ModelArch::NemoChonk => NEMO_VOCAB_SIZE as u32,
+    };
     let top_k = request.top_k.unwrap_or(0);
-    if top_k > 129_280 {
+    if top_k > max_top_k {
         return Err("top_k exceeds supported vocabulary size".to_owned());
     }
     Ok(SamplingParams {
@@ -3838,6 +3846,35 @@ mod tests {
         assert_eq!(parsed.content, "");
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].arguments, "{\"query\":\"q\"}");
+    }
+
+    #[test]
+    fn sampling_top_k_respects_architecture_vocabulary_limit() {
+        assert_eq!(NEMO_VOCAB_SIZE, 262_144);
+        let request = |top_k: u32| {
+            serde_json::from_value::<ChatRequest>(json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "top_k": top_k
+            }))
+            .expect("sampling request")
+        };
+        assert_eq!(
+            resolve_sampling(&request(DEEPSEEK_MAX_TOP_K), ModelArch::DeepSeekV4)
+                .expect("DeepSeek top_k limit")
+                .top_k,
+            DEEPSEEK_MAX_TOP_K
+        );
+        assert!(resolve_sampling(&request(DEEPSEEK_MAX_TOP_K + 1), ModelArch::DeepSeekV4).is_err());
+        assert_eq!(
+            resolve_sampling(&request(NEMO_VOCAB_SIZE as u32), ModelArch::NemoChonk)
+                .expect("Nemo top_k limit")
+                .top_k,
+            NEMO_VOCAB_SIZE as u32
+        );
+        assert!(
+            resolve_sampling(&request(NEMO_VOCAB_SIZE as u32 + 1), ModelArch::NemoChonk).is_err()
+        );
     }
 
     #[test]

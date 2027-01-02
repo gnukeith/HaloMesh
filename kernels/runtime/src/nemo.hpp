@@ -78,25 +78,27 @@ struct NemoScratch {
     float *x = nullptr;                  // [rows][D] F32 hc-read norm (mixer input)
     float *shortcut = nullptr;           // [rows][D] F32 pre-exp norm (MoE routed)
     float *cur = nullptr;                // [rows][D] F32 ffn norm read / q_norm
-    uint16_t *embed_bf16 = nullptr;      // [rows][D] BF16 embedding gather staging
+#if !HM_NEMO_NANO
+    uint16_t *embed_bf16 = nullptr;
+#endif
     float *f32_full = nullptr;           // [rows][D] F32 update / ffn out / k v idx temp
     float *f32_temp = nullptr;           // [rows][D] F32 shared partial
-    float *f32_local = nullptr;          // [rows][7520] F32 local row slice
+    float *f32_local = nullptr;          // [rows][ceil32(dense width / 3)] F32 local row slice
     float *gate_full = nullptr;          // [rows][512] router logits
-    float *f32_gate = nullptr;           // [rows][2560] gdp gate projection
-    float *alpha = nullptr;              // [rows][40]
-    float *beta = nullptr;               // [rows][120]
-    float *qbuf = nullptr;               // [rows][8192] F32 attn q / [rows][1024] idx q
-    float *mixed = nullptr;              // [rows][28160] F32 conv/attention/dense/latent scratch
-    float *gdp_out = nullptr;            // [rows][2560] F32 normed recurrent output -> wo
+    float *f32_gate = nullptr;           // [rows][kGdpH * kGdpV] gdp gate projection
+    float *alpha = nullptr;              // [rows][kGdpH]
+    float *beta = nullptr;               // [rows][kGdpH * kGdpR]
+    float *qbuf = nullptr;               // [rows][kAttnDim] F32 attn q / [rows][kIdxProjDim] idx q
+    float *mixed = nullptr;              // [rows][kConvCh] F32 conv/attention/dense/latent scratch
+    float *gdp_out = nullptr;            // [rows][kGdpH * kGdpV] F32 normed recurrent output -> wo
     uint32_t *expert_dest = nullptr;     // [rows]
-    float *routed = nullptr;             // [rows][1536] F32 expert partial + allreduce
-    float *expert_in = nullptr;          // [rows][1536] F32 MXFP4 routed input
-    float *expert_mid = nullptr;         // [rows][7168] F32 up output -> in-place activation
-    float *expert_down = nullptr;        // [rows][1536]
+    float *routed = nullptr;             // [rows][kLatent] F32 expert partial + allreduce
+    float *expert_in = nullptr;          // [rows][kLatent] F32 MXFP4 routed input
+    float *expert_mid = nullptr;         // [rows][kMoeF] F32 up output -> in-place activation
+    float *expert_down = nullptr;        // [rows][kLatent]
     uint32_t *expert_rows = nullptr;     // [rows]
     float *expert_w = nullptr;           // [rows]
-    float *idx_w = nullptr;              // [rows][8] prescaled indexer weights
+    float *idx_w = nullptr;              // [rows][kIdxHeads] prescaled indexer weights
     int32_t *idx_topk = nullptr;         // [rows][2048] sorted ascending IDs
     float *idx_scores = nullptr;         // [32M] chunk scores
     uint32_t *row_pos = nullptr;         // [rows]
@@ -133,7 +135,10 @@ hm_engine_status_t tokenizer_load_nemo(Engine &e, const nemo::TokenizerMeta &met
 // device glue (runtime_ops.hip)
 namespace ops {
 void f32w_mm(const float *x, const float *w, float *y, uint32_t m, uint32_t n, uint32_t k);
-void bf16w_f32x_mm(const float *x, const uint16_t *w, float *y, uint32_t m, uint32_t n,
+#if HM_NEMO_NANO
+void q8_embed(const TensorRef &w, const uint32_t *tokens, float *out, uint32_t rows);
+#endif
+void nemo_linear(const float *x, const uint8_t *w, float *y, uint32_t m, uint32_t n,
                    uint32_t k, uint32_t y_stride);
 void rmsnorm_f32(const float *x, const float *w, float *y, uint32_t rows, uint32_t width,
                  float eps);
@@ -142,7 +147,7 @@ void layernorm_f32(const float *x, const float *w, const float *b, float *y, uin
 void scale_f32(float *x, size_t n, float s);
 void hc_read_norm(const float *streams, const float *read, const float *norm, float *out,
                   uint32_t rows, uint32_t width, float eps);
-void hc_write(float *streams, const float *mix, const float *write, const float *update_f32,
+void hc_write(float *streams, const uint8_t *mix, const float *write, const float *update_f32,
               uint32_t rows, uint32_t width);
 void expand_streams(const float *x, float *streams, uint32_t rows);
 void conv1d_silu(float *mixed, const float *w, float *state, const NemoRun *runs,

@@ -334,10 +334,22 @@ fn nemo_cache_treats_129264_as_ordinary_and_legacy_keeps_missing_image_digest() 
 
 #[test]
 fn nemo_arch_budget_matches_native_runtime_and_bounds_native_pool() {
-    assert_eq!(NEMO_KV_PAGE_BYTES, 1_966_080);
-    assert_eq!(NEMO_ACTIVE_STATE_BYTES, 118_374_400);
+    #[cfg(not(feature = "nemo-nano"))]
+    const NEMO_KV_PAGE_EXPECTED: u64 = 1_966_080;
+    #[cfg(feature = "nemo-nano")]
+    const NEMO_KV_PAGE_EXPECTED: u64 = 1_310_720;
+    #[cfg(not(feature = "nemo-nano"))]
+    const NEMO_ACTIVE_STATE_EXPECTED: u64 = 118_374_400;
+    #[cfg(feature = "nemo-nano")]
+    const NEMO_ACTIVE_STATE_EXPECTED: u64 = 56_819_712;
+    #[cfg(not(feature = "nemo-nano"))]
+    const NEMO_SEQ_STATE_EXPECTED: u64 = 118_407_168;
+    #[cfg(feature = "nemo-nano")]
+    const NEMO_SEQ_STATE_EXPECTED: u64 = 56_852_480;
+    assert_eq!(NEMO_KV_PAGE_BYTES, NEMO_KV_PAGE_EXPECTED);
+    assert_eq!(NEMO_ACTIVE_STATE_BYTES, NEMO_ACTIVE_STATE_EXPECTED);
     assert_eq!(NEMO_PAGE_TABLE_HOST_BYTES, 32_768);
-    assert_eq!(NEMO_SEQ_STATE_BYTES, 118_407_168);
+    assert_eq!(NEMO_SEQ_STATE_BYTES, NEMO_SEQ_STATE_EXPECTED);
     assert_eq!(PAGE_PAYLOAD_BYTES, 113_920);
     assert_eq!(CHECKPOINT_BYTES, 2_729_902);
 

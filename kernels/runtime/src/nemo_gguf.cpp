@@ -163,6 +163,12 @@ uint64_t expected_bytes(uint32_t dt, const uint64_t *dims, uint32_t nd) {
     case kGgufF32: blk = 1; tmpl = 4; break;
     case kGgufBF16: blk = 1; tmpl = 2; break;
     case kGgufMXFP4: blk = 32; tmpl = 17; break;
+#if HM_NEMO_NANO
+    // Only the two-part release stores these, so leaving them out of the
+    // six-part build keeps its rejection of foreign dtypes unchanged.
+    case kGgufF16: blk = 1; tmpl = 2; break;
+    case kGgufQ8_0: blk = 32; tmpl = 34; break;
+#endif
     default: return UINT64_MAX;
     }
     if (!nd || !dims[0] || dims[0] % blk) return UINT64_MAX;
@@ -230,11 +236,25 @@ void wrap(std::unordered_map<std::string, TensorMeta> &map, std::string name, ui
     add_tensor(map, std::move(full), dt, dims);
 }
 
+// The two pinned releases quantize differently: 2-D weight matrices are BF16 in
+// the six parts and Q8_0 in the two, the hyper-connection mixes are F32 vs F16,
+// and the indexer projection is F32 vs Q8_0. Everything else is F32 in both.
+// Naming the three here keeps the two schemas structurally identical.
+#if HM_NEMO_NANO
+constexpr uint32_t kWeightDt = kGgufQ8_0;
+constexpr uint32_t kHcMixDt = kGgufF16;
+constexpr uint32_t kIdxProjDt = kGgufQ8_0;
+#else
+constexpr uint32_t kWeightDt = kGgufBF16;
+constexpr uint32_t kHcMixDt = kGgufF32;
+constexpr uint32_t kIdxProjDt = kGgufF32;
+#endif
+
 std::unordered_map<std::string, TensorMeta> schema_map() {
     std::unordered_map<std::string, TensorMeta> m;
     auto D = uint64_t(kD);
-    wrap(m, "token_embd.weight", kGgufBF16, {D, uint64_t(kV)});
-    wrap(m, "output.weight", kGgufBF16, {D, uint64_t(kV)});
+    wrap(m, "token_embd.weight", kWeightDt, {D, uint64_t(kV)});
+    wrap(m, "output.weight", kWeightDt, {D, uint64_t(kV)});
     wrap(m, "output_norm.weight", kGgufF32, {D});
     wrap(m, "hc_head_read.weight", kGgufF32, {uint64_t(kHc)});
     for (int i = 0; i < kLayers; ++i) {
@@ -242,58 +262,58 @@ std::unordered_map<std::string, TensorMeta> schema_map() {
         wrap(m, p + "attn_norm.weight", kGgufF32, {D});
         wrap(m, p + "hc_attn_read.weight", kGgufF32, {uint64_t(kHc)});
         wrap(m, p + "hc_attn_write.weight", kGgufF32, {uint64_t(kHc)});
-        wrap(m, p + "hc_attn_mix.weight", kGgufF32, {uint64_t(kHc), uint64_t(kHc)});
+        wrap(m, p + "hc_attn_mix.weight", kHcMixDt, {uint64_t(kHc), uint64_t(kHc)});
         const auto &ls = layer_shapes()[i];
         if (ls.recurrent) {
-            wrap(m, p + "attn_q.weight", kGgufBF16, {D, uint64_t(kGdpH * kGdpD)});
-            wrap(m, p + "attn_k.weight", kGgufBF16, {D, uint64_t(kGdpH * kGdpD * kGdpR)});
-            wrap(m, p + "attn_v.weight", kGgufBF16, {D, uint64_t(kGdpH * kGdpV * kGdpR)});
-            wrap(m, p + "attn_output.weight", kGgufBF16, {uint64_t(kGdpH * kGdpV), D});
-            wrap(m, p + "attn_gate.weight", kGgufBF16, {D, uint64_t(kGdpH * kGdpV)});
+            wrap(m, p + "attn_q.weight", kWeightDt, {D, uint64_t(kGdpH * kGdpD)});
+            wrap(m, p + "attn_k.weight", kWeightDt, {D, uint64_t(kGdpH * kGdpD * kGdpR)});
+            wrap(m, p + "attn_v.weight", kWeightDt, {D, uint64_t(kGdpH * kGdpV * kGdpR)});
+            wrap(m, p + "attn_output.weight", kWeightDt, {uint64_t(kGdpH * kGdpV), D});
+            wrap(m, p + "attn_gate.weight", kWeightDt, {D, uint64_t(kGdpH * kGdpV)});
             wrap(m, p + "ssm_conv1d.weight", kGgufF32, {uint64_t(kGdpConv), uint64_t(kConvCh)});
-            wrap(m, p + "ssm_alpha.weight", kGgufBF16, {D, uint64_t(kGdpH)});
-            wrap(m, p + "ssm_beta.weight", kGgufBF16, {D, uint64_t(kGdpH * kGdpR)});
+            wrap(m, p + "ssm_alpha.weight", kWeightDt, {D, uint64_t(kGdpH)});
+            wrap(m, p + "ssm_beta.weight", kWeightDt, {D, uint64_t(kGdpH * kGdpR)});
             wrap(m, p + "ssm_a.weight", kGgufF32, {uint64_t(kGdpH)});
             wrap(m, p + "ssm_dt.bias", kGgufF32, {uint64_t(kGdpH)});
             wrap(m, p + "ssm_norm.weight", kGgufF32, {uint64_t(kGdpH * kGdpV)});
         } else {
-            wrap(m, p + "attn_q.weight", kGgufBF16, {D, uint64_t(kHeads * kHeadDim)});
-            wrap(m, p + "attn_k.weight", kGgufBF16, {D, uint64_t(kHeadDim)});
-            wrap(m, p + "attn_v.weight", kGgufBF16, {D, uint64_t(kHeadDim)});
-            wrap(m, p + "attn_output.weight", kGgufBF16, {uint64_t(kHeads * kHeadDim), D});
+            wrap(m, p + "attn_q.weight", kWeightDt, {D, uint64_t(kHeads * kHeadDim)});
+            wrap(m, p + "attn_k.weight", kWeightDt, {D, uint64_t(kHeadDim)});
+            wrap(m, p + "attn_v.weight", kWeightDt, {D, uint64_t(kHeadDim)});
+            wrap(m, p + "attn_output.weight", kWeightDt, {uint64_t(kHeads * kHeadDim), D});
             wrap(m, p + "indexer.q_norm.weight", kGgufF32, {D});
             wrap(m, p + "indexer.q_norm.bias", kGgufF32, {D});
             wrap(m, p + "indexer.k_norm.weight", kGgufF32, {uint64_t(kIdxDim)});
             wrap(m, p + "indexer.k_norm.bias", kGgufF32, {uint64_t(kIdxDim)});
-            wrap(m, p + "indexer.attn_q_b.weight", kGgufBF16, {D, uint64_t(kIdxDim * kIdxHeads)});
-            wrap(m, p + "indexer.attn_k.weight", kGgufBF16, {D, uint64_t(kIdxDim)});
-            wrap(m, p + "indexer.proj.weight", kGgufF32, {D, uint64_t(kIdxHeads)});
+            wrap(m, p + "indexer.attn_q_b.weight", kWeightDt, {D, uint64_t(kIdxDim * kIdxHeads)});
+            wrap(m, p + "indexer.attn_k.weight", kWeightDt, {D, uint64_t(kIdxDim)});
+            wrap(m, p + "indexer.proj.weight", kIdxProjDt, {D, uint64_t(kIdxHeads)});
         }
         if (ls.moe) {
             wrap(m, p + "ffn_norm.weight", kGgufF32, {D});
             wrap(m, p + "hc_ffn_read.weight", kGgufF32, {uint64_t(kHc)});
             wrap(m, p + "hc_ffn_write.weight", kGgufF32, {uint64_t(kHc)});
-            wrap(m, p + "hc_ffn_mix.weight", kGgufF32, {uint64_t(kHc), uint64_t(kHc)});
+            wrap(m, p + "hc_ffn_mix.weight", kHcMixDt, {uint64_t(kHc), uint64_t(kHc)});
             wrap(m, p + "hc_moe_read.weight", kGgufF32, {uint64_t(kHc)});
             wrap(m, p + "ffn_pre_exp_norm.weight", kGgufF32, {D});
             wrap(m, p + "ffn_gate_inp.weight", kGgufF32, {D, uint64_t(kExperts)});
             wrap(m, p + "exp_probs_b.bias", kGgufF32, {uint64_t(kExperts)});
-            wrap(m, p + "ffn_latent_down.weight", kGgufBF16, {D, uint64_t(kLatent)});
-            wrap(m, p + "ffn_latent_up.weight", kGgufBF16, {uint64_t(kLatent), D});
+            wrap(m, p + "ffn_latent_down.weight", kWeightDt, {D, uint64_t(kLatent)});
+            wrap(m, p + "ffn_latent_up.weight", kWeightDt, {uint64_t(kLatent), D});
             wrap(m, p + "ffn_routed_norm.weight", kGgufF32, {uint64_t(kLatent)});
             wrap(m, p + "ffn_up_exps.weight", kGgufMXFP4,
                  {uint64_t(kLatent), uint64_t(kMoeF), uint64_t(kExperts)});
             wrap(m, p + "ffn_down_exps.weight", kGgufMXFP4,
                  {uint64_t(kMoeF), uint64_t(kLatent), uint64_t(kExperts)});
-            wrap(m, p + "ffn_up_shexp.weight", kGgufBF16, {D, uint64_t(kMoeF)});
-            wrap(m, p + "ffn_down_shexp.weight", kGgufBF16, {uint64_t(kMoeF), D});
+            wrap(m, p + "ffn_up_shexp.weight", kWeightDt, {D, uint64_t(kMoeF)});
+            wrap(m, p + "ffn_down_shexp.weight", kWeightDt, {uint64_t(kMoeF), D});
         } else if (ls.dense) {
             wrap(m, p + "ffn_norm.weight", kGgufF32, {D});
             wrap(m, p + "hc_ffn_read.weight", kGgufF32, {uint64_t(kHc)});
             wrap(m, p + "hc_ffn_write.weight", kGgufF32, {uint64_t(kHc)});
-            wrap(m, p + "hc_ffn_mix.weight", kGgufF32, {uint64_t(kHc), uint64_t(kHc)});
-            wrap(m, p + "ffn_up.weight", kGgufBF16, {D, uint64_t(kDenseF)});
-            wrap(m, p + "ffn_down.weight", kGgufBF16, {uint64_t(kDenseF), D});
+            wrap(m, p + "hc_ffn_mix.weight", kHcMixDt, {uint64_t(kHc), uint64_t(kHc)});
+            wrap(m, p + "ffn_up.weight", kWeightDt, {D, uint64_t(kDenseF)});
+            wrap(m, p + "ffn_down.weight", kWeightDt, {uint64_t(kDenseF), D});
         }
     }
     return m;
@@ -457,35 +477,35 @@ std::vector<BindSpec> expected_2d_binds() {
         v.push_back({std::move(name), dt, r, c, s});
     };
     const uint32_t D = kD;
-    add("token_embd.weight", kGgufBF16, kV, D, S::Col32);
-    add("output.weight", kGgufBF16, kV, D, S::Row32);
+    add("token_embd.weight", kWeightDt, kV, D, S::Col32);
+    add("output.weight", kWeightDt, kV, D, S::Row32);
     for (int i = 0; i < kLayers; ++i) {
         auto p = "blk." + std::to_string(i) + ".";
         const auto &ls = layer_shapes()[i];
         if (ls.recurrent) {
-            add(p + "attn_q.weight", kGgufBF16, kGdpH * kGdpD, D, S::Row32);
-            add(p + "attn_k.weight", kGgufBF16, kGdpH * kGdpD * kGdpR, D, S::Row32);
-            add(p + "attn_v.weight", kGgufBF16, kGdpH * kGdpV * kGdpR, D, S::Row32);
-            add(p + "attn_output.weight", kGgufBF16, D, kGdpH * kGdpV, S::Row32);
-            add(p + "attn_gate.weight", kGgufBF16, kGdpH * kGdpV, D, S::Row32);
-            // alpha/beta are replicated: N 40/120 is not a multiple of 32.
+            add(p + "attn_q.weight", kWeightDt, kGdpH * kGdpD, D, S::Row32);
+            add(p + "attn_k.weight", kWeightDt, kGdpH * kGdpD * kGdpR, D, S::Row32);
+            add(p + "attn_v.weight", kWeightDt, kGdpH * kGdpV * kGdpR, D, S::Row32);
+            add(p + "attn_output.weight", kWeightDt, D, kGdpH * kGdpV, S::Row32);
+            add(p + "attn_gate.weight", kWeightDt, kGdpH * kGdpV, D, S::Row32);
+            // alpha/beta are replicated: their row counts are not multiples of 32.
         } else {
-            add(p + "attn_q.weight", kGgufBF16, kHeads * kHeadDim, D, S::Row32);
-            add(p + "attn_k.weight", kGgufBF16, kHeadDim, D, S::Row32);
-            add(p + "attn_v.weight", kGgufBF16, kHeadDim, D, S::Row32);
-            add(p + "attn_output.weight", kGgufBF16, D, kHeads * kHeadDim, S::Row32);
-            add(p + "indexer.attn_q_b.weight", kGgufBF16, kIdxDim * kIdxHeads, D, S::Row32);
-            add(p + "indexer.attn_k.weight", kGgufBF16, kIdxDim, D, S::Row32);
+            add(p + "attn_q.weight", kWeightDt, kHeads * kHeadDim, D, S::Row32);
+            add(p + "attn_k.weight", kWeightDt, kHeadDim, D, S::Row32);
+            add(p + "attn_v.weight", kWeightDt, kHeadDim, D, S::Row32);
+            add(p + "attn_output.weight", kWeightDt, D, kHeads * kHeadDim, S::Row32);
+            add(p + "indexer.attn_q_b.weight", kWeightDt, kIdxDim * kIdxHeads, D, S::Row32);
+            add(p + "indexer.attn_k.weight", kWeightDt, kIdxDim, D, S::Row32);
         }
         if (ls.moe) {
             add(p + "ffn_gate_inp.weight", kGgufF32, kExperts, D, S::Row32);
-            add(p + "ffn_latent_down.weight", kGgufBF16, kLatent, D, S::Row32);
-            add(p + "ffn_latent_up.weight", kGgufBF16, D, kLatent, S::Row32);
-            add(p + "ffn_up_shexp.weight", kGgufBF16, kMoeF, D, S::Row32);
-            add(p + "ffn_down_shexp.weight", kGgufBF16, D, kMoeF, S::Col32);
+            add(p + "ffn_latent_down.weight", kWeightDt, kLatent, D, S::Row32);
+            add(p + "ffn_latent_up.weight", kWeightDt, D, kLatent, S::Row32);
+            add(p + "ffn_up_shexp.weight", kWeightDt, kMoeF, D, S::Row32);
+            add(p + "ffn_down_shexp.weight", kWeightDt, D, kMoeF, S::Col32);
         } else if (ls.dense) {
-            add(p + "ffn_up.weight", kGgufBF16, kDenseF, D, S::Row32);
-            add(p + "ffn_down.weight", kGgufBF16, D, kDenseF, S::Row32);
+            add(p + "ffn_up.weight", kWeightDt, kDenseF, D, S::Row32);
+            add(p + "ffn_down.weight", kWeightDt, D, kDenseF, S::Row32);
         }
     }
     return v;
@@ -610,8 +630,15 @@ bool parse_gguf(const std::array<std::string, kParts> &paths,
             if (!c.ok || t.name.empty()) return fail("tensor name");
             uint32_t nd = c.num<uint32_t>();
             if (nd < 1 || nd > 4) return fail("tensor nd " + t.name);
-            t.nd = nd;
             for (uint32_t d = 0; d < nd; ++d) t.dims[d] = c.num<uint64_t>();
+            t.nd = nd;
+#if HM_NEMO_NANO
+            // These shards store every tensor as 4 dims padded with trailing
+            // 1s. Require exactly that layout, then expose the effective rank
+            // so slicing sees the same 1-D/2-D/3-D contract as the six parts.
+            if (nd != 4 || t.dims[3] != 1) return fail("tensor padded nd " + t.name);
+            t.nd = 1u + uint32_t(t.dims[1] > 1) + uint32_t(t.dims[2] > 1);
+#endif
             t.dtype = c.num<uint32_t>();
             t.rel_off = c.num<uint64_t>();
             t.bytes = expected_bytes(t.dtype, t.dims, t.nd);
@@ -653,15 +680,24 @@ bool parse_gguf(const std::array<std::string, kParts> &paths,
         return fail(err);
     if (!require_float(kv, "nemochonk.attention.layer_norm_rms_epsilon", kRmsEps, err) ||
         !require_float(kv, "nemochonk.attention.layer_norm_epsilon", kIdxEps, err) ||
-        !require_float(kv, "nemochonk.expert_weights_scale", kRoutedScale, err) ||
-        !require_float(kv, "nemochonk.ssm.decay_min", kDecayMin, err))
+        !require_float(kv, "nemochonk.expert_weights_scale", kRoutedScale, err))
         return fail(err);
     out.rms_eps = float(kv["nemochonk.attention.layer_norm_rms_epsilon"].f);
     out.idx_eps = float(kv["nemochonk.attention.layer_norm_epsilon"].f);
     out.routed_scale = float(kv["nemochonk.expert_weights_scale"].f);
+#if HM_NEMO_NANO
+    // No ssm.decay_min in this release: llama.cpp keeps its 0 default, which
+    // disables the build_gdp clamp. A value here would change the math.
+    if (kv.count("nemochonk.ssm.decay_min")) return fail("decay_min present in nano");
+    out.decay_min = kDecayMin;
+    if (kv["nemochonk.router_bias_space"].s != kRouterBiasSpace) return fail("router_bias_space");
+    if (kv.count("nemochonk.nextn_predict_layers")) return fail("MTP block forbidden in nano");
+#else
+    if (!require_float(kv, "nemochonk.ssm.decay_min", kDecayMin, err)) return fail(err);
     out.decay_min = float(kv["nemochonk.ssm.decay_min"].f);
-    if (kv["nemochonk.router_bias_space"].s != "logit") return fail("router_bias_space");
+    if (kv["nemochonk.router_bias_space"].s != kRouterBiasSpace) return fail("router_bias_space");
     if (kv.count("nemochonk.nextn_predict_layers")) return fail("MTP block forbidden in target6");
+#endif
     const auto &shapes = layer_shapes();
     std::vector<int64_t> kv_arr, ff_arr, exp_arr;
     for (int i = 0; i < kLayers; ++i) {
@@ -675,7 +711,9 @@ bool parse_gguf(const std::array<std::string, kParts> &paths,
     for (const auto &ls : pat) {
         nrec += ls.recurrent; nattn += ls.attention; nmoe += ls.moe; ndense += ls.dense;
     }
-    if (nrec != 40 || nattn != 12 || nmoe != 36 || ndense != 4) return fail("layer pattern");
+    if (nrec != kRecLayers || nattn != kAttnLayers || nmoe != kMoeLayers ||
+        ndense != kDenseLayers)
+        return fail("layer pattern");
     if (!require_i32_array(kv, "nemochonk.attention.head_count_kv", kv_arr, err) ||
         !require_i32_array(kv, "nemochonk.feed_forward_length", ff_arr, err) ||
         !require_i32_array(kv, "nemochonk.expert_feed_forward_length", exp_arr, err))
@@ -772,13 +810,18 @@ RankSlice plan_slice(const TensorMeta &t, uint32_t rank, Split split) {
         s.shard = t.shard;
         return s;
     }
-    const uint32_t elemsz = t.dtype == kGgufF32 ? 4 : 2;
     // A 1-D vector split by rows is [total][1].
     const uint32_t N = t.nd == 2 ? uint32_t(t.dims[1]) : (split == Split::Full ? 1u : uint32_t(t.dims[0]));
     const uint32_t K = t.nd == 2 ? uint32_t(t.dims[0]) : (split == Split::Full ? uint32_t(t.dims[0]) : 1u);
+    // Stored width of one full row: 4 bytes per value for F32, 2 for F16/BF16,
+    // 34 bytes per 32 values for Q8_0. row_bytes returns 0 for a width this
+    // dtype cannot store (Q8_0 rows are whole blocks), which leaves s.bytes 0
+    // so every caller fails closed instead of reading a wrong span.
+    const uint64_t row = row_bytes(t.dtype, K);
     s.shard = t.shard;
     s.glob_rows = N;
     s.glob_cols = K;
+    if (!row) return s; // this dtype cannot store a row of K values
     auto ext = [&](uint32_t total, uint32_t &local, uint32_t &off) {
         uint32_t blocks = total / 32, base = blocks / 3, rem = blocks % 3;
         local = (base + (rank < rem ? 1u : 0u)) * 32;
@@ -788,31 +831,32 @@ RankSlice plan_slice(const TensorMeta &t, uint32_t rank, Split split) {
         s.replicated = true;
         s.rows = N; s.cols = K; s.row_off = 0; s.col_off = 0;
         s.src_off = t.abs_off;
-        s.src_row_bytes = uint64_t(K) * elemsz;
+        s.src_row_bytes = row;
         s.src_row_stride = 1;
-        s.bytes = uint64_t(N) * K * elemsz;
+        s.bytes = uint64_t(N) * row;
         return s;
     }
     if (split == Split::Row32) {
         ext(N, s.rows, s.row_off);
         s.cols = K;
         s.col_off = 0;
-        s.src_off = t.abs_off + uint64_t(s.row_off) * K * elemsz;
-        s.src_row_bytes = uint64_t(K) * elemsz;
+        s.src_off = t.abs_off + uint64_t(s.row_off) * row;
+        s.src_row_bytes = row;
         s.src_row_stride = 1;
-        s.bytes = uint64_t(s.rows) * K * elemsz;
+        s.bytes = uint64_t(s.rows) * row;
         return s;
     }
-    // Col32: full rows, local contiguous col block per row.
+    // Col32: full rows, local contiguous col block per row. The split point and
+    // width are whole 32-value blocks, so a Q8_0 slice stays decodable per rank.
     s.rows = N;
     s.col_off = 0;
     uint32_t lc = 0;
     ext(K, lc, s.col_off);
     s.cols = lc;
-    s.src_off = t.abs_off + uint64_t(s.col_off) * elemsz;
-    s.src_row_bytes = uint64_t(lc) * elemsz;
-    s.src_row_stride = 0; // row by row with source stride K*elemsz
-    s.bytes = uint64_t(N) * lc * elemsz;
+    s.src_off = t.abs_off + row_bytes(t.dtype, s.col_off);
+    s.src_row_bytes = row_bytes(t.dtype, lc);
+    s.src_row_stride = 0; // row by row with source stride row_bytes(dtype, K)
+    s.bytes = uint64_t(N) * s.src_row_bytes;
     return s;
 }
 
@@ -919,7 +963,19 @@ void deinterleave_mxfp4_rows(const uint8_t *src, uint32_t rows, uint32_t blocks_
         uint8_t *e = scales + size_t(r) * blocks_per_row;
         for (uint32_t b = 0; b < blocks_per_row; ++b) {
             *e++ = s[b * 17];
+#if HM_NEMO_NANO
+            // GGUF packs columns j and j+16 together. The GPU consumes pairs
+            // (2j, 2j+1). Move the original E2M1 codes without rounding.
+            const uint8_t *q = s + b * 17 + 1;
+            uint8_t *pairs = d + size_t(b) * 16;
+            for (unsigned j = 0; j < 8; ++j) {
+                const unsigned a = q[2 * j], c = q[2 * j + 1];
+                pairs[j] = uint8_t((a & 15u) | ((c & 15u) << 4));
+                pairs[j + 8] = uint8_t((a >> 4) | (c & 0xf0u));
+            }
+#else
             std::memcpy(d + size_t(b) * 16, s + b * 17 + 1, 16);
+#endif
         }
     }
 }
@@ -956,6 +1012,11 @@ bool route_topk_ref(const float *logits, const float *bias, uint32_t *ids, float
     uint8_t used[kExperts] = {};
     if (!std::isfinite(routed_scale)) return false;
     for (int e = 0; e < kExperts; ++e) {
+#if HM_NEMO_NANO
+        // Score space turns a non-finite logit into a saturated 1.0, which
+        // could otherwise win the top-k, so reject it before the sigmoid.
+        if (!std::isfinite(logits[e])) return false;
+#endif
         if (!std::isfinite(logits[e] + bias[e])) return false;
         sig[e] = 1.f / (1.f + std::exp(-logits[e]));
     }
@@ -965,7 +1026,7 @@ bool route_topk_ref(const float *logits, const float *bias, uint32_t *ids, float
         float bv = -std::numeric_limits<float>::infinity();
         for (int e = 0; e < kExperts; ++e) {
             if (used[e]) continue;
-            float v = logits[e] + bias[e];
+            const float v = router_select_f32(logits[e], sig[e], bias[e]);
             if (v > bv) { bv = v; best = e; }
         }
         if (best < 0) return false;

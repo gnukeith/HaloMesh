@@ -13,7 +13,7 @@ unsafe extern "C" {
 use axum::serve::ListenerExt;
 use halomesh_control_plane::ffi::{
     ArmorGuard, AudioBackend, Backend, DEFAULT_MAX_BATCH_SEQS, DEFAULT_MIXED_PREFILL_CHUNK_MIN,
-    DEFAULT_SOLO_PREFILL_CHUNK, DEFAULT_STEP_BUDGET_MS, HM_MAX_BATCH_SEQS,
+    DEFAULT_SOLO_PREFILL_CHUNK, DEFAULT_STEP_BUDGET_MS, GGUF_SHARD_COUNT, HM_MAX_BATCH_SEQS,
     HM_MIXED_PREFILL_CHUNK_MAX, HM_MIXED_PREFILL_CHUNK_MIN, HM_STEP_PREFILL_RING_TOKENS,
     LatencyBudget, LiveArmorConfig, LiveArmorGuard, LiveAudioBackend, LiveAudioConfig,
     LiveFabricConfig, LiveFabricLink, LiveRuntimeBackend, LiveRuntimeConfig, MAX_STEP_BUDGET_MS,
@@ -254,20 +254,23 @@ fn parse_context_env() -> Result<usize, Box<dyn Error>> {
 
 fn parse_gguf_shards(raw: &str) -> Result<Vec<String>, Box<dyn Error>> {
     let parts: Vec<String> = raw.split(',').map(|part| part.trim().to_owned()).collect();
-    if parts.len() != 6 {
+    if parts.len() != GGUF_SHARD_COUNT {
         return Err(format!(
-            "HALOMESH_GGUF_SHARDS must list 6 target GGUF parts, got {}",
+            "HALOMESH_GGUF_SHARDS must list {GGUF_SHARD_COUNT} target GGUF parts, got {}",
             parts.len()
         )
         .into());
     }
     if parts.iter().any(|part| part.is_empty()) {
-        return Err("HALOMESH_GGUF_SHARDS must list 6 nonempty target GGUF parts".into());
+        return Err(format!(
+            "HALOMESH_GGUF_SHARDS must list {GGUF_SHARD_COUNT} nonempty target GGUF parts"
+        )
+        .into());
     }
     for (index, part) in parts.iter().enumerate() {
         if parts[..index].iter().any(|other| other == part) {
             return Err(format!(
-                "HALOMESH_GGUF_SHARDS must list 6 distinct target GGUF parts, duplicate {part}"
+                "HALOMESH_GGUF_SHARDS must list {GGUF_SHARD_COUNT} distinct target GGUF parts, duplicate {part}"
             )
             .into());
         }
@@ -534,6 +537,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             suffix_max_k,
             fairness_lead_cap,
             model_arch: tokenizer.arch(),
+            native_kv_pool_bytes: kv_pool_bytes,
             ..SchedulerConfig::default()
         },
     ));
@@ -709,9 +713,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::parse_gguf_shards;
+    use halomesh_control_plane::ffi::GGUF_SHARD_COUNT;
 
     #[test]
+    #[cfg(not(feature = "nemo-nano"))]
     fn gguf_shards_require_six_nonempty_distinct_paths() {
+        assert_eq!(GGUF_SHARD_COUNT, 6);
         let parsed =
             parse_gguf_shards(" /a/0.gguf , /a/1.gguf,/a/2.gguf,/a/3.gguf,/a/4.gguf,/a/5.gguf ")
                 .expect("valid shards");
@@ -720,12 +727,36 @@ mod tests {
         for raw in [
             "",
             "   ",
+            "/a/0,/a/1",
             "/a/0,/a/1,/a/2,/a/3,/a/4",
             "/a/0,/a/1,/a/2,/a/3,/a/4,/a/5,/a/6",
             "/a/0,,/a/2,/a/3,/a/4,/a/5",
             "/a/0,/a/1,/a/2,/a/3,/a/4,",
             ",/a/1,/a/2,/a/3,/a/4,/a/5",
             "/a/0,/a/0,/a/2,/a/3,/a/4,/a/5",
+        ] {
+            assert!(parse_gguf_shards(raw).is_err(), "accepted {raw:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "nemo-nano")]
+    fn gguf_shards_require_two_nonempty_distinct_paths() {
+        assert_eq!(GGUF_SHARD_COUNT, 2);
+        let parsed = parse_gguf_shards(" /a/0.gguf , /a/1.gguf ").expect("valid shards");
+        assert_eq!(parsed[0], "/a/0.gguf");
+        assert_eq!(parsed[1], "/a/1.gguf");
+        assert_eq!(parsed.len(), 2);
+        for raw in [
+            "",
+            "   ",
+            "/a/0",
+            "/a/0,/a/1,/a/2",
+            "/a/0,/a/1,/a/2,/a/3,/a/4,/a/5",
+            "/a/0,,/a/1",
+            "/a/0,/a/1,",
+            ",/a/0,/a/1",
+            "/a/0,/a/0",
         ] {
             assert!(parse_gguf_shards(raw).is_err(), "accepted {raw:?}");
         }

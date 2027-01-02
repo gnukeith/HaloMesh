@@ -16,11 +16,11 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::keys::{AuthContext, KeyStore};
-use crate::prefix::{IMAGE_TOKEN_ID, MAX_IMAGE_ROWS};
-use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, MAX_SUFFIX_K};
+use crate::prefix::{IMAGE_TOKEN_ID, MAX_IMAGE_ROWS, NEMO_PAGE_TOKENS, nemo_request_pages};
+use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, LeaseTeardown, MAX_SUFFIX_K};
 use crate::session::{
     DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_state_hash,
     session_ttl,
@@ -29,8 +29,8 @@ use crate::speculation::{SpecScope, SuffixSpeculator};
 use crate::template::DsmlTemplatePlan;
 use crate::tokenizer::ModelArch;
 
-/// Proof that a batch passed `Scheduler` admission (`halomesh_core::dispatch_gate`,
-/// `seq_try_admit`, `choose_prefill_chunk`, and `MemoryBudget::try_reserve`).
+/// Proof of scheduler authorization. A resume-only request must also inherit
+/// its parked sequence's existing admission before any native dispatch.
 /// Constructible only inside `crate::scheduler`, preventing safe callers from
 /// invoking `Backend::submit_batch` without passing the verified guards.
 #[derive(Clone)]
@@ -61,6 +61,8 @@ pub const HM_STEP_PREFILL_RING_TOKENS: usize = 8192;
 pub const HM_STEP_LATE_FLAG_SKIP_LATE_LAYERS: u32 = 1;
 pub const HM_KV_PAGE_BYTES: u32 = 113_920;
 pub const HM_KV_PAGE_SLOTS: u32 = 37_701;
+/// Target NemoChonk GGUF split count: six for Flash, two for Nano.
+pub const GGUF_SHARD_COUNT: usize = if cfg!(feature = "nemo-nano") { 2 } else { 6 };
 pub const HM_STEP_SLOT_DONE: u32 = u32::MAX;
 pub const HM_STEP_KIND_DECODE: u8 = 0;
 pub const HM_STEP_KIND_PREFILL: u8 = 1;
@@ -923,6 +925,7 @@ impl TokenSink for RingSink {
 pub enum BackendError {
     Unavailable,
     KeyRevoked,
+    Capacity,
     Rejected(String),
     TimedOut,
     Cancelled,
@@ -1334,6 +1337,13 @@ impl Drop for GuardedCompletion {
     }
 }
 
+/// A bounded, resume-only submission must go directly to the worker that
+/// owns the parked table. Compatibility backends cannot issue this permit.
+pub struct ResumeProbe<'a> {
+    pub(crate) worker: &'a FfiBackend,
+    pub(crate) permit: OwnedSemaphorePermit,
+}
+
 pub trait Backend: Send + Sync {
     fn submit_batch(
         &self,
@@ -1387,6 +1397,10 @@ pub trait Backend: Send + Sync {
     }
 
     fn completion_broken(&self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
+    fn try_resume_probe(&self) -> Option<ResumeProbe<'_>> {
         None
     }
 
@@ -1467,8 +1481,17 @@ fn complete_job(mut job: Job, result: Result<BatchResult, BackendError>, parked:
 }
 
 fn fail_jobs(jobs: Vec<Job>, err: BackendError) {
+    // A panicking caller must not strand the rest of a failed queue.
+    let mut first_panic = None;
     for job in jobs {
-        complete_job(job, Err(err.clone()), false);
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            complete_job(job, Err(err.clone()), false);
+        })) {
+            first_panic.get_or_insert(payload);
+        }
+    }
+    if let Some(payload) = first_panic {
+        std::panic::resume_unwind(payload);
     }
 }
 
@@ -1477,6 +1500,7 @@ enum QueueControl {
         user_id: u32,
         canonical_scope: u64,
         strict: bool,
+        drain_until: Instant,
         token: u64,
         ack: std::sync::mpsc::Sender<Result<usize, (usize, BackendError)>>,
     },
@@ -1639,6 +1663,9 @@ impl JobQueue {
         F: FnMut(&Job) -> bool,
     {
         let mut state = self.lock();
+        if !state.controls.is_empty() {
+            return None;
+        }
         let idx = state
             .pending
             .iter()
@@ -1955,6 +1982,9 @@ pub struct FfiBackend {
     session_ttl: Duration,
     purge_timeout: Duration,
     shutdown_done: Arc<(Mutex<bool>, Condvar)>,
+    teardown_leases: Arc<Mutex<Vec<Arc<AdmissionLease>>>>,
+    lease_teardown: LeaseTeardown,
+    resume_probe: Arc<Semaphore>,
 }
 
 // SAFETY: `FfiBackend::new` requires the caller to uphold that `ctx` and
@@ -1999,6 +2029,11 @@ impl Drop for FfiBackend {
             // `ctx` again; `FfiBackend` is the sole owner of the handle.
             unsafe { destroy(self.ctx) };
         }
+        self.teardown_leases
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        self.lease_teardown.release_all();
     }
 }
 
@@ -2011,6 +2046,8 @@ impl FfiBackend {
     /// must validate `abi_version`, and must only write token events through
     /// the provided callback.
     pub unsafe fn new(ctx: *mut c_void, step_batch: HmStepBatchFn) -> Self {
+        let broken = Arc::new(AtomicBool::new(false));
+        let lease_teardown = LeaseTeardown::new(broken.clone());
         Self {
             ctx,
             step_batch,
@@ -2029,7 +2066,7 @@ impl FfiBackend {
             latency_budget: LatencyBudget::default(),
             solo_prefill_chunk: DEFAULT_SOLO_PREFILL_CHUNK,
             text_mode: false,
-            broken: Arc::new(AtomicBool::new(false)),
+            broken,
             queue: JobQueue::new(),
             worker: Mutex::new(None),
             fabric_gate: Arc::new(FabricGate::new()),
@@ -2038,6 +2075,9 @@ impl FfiBackend {
             session_ttl: session_ttl(crate::session::DEFAULT_SESSION_TTL_SECS),
             purge_timeout: Duration::from_secs(30),
             shutdown_done: Arc::new((Mutex::new(false), Condvar::new())),
+            teardown_leases: Arc::new(Mutex::new(Vec::new())),
+            lease_teardown,
+            resume_probe: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -2211,6 +2251,7 @@ impl FfiBackend {
             speculator,
             session_max_parked: self.session_max_parked,
             session_ttl: self.session_ttl,
+            teardown_leases: self.teardown_leases.clone(),
         };
         let broken = self.broken.clone();
         let queue = self.queue.clone();
@@ -2233,7 +2274,7 @@ impl FfiBackend {
         Ok(())
     }
 
-    fn submit_async_inner(
+    pub(crate) fn submit_async_inner(
         &self,
         ticket: DispatchTicket,
         request: Arc<BatchRequest>,
@@ -2280,6 +2321,9 @@ impl FfiBackend {
         self.start_worker()?;
         if self.broken.load(Ordering::Acquire) {
             return Err(BackendError::Unavailable);
+        }
+        if let Some(lease) = &lease {
+            lease.attach_teardown(self.lease_teardown.clone());
         }
         let job = Job {
             request,
@@ -2340,6 +2384,7 @@ struct WorkerConfig {
     speculator: Option<Arc<Mutex<SuffixSpeculator>>>,
     session_max_parked: usize,
     session_ttl: Duration,
+    teardown_leases: Arc<Mutex<Vec<Arc<AdmissionLease>>>>,
 }
 
 struct ActiveSeq {
@@ -2435,8 +2480,15 @@ impl ActiveSeq {
 struct PendingCancel {
     seq_id: u32,
     pos: u32,
+    lease: Option<Arc<AdmissionLease>>,
     completion: Option<GuardedCompletion>,
     result: Result<BatchResult, BackendError>,
+}
+
+struct OrphanCancel {
+    seq_id: u32,
+    pos: u32,
+    lease: Option<Arc<AdmissionLease>>,
 }
 
 impl PendingCancel {
@@ -2549,8 +2601,9 @@ impl Drop for WorkerPanicGuard {
     fn drop(&mut self) {
         if self.armed {
             self.broken.store(true, Ordering::Release);
-            let jobs = self.queue.close_and_drain();
-            fail_jobs(jobs, BackendError::Unavailable);
+            // Leave callbacks to the worker's outer catch_unwind. Calling one
+            // here could trigger a second panic while already unwinding.
+            self.queue.shutdown();
         }
     }
 }
@@ -2587,7 +2640,8 @@ struct EngineWorker {
     sink_ctx: BatchSinkCtx,
     parked: HashMap<SessionKey, ParkedSeq>,
     user_scopes: HashMap<u32, HashSet<u64>>,
-    orphan_cancels: Vec<(u32, u32)>,
+    orphan_cancels: Vec<OrphanCancel>,
+    teardown_leases: Arc<Mutex<Vec<Arc<AdmissionLease>>>>,
 }
 
 impl EngineWorker {
@@ -2625,6 +2679,37 @@ impl EngineWorker {
             parked: HashMap::new(),
             user_scopes: HashMap::new(),
             orphan_cancels: Vec::new(),
+            teardown_leases: config.teardown_leases,
+        }
+    }
+
+    fn retain_lease_for_teardown(&self, lease: &Option<Arc<AdmissionLease>>) {
+        if let Some(lease) = lease {
+            lease.retain_until_teardown();
+            self.teardown_leases
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(lease.clone());
+        }
+    }
+    fn reserve_job_pages(
+        model_arch: ModelArch,
+        job: &Job,
+        credit: Option<&ParkedSeq>,
+    ) -> Result<(), BackendError> {
+        if model_arch != ModelArch::NemoChonk {
+            return Ok(());
+        }
+        let Some(lease) = job.lease.as_deref() else {
+            return Ok(());
+        };
+        let pages = nemo_request_pages(job.request.input_tokens.len(), job.request.max_tokens)
+            .ok_or(BackendError::Capacity)?;
+        let credit_lease = credit.and_then(|parked| parked.lease.as_deref());
+        if lease.reserve_pages(pages, credit_lease) {
+            Ok(())
+        } else {
+            Err(BackendError::Capacity)
         }
     }
 
@@ -2810,13 +2895,21 @@ impl EngineWorker {
         err: BackendError,
     ) {
         for seq in active.drain(..) {
+            self.retain_lease_for_teardown(&seq.job.lease);
             Self::complete(seq.job, Err(err.clone()));
         }
         for item in pending_cancels.drain(..) {
+            self.retain_lease_for_teardown(&item.lease);
             item.fail(&err);
         }
-        self.parked.clear();
-        self.orphan_cancels.clear();
+        let parked = std::mem::take(&mut self.parked);
+        for (_, entry) in parked {
+            self.retain_lease_for_teardown(&entry.lease);
+        }
+        let orphans = std::mem::take(&mut self.orphan_cancels);
+        for item in orphans {
+            self.retain_lease_for_teardown(&item.lease);
+        }
     }
 
     fn expire_parked(&mut self) {
@@ -2830,8 +2923,11 @@ impl EngineWorker {
             .collect();
         for key in expired {
             if let Some(entry) = self.parked.remove(&key) {
-                self.orphan_cancels.push((entry.seq_id, entry.last_pos));
-                drop(entry.lease);
+                self.orphan_cancels.push(OrphanCancel {
+                    seq_id: entry.seq_id,
+                    pos: entry.last_pos,
+                    lease: entry.lease,
+                });
             }
         }
     }
@@ -2846,8 +2942,11 @@ impl EngineWorker {
         let mut removed = 0usize;
         for key in keys {
             if let Some(entry) = self.parked.remove(&key) {
-                self.orphan_cancels.push((entry.seq_id, entry.last_pos));
-                drop(entry.lease);
+                self.orphan_cancels.push(OrphanCancel {
+                    seq_id: entry.seq_id,
+                    pos: entry.last_pos,
+                    lease: entry.lease,
+                });
                 removed += 1;
             }
         }
@@ -2869,11 +2968,15 @@ impl EngineWorker {
         let emitted_total = seq.emitted_base.saturating_add(seq.count);
         let last_pos = seq.last_pos;
         let lease = seq.job.lease.clone();
-        let job = seq.job;
-        complete_job(job, Ok(result), true);
+        if let Some(lease) = &lease {
+            lease.shrink_pages(u64::from(last_pos).div_ceil(NEMO_PAGE_TOKENS));
+        }
         if let Some(old) = self.parked.remove(&key) {
-            self.orphan_cancels.push((old.seq_id, old.last_pos));
-            drop(old.lease);
+            self.orphan_cancels.push(OrphanCancel {
+                seq_id: old.seq_id,
+                pos: old.last_pos,
+                lease: old.lease,
+            });
         }
         self.expire_parked();
         while self.parked.len() >= self.session_max_parked {
@@ -2886,8 +2989,11 @@ impl EngineWorker {
                 break;
             };
             if let Some(old) = self.parked.remove(&old_key) {
-                self.orphan_cancels.push((old.seq_id, old.last_pos));
-                drop(old.lease);
+                self.orphan_cancels.push(OrphanCancel {
+                    seq_id: old.seq_id,
+                    pos: old.last_pos,
+                    lease: old.lease,
+                });
             }
         }
         self.parked.insert(
@@ -2903,6 +3009,8 @@ impl EngineWorker {
                 last_used: Instant::now(),
             },
         );
+        // Keep the lease in worker-owned storage if the completion panics.
+        complete_job(seq.job, Ok(result), true);
     }
 
     fn drain_terminals(
@@ -2931,15 +3039,20 @@ impl EngineWorker {
             };
             if seq.touched_engine && !self.broken.load(Ordering::Acquire) {
                 let completion = seq.job.completion.take();
+                let lease = seq.job.lease.clone();
                 let item = PendingCancel {
                     seq_id: seq.seq_id,
                     pos: seq.last_pos,
+                    lease,
                     completion,
                     result,
                 };
                 drop(seq.job);
                 pending_cancels.push(item);
             } else {
+                if self.broken.load(Ordering::Acquire) {
+                    self.retain_lease_for_teardown(&seq.job.lease);
+                }
                 Self::complete(seq.job, result);
             }
         }
@@ -2952,6 +3065,7 @@ impl EngineWorker {
             if self.broken.load(Ordering::Acquire) {
                 let err = BackendError::Unavailable;
                 for item in remaining.drain(..) {
+                    self.retain_lease_for_teardown(&item.lease);
                     item.fail(&err);
                 }
                 return first_error.or(Some(err));
@@ -2963,9 +3077,11 @@ impl EngineWorker {
                 Err(err) => {
                     self.broken.store(true, Ordering::Release);
                     for item in chunk {
+                        self.retain_lease_for_teardown(&item.lease);
                         item.fail(&err);
                     }
                     for item in remaining.drain(..) {
+                        self.retain_lease_for_teardown(&item.lease);
                         item.fail(&err);
                     }
                     return Some(err);
@@ -3007,9 +3123,11 @@ impl EngineWorker {
                         first_error = Some(err.clone());
                     }
                     for item in chunk {
+                        self.retain_lease_for_teardown(&item.lease);
                         item.fail(&err);
                     }
                     for item in remaining.drain(..) {
+                        self.retain_lease_for_teardown(&item.lease);
                         item.fail(&err);
                     }
                     return first_error;
@@ -3045,7 +3163,14 @@ impl EngineWorker {
 
     fn fail_staged_cancels(&mut self, err: &BackendError) {
         for item in self.staged_cancels.drain(..) {
-            self.orphan_cancels.push((item.seq_id, item.pos));
+            if let Some(lease) = &item.lease {
+                lease.retain_until_teardown();
+            }
+            self.orphan_cancels.push(OrphanCancel {
+                seq_id: item.seq_id,
+                pos: item.pos,
+                lease: item.lease.clone(),
+            });
             item.fail(err);
         }
     }
@@ -3170,6 +3295,12 @@ impl EngineWorker {
             if !pending_cancels.is_empty() {
                 break;
             }
+            if !self.orphan_cancels.is_empty() {
+                self.flush_orphan_cancels();
+                if self.broken.load(Ordering::Acquire) {
+                    break;
+                }
+            }
             let yoco_busy = Self::has_active_yoco_prefill(active);
             let Some(mut job) = self
                 .queue
@@ -3201,19 +3332,43 @@ impl EngineWorker {
                     && session_state_hash(request.scope_hash, &request.input_tokens[..prefix_len])
                         == parked.state_hash;
                 if matches {
-                    if let Some(new_lease) = job.lease.take() {
-                        new_lease.release();
+                    if job.lease.is_some() {
+                        if let Err(err) =
+                            Self::reserve_job_pages(self.model_arch, &job, Some(&parked))
+                        {
+                            self.parked.insert(sreq.key, parked);
+                            Self::complete(job, Err(err));
+                            continue;
+                        }
+                        drop(parked.lease);
+                    } else {
+                        job.lease = parked.lease;
                     }
-                    job.lease = parked.lease;
                     resumed_seq_id = Some(parked.seq_id);
                     matched_prefix = Some(prefix_len);
                     emitted_base = parked.emitted_total;
+                } else if job
+                    .lease
+                    .as_deref()
+                    .is_some_and(AdmissionLease::resume_only)
+                {
+                    self.parked.insert(sreq.key, parked);
+                    Self::complete(job, Err(BackendError::Capacity));
+                    continue;
                 } else {
-                    self.orphan_cancels.push((parked.seq_id, parked.last_pos));
-                    drop(parked.lease);
+                    self.orphan_cancels.push(OrphanCancel {
+                        seq_id: parked.seq_id,
+                        pos: parked.last_pos,
+                        lease: parked.lease,
+                    });
                 }
             }
             let resumed = resumed_seq_id.is_some();
+            if !resumed && let Err(err) = Self::reserve_job_pages(self.model_arch, &job, None) {
+                Self::complete(job, Err(err));
+                continue;
+            }
+
             let seq_id = match resumed_seq_id {
                 Some(id) => id,
                 None => {
@@ -3249,12 +3404,16 @@ impl EngineWorker {
                     let item = PendingCancel {
                         seq_id,
                         pos,
+                        lease: job.lease.clone(),
                         completion: job.completion.take(),
                         result: Err(err),
                     };
                     drop(job);
                     pending_cancels.push(item);
                 } else {
+                    if touched_engine || self.broken.load(Ordering::Acquire) {
+                        self.retain_lease_for_teardown(&job.lease);
+                    }
                     Self::complete(job, Err(err));
                 }
                 continue;
@@ -3429,14 +3588,25 @@ impl EngineWorker {
 
     fn abort_work(&mut self, active: &mut Vec<ActiveSeq>, err: BackendError) {
         let seqs = std::mem::take(active);
+        let mut cancels = Vec::new();
         if !self.broken.load(Ordering::Acquire) {
-            let cancels: Vec<(u32, u32)> = seqs
-                .iter()
-                .filter(|seq| seq.touched_engine)
-                .map(|seq| (seq.seq_id, seq.last_pos))
-                .collect();
-            if !cancels.is_empty() {
-                let _ = self.send_cancel_only(&cancels);
+            cancels.extend(
+                seqs.iter()
+                    .filter(|seq| seq.touched_engine)
+                    .map(|seq| OrphanCancel {
+                        seq_id: seq.seq_id,
+                        pos: seq.last_pos,
+                        lease: seq.job.lease.clone(),
+                    }),
+            );
+            if !cancels.is_empty() && self.send_orphan_cancels(&mut cancels).is_err() {
+                for item in &cancels {
+                    self.retain_lease_for_teardown(&item.lease);
+                }
+            }
+        } else {
+            for seq in &seqs {
+                self.retain_lease_for_teardown(&seq.job.lease);
             }
         }
         for seq in seqs {
@@ -3444,22 +3614,34 @@ impl EngineWorker {
         }
     }
 
-    fn send_cancel_only(&mut self, cancels: &[(u32, u32)]) -> Result<(), BackendError> {
-        for chunk in cancels.chunks(HM_STEP_MAX_SLOTS) {
+    fn send_orphan_cancels(&mut self, cancels: &mut Vec<OrphanCancel>) -> Result<(), BackendError> {
+        let mut remaining = std::mem::take(cancels);
+        while !remaining.is_empty() {
             if self.broken.load(Ordering::Acquire) {
+                *cancels = remaining;
                 return Err(BackendError::Unavailable);
             }
-            let step_id = self.peek_step_id()?;
+            let take = remaining.len().min(HM_STEP_MAX_SLOTS);
+            let chunk: Vec<OrphanCancel> = remaining.drain(..take).collect();
+            let step_id = match self.peek_step_id() {
+                Ok(step_id) => step_id,
+                Err(err) => {
+                    self.broken.store(true, Ordering::Release);
+                    remaining.splice(0..0, chunk);
+                    *cancels = remaining;
+                    return Err(err);
+                }
+            };
             self.batch.reset(step_id, chunk.len(), 0);
-            for (index, &(seq_id, pos)) in chunk.iter().enumerate() {
+            for (index, item) in chunk.iter().enumerate() {
                 let slot = &mut self.batch.batch.slots[index];
                 *slot = HmStepSlot::empty();
-                slot.seq_id = seq_id;
-                slot.pos = pos;
+                slot.seq_id = item.seq_id;
+                slot.pos = item.pos;
                 slot.kind = HM_STEP_KIND_CANCEL;
             }
             self.batch.batch.n_slots = chunk.len() as u32;
-            Self::call_engine_step(
+            let status = Self::call_engine_step(
                 &self.engine,
                 self.engine_health,
                 &self.batch.batch,
@@ -3470,13 +3652,29 @@ impl EngineWorker {
                 StepTiming::None,
                 discard_token_callback,
                 std::ptr::null_mut(),
-            )
-            .map_err(|status| {
+            );
+            if let Err(status) = status {
                 self.broken.store(true, Ordering::Release);
-                BackendError::Rejected(format!("cancel step failed with status {status}"))
-            })?;
+                let err =
+                    BackendError::Rejected(format!("cancel step failed with status {status}"));
+                remaining.splice(0..0, chunk);
+                *cancels = remaining;
+                return Err(err);
+            }
+            drop(chunk);
         }
         Ok(())
+    }
+
+    fn flush_orphan_cancels(&mut self) {
+        if self.orphan_cancels.is_empty() {
+            return;
+        }
+        let mut cancels = std::mem::take(&mut self.orphan_cancels);
+        if self.send_orphan_cancels(&mut cancels).is_err() {
+            self.orphan_cancels = cancels;
+            self.broken.store(true, Ordering::Release);
+        }
     }
 
     fn apply_track(seq: &mut ActiveSeq, track: &SeqTrack, is_decode: bool) {
@@ -4023,9 +4221,11 @@ impl EngineWorker {
             };
             if seq.touched_engine {
                 let completion = seq.job.completion.take();
+                let lease = seq.job.lease.clone();
                 pending_cancels.push(PendingCancel {
                     seq_id: seq.seq_id,
                     pos: seq.last_pos,
+                    lease,
                     completion,
                     result,
                 });
@@ -4065,13 +4265,30 @@ impl EngineWorker {
         };
         let mut prefill_cursor: u32 = 1;
         let mut prefer_prefill = false;
+        // Nano cannot prove a live sequence belongs to a different scope.
+        // Cancel the target immediately, then drain peers before native revoke.
+        let mut waiting: VecDeque<(QueueControl, u64, usize)> = VecDeque::new();
         loop {
-            while let Some((control, control_seq)) = self.queue.pop_control() {
+            loop {
+                let resume = waiting.front().is_some_and(|(control, _, _)| {
+                    let QueueControl::PurgeUser { drain_until, .. } = control;
+                    active.is_empty()
+                        || Instant::now() >= *drain_until
+                        || self.broken.load(Ordering::Acquire)
+                });
+                let (control, control_seq, prior) = if resume {
+                    waiting.pop_front().expect("pending purge")
+                } else if let Some((control, seq)) = self.queue.pop_control() {
+                    (control, seq, 0)
+                } else {
+                    break;
+                };
                 match control {
                     QueueControl::PurgeUser {
                         user_id,
                         canonical_scope,
                         strict,
+                        drain_until,
                         token,
                         ack,
                     } => {
@@ -4081,8 +4298,10 @@ impl EngineWorker {
                         }
                         let mut purge_error: Option<BackendError> = None;
                         let mut fail_closed = false;
-                        let was_broken = self.broken.load(Ordering::Acquire);
-                        let mut removed = self.purge_parked_user_scopes(user_id, &mut scopes);
+                        let was_broken =
+                            self.broken.load(Ordering::Acquire) || self.queue.is_closed();
+                        let mut removed =
+                            prior + self.purge_parked_user_scopes(user_id, &mut scopes);
                         removed += self.drain_queued_user(user_id, &mut scopes);
                         removed += self.cancel_active_user(
                             &mut active,
@@ -4099,11 +4318,26 @@ impl EngineWorker {
                             }
                             fail_closed = true;
                         }
-                        let cancels = std::mem::take(&mut self.orphan_cancels);
+                        let drain_nemo = self.model_arch == ModelArch::NemoChonk
+                            && self.purge_scope.is_some()
+                            && !scopes.is_empty();
+                        if drain_nemo {
+                            for seq in &mut active {
+                                seq.park_on_finish = false;
+                            }
+                            for (_, entry) in self.parked.drain() {
+                                self.orphan_cancels.push(OrphanCancel {
+                                    seq_id: entry.seq_id,
+                                    pos: entry.last_pos,
+                                    lease: entry.lease,
+                                });
+                            }
+                        }
+                        let mut cancels = std::mem::take(&mut self.orphan_cancels);
                         if !cancels.is_empty()
-                            && let Err(err) = self.send_cancel_only(&cancels)
+                            && let Err(err) = self.send_orphan_cancels(&mut cancels)
                         {
-                            self.orphan_cancels.extend(cancels);
+                            self.orphan_cancels = cancels;
                             if purge_error.is_none() {
                                 purge_error = Some(err);
                             }
@@ -4122,6 +4356,26 @@ impl EngineWorker {
                                 purge_error = Some(BackendError::Unavailable);
                             }
                             fail_closed = true;
+                        } else if cancel_ok && drain_nemo && !active.is_empty() {
+                            if Instant::now() < drain_until {
+                                self.user_scopes.insert(user_id, scopes);
+                                waiting.push_back((
+                                    QueueControl::PurgeUser {
+                                        user_id,
+                                        canonical_scope,
+                                        strict,
+                                        drain_until,
+                                        token,
+                                        ack,
+                                    },
+                                    control_seq,
+                                    removed,
+                                ));
+                                continue;
+                            }
+                            // Keep this user's scopes fenced for a strict retry.
+                            // No native revoke has been attempted or acknowledged.
+                            purge_error = Some(BackendError::Capacity);
                         } else if cancel_ok && has_scopes {
                             if let Some(purge_scope) = self.purge_scope {
                                 let mut failed_status = None;
@@ -4178,27 +4432,17 @@ impl EngineWorker {
                     }
                 }
             }
-            if !self.orphan_cancels.is_empty() {
-                let cancels = std::mem::take(&mut self.orphan_cancels);
-                if self.send_cancel_only(&cancels).is_err() {
-                    self.orphan_cancels.extend(cancels);
-                    self.broken.store(true, Ordering::Release);
-                }
-            }
+            self.flush_orphan_cancels();
             self.expire_parked();
             if self.queue.is_closed() {
-                panic_guard.armed = false;
                 self.fail_everything(&mut active, &mut pending_cancels, BackendError::Unavailable);
-                for job in self.queue.take_all() {
-                    Self::complete(job, Err(BackendError::Unavailable));
-                }
+                fail_jobs(self.queue.take_all(), BackendError::Unavailable);
+                panic_guard.armed = false;
                 return;
             }
             if self.broken.load(Ordering::Acquire) {
                 self.fail_everything(&mut active, &mut pending_cancels, BackendError::Unavailable);
-                for job in self.queue.take_all() {
-                    Self::complete(job, Err(BackendError::Unavailable));
-                }
+                fail_jobs(self.queue.take_all(), BackendError::Unavailable);
                 let _ = self.queue.wait_until_work_or_closed(None);
                 continue;
             }
@@ -4208,7 +4452,10 @@ impl EngineWorker {
                 }
             }
             self.drain_terminals(&mut active, &mut pending_cancels);
-            if active.len() < self.max_batch_seqs && pending_cancels.is_empty() {
+            if waiting.is_empty()
+                && active.len() < self.max_batch_seqs
+                && pending_cancels.is_empty()
+            {
                 self.admit_pending(&mut active, &mut pending_cancels);
                 if self.broken.load(Ordering::Acquire) {
                     continue;
@@ -4219,6 +4466,13 @@ impl EngineWorker {
                     if self.execute_cancels(&mut pending_cancels).is_some() {
                         self.broken.store(true, Ordering::Release);
                     }
+                    continue;
+                }
+                if !self.orphan_cancels.is_empty() {
+                    self.flush_orphan_cancels();
+                    continue;
+                }
+                if !waiting.is_empty() {
                     continue;
                 }
                 let timeout = if self.parked.is_empty() {
@@ -4288,6 +4542,7 @@ impl FfiBackend {
                 user_id,
                 canonical_scope,
                 strict,
+                drain_until: Instant::now() + self.purge_timeout / 2,
                 token,
                 ack,
             })
@@ -4310,6 +4565,16 @@ impl FfiBackend {
 }
 
 impl Backend for FfiBackend {
+    fn try_resume_probe(&self) -> Option<ResumeProbe<'_>> {
+        if self.model_arch != ModelArch::NemoChonk {
+            return None;
+        }
+        Some(ResumeProbe {
+            worker: self,
+            permit: self.resume_probe.clone().try_acquire_owned().ok()?,
+        })
+    }
+
     fn is_available(&self) -> bool {
         if self.broken.load(Ordering::Acquire) {
             return false;
@@ -4645,9 +4910,9 @@ fn validate_gguf_config(config: &LiveRuntimeConfig) -> Result<(), String> {
     if config.gguf_shards.is_empty() {
         return Ok(());
     }
-    if config.gguf_shards.len() != 6 {
+    if config.gguf_shards.len() != GGUF_SHARD_COUNT {
         return Err(format!(
-            "gguf_shards must contain exactly 6 paths, got {}",
+            "gguf_shards must contain exactly {GGUF_SHARD_COUNT} paths, got {}",
             config.gguf_shards.len()
         ));
     }
@@ -4923,6 +5188,10 @@ impl LiveRuntimeBackend {
 }
 
 impl Backend for LiveRuntimeBackend {
+    fn try_resume_probe(&self) -> Option<ResumeProbe<'_>> {
+        self.inner.try_resume_probe()
+    }
+
     fn is_available(&self) -> bool {
         self.inner.is_available()
     }
@@ -5916,9 +6185,8 @@ mod tests {
         assert_eq!(offset_of!(HmLoadShardsReq, gguf_count), 72);
     }
 
-    #[test]
-    fn gguf_shards_require_six_nonempty_distinct_and_no_legacy_mix() {
-        let config = |shards: Vec<&str>| LiveRuntimeConfig {
+    fn gguf_config(shards: Vec<&str>) -> LiveRuntimeConfig {
+        LiveRuntimeConfig {
             lib_path: String::new(),
             index_path: String::new(),
             tokenizer_path: String::new(),
@@ -5948,48 +6216,70 @@ mod tests {
                 engram_hot_bytes: 0,
             },
             gguf_shards: shards.into_iter().map(str::to_owned).collect(),
-        };
-        let valid = ["/a/0", "/a/1", "/a/2", "/a/3", "/a/4", "/a/5"];
-        assert!(validate_gguf_config(&config(valid.to_vec())).is_ok());
-        assert!(validate_gguf_config(&config(valid[..5].to_vec())).is_err());
+        }
+    }
+
+    fn assert_gguf_config_contract(valid: &[&str]) {
+        assert!(valid.len() >= 2);
+        assert!(validate_gguf_config(&gguf_config(valid.to_vec())).is_ok());
+        let too_few = valid[..valid.len() - 1].to_vec();
+        let err = validate_gguf_config(&gguf_config(too_few)).expect_err("too few shards");
         assert!(
-            validate_gguf_config(&config(vec![
-                "/a/0", "/a/1", "/a/2", "/a/3", "/a/4", "/a/5", "/a/6"
-            ]))
-            .is_err()
+            err.contains(&format!("exactly {} paths", valid.len())),
+            "{err}"
         );
-        assert!(
-            validate_gguf_config(&config(vec!["/a/0", "", "/a/2", "/a/3", "/a/4", "/a/5"]))
-                .is_err()
-        );
-        assert!(
-            validate_gguf_config(&config(vec!["/a/0", " ", "/a/2", "/a/3", "/a/4", "/a/5"]))
-                .is_err()
-        );
-        assert!(
-            validate_gguf_config(&config(vec![
-                "/a/0", "/a/0", "/a/2", "/a/3", "/a/4", "/a/5"
-            ]))
-            .is_err()
-        );
-        let mut mixed = config(valid.to_vec());
+        let mut too_many = valid.to_vec();
+        too_many.push("/extra");
+        assert!(validate_gguf_config(&gguf_config(too_many)).is_err());
+        for bad in ["", " "] {
+            let mut shards = valid.to_vec();
+            shards[1] = bad;
+            assert!(validate_gguf_config(&gguf_config(shards)).is_err());
+        }
+        let mut duplicate = valid.to_vec();
+        duplicate[1] = valid[0];
+        assert!(validate_gguf_config(&gguf_config(duplicate)).is_err());
+        let mut mixed = gguf_config(valid.to_vec());
         mixed.index_path = "/idx".to_owned();
         assert!(validate_gguf_config(&mixed).is_err());
-        let mut mixed = config(valid.to_vec());
+        let mut mixed = gguf_config(valid.to_vec());
         mixed.text_shard = "/text".to_owned();
         assert!(validate_gguf_config(&mixed).is_err());
-        let mut mixed = config(valid.to_vec());
+        let mut mixed = gguf_config(valid.to_vec());
         mixed.mtp_shard = Some("/mtp".to_owned());
         assert!(validate_gguf_config(&mixed).is_err());
-        let mut mixed = config(valid.to_vec());
+        let mut mixed = gguf_config(valid.to_vec());
         mixed.vision_shard = Some("/vision".to_owned());
         assert!(validate_gguf_config(&mixed).is_err());
-        let mut mixed = config(valid.to_vec());
+        let mut mixed = gguf_config(valid.to_vec());
         mixed.tokenizer_path = "/tokenizer.json".to_owned();
         assert!(validate_gguf_config(&mixed).is_err());
-        let mut mixed = config(valid.to_vec());
+        let mut mixed = gguf_config(valid.to_vec());
         mixed.spec_enabled = true;
         assert!(validate_gguf_config(&mixed).is_err());
+    }
+
+    #[test]
+    #[cfg(not(feature = "nemo-nano"))]
+    fn gguf_shards_require_six_nonempty_distinct_and_no_legacy_mix() {
+        assert_eq!(GGUF_SHARD_COUNT, 6);
+        let valid = ["/a/0", "/a/1", "/a/2", "/a/3", "/a/4", "/a/5"];
+        assert_gguf_config_contract(&valid);
+        assert!(validate_gguf_config(&gguf_config(vec!["/a/0", "/a/1"])).is_err());
+    }
+
+    #[test]
+    #[cfg(feature = "nemo-nano")]
+    fn gguf_shards_require_two_nonempty_distinct_and_no_legacy_mix() {
+        assert_eq!(GGUF_SHARD_COUNT, 2);
+        let valid = ["/a/0", "/a/1"];
+        assert_gguf_config_contract(&valid);
+        assert!(
+            validate_gguf_config(&gguf_config(vec![
+                "/a/0", "/a/1", "/a/2", "/a/3", "/a/4", "/a/5"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]
@@ -6628,6 +6918,187 @@ mod tests {
     }
 
     #[test]
+    fn nemo_revoke_waits_for_peer_cleanup_before_all_rank_revoke() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+        struct State {
+            seen: Sender<u32>,
+            resume: Receiver<()>,
+            live: [HashSet<u32>; 3],
+            events: Vec<String>,
+            indices: HashMap<u32, u32>,
+        }
+        unsafe extern "C" fn step(
+            ctx: *mut c_void,
+            batch: *const HmStepBatch,
+            cb: HmTokenCb,
+            data: *mut c_void,
+        ) -> c_int {
+            let state = unsafe { &mut *ctx.cast::<State>() };
+            let batch = unsafe { &*batch };
+            for (slot_index, slot) in batch.slots[..batch.n_slots as usize].iter().enumerate() {
+                let id = slot.seq_id;
+                if slot.kind == HM_STEP_KIND_CANCEL {
+                    for rank in &mut state.live {
+                        rank.remove(&id);
+                    }
+                    state.events.push(format!("cancel:{id}"));
+                    continue;
+                }
+                for rank in &mut state.live {
+                    rank.insert(id);
+                }
+                let index = state.indices.entry(id).or_default();
+                if *index == 0
+                    && id <= 2
+                    && (state.seen.send(id).is_err()
+                        || state.resume.recv_timeout(Duration::from_secs(5)).is_err())
+                {
+                    return -1;
+                }
+                let flags = if id > 1 && *index > 0 {
+                    state.events.push(format!("final:{id}"));
+                    HM_TOKEN_FLAG_FINAL
+                } else {
+                    0
+                };
+                let event = HmTokenEvent {
+                    seq_id: id,
+                    token_id: 7,
+                    index: *index,
+                    flags,
+                    step_id: batch.step_id,
+                    text: std::ptr::null(),
+                    text_len: 0,
+                    slot_index: slot_index as u32,
+                };
+                *index += 1;
+                let _ = unsafe { cb(data, &event) };
+            }
+            0
+        }
+        unsafe extern "C" fn revoke(ctx: *mut c_void, scope: u64) -> c_int {
+            let state = unsafe { &mut *ctx.cast::<State>() };
+            state.events.push(format!("revoke:{scope}"));
+            if state.live.iter().any(|rank| !rank.is_empty()) {
+                -1
+            } else {
+                0
+            }
+        }
+        for expired in [false, true] {
+            let (seen, entered) = channel();
+            let (release, resume) = channel();
+            let mut state = Box::new(State {
+                seen,
+                resume,
+                live: Default::default(),
+                events: Vec::new(),
+                indices: HashMap::new(),
+            });
+            let backend = Arc::new(
+                unsafe { FfiBackend::new((&mut *state as *mut State).cast(), step) }
+                    .with_model_arch(ModelArch::NemoChonk)
+                    .with_max_batch_seqs(2)
+                    .with_revoke_scope(revoke),
+            );
+            let submit = |user_id| {
+                let request = BatchRequest {
+                    user_id,
+                    scope_hash: u64::from(user_id),
+                    model: "nemo".into(),
+                    model_id: 1,
+                    tokenizer_hash: [0; 32],
+                    input_tokens: vec![10, 20, 30],
+                    max_tokens: 16,
+                    sampling: SamplingParams::default(),
+                    armor_enabled: false,
+                    prefix: None,
+                    seed: None,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    prefill_chunk: 64,
+                    images: Vec::new(),
+                    session: None,
+                    template: None,
+                    prefix_boundaries: Vec::new(),
+                    system_tools_page: None,
+                };
+                let (tx, rx) = channel();
+                backend
+                    .clone()
+                    .submit_async(
+                        DispatchTicket {
+                            _private: (),
+                            gate: None,
+                        },
+                        Arc::new(request),
+                        Arc::new(StringSink::default()),
+                        None,
+                        Box::new(move |out| {
+                            let _ = tx.send(out.result);
+                        }),
+                    )
+                    .expect("submit");
+                rx
+            };
+            let limit = Duration::from_secs(5);
+            let a = submit(70);
+            assert_eq!(entered.recv_timeout(limit).unwrap(), 1);
+            let b = submit(71);
+            release.send(()).unwrap();
+            assert_eq!(entered.recv_timeout(limit).unwrap(), 2);
+            let (ack, answer) = channel();
+            assert!(
+                backend
+                    .queue
+                    .push_control(QueueControl::PurgeUser {
+                        user_id: 70,
+                        canonical_scope: 70,
+                        strict: true,
+                        drain_until: if expired {
+                            Instant::now()
+                        } else {
+                            Instant::now() + limit
+                        },
+                        token: 1,
+                        ack,
+                    })
+                    .is_ok()
+            );
+            release.send(()).unwrap();
+            assert!(matches!(
+                a.recv_timeout(limit).unwrap(),
+                Err(BackendError::Cancelled)
+            ));
+            let result = answer.recv_timeout(limit).unwrap();
+            assert!(b.recv_timeout(limit).unwrap().is_ok());
+            if expired {
+                assert_eq!(result, Err((1, BackendError::Capacity)));
+                assert!(backend.queue.is_blocked(70));
+                assert!(backend.is_available());
+                assert_eq!(backend.try_purge_sessions_for(70, 70, 2), Ok(0));
+            } else {
+                assert_eq!(result, Ok(1));
+            }
+            assert!(!backend.queue.is_blocked(70));
+            assert!(backend.is_available());
+            assert!(submit(71).recv_timeout(limit).unwrap().is_ok());
+            drop(backend);
+            assert!(state.live.iter().all(HashSet::is_empty));
+            assert_eq!(
+                state.events,
+                [
+                    "cancel:1",
+                    "final:2",
+                    "cancel:2",
+                    "revoke:70",
+                    "final:3",
+                    "cancel:3"
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn purge_cancels_active_and_queued_before_native_scope() {
         struct Gate {
             entered: Mutex<bool>,
@@ -7006,6 +7477,7 @@ mod tests {
             user_id: 70,
             canonical_scope: 1,
             strict: true,
+            drain_until: Instant::now() + Duration::from_secs(5),
             token,
             ack: tx,
         };
@@ -7048,6 +7520,7 @@ mod tests {
                 user_id: 71,
                 canonical_scope: 1,
                 strict: true,
+                drain_until: Instant::now() + Duration::from_secs(5),
                 token,
                 ack: tx,
             }
@@ -8170,6 +8643,7 @@ mod tests {
                 user_id: 70,
                 canonical_scope: 1,
                 strict: true,
+                drain_until: Instant::now() + Duration::from_secs(5),
                 token: 0,
                 ack: tx,
             })
@@ -8200,6 +8674,7 @@ mod tests {
                 user_id: 72,
                 canonical_scope: 1,
                 strict: true,
+                drain_until: Instant::now() + Duration::from_secs(5),
                 token,
                 ack: tx,
             }
@@ -8235,6 +8710,7 @@ mod tests {
                 user_id: 86,
                 canonical_scope: 1,
                 strict: true,
+                drain_until: Instant::now() + Duration::from_secs(5),
                 token: 1,
                 ack: tx,
             })

@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.22)
 project(halomesh_runtime LANGUAGES C CXX)
 
 set(TARGET_GPU_ARCH "gfx1151" CACHE STRING "RDNA 3/3.5 wave32 target")
+option(HALOMESH_NEMO_NANO "Build the two-part Q8_0/MXFP4 GGUF runtime" OFF)
+set(NEMO_PROFILE HM_NEMO_NANO=$<BOOL:${HALOMESH_NEMO_NANO}>)
 option(HALOMESH_TIER1_EAGER_FUSIONS "Enable opt-in Tier-1 eager runtime fusions (default OFF)" OFF)
 set(HM_TIER1_DEF 0)
 if(HALOMESH_TIER1_EAGER_FUSIONS)
@@ -64,6 +66,7 @@ add_custom_command(
             -Wall -Wextra -Werror -fPIC -fvisibility=hidden
             -fno-fast-math -ffp-contract=off
             -DHM_TIER1_EAGER_FUSIONS=${HM_TIER1_DEF}
+            -D${NEMO_PROFILE}
             -I${ROOT}/include -I${KERNEL_INC} -I${TRANSPORT_INC}
             -MMD -MF "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.d"
             -c "${ROOT}/src/runtime_ops.hip"
@@ -81,7 +84,7 @@ set_source_files_properties(src/tokenizer.cpp PROPERTIES COMPILE_DEPENDS
 
 add_library(halomesh_runtime SHARED ${SOURCES} "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o")
 add_dependencies(halomesh_runtime unicode_tables runtime_ops)
-target_compile_definitions(halomesh_runtime PRIVATE __HIP_PLATFORM_AMD__
+target_compile_definitions(halomesh_runtime PUBLIC ${NEMO_PROFILE} PRIVATE __HIP_PLATFORM_AMD__
     HM_TIER1_EAGER_FUSIONS=${HM_TIER1_DEF})
 target_include_directories(halomesh_runtime PUBLIC "${ROOT}/include" PRIVATE
     "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}")
@@ -110,7 +113,7 @@ target_include_directories(test_runtime PRIVATE "${ROOT}/include" "${ROOT}/src"
     "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}")
 target_compile_options(test_runtime PRIVATE -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off)
-target_compile_definitions(test_runtime PRIVATE __HIP_PLATFORM_AMD__
+target_compile_definitions(test_runtime PRIVATE ${NEMO_PROFILE} __HIP_PLATFORM_AMD__
     HM_TIER1_EAGER_FUSIONS=${HM_TIER1_DEF}
     HM_TEST_TARGET_ARCH="${TARGET_GPU_ARCH}"
     HM_TEST_BUILD_DIR="${CMAKE_CURRENT_BINARY_DIR}"
@@ -141,7 +144,9 @@ target_compile_options(vision_exact PRIVATE -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off)
 target_compile_features(vision_exact PRIVATE cxx_std_20)
 
-foreach(name IN ITEMS test_nemo_math test_nemo_identity)
+# Keep the original six-shard math and identity suites in both builds.
+# Also compile and test the two-shard schema independently of the runtime choice.
+foreach(name IN ITEMS test_nemo_math test_nemo_identity test_nano_gguf)
     add_executable(${name} tests/${name}.cpp src/nemo_gguf.cpp)
     target_include_directories(${name} PRIVATE "${ROOT}/src")
     target_link_libraries(${name} PRIVATE OpenSSL::Crypto)
@@ -150,13 +155,21 @@ foreach(name IN ITEMS test_nemo_math test_nemo_identity)
     target_compile_features(${name} PRIVATE cxx_std_20)
 endforeach()
 
+target_compile_definitions(test_nano_gguf PRIVATE HM_NEMO_NANO=1)
+add_executable(test_nemo_q8 tests/test_nemo_q8.cpp)
+target_include_directories(test_nemo_q8 PRIVATE "${ROOT}/src")
+target_compile_options(test_nemo_q8 PRIVATE -Wall -Wextra -Werror -fno-fast-math -ffp-contract=off)
+
 add_executable(test_worker_config tests/test_worker_config.cpp)
+target_compile_definitions(test_worker_config PRIVATE ${NEMO_PROFILE})
 target_include_directories(test_worker_config PRIVATE "${ROOT}/src" "${ROOT}/include" "${KERNEL_INC}")
 target_compile_options(test_worker_config PRIVATE -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off)
 target_compile_features(test_worker_config PRIVATE cxx_std_20)
 
 enable_testing()
+add_test(NAME test_nemo_q8 COMMAND test_nemo_q8)
+add_test(NAME test_nano_gguf COMMAND test_nano_gguf)
 add_test(NAME test_nemo_math COMMAND test_nemo_math)
 add_test(NAME test_nemo_identity COMMAND test_nemo_identity)
 set_tests_properties(test_nemo_identity PROPERTIES TIMEOUT 30)
@@ -180,7 +193,7 @@ target_include_directories(vision_test_runtime PRIVATE "${ROOT}/include" "${ROOT
     "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}")
 target_compile_options(vision_test_runtime PRIVATE -Wall -Wextra -Werror
     -fno-fast-math -ffp-contract=off)
-target_compile_definitions(vision_test_runtime PRIVATE __HIP_PLATFORM_AMD__)
+target_compile_definitions(vision_test_runtime PRIVATE ${NEMO_PROFILE} __HIP_PLATFORM_AMD__)
 
 function(vision_runtime_test name source)
     add_executable(${name} ${source} $<TARGET_OBJECTS:vision_test_runtime>
@@ -190,7 +203,7 @@ function(vision_runtime_test name source)
         "${CMAKE_CURRENT_BINARY_DIR}" "${KERNEL_INC}" "${TRANSPORT_INC}")
     target_compile_options(${name} PRIVATE -Wall -Wextra -Werror
         -fno-fast-math -ffp-contract=off)
-    target_compile_definitions(${name} PRIVATE __HIP_PLATFORM_AMD__)
+    target_compile_definitions(${name} PRIVATE ${NEMO_PROFILE} __HIP_PLATFORM_AMD__)
     target_link_libraries(${name} PRIVATE "${HALOMESH_KERNEL_ARCHIVE}"
         halomesh_transport_pic ${AMD_HIP64} ${IBVERBS} OpenSSL::Crypto
         Threads::Threads dl)

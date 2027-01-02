@@ -1,6 +1,7 @@
 #include "../../hip/common.hpp"
 #include "../../hip/hc.hpp"
 #include "runtime_internal.hpp"
+#include "nemo_q8.hpp"
 #include "vision_order.hpp"
 #include "vision_v1b.hpp"
 
@@ -4851,20 +4852,45 @@ __global__ void k_nemo_f32w_mm(const float *x, const float *w, float *y, uint32_
     acc = n_warp_sum(acc);
     if (!lane) y[size_t(row) * n + col] = acc;
 }
-// F32 activation row (full precision) x BF16 weight -> F32 row.
-// Same warp-dot order as k_nemo_f32w_mm, only the activation is not rounded.
-__global__ void k_nemo_bf16w_f32x_mm(const float *x, const uint16_t *w, float *y, uint32_t m,
-                                     uint32_t n, uint32_t k, uint32_t y_stride) {
-    uint32_t col = blockIdx.x * 4u + threadIdx.x / 32u, row = blockIdx.y;
+#if HM_NEMO_NANO
+__global__ void k_nemo_q8_embed(const nemo::Q8Block *w, const uint32_t *tokens, float *out,
+                                 uint32_t cols) {
+    const uint32_t r = blockIdx.x;
+    const auto *src = w + size_t(tokens[r]) * (cols / 32);
+    for (uint32_t i = threadIdx.x; i < cols; i += blockDim.x)
+        out[size_t(r) * cols + i] = nemo::q8_value(src, i);
+}
+#endif
+
+// A wave owns one output column. Reuse its packed weights across prompt
+// rows while preserving the F32 FMA and wave reduction order of decode.
+template <unsigned Rows>
+__global__ void k_nemo_linear(const float *x, const uint8_t *w, float *y, uint32_t m,
+                              uint32_t n, uint32_t k, uint32_t y_stride) {
+    uint32_t col = blockIdx.x * 4u + threadIdx.x / 32u, row = blockIdx.y * Rows;
     uint32_t lane = threadIdx.x & 31u;
     if (col >= n || row >= m) return;
-    float acc = 0.f;
-    const float *xr = x + size_t(row) * k;
-    const uint16_t *wr = w + size_t(col) * k;
-    for (uint32_t i = lane; i < k; i += 32u)
-        acc = fmaf(xr[i], nemo::bf16_expand(wr[i]), acc);
-    acc = n_warp_sum(acc);
-    if (!lane) y[size_t(row) * y_stride + col] = acc;
+    float acc[Rows] = {};
+#if HM_NEMO_NANO
+    const auto *wr = reinterpret_cast<const nemo::Q8Block *>(w) + size_t(col) * (k / 32);
+#else
+    const auto *wr = reinterpret_cast<const uint16_t *>(w) + size_t(col) * k;
+#endif
+    for (uint32_t i = lane; i < k; i += 32u) {
+#if HM_NEMO_NANO
+        const float value = nemo::q8_value(wr, i);
+#else
+        const float value = nemo::bf16_expand(wr[i]);
+#endif
+#pragma unroll
+        for (unsigned j = 0; j < Rows; ++j)
+            acc[j] = fmaf(x[size_t(row + j) * k + i], value, acc[j]);
+    }
+#pragma unroll
+    for (unsigned j = 0; j < Rows; ++j) {
+        const float sum = n_warp_sum(acc[j]);
+        if (!lane) y[size_t(row + j) * y_stride + col] = sum;
+    }
 }
 // CUDA rms_norm_f32<float, Block, Vpt, true> (ggml-src-ggml-cuda-norm.cu:128-250,
 // dispatch 562-639): float4 groups, Block threads, Vpt float4 loads per thread.
@@ -5015,7 +5041,7 @@ __global__ void k_nemo_hc_read(const float *streams, const float *rd, const floa
         }
     }
 }
-__global__ void k_nemo_hc_write(float *streams, const float *mix, const float *wr,
+__global__ void k_nemo_hc_write(float *streams, const uint8_t *mix, const float *wr,
                                 const float *upd, uint32_t rows, uint32_t width) {
     uint32_t r = blockIdx.x;
     if (r >= rows) return;
@@ -5023,11 +5049,16 @@ __global__ void k_nemo_hc_write(float *streams, const float *mix, const float *w
     float *s1 = streams + (size_t(r) * 3 + 1) * width;
     float *s2 = streams + (size_t(r) * 3 + 2) * width;
     const float *u = upd + size_t(r) * width;
+#if HM_NEMO_NANO
+    const auto *coeff = reinterpret_cast<const _Float16 *>(mix);
+#else
+    const auto *coeff = reinterpret_cast<const float *>(mix);
+#endif
     for (uint32_t i = threadIdx.x; i < width; i += 256u) {
         float a = s0[i], b = s1[i], c = s2[i], x = u[i];
-        s0[i] = nemo::hc_stream_update(mix[0], mix[1], mix[2], wr[0], a, b, c, x);
-        s1[i] = nemo::hc_stream_update(mix[3], mix[4], mix[5], wr[1], a, b, c, x);
-        s2[i] = nemo::hc_stream_update(mix[6], mix[7], mix[8], wr[2], a, b, c, x);
+        s0[i] = nemo::hc_stream_update(coeff[0], coeff[1], coeff[2], wr[0], a, b, c, x);
+        s1[i] = nemo::hc_stream_update(coeff[3], coeff[4], coeff[5], wr[1], a, b, c, x);
+        s2[i] = nemo::hc_stream_update(coeff[6], coeff[7], coeff[8], wr[2], a, b, c, x);
     }
 }
 __global__ void k_nemo_expand(const float *x, float *streams, uint32_t rows, uint32_t width) {
@@ -5331,9 +5362,11 @@ __global__ void k_nemo_mqa(const float *q, const uint8_t *pages, const uint32_t 
         const auto *vb = reinterpret_cast<const uint16_t *>(
             pages + size_t(phys) * page_bytes + size_t(layer) * 131072u + 65536u +
             size_t(off) * 256u * 2u);
-        if (tid < 256u) {
-            sk[tid] = nemo::f16_to_f32(kb[tid]);
-            sv[tid] = nemo::f16_to_f32(vb[tid]);
+        static_assert(nemo::kHeads == 16 || nemo::kHeads == 32);
+#pragma unroll
+        for (unsigned d = tid; d < 256u; d += 8u * nemo::kHeads) {
+            sk[d] = nemo::f16_to_f32(kb[d]);
+            sv[d] = nemo::f16_to_f32(vb[d]);
         }
         __syncthreads();
         float dot = 0.f;
@@ -5394,11 +5427,29 @@ void f32w_mm(const float *x, const float *w, float *y, uint32_t m, uint32_t n, u
     if (m && n && k)
         k_nemo_f32w_mm<<<dim3((n + 3u) / 4u, m), 128, 0, g_stream>>>(x, w, y, m, n, k);
 }
-void bf16w_f32x_mm(const float *x, const uint16_t *w, float *y, uint32_t m, uint32_t n,
-                   uint32_t k, uint32_t y_stride) {
-    if (m && n && k)
-        k_nemo_bf16w_f32x_mm<<<dim3((n + 3u) / 4u, m), 128, 0, g_stream>>>(
-            x, w, y, m, n, k, y_stride);
+#if HM_NEMO_NANO
+void q8_embed(const TensorRef &w, const uint32_t *tokens, float *out, uint32_t rows) {
+    if (rows)
+        k_nemo_q8_embed<<<rows, 256, 0, g_stream>>>(
+            reinterpret_cast<const nemo::Q8Block *>(w.ptr), tokens, out, w.cols);
+}
+#endif
+void nemo_linear(const float *x, const uint8_t *w, float *y, uint32_t m, uint32_t n,
+                 uint32_t k, uint32_t y_stride) {
+    if (!m || !n || !k) return;
+    const uint32_t grid = (n + 3u) / 4u;
+#if HM_NEMO_NANO
+    if (m >= 4) {
+        const uint32_t grouped = m - m % 4u;
+        k_nemo_linear<4><<<dim3(grid, grouped / 4u), 128, 0, g_stream>>>(
+            x, w, y, grouped, n, k, y_stride);
+        if (m == grouped) return;
+        x += size_t(grouped) * k;
+        y += size_t(grouped) * y_stride;
+        m -= grouped;
+    }
+#endif
+    k_nemo_linear<1><<<dim3(grid, m), 128, 0, g_stream>>>(x, w, y, m, n, k, y_stride);
 }
 void rmsnorm_f32(const float *x, const float *w, float *y, uint32_t rows, uint32_t width,
                  float eps) {
@@ -5443,7 +5494,7 @@ void hc_read_norm(const float *streams, const float *read, const float *norm, fl
         k_nemo_hc_read<<<rows, 1024, size_t(width) * 4, g_stream>>>(streams, read, norm, out, rows,
                                                                    width, eps);
 }
-void hc_write(float *streams, const float *mix, const float *write, const float *update_f32,
+void hc_write(float *streams, const uint8_t *mix, const float *write, const float *update_f32,
               uint32_t rows, uint32_t width) {
     if (rows) k_nemo_hc_write<<<rows, 256, 0, g_stream>>>(streams, mix, write, update_f32, rows, width);
 }
@@ -5496,7 +5547,7 @@ void mqa_attention(const float *q, const uint8_t *pages, const uint32_t *tables,
                    const uint32_t *pos, const uint32_t *slot, const int32_t *topk,
                    float *out, uint32_t rows, uint32_t layer, uint32_t page_bytes) {
     if (rows)
-        k_nemo_mqa<<<rows, 256, 0, g_stream>>>(q, pages, tables, pos, slot, topk, out, rows, layer,
+        k_nemo_mqa<<<rows, 8u * nemo::kHeads, 0, g_stream>>>(q, pages, tables, pos, slot, topk, out, rows, layer,
                                                page_bytes);
 }
 void store_weighted_slots(const float *down, const uint32_t *dest, const float *w, float *dst,

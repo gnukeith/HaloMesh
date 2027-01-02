@@ -232,8 +232,8 @@ typedef struct {
     uint32_t mtp_role;
     uint32_t vision_role;
     uint32_t verify_blake3; /* 0 or 1 */
-    /* Native NemoChonk target6: six ordered, nonempty, distinct GGUF split
-     * paths (shard 0..5). Must not be combined with legacy shard fields;
+    /* Ordered, nonempty, distinct GGUF split paths (two for Nano, six for
+     * the default build). Must not be combined with legacy shard fields;
      * mixed requests are rejected. */
     const char *const *gguf_paths;
     uint32_t gguf_count;

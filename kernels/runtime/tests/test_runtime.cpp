@@ -1964,7 +1964,7 @@ static void test_loader_fail_closed() {
     const char *paths[6] = {"/gguf/0", "/gguf/1", "/gguf/2",
                             "/gguf/3", "/gguf/4", "/gguf/5"};
     req.gguf_paths = paths;
-    req.gguf_count = 6;
+    req.gguf_count = nemo::kParts;
     req.text_path = "/legacy/text";
     CHECK(load_shards(e, req, &out) == HM_ENGINE_E_INVALID);
     req.text_path = nullptr;
@@ -1974,9 +1974,9 @@ static void test_loader_fail_closed() {
     req.text_role = 1;
     CHECK(load_shards(e, req, &out) == HM_ENGINE_E_INVALID);
     req.text_role = 0;
-    req.gguf_count = 5;
+    req.gguf_count = nemo::kParts - 1;
     CHECK(load_shards(e, req, &out) == HM_ENGINE_E_INVALID);
-    req.gguf_count = 6;
+    req.gguf_count = nemo::kParts;
     const char *empty[6] = {"/gguf/0", "", "/gguf/2", "/gguf/3", "/gguf/4", "/gguf/5"};
     req.gguf_paths = empty;
     CHECK(load_shards(e, req, &out) == HM_ENGINE_E_INVALID);

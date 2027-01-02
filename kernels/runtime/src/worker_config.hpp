@@ -10,6 +10,10 @@
 #include <unistd.h>
 #include <utility>
 
+#ifndef HM_NEMO_NANO
+#define HM_NEMO_NANO 0
+#endif
+
 namespace {
 
 std::string env_str(const char *name) {
@@ -60,8 +64,14 @@ bool parse_link(const std::string &text, hm_runtime_link_cfg_t *link, uint32_t *
 
 } // namespace
 
+#if HM_NEMO_NANO
+constexpr size_t kGgufParts = 2;
+#else
+constexpr size_t kGgufParts = 6;
+#endif
+
 inline bool parse_gguf_shards(const std::string &raw,
-                              std::array<std::string, 6> *out) {
+                              std::array<std::string, kGgufParts> *out) {
     auto is_space = [](char c) {
         return c == ' ' || c == '\t' || c == '\r' || c == '\n';
     };
@@ -90,7 +100,7 @@ inline int run_configured_rank(hm_engine_status_t (*run)(hm_engine_t *)) {
     std::string mtp_path = env_str("HALOMESH_MTP");
     std::string vision_path = env_str("HALOMESH_VISION");
     std::string gguf_raw = env_str("HALOMESH_GGUF_SHARDS");
-    std::array<std::string, 6> gguf_paths{};
+    std::array<std::string, kGgufParts> gguf_paths{};
     const bool use_gguf = gguf_raw.find_first_not_of(" \t\r\n") != std::string::npos;
     if (use_gguf) {
         if (legacy_shard_env_set()) {
@@ -101,14 +111,16 @@ inline int run_configured_rank(hm_engine_status_t (*run)(hm_engine_t *)) {
         }
         if (!parse_gguf_shards(gguf_raw, &gguf_paths)) {
             std::fprintf(stderr,
-                         "halomesh_worker: HALOMESH_GGUF_SHARDS must list 6 nonempty distinct "
-                         "target GGUF parts\n");
+                         "halomesh_worker: HALOMESH_GGUF_SHARDS must list %zu nonempty distinct "
+                         "target GGUF parts\n",
+                         kGgufParts);
             return 2;
         }
     } else if (index_path.empty() || text_path.empty()) {
         std::fprintf(stderr,
-                     "halomesh_worker: set HALOMESH_GGUF_SHARDS (6 paths) or "
-                     "HALOMESH_INDEX/HALOMESH_TEXT, plus fabric env\n");
+                     "halomesh_worker: set HALOMESH_GGUF_SHARDS (%zu paths) or "
+                     "HALOMESH_INDEX/HALOMESH_TEXT, plus fabric env\n",
+                     kGgufParts);
         return 2;
     }
     hm_engine_config_t cfg{};
@@ -126,7 +138,7 @@ inline int run_configured_rank(hm_engine_status_t (*run)(hm_engine_t *)) {
         std::fprintf(stderr, "hm_engine_create failed: %d\n", int(st));
         return 1;
     }
-    std::array<const char *, 6> gguf_ptrs{};
+    std::array<const char *, kGgufParts> gguf_ptrs{};
     if (use_gguf)
         for (size_t i = 0; i < gguf_paths.size(); ++i) gguf_ptrs[i] = gguf_paths[i].c_str();
     hm_load_shards_req_t req{};
@@ -138,7 +150,7 @@ inline int run_configured_rank(hm_engine_status_t (*run)(hm_engine_t *)) {
     req.expected_bytes[2] = use_gguf ? 0 : env_u64("HALOMESH_VISION_BYTES", 0);
     req.verify_blake3 = uint8_t(env_u64("HALOMESH_VERIFY", 0));
     req.gguf_paths = use_gguf ? gguf_ptrs.data() : nullptr;
-    req.gguf_count = use_gguf ? 6u : 0u;
+    req.gguf_count = use_gguf ? uint32_t(kGgufParts) : 0u;
     hm_load_shards_out_t lout{};
     st = hm_engine_load_shards(eng, &req, &lout);
     if (st != HM_ENGINE_OK) {

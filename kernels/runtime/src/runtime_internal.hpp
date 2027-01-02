@@ -272,7 +272,8 @@ inline float *spec_comp_save_gate(uint8_t *snap, uint32_t cidx) {
     return base + size_t(cidx) * kSpecCompMaxRows * kKVDim;
 }
 
-enum class DType : uint8_t { BF16 = 0, F32 = 1, F8 = 2, I8 = 3, E8M0 = 4, I64 = 5, OTHER = 6 };
+enum class DType : uint8_t { BF16 = 0, F32 = 1, F8 = 2, I8 = 3, E8M0 = 4, I64 = 5, OTHER = 6,
+                             Q8_0 = 7, F16 = 8 };
 
 struct TensorRef {
     const uint8_t *ptr = nullptr;
@@ -1007,6 +1008,15 @@ struct ModelWeights {
     uint64_t engram_total_rows[2] = {0, 0};
     bool engram_cols_loaded[2] = {false, false};
     bool engram_sliced[2]{};
+
+    // An unloaded column array is zero-initialized. Column zero is a real
+    // ownership bit only when the loader actually supplied an Engram table.
+    uint32_t engram_column_mask(unsigned layer) const {
+        if (!engram_cols_loaded[layer]) return 0;
+        uint32_t mask = 0;
+        for (auto col : engram_cols[layer]) mask |= 1u << col;
+        return mask;
+    }
 
     struct Meta {
         uint64_t resident_bytes = 0;

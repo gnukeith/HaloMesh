@@ -32,7 +32,10 @@ constexpr uint64_t kNemoSequenceStateBytes =
 
 struct NemoWorkspaceLayout {
     uint64_t off_streams = 0, off_x = 0, off_shortcut = 0, off_cur = 0;
-    uint64_t off_embed_bf16 = 0, off_f32_full = 0, off_f32_temp = 0, off_f32_local = 0;
+#if !HM_NEMO_NANO
+    uint64_t off_embed_bf16 = 0;
+#endif
+    uint64_t off_f32_full = 0, off_f32_temp = 0, off_f32_local = 0;
     uint64_t off_gate_full = 0, off_f32_gate = 0, off_alpha = 0, off_beta = 0;
     uint64_t off_qbuf = 0, off_mixed = 0, off_gdp_out = 0, off_expert_dest = 0;
     uint64_t off_routed = 0, off_expert_in = 0, off_expert_mid = 0, off_expert_down = 0;
@@ -57,17 +60,24 @@ NemoWorkspaceLayout nemo_workspace_layout() {
     out.off_x = take(sz_x);
     out.off_shortcut = take(sz_x);
     out.off_cur = take(sz_x);
+#if !HM_NEMO_NANO
     out.off_embed_bf16 = take(rows * nemo::kD * 2);
+#endif
     out.off_f32_full = take(sz_x);
     out.off_f32_temp = take(sz_x);
-    out.off_f32_local = take(rows * 7520 * 4);
+    constexpr uint32_t local_cols = ((nemo::kDenseF + 95) / 96) * 32;
+    static_assert(nemo::kDenseF >= nemo::kGdpR * nemo::kGdpH * nemo::kGdpD &&
+                  nemo::kDenseF >= nemo::kAttnDim && nemo::kDenseF >= nemo::kMoeF);
+    static_assert(nemo::kConvCh >= (nemo::kTopK + 1) * nemo::kLatent &&
+                  nemo::kConvCh >= nemo::kDenseF);
+    out.off_f32_local = take(rows * local_cols * 4);
     out.off_gate_full = take(rows * 512 * 4);
-    out.off_f32_gate = take(rows * 2560 * 4);
-    out.off_alpha = take(rows * 40 * 4);
-    out.off_beta = take(rows * 120 * 4);
+    out.off_f32_gate = take(rows * nemo::kGdpH * nemo::kGdpV * 4);
+    out.off_alpha = take(rows * nemo::kGdpH * 4);
+    out.off_beta = take(rows * nemo::kGdpH * nemo::kGdpR * 4);
     out.off_qbuf = take(rows * nemo::kAttnDim * 4);
     out.off_mixed = take(rows * nemo::kConvCh * 4);
-    out.off_gdp_out = take(rows * 2560 * 4);
+    out.off_gdp_out = take(rows * nemo::kGdpH * nemo::kGdpV * 4);
     out.off_expert_dest = take(sz_row);
     out.off_routed = take(rows * nemo::kLatent * 4);
     out.off_expert_in = take(rows * nemo::kLatent * 4);
@@ -75,7 +85,7 @@ NemoWorkspaceLayout nemo_workspace_layout() {
     out.off_expert_down = take(rows * nemo::kLatent * 4);
     out.off_expert_rows = take(sz_row);
     out.off_expert_w = take(sz_row);
-    out.off_idx_w = take(rows * 8 * 4);
+    out.off_idx_w = take(rows * nemo::kIdxHeads * 4);
     out.off_idx_topk = take(rows * 2048 * 4);
     out.off_idx_scores = take(32ull << 20);
     out.off_row_pos = take(sz_row);
@@ -198,7 +208,13 @@ static TensorRef bind_ref(uint8_t *dev, const nemo::TensorMeta &t, const nemo::R
     TensorRef tr{};
     tr.ptr = dev;
     tr.bytes = rs.bytes;
-    tr.dtype = t.dtype == nemo::kGgufF32 ? DType::F32 : DType::BF16;
+    switch (t.dtype) {
+    case nemo::kGgufF32: tr.dtype = DType::F32; break;
+    case nemo::kGgufBF16: tr.dtype = DType::BF16; break;
+    case nemo::kGgufF16: tr.dtype = DType::F16; break;
+    case nemo::kGgufQ8_0: tr.dtype = DType::Q8_0; break;
+    default: return {};
+    }
     tr.axis = axis;
     tr.rows = rs.rows;
     tr.cols = rs.cols;
@@ -374,14 +390,18 @@ hm_engine_status_t nemo_load_shards(Engine &e, const hm_load_shards_req_t &req,
         const auto &t = *b.t;
         const auto &rs = b.rs;
         uint8_t *dst = model->arena_host + b.off;
-        const uint32_t esz = t.dtype == nemo::kGgufF32 ? 4 : 2;
         if (b.split == nemo::Split::Full || rs.src_row_stride == 1) {
             if (!pread_full(fds[t.shard], dst, rs.bytes, rs.src_off)) return HM_ENGINE_E_LOAD;
             nvme += rs.bytes;
         } else {
             // Column slice: copy local contiguous columns for every row in chunks.
             const uint32_t K = uint32_t(t.dims[0]);
-            const uint32_t src_row = K * esz, take = rs.cols * esz;
+            const uint32_t src_row = nemo::row_bytes(t.dtype, K);
+            const uint32_t take = rs.src_row_bytes;
+            const uint64_t skip = rs.src_off - t.abs_off;
+            if (!take || take > src_row || skip > src_row - take ||
+                rs.bytes != uint64_t(rs.rows) * take)
+                return HM_ENGINE_E_LOAD;
             const uint32_t chunk = std::max(1u, (1u << 20) / std::max(1u, src_row));
             if (size_t(chunk) * src_row > nemo::kNemoLoadScratchBytes)
                 return HM_ENGINE_E_PROTOCOL;
@@ -393,7 +413,7 @@ hm_engine_status_t nemo_load_shards(Engine &e, const hm_load_shards_req_t &req,
                     return HM_ENGINE_E_LOAD;
                 for (uint32_t r = 0; r < n; ++r)
                     std::memcpy(dst + size_t(r0 + r) * take,
-                                scratch.data() + size_t(r) * src_row + size_t(rs.col_off) * esz,
+                                scratch.data() + size_t(r) * src_row + skip,
                                 take);
                 nvme += size_t(n) * src_row;
             }
@@ -465,6 +485,12 @@ hm_engine_status_t nemo_load_shards(Engine &e, const hm_load_shards_req_t &req,
     };
     model->embed = get("token_embd.weight");
     model->head = get("output.weight");
+#if HM_NEMO_NANO
+    // The embedding gather consumes precisely one block-aligned column slice.
+    if (model->embed.replicated || model->embed.cols != nemo::kD / 3 ||
+        model->embed.col_off != rank * model->embed.cols)
+        return HM_ENGINE_E_LOAD;
+#endif
     model->out_norm = get("output_norm.weight");
     model->hc_head = get("hc_head_read.weight");
     int ai = 0;
@@ -639,7 +665,10 @@ hm_engine_status_t nemo_workspace_init(Engine &e) {
     auto *base = e.ws;
 #define NEMO_SET(field, type) ws->field = reinterpret_cast<type *>(base + layout.off_##field)
     NEMO_SET(streams, float); NEMO_SET(x, float); NEMO_SET(shortcut, float);
-    NEMO_SET(cur, float); NEMO_SET(embed_bf16, uint16_t);
+    NEMO_SET(cur, float);
+#if !HM_NEMO_NANO
+    NEMO_SET(embed_bf16, uint16_t);
+#endif
     NEMO_SET(f32_full, float); NEMO_SET(f32_temp, float); NEMO_SET(f32_local, float);
     NEMO_SET(gate_full, float); NEMO_SET(f32_gate, float); NEMO_SET(alpha, float);
     NEMO_SET(beta, float); NEMO_SET(qbuf, float);
@@ -845,11 +874,11 @@ static hm_engine_status_t nemo_ordered_route_reduce(Engine &e, NemoScratch &ws,
     const size_t qbuf_cap = size_t(rows) * nemo::kAttnDim * sizeof(float);
     const size_t map_cap = size_t(4) * nemo::kD * sizeof(float);
     uint32_t chunk_rows = nemo::ordered_route_chunk_rows(ws.ag_bytes);
-    if (!chunk_rows || size_t(chunk_rows) * nemo::kTopK * sizeof(uint32_t) > map_cap)
-        return HM_ENGINE_E_CAPACITY;
+    chunk_rows = std::min(chunk_rows, uint32_t(map_cap / (nemo::kTopK * sizeof(uint32_t))));
+    if (!chunk_rows) return HM_ENGINE_E_CAPACITY;
     float *gathered = nullptr;
     size_t gathered_cap = 0;
-    if (size_t(rows) * bytes_per_row <= head_cap) {
+    if (rows <= chunk_rows && size_t(rows) * bytes_per_row <= head_cap) {
         chunk_rows = rows;
         gathered = ws.head_full;
         gathered_cap = head_cap;
@@ -899,16 +928,16 @@ static hm_engine_status_t nemo_ordered_route_reduce(Engine &e, NemoScratch &ws,
     return HM_ENGINE_OK;
 }
 
-// F32 activation input, BF16 weight: F32 result at dst_stride/dst_col.
+// F32 activation input, native packed weight: F32 result at dst_stride/dst_col.
 static hm_engine_status_t lin_f32x(Engine &e, NemoScratch &ws, const TensorRef &w,
                                    const float *x, uint32_t rows, float *full,
                                    uint32_t dst_stride, uint32_t dst_col) {
-    const auto *wp = reinterpret_cast<const uint16_t *>(w.ptr);
+    const auto *wp = w.ptr;
     if (w.replicated) {
-        ops::bf16w_f32x_mm(x, wp, full + dst_col, rows, w.rows, w.cols, dst_stride);
+        ops::nemo_linear(x, wp, full + dst_col, rows, w.rows, w.cols, dst_stride);
         return HM_ENGINE_OK;
     }
-    ops::bf16w_f32x_mm(x, wp, ws.f32_local, rows, w.rows, w.cols, w.rows);
+    ops::nemo_linear(x, wp, ws.f32_local, rows, w.rows, w.cols, w.rows);
     return nemo_gather(e, ws, ws.f32_local, w.rows, 0, rows, w.glob_rows, full + dst_col,
                        dst_stride);
 }
@@ -955,7 +984,7 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
             sm.prefix.cuts != PrefixCuts{})
             return HM_ENGINE_E_PROTOCOL;
     if (plan.spec_verify) return HM_ENGINE_E_PROTOCOL; // target-only; no MTP/external verify yet
-    if (plan.n_image_rows || plan.flags & 4u) return HM_ENGINE_E_INVALID; // text-only target6
+    if (plan.n_image_rows || plan.flags & 4u) return HM_ENGINE_E_INVALID; // text-only GGUF
     if (plan.rows.size() > ws.rows || plan.rows.size() > kMaxRows ||
         plan.slots.size() > HM_STEP_MAX_SLOTS) return HM_ENGINE_E_CAPACITY;
     const uint32_t rows = uint32_t(plan.rows.size());
@@ -1049,6 +1078,12 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
         hipMemcpyAsync(ws.runs, run_d, nruns * sizeof(NemoRun), hipMemcpyHostToDevice, stream) != hipSuccess)
         return HM_ENGINE_E_HIP;
     hm_engine_status_t st = HM_ENGINE_OK;
+#if HM_NEMO_NANO
+    // Keep the exact product of each signed byte and its binary16 scale.
+    ops::q8_embed(w.embed, ws.row_tok, ws.f32_local, rows);
+    st = nemo_gather(e, ws, ws.f32_local, w.embed.cols, 0, rows, nemo::kD, ws.x, nemo::kD);
+    if (st != HM_ENGINE_OK) return st;
+#else
     // Embedding: local BF16 columns allgather, exact BF16->F32 cast, repeat streams.
     ops::fill_zero(ws.embed_bf16, size_t(rows) * nemo::kD * 2);
     ops::embed_gather(w.embed, rows, ws.row_tok, ws.embed_bf16, nemo::kD);
@@ -1056,6 +1091,7 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
                      nemo::kD);
     if (st != HM_ENGINE_OK) return st;
     ops::cast_bf16_f32(ws.embed_bf16, ws.x, size_t(rows) * nemo::kD);
+#endif
     ops::expand_streams(ws.x, ws.streams, rows);
     hm_context ctx = hm_context{e.stream, e.device_error};
     float *gate_h = host.gate;
@@ -1115,7 +1151,12 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
                                    nemo::kD, w.meta.idx_eps);
                 st = lin_f32x(e, ws, L.idx_qb, ws.cur, rows, ws.qbuf, nemo::kIdxProjDim, 0);
                 if (st != HM_ENGINE_OK) return st;
+#if HM_NEMO_NANO
+                ops::nemo_linear(ws.x, L.idx_proj.ptr, ws.idx_w, rows, nemo::kIdxHeads,
+                                  nemo::kD, nemo::kIdxHeads);
+#else
                 ops::f32w_mm(ws.x, pf(L.idx_proj), ws.idx_w, rows, nemo::kIdxHeads, nemo::kD);
+#endif
                 ops::scale_f32(ws.idx_w, size_t(rows) * nemo::kIdxHeads, nemo::kIdxProjScale);
             }
             ops::kv_store_f16(ws.f32_full, ws.f32_full + kOffV, ws.f32_full + kOffIdxK, nemo::kD,
@@ -1141,7 +1182,7 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
             st = lin_f32x(e, ws, L.ao, ws.mixed, rows, ws.f32_full, nemo::kD, 0);
             if (st != HM_ENGINE_OK) return st;
         }
-        ops::hc_write(ws.streams, pf(L.hc_attn_mix), pf(L.hc_attn_write), ws.f32_full, rows,
+        ops::hc_write(ws.streams, L.hc_attn_mix.ptr, pf(L.hc_attn_write), ws.f32_full, rows,
                        nemo::kD);
         if (!L.has_ffn) continue;
         ops::hc_read_norm(ws.streams, pf(L.hc_ffn_read), pf(L.ffn_norm), ws.cur, rows, nemo::kD,
@@ -1216,16 +1257,16 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
             st = lin_f32x(e, ws, L.latent_up, ws.mixed, rows, ws.f32_full, nemo::kD, 0);
             if (st != HM_ENGINE_OK) return st;
             // Shared expert: row-split up local, col-split down local, allreduce sum.
-            ops::bf16w_f32x_mm(ws.cur, reinterpret_cast<const uint16_t *>(L.sh_up.ptr),
+            ops::nemo_linear(ws.cur, L.sh_up.ptr,
                                ws.f32_local, rows, L.sh_up.rows, L.sh_up.cols, L.sh_up.rows);
             ops::relu2_f32_inplace(ws.f32_local, size_t(rows) * L.sh_up.rows);
-            ops::bf16w_f32x_mm(ws.f32_local, reinterpret_cast<const uint16_t *>(L.sh_down.ptr),
+            ops::nemo_linear(ws.f32_local, L.sh_down.ptr,
                                ws.f32_temp, rows, L.sh_down.rows, L.sh_down.cols, L.sh_down.rows);
             st = allreduce_f32(e, ws.f32_temp, rows * nemo::kD);
             if (st != HM_ENGINE_OK) return st;
             ops::add_f32_inplace(ws.f32_full, ws.f32_temp, size_t(rows) * nemo::kD);
         }
-        ops::hc_write(ws.streams, pf(L.hc_ffn_mix), pf(L.hc_ffn_write), ws.f32_full, rows,
+        ops::hc_write(ws.streams, L.hc_ffn_mix.ptr, pf(L.hc_ffn_write), ws.f32_full, rows,
                        nemo::kD);
     }
     ops::hc_read_norm(ws.streams, pf(w.hc_head), pf(w.out_norm), ws.x, rows, nemo::kD,
@@ -1244,7 +1285,7 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
         if (hipMemcpyAsync(ws.expert_rows, rid, cnt * 4, hipMemcpyHostToDevice, stream) != hipSuccess)
             return HM_ENGINE_E_HIP;
         ops::gather_rows_f32(ws.x, nemo::kD, ws.expert_rows, cnt, ws.head_x);
-        ops::bf16w_f32x_mm(ws.head_x, reinterpret_cast<const uint16_t *>(head_w.ptr),
+        ops::nemo_linear(ws.head_x, head_w.ptr,
                            ws.head_local, cnt, head_w.rows, head_w.cols, head_w.rows);
         st = nemo_gather(e, ws, ws.head_local, head_w.rows, 0, cnt, head_w.glob_rows, ws.head_full,
                          head_w.glob_rows);

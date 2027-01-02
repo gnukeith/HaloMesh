@@ -824,6 +824,42 @@ void test_nemo_cancel_before_revoke() {
     }
 }
 
+void test_nemo_revoke_after_peer_drains() {
+    for (unsigned rank = 0; rank < HM_ENGINE_WORLD_SIZE; ++rank) {
+        reset_mock();
+        hm_engine e;
+        setup_native(e);
+        e.cfg.rank = rank;
+        for (uint32_t id : {88u, 89u}) {
+            auto *s = seq_lookup(e, id, true);
+            CHECK(s && s->nemo);
+            if (!s || !s->nemo) return;
+            fill_recurrent_state(*s);
+            s->pages[0] = acquire_page(e);
+            CHECK(s->pages[0] == id - 88);
+            s->processed = kWindow;
+        }
+        StepPlan cancel;
+        auto &slot = cancel.slots.emplace_back();
+        slot.kind = 3;
+        slot.seq_id = 88;
+        CHECK(nemo_forward_execute(e, cancel, nullptr, nullptr) == HM_ENGINE_OK);
+        CHECK(!e.seqs.contains(88) && e.seqs.contains(89));
+        CHECK(!e.kv_page_refcount[0] && e.kv_page_refcount[1] == 1);
+        CHECK(filled(e.kv_pages, nemo::kPageBytes, 0));
+        CHECK(purge_prefixes(e, 700, ScopeOp::Revoke) == HM_ENGINE_E_PROTOCOL);
+        CHECK(filled(e.seqs.at(89)->nemo->state, kStateBytes, 0x5a));
+        CHECK(filled(e.kv_pages + nemo::kPageBytes, nemo::kPageBytes, 0xa5));
+        slot.seq_id = 89;
+        CHECK(nemo_forward_execute(e, cancel, nullptr, nullptr) == HM_ENGINE_OK);
+        CHECK(e.seqs.empty() && !e.kv_page_refcount[1]);
+        CHECK(filled(e.kv_pages, 2 * nemo::kPageBytes, 0));
+        CHECK(purge_prefixes(e, 700, ScopeOp::Revoke) == HM_ENGINE_OK);
+        CHECK(workspace_free(e));
+        CHECK(allocations_freed_and_zero() && !pending_frees && !unwiped_frees);
+    }
+}
+
 void test_nemo_kv_wipe_failure() {
     reset_mock();
     Engine e;
@@ -919,7 +955,13 @@ void test_host_lifetime() {
 
 void test_workspace_bounds() {
     reset_mock();
+#if HM_NEMO_NANO
+    CHECK(nemo_workspace_bytes() == 2064646144ull);
+    CHECK(nemo::kPageBytes == 1310720u);
+    CHECK(nemo::kNemoConvBytes + nemo::kNemoStateBytes == 56819712ull);
+#else
     CHECK(nemo_workspace_bytes() == 3688890368ull);
+#endif
     Engine e;
     e.w.nemo = std::make_unique<NemoModel>();
     e.hip_graphs = false;
@@ -1042,15 +1084,38 @@ void test_native_cleanup_retry() {
     }
 }
 
+void test_readiness_column_masks() {
+    Engine e;
+    e.w.nemo = std::make_unique<NemoModel>();
+    CHECK(e.w.engram_column_mask(0) == 0 && e.w.engram_column_mask(1) == 0);
+    // Even partially populated metadata must not publish an unloaded table.
+    e.w.engram_cols[1][0] = 9;
+    CHECK(e.w.engram_column_mask(1) == 0);
+    e.w.nemo.reset();
+    uint32_t all = 0;
+    for (unsigned rank = 0; rank < 3; ++rank) {
+        e.w.engram_cols_loaded[0] = true;
+        for (unsigned i = 0; i < 8; ++i) e.w.engram_cols[0][i] = rank * 8 + i;
+        const uint32_t mask = e.w.engram_column_mask(0);
+        CHECK(mask == (0xffu << (rank * 8)));
+        CHECK((all & mask) == 0);
+        all |= mask;
+    }
+    CHECK(all == (1u << HM_ENGRAM_COLS) - 1);
+    CHECK(e.w.engram_column_mask(1) == 0);
+}
+
 } // namespace
 
 int main() {
+    test_readiness_column_masks();
     test_workspace_bounds();
     test_nemo_budget_sequence();
     test_route_order();
     test_host_lifetime();
     test_native_revoke();
     test_nemo_cancel_before_revoke();
+    test_nemo_revoke_after_peer_drains();
     test_nemo_kv_wipe_failure();
     test_native_cleanup_retry();
     test_reset_release_checked();

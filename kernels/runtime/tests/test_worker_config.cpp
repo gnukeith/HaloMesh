@@ -127,8 +127,24 @@ Env base_env() {
     };
 }
 
-void add_gguf(Env &env, const char *raw) {
+void add_gguf(Env &env, const std::string &raw) {
     env.emplace_back("HALOMESH_GGUF_SHARDS", raw);
+}
+
+std::vector<std::string> shard_paths(size_t count, const std::string &suffix) {
+    std::vector<std::string> paths;
+    for (size_t i = 0; i < count; ++i)
+        paths.push_back("/a/" + std::to_string(i) + suffix);
+    return paths;
+}
+
+std::string join_shards(const std::vector<std::string> &paths) {
+    std::string raw;
+    for (size_t i = 0; i < paths.size(); ++i) {
+        if (i) raw += ',';
+        raw += paths[i];
+    }
+    return raw;
 }
 
 void expect_reject(const char *name, const Env &env, const char *needle) {
@@ -183,7 +199,19 @@ void hm_engine_destroy(hm_engine_t *) {}
 }
 
 int main() {
-    std::array<std::string, 6> parsed{};
+    std::array<std::string, kGgufParts> parsed{};
+#if HM_NEMO_NANO
+    static_assert(kGgufParts == 2);
+    require(parse_gguf_shards(" a , b ", &parsed), "parse trims two paths");
+    require(parsed[0] == "a" && parsed[1] == "b", "parsed path contents");
+    require(!parse_gguf_shards("a", &parsed), "reject one path");
+    require(!parse_gguf_shards("a,b,c", &parsed), "reject three paths");
+    require(!parse_gguf_shards("a,b,c,d,e,f", &parsed), "reject six paths");
+    require(!parse_gguf_shards("a,", &parsed), "reject trailing comma");
+    require(!parse_gguf_shards(",b", &parsed), "reject leading comma");
+    require(!parse_gguf_shards("a,a", &parsed), "reject duplicate path");
+#else
+    static_assert(kGgufParts == 6);
     require(parse_gguf_shards(" a , b ,c,d,e,f ", &parsed), "parse trims six paths");
     require(parsed[0] == "a" && parsed[5] == "f", "parsed path contents");
     require(!parse_gguf_shards("a,b,c,d,e", &parsed), "reject five paths");
@@ -192,9 +220,17 @@ int main() {
     require(!parse_gguf_shards("a,b,c,d,e,", &parsed), "reject trailing comma");
     require(!parse_gguf_shards(",b,c,d,e,f", &parsed), "reject leading comma");
     require(!parse_gguf_shards("a,a,c,d,e,f", &parsed), "reject duplicate path");
+#endif
 
     Env gguf_env = base_env();
-    add_gguf(gguf_env, " /a/0.gguf , /a/1.gguf,/a/2.gguf,/a/3.gguf,/a/4.gguf,/a/5.gguf ");
+    auto good_paths = shard_paths(kGgufParts, ".gguf");
+    std::string spaced_paths;
+    for (size_t i = 0; i < good_paths.size(); ++i) {
+        if (i) spaced_paths += ',';
+        spaced_paths += (i == 0 || i + 1 == good_paths.size()) ? " " + good_paths[i] + " "
+                                                                : good_paths[i];
+    }
+    add_gguf(gguf_env, spaced_paths);
     gguf_env.emplace_back("HALOMESH_RANK", "2");
     gguf_env.emplace_back("HALOMESH_NODE_ID", "2");
     RunResult result = run_case(gguf_env);
@@ -203,14 +239,19 @@ int main() {
     require_contains(result.log, "create abi=4 rank=2 world=3\n", "GGUF create ABI");
     require_contains(result.log, "create.index=<null>\n", "GGUF has no legacy index");
     require_contains(result.log, "create.tokenizer=<null>\n", "GGUF has no legacy tokenizer");
-    require_contains(result.log,
-                     "load gguf_count=6 text=<null> mtp=<null> vision=<null> bytes=0,0,0 verify=0\n",
-                     "GGUF load request fields");
-    for (int i = 0; i < 6; ++i) {
-        char key[32];
-        std::snprintf(key, sizeof(key), "load.gguf%d=/a/%d.gguf\n", i, i);
+    std::string load_line =
+        "load gguf_count=" + std::to_string(kGgufParts) +
+        " text=<null> mtp=<null> vision=<null> bytes=0,0,0 verify=0\n";
+    require_contains(result.log, load_line, "GGUF load request fields");
+    for (size_t i = 0; i < kGgufParts; ++i) {
+        char key[64];
+        std::snprintf(key, sizeof(key), "load.gguf%zu=/a/%zu.gguf\n", i, i);
         require_contains(result.log, key, "GGUF ordered shard path");
     }
+#if HM_NEMO_NANO
+    require(result.log.find("load.gguf2") == std::string::npos,
+            "Nano GGUF load must contain exactly two paths");
+#endif
     require_contains(result.log, "fabric abi=4 node=2 qps=2\n", "GGUF fabric config");
 
     Env legacy_env = base_env();
@@ -237,44 +278,65 @@ int main() {
     require(result.code == 0, "blank GGUF preserves legacy");
     require_contains(result.log, "load gguf_count=0 text=/text", "blank GGUF legacy load");
 
+    const std::string expected_count = std::to_string(kGgufParts);
+    const std::string count_needle = "must list " + expected_count;
+    const std::string distinct_needle = expected_count + " nonempty distinct";
+    const std::string valid_plain = join_shards(shard_paths(kGgufParts, ""));
+
     Env env;
     env = base_env();
-    add_gguf(env, "/a/0,/a/1,/a/2,/a/3,/a/4");
-    expect_reject("five GGUF paths", env, "must list 6");
+    add_gguf(env, join_shards(shard_paths(kGgufParts - 1, "")));
+    expect_reject("too few GGUF paths", env, count_needle.c_str());
 
     env = base_env();
-    add_gguf(env, "/a/0,/a/1,/a/2,/a/3,/a/4,/a/5,/a/6");
-    expect_reject("seven GGUF paths", env, "must list 6");
+    add_gguf(env, join_shards(shard_paths(kGgufParts + 1, "")));
+    expect_reject("too many GGUF paths", env, count_needle.c_str());
 
-    env = base_env();
-    add_gguf(env, "/a/0,,/a/2,/a/3,/a/4,/a/5");
-    expect_reject("empty GGUF segment", env, "6 nonempty distinct");
-
-    env = base_env();
-    add_gguf(env, "/a/0,/a/1,/a/2,/a/3,/a/4,");
-    expect_reject("trailing GGUF comma", env, "6 nonempty distinct");
-
-    env = base_env();
-    add_gguf(env, "/a/0, ,/a/2,/a/3,/a/4,/a/5");
-    expect_reject("whitespace GGUF segment", env, "6 nonempty distinct");
-
-    env = base_env();
-    add_gguf(env, "/a/0,/a/0,/a/2,/a/3,/a/4,/a/5");
-    expect_reject("duplicate GGUF path", env, "6 nonempty distinct");
-
+#if HM_NEMO_NANO
     env = base_env();
     add_gguf(env, "/a/0,/a/1,/a/2,/a/3,/a/4,/a/5");
+    expect_reject("six GGUF paths on Nano", env, count_needle.c_str());
+#else
+    env = base_env();
+    add_gguf(env, "/a/0,/a/1");
+    expect_reject("two GGUF paths on default", env, count_needle.c_str());
+#endif
+
+    auto bad = shard_paths(kGgufParts, "");
+    bad[1].clear();
+    env = base_env();
+    add_gguf(env, join_shards(bad));
+    expect_reject("empty GGUF segment", env, distinct_needle.c_str());
+
+    env = base_env();
+    add_gguf(env, valid_plain + ",");
+    expect_reject("trailing GGUF comma", env, distinct_needle.c_str());
+
+    bad = shard_paths(kGgufParts, "");
+    bad[1] = " ";
+    env = base_env();
+    add_gguf(env, join_shards(bad));
+    expect_reject("whitespace GGUF segment", env, distinct_needle.c_str());
+
+    bad = shard_paths(kGgufParts, "");
+    bad[1] = bad[0];
+    env = base_env();
+    add_gguf(env, join_shards(bad));
+    expect_reject("duplicate GGUF path", env, distinct_needle.c_str());
+
+    env = base_env();
+    add_gguf(env, valid_plain);
     env.emplace_back("HALOMESH_INDEX", "/idx");
     env.emplace_back("HALOMESH_TEXT", "/text");
     expect_reject("GGUF with legacy index and text", env, "cannot be combined");
 
     env = base_env();
-    add_gguf(env, "/a/0,/a/1,/a/2,/a/3,/a/4,/a/5");
+    add_gguf(env, valid_plain);
     env.emplace_back("HALOMESH_MTP", "/mtp");
     expect_reject("GGUF with legacy mtp", env, "cannot be combined");
 
     env = base_env();
-    add_gguf(env, "/a/0,/a/1,/a/2,/a/3,/a/4,/a/5");
+    add_gguf(env, valid_plain);
     env.emplace_back("HALOMESH_TEXT_BYTES", "1");
     expect_reject("GGUF with legacy byte expectation", env, "cannot be combined");
 
