@@ -534,6 +534,7 @@ pub struct PrefixCache {
     user_kv_used: HashMap<u32, u64>,
     warm_pins: HashMap<u32, VecDeque<u64>>,
     pending_purge: HashSet<u32>,
+    backend_purges: HashMap<u32, usize>,
     divergence: PrefixDivergenceTracker,
     next_page_slot: u32,
     next_checkpoint_id: u64,
@@ -560,6 +561,7 @@ impl PrefixCache {
             user_kv_used: HashMap::new(),
             warm_pins: HashMap::new(),
             pending_purge: HashSet::new(),
+            backend_purges: HashMap::new(),
             divergence: PrefixDivergenceTracker::default(),
             next_page_slot: 1,
             next_checkpoint_id: 1,
@@ -1218,8 +1220,24 @@ impl PrefixCache {
         self.user_used(owner)
     }
 
+    // Local reclamation and engine acknowledgement are independent. A failed
+    // purge keeps its fence for the lifetime of this backend, even when the
+    // last local reader drops or another revocation on this owner succeeds.
+    pub(crate) fn begin_backend_purge(&mut self, owner: u32) {
+        *self.backend_purges.entry(owner).or_default() += 1;
+    }
+
+    pub(crate) fn acknowledge_backend_purge(&mut self, owner: u32) {
+        if let Some(n) = self.backend_purges.get_mut(&owner) {
+            *n -= 1;
+            if *n == 0 {
+                self.backend_purges.remove(&owner);
+            }
+        }
+    }
+
     pub fn is_purge_pending(&self, owner: u32) -> bool {
-        self.pending_purge.contains(&owner)
+        self.pending_purge.contains(&owner) || self.backend_purges.contains_key(&owner)
     }
 
     pub fn observe_prefix_divergence(
@@ -1482,6 +1500,40 @@ pub fn prefix_digest(tokens: &[u32], tokenizer: [u8; 32], model: u64, owner: u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_local_reader_cannot_acknowledge_an_engine_purge() {
+        let budget = Arc::new(Mutex::new(
+            MemoryBudget::new(256 * 1024 * 1024, 1_000_000, 1_000_000).expect("budget"),
+        ));
+        let mut cache = PrefixCache::new(budget);
+        let tok = [7; 32];
+        let checkpoint = cache
+            .insert_checkpoint(9, 1, tok, vec![1, 2, 3])
+            .expect("insert");
+        let hit = cache
+            .acquire_prefix(9, 1, tok, &[1, 2, 3])
+            .expect("lookup")
+            .expect("hit");
+        assert_eq!(hit.checkpoint_id, checkpoint);
+        cache.begin_backend_purge(9);
+        cache.begin_backend_purge(9);
+        cache.purge_user(9).expect("local purge");
+        cache
+            .release_checkpoint(9, checkpoint)
+            .expect("last reader");
+        assert!(cache.is_purge_pending(9));
+        cache.acknowledge_backend_purge(9);
+        assert!(cache.is_purge_pending(9));
+        assert!(!cache.is_purge_pending(10));
+        assert!(matches!(
+            cache.insert_checkpoint(9, 1, tok, vec![4]),
+            Err(PrefixError::AccessDenied)
+        ));
+        cache.acknowledge_backend_purge(9);
+        assert!(!cache.is_purge_pending(9));
+        assert!(!cache.contains_complete(9, 1, tok, &[1, 2, 3]));
+    }
 
     #[test]
     fn budget_exhaustion_and_underflow_fail_closed() {

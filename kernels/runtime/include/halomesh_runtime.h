@@ -104,6 +104,14 @@ HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_images(
 HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_images_scoped(
     hm_engine_t *eng, uint32_t seq_id, uint64_t scope_hash,
     const hm_runtime_image_t *images, uint32_t n_images);
+/* Rank zero, optional. Start the next submitted image with *cursor = 0.
+ * Each call finishes at most one layer. Pass back the updated cursor after
+ * servicing decode/purge. When *ready is 1, place this image first in the
+ * next image batch. Text-only steps may run between calls. One image may be
+ * staged at a time. Cancel its sequence or purge to discard the cursor.
+ * Any scope purge clears shared scratch and invalidates outstanding cursors. */
+HM_RUNTIME_API hm_engine_status_t hm_engine_vision_slice(
+    hm_engine_t *eng, uint32_t seq_id, uint64_t *cursor, uint32_t *ready);
 HM_RUNTIME_API hm_engine_status_t hm_engine_purge_scope(
     hm_engine_t *eng, uint64_t scope_hash);
 HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_sampling(

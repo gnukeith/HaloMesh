@@ -310,6 +310,12 @@ struct SampleParams {
 struct Tok;
 
 struct ImageStore {
+    ImageStore() = default;
+    ImageStore(const ImageStore &) = default;
+    ImageStore(ImageStore &&) noexcept = default;
+    ImageStore &operator=(ImageStore &&) noexcept = default;
+    ~ImageStore() { if (!bytes.empty()) explicit_bzero(bytes.data(), bytes.size()); }
+
     uint64_t scope_hash = 0;
     std::vector<uint8_t> bytes;
     std::string media_type;
@@ -365,6 +371,15 @@ constexpr unsigned kVisionChunk = 2048;
 constexpr size_t kVisionSlotBytes = 1024*kHidden*2;
 constexpr size_t kVisionUploadBytes = 10240*608*2;
 constexpr size_t kVisionScratchBytes = 13504*10240+18432*1024+39424*kVisionChunk+4096;
+constexpr unsigned kVisionLayers = 32;
+// step_mu protects this continuation. Never retain a pointer into a sequence
+// across a yield. Purge can destroy the owning image at any boundary.
+struct VisionStage {
+    uint64_t cursor = 0;
+    uint32_t seq_id = 0, next = 0, policy = 0;
+    int h = 0, w = 0, vh = 0, vw = 0;
+    PrefixDigest key{};
+};
 struct VisionCache {
     struct Entry {
         PrefixDigest digest{};
@@ -373,6 +388,9 @@ struct VisionCache {
         uint64_t scope_hash = 0;
     };
     std::array<Entry,64> entries{};
+    // All readers, producers and purges serialize under step_mu.
+    std::array<uint32_t,64> pins{};
+    uint64_t epoch = 0;
     uint32_t capacity = 32;
     uint64_t clock = 0;
     uint16_t *data = nullptr;
@@ -1026,6 +1044,8 @@ struct Engine {
     uint16_t *dfly_window = nullptr, *dfly_staged = nullptr;
     PrefixDigest manifest{}, index_digest{}, draft_digest{};
     VisionCache vision_cache;
+    VisionStage vision_stage;
+    uint64_t vision_serial = 0;
     uint32_t vision_wmma = 0, vision_slice = 0;
     void *vision_upload = nullptr;
     void *vision_scratch = nullptr;
@@ -1655,8 +1675,9 @@ void tokenizer_text(Engine &e, SeqState &seq, uint32_t token_id, std::string *ou
 bool image_decode_plan(const uint8_t *bytes, size_t len, const char *media_type, int *n_llm_h,
                        int *n_llm_w, int *n_vit_h, int *n_vit_w, uint16_t **patches_host);
 hm_engine_status_t vision_gather_weights(Engine &e);
+hm_engine_status_t dispatch_vision_slice(Engine &e, unsigned layer);
 hm_engine_status_t vision_embed(Engine &e, ImageStore &img, unsigned offset, unsigned remaining,
-                                int &h, int &w);
+                                int &h, int &w, VisionStage *stage = nullptr);
 hm_engine_status_t vision_forward(Engine &e, int n_llm_h, int n_llm_w, int n_vit_h, int n_vit_w,
                                   const uint16_t *patches_host, uint16_t *out_embed_dev);
 

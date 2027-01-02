@@ -8,7 +8,7 @@ use halomesh_control_plane::ffi::{
     Backend, BackendError, BatchRequest, BatchResult, DispatchTicket, MockBackend, TokenSink,
     UnavailableArmor, UnavailableAudio, model_scope_id,
 };
-use halomesh_control_plane::http::{AppConfig, AppState, build_router};
+use halomesh_control_plane::http::{AppState, build_router};
 use halomesh_control_plane::keys::KeyStore;
 use halomesh_control_plane::prefix::{Claim, CoalesceKey};
 use halomesh_control_plane::session::SESSION_HEADER;
@@ -441,7 +441,7 @@ async fn armor_runs_only_on_emitted_tool_calls_and_fails_closed() {
         Arc::new(MockBackend::with_reply(tool_reply)),
         Arc::new(UnavailableArmor),
         Arc::new(UnavailableAudio),
-        AppConfig::default(),
+        common::chat_config(),
     );
     let (addr, server) = spawn(state).await;
     let bearer = format!("Bearer {key}");
@@ -527,7 +527,7 @@ async fn session_header_is_strict_and_revoke_purges_speculation_and_sessions() {
         spy.clone(),
         Arc::new(UnavailableArmor),
         Arc::new(UnavailableAudio),
-        AppConfig::default(),
+        common::chat_config(),
     );
     let model = model_scope_id("deepseek-v4.1");
     let scope77 = SpecScope {

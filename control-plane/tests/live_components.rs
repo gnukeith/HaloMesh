@@ -3664,7 +3664,7 @@ async fn http_streams_engine_token_ids_through_incremental_detokenizer() {
         backend,
         Arc::new(UnavailableArmor),
         Arc::new(UnavailableAudio),
-        AppConfig::default(),
+        common::chat_config(),
     );
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

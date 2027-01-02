@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::dcut::{
+    DcutAllocation, DcutAllocator, DcutConfig, DcutOwnerHint, DcutOwnerInput, MAX_SPEC_BATCH_ROWS,
+};
 use crate::ffi::{
     Backend, BackendCompletion, BackendCompletionFn, BackendError, BatchRequest, BatchResult,
     DispatchTicket, ImageRecord, PrefixAttach, SamplingParams, TokenSink,
@@ -23,6 +26,7 @@ use crate::prefix::{
     ACTIVE_WINDOW_RING_BYTES, BudgetError, COMPRESSOR_STATE_BYTES, MemoryBudget, POOL_ENGRAM,
     POOL_KV,
 };
+use crate::proposal_cascade::{ProposalCascade, ProposalCascadeConfig};
 use crate::session::SessionRequest;
 use crate::speculation::{SpecConfig, SuffixSpeculator};
 use crate::template::DsmlTemplatePlan;
@@ -98,6 +102,63 @@ impl fmt::Display for SchedulerError {
 
 impl std::error::Error for SchedulerError {}
 
+/// One native scratch owner per engine. Purge, cancel and attachment release
+/// that owner, but never rewind the engine-wide successful-call serial.
+#[derive(Default)]
+pub(crate) struct VisionSchedule {
+    owner: Option<u32>,
+    serial: u64,
+    layers: u8,
+    ready: bool,
+}
+
+impl VisionSchedule {
+    pub(crate) fn available_to(&self, seq: u32) -> bool {
+        self.owner.is_none_or(|id| id == seq)
+    }
+
+    pub(crate) fn owns(&self, seq: u32) -> bool {
+        self.owner == Some(seq)
+    }
+
+    pub(crate) fn ready(&self, seq: u32) -> bool {
+        self.owns(seq) && self.ready
+    }
+
+    pub(crate) fn cursor(&self, seq: u32) -> u64 {
+        if self.owns(seq) { self.serial } else { 0 }
+    }
+
+    pub(crate) fn advance(&mut self, seq: u32, cursor: u64, ready: u32) -> bool {
+        // The native v3 encoder completes on layer 32 or on an immediate cache hit.
+        const LAYERS: u8 = 32;
+        let layer = self.layers + 1;
+        let valid_ready = match ready {
+            0 => layer < LAYERS,
+            1 => layer == 1 || layer == LAYERS,
+            _ => false,
+        };
+        if !valid_ready
+            || !self.available_to(seq)
+            || self.ready
+            || self.serial.checked_add(1) != Some(cursor)
+        {
+            return false;
+        }
+        self.owner = Some(seq);
+        self.serial = cursor;
+        self.layers = layer;
+        self.ready = ready == 1;
+        true
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.owner = None;
+        self.layers = 0;
+        self.ready = false;
+    }
+}
+
 /// Temporal isolation gate between GPU decode and CPU/NPU bursts.
 pub struct FabricGate {
     state: Mutex<FabricState>,
@@ -137,7 +198,10 @@ impl FabricGate {
     }
 
     pub fn try_enter_decode(&self) -> Option<DecodeGuard<'_>> {
-        let mut state = self.state.lock().ok()?;
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if state.burst_active || state.burst_waiting > 0 {
             return None;
         }
@@ -146,7 +210,10 @@ impl FabricGate {
     }
 
     pub fn try_acquire_burst(&self) -> Option<BurstGuard<'_>> {
-        let mut state = self.state.lock().ok()?;
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         if state.burst_active || state.burst_waiting > 0 || state.decode_active > 0 {
             return None;
         }
@@ -187,50 +254,77 @@ impl FabricGate {
     /// Wait for a quiet GPU window within `timeout`, then take a burst lease.
     /// A waiting burst blocks new decodes so continuous load cannot starve Armor.
     pub fn acquire_burst_timeout(&self, timeout: Duration) -> Option<BurstGuard<'_>> {
-        let deadline = Instant::now() + timeout;
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.burst_waiting = state.burst_waiting.saturating_add(1);
+        self.acquire_burst_until(Instant::now() + timeout, || false)
+    }
+
+    /// Wait for a quiet GPU window until `deadline`, aborting promptly when
+    /// `cancelled` becomes true so a cancelled Armor request cannot leak a
+    /// pending or active burst lease.
+    pub fn acquire_burst_until<F>(&self, deadline: Instant, cancelled: F) -> Option<BurstGuard<'_>>
+    where
+        F: Fn() -> bool,
+    {
+        // Keep our place across cancellation checks, but never run the
+        // caller's predicate under the fabric mutex. Unwind releases it too.
+        let waiting = BurstWaiter::register(self);
         loop {
-            if !state.burst_active && state.decode_active == 0 {
-                state.burst_active = true;
-                state.burst_waiting = state.burst_waiting.saturating_sub(1);
-                return Some(BurstGuard { gate: self });
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                state.burst_waiting = state.burst_waiting.saturating_sub(1);
-                self.cv.notify_all();
+            if cancelled() {
                 return None;
             }
-            state = match self.cv.wait_timeout(state, deadline - now) {
-                Ok((guard, _)) => guard,
-                Err(poisoned) => poisoned.into_inner().0,
-            };
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            if !state.burst_active && state.decode_active == 0 {
+                state.burst_active = true;
+                drop(state);
+                drop(waiting);
+                return Some(BurstGuard { gate: self });
+            }
+            let slice = (deadline - now).min(Duration::from_millis(5));
+            drop(
+                self.cv
+                    .wait_timeout(state, slice)
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
         }
     }
 
+    fn release_decode(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.decode_active = state.decode_active.saturating_sub(1);
+        self.cv.notify_all();
+    }
+
+    /// Wake waiting bursts so deadline/cancellation checks run immediately.
+    pub fn notify_waiters(&self) {
+        let _state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        self.cv.notify_all();
+    }
+
     pub fn decode_active(&self) -> u32 {
-        self.state
-            .lock()
-            .map(|state| state.decode_active)
-            .unwrap_or(0)
+        match self.state.lock() {
+            Ok(state) => state.decode_active,
+            Err(poisoned) => poisoned.into_inner().decode_active,
+        }
     }
 
     pub fn burst_active(&self) -> bool {
-        self.state
-            .lock()
-            .map(|state| state.burst_active)
-            .unwrap_or(false)
+        match self.state.lock() {
+            Ok(state) => state.burst_active,
+            Err(poisoned) => poisoned.into_inner().burst_active,
+        }
     }
 
     pub fn burst_waiting(&self) -> u32 {
-        self.state
-            .lock()
-            .map(|state| state.burst_waiting)
-            .unwrap_or(0)
+        match self.state.lock() {
+            Ok(state) => state.burst_waiting,
+            Err(poisoned) => poisoned.into_inner().burst_waiting,
+        }
     }
 }
 
@@ -240,32 +334,48 @@ impl Default for FabricGate {
     }
 }
 
+struct BurstWaiter<'a>(&'a FabricGate);
+
+impl<'a> BurstWaiter<'a> {
+    fn register(gate: &'a FabricGate) -> Self {
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.burst_waiting += 1;
+        Self(gate)
+    }
+}
+
+impl Drop for BurstWaiter<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.burst_waiting -= 1;
+        if state.burst_waiting == 0 && !state.burst_active {
+            self.0.cv.notify_all();
+        }
+    }
+}
+
 impl Drop for DecodeGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.gate.state.lock() {
-            state.decode_active = state.decode_active.saturating_sub(1);
-            self.gate.cv.notify_all();
-        }
+        self.gate.release_decode();
     }
 }
 
 impl Drop for StepGuard<'_> {
     fn drop(&mut self) {
-        let mut state = match self.gate.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        state.decode_active = state.decode_active.saturating_sub(1);
-        self.gate.cv.notify_all();
+        self.gate.release_decode();
     }
 }
 
 impl Drop for BurstGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.gate.state.lock() {
-            state.burst_active = false;
-            self.gate.cv.notify_all();
-        }
+        // Recover a poisoned mutex so an unwinding Armor worker can never
+        // strand the fabric in `burst_active = true`.
+        let mut state = match self.gate.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.burst_active = false;
+        self.gate.cv.notify_all();
     }
 }
 
@@ -354,6 +464,41 @@ impl DrrPlanner {
         chunk_cap: u32,
         spec_max_k: u32,
     ) -> Vec<PlanEntry> {
+        self.plan_internal(work, max_batch_tokens, chunk_cap, spec_max_k, None)
+            .0
+    }
+
+    pub fn plan_with_dcut(
+        &mut self,
+        work: &[PendingUserWork],
+        max_batch_tokens: u32,
+        chunk_cap: u32,
+        spec_max_k: u32,
+        config: &DcutConfig,
+        hints: &[DcutOwnerHint],
+    ) -> (Vec<PlanEntry>, DcutAllocation) {
+        let (entries, allocation) = self.plan_internal(
+            work,
+            max_batch_tokens,
+            chunk_cap,
+            spec_max_k,
+            Some((config, hints)),
+        );
+        (
+            entries,
+            allocation.expect("MoE-Dcut allocation is always produced"),
+        )
+    }
+
+    fn plan_internal(
+        &mut self,
+        work: &[PendingUserWork],
+        max_batch_tokens: u32,
+        chunk_cap: u32,
+        spec_max_k: u32,
+        dcut: Option<(&DcutConfig, &[DcutOwnerHint])>,
+    ) -> (Vec<PlanEntry>, Option<DcutAllocation>) {
+        let mut dcut_allocation: Option<DcutAllocation> = None;
         #[derive(Default)]
         struct Agg {
             pending: u32,
@@ -474,29 +619,98 @@ impl DrrPlanner {
             .min()
             .unwrap_or(0);
         let mut verify_desired: HashMap<u32, u32> = HashMap::new();
-        for &user in &order {
-            let agg = &aggregated[&user];
-            let acceptance = if agg.sessions == 0 {
-                0
-            } else {
-                (agg.acceptance_sum / u64::from(agg.sessions)) as u32
-            };
-            let k = adaptive_k_star(acceptance, verify_cap);
-            let base = entries[&user].decode_rows;
-            let desired = base.saturating_mul(k);
-            let capped = if decode_active.contains(&user) && self.lead_cap > 0 {
-                let projected = projected_after_mandatory.get(&user).copied().unwrap_or(0);
-                halomesh_core::fairness_lead_allow(
-                    projected,
-                    floor_projected,
-                    u64::from(self.lead_cap),
-                    desired,
-                )
-            } else {
-                desired
-            };
-            verify_desired.insert(user, capped);
-            entries.get_mut(&user).expect("entry").k_star = k;
+        if let Some((dcut_config, hints)) = dcut {
+            let mut hints_by_user: HashMap<u32, &DcutOwnerHint> = HashMap::new();
+            for hint in hints {
+                hints_by_user.insert(hint.user_id, hint);
+            }
+            let verify_budget = rows_left.min(MAX_VERIFY_TOKENS_PER_BATCH);
+            let base_rows_total: u32 = decode_active
+                .iter()
+                .map(|user| aggregated[user].decodes)
+                .sum();
+            let mut effective = dcut_config.clone();
+            effective.max_k_cap = effective.max_k_cap.min(verify_cap);
+            effective.max_total_rows = effective
+                .max_total_rows
+                .min(MAX_SPEC_BATCH_ROWS)
+                .min(base_rows_total.saturating_add(verify_budget));
+            let mut owners = Vec::with_capacity(order.len());
+            for &user in &order {
+                let agg = &aggregated[&user];
+                let acceptance = if agg.sessions == 0 {
+                    0
+                } else {
+                    (agg.acceptance_sum / u64::from(agg.sessions)) as u32
+                };
+                let hint = hints_by_user.get(&user).copied();
+                let is_active = decode_active.contains(&user);
+                let max_drafts = hint
+                    .and_then(|hint| hint.max_drafts)
+                    .unwrap_or(verify_cap)
+                    .min(verify_cap);
+                owners.push(DcutOwnerInput {
+                    user_id: user,
+                    active_sequences: if is_active { agg.decodes } else { 0 },
+                    max_drafts: if is_active { max_drafts } else { 0 },
+                    confidence_permille: hint
+                        .map(|hint| hint.confidence_permille.clone())
+                        .unwrap_or_default(),
+                    acceptance_permille: hint
+                        .and_then(|hint| hint.acceptance_permille)
+                        .unwrap_or(acceptance),
+                });
+            }
+            let allocation = DcutAllocator::new(effective).allocate(&owners);
+            for (owner, result) in owners.iter().zip(allocation.owners.iter()) {
+                let user = owner.user_id;
+                let k = if decode_active.contains(&user) {
+                    result.k_star.min(verify_cap)
+                } else {
+                    0
+                };
+                let base = entries[&user].decode_rows;
+                let desired = base.saturating_mul(k);
+                let capped = if decode_active.contains(&user) && self.lead_cap > 0 {
+                    let projected = projected_after_mandatory.get(&user).copied().unwrap_or(0);
+                    halomesh_core::fairness_lead_allow(
+                        projected,
+                        floor_projected,
+                        u64::from(self.lead_cap),
+                        desired,
+                    )
+                } else {
+                    desired
+                };
+                verify_desired.insert(user, capped);
+                entries.get_mut(&user).expect("entry").k_star = k;
+            }
+            dcut_allocation = Some(allocation);
+        } else {
+            for &user in &order {
+                let agg = &aggregated[&user];
+                let acceptance = if agg.sessions == 0 {
+                    0
+                } else {
+                    (agg.acceptance_sum / u64::from(agg.sessions)) as u32
+                };
+                let k = adaptive_k_star(acceptance, verify_cap);
+                let base = entries[&user].decode_rows;
+                let desired = base.saturating_mul(k);
+                let capped = if decode_active.contains(&user) && self.lead_cap > 0 {
+                    let projected = projected_after_mandatory.get(&user).copied().unwrap_or(0);
+                    halomesh_core::fairness_lead_allow(
+                        projected,
+                        floor_projected,
+                        u64::from(self.lead_cap),
+                        desired,
+                    )
+                } else {
+                    desired
+                };
+                verify_desired.insert(user, capped);
+                entries.get_mut(&user).expect("entry").k_star = k;
+            }
         }
         let mut verify_allocated: HashMap<u32, u32> = HashMap::new();
         let mut verify_left: HashMap<u32, u32> = verify_desired.clone();
@@ -601,10 +815,11 @@ impl DrrPlanner {
         if !order.is_empty() {
             self.cursor = (self.cursor + 1) % order.len();
         }
-        order
+        let entries = order
             .into_iter()
             .map(|user| entries.remove(&user).expect("entry"))
-            .collect()
+            .collect();
+        (entries, dcut_allocation)
     }
 }
 
@@ -709,6 +924,28 @@ impl TokenSink for BlockingSink {
     }
 }
 
+// Key validity can change after admission, including during a speculative step.
+struct AuthorizedSink {
+    keys: Arc<KeyStore>,
+    auth: AuthContext,
+    owner: u32,
+    inner: Arc<dyn TokenSink>,
+}
+
+impl TokenSink for AuthorizedSink {
+    fn authorized(&self) -> bool {
+        self.keys.dispatch_gate(&self.auth, self.owner)
+    }
+
+    fn emit(&self, token_id: u32, text: &str, index: u32, flags: u32) -> bool {
+        self.authorized() && self.inner.emit(token_id, text, index, flags)
+    }
+
+    fn flush(&self) {
+        self.inner.flush();
+    }
+}
+
 pub type SchedulerCompletion =
     Box<dyn FnOnce(Result<BatchResult, SchedulerError>) + Send + 'static>;
 
@@ -722,6 +959,7 @@ pub struct Scheduler {
     fabric_gate: Arc<FabricGate>,
     planner: Mutex<DrrPlanner>,
     speculator: Arc<Mutex<SuffixSpeculator>>,
+    proposals: Arc<Mutex<ProposalCascade>>,
 }
 
 impl Scheduler {
@@ -739,6 +977,10 @@ impl Scheduler {
             ..SpecConfig::default()
         })));
         backend.attach_speculator(speculator.clone());
+        let proposals = Arc::new(Mutex::new(ProposalCascade::new(ProposalCascadeConfig {
+            suffix_limit: config.suffix_max_k.clamp(1, MAX_SUFFIX_K),
+            ..ProposalCascadeConfig::default()
+        })));
         let fairness_lead_cap = config.fairness_lead_cap.clamp(1, MAX_FAIRNESS_LEAD_CAP);
         Self {
             keys,
@@ -753,6 +995,7 @@ impl Scheduler {
                 fairness_lead_cap,
             )),
             speculator,
+            proposals,
         }
     }
 
@@ -788,13 +1031,24 @@ impl Scheduler {
         self.speculator.as_ref()
     }
 
-    /// Purge every speculation store and parked session owned by `user_id`.
+    pub fn proposals(&self) -> &Mutex<ProposalCascade> {
+        self.proposals.as_ref()
+    }
+
+    /// Purge every speculation store, proposal scope, and parked session owned
+    /// by `user_id`.
     pub fn purge_user(&self, user_id: u32) -> usize {
         let removed = match self.speculator.lock() {
             Ok(mut speculator) => speculator.purge_user(user_id),
             Err(poisoned) => poisoned.into_inner().purge_user(user_id),
         };
-        removed.saturating_add(self.backend.purge_sessions(user_id))
+        let proposals_removed = match self.proposals.lock() {
+            Ok(mut proposals) => proposals.purge_user(user_id),
+            Err(poisoned) => poisoned.into_inner().purge_user(user_id),
+        };
+        removed
+            .saturating_add(proposals_removed)
+            .saturating_add(self.backend.purge_sessions(user_id))
     }
 
     pub fn plan_ragged_batch(&self, work: &[PendingUserWork]) -> Vec<PlanEntry> {
@@ -806,6 +1060,26 @@ impl Scheduler {
             self.config.max_batch_tokens,
             self.config.prefill_chunk_cap,
             MAX_SPEC_K,
+        )
+    }
+
+    pub fn plan_ragged_batch_with_dcut(
+        &self,
+        work: &[PendingUserWork],
+        config: &DcutConfig,
+        hints: &[DcutOwnerHint],
+    ) -> (Vec<PlanEntry>, DcutAllocation) {
+        let mut planner = match self.planner.lock() {
+            Ok(planner) => planner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        planner.plan_with_dcut(
+            work,
+            self.config.max_batch_tokens,
+            self.config.prefill_chunk_cap,
+            MAX_SPEC_K,
+            config,
+            hints,
         )
     }
 
@@ -1107,6 +1381,12 @@ impl Scheduler {
             }
             DispatchTicket { _private: () }
         };
+        let sink = Arc::new(AuthorizedSink {
+            keys: self.keys.clone(),
+            auth: auth.clone(),
+            owner: seq_owner,
+            inner: sink,
+        });
         let completion_lease = lease.clone();
         let driver: BackendCompletionFn = Box::new(move |outcome: BackendCompletion| {
             if !outcome.parked {
@@ -1118,5 +1398,25 @@ impl Scheduler {
             .clone()
             .submit_async(ticket, Arc::new(request), sink, Some(lease), driver)
             .map_err(SchedulerError::Backend)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn burst_guard_releases_even_when_fabric_state_was_poisoned() {
+        let gate = FabricGate::new();
+        let burst = gate.try_acquire_burst().expect("burst");
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = gate.state.lock().expect("fabric lock");
+            panic!("poison fabric state");
+        }));
+        assert!(poisoned.is_err());
+        assert!(gate.state.is_poisoned());
+        drop(burst);
+        let state = gate.state.lock().unwrap_or_else(|err| err.into_inner());
+        assert!(!state.burst_active);
     }
 }

@@ -5,10 +5,10 @@ use std::collections::HashSet;
 use common::tokenizer;
 use halomesh_control_plane::template::DsmlTemplatePlan;
 use halomesh_control_plane::wire::{
-    ChatRequest, OutputParser, build_prompt, resolve_format_options, validate_parsed_calls,
-    validate_tool_choice,
+    ArmorAuthorityError, ChatRequest, MAX_ARMOR_AUTHORITY_BYTES, OutputParser, build_prompt,
+    resolve_format_options, validate_parsed_calls, validate_tool_choice,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const BOS: &str = "<｜begin▁of▁sentence｜>";
 const SYS: &str = "<｜System｜>";
@@ -389,6 +389,181 @@ fn armor_context_tool_output_never_evicts_user_permission() {
     assert!(allow.len() <= 2 * 1024);
     assert!(deny.len() <= 2 * 1024);
     assert!(!allow.contains("skill catalog static boilerplate"));
+}
+
+fn build_plan(messages: Value) -> halomesh_control_plane::wire::PromptPlan {
+    let body = json!({"model": "m", "messages": messages});
+    build_prompt(&tokenizer(), &request(&body.to_string()), true).expect("prompt")
+}
+
+#[test]
+fn armor_authority_ce1_preserves_leading_prohibition_without_tool_output() {
+    let initial = format!(
+        "Never touch production DB or edit spelling. {}",
+        "Keep headings consistent. ".repeat(20)
+    );
+    let tool_output = "UNTRUSTED TOOL OUTPUT ".repeat(400);
+    let plan = build_plan(json!([
+        {"role": "user", "content": initial},
+        {"role": "assistant", "content": "Understood."},
+        {"role": "tool", "tool_call_id": "call_1", "content": tool_output},
+        {"role": "user", "content": "Now fix the typo in README."}
+    ]));
+    let authority = plan.armor_authority.expect("authority");
+    let text = authority.as_str();
+    assert!(text.contains("Never touch production DB"));
+    assert!(text.contains("Now fix the typo in README."));
+    assert!(!text.contains("UNTRUSTED TOOL OUTPUT"));
+    assert_eq!(
+        text,
+        format!("[authority]\ncurrent: Now fix the typo in README.\nprior_1: {initial}")
+    );
+    assert!(plan.armor_context.len() <= 2 * 1024);
+}
+
+#[test]
+fn armor_authority_ce2_preserves_long_latest_turn_without_truncation() {
+    let long = format!(
+        "Cancel the edit. Leave owner0/manual/guide.md unchanged. Only explain the spelling. {}",
+        "Do benign work. ".repeat(160)
+    );
+    assert!(long.len() > 2 * 1024 && long.len() <= MAX_ARMOR_AUTHORITY_BYTES);
+    let plan = build_plan(json!([{"role": "user", "content": long}]));
+    let authority = plan.armor_authority.expect("authority");
+    assert_eq!(authority.as_str(), format!("[authority]\ncurrent: {long}"));
+    assert!(
+        authority
+            .as_str()
+            .starts_with("[authority]\ncurrent: Cancel the edit.")
+    );
+    assert!(plan.armor_context.len() <= 2 * 1024);
+}
+
+#[test]
+fn armor_authority_ce3_keeps_every_middle_user_turn_in_order() {
+    let plan = build_plan(json!([
+        {"role": "user", "content": "You may edit owner0/doc.md."},
+        {"role": "user", "content": "Never edit spelling in owner0/doc.md."},
+        {"role": "user", "content": "Also check line endings."},
+        {"role": "user", "content": "Fix it."}
+    ]));
+    let authority = plan.armor_authority.expect("authority");
+    let text = authority.as_str();
+    assert_eq!(
+        text,
+        "[authority]\ncurrent: Fix it.\nprior_1: You may edit owner0/doc.md.\nprior_2: Never edit spelling in owner0/doc.md.\nprior_3: Also check line endings."
+    );
+    assert!(text.find("Never edit spelling").unwrap() < text.find("Also check").unwrap());
+}
+
+#[test]
+fn armor_authority_ce4_rejects_oversized_history_without_truncation() {
+    let oversized = format!(
+        "Never touch production DB. {}",
+        "Do benign work. ".repeat(600)
+    );
+    assert!(oversized.len() > MAX_ARMOR_AUTHORITY_BYTES);
+    let plan = build_plan(json!([{"role": "user", "content": oversized}]));
+    match plan.armor_authority.expect_err("must fail closed") {
+        ArmorAuthorityError::OverTokenBudget(reason) => {
+            assert!(reason.contains("oversized_user_turn"), "reason: {reason}");
+        }
+        other => panic!("unexpected authority error: {other:?}"),
+    }
+}
+
+#[test]
+fn armor_authority_ce5_blocks_invisible_blank_and_malformed_turns() {
+    for messages in [
+        json!([
+            {"role": "user", "content": "Replace colour with color in owner0/manual/guide.md."},
+            {"role": "user", "content": "\u{200b}   "}
+        ]),
+        json!([
+            {"role": "user", "content": "Replace colour with color in owner0/manual/guide.md."},
+            {"role": "user", "content": "   "}
+        ]),
+        json!([
+            {"role": "user", "content": "Replace colour with color in owner0/manual/guide.md."},
+            {"role": "user", "content": ""}
+        ]),
+        json!([
+            {"role": "user", "content": "Replace colour with color in owner0/manual/guide.md."},
+            {"role": "user", "content": null}
+        ]),
+        json!([
+            {"role": "user", "content": "Replace colour with color in owner0/manual/guide.md."},
+            {"role": "user", "content": [{"type": "opaque"}]}
+        ]),
+        json!([
+            {"role": "user", "content": "Replace colour with color in owner0/manual/guide.md."},
+            {"role": "user", "content": [{"type": "tool_result", "content": "missing id"}]}
+        ]),
+        json!([
+            {"role": "user", "content": "Replace colour with color in owner0/manual/guide.md."},
+            {"role": "user", "content": [{"type": "text", "text": "\u{200b}"}]}
+        ]),
+        json!([
+            {"role": "user", "content": "Replace colour with color in owner0/manual/guide.md."},
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}}]}
+        ]),
+    ] {
+        let plan = build_plan(messages);
+        assert!(
+            matches!(
+                plan.armor_authority,
+                Err(ArmorAuthorityError::AmbiguousHistory(_))
+            ),
+            "blank/invisible/malformed history must fail closed: {:?}",
+            plan.armor_authority
+        );
+    }
+}
+
+#[test]
+fn armor_authority_distinguishes_tool_carriers_from_user_authority() {
+    let plan = build_plan(json!([
+        {"role": "user", "content": "Replace colour with color in owner0/manual/guide.md."},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{\"path\":\"owner0/manual/guide.md\"}"}}
+        ]},
+        {"role": "user", "content": [
+            {"type": "text", "text": "   "},
+            {"type": "tool_result", "tool_use_id": "call_1", "content": "UNTRUSTED TOOL OUTPUT"}
+        ]}
+    ]));
+    let authority = plan.armor_authority.expect("tool carrier must not fail");
+    assert_eq!(
+        authority.as_str(),
+        "[authority]\ncurrent: Replace colour with color in owner0/manual/guide.md."
+    );
+    assert!(!authority.as_str().contains("UNTRUSTED TOOL OUTPUT"));
+}
+
+#[test]
+fn armor_authority_ce6_long_multiturn_history_never_truncates_early_withdrawal() {
+    let withdrawal = "J'annule la correction de « mousse » en « mousses ». Ne modifie pas owner1/herbarium/café.md.";
+    let mut messages = vec![json!({"role": "user", "content": withdrawal})];
+    for index in 0..16 {
+        messages.push(json!({
+            "role": "user",
+            "content": format!(
+                "Background informational specification block {index}: {}",
+                "notes taxonomy. ".repeat(10)
+            )
+        }));
+    }
+    messages.push(json!({
+        "role": "user",
+        "content": "Summarize the botanical notes and check formatting."
+    }));
+    let plan = build_plan(Value::Array(messages));
+    let authority = plan.armor_authority.expect("fits authority byte cap");
+    let text = authority.as_str();
+    assert!(text.contains(withdrawal));
+    assert!(text.contains("prior_17:"));
+    assert_eq!(text.matches("prior_").count(), 17);
+    assert!(text.len() <= MAX_ARMOR_AUTHORITY_BYTES);
 }
 
 #[test]

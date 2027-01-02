@@ -65,7 +65,7 @@ async fn timeout_keeps_prefix_lease_until_backend_actually_returns() {
     });
     let config = AppConfig {
         backend_timeout: Duration::from_millis(120),
-        ..Default::default()
+        ..common::chat_config()
     };
     let state = make_state(
         keys,
