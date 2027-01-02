@@ -1172,9 +1172,9 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
                 if (rc != HM_OK) return HM_ENGINE_E_HIP;
             }
         } else {
-            // The fused schedule takes raw routed weights and the text bias.
-            // Image rows keep their per-row bias, including on U2 shards.
-            bool fused = !L.experts_u2_dev && !e.plan.n_image_rows && rows >= 2 && slice.original <= 8;
+            // The fused schedule takes the text bias for both raw and U2 routed weights.
+            // Image rows keep their per-row bias.
+            bool fused = fuse_topk6_dedup(e.plan.n_image_rows, rows, slice.original);
             if (!fused)
                 ops::moe_route(logits,L.gate_bias_all,L.gate_bias_vl_all,e.row_kind_dev+base,rows,
                                experts,topk,e.gate_ids,e.gate_routes);
@@ -1186,8 +1186,12 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
                                     e.gate_ids + size_t(r0)*topk, e.gate_routes + size_t(r0)*topk,
                                     e.moe_dedup_scratch, e.moe_dedup_bytes, partial + size_t(r0)*kHidden,
                                     cnt, kHidden, kMoeInter/3, experts, topk};
-                    auto rc = fused ? hm_topk6_dedup_schedule(ctx,logits,L.gate_bias_all,
-                                                              e.gate_ids,e.gate_routes,md,0) :
+                    auto rc = fused ? (L.experts_u2_dev
+                                           ? hm_topk6_dedup_schedule_u2(ctx,logits,L.gate_bias_all,
+                                                                        e.gate_ids,e.gate_routes,
+                                                                        {md,L.experts_u2_dev},0)
+                                           : hm_topk6_dedup_schedule(ctx,logits,L.gate_bias_all,
+                                                                     e.gate_ids,e.gate_routes,md,0)) :
                               L.experts_u2_dev ? hm_moe_decode_dedup_u2(ctx,{md,L.experts_u2_dev}) :
                                                  hm_moe_decode_dedup(ctx,md);
                     if (rc != HM_OK) return HM_ENGINE_E_HIP;

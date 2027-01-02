@@ -316,6 +316,44 @@ static void paired_dots() {
             if (hm::bits(got[q][0]) != hm::bits(expected[q][0]) ||
                 hm::bf16(got[q][0]) != ref::bf(expected[q][0])) fail("paired FMA tree");
         }
+        // Mirror dense_pair<1>'s single-stage strip prefetch across matched and excess columns.
+        struct Prefetch { hm::ZipBlock block; uint64_t sm; };
+        auto fetch = [](hm_zip3 w, size_t off) {
+            uint64_t sm;
+            __builtin_memcpy(&sm, w.sign_mantissa + off, sizeof(sm));
+            return Prefetch{hm::zip_block(w, off / 32), sm};
+        };
+        for (auto [na, nb] : {std::pair{2u, 1u}, std::pair{1u, 2u}, std::pair{2u, 2u}}) {
+            for (unsigned col = 0; col < std::max(na, nb); ++col) {
+                float pipe[2][32]{};
+                for (unsigned l = 0; l < 32; ++l) {
+                    float acc[2][4]{};
+                    auto wa = packed(za), wb = packed(zb);
+                    Prefetch next_a = col < na && l * 8 < k ? fetch(wa, l * 8) : Prefetch{};
+                    Prefetch next_b = col < nb && l * 8 < k ? fetch(wb, l * 8) : Prefetch{};
+                    for (size_t j = l * 8; j < k; j += 256) {
+                        Prefetch cur_a = next_a, cur_b = next_b;
+                        if (j + 256 < k) {
+                            if (col < na) next_a = fetch(wa, j + 256);
+                            if (col < nb) next_b = fetch(wb, j + 256);
+                        }
+                        hm::ZipStrip input;
+                        for (unsigned idx = 0; idx < 8; ++idx) input[idx] = x[j + idx];
+                        if (col < na) hm::dense_accumulate(acc[0], hm::unzip8(wa, cur_a.block, j, cur_a.sm), input);
+                        if (col < nb) hm::dense_accumulate(acc[1], hm::unzip8(wb, cur_b.block, j, cur_b.sm), input);
+                    }
+                    pipe[0][l] = hm::dense_sum(acc[0]);
+                    pipe[1][l] = hm::dense_sum(acc[1]);
+                }
+                for (unsigned q = 0; q < 2; ++q) {
+                    if (col >= (q ? nb : na)) continue;
+                    for (unsigned d = 16; d; d /= 2)
+                        for (unsigned l = 0; l < d; ++l) pipe[q][l] += pipe[q][peer(l, d)];
+                    if (hm::bits(pipe[q][0]) != hm::bits(expected[q][0]))
+                        fail("dense_pair<1> prefetch changed FMA tree");
+                }
+            }
+        }
     }
 }
 

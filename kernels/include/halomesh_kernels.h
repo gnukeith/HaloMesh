@@ -348,6 +348,9 @@ hm_status_t hm_zip3_gemm_pair_bf16(hm_context, const hm_bf16 *x, hm_zip3 a, hm_z
 // round_bf16=1 route weights are rounded to BF16 and expanded to FP32.
 hm_status_t hm_topk6_dedup_schedule(hm_context, const float *logits, const float *bias,
                                    uint32_t *ids, float *routes, hm_moe_dedup p, int round_bf16);
+hm_status_t hm_topk6_dedup_schedule_u2(hm_context, const float *logits, const float *bias,
+                                      uint32_t *ids, float *routes, hm_moe_dedup_u2 p,
+                                      int round_bf16);
 
 // Dense scores only, from flat keys or any paged source. Each row has
 // its own length and page table. Supply a separate, 4-byte aligned
@@ -367,6 +370,53 @@ hm_status_t hm_hc_post_collapse_rmsnorm_bf16(hm_context, const hm_bf16 *x,
                                             const hm_bf16 *weight, hm_bf16 *next,
                                             hm_bf16 *normalized, uint32_t rows, uint32_t width,
                                             float eps);
+
+// Odd-128B row-stride helper and explicit strided entry points for callers
+// requesting +128B channel-camping relief without altering default contiguous
+// layouts or ABI structs. Strides are measured in elements along each row.
+// hm_odd_stride_128b promotes even multiples of 128 bytes by +128 bytes and
+// returns 0 on invalid inputs (cols==0 or elem_bytes not a power of 2 in 1..128).
+uint32_t hm_odd_stride_128b(uint32_t cols, uint32_t elem_bytes);
+
+// Dense BF16 strided GEMV/GEMM. x[M, x_stride], w[N, w_stride], y[M, y_stride].
+// x and w must be 16-byte aligned; x_stride >= K, w_stride >= K, y_stride >= N;
+// x_stride and w_stride must be multiples of 8 (16-byte aligned per row).
+hm_status_t hm_bf16_gemv_strided(hm_context, const hm_bf16 *x, const hm_bf16 *w, float *y,
+                                 uint32_t n, uint32_t k, uint32_t w_stride);
+hm_status_t hm_bf16_gemv_bf16_strided(hm_context, const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y,
+                                      uint32_t n, uint32_t k, uint32_t w_stride);
+hm_status_t hm_bf16_gemm_strided(hm_context, const hm_bf16 *x, const hm_bf16 *w, float *y,
+                                 uint32_t m, uint32_t n, uint32_t k, uint32_t x_stride,
+                                 uint32_t w_stride, uint32_t y_stride);
+hm_status_t hm_bf16_gemm_bf16_strided(hm_context, const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y,
+                                      uint32_t m, uint32_t n, uint32_t k, uint32_t x_stride,
+                                      uint32_t w_stride, uint32_t y_stride);
+
+// FP8 UE8M0 strided GEMV/GEMM and grouped FP8 GEMV/GEMM.
+// Weight rows are spaced by w_stride bytes (w_stride >= K, w_stride % 16 == 0);
+// w.scales keeps its contiguous [ceil(N/32), K/32] (per group) layout.
+// Ungrouped: x[M, x_stride], y[M, y_stride] (x_stride >= K, x_stride % 8 == 0, y_stride >= N).
+// Grouped: x[M, groups, x_stride], w.data[groups, N, w_stride], y[M, groups, y_stride].
+hm_status_t hm_fp8_ue8m0_gemv_bf16_strided(hm_context, const hm_bf16 *x, hm_weights w, void *y,
+                                           hm_dtype_t, uint32_t n, uint32_t k, uint32_t w_stride);
+hm_status_t hm_fp8_ue8m0_gemm_wmma_bf16_strided(hm_context, const hm_bf16 *x, hm_weights w,
+                                                void *y, hm_dtype_t, uint32_t m, uint32_t n,
+                                                uint32_t k, uint32_t x_stride, uint32_t w_stride,
+                                                uint32_t y_stride);
+hm_status_t hm_fp8_ue8m0_grouped_gemv_bf16_strided(hm_context, const hm_bf16 *x, hm_weights w,
+                                                   hm_bf16 *y, uint32_t groups, uint32_t n,
+                                                   uint32_t k, uint32_t x_stride,
+                                                   uint32_t w_stride, uint32_t y_stride);
+hm_status_t hm_fp8_ue8m0_grouped_gemm_bf16_strided(hm_context, const hm_bf16 *x, hm_weights w,
+                                                   hm_bf16 *y, uint32_t m, uint32_t groups,
+                                                   uint32_t n, uint32_t k, uint32_t x_stride,
+                                                   uint32_t w_stride, uint32_t y_stride);
+
+// Strided RMSNorm for BF16 activations: x[rows, x_stride], w[width], y[rows, y_stride].
+// x_stride >= width, y_stride >= width. In-place (x == y) requires x_stride == y_stride.
+hm_status_t hm_rmsnorm_bf16_strided(hm_context, const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y,
+                                    uint32_t rows, uint32_t width, uint32_t x_stride,
+                                    uint32_t y_stride, float eps);
 
 #ifdef __cplusplus
 }

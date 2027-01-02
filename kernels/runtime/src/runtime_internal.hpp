@@ -1368,6 +1368,10 @@ struct ProjectionSlice {
     }
 };
 
+inline bool fuse_topk6_dedup(uint32_t image_rows, uint32_t rows, unsigned original) {
+    return !image_rows && rows >= 2 && rows <= 8 && original <= 8;
+}
+
 hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int layer,
                                       uint32_t rows, const uint16_t *x_norm,
                                       std::span<const Run> runs,

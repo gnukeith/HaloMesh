@@ -53,9 +53,6 @@ __device__ Eight weights8(hm_zip3 w, size_t i, ZipLoad v) {
     ZipBlock p{quad_word<0>(v.word), quad_word<1>(v.word), quad_word<2>(v.word), quad_word<3>(v.word)};
     return __builtin_bit_cast(Eight, unzip8(w, p, i, v.sm));
 }
-__device__ Eight weights8(hm_zip3 w, size_t i) {
-    return weights8(w, i, fetch8(w, i));
-}
 
 // Mode A uses the same four FMA chains as a materialized matrix. Rotate
 // the sums so only one merged column needs to be live at a time.
@@ -94,8 +91,10 @@ template <class W> struct SecondProjection {
 
 template <unsigned M, class W, class Y, bool Cached = false, bool Exact = true,
           bench::Load Policy = bench::Load::nt>
-__global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, unsigned k,
-                           auto columns, unsigned total, unsigned *err) {
+__device__ __forceinline__ void dense_rows_body(const hm_bf16 *x, W w, Y *y, unsigned m,
+                                                unsigned n, unsigned k, unsigned x_stride,
+                                                unsigned w_stride, unsigned y_stride,
+                                                auto columns, unsigned total, unsigned *err) {
     unsigned out = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
     unsigned row;
     if constexpr (std::is_same_v<decltype(columns), SecondProjection<W>>) {
@@ -105,6 +104,7 @@ __global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, 
             w = columns.weights;
             y = columns.output;
             n = total - n;
+            y_stride = n;
         }
         row = out;
     } else {
@@ -120,7 +120,7 @@ __global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, 
     // Larger HMZ3 batches already keep up to 64 FP32 accumulators live.
     constexpr bool pipeline = zip ? M <= 8 : M > 1;
     auto fetch = [&](unsigned group) {
-        size_t i = size_t(row) * k + group * 8;
+        size_t i = size_t(row) * w_stride + group * 8;
         if constexpr (Cached)
             return load<Eight>(w + i);
         else if constexpr (zip)
@@ -139,7 +139,7 @@ __global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, 
             else
                 v = current;
         } else if constexpr (shuffle_zip) {
-            size_t i = size_t(row) * k + group * 8;
+            size_t i = size_t(row) * w_stride + group * 8;
             v = weights8<true>(w, i, fetch8(w, i));
         } else if constexpr (zip)
             v = weights8(w, group * 8, fetch(group));
@@ -152,7 +152,7 @@ __global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, 
                 if (r >= m) continue;
             }
             Eight a;
-            auto *src = x + size_t(r) * k + group * 8;
+            auto *src = x + size_t(r) * x_stride + group * 8;
             if constexpr (M == 1 && std::is_same_v<W, hm_zip3>)
                 __builtin_memcpy(&a, src, sizeof(a));
             else
@@ -172,8 +172,27 @@ __global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, 
         } else
             sum = sum_wave(sum);
         if (!lane)
-            store(y, std::is_same_v<Y, float> ? HM_FP32 : HM_BF16, size_t(r) * n + out, sum, err);
+            store(y, std::is_same_v<Y, float> ? HM_FP32 : HM_BF16, size_t(r) * y_stride + out, sum,
+                  err);
     }
+}
+
+template <unsigned M, class W, class Y, bool Cached = false, bool Exact = true,
+          bench::Load Policy = bench::Load::nt>
+__global__ void dense_rows(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, unsigned k,
+                           auto columns, unsigned total, unsigned *err) {
+    unsigned stride = Cached ? cached_k : k;
+    dense_rows_body<M, W, Y, Cached, Exact, Policy>(x, w, y, m, n, k, stride, stride, n, columns,
+                                                    total, err);
+}
+
+template <unsigned M, class Y, bool Cached = false, bench::Load Policy = bench::Load::nt>
+__global__ void dense_rows_strided(const hm_bf16 *x, const hm_bf16 *w, Y *y, unsigned m,
+                                   unsigned n, unsigned k, unsigned x_stride, unsigned w_stride,
+                                   unsigned y_stride, unsigned *err) {
+    dense_rows_body<M, const hm_bf16 *, Y, Cached, true, Policy>(
+        x, w, y, m, n, k, x_stride, w_stride, y_stride, static_cast<const unsigned *>(nullptr), n,
+        err);
 }
 
 inline bool matrix(const hm_bf16 *w) { return aligned(w, 2); }
@@ -272,17 +291,30 @@ hm_status_t stream_dense(hm_context c, const hm_bf16 *x, W w, hm_bf16 *y, unsign
 
 // A wave owns a column of each matrix. Matching columns share the one
 // activation load per strip. Excess columns touch only the larger matrix.
-template <unsigned Rows>
+template <unsigned Rows, bench::Load Policy = bench::Load::normal>
 __global__ void dense_pair(const hm_bf16 *x, hm_zip3 a, hm_zip3 b, hm_bf16 *ya, hm_bf16 *yb,
                            unsigned m, unsigned na, unsigned nb, unsigned k, unsigned *err) {
     unsigned col = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
     if (col >= na && col >= nb) return;
     float first[Rows][4]{}, second[Rows][4]{};
+    constexpr bool pipeline = Rows == 1;
+    auto fetch = [&](hm_zip3 w, size_t j) { return fetch8<Policy>(w, size_t(col) * k + j); };
+    ZipLoad next_a = pipeline && col < na && lane * 8 < k ? fetch(a, lane * 8) : ZipLoad{};
+    ZipLoad next_b = pipeline && col < nb && lane * 8 < k ? fetch(b, lane * 8) : ZipLoad{};
     for (size_t j = lane * 8; j < k; j += 256) {
-        size_t offset = size_t(col) * k + j;
-        auto strip = [&](hm_zip3 w) { return weights8(w, offset); };
-        Eight wa = col < na ? strip(a) : Eight{};
-        Eight wb = col < nb ? strip(b) : Eight{};
+        Eight wa{}, wb{};
+        if constexpr (pipeline) {
+            ZipLoad cur_a = next_a, cur_b = next_b;
+            if (j + 256 < k) {
+                if (col < na) next_a = fetch(a, j + 256);
+                if (col < nb) next_b = fetch(b, j + 256);
+            }
+            if (col < na) wa = weights8(a, j, cur_a);
+            if (col < nb) wb = weights8(b, j, cur_b);
+        } else {
+            if (col < na) wa = weights8(a, j, fetch(a, j));
+            if (col < nb) wb = weights8(b, j, fetch(b, j));
+        }
 #pragma unroll
         for (unsigned r = 0; r < Rows; ++r) {
             if (r >= m) continue;
@@ -312,10 +344,23 @@ hm_status_t launch_pair(hm_context c, const hm_bf16 *x, W a, W b, hm_bf16 *ya, h
         nb > INT32_MAX / 32 || !k || k % 32 ||
         overlaps(ya, size_t(m) * na * 2, yb, size_t(m) * nb * 2))
         return HM_INVALID_ARGUMENT;
-    if constexpr (std::is_pointer_v<W>)
+    bool sm_aligned = false;
+    if constexpr (std::is_pointer_v<W>) {
         if (!aligned(a) || !aligned(b)) return HM_INVALID_ARGUMENT;
+    } else {
+        sm_aligned = aligned(a.sign_mantissa, 8) && aligned(b.sign_mantissa, 8);
+    }
     auto run = [&]<unsigned Rows>() {
-        if constexpr (std::is_same_v<W, hm_zip3> && (Rows == 1 || Rows > 8)) {
+        using enum bench::Load;
+        if constexpr (std::is_same_v<W, hm_zip3> && Rows == 1) {
+            unsigned grid = ((na > nb ? na : nb) + 3) / 4;
+            if (sm_aligned)
+                dense_pair<Rows, sm_nt>
+                    <<<grid, 128, 0, stream(c)>>>(x, a, b, ya, yb, m, na, nb, k, c.device_error);
+            else
+                dense_pair<Rows, normal>
+                    <<<grid, 128, 0, stream(c)>>>(x, a, b, ya, yb, m, na, nb, k, c.device_error);
+        } else if constexpr (std::is_same_v<W, hm_zip3> && Rows > 8) {
             unsigned grid = ((na > nb ? na : nb) + 3) / 4;
             dense_pair<Rows><<<grid, 128, 0, stream(c)>>>(x, a, b, ya, yb, m, na, nb, k, c.device_error);
         } else {
@@ -324,10 +369,9 @@ hm_status_t launch_pair(hm_context c, const hm_bf16 *x, W a, W b, hm_bf16 *ya, h
                     <<<(na + nb + 3) / 4, 128, 0, stream(c)>>>(
                         x, a, ya, m, na, k, SecondProjection<W>{b, yb}, na + nb, c.device_error);
             };
-            using enum bench::Load;
             if constexpr (std::is_pointer_v<W>)
                 independent.template operator()<nt>();
-            else if (aligned(a.sign_mantissa, 8) && aligned(b.sign_mantissa, 8))
+            else if (sm_aligned)
                 independent.template operator()<sm_nt>();
             else
                 independent.template operator()<normal>();
@@ -343,25 +387,27 @@ using Acc = float __attribute__((ext_vector_type(8)));
 // One wave owns 16 output columns. Narrow matrices expose more waves
 // by splitting on M, while wide ones reuse each weight for two row tiles.
 template <unsigned Rows, class Y>
-__global__ void dense_tile(const hm_bf16 *x, const hm_bf16 *w, Y *y, unsigned m, unsigned n,
-                           unsigned k, unsigned *err) {
+__device__ __forceinline__ void dense_tile_body(const hm_bf16 *x, const hm_bf16 *w, Y *y,
+                                                unsigned m, unsigned n, unsigned k,
+                                                unsigned x_stride, unsigned w_stride,
+                                                unsigned y_stride, unsigned *err) {
     unsigned lane = threadIdx.x % 16, half = threadIdx.x / 16;
     unsigned row = blockIdx.y * Rows, col = blockIdx.x * 16 + lane;
     Acc acc[Rows / 16]{};
-    auto read = [&](const hm_bf16 *p, unsigned i, size_t z) {
+    auto read = [&](const hm_bf16 *p, unsigned i, size_t z, unsigned stride) {
         Fragment v;
-        __builtin_memcpy(&v, __builtin_assume_aligned(p + size_t(i) * k + z, 16), sizeof(v));
+        __builtin_memcpy(&v, __builtin_assume_aligned(p + size_t(i) * stride + z, 16), sizeof(v));
         return v;
     };
     for (size_t z = 0; z < k; z += 32) {
 #pragma unroll
         for (unsigned h = 0; h < 32; h += 16) {
             if (z + h >= k) break;
-            Fragment b = read(w, min(col, n - 1), z + h);
+            Fragment b = read(w, min(col, n - 1), z + h, w_stride);
 #pragma unroll
             for (unsigned i = 0; i < Rows / 16; ++i) {
                 unsigned r = row + 16 * i + lane;
-                Fragment a = read(x, min(r, m - 1), z + h);
+                Fragment a = read(x, min(r, m - 1), z + h, x_stride);
                 acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc[i]);
             }
         }
@@ -372,16 +418,31 @@ __global__ void dense_tile(const hm_bf16 *x, const hm_bf16 *w, Y *y, unsigned m,
         for (unsigned j = 0; j < 8; ++j) {
             unsigned r = row + 16 * i + 2 * j + half;
             if (r < m && col < n)
-                store(y, std::is_same_v<Y, float> ? HM_FP32 : HM_BF16, size_t(r) * n + col,
+                store(y, std::is_same_v<Y, float> ? HM_FP32 : HM_BF16, size_t(r) * y_stride + col,
                       acc[i][j], err);
         }
+}
+
+template <unsigned Rows, class Y>
+__global__ void dense_tile(const hm_bf16 *x, const hm_bf16 *w, Y *y, unsigned m, unsigned n,
+                           unsigned k, unsigned *err) {
+    dense_tile_body<Rows>(x, w, y, m, n, k, k, k, n, err);
+}
+
+template <unsigned Rows, class Y>
+__global__ void dense_tile_strided(const hm_bf16 *x, const hm_bf16 *w, Y *y, unsigned m,
+                                   unsigned n, unsigned k, unsigned x_stride, unsigned w_stride,
+                                   unsigned y_stride, unsigned *err) {
+    dense_tile_body<Rows>(x, w, y, m, n, k, x_stride, w_stride, y_stride, err);
 }
 
 // Long rows use two K64 panels. Each half-wave fetches 256 contiguous
 // BF16 bytes, then each group of four lanes expands a single zip3 block.
 template <unsigned Rows, unsigned Cols, bool Full, bool Wide, bool Persistent, class Y, class W>
 __device__ __forceinline__ void prefill_tile(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n,
-                                              unsigned k, uint32_t *err, TilePosition tile) {
+                                              unsigned k, uint32_t *err, TilePosition tile,
+                                              unsigned x_stride, unsigned w_stride,
+                                              unsigned y_stride) {
     constexpr unsigned groups = Cols / 32, height = Wide ? 16 : 32;
     constexpr unsigned lanes = Persistent ? 8 : Wide ? 16 : 4;
     constexpr unsigned stride = (Wide || Persistent) ? Rows / 4 : Rows / 2;
@@ -412,7 +473,7 @@ __device__ __forceinline__ void prefill_tile(const hm_bf16 *x, W w, Y *y, unsign
                     next_x[j] = {};
                     continue;
                 }
-                size_t i = size_t(source) * k + offset;
+                size_t i = size_t(source) * (activation ? x_stride : w_stride) + offset;
                 next_x[j] = load<Eight>((activation ? x : w) + i);
             }
             return;
@@ -421,13 +482,14 @@ __device__ __forceinline__ void prefill_tile(const hm_bf16 *x, W w, Y *y, unsign
 #pragma unroll
         for (unsigned j = 0; j < Rows / stride; ++j) {
             unsigned r = row + first + j * stride;
-            next_x[j] = Full || (r < m && offset < k) ? load<Eight>(x + size_t(r) * k + offset)
-                                                      : Eight{};
+            next_x[j] = Full || (r < m && offset < k)
+                            ? load<Eight>(x + size_t(r) * x_stride + offset)
+                            : Eight{};
         }
 #pragma unroll
         for (unsigned j = 0; j < Cols / stride; ++j) {
             unsigned c = col + first + j * stride;
-            size_t i = size_t(c) * k + offset;
+            size_t i = size_t(c) * w_stride + offset;
             if (!Full && (c >= n || offset >= k))
                 next_w[j] = {};
             else if constexpr (zip)
@@ -533,10 +595,10 @@ __device__ __forceinline__ void prefill_tile(const hm_bf16 *x, W w, Y *y, unsign
                     if constexpr (std::is_same_v<Y, hm_bf16>) {
                         hm_bf16 b = bf16(v);
                         invalid |= (b & 0x7f80) == 0x7f80;
-                        y[size_t(r) * n + c] = b;
+                        y[size_t(r) * y_stride + c] = b;
                     } else {
                         invalid |= !isfinite(v);
-                        y[size_t(r) * n + c] = v;
+                        y[size_t(r) * y_stride + c] = v;
                     }
                 }
             }
@@ -547,7 +609,16 @@ template <unsigned Rows, unsigned Cols, bool Full, bool Wide, class Y, class W>
 __global__ __launch_bounds__(Wide ? Rows * 4 : Rows * 2)
 void prefill(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, unsigned k, uint32_t *err) {
     auto tile = swizzle(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, Wide);
-    prefill_tile<Rows, Cols, Full, Wide, false>(x, w, y, m, n, k, err, tile);
+    prefill_tile<Rows, Cols, Full, Wide, false>(x, w, y, m, n, k, err, tile, k, k, n);
+}
+
+template <unsigned Rows, unsigned Cols, bool Full, bool Wide, class Y>
+__global__ __launch_bounds__(Wide ? Rows * 4 : Rows * 2)
+void prefill_strided(const hm_bf16 *x, const hm_bf16 *w, Y *y, unsigned m, unsigned n, unsigned k,
+                     unsigned x_stride, unsigned w_stride, unsigned y_stride, uint32_t *err) {
+    auto tile = swizzle(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, Wide);
+    prefill_tile<Rows, Cols, Full, Wide, false>(x, w, y, m, n, k, err, tile, x_stride, w_stride,
+                                                y_stride);
 }
 
 template <unsigned Cols, bool Full, class Y, class W>
@@ -557,10 +628,126 @@ void persistent_prefill(const hm_bf16 *x, W w, Y *y, unsigned m, unsigned n, uns
     unsigned nx = (n + Cols - 1) / Cols, ny = (m + 127) / 128, count = nx * ny;
     for (unsigned task = blockIdx.x;; task += gridDim.x) {
         auto tile = persistent_tile(task, nx, ny);
-        prefill_tile<128, Cols, Full, false, true>(x, w, y, m, n, k, err, tile);
+        prefill_tile<128, Cols, Full, false, true>(x, w, y, m, n, k, err, tile, k, k, n);
         if (count - task <= gridDim.x) break;
         sync_lds();
     }
+}
+
+template <unsigned Cols, bool Full, class Y>
+__global__ __launch_bounds__(256, 8)
+void persistent_prefill_strided(const hm_bf16 *x, const hm_bf16 *w, Y *y, unsigned m, unsigned n,
+                                unsigned k, unsigned x_stride, unsigned w_stride, unsigned y_stride,
+                                unsigned *err) {
+    unsigned nx = (n + Cols - 1) / Cols, ny = (m + 127) / 128, count = nx * ny;
+    for (unsigned task = blockIdx.x;; task += gridDim.x) {
+        auto tile = persistent_tile(task, nx, ny);
+        prefill_tile<128, Cols, Full, false, true>(x, w, y, m, n, k, err, tile, x_stride, w_stride,
+                                                   y_stride);
+        if (count - task <= gridDim.x) break;
+        sync_lds();
+    }
+}
+
+template <class Y>
+bool valid_bf16_strides(const hm_bf16 *x, const hm_bf16 *w, Y *y, unsigned m, unsigned n,
+                        unsigned k, unsigned x_stride, unsigned w_stride, unsigned y_stride) {
+    if (x_stride < k || (x_stride % 8) || w_stride < k || (w_stride % 8) || y_stride < n)
+        return false;
+    if (size_t(m) > PTRDIFF_MAX / sizeof(hm_bf16) / x_stride ||
+        size_t(n) > PTRDIFF_MAX / sizeof(hm_bf16) / w_stride ||
+        size_t(m) > PTRDIFF_MAX / sizeof(Y) / y_stride)
+        return false;
+    size_t x_bytes = size_t(m) * x_stride * sizeof(hm_bf16);
+    size_t w_bytes = size_t(n) * w_stride * sizeof(hm_bf16);
+    size_t y_bytes = size_t(m) * y_stride * sizeof(Y);
+    return !overlaps(y, y_bytes, x, x_bytes) && !overlaps(y, y_bytes, w, w_bytes);
+}
+
+template <class Y>
+hm_status_t launch_rows_strided(hm_context c, const hm_bf16 *x, const hm_bf16 *w, Y *y, unsigned m,
+                                unsigned n, unsigned k, unsigned x_stride, unsigned w_stride,
+                                unsigned y_stride) {
+    if (!valid(c) || !aligned(x) || !aligned(w) || !aligned(y, alignof(Y)) || !m || m > 16 || !n ||
+        n > INT32_MAX / 32 || !k || k % 32 ||
+        !valid_bf16_strides(x, w, y, m, n, k, x_stride, w_stride, y_stride))
+        return HM_INVALID_ARGUMENT;
+    if (m == 16 && n > 512 && n <= 2048 && k >= 4096 && uint64_t(n) * w_stride <= UINT32_MAX / 2) {
+        dense_rows_strided<16, Y, false, bench::Load::slc><<<(n + 3) / 4, 128, 0, stream(c)>>>(
+            x, w, y, m, n, k, x_stride, w_stride, y_stride, c.device_error);
+        return launched();
+    }
+    if (m == 1 && k == cached_k) {
+        dense_rows_strided<1, Y, true, bench::Load::nt><<<(n + 3) / 4, 128, 0, stream(c)>>>(
+            x, w, y, m, n, k, x_stride, w_stride, y_stride, c.device_error);
+        return launched();
+    }
+    unsigned waves = m == 1 && n <= 512 && k >= 2048 ? 1 : 4;
+    auto run = [&]<unsigned M>() {
+        dense_rows_strided<M, Y, false, bench::Load::nt>
+            <<<(n + waves - 1) / waves, 32 * waves, 0, stream(c)>>>(
+                x, w, y, m, n, k, x_stride, w_stride, y_stride, c.device_error);
+        return launched();
+    };
+    return dispatch_dense<const hm_bf16 *>(m, run);
+}
+
+template <class Y>
+hm_status_t launch_prefill_strided(hm_context c, const hm_bf16 *x, const hm_bf16 *w, Y *y,
+                                   unsigned m, unsigned n, unsigned k, unsigned x_stride,
+                                   unsigned w_stride, unsigned y_stride) {
+    if (!valid(c) || !aligned(x) || !aligned(w) || !aligned(y, alignof(Y)) || !m ||
+        m > 65535 * 64 || !n || n > INT32_MAX || !k || k % 16 ||
+        !valid_bf16_strides(x, w, y, m, n, k, x_stride, w_stride, y_stride))
+        return HM_INVALID_ARGUMENT;
+    if (m <= 16 && n <= INT32_MAX / 32 && !(k % 32))
+        return launch_rows_strided(c, x, w, y, m, n, k, x_stride, w_stride, y_stride);
+    if (unsigned cols = hm::persistent_cols(m, n, k, HM_TARGET_WGPS)) {
+        auto run = [&]<unsigned Cols>() {
+            constexpr unsigned limit = (Cols == 128 ? 4 : 5) * HM_TARGET_WGPS;
+            unsigned count = ((n + Cols - 1) / Cols) * ((m + 127) / 128);
+            unsigned grid = count < limit ? count : limit;
+            if (!(m % 128 || n % Cols || k % 64))
+                persistent_prefill_strided<Cols, true><<<grid, 256, 0, stream(c)>>>(
+                    x, w, y, m, n, k, x_stride, w_stride, y_stride, c.device_error);
+            else
+                persistent_prefill_strided<Cols, false><<<grid, 256, 0, stream(c)>>>(
+                    x, w, y, m, n, k, x_stride, w_stride, y_stride, c.device_error);
+            return launched();
+        };
+        return cols == 128 ? run.template operator()<128>() : run.template operator()<64>();
+    }
+    if (m >= 28 && m <= 48 && n <= 2048 && k >= 4096) {
+        dim3 grid((n + 15) / 16, (m + 15) / 16);
+        dense_tile_strided<16><<<grid, 32, 0, stream(c)>>>(
+            x, w, y, m, n, k, x_stride, w_stride, y_stride, c.device_error);
+        return launched();
+    }
+    auto run = [&]<unsigned Rows, unsigned Cols, bool Wide>() {
+        dim3 grid((n + Cols - 1) / Cols, (m + Rows - 1) / Rows);
+        constexpr unsigned threads = Wide ? Rows * 4 : Rows * 2;
+        if (!(m % Rows || n % Cols || k % (Wide ? 128 : 32)))
+            prefill_strided<Rows, Cols, true, Wide><<<grid, threads, 0, stream(c)>>>(
+                x, w, y, m, n, k, x_stride, w_stride, y_stride, c.device_error);
+        else
+            prefill_strided<Rows, Cols, false, Wide><<<grid, threads, 0, stream(c)>>>(
+                x, w, y, m, n, k, x_stride, w_stride, y_stride, c.device_error);
+    };
+    bool wide = hm::wide_prefill(false, m, n, k);
+    if (!wide && !(m % 128 || n % 128 || k % 32)) {
+        dim3 grid(n / 128, m / 128);
+        prefill_strided<128, 128, true, false><<<grid, 256, 0, stream(c)>>>(
+            x, w, y, m, n, k, x_stride, w_stride, y_stride, c.device_error);
+        return launched();
+    }
+    if (wide) {
+        if (m <= 64)
+            run.template operator()<64, 64, true>();
+        else
+            run.template operator()<128, 64, true>();
+    } else
+        run.template operator()<64, 64, false>();
+    return launched();
 }
 } // namespace
 hm_status_t hm_bf16_gemv(hm_context c, const hm_bf16 *x, const hm_bf16 *w, float *y, unsigned n,
@@ -681,6 +868,27 @@ hm_status_t hm_bf16_gemm(hm_context c, const hm_bf16 *x, const hm_bf16 *w, float
 hm_status_t hm_bf16_gemm_bf16(hm_context c, const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y,
                               unsigned m, unsigned n, unsigned k) {
     return launch_prefill(c, x, w, y, m, n, k);
+}
+uint32_t hm_odd_stride_128b(uint32_t cols, uint32_t elem_bytes) {
+    return hm::odd_stride_128b(cols, elem_bytes);
+}
+hm_status_t hm_bf16_gemv_strided(hm_context c, const hm_bf16 *x, const hm_bf16 *w, float *y,
+                                 unsigned n, unsigned k, unsigned w_stride) {
+    return launch_rows_strided(c, x, w, y, 1, n, k, k, w_stride, n);
+}
+hm_status_t hm_bf16_gemv_bf16_strided(hm_context c, const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y,
+                                      unsigned n, unsigned k, unsigned w_stride) {
+    return launch_rows_strided(c, x, w, y, 1, n, k, k, w_stride, n);
+}
+hm_status_t hm_bf16_gemm_strided(hm_context c, const hm_bf16 *x, const hm_bf16 *w, float *y,
+                                 unsigned m, unsigned n, unsigned k, unsigned x_stride,
+                                 unsigned w_stride, unsigned y_stride) {
+    return launch_prefill_strided(c, x, w, y, m, n, k, x_stride, w_stride, y_stride);
+}
+hm_status_t hm_bf16_gemm_bf16_strided(hm_context c, const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y,
+                                      unsigned m, unsigned n, unsigned k, unsigned x_stride,
+                                      unsigned w_stride, unsigned y_stride) {
+    return launch_prefill_strided(c, x, w, y, m, n, k, x_stride, w_stride, y_stride);
 }
 hm_status_t hm_zip3_gemm(hm_context c, const hm_bf16 *x, hm_zip3 w, float *y, unsigned m,
                          unsigned n, unsigned k) {

@@ -76,8 +76,8 @@ __device__ inline float strict_fma(float x, float w, float acc) {
 template <bool EightBit, bool Strict = false, bool Moe = false,
           bench::Load Policy = bench::Load::nt>
 __device__ inline float dot(const Group &a, const auto &w, unsigned col, unsigned blocks, unsigned b,
-                            uint32_t *err) {
-    size_t offset = (size_t(col) * blocks + b) * (EightBit ? 32 : 16);
+                            uint32_t *err, unsigned w_stride) {
+    size_t offset = size_t(col) * w_stride + size_t(b) * (EightBit ? 32 : 16);
     float s = factor<EightBit>(w, col, blocks, b, err);
     float part[4]{};
     bool invalid = false;
@@ -130,6 +130,14 @@ __device__ inline float dot(const Group &a, const auto &w, unsigned col, unsigne
     return ((part[0] + part[1]) + (part[2] + part[3])) * a.scale * s;
 }
 
+template <bool EightBit, bool Strict = false, bool Moe = false,
+          bench::Load Policy = bench::Load::nt>
+__device__ inline float dot(const Group &a, const auto &w, unsigned col, unsigned blocks, unsigned b,
+                            uint32_t *err) {
+    return dot<EightBit, Strict, Moe, Policy>(a, w, col, blocks, b, err,
+                                              blocks * (EightBit ? 32 : 16));
+}
+
 // A tree sum can change the rounded BF16 projection under cancellation.
 template <unsigned Lanes>
 __device__ float ordered(float total, float group) {
@@ -138,8 +146,9 @@ __device__ float ordered(float total, float group) {
     return total;
 }
 
-__device__ hm_weights fp8_group(hm_weights w, size_t g, unsigned n, unsigned blocks) {
-    return {w.data + g * n * blocks * 32, w.scales + g * ((n + 31) / 32) * blocks};
+__device__ hm_weights fp8_group(hm_weights w, size_t g, unsigned n, unsigned blocks,
+                                unsigned w_stride) {
+    return {w.data + g * n * w_stride, w.scales + g * ((n + 31) / 32) * blocks};
 }
 
 template <bool Shuffle = false>
@@ -166,14 +175,16 @@ template <bool Fused, unsigned Lanes>
 constexpr unsigned gemv_threads = Lanes == 32 && !Fused ? 256 : 128;
 
 template <bool EightBit, bool Fused, unsigned Lanes, bool Grouped, bench::Load Policy>
-__global__ void gemv(const hm_bf16 *x, hm_weights w, hm_weights up, void *y, hm_dtype_t type,
-                     unsigned n, unsigned blocks, uint32_t *err) {
+__device__ __forceinline__ void gemv_body(const hm_bf16 *x, hm_weights w, hm_weights up, void *y,
+                                          hm_dtype_t type, unsigned n, unsigned blocks,
+                                          unsigned x_stride, unsigned w_stride, unsigned y_stride,
+                                          uint32_t *err) {
     extern __shared__ Group a[];
     if constexpr (Grouped) {
         size_t g = blockIdx.y;
-        x += g * blocks * 32;
-        w = fp8_group(w, g, n, blocks);
-        y = static_cast<hm_bf16 *>(y) + g * n;
+        x += g * x_stride;
+        w = fp8_group(w, g, n, blocks, w_stride);
+        y = static_cast<hm_bf16 *>(y) + g * y_stride;
         type = HM_BF16;
     }
     constexpr unsigned threads = gemv_threads<Fused, Lanes>;
@@ -198,7 +209,8 @@ __global__ void gemv(const hm_bf16 *x, hm_weights w, hm_weights up, void *y, hm_
                 }
             } else {
                 for (unsigned b = lane; b < count; b += Lanes)
-                    gate += dot<EightBit, false, false, Policy>(a[b], w, col, blocks, start + b, err);
+                    gate += dot<EightBit, false, false, Policy>(a[b], w, col, blocks, start + b,
+                                                                err, w_stride);
             }
         }
         if (start + count < blocks) sync_lds();
@@ -213,6 +225,21 @@ __global__ void gemv(const hm_bf16 *x, hm_weights w, hm_weights up, void *y, hm_
         }
         store(y, type, col, gate, err);
     }
+}
+
+template <bool EightBit, bool Fused, unsigned Lanes, bool Grouped, bench::Load Policy>
+__global__ void gemv(const hm_bf16 *x, hm_weights w, hm_weights up, void *y, hm_dtype_t type,
+                     unsigned n, unsigned blocks, uint32_t *err) {
+    gemv_body<EightBit, Fused, Lanes, Grouped, Policy>(
+        x, w, up, y, type, n, blocks, blocks * 32, blocks * (EightBit ? 32 : 16), n, err);
+}
+
+template <unsigned Lanes, bool Grouped, bench::Load Policy>
+__global__ void gemv_strided(const hm_bf16 *x, hm_weights w, void *y, hm_dtype_t type, unsigned n,
+                             unsigned blocks, unsigned x_stride, unsigned w_stride,
+                             unsigned y_stride, uint32_t *err) {
+    gemv_body<true, false, Lanes, Grouped, Policy>(x, w, {}, y, type, n, blocks, x_stride, w_stride,
+                                                   y_stride, err);
 }
 
 __device__ const uint8_t *packed_group(const uint8_t *x, size_t group, unsigned blocks) {
@@ -233,32 +260,49 @@ template <bool EightBit> struct Inputs {
 
 template <class X>
 __device__ inline Fragment fetch_activation(const X *x, unsigned row, unsigned half, unsigned m,
-                                            unsigned blocks, unsigned z, unsigned groups) {
+                                            unsigned blocks, unsigned z, unsigned groups,
+                                            unsigned x_stride) {
     Fragment result{};
     if (row < m) {
-        size_t offset = (size_t(row) * groups * blocks + z) * 32 + half * 16;
         if constexpr (std::is_same_v<X, uint8_t>) {
+            size_t offset = (size_t(row) * groups * blocks + z) * 32 + half * 16;
             BfTile<16>::Halves v{activation_strip(x, offset), activation_strip(x, offset + 8)};
             result = __builtin_bit_cast(Fragment, v);
-        } else
+        } else {
+            size_t offset = size_t(row) * groups * x_stride + size_t(z) * 32 + half * 16;
             __builtin_memcpy(&result, __builtin_assume_aligned(x + offset, 16), sizeof(Fragment));
+        }
     }
     return result;
+}
+template <class X>
+__device__ inline Fragment fetch_activation(const X *x, unsigned row, unsigned half, unsigned m,
+                                            unsigned blocks, unsigned z, unsigned groups) {
+    return fetch_activation(x, row, half, m, blocks, z, groups, blocks * 32);
 }
 
 template <bool EightBit, class X>
 __device__ inline Inputs<EightBit> fetch(const X *x, hm_weights w, unsigned row, unsigned col,
                                          unsigned half, unsigned m, unsigned n, unsigned blocks,
-                                         unsigned z, unsigned groups = 1) {
+                                         unsigned z, unsigned groups, unsigned x_stride,
+                                         unsigned w_stride) {
     Inputs<EightBit> in{};
-    in.x = fetch_activation(x, row, half, m, blocks, z, groups);
+    in.x = fetch_activation(x, row, half, m, blocks, z, groups, x_stride);
     if (col < n) {
         using Packed = typename Inputs<EightBit>::Packed;
-        size_t pos = (size_t(col) * blocks + z) * 2 + half;
-        in.w = load<Packed>(w.data + pos * sizeof(Packed));
+        size_t byte_off =
+            size_t(col) * w_stride + size_t(z) * (EightBit ? 32 : 16) + half * sizeof(Packed);
+        in.w = load<Packed>(w.data + byte_off);
         in.scale = w.scales[size_t(EightBit ? col / 32 : col) * blocks + z];
     }
     return in;
+}
+template <bool EightBit, class X>
+__device__ inline Inputs<EightBit> fetch(const X *x, hm_weights w, unsigned row, unsigned col,
+                                         unsigned half, unsigned m, unsigned n, unsigned blocks,
+                                         unsigned z, unsigned groups = 1) {
+    return fetch<EightBit>(x, w, row, col, half, m, n, blocks, z, groups, blocks * 32,
+                           blocks * (EightBit ? 32 : 16));
 }
 
 struct Decoded {
@@ -302,8 +346,10 @@ template <bool EightBit> __device__ inline Decoded decode(Inputs<EightBit> in, u
 // Split K within one block so each group is decoded once, with no atomics
 // or global workspace. Both half-waves need identical WMMA fragments.
 template <bool EightBit, unsigned Waves, class X>
-__global__ void small_gemm(const X *x, hm_weights w, void *y, hm_dtype_t type, unsigned m,
-                           unsigned n, unsigned blocks, uint32_t *err) {
+__device__ __forceinline__ void small_gemm_body(const X *x, hm_weights w, void *y, hm_dtype_t type,
+                                                unsigned m, unsigned n, unsigned blocks,
+                                                unsigned x_stride, unsigned w_stride,
+                                                unsigned y_stride, uint32_t *err) {
     unsigned tx = threadIdx.x, wave = tx / 32, half = tx / 16 % 2, lane = tx % 16;
     unsigned row = blockIdx.y * 16, col = blockIdx.x * 16 + lane;
     size_t group = blockIdx.z, groups = gridDim.z;
@@ -311,12 +357,15 @@ __global__ void small_gemm(const X *x, hm_weights w, void *y, hm_dtype_t type, u
         if constexpr (std::is_same_v<X, uint8_t>)
             x = packed_group(x, group, blocks);
         else
-            x += group * blocks * 32;
-        w = fp8_group(w, group, n, blocks);
+            x += group * x_stride;
+        w = fp8_group(w, group, n, blocks, w_stride);
     }
     Acc total{};
     for (unsigned z = wave; z < blocks; z += Waves) {
-        auto d = decode(fetch<EightBit>(x, w, row + lane, col, half, m, n, blocks, z, groups), err);
+        auto d = decode(
+            fetch<EightBit>(x, w, row + lane, col, half, m, n, blocks, z, groups, x_stride,
+                            w_stride),
+            err);
         Fragment ax = other_half(d.x), bw = other_half(d.w);
         Acc part =
             __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(half ? ax : d.x, half ? bw : d.w, Acc{});
@@ -338,9 +387,23 @@ __global__ void small_gemm(const X *x, hm_weights w, void *y, hm_dtype_t type, u
 #pragma unroll
             for (unsigned j = 0; j < Waves; j++)
                 sum += partial[i][j][tx % 32];
-            store(y, type, (r * groups + group) * n + col, sum, err);
+            store(y, type, (size_t(r) * groups + group) * y_stride + col, sum, err);
         }
     }
+}
+
+template <bool EightBit, unsigned Waves, class X>
+__global__ void small_gemm(const X *x, hm_weights w, void *y, hm_dtype_t type, unsigned m,
+                           unsigned n, unsigned blocks, uint32_t *err) {
+    small_gemm_body<EightBit, Waves>(x, w, y, type, m, n, blocks, blocks * 32,
+                                     blocks * (EightBit ? 32 : 16), n, err);
+}
+
+template <unsigned Waves>
+__global__ void small_gemm_strided(const hm_bf16 *x, hm_weights w, void *y, hm_dtype_t type,
+                                   unsigned m, unsigned n, unsigned blocks, unsigned x_stride,
+                                   unsigned w_stride, unsigned y_stride, uint32_t *err) {
+    small_gemm_body<true, Waves>(x, w, y, type, m, n, blocks, x_stride, w_stride, y_stride, err);
 }
 
 template <unsigned Rows, unsigned Lanes = 4> struct Tile {
@@ -374,16 +437,24 @@ struct WeightLoad {
 
 template <bool EightBit, unsigned Lanes = 4>
 __device__ WeightLoad fetch_weight(const auto &w, unsigned c, unsigned n, unsigned blocks,
-                                    unsigned z) {
+                                    unsigned z, unsigned w_stride) {
     WeightPanel<EightBit, Lanes> pos(threadIdx.x);
     unsigned b = z + pos.block;
     if (c >= n || b >= blocks) return {};
-    size_t i = (size_t(c) * blocks + b) * (EightBit ? 2 : 1) + pos.half;
+    size_t byte_off =
+        size_t(c) * w_stride + size_t(b) * (EightBit ? 32 : 16) + size_t(pos.half) * 16;
     if constexpr (requires { w.scales.codes; }) {
         static_assert(!EightBit);
-        return {load<uint4>(w.data + 16 * i), w.scales.codes[i / 16]};
+        size_t i = size_t(c) * blocks + b;
+        return {load<uint4>(w.data + byte_off), w.scales.codes[i / 16]};
     } else
-        return {load<uint4>(w.data + 16 * i), w.scales[size_t(EightBit ? c / 32 : c) * blocks + b]};
+        return {load<uint4>(w.data + byte_off),
+                w.scales[size_t(EightBit ? c / 32 : c) * blocks + b]};
+}
+template <bool EightBit, unsigned Lanes = 4>
+__device__ WeightLoad fetch_weight(const auto &w, unsigned c, unsigned n, unsigned blocks,
+                                    unsigned z) {
+    return fetch_weight<EightBit, Lanes>(w, c, n, blocks, z, blocks * (EightBit ? 32 : 16));
 }
 
 template <bool EightBit, bool IntegerDot = false, class Panel>
@@ -426,9 +497,10 @@ __device__ void accumulate(Acc &total, const A &x, const W &w, unsigned r, unsig
 }
 
 template <bool EightBit, unsigned Cols, class X>
-__global__ __launch_bounds__(2 * Cols) void gemm(const X *x, hm_weights w, void *y,
-                                                 hm_dtype_t type, unsigned m, unsigned n,
-                                                 unsigned blocks, uint32_t *err) {
+__device__ __forceinline__ void gemm_body(const X *x, hm_weights w, void *y, hm_dtype_t type,
+                                          unsigned m, unsigned n, unsigned blocks,
+                                          unsigned x_stride, unsigned w_stride, unsigned y_stride,
+                                          uint32_t *err) {
     constexpr bool packed = std::is_same_v<X, uint8_t>;
     constexpr unsigned depth = WeightPanel<EightBit>::depth, stride = Cols / 2;
     constexpr unsigned stages = depth > 2 ? 2 : depth;
@@ -445,8 +517,8 @@ __global__ __launch_bounds__(2 * Cols) void gemm(const X *x, hm_weights w, void 
         if constexpr (packed)
             x = packed_group(x, group, blocks);
         else
-            x += group * blocks * 32;
-        w = fp8_group(w, group, n, blocks);
+            x += group * x_stride;
+        w = fp8_group(w, group, n, blocks, w_stride);
     }
     Acc total[2][2]{};
     WeightLoad next_w[2];
@@ -454,13 +526,14 @@ __global__ __launch_bounds__(2 * Cols) void gemm(const X *x, hm_weights w, void 
     auto fetch_panel = [&](unsigned z) {
 #pragma unroll
         for (unsigned i = 0; i < 2; ++i)
-            next_w[i] = fetch_weight<EightBit>(w, col + src + i * stride, n, blocks, z);
+            next_w[i] = fetch_weight<EightBit>(w, col + src + i * stride, n, blocks, z, w_stride);
 #pragma unroll
         for (unsigned i = 0; i < chunks; ++i) {
             unsigned r = row + src + i * stride;
 #pragma unroll
             for (unsigned b = 0; b < depth; ++b) {
-                size_t off = (r * groups * blocks + z + b) * 32 + 8 * q;
+                size_t off = packed ? (size_t(r) * groups * blocks + z + b) * 32 + 8 * q
+                                    : size_t(r) * groups * x_stride + size_t(z + b) * 32 + 8 * q;
                 next_x[i][b] = r < m && z + b < blocks ? activation_strip(x, off) : Eight{};
             }
         }
@@ -518,8 +591,26 @@ __global__ __launch_bounds__(2 * Cols) void gemm(const X *x, hm_weights w, void 
             for (unsigned t = 0; t < 8; ++t) {
                 unsigned r = row + ar + 16 * i + 2 * t + half, c = col + bc + 16 * j;
                 if (r < m && c < n)
-                    store(y, type, (r * groups + group) * n + c, total[i][j][t], err);
+                    store(y, type, (size_t(r) * groups + group) * y_stride + c, total[i][j][t],
+                          err);
             }
+}
+
+template <bool EightBit, unsigned Cols, class X>
+__global__ __launch_bounds__(2 * Cols) void gemm(const X *x, hm_weights w, void *y,
+                                                 hm_dtype_t type, unsigned m, unsigned n,
+                                                 unsigned blocks, uint32_t *err) {
+    gemm_body<EightBit, Cols>(x, w, y, type, m, n, blocks, blocks * 32,
+                              blocks * (EightBit ? 32 : 16), n, err);
+}
+
+template <unsigned Cols>
+__global__ __launch_bounds__(2 * Cols) void gemm_strided(const hm_bf16 *x, hm_weights w, void *y,
+                                                         hm_dtype_t type, unsigned m, unsigned n,
+                                                         unsigned blocks, unsigned x_stride,
+                                                         unsigned w_stride, unsigned y_stride,
+                                                         uint32_t *err) {
+    gemm_body<true, Cols>(x, w, y, type, m, n, blocks, x_stride, w_stride, y_stride, err);
 }
 
 template <bool EightBit, class X>
@@ -545,6 +636,29 @@ void launch_gemm(hm_context c, const X *x, hm_weights w, void *y, hm_dtype_t typ
         run.template operator()<128>();
 }
 
+void launch_gemm_fp8_strided(hm_context c, const hm_bf16 *x, hm_weights w, void *y, hm_dtype_t type,
+                             unsigned m, unsigned n, unsigned blocks, unsigned x_stride,
+                             unsigned w_stride, unsigned y_stride, unsigned groups = 1) {
+    auto run = [&]<unsigned Cols>() {
+        dim3 grid((n + Cols - 1) / Cols, (m + 63) / 64, groups);
+        gemm_strided<Cols><<<grid, 2 * Cols, 0, stream(c)>>>(
+            x, w, y, type, m, n, blocks, x_stride, w_stride, y_stride, c.device_error);
+    };
+    unsigned cols = gemm_cols(m, n);
+    if (cols == 16) {
+        dim3 small((n + 15) / 16, (m + 15) / 16, groups);
+        if (blocks >= 64 && m <= 32)
+            small_gemm_strided<8><<<small, 256, 0, stream(c)>>>(
+                x, w, y, type, m, n, blocks, x_stride, w_stride, y_stride, c.device_error);
+        else
+            small_gemm_strided<4><<<small, 128, 0, stream(c)>>>(
+                x, w, y, type, m, n, blocks, x_stride, w_stride, y_stride, c.device_error);
+    } else if (cols == 64)
+        run.template operator()<64>();
+    else
+        run.template operator()<128>();
+}
+
 template <bool EightBit, bool Fused, bool Grouped = false, bench::Load Policy = bench::Load::nt>
 void launch_gemv(hm_context c, const hm_bf16 *x, hm_weights w, hm_weights up, void *y,
                  hm_dtype_t type, unsigned n, unsigned blocks, unsigned groups = 1) {
@@ -554,6 +668,23 @@ void launch_gemv(hm_context c, const hm_bf16 *x, hm_weights w, hm_weights up, vo
         dim3 grid((n + cols - 1) / cols, groups);
         gemv<EightBit, Fused, Lanes, Grouped, Policy>
             <<<grid, threads, lds, stream(c)>>>(x, w, up, y, type, n, blocks, c.device_error);
+    };
+    if (blocks < 32)
+        run.template operator()<8>();
+    else
+        run.template operator()<32>();
+}
+
+template <bool Grouped = false, bench::Load Policy = bench::Load::nt>
+void launch_gemv_fp8_strided(hm_context c, const hm_bf16 *x, hm_weights w, void *y, hm_dtype_t type,
+                             unsigned n, unsigned blocks, unsigned x_stride, unsigned w_stride,
+                             unsigned y_stride, unsigned groups = 1) {
+    size_t lds = std::min(blocks, gemv_capacity) * sizeof(Group);
+    auto run = [&]<unsigned Lanes>() {
+        constexpr unsigned threads = gemv_threads<false, Lanes>, cols = threads / Lanes;
+        dim3 grid((n + cols - 1) / cols, groups);
+        gemv_strided<Lanes, Grouped, Policy><<<grid, threads, lds, stream(c)>>>(
+            x, w, y, type, n, blocks, x_stride, w_stride, y_stride, c.device_error);
     };
     if (blocks < 32)
         run.template operator()<8>();
@@ -578,6 +709,32 @@ hm_status_t linear(hm_context c, const hm_bf16 *x, hm_weights w, hm_weights up, 
     }
     return launched();
 }
+
+hm_status_t linear_fp8_strided(hm_context c, const hm_bf16 *x, hm_weights w, void *y,
+                               hm_dtype_t type, uint32_t m, uint32_t n, uint32_t k,
+                               uint32_t x_stride, uint32_t w_stride, uint32_t y_stride) {
+    if (!valid(c) || !aligned(x) || !aligned(w.data) || !w.scales || !valid_output(y, type) || !m ||
+        m > 65535 * 32 || !n || n > INT32_MAX || !k || k % 32 || x_stride < k || (x_stride % 8) ||
+        w_stride < k || (w_stride % 16) || y_stride < n)
+        return HM_INVALID_ARGUMENT;
+    size_t y_elem = type == HM_FP32 ? sizeof(float) : sizeof(hm_bf16);
+    if (size_t(m) > PTRDIFF_MAX / sizeof(hm_bf16) / x_stride ||
+        size_t(n) > PTRDIFF_MAX / w_stride || size_t(m) > PTRDIFF_MAX / y_elem / y_stride)
+        return HM_INVALID_ARGUMENT;
+    size_t x_bytes = size_t(m) * x_stride * sizeof(hm_bf16);
+    size_t w_bytes = size_t(n) * w_stride;
+    size_t s_bytes = size_t((n + 31) / 32) * (k / 32);
+    size_t y_bytes = size_t(m) * y_stride * y_elem;
+    if (overlaps(y, y_bytes, x, x_bytes) || overlaps(y, y_bytes, w.data, w_bytes) ||
+        overlaps(y, y_bytes, w.scales, s_bytes))
+        return HM_INVALID_ARGUMENT;
+    unsigned blocks = k / 32;
+    if (m == 1)
+        launch_gemv_fp8_strided<false>(c, x, w, y, type, n, blocks, x_stride, w_stride, y_stride);
+    else
+        launch_gemm_fp8_strided(c, x, w, y, type, m, n, blocks, x_stride, w_stride, y_stride);
+    return launched();
+}
 } // namespace
 
 hm_status_t hm_mxfp4_gemv_bf16(hm_context c, const hm_bf16 *x, hm_weights w, hm_weights up, void *y,
@@ -587,6 +744,11 @@ hm_status_t hm_mxfp4_gemv_bf16(hm_context c, const hm_bf16 *x, hm_weights w, hm_
 hm_status_t hm_fp8_ue8m0_gemv_bf16(hm_context c, const hm_bf16 *x, hm_weights w, void *y,
                                    hm_dtype_t type, uint32_t n, uint32_t k) {
     return linear<true>(c, x, w, {}, y, type, 1, n, k);
+}
+hm_status_t hm_fp8_ue8m0_gemv_bf16_strided(hm_context c, const hm_bf16 *x, hm_weights w, void *y,
+                                           hm_dtype_t type, uint32_t n, uint32_t k,
+                                           uint32_t w_stride) {
+    return linear_fp8_strided(c, x, w, y, type, 1, n, k, k, w_stride, n);
 }
 hm_status_t hm_fp8_ue8m0_grouped_gemv_bf16(hm_context c, const hm_bf16 *x, hm_weights w, hm_bf16 *y,
                                            unsigned groups, unsigned n, unsigned k) {
@@ -604,6 +766,12 @@ hm_status_t hm_mxfp4_gemm_wmma_bf16(hm_context c, const hm_bf16 *x, hm_weights w
 hm_status_t hm_fp8_ue8m0_gemm_wmma_bf16(hm_context c, const hm_bf16 *x, hm_weights w, void *y,
                                         hm_dtype_t type, uint32_t m, uint32_t n, uint32_t k) {
     return linear<true>(c, x, w, {}, y, type, m, n, k);
+}
+hm_status_t hm_fp8_ue8m0_gemm_wmma_bf16_strided(hm_context c, const hm_bf16 *x, hm_weights w,
+                                                void *y, hm_dtype_t type, uint32_t m, uint32_t n,
+                                                uint32_t k, uint32_t x_stride, uint32_t w_stride,
+                                                uint32_t y_stride) {
+    return linear_fp8_strided(c, x, w, y, type, m, n, k, x_stride, w_stride, y_stride);
 }
 
 namespace {
@@ -854,8 +1022,8 @@ __global__ void moe_fast_w13(auto p, unsigned *err) {
 // loading another activation. This is the same dot2 tree as dot<...,false>.
 template <bool EightBit, bench::Load Policy = bench::Load::nt>
 __device__ __forceinline__ Group decode_group(const auto &w, unsigned col, unsigned blocks,
-                                               unsigned b, unsigned *err) {
-    size_t offset = (size_t(col) * blocks + b) * (EightBit ? 32 : 16);
+                                               unsigned b, unsigned *err, unsigned w_stride) {
+    size_t offset = size_t(col) * w_stride + size_t(b) * (EightBit ? 32 : 16);
     Group result;
     result.scale = factor<EightBit>(w, col, blocks, b, err);
     auto &weights = result.pairs;
@@ -881,6 +1049,11 @@ __device__ __forceinline__ Group decode_group(const auto &w, unsigned col, unsig
     if (flags & 0x80808080u) reject(err);
     return result;
 }
+template <bool EightBit, bench::Load Policy = bench::Load::nt>
+__device__ __forceinline__ Group decode_group(const auto &w, unsigned col, unsigned blocks,
+                                               unsigned b, unsigned *err) {
+    return decode_group<EightBit, Policy>(w, col, blocks, b, err, blocks * (EightBit ? 32 : 16));
+}
 
 __device__ __forceinline__ float group_product(const Group &x, const Group &w) {
     float part[4]{};
@@ -893,8 +1066,8 @@ __device__ __forceinline__ float group_product(const Group &x, const Group &w) {
 template <unsigned M, bool EightBit = true, bench::Load Policy = bench::Load::nt>
 __device__ void shared_dot(float (&total)[M], const Group *a, unsigned stride, const auto &w,
                            unsigned col, unsigned blocks, unsigned b, unsigned *err,
-                           unsigned rows = M) {
-    auto weight = decode_group<EightBit, Policy>(w, col, blocks, b, err);
+                           unsigned rows, unsigned w_stride) {
+    auto weight = decode_group<EightBit, Policy>(w, col, blocks, b, err, w_stride);
 #pragma unroll
     for (unsigned r = 0; r < M; r++) {
         __builtin_amdgcn_sched_barrier(0);
@@ -902,6 +1075,13 @@ __device__ void shared_dot(float (&total)[M], const Group *a, unsigned stride, c
         total[r] += group_product(a[r * stride], weight);
     }
     __builtin_amdgcn_sched_barrier(0);
+}
+template <unsigned M, bool EightBit = true, bench::Load Policy = bench::Load::nt>
+__device__ void shared_dot(float (&total)[M], const Group *a, unsigned stride, const auto &w,
+                           unsigned col, unsigned blocks, unsigned b, unsigned *err,
+                           unsigned rows = M) {
+    shared_dot<M, EightBit, Policy>(total, a, stride, w, col, blocks, b, err, rows,
+                                    blocks * (EightBit ? 32 : 16));
 }
 
 template <unsigned M, unsigned Capacity>
@@ -1643,7 +1823,7 @@ __global__ void dedup_schedule(auto p, unsigned *err) {
     build_schedule<Rows, Split>(p, ids, p.routes, err);
 }
 
-__global__ void route_schedule(hm_moe_dedup p, const float *logits, const float *bias,
+__global__ void route_schedule(auto p, const float *logits, const float *bias,
                                unsigned *ids, float *routes, bool rounded, unsigned *err) {
     unsigned t = threadIdx.x, r = t / 32;
     __shared__ float raw[8][512], weights[8 * 6];
@@ -2021,6 +2201,19 @@ hm_status_t hm_topk6_dedup_schedule(hm_context c, const float *logits, const flo
     return launch_dedup<bench::Load::nt>(c, p, logits, bias, ids, routes, round_bf16);
 }
 
+hm_status_t hm_topk6_dedup_schedule_u2(hm_context c, const float *logits, const float *bias,
+                                      unsigned *ids, float *routes, hm_moe_dedup_u2 p,
+                                      int round_bf16) {
+    if (!aligned(p.routed, alignof(hm_expert_u2)) || p.base.m < 2 || p.base.m > 8 ||
+        p.base.topk != 6 || !aligned(logits, 4) || !aligned(bias, 4) ||
+        (round_bf16 != 0 && round_bf16 != 1))
+        return HM_INVALID_ARGUMENT;
+    p.base.ids = ids;
+    p.base.routes = routes;
+    return launch_dedup<bench::Load::nt>(c, U2<hm_moe_dedup>{p.base, p.routed}, logits, bias, ids,
+                                         routes, round_bf16);
+}
+
 hm_status_t hm::bench::dedup(hm_context c, hm_moe_dedup p, Load mode, bool split_k) {
     if (p.m > 16 || uint64_t(p.k) * p.hidden > UINT32_MAX) return HM_INVALID_ARGUMENT;
     return with_load(mode, [&]<Load Policy>() {
@@ -2032,18 +2225,20 @@ namespace {
 // With up to eight rows a wave can hold two columns of accumulators.
 // Both use the same activation fragment and retain GEMV's lane reduction.
 template <unsigned M, unsigned Lanes, bench::Load Policy, unsigned Columns, class X>
-__global__ void grouped_fp8_rows(const X *x, hm_weights w, hm_bf16 *y, unsigned m,
-                                 unsigned n, unsigned blocks, unsigned *err) {
+__device__ __forceinline__ void grouped_fp8_rows_body(const X *x, hm_weights w, hm_bf16 *y,
+                                                      unsigned m, unsigned n, unsigned blocks,
+                                                      unsigned x_stride, unsigned w_stride,
+                                                      unsigned y_stride, unsigned *err) {
     using Shape = bench::Fp8Shape<Lanes, Columns>;
-    constexpr bool shuffle = M == 8 && Lanes == 32 && Columns == 1 &&
-                             std::is_same_v<X, hm_bf16>;
+    constexpr bool packed = std::is_same_v<X, uint8_t>;
+    constexpr bool shuffle = M == 8 && Lanes == 32 && Columns == 1 && !packed;
     static_assert(Columns == 1 || M == 6 || M == 8);
     if constexpr (M <= 8) m = M;
     __shared__ Group cache[M * 32];
     size_t g = blockIdx.y, groups = gridDim.y;
     unsigned t = threadIdx.x, lane = t % Lanes;
     unsigned col = Shape::column(blockIdx.x, t);
-    w = fp8_group(w, g, n, blocks);
+    w = fp8_group(w, g, n, blocks, w_stride);
     float sum[Columns][M]{};
     for (unsigned start = 0; start < blocks; start += 32) {
         unsigned count = min(32u, blocks - start);
@@ -2051,18 +2246,23 @@ __global__ void grouped_fp8_rows(const X *x, hm_weights w, hm_bf16 *y, unsigned 
         for (unsigned i = t; i < m * 32 * 4; i += Shape::threads) {
             unsigned r = i / 128, b = i / 4 % 32;
             if (b >= count) continue;
-            auto v = activation_strip(x, ((r * groups + g) * blocks + start + b) * 32 + (i % 4) * 8);
+            size_t off = packed ? ((size_t(r) * groups + g) * blocks + start + b) * 32 + (i % 4) * 8
+                                : (size_t(r) * groups + g) * x_stride + size_t(start + b) * 32 +
+                                      (i % 4) * 8;
+            auto v = activation_strip(x, off);
             quant_strip<shuffle>(cache[i / 4], i % 4, v, err);
         }
         sync_lds();
         if (col >= n) continue;
         for (unsigned b = lane; b < count; b += Lanes) {
             if constexpr (Columns == 1) {
-                shared_dot<M, true, Policy>(sum[0], cache + b, 32, w, col, blocks, start + b, err, m);
+                shared_dot<M, true, Policy>(sum[0], cache + b, 32, w, col, blocks, start + b, err,
+                                            m, w_stride);
             } else {
-                auto lo = decode_group<true, Policy>(w, col, blocks, start + b, err);
+                auto lo = decode_group<true, Policy>(w, col, blocks, start + b, err, w_stride);
                 Group hi{};
-                if (col + 1 < n) hi = decode_group<true, Policy>(w, col + 1, blocks, start + b, err);
+                if (col + 1 < n)
+                    hi = decode_group<true, Policy>(w, col + 1, blocks, start + b, err, w_stride);
 #pragma unroll
                 for (unsigned r = 0; r < M; ++r) {
                     const auto a = cache[32 * r + b];
@@ -2086,27 +2286,45 @@ __global__ void grouped_fp8_rows(const X *x, hm_weights w, hm_bf16 *y, unsigned 
                     v += __shfl_xor(v, mask, Lanes);
             } else
                 v = sum_wave<Lanes>(v);
-            if (!lane) store(y, HM_BF16, (r * groups + g) * n + col + j, v, err);
+            if (!lane) store(y, HM_BF16, (size_t(r) * groups + g) * y_stride + col + j, v, err);
         }
     }
+}
+
+template <unsigned M, unsigned Lanes, bench::Load Policy, unsigned Columns, class X>
+__global__ void grouped_fp8_rows(const X *x, hm_weights w, hm_bf16 *y, unsigned m,
+                                 unsigned n, unsigned blocks, unsigned *err) {
+    grouped_fp8_rows_body<M, Lanes, Policy, Columns>(x, w, y, m, n, blocks, blocks * 32,
+                                                     blocks * 32, n, err);
+}
+
+template <unsigned M, unsigned Lanes, bench::Load Policy>
+__global__ void grouped_fp8_rows_strided(const hm_bf16 *x, hm_weights w, hm_bf16 *y, unsigned m,
+                                         unsigned n, unsigned blocks, unsigned x_stride,
+                                         unsigned w_stride, unsigned y_stride, unsigned *err) {
+    grouped_fp8_rows_body<M, Lanes, Policy, 1>(x, w, y, m, n, blocks, x_stride, w_stride, y_stride,
+                                               err);
 }
 
 // A pair of 16-row panels shares the decoded weight fragment. Preserve
 // the exact K partition and final wave order of the ungrouped projection.
 template <unsigned Waves, class X>
-__global__ void grouped_fp8_tile(const X *x, hm_weights w, hm_bf16 *y, unsigned m, unsigned n,
-                                 unsigned blocks, unsigned *err) {
+__device__ __forceinline__ void grouped_fp8_tile_body(const X *x, hm_weights w, hm_bf16 *y,
+                                                      unsigned m, unsigned n, unsigned blocks,
+                                                      unsigned x_stride, unsigned w_stride,
+                                                      unsigned y_stride, unsigned *err) {
     unsigned t = threadIdx.x, wave = t / 32, half = t / 16 % 2, lane = t % 16;
     unsigned row = blockIdx.y * 32, col = blockIdx.x * 16 + lane;
     size_t group = blockIdx.z, groups = gridDim.z;
     if constexpr (std::is_same_v<X, uint8_t>)
         x = packed_group(x, group, blocks);
     else
-        x += group * blocks * 32;
-    w = fp8_group(w, group, n, blocks);
+        x += group * x_stride;
+    w = fp8_group(w, group, n, blocks, w_stride);
     Acc total[2]{};
     for (unsigned z = wave; z < blocks; z += Waves) {
-        auto in = fetch<true>(x, w, row + lane, col, half, m, n, blocks, z, groups);
+        auto in = fetch<true>(x, w, row + lane, col, half, m, n, blocks, z, groups, x_stride,
+                              w_stride);
         auto weight = decode_weight<true>(in.w, err);
         if (in.scale == 255) reject(err);
         float sw = scale(in.scale);
@@ -2114,7 +2332,8 @@ __global__ void grouped_fp8_tile(const X *x, hm_weights w, hm_bf16 *y, unsigned 
 #pragma unroll
         for (unsigned i = 0; i < 2; ++i) {
             if (row + i * 16 >= m) break;
-            Fragment a = i ? fetch_activation(x, row + 16 + lane, half, m, blocks, z, groups)
+            Fragment a = i ? fetch_activation(x, row + 16 + lane, half, m, blocks, z, groups,
+                                              x_stride)
                            : in.x;
             float high = peak<16>(a, err);
             float sx = activation_scale(fmaxf(high, exchange<16>(high)));
@@ -2136,7 +2355,8 @@ __global__ void grouped_fp8_tile(const X *x, hm_weights w, hm_bf16 *y, unsigned 
         for (unsigned j = 0; j < 16; ++j) {
             unsigned r = row + j * 2 + half;
             if (r < m && col < n)
-                store(y, HM_BF16, (r * groups + group) * n + col, total[j / 8][j % 8], err);
+                store(y, HM_BF16, (size_t(r) * groups + group) * y_stride + col,
+                      total[j / 8][j % 8], err);
         }
         return;
     }
@@ -2150,8 +2370,21 @@ __global__ void grouped_fp8_tile(const X *x, hm_weights w, hm_bf16 *y, unsigned 
         float sum = 0;
 #pragma unroll
         for (unsigned w = 0; w < Waves; ++w) sum += partial[j][w][t % 32];
-        store(y, HM_BF16, (r * groups + group) * n + col, sum, err);
+        store(y, HM_BF16, (size_t(r) * groups + group) * y_stride + col, sum, err);
     }
+}
+
+template <unsigned Waves, class X>
+__global__ void grouped_fp8_tile(const X *x, hm_weights w, hm_bf16 *y, unsigned m, unsigned n,
+                                 unsigned blocks, unsigned *err) {
+    grouped_fp8_tile_body<Waves>(x, w, y, m, n, blocks, blocks * 32, blocks * 32, n, err);
+}
+
+template <unsigned Waves>
+__global__ void grouped_fp8_tile_strided(const hm_bf16 *x, hm_weights w, hm_bf16 *y, unsigned m,
+                                         unsigned n, unsigned blocks, unsigned x_stride,
+                                         unsigned w_stride, unsigned y_stride, unsigned *err) {
+    grouped_fp8_tile_body<Waves>(x, w, y, m, n, blocks, x_stride, w_stride, y_stride, err);
 }
 
 template <bench::Load Policy = bench::Load::nt, class X>
@@ -2213,6 +2446,61 @@ hm_status_t grouped_fp8(hm_context c, const X *x, hm_weights w, hm_bf16 *y, unsi
     launch_gemm<true>(c, x, w, y, HM_BF16, m, n, k / 32, groups);
     return launched();
 }
+
+hm_status_t grouped_fp8_strided(hm_context c, const hm_bf16 *x, hm_weights w, hm_bf16 *y,
+                                unsigned m, unsigned groups, unsigned n, unsigned k,
+                                unsigned x_stride, unsigned w_stride, unsigned y_stride) {
+    if (!valid(c) || !aligned(x) || !aligned(w.data) || !w.scales || !aligned(y, 2) || !m ||
+        m > 65535 * 64 || !groups || groups > 65535 || !n || n > INT32_MAX || !k || k % 32 ||
+        x_stride < k || (x_stride % 8) || w_stride < k || (w_stride % 16) || y_stride < n ||
+        size_t(groups) * n > PTRDIFF_MAX / w_stride ||
+        size_t(m) * groups > PTRDIFF_MAX / sizeof(hm_bf16) / std::max(x_stride, y_stride))
+        return HM_INVALID_ARGUMENT;
+    size_t x_bytes = size_t(m) * groups * x_stride * sizeof(hm_bf16);
+    size_t w_bytes = size_t(groups) * n * w_stride;
+    size_t s_bytes = size_t(groups) * ((n + 31) / 32) * (k / 32);
+    size_t y_bytes = size_t(m) * groups * y_stride * sizeof(hm_bf16);
+    if (overlaps(y, y_bytes, x, x_bytes) || overlaps(y, y_bytes, w.data, w_bytes) ||
+        overlaps(y, y_bytes, w.scales, s_bytes))
+        return HM_INVALID_ARGUMENT;
+    if (m == 1) {
+        launch_gemv_fp8_strided<true>(c, x, w, y, HM_BF16, n, k / 32, x_stride, w_stride, y_stride,
+                                      groups);
+        return launched();
+    }
+    if (m <= 16) {
+        auto run = [&]<unsigned M>() {
+            auto launch = [&]<unsigned Lanes>() {
+                using Shape = bench::Fp8Shape<Lanes, 1>;
+                dim3 grid((n + Shape::cols - 1) / Shape::cols, groups);
+                grouped_fp8_rows_strided<M, Lanes, bench::Load::nt>
+                    <<<grid, Shape::threads, 0, stream(c)>>>(
+                        x, w, y, m, n, k / 32, x_stride, w_stride, y_stride, c.device_error);
+            };
+            if (k / 32 < 32)
+                launch.template operator()<8>();
+            else
+                launch.template operator()<32>();
+            return launched();
+        };
+        if (m <= 8) return dispatch_rows(m, run);
+        return run.template operator()<16>();
+    }
+    if (m <= 48 || (m <= 64 && gemm_cols(m, n) == 16)) {
+        auto run = [&]<unsigned Waves>() {
+            dim3 grid((n + 15) / 16, (m + 31) / 32, groups);
+            grouped_fp8_tile_strided<Waves><<<grid, 32 * Waves, 0, stream(c)>>>(
+                x, w, y, m, n, k / 32, x_stride, w_stride, y_stride, c.device_error);
+            return launched();
+        };
+        if (gemm_cols(m, n) != 16) return run.template operator()<1>();
+        if (m <= 32 && k / 32 >= 64) return run.template operator()<8>();
+        return run.template operator()<4>();
+    }
+    launch_gemm_fp8_strided(c, x, w, y, HM_BF16, m, n, k / 32, x_stride, w_stride, y_stride,
+                            groups);
+    return launched();
+}
 } // namespace
 
 hm_status_t hm::bench::fp8(hm_context c, const hm_bf16 *x, hm_weights w, hm_bf16 *y,
@@ -2229,6 +2517,20 @@ hm_status_t hm_fp8_ue8m0_grouped_gemm_bf16(hm_context c, const hm_bf16 *x, hm_we
                                            unsigned m, unsigned groups, unsigned n, unsigned k) {
     if (m == 1) return hm_fp8_ue8m0_grouped_gemv_bf16(c, x, w, y, groups, n, k);
     return grouped_fp8(c, x, w, y, m, groups, n, k);
+}
+
+hm_status_t hm_fp8_ue8m0_grouped_gemv_bf16_strided(hm_context c, const hm_bf16 *x, hm_weights w,
+                                                   hm_bf16 *y, unsigned groups, unsigned n,
+                                                   unsigned k, unsigned x_stride,
+                                                   unsigned w_stride, unsigned y_stride) {
+    return grouped_fp8_strided(c, x, w, y, 1, groups, n, k, x_stride, w_stride, y_stride);
+}
+
+hm_status_t hm_fp8_ue8m0_grouped_gemm_bf16_strided(hm_context c, const hm_bf16 *x, hm_weights w,
+                                                   hm_bf16 *y, unsigned m, unsigned groups,
+                                                   unsigned n, unsigned k, unsigned x_stride,
+                                                   unsigned w_stride, unsigned y_stride) {
+    return grouped_fp8_strided(c, x, w, y, m, groups, n, k, x_stride, w_stride, y_stride);
 }
 
 hm_status_t hm_fp8_ue8m0_grouped_gemm_bf16_from_packed(

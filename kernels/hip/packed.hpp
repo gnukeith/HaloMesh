@@ -44,6 +44,19 @@ HM_PACK float dense_sum(const float (&acc)[4]) {
     return (acc[0] + acc[1]) + (acc[2] + acc[3]);
 }
 
+// Promote even multiples of 128 bytes (multiples of 256 bytes) by +128 bytes
+// so row-major buffers avoid 256-byte channel camping. Returns 0 on invalid
+// arguments or uint32_t overflow.
+HM_PACK uint32_t odd_stride_128b(uint32_t cols, uint32_t elem_bytes) {
+    if (!cols || !elem_bytes || elem_bytes > 128 || (elem_bytes & (elem_bytes - 1)))
+        return 0;
+    uint64_t row_bytes = uint64_t(cols) * elem_bytes;
+    if ((row_bytes & 255u) != 0) return cols;
+    uint32_t pad = 128u / elem_bytes;
+    if (cols > UINT32_MAX - pad) return 0;
+    return cols + pad;
+}
+
 template <class T> HM_PACK T patch(T value, unsigned bit, hm_exceptions e, const T *values) {
     if (!(e.mask & bit)) return value;
     size_t pos = size_t(e.base) + __builtin_popcount(e.mask & (bit - 1));

@@ -2621,6 +2621,12 @@ static void test_projection_slices() {
     TensorRef weight;
     weight.rows = weight.cols = 32;
     CHECK(linear_bf16_to_bf16(empty,nullptr,weight,nullptr,1,nullptr,128) == HM_ENGINE_E_CAPACITY);
+    for (unsigned orig = 1; orig <= 16; ++orig)
+        for (unsigned live = 1; live <= orig; ++live) {
+            CHECK(fuse_topk6_dedup(0,live,orig) == (live >= 2 && orig <= 8));
+            CHECK(!fuse_topk6_dedup(1,live,orig));
+        }
+    CHECK(!fuse_topk6_dedup(0,9,8));
     if (!gpu_tests()) return;
     oracle::DeviceOracle gpu;
     auto &e = gpu.e;

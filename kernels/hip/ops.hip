@@ -56,12 +56,13 @@ __device__ __forceinline__ void norm_strip(Eight v, const hm_bf16 *w, hm_bf16 *o
 
 template <bool Cache, bool Post>
 __device__ __forceinline__ void rms_body(const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y,
-                                         unsigned width, float eps, unsigned *err,
-                                         const hm_bf16 *resid, const float *mix, hm_bf16 *next) {
+                                         unsigned width, unsigned x_stride, unsigned y_stride,
+                                         float eps, unsigned *err, const hm_bf16 *resid,
+                                         const float *mix, hm_bf16 *next) {
     __shared__ float sums[8];
     unsigned tid = threadIdx.x;
-    x += size_t(blockIdx.x) * width;
-    y += size_t(blockIdx.x) * width;
+    x += size_t(blockIdx.x) * x_stride;
+    y += size_t(blockIdx.x) * y_stride;
     // Odd row strides and the ABI's two-byte alignment can misalign any row.
     uintptr_t addresses = uintptr_t(x) | uintptr_t(y) | uintptr_t(w);
     unsigned bulk = Post ? width : (addresses & 15) ? 0 : width & ~7u;
@@ -105,13 +106,19 @@ __device__ __forceinline__ void rms_body(const hm_bf16 *x, const hm_bf16 *w, hm_
 template <bool Cache>
 __global__ void rms(const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y, unsigned width, float eps,
                     uint32_t *err) {
-    rms_body<Cache, false>(x, w, y, width, eps, err, nullptr, nullptr, nullptr);
+    rms_body<Cache, false>(x, w, y, width, width, width, eps, err, nullptr, nullptr, nullptr);
+}
+
+template <bool Cache>
+__global__ void rms_strided(const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y, unsigned width,
+                            unsigned x_stride, unsigned y_stride, float eps, uint32_t *err) {
+    rms_body<Cache, false>(x, w, y, width, x_stride, y_stride, eps, err, nullptr, nullptr, nullptr);
 }
 
 __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(16)))
 void hc_post_norm(const hm_bf16 *x, const hm_bf16 *resid, const float *mix, const hm_bf16 *w,
                   hm_bf16 *next, hm_bf16 *y, unsigned width, float eps, unsigned *err) {
-    rms_body<true, true>(x, w, y, width, eps, err, resid, mix, next);
+    rms_body<true, true>(x, w, y, width, width, width, eps, err, resid, mix, next);
 }
 
 // Each lane updates all four streams once. Hand later strips back to the
@@ -232,6 +239,33 @@ hm_status_t hm_rmsnorm_bf16(hm_context c, const hm_bf16 *x, const hm_bf16 *w, hm
         rms<true><<<rows, 256, 0, stream(c)>>>(x, w, y, width, eps, c.device_error);
     else
         rms<false><<<rows, 256, 0, stream(c)>>>(x, w, y, width, eps, c.device_error);
+    return launched();
+}
+
+hm_status_t hm_rmsnorm_bf16_strided(hm_context c, const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y,
+                                    uint32_t rows, uint32_t width, uint32_t x_stride,
+                                    uint32_t y_stride, float eps) {
+    if (!valid(c) || !aligned(x, 2) || !aligned(w, 2) || !aligned(y, 2) || !rows ||
+        rows > INT32_MAX / 256 || !width || width > INT32_MAX || x_stride < width ||
+        y_stride < width || !(eps > 0) || !std::isfinite(eps) ||
+        size_t(rows) > PTRDIFF_MAX / sizeof(hm_bf16) / x_stride ||
+        size_t(rows) > PTRDIFF_MAX / sizeof(hm_bf16) / y_stride)
+        return HM_INVALID_ARGUMENT;
+    size_t x_bytes = size_t(rows) * x_stride * sizeof(hm_bf16);
+    size_t y_bytes = size_t(rows) * y_stride * sizeof(hm_bf16);
+    if (overlaps(y, y_bytes, w, size_t(width) * sizeof(hm_bf16)))
+        return HM_INVALID_ARGUMENT;
+    if (x == y) {
+        if (x_stride != y_stride) return HM_INVALID_ARGUMENT;
+    } else if (overlaps(y, y_bytes, x, x_bytes)) {
+        return HM_INVALID_ARGUMENT;
+    }
+    if (width <= rms_cache * rms_chunk)
+        rms_strided<true><<<rows, 256, 0, stream(c)>>>(x, w, y, width, x_stride, y_stride, eps,
+                                                       c.device_error);
+    else
+        rms_strided<false><<<rows, 256, 0, stream(c)>>>(x, w, y, width, x_stride, y_stride, eps,
+                                                        c.device_error);
     return launched();
 }
 
