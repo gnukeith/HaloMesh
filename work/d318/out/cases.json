@@ -1,0 +1,439 @@
+{
+  "assignment": "D318",
+  "checks": [
+    {
+      "detail": "[]",
+      "name": "valid_y12_eligible",
+      "ok": true
+    },
+    {
+      "detail": "None",
+      "name": "valid_y12_trial_state_ok",
+      "ok": true
+    },
+    {
+      "detail": "{'core_digest': '5c534d326e02f152ce7914f812866255c04150fd5f9ca856f4026abfc1eaf0f7', 'run_group': 'd318-y12', 'arm': 'y12', 'strongest_arm': 'c13', 'epoch': 1, 'attempt_seq': 1, 'pins_digest': 'f8cfb5e9c0f8caf3176d70f65fbe93f88dc46bc1b65d2021a1a376e24f6143b0', 'workload_digest': '8191628276f9a717d4a1722c61c3cb462cc1801f350dc7c0e1d4130daefa36be', 'ownership_digest': 'a641cf6752c3c144a6ea28209aa98c1c",
+      "name": "valid_y12_entry_binds_identity",
+      "ok": true
+    },
+    {
+      "detail": "{'candidate': 'd318-y12-A', 'negative': 'd318-y12-A-neg'}",
+      "name": "valid_y12_genuine_path_a_artifacts",
+      "ok": true
+    },
+    {
+      "detail": "{'eligible': True, 'close_digest': 'de37bd2016ac06c9e103b16ce1b840bec47d731c2f06026cddaa57164c8f5cb7', 'artifact_digest': 'cc4bfcb8bfbfc71b3c4cc6a34cfed6a75c6584dd1877053ff6b04a196f91728b', 'joined_ok': True}",
+      "name": "valid_y12_genuine_path_b_artifacts",
+      "ok": true
+    },
+    {
+      "detail": "(['AB', 'BA', 'AB', 'BA', 'AB', 'BA', 'AB', 'BA', 'AB', 'BA'], 1350, 20, 10)",
+      "name": "valid_repeated_pair_accepted",
+      "ok": true
+    },
+    {
+      "detail": "None",
+      "name": "valid_y12_repeated_evaluation_stable",
+      "ok": true
+    },
+    {
+      "detail": "[]",
+      "name": "valid_c13_eligible",
+      "ok": true
+    },
+    {
+      "detail": "{'reference': 'da858b0a465e3a0c16c6a22f68e390bfe52c92d8d3dd1b6ab16edbc80f9ba370', 'strongest': '976b30b7a9dc5c4a1fad8c5e84bce36d627dc3e0a3297e83150c68d8bb87874e', 'candidate': '6f975a2013525127749a144bb917f6a025a51cb94cb54971423214a7dd77e9cc', 'strongest_arm': 'y12', 'candidate_arm': 'c13', 'candidate_role': 'independent_alternative', 'manifest_file': '2f07c1410d6db603d6e3354d0fad0a1a25e02b93c3fbf",
+      "name": "valid_c13_pin_triplet",
+      "ok": true
+    },
+    {
+      "detail": "None",
+      "name": "valid_c13_own_proofs_agree",
+      "ok": true
+    },
+    {
+      "detail": "[{'gate': 'interruption', 'detail': \"attempt stopped at stage 'candidate' before real completion; no entry exists\"}]",
+      "name": "aborted_restart_interruption_denied",
+      "ok": true
+    },
+    {
+      "detail": "[]",
+      "name": "aborted_restart_epoch2_eligible",
+      "ok": true
+    },
+    {
+      "detail": "{'schema': 'd318-rollback/1', 'state': 'complete', 'attempt_seq': 2, 'rollback_label': 'base', 'restored_ranks': [0, 1, 2], 'readback_ranks': [0, 1, 2], 'rollback_chain_digest': '43c59ac39543f17feaf8fb51b91601efe108e8a59fe6374e4589ce408a1423fe', 'recovery_lines_digest': '4dad1c457133ca0134fd6e6adf5ede61538b48a227aa890bd51fb3a1f2942f53', 'previous_cut_md4': '9bc4a35ce151902277c261a99ff8ef315cbc917d",
+      "name": "aborted_restart_sequence_and_rollback",
+      "ok": true
+    },
+    {
+      "detail": "('8191628276f9a717d4a1722c61c3cb462cc1801f350dc7c0e1d4130daefa36be', '8191628276f9a717d4a1722c61c3cb462cc1801f350dc7c0e1d4130daefa36be')",
+      "name": "valid_repeated_pair_across_epoch_restart",
+      "ok": true
+    },
+    {
+      "detail": "({'gate': 'trial_identity', 'detail': 'attempt_sequence: missing prior attempt: got 0, expected 1'}, 'score_s=0.0', 'root_exists=False')",
+      "name": "invalid_missing_prior",
+      "ok": true
+    },
+    {
+      "detail": "({'gate': 'trial_identity', 'detail': 'attempt_sequence: late/extra prior attempt: got 1, expected 0'}, 'score_s=0.0', 'root_exists=False')",
+      "name": "invalid_aborted_same_epoch",
+      "ok": true
+    },
+    {
+      "detail": "({'gate': 'trial_identity', 'detail': 'rollback: supplied previous cut is not the predecessor attempt digest'}, 'score_s=0.0', 'root_exists=False')",
+      "name": "invalid_wrong_recovery_cut",
+      "ok": true
+    },
+    {
+      "detail": "({'gate': 'trial_identity', 'detail': 'attempt_sequence: duplicate attempt sequence number'}, 'score_s=0.0', 'root_exists=False')",
+      "name": "invalid_duplicate_sequence",
+      "ok": true
+    },
+    {
+      "detail": "({'gate': 'trial_identity', 'detail': 'attempt_sequence: attempt sequence has a missing or reordered number: [1, 3]'}, 'score_s=0.0', 'root_exists=False')",
+      "name": "invalid_missing_sequence",
+      "ok": true
+    },
+    {
+      "detail": "({'gate': 'trial_identity', 'detail': 'last_attempt_seq: late attempt 2 follows declared last attempt 1'}, 'score_s=0.0', 'root_exists=False')",
+      "name": "invalid_late_last_attempt",
+      "ok": true
+    },
+    {
+      "detail": "({'gate': 'trial_identity', 'detail': 'attempt_sequence: prior attempt 2 is already terminal; a late attempt is not allowed'}, 'score_s=0.0', 'root_exists=False')",
+      "name": "invalid_late_after_sealed",
+      "ok": true
+    },
+    {
+      "detail": "({'gate': 'trial_identity', 'detail': 'last_attempt_seq: declared last attempt 2 is missing (current 1)'}, 'score_s=0.0', 'root_exists=False')",
+      "name": "invalid_missing_last_attempt",
+      "ok": true
+    },
+    {
+      "detail": "({'gate': 'trial_identity', 'detail': 'incomplete: final attempt close is not requested'}, 'score_s=0.0', 'root_exists=False')",
+      "name": "invalid_incomplete_final",
+      "ok": true
+    },
+    {
+      "detail": "({'gate': 'trial_identity', 'detail': \"pins.reference: expected reference pin '6f975a2013525127749a144bb917f6a025a51cb94cb54971423214a7dd77e9cc' != frozen 'da858b0a465e3a0c16c6a22f68e390bfe52c92d8d3dd1b6ab16edbc80f9ba370'\"}, 'score_s=0.0', 'root_exists=False')",
+      "name": "invalid_wrong_reference_plan",
+      "ok": true
+    },
+    {
+      "detail": "['path_a.core_digest', 'path_a proof carries a stale core digest']",
+      "name": "across_arm_replacement_path_a_refused",
+      "ok": true
+    },
+    {
+      "detail": "['path_b.core_digest', 'path_b proof carries a stale core digest']",
+      "name": "across_arm_replacement_path_b_refused",
+      "ok": true
+    },
+    {
+      "detail": "['path_a.core_digest', 'path_a proof carries a stale core digest']",
+      "name": "stale_receipt_only_path_a_refused",
+      "ok": true
+    },
+    {
+      "detail": "['path_b.core_digest', 'path_b proof carries a stale core digest']",
+      "name": "stale_receipt_only_path_b_refused",
+      "ok": true
+    },
+    {
+      "detail": "['path_a', 'path A receipt is stale: trial identity digest differs']",
+      "name": "stale_digest_only_path_a_refused",
+      "ok": true
+    },
+    {
+      "detail": "['path_b', 'path B receipt is stale: trial identity digest differs']",
+      "name": "stale_digest_only_path_b_refused",
+      "ok": true
+    },
+    {
+      "detail": "['pins.reference', 'path A candidate tree is not compared against the reference pin']",
+      "name": "wrong_reference_path_a_artifact_refused",
+      "ok": true
+    },
+    {
+      "detail": "pins.reference",
+      "name": "wrong_reference_path_b_artifact_refused",
+      "ok": true
+    }
+  ],
+  "failures": [],
+  "passed": 32,
+  "results": {
+    "cross_arm_and_stale": {
+      "cross_a": [
+        "path_a.core_digest",
+        "path_a proof carries a stale core digest"
+      ],
+      "cross_b": [
+        "path_b.core_digest",
+        "path_b proof carries a stale core digest"
+      ],
+      "stale_a": [
+        "path_a.core_digest",
+        "path_a proof carries a stale core digest"
+      ],
+      "stale_b": [
+        "path_b.core_digest",
+        "path_b proof carries a stale core digest"
+      ]
+    },
+    "invalid_trials": [
+      {
+        "detail": "attempt_sequence: missing prior attempt: got 0, expected 1",
+        "gate": "trial_identity",
+        "name": "missing_prior",
+        "root_created": false,
+        "score_s": 0.0
+      },
+      {
+        "detail": "attempt_sequence: late/extra prior attempt: got 1, expected 0",
+        "gate": "trial_identity",
+        "name": "aborted_same_epoch",
+        "root_created": false,
+        "score_s": 0.0
+      },
+      {
+        "detail": "rollback: supplied previous cut is not the predecessor attempt digest",
+        "gate": "trial_identity",
+        "name": "wrong_recovery_cut",
+        "root_created": false,
+        "score_s": 0.0
+      },
+      {
+        "detail": "attempt_sequence: duplicate attempt sequence number",
+        "gate": "trial_identity",
+        "name": "duplicate_sequence",
+        "root_created": false,
+        "score_s": 0.0
+      },
+      {
+        "detail": "attempt_sequence: attempt sequence has a missing or reordered number: [1, 3]",
+        "gate": "trial_identity",
+        "name": "missing_sequence",
+        "root_created": false,
+        "score_s": 0.0
+      },
+      {
+        "detail": "last_attempt_seq: late attempt 2 follows declared last attempt 1",
+        "gate": "trial_identity",
+        "name": "late_last_attempt",
+        "root_created": false,
+        "score_s": 0.0
+      },
+      {
+        "detail": "attempt_sequence: prior attempt 2 is already terminal; a late attempt is not allowed",
+        "gate": "trial_identity",
+        "name": "late_after_sealed",
+        "root_created": false,
+        "score_s": 0.0
+      },
+      {
+        "detail": "last_attempt_seq: declared last attempt 2 is missing (current 1)",
+        "gate": "trial_identity",
+        "name": "missing_last_attempt",
+        "root_created": false,
+        "score_s": 0.0
+      },
+      {
+        "detail": "incomplete: final attempt close is not requested",
+        "gate": "trial_identity",
+        "name": "incomplete_final",
+        "root_created": false,
+        "score_s": 0.0
+      },
+      {
+        "detail": "pins.reference: expected reference pin '6f975a2013525127749a144bb917f6a025a51cb94cb54971423214a7dd77e9cc' != frozen 'da858b0a465e3a0c16c6a22f68e390bfe52c92d8d3dd1b6ab16edbc80f9ba370'",
+        "gate": "trial_identity",
+        "name": "wrong_reference_plan",
+        "root_created": false,
+        "score_s": 0.0
+      }
+    ],
+    "recovery": {
+      "attempt_sequence": [
+        {
+          "arm": "y12",
+          "attempt_digest": "9bc4a35ce151902277c261a99ff8ef315cbc917d9729302d1170053046e6174b",
+          "attempt_id": "md7a-b717b310c18e01444bd99fd22d2bd023",
+          "controller_id": "md7c-9bc4a35ce151902277c261a99ff8ef31",
+          "epoch": 1,
+          "evidence_digest": null,
+          "md4_attempt_id": "d318-rec",
+          "observer_interrupt_digest": "79025a4ebc15a7817d535d6864a3f71ca60151c1316c9d0388c1d3acfa5efa05",
+          "observer_receipt_digest": "994422975b2809ac7f8ba644e200c8146a4e7b21688d1cae451a897c064c7c3b",
+          "seq": 1,
+          "stage": "candidate",
+          "status": "interrupted"
+        },
+        {
+          "arm": "y12",
+          "attempt_digest": "ceaf59a925ee05c8754b57435f58a47e9354d07cf5f083c02d0b5fbdf2dce020",
+          "attempt_id": "md7a-1bbc2e7c81bb97bff2898e73336cb314",
+          "controller_id": "md7c-ceaf59a925ee05c8754b57435f58a47e",
+          "epoch": 2,
+          "evidence_digest": "74f72c647eaeb300913b6e9e8fd872749cba518d7b68cfc1839b55415249af7b",
+          "md4_attempt_id": "d318-rec-2",
+          "seq": 2,
+          "status": "sealed"
+        }
+      ],
+      "core_digest": "cb5717601dce5e7770825acecfb056c03dc7a5bb1c11e4ec5d1531eb5deb23ea",
+      "e2_wall_s": 1.562,
+      "e4_wall_s": 13.1,
+      "eligible": true,
+      "ownership_digest": "a641cf6752c3c144a6ea28209aa98c1c12002e31003822e1e17541ca32fc81f2",
+      "rollback": {
+        "attempt_seq": 2,
+        "observer_prerequisite": "79025a4ebc15a7817d535d6864a3f71ca60151c1316c9d0388c1d3acfa5efa05",
+        "observer_previous_cut": "994422975b2809ac7f8ba644e200c8146a4e7b21688d1cae451a897c064c7c3b",
+        "path_a_aborted_markers": 0,
+        "path_a_candidate_closed": true,
+        "path_a_negative_closed": true,
+        "previous_cut_md4": "9bc4a35ce151902277c261a99ff8ef315cbc917d9729302d1170053046e6174b",
+        "readback_ranks": [
+          0,
+          1,
+          2
+        ],
+        "recovery_lines_digest": "4dad1c457133ca0134fd6e6adf5ede61538b48a227aa890bd51fb3a1f2942f53",
+        "restored_ranks": [
+          0,
+          1,
+          2
+        ],
+        "rollback_chain_digest": "43c59ac39543f17feaf8fb51b91601efe108e8a59fe6374e4589ce408a1423fe",
+        "rollback_label": "base",
+        "schema": "d318-rollback/1",
+        "state": "complete"
+      },
+      "rollback_digest": "7ce4f322251fd81b1c622dd644aacc84cfcc2001d998f0448ae312c622647631",
+      "timing_digest": "1aaf0218f1a96c87b5ea7fd02c10a09a988acca685ffea8956b9e006f7d0a435",
+      "trial_identity_digest": "f82955fe8a25774485508d097165999587db9e524cf8968575d22e7d8419d2b1",
+      "workload_digest": "8191628276f9a717d4a1722c61c3cb462cc1801f350dc7c0e1d4130daefa36be"
+    },
+    "scenarios": {
+      "cold": "cold",
+      "warm": "cached"
+    },
+    "valid_c13": {
+      "core_digest": "bf70969f9a0a78c6c749c0f4cf02677ac7a0c732bfce2a53bc644e4b9fa186b2",
+      "eligible": true,
+      "pins": {
+        "a114_events": "98144eaef0ad50ebc344cadb815d2447e078c10e89709aa81e5d62c6a692f03d",
+        "a114_manifest": "50422c5448f029e3f25bc9b2fed4052a5daf6935cd968c91401e0501092a824e",
+        "candidate": "6f975a2013525127749a144bb917f6a025a51cb94cb54971423214a7dd77e9cc",
+        "candidate_arm": "c13",
+        "candidate_role": "independent_alternative",
+        "decision_rules": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8",
+        "events": "98144eaef0ad50ebc344cadb815d2447e078c10e89709aa81e5d62c6a692f03d",
+        "external_expect": {
+          "manifest": "2f07c1410d6db603d6e3354d0fad0a1a25e02b93c3fbf2229ae8e9cebd29689f",
+          "rules": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8"
+        },
+        "manifest_file": "2f07c1410d6db603d6e3354d0fad0a1a25e02b93c3fbf2229ae8e9cebd29689f",
+        "manifest_self": "c24808c2a71fe413092304d1acfce26c7265f1922c27c74fb9a8ee7f403d7e85",
+        "reference": "da858b0a465e3a0c16c6a22f68e390bfe52c92d8d3dd1b6ab16edbc80f9ba370",
+        "rules_file": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8",
+        "strongest": "976b30b7a9dc5c4a1fad8c5e84bce36d627dc3e0a3297e83150c68d8bb87874e",
+        "strongest_arm": "y12",
+        "vendor": "b8699c87ed3aea79f044ce4094c243a1e82eb14bded3631d5b9f594c696f6586",
+        "y12": "50422c5448f029e3f25bc9b2fed4052a5daf6935cd968c91401e0501092a824e"
+      },
+      "trial_identity_digest": "632b510f4c33fe5351f62d0e5482502791a7ffdde5a6216aec61da148697e345",
+      "wall_s": 13.606
+    },
+    "valid_y12": {
+      "attempt_sequence": [
+        {
+          "arm": "y12",
+          "attempt_digest": "6a8bc145c55c092bf7e7a40da643446a0d0bf8ca2caeae389c769b4df712ddd3",
+          "attempt_id": "md7a-bcf8bafc0d650dd871d92c7b35195bf5",
+          "controller_id": "md7c-6a8bc145c55c092bf7e7a40da643446a",
+          "epoch": 1,
+          "evidence_digest": "3e3086bbf5d3ea6cf64e5a19c5f0e656575b07bcd878ef5c86170bf5ee9bf117",
+          "md4_attempt_id": "d318-y12",
+          "seq": 1,
+          "status": "sealed"
+        }
+      ],
+      "attempt_sequence_digest": "6247660435b3a120cc8f43ee197bcea8697109dfdc05a53c52dd64bfdc0a67a5",
+      "core_digest": "5c534d326e02f152ce7914f812866255c04150fd5f9ca856f4026abfc1eaf0f7",
+      "eligible": true,
+      "ownership_digest": "a641cf6752c3c144a6ea28209aa98c1c12002e31003822e1e17541ca32fc81f2",
+      "path_a_artifact_digest": "bb2e3bff84c0f47995004e0f6aafbaa3eb72630d3de04588b965a038ae6dfa6b",
+      "path_b_artifact_digest": "0f67cdd17bca111b4c60cfde3ba6d4b9242beaa2c4db69176215d9275e213f04",
+      "pins": {
+        "a114_events": "98144eaef0ad50ebc344cadb815d2447e078c10e89709aa81e5d62c6a692f03d",
+        "a114_manifest": "50422c5448f029e3f25bc9b2fed4052a5daf6935cd968c91401e0501092a824e",
+        "candidate": "976b30b7a9dc5c4a1fad8c5e84bce36d627dc3e0a3297e83150c68d8bb87874e",
+        "candidate_arm": "y12",
+        "candidate_role": "primary",
+        "decision_rules": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8",
+        "events": "98144eaef0ad50ebc344cadb815d2447e078c10e89709aa81e5d62c6a692f03d",
+        "external_expect": {
+          "manifest": "2f07c1410d6db603d6e3354d0fad0a1a25e02b93c3fbf2229ae8e9cebd29689f",
+          "rules": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8"
+        },
+        "manifest_file": "2f07c1410d6db603d6e3354d0fad0a1a25e02b93c3fbf2229ae8e9cebd29689f",
+        "manifest_self": "c24808c2a71fe413092304d1acfce26c7265f1922c27c74fb9a8ee7f403d7e85",
+        "reference": "da858b0a465e3a0c16c6a22f68e390bfe52c92d8d3dd1b6ab16edbc80f9ba370",
+        "rules_file": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8",
+        "strongest": "6f975a2013525127749a144bb917f6a025a51cb94cb54971423214a7dd77e9cc",
+        "strongest_arm": "c13",
+        "vendor": "b8699c87ed3aea79f044ce4094c243a1e82eb14bded3631d5b9f594c696f6586",
+        "y12": "50422c5448f029e3f25bc9b2fed4052a5daf6935cd968c91401e0501092a824e"
+      },
+      "rollback": {
+        "attempt_seq": 1,
+        "observer_prerequisite": null,
+        "observer_previous_cut": null,
+        "path_a_aborted_markers": 0,
+        "path_a_candidate_closed": true,
+        "path_a_negative_closed": true,
+        "previous_cut_md4": null,
+        "readback_ranks": [
+          0,
+          1,
+          2
+        ],
+        "recovery_lines_digest": null,
+        "restored_ranks": [
+          0,
+          1,
+          2
+        ],
+        "rollback_chain_digest": "855aa11208b5c4ad1db970fba3f3266fe855fc49a5e73237bc3a8e2f99b2d83d",
+        "rollback_label": "base",
+        "schema": "d318-rollback/1",
+        "state": "complete"
+      },
+      "rollback_digest": "4491b78360cf78f7af11947bd95513cf1dd48986642e4278bc68497fe7e6a4a5",
+      "timing_digest": "1aaf0218f1a96c87b5ea7fd02c10a09a988acca685ffea8956b9e006f7d0a435",
+      "trial_identity_digest": "b57bc72d8f50b918e6deb148eb3628d4cfab5fbabde67027368a7b7d30b11b81",
+      "wall_s": 13.054,
+      "workload_digest": "8191628276f9a717d4a1722c61c3cb462cc1801f350dc7c0e1d4130daefa36be"
+    },
+    "wrong_reference": {
+      "path_a_artifact": [
+        "pins.reference",
+        "path A candidate tree is not compared against the reference pin"
+      ],
+      "path_b_artifact": "pins.reference",
+      "plan": {
+        "detail": "pins.reference: expected reference pin '6f975a2013525127749a144bb917f6a025a51cb94cb54971423214a7dd77e9cc' != frozen 'da858b0a465e3a0c16c6a22f68e390bfe52c92d8d3dd1b6ab16edbc80f9ba370'",
+        "gate": "trial_identity",
+        "name": "wrong_reference_plan",
+        "root_created": false,
+        "score_s": 0.0
+      }
+    }
+  },
+  "total": 32,
+  "wall_s": 41.388
+}

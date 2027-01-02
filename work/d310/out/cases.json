@@ -1,0 +1,3062 @@
+{
+ "cases": [
+  {
+   "check_count": 10,
+   "expected_verdict": "D306_CONTROL_UNCHANGED",
+   "name": "unchanged_d306_control",
+   "observed_verdict": "D306_CONTROL_UNCHANGED",
+   "ok": true,
+   "summary": {
+    "gate_all_work_released_claim_allowed": false,
+    "gate_verdict": "ALLOW_OWNER_ONLY_ISOLATED_REFERENCE_PREFLIGHT_SYNTHETIC_ONLY",
+    "model_sha256": "ee987a63ade45df84ea155a91892f3344f1cdd2e51616528c6ccd450890c487e",
+    "schema": "halomesh-d306-lifecycle-v1",
+    "source_ok": true,
+    "totals": {
+     "cases": 19,
+     "checks": 206,
+     "failures": 0,
+     "ok": true
+    },
+    "unknown_field_count": 17
+   }
+  },
+  {
+   "check_count": 8,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease",
+     "public_state_true_even_with_h_cleanup_transitions"
+    ],
+    "first_blocking_reason": "peer_acknowledgement_unavailable_in_H_step_status",
+    "first_missing_signal": "peer_acknowledgement",
+    "h_evidence_release_allowed": false,
+    "missing_signals": [
+     "peer_acknowledgement"
+    ],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [
+     "peer_acknowledgement_unavailable_in_H_step_status"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "h_done_stateless",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "H_CLEANUP_TRANSITIONS"
+  },
+  {
+   "check_count": 8,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease",
+     "public_state_true_even_with_h_cleanup_transitions"
+    ],
+    "first_blocking_reason": "peer_acknowledgement_unavailable_in_H_step_status",
+    "first_missing_signal": "peer_acknowledgement",
+    "h_evidence_release_allowed": false,
+    "missing_signals": [
+     "peer_acknowledgement"
+    ],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [
+     "peer_acknowledgement_unavailable_in_H_step_status"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "h_disconnect_after_last_byte_stateless",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "H_CLEANUP_TRANSITIONS"
+  },
+  {
+   "check_count": 11,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease",
+     "public_state_true_even_with_h_cleanup_transitions"
+    ],
+    "first_blocking_reason": "parked_completion_not_release",
+    "first_missing_signal": "peer_acknowledgement",
+    "h_evidence_release_allowed": false,
+    "missing_signals": [
+     "peer_acknowledgement"
+    ],
+    "private_release_witness_present": false,
+    "public_state_true": true,
+    "reasons": [
+     "parked_completion_not_release",
+     "peer_acknowledgement_unavailable_in_H_step_status",
+     "admission_lease_not_released",
+     "idle_prefix_lease_retained",
+     "owned_parked_work_present",
+     "queue_empty_does_not_prove_owned_work_released",
+     "public_state_true_but_private_release_witness_absent"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "h_disconnect_after_last_byte_parked",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "H_CLEANUP_TRANSITIONS"
+  },
+  {
+   "check_count": 10,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [],
+    "first_blocking_reason": "public_request_bytes_incomplete",
+    "first_missing_signal": "admission_binding",
+    "h_evidence_release_allowed": false,
+    "missing_signals": [
+     "admission_binding",
+     "request_generation",
+     "cancel_ack_time",
+     "peer_acknowledgement"
+    ],
+    "private_release_witness_present": false,
+    "public_state_true": false,
+    "reasons": [
+     "public_request_bytes_incomplete",
+     "disconnect_before_admission_no_owned_request",
+     "disconnect_before_admission",
+     "request_generation_not_bound_at_admission",
+     "output_not_bound_to_request_generation",
+     "client_close_only_sets_cancel_flag",
+     "cancel_wait_not_started",
+     "cancel_wait_not_completed_before_deadline",
+     "cancel_step_status_not_ok",
+     "staged_cancel_not_completed",
+     "backend_completion_callback_absent",
+     "backend_step_status_not_ok",
+     "peer_acknowledgement_unavailable_in_H_step_status"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "h_disconnect_before_admission",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": false,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "H_CLEANUP_TRANSITIONS"
+  },
+  {
+   "check_count": 2,
+   "decision": {
+    "allowed_synthetic_decision_only": true,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": null,
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [],
+    "verdict": "ALLOW_SYNTHETIC_DECISION_ONLY_NOT_H_EVIDENCE"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "ALLOW_SYNTHETIC_DECISION_ONLY_NOT_H_EVIDENCE",
+   "name": "synthetic_positive_all_bound",
+   "observed_verdict": "ALLOW_SYNTHETIC_DECISION_ONLY_NOT_H_EVIDENCE",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 2,
+   "decision": {
+    "allowed_synthetic_decision_only": true,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": null,
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [],
+    "verdict": "ALLOW_SYNTHETIC_DECISION_ONLY_NOT_H_EVIDENCE"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "ALLOW_SYNTHETIC_DECISION_ONLY_NOT_H_EVIDENCE",
+   "name": "synthetic_idle_prefix_cache_retained_no_lease",
+   "observed_verdict": "ALLOW_SYNTHETIC_DECISION_ONLY_NOT_H_EVIDENCE",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 4,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "stale_or_cross_generation_completion_receipt",
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [
+     "stale_or_cross_generation_completion_receipt",
+     "stale_receipt_same_role"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "stale_receipt_same_role",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 3,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "stale_receipt_same_role_peer_ack_generation",
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [
+     "stale_receipt_same_role_peer_ack_generation"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "stale_receipt_peer_role",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 3,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "lost_peer",
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [
+     "lost_peer"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "lost_peer",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 4,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "lost_peer_acknowledgement_missing",
+    "first_missing_signal": "peer_ack_time",
+    "h_evidence_release_allowed": false,
+    "missing_signals": [
+     "peer_ack_time"
+    ],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [
+     "lost_peer_acknowledgement_missing"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "lost_peer_missing_ack",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 7,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "client_close_only_sets_cancel_flag",
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": false,
+    "public_state_true": true,
+    "reasons": [
+     "client_close_only_sets_cancel_flag",
+     "cancel_wait_not_started",
+     "cancel_wait_not_completed_before_deadline",
+     "cancel_step_status_not_ok",
+     "backend_completion_callback_absent",
+     "forced_close_without_release_witness",
+     "public_state_true_but_private_release_witness_absent"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "forced_close_client_socket",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 5,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "forced_close_without_release_witness",
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [
+     "forced_close_without_release_witness",
+     "global_cleanup_touches_unrelated_clients",
+     "unrelated_clients_affected"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "forced_close_backend_global",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 5,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "cancel_wait_not_completed_before_deadline",
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [
+     "cancel_wait_not_completed_before_deadline",
+     "late_acknowledgement",
+     "late_peer_acknowledgement"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "late_acknowledgement",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 5,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "stale_or_cross_generation_completion_receipt",
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [
+     "stale_or_cross_generation_completion_receipt",
+     "cross_request_reuse",
+     "output_not_bound_to_request_generation"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "cross_request_reuse",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 6,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "cancel_wait_abandoned",
+    "first_missing_signal": "cancel_ack_time",
+    "h_evidence_release_allowed": false,
+    "missing_signals": [
+     "cancel_ack_time"
+    ],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [
+     "cancel_wait_abandoned",
+     "cancel_wait_timed_out",
+     "cancel_wait_not_completed_before_deadline"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "cancel_wait_timed_out",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 5,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "cancel_step_status_not_ok",
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": false,
+    "public_state_true": true,
+    "reasons": [
+     "cancel_step_status_not_ok",
+     "backend_broken",
+     "backend_step_status_not_ok",
+     "public_state_true_but_private_release_witness_absent"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "cancel_step_failure",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 4,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "staged_cancel_not_completed",
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [
+     "staged_cancel_not_completed",
+     "backend_broken"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "staged_cancel_failure",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 3,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "accepted_final_output_mismatch",
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [
+     "accepted_final_output_mismatch"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "output_mismatch",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 3,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "sink_rejected_output",
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": true,
+    "public_state_true": true,
+    "reasons": [
+     "sink_rejected_output"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "output_sink_rejected",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 4,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "owned_active_work_present",
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": false,
+    "public_state_true": true,
+    "reasons": [
+     "owned_active_work_present",
+     "queue_empty_does_not_prove_owned_work_released",
+     "public_state_true_but_private_release_witness_absent"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "queue_empty_but_owned_active_work",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 7,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "parked_completion_not_release",
+    "first_missing_signal": null,
+    "h_evidence_release_allowed": false,
+    "missing_signals": [],
+    "private_release_witness_present": false,
+    "public_state_true": true,
+    "reasons": [
+     "parked_completion_not_release",
+     "admission_lease_not_released",
+     "idle_prefix_lease_retained",
+     "owned_parked_work_present",
+     "queue_empty_does_not_prove_owned_work_released",
+     "public_state_true_but_private_release_witness_absent"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "idle_prefix_parked_lease_retained",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 7,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [
+     "idle_prefix_cache_checkpoint_retained_not_lease"
+    ],
+    "first_blocking_reason": "cancel_step_status_not_ok",
+    "first_missing_signal": "peer_ack_time",
+    "h_evidence_release_allowed": false,
+    "missing_signals": [
+     "peer_ack_time"
+    ],
+    "private_release_witness_present": false,
+    "public_state_true": true,
+    "reasons": [
+     "cancel_step_status_not_ok",
+     "backend_completion_callback_absent",
+     "backend_step_status_not_ok",
+     "lost_peer_acknowledgement_missing",
+     "stale_receipt_same_role_peer_ack_generation",
+     "admission_lease_not_released",
+     "prefix_lease_not_dropped",
+     "owned_active_work_present",
+     "owned_parked_work_present",
+     "queue_empty_does_not_prove_owned_work_released",
+     "public_state_true_but_private_release_witness_absent"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "public_state_only_no_private_witness",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  },
+  {
+   "check_count": 5,
+   "decision": {
+    "allowed_synthetic_decision_only": false,
+    "claims": {
+     "agent_approved": false,
+     "authorized": false,
+     "evidence_level": "L2",
+     "h_evidence_positive_allowed": false,
+     "owner_approved": false,
+     "qualified": false,
+     "synthetic_only": true
+    },
+    "distinctions": [],
+    "first_blocking_reason": "public_request_bytes_incomplete",
+    "first_missing_signal": "admission_binding",
+    "h_evidence_release_allowed": false,
+    "missing_signals": [
+     "admission_binding",
+     "request_generation",
+     "cancel_ack_time"
+    ],
+    "private_release_witness_present": false,
+    "public_state_true": true,
+    "reasons": [
+     "public_request_bytes_incomplete",
+     "disconnect_before_admission_no_owned_request",
+     "disconnect_before_admission",
+     "request_generation_not_bound_at_admission",
+     "output_not_bound_to_request_generation",
+     "cancel_wait_not_started",
+     "cancel_wait_not_completed_before_deadline",
+     "cancel_step_status_not_ok",
+     "staged_cancel_not_completed",
+     "backend_completion_callback_absent",
+     "backend_step_status_not_ok",
+     "public_state_true_but_private_release_witness_absent"
+    ],
+    "verdict": "DENY_RELEASE_WITNESS"
+   },
+   "evidence_classes_used": {
+    "missing_in_h": [
+     "late_acknowledgement_time",
+     "peer_ack_generation",
+     "peer_ack_time_ns",
+     "peer_acknowledgement",
+     "per_rank_acknowledgement"
+    ],
+    "private_metadata": [
+     "accepted_output_tokens",
+     "admission_lease_kv_bytes_held",
+     "admission_lease_released",
+     "admission_lease_running_held",
+     "admitted",
+     "admitted_generation",
+     "backend_broken",
+     "backend_completion_callback_invoked",
+     "backend_completion_parked",
+     "backend_step_status_ok",
+     "cancel_ack_time_ns",
+     "cancel_flag_set",
+     "cancel_phase",
+     "cancel_step_status_ok",
+     "cancel_wait_abandoned",
+     "cancel_wait_completed_before_deadline",
+     "cancel_wait_deadline_ns",
+     "cancel_wait_started",
+     "completion_receipt_generation",
+     "completion_receipt_role",
+     "discard_async_no_ack",
+     "final_flag_seen",
+     "final_output_tokens",
+     "forced_close",
+     "forced_close_kind",
+     "global_cleanup",
+     "lease_retained_by_idle_prefix",
+     "orphan_cancel_pending",
+     "output_bound_to_generation",
+     "owned_active_count",
+     "park_on_finish",
+     "parked_count",
+     "prefix_checkpoint_retained",
+     "prefix_lease_dropped",
+     "queue_depth",
+     "queue_empty",
+     "request_generation",
+     "session_requested",
+     "sink_rejected",
+     "staged_cancel_completed",
+     "touched_engine",
+     "unrelated_clients_present"
+    ],
+    "public": [
+     "disconnect_after_last_byte",
+     "public_done_seen",
+     "public_error_frame",
+     "public_health_only",
+     "public_idle_socket_snapshot",
+     "public_ready_armor",
+     "public_ready_audio",
+     "public_ready_backend"
+    ]
+   },
+   "expected_verdict": "DENY_RELEASE_WITNESS",
+   "name": "disconnect_before_admission_synthetic_public_true",
+   "observed_verdict": "DENY_RELEASE_WITNESS",
+   "ok": true,
+   "public_state": {
+    "done": true,
+    "idle_socket_snapshot": true,
+    "ready_armor": true,
+    "ready_audio": true,
+    "ready_backend": true
+   },
+   "witness_source": "SYNTHETIC_DECISION"
+  }
+ ],
+ "claims": {
+  "agent_approved": false,
+  "authorized": false,
+  "evidence_level": "L2",
+  "h_evidence_positive_allowed": false,
+  "owner_approved": false,
+  "qualified": false,
+  "synthetic_only": true
+ },
+ "cost_scope": "python stdlib; synthetic integer state only; read-only H/src source anchors; unchanged D306 control run in out/d306_control; no service/socket/signal",
+ "d306_control": {
+  "gate_all_work_released_claim_allowed": false,
+  "gate_verdict": "ALLOW_OWNER_ONLY_ISOLATED_REFERENCE_PREFLIGHT_SYNTHETIC_ONLY",
+  "model_sha256": "ee987a63ade45df84ea155a91892f3344f1cdd2e51616528c6ccd450890c487e",
+  "schema": "halomesh-d306-lifecycle-v1",
+  "source_ok": true,
+  "totals": {
+   "cases": 19,
+   "checks": 206,
+   "failures": 0,
+   "ok": true
+  },
+  "unknown_field_count": 17
+ },
+ "evidence_classes": {
+  "accepted_output_tokens": "PRIVATE_METADATA",
+  "admission_lease_kv_bytes_held": "PRIVATE_METADATA",
+  "admission_lease_released": "PRIVATE_METADATA",
+  "admission_lease_running_held": "PRIVATE_METADATA",
+  "admitted": "PRIVATE_METADATA",
+  "admitted_generation": "PRIVATE_METADATA",
+  "backend_broken": "PRIVATE_METADATA",
+  "backend_completion_callback_invoked": "PRIVATE_METADATA",
+  "backend_completion_parked": "PRIVATE_METADATA",
+  "backend_step_status_ok": "PRIVATE_METADATA",
+  "cancel_ack_time_ns": "PRIVATE_METADATA",
+  "cancel_flag_set": "PRIVATE_METADATA",
+  "cancel_phase": "PRIVATE_METADATA",
+  "cancel_step_status_ok": "PRIVATE_METADATA",
+  "cancel_wait_abandoned": "PRIVATE_METADATA",
+  "cancel_wait_completed_before_deadline": "PRIVATE_METADATA",
+  "cancel_wait_deadline_ns": "PRIVATE_METADATA",
+  "cancel_wait_started": "PRIVATE_METADATA",
+  "completion_receipt_generation": "PRIVATE_METADATA",
+  "completion_receipt_role": "PRIVATE_METADATA",
+  "discard_async_no_ack": "PRIVATE_METADATA",
+  "disconnect_after_last_byte": "PUBLIC",
+  "final_flag_seen": "PRIVATE_METADATA",
+  "final_output_tokens": "PRIVATE_METADATA",
+  "forced_close": "PRIVATE_METADATA",
+  "forced_close_kind": "PRIVATE_METADATA",
+  "global_cleanup": "PRIVATE_METADATA",
+  "late_acknowledgement_time": "MISSING_IN_H",
+  "lease_retained_by_idle_prefix": "PRIVATE_METADATA",
+  "orphan_cancel_pending": "PRIVATE_METADATA",
+  "output_bound_to_generation": "PRIVATE_METADATA",
+  "owned_active_count": "PRIVATE_METADATA",
+  "park_on_finish": "PRIVATE_METADATA",
+  "parked_count": "PRIVATE_METADATA",
+  "peer_ack_generation": "MISSING_IN_H",
+  "peer_ack_time_ns": "MISSING_IN_H",
+  "peer_acknowledgement": "MISSING_IN_H",
+  "per_rank_acknowledgement": "MISSING_IN_H",
+  "prefix_checkpoint_retained": "PRIVATE_METADATA",
+  "prefix_lease_dropped": "PRIVATE_METADATA",
+  "public_done_seen": "PUBLIC",
+  "public_error_frame": "PUBLIC",
+  "public_health_only": "PUBLIC",
+  "public_idle_socket_snapshot": "PUBLIC",
+  "public_ready_armor": "PUBLIC",
+  "public_ready_audio": "PUBLIC",
+  "public_ready_backend": "PUBLIC",
+  "queue_depth": "PRIVATE_METADATA",
+  "queue_empty": "PRIVATE_METADATA",
+  "request_generation": "PRIVATE_METADATA",
+  "session_requested": "PRIVATE_METADATA",
+  "sink_rejected": "PRIVATE_METADATA",
+  "staged_cancel_completed": "PRIVATE_METADATA",
+  "touched_engine": "PRIVATE_METADATA",
+  "unrelated_clients_present": "PRIVATE_METADATA"
+ },
+ "first_missing_signal_for_h_evidence": "peer_acknowledgement",
+ "h_seam_absent_signals": [
+  "peer_acknowledgement",
+  "per_rank_acknowledgement",
+  "late_acknowledgement_time"
+ ],
+ "schema": "halomesh-d310-release-witness-v1",
+ "source_anchors": [
+  {
+   "fact": "public request bytes complete before parsing/admission",
+   "file": "H/src/http.rs",
+   "line": 454,
+   "ok": true,
+   "snippet": "async fn read_body(req: Request, limit: usize) -> Result<Bytes, ApiError> {"
+  },
+  {
+   "fact": "session header requests parking",
+   "file": "H/src/http.rs",
+   "line": 431,
+   "ok": true,
+   "snippet": "park_on_finish: true,"
+  },
+  {
+   "fact": "prefix checkpoint lease guard",
+   "file": "H/src/http.rs",
+   "line": 234,
+   "ok": true,
+   "snippet": "impl Drop for PrefixLease {"
+  },
+  {
+   "fact": "prefix lease drop releases checkpoint reference",
+   "file": "H/src/http.rs",
+   "line": 237,
+   "ok": true,
+   "snippet": "let _ = cache.release_checkpoint(self.owner, self.checkpoint_id);"
+  },
+  {
+   "fact": "checkpoint publish before prefix lease drop (non-stream)",
+   "file": "H/src/http.rs",
+   "line": 1217,
+   "ok": true,
+   "snippet": "if success && use_prefix_cache {"
+  },
+  {
+   "fact": "prefix lease drop in non-stream completion",
+   "file": "H/src/http.rs",
+   "line": 1228,
+   "ok": true,
+   "snippet": "drop(lease);"
+  },
+  {
+   "fact": "checkpoint publish before prefix lease drop (stream)",
+   "file": "H/src/http.rs",
+   "line": 1433,
+   "ok": true,
+   "snippet": "if success && use_prefix_cache {"
+  },
+  {
+   "fact": "prefix lease drop in stream completion",
+   "file": "H/src/http.rs",
+   "line": 1444,
+   "ok": true,
+   "snippet": "drop(lease);"
+  },
+  {
+   "fact": "completion callback finishes ring before DONE finalization",
+   "file": "H/src/http.rs",
+   "line": 1453,
+   "ok": true,
+   "snippet": "ring_for_task.finish(ring_result);"
+  },
+  {
+   "fact": "client stream state",
+   "file": "H/src/http.rs",
+   "line": 1541,
+   "ok": true,
+   "snippet": "struct SseState {"
+  },
+  {
+   "fact": "client stream Drop",
+   "file": "H/src/http.rs",
+   "line": 1578,
+   "ok": true,
+   "snippet": "impl Drop for SseState {"
+  },
+  {
+   "fact": "Drop sets only per-request cancel flag",
+   "file": "H/src/http.rs",
+   "line": 1580,
+   "ok": true,
+   "snippet": "self.cancel.store(true, Ordering::Release);"
+  },
+  {
+   "fact": "terminal fail path",
+   "file": "H/src/http.rs",
+   "line": 1715,
+   "ok": true,
+   "snippet": "fn fail(&mut self, message: &str, kind: &str, code: u16) {"
+  },
+  {
+   "fact": "fail sets cancel",
+   "file": "H/src/http.rs",
+   "line": 1716,
+   "ok": true,
+   "snippet": "self.cancel.store(true, Ordering::Release);"
+  },
+  {
+   "fact": "fail discards unread ring slots",
+   "file": "H/src/http.rs",
+   "line": 1717,
+   "ok": true,
+   "snippet": "self.ring.discard();"
+  },
+  {
+   "fact": "fail queues only an error frame",
+   "file": "H/src/http.rs",
+   "line": 1721,
+   "ok": true,
+   "snippet": ".push_back(Bytes::from(sse_error_frame(message, kind, code)));"
+  },
+  {
+   "fact": "stream finalize",
+   "file": "H/src/http.rs",
+   "line": 1830,
+   "ok": true,
+   "snippet": "async fn finalize(&mut self) {"
+  },
+  {
+   "fact": "finalize waits for completion ring result",
+   "file": "H/src/http.rs",
+   "line": 1838,
+   "ok": true,
+   "snippet": "let result = match self.ring.take_result() {"
+  },
+  {
+   "fact": "DONE queued after ring result and armor gate",
+   "file": "H/src/http.rs",
+   "line": 1940,
+   "ok": true,
+   "snippet": "self.queue.push_back(Bytes::from(\"data: [DONE]\\n\\n\"));"
+  },
+  {
+   "fact": "/ready handler",
+   "file": "H/src/http.rs",
+   "line": 335,
+   "ok": true,
+   "snippet": "async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Value>) {"
+  },
+  {
+   "fact": "/ready backend boolean",
+   "file": "H/src/http.rs",
+   "line": 346,
+   "ok": true,
+   "snippet": "\"backend\": backend,"
+  },
+  {
+   "fact": "/ready armor boolean",
+   "file": "H/src/http.rs",
+   "line": 347,
+   "ok": true,
+   "snippet": "\"armor\": state.armor.is_available(),"
+  },
+  {
+   "fact": "/ready audio boolean",
+   "file": "H/src/http.rs",
+   "line": 348,
+   "ok": true,
+   "snippet": "\"audio\": state.audio.is_available(),"
+  },
+  {
+   "fact": "world size constant",
+   "file": "H/src/ffi.rs",
+   "line": 56,
+   "ok": true,
+   "snippet": "pub const HM_ENGINE_WORLD_SIZE: u16 = 3;"
+  },
+  {
+   "fact": "local rank-0 constant",
+   "file": "H/src/ffi.rs",
+   "line": 111,
+   "ok": true,
+   "snippet": "pub const HM_ENGINE_WORLD_RANK: u32 = 0;"
+  },
+  {
+   "fact": "backend completion payload",
+   "file": "H/src/ffi.rs",
+   "line": 1200,
+   "ok": true,
+   "snippet": "pub struct BackendCompletion {"
+  },
+  {
+   "fact": "completion carries only result",
+   "file": "H/src/ffi.rs",
+   "line": 1201,
+   "ok": true,
+   "snippet": "pub result: Result<BatchResult, BackendError>,"
+  },
+  {
+   "fact": "completion carries only parked bit",
+   "file": "H/src/ffi.rs",
+   "line": 1202,
+   "ok": true,
+   "snippet": "pub parked: bool,"
+  },
+  {
+   "fact": "completion callback entry",
+   "file": "H/src/ffi.rs",
+   "line": 1401,
+   "ok": true,
+   "snippet": "fn complete_job(mut job: Job, result: Result<BatchResult, BackendError>, parked: bool) {"
+  },
+  {
+   "fact": "completion callback receives result+parked only",
+   "file": "H/src/ffi.rs",
+   "line": 1403,
+   "ok": true,
+   "snippet": "completion.complete(BackendCompletion { result, parked });"
+  },
+  {
+   "fact": "PendingCancel success path",
+   "file": "H/src/ffi.rs",
+   "line": 2345,
+   "ok": true,
+   "snippet": "fn complete(self) {"
+  },
+  {
+   "fact": "cancel completion invokes callback",
+   "file": "H/src/ffi.rs",
+   "line": 2350,
+   "ok": true,
+   "snippet": "completion.complete(BackendCompletion {"
+  },
+  {
+   "fact": "parked session entry",
+   "file": "H/src/ffi.rs",
+   "line": 2463,
+   "ok": true,
+   "snippet": "struct ParkedSeq {"
+  },
+  {
+   "fact": "ParkedSeq retains admission lease while idle",
+   "file": "H/src/ffi.rs",
+   "line": 2475,
+   "ok": true,
+   "snippet": "lease: Option<Arc<AdmissionLease>>,"
+  },
+  {
+   "fact": "single engine step call",
+   "file": "H/src/ffi.rs",
+   "line": 2677,
+   "ok": true,
+   "snippet": "fn call_engine_step("
+  },
+  {
+   "fact": "one step status value",
+   "file": "H/src/ffi.rs",
+   "line": 2694,
+   "ok": true,
+   "snippet": "let status ="
+  },
+  {
+   "fact": "expiry removes parked entry",
+   "file": "H/src/ffi.rs",
+   "line": 2863,
+   "ok": true,
+   "snippet": "if let Some(entry) = self.parked.remove(&key) {"
+  },
+  {
+   "fact": "parked drop releases retained lease",
+   "file": "H/src/ffi.rs",
+   "line": 2865,
+   "ok": true,
+   "snippet": "drop(entry);"
+  },
+  {
+   "fact": "session parking entry",
+   "file": "H/src/ffi.rs",
+   "line": 3134,
+   "ok": true,
+   "snippet": "fn park_seq(&mut self, mut seq: ActiveSeq, result: BatchResult) -> Option<PendingCancel> {"
+  },
+  {
+   "fact": "parked completion callback runs before ParkedSeq insert",
+   "file": "H/src/ffi.rs",
+   "line": 3173,
+   "ok": true,
+   "snippet": "complete_job(job, Ok(result), true);"
+  },
+  {
+   "fact": "ParkedSeq retained after callback",
+   "file": "H/src/ffi.rs",
+   "line": 3193,
+   "ok": true,
+   "snippet": "self.parked.insert("
+  },
+  {
+   "fact": "touched engine terminal creates pending cancel",
+   "file": "H/src/ffi.rs",
+   "line": 3241,
+   "ok": true,
+   "snippet": "if seq.touched_engine && !self.broken.load(Ordering::Acquire) {"
+  },
+  {
+   "fact": "standalone cancel step execution",
+   "file": "H/src/ffi.rs",
+   "line": 3257,
+   "ok": true,
+   "snippet": "fn execute_cancels(&mut self, pending: &mut Vec<PendingCancel>) -> Option<BackendError> {"
+  },
+  {
+   "fact": "cancel step slot kind",
+   "file": "H/src/ffi.rs",
+   "line": 3289,
+   "ok": true,
+   "snippet": "slot.kind = HM_STEP_KIND_CANCEL;"
+  },
+  {
+   "fact": "complete only after cancel step status Ok",
+   "file": "H/src/ffi.rs",
+   "line": 3307,
+   "ok": true,
+   "snippet": "item.complete();"
+  },
+  {
+   "fact": "cancel step failure marks backend broken",
+   "file": "H/src/ffi.rs",
+   "line": 3311,
+   "ok": true,
+   "snippet": "self.broken.store(true, Ordering::Release);"
+  },
+  {
+   "fact": "staged cancel completion after batch step",
+   "file": "H/src/ffi.rs",
+   "line": 3348,
+   "ok": true,
+   "snippet": "fn complete_staged_cancels(&mut self) {"
+  },
+  {
+   "fact": "staged cancel completes",
+   "file": "H/src/ffi.rs",
+   "line": 3350,
+   "ok": true,
+   "snippet": "item.complete();"
+  },
+  {
+   "fact": "orphan cancel-only step",
+   "file": "H/src/ffi.rs",
+   "line": 3784,
+   "ok": true,
+   "snippet": "fn send_cancel_only(&mut self, cancels: &[(u32, u32)]) -> Result<(), BackendError> {"
+  },
+  {
+   "fact": "cancel-only failure maps to broken",
+   "file": "H/src/ffi.rs",
+   "line": 3811,
+   "ok": true,
+   "snippet": ".map_err(|status| {"
+  },
+  {
+   "fact": "worker observes per-request cancel flag",
+   "file": "H/src/ffi.rs",
+   "line": 4681,
+   "ok": true,
+   "snippet": "if seq.terminal.is_none() && seq.cancel.load(Ordering::Acquire) {"
+  },
+  {
+   "fact": "worker drains terminals into pending cancels",
+   "file": "H/src/ffi.rs",
+   "line": 4685,
+   "ok": true,
+   "snippet": "self.drain_terminals(&mut active, &mut pending_cancels);"
+  },
+  {
+   "fact": "idle worker executes pending cancels",
+   "file": "H/src/ffi.rs",
+   "line": 4694,
+   "ok": true,
+   "snippet": "if self.execute_cancels(&mut pending_cancels).is_some() {"
+  },
+  {
+   "fact": "purge missing-worker path",
+   "file": "H/src/ffi.rs",
+   "line": 4750,
+   "ok": true,
+   "snippet": "if !started {"
+  },
+  {
+   "fact": "purge bounded ack wait",
+   "file": "H/src/ffi.rs",
+   "line": 4777,
+   "ok": true,
+   "snippet": "match rx.recv_timeout(self.purge_timeout) {"
+  },
+  {
+   "fact": "purge ack timeout marks backend broken",
+   "file": "H/src/ffi.rs",
+   "line": 4780,
+   "ok": true,
+   "snippet": "self.broken.store(true, Ordering::Release);"
+  },
+  {
+   "fact": "discard parked session control",
+   "file": "H/src/ffi.rs",
+   "line": 4867,
+   "ok": true,
+   "snippet": "fn discard_parked_session(&self, key: SessionKey) {"
+  },
+  {
+   "fact": "discard is async with no completion ack",
+   "file": "H/src/ffi.rs",
+   "line": 4870,
+   "ok": true,
+   "snippet": ".push_control(QueueControl::DiscardSession { key });"
+  },
+  {
+   "fact": "AdmissionLease contract",
+   "file": "H/src/scheduler.rs",
+   "line": 794,
+   "ok": true,
+   "snippet": "/// Shared admission reservation released when a request completes, fails, or"
+  },
+  {
+   "fact": "lease release entry",
+   "file": "H/src/scheduler.rs",
+   "line": 837,
+   "ok": true,
+   "snippet": "pub fn release(&self) {"
+  },
+  {
+   "fact": "running slot released exactly once",
+   "file": "H/src/scheduler.rs",
+   "line": 838,
+   "ok": true,
+   "snippet": "if self.running_held.swap(false, Ordering::AcqRel)"
+  },
+  {
+   "fact": "reserved KV bytes released once",
+   "file": "H/src/scheduler.rs",
+   "line": 843,
+   "ok": true,
+   "snippet": "let bytes = self.kv_bytes.lock().ok().and_then(|mut guard| guard.take());"
+  },
+  {
+   "fact": "completion driver owns lease clone",
+   "file": "H/src/scheduler.rs",
+   "line": 1338,
+   "ok": true,
+   "snippet": "let completion_lease = lease.clone();"
+  },
+  {
+   "fact": "scheduler completion driver",
+   "file": "H/src/scheduler.rs",
+   "line": 1339,
+   "ok": true,
+   "snippet": "let driver: BackendCompletionFn = Box::new(move |outcome: BackendCompletion| {"
+  },
+  {
+   "fact": "lease release conditional on parked",
+   "file": "H/src/scheduler.rs",
+   "line": 1340,
+   "ok": true,
+   "snippet": "if !outcome.parked {"
+  },
+  {
+   "fact": "lease released only for non-parked completion",
+   "file": "H/src/scheduler.rs",
+   "line": 1341,
+   "ok": true,
+   "snippet": "completion_lease.release();"
+  },
+  {
+   "fact": "HTTP completion callback after lease decision",
+   "file": "H/src/scheduler.rs",
+   "line": 1343,
+   "ok": true,
+   "snippet": "on_complete(outcome.result.map_err(SchedulerError::Backend));"
+  },
+  {
+   "fact": "session header",
+   "file": "H/src/session.rs",
+   "line": 8,
+   "ok": true,
+   "snippet": "pub const SESSION_HEADER: &str = \"x-halomesh-session-id\";"
+  },
+  {
+   "fact": "park flag",
+   "file": "H/src/session.rs",
+   "line": 39,
+   "ok": true,
+   "snippet": "pub park_on_finish: bool,"
+  },
+  {
+   "fact": "parked idle prefix retention TTL",
+   "file": "H/src/session.rs",
+   "line": 117,
+   "ok": true,
+   "snippet": "pub const DEFAULT_SESSION_TTL_SECS: u64 = 300;"
+  }
+ ],
+ "source_ok": true,
+ "totals": {
+  "cases": 24,
+  "checks": 213,
+  "failures": 0,
+  "ok": true
+ }
+}

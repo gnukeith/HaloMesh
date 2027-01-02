@@ -1,0 +1,356 @@
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -1900,6 +1900,7 @@
+     speculator: Mutex<Option<Arc<Mutex<SuffixSpeculator>>>>,
+     session_max_parked: usize,
+     session_ttl: Duration,
++    defer_lease: Duration,
+     purge_timeout: Duration,
+     shutdown_done: Arc<(Mutex<bool>, Condvar)>,
+ }
+@@ -1983,6 +1984,7 @@
+             speculator: Mutex::new(None),
+             session_max_parked: DEFAULT_MAX_PARKED_SESSIONS,
+             session_ttl: session_ttl(crate::session::DEFAULT_SESSION_TTL_SECS),
++            defer_lease: DEFER_LEASE,
+             purge_timeout: Duration::from_secs(30),
+             shutdown_done: Arc::new((Mutex::new(false), Condvar::new())),
+         }
+@@ -2101,6 +2103,12 @@
+         self
+     }
+ 
++    /// Override the D329 deferred-request wall-clock lease (tests / tuning).
++    pub fn with_defer_lease(mut self, lease: Duration) -> Self {
++        self.defer_lease = lease.max(Duration::from_millis(1));
++        self
++    }
++
+     #[cfg(test)]
+     pub(crate) fn with_purge_timeout(mut self, timeout: Duration) -> Self {
+         self.purge_timeout = timeout.max(Duration::from_millis(1));
+@@ -2150,6 +2158,7 @@
+             speculator,
+             session_max_parked: self.session_max_parked,
+             session_ttl: self.session_ttl,
++            defer_lease: self.defer_lease,
+         };
+         let broken = self.broken.clone();
+         let queue = self.queue.clone();
+@@ -2257,6 +2266,7 @@
+     speculator: Option<Arc<Mutex<SuffixSpeculator>>>,
+     session_max_parked: usize,
+     session_ttl: Duration,
++    defer_lease: Duration,
+ }
+ 
+ fn concurrent_suffix_limit(match_len: usize, wide: bool) -> usize {
+@@ -2270,6 +2280,11 @@
+ 
+ const COLD_PREFILL: usize = 409_600;
+ const SHORT_PREFILL: usize = 1_024;
++/// Wall-clock lease for a D301 deferred short request before it must either
++/// escape as a solo pure burst or report an explicit refusal.
++const DEFER_LEASE: Duration = Duration::from_millis(500);
++const DEFER_LEASE_REFUSED: &str =
++    "deferred short request lease expired behind active exclusive work";
+ 
+ struct ActiveSeq {
+     progress_at: Instant,
+@@ -2292,6 +2307,12 @@
+     /// Admitted while a cold cohort finishes: keeps its slot and lease but is
+     /// excluded from dispatch until the cohort's cold prompt rows are gone.
+     deferred: bool,
++    /// D329 finite lease: when set, a deferred wait past this Instant either
++    /// escapes (pure regime) or explicitly refuses (decode/YOCO active).
++    defer_deadline: Option<Instant>,
++    /// Escaped deferred short request: gets one solo pure chunk then alternates
++    /// pure decode with cold pure prefill; still skipped by cohort predicates.
++    escaped: bool,
+     /// True once this sequence has prefilled inside a mixed batch; it must
+     /// keep using the latency-budgeted path afterward.
+     prefill_mixed: bool,
+@@ -2616,6 +2637,7 @@
+     speculator: Option<Arc<Mutex<SuffixSpeculator>>>,
+     session_max_parked: usize,
+     session_ttl: Duration,
++    defer_lease: Duration,
+     next_step_id: u64,
+     next_seq_id: u32,
+     ema: EmaState,
+@@ -2653,6 +2675,7 @@
+             speculator: config.speculator,
+             session_max_parked: config.session_max_parked.max(1),
+             session_ttl: config.session_ttl.max(Duration::from_millis(1)),
++            defer_lease: config.defer_lease.max(Duration::from_millis(1)),
+             next_step_id: 1,
+             next_seq_id: 1,
+             ema: EmaState::default(),
+@@ -3461,7 +3484,11 @@
+ 
+     fn has_active_yoco_prefill(active: &[ActiveSeq]) -> bool {
+         active.iter().any(|seq| {
+-            !seq.deferred && seq.prefill_yoco && !seq.prefill_done && seq.terminal.is_none()
++            !seq.deferred
++                && !seq.escaped
++                && seq.prefill_yoco
++                && !seq.prefill_done
++                && seq.terminal.is_none()
+         })
+     }
+ 
+@@ -3724,6 +3751,8 @@
+                 (Vec::new(), None)
+             };
+             let cohort = cohort_key(request.scope_hash, &request.input_tokens);
++            let deferred = Self::should_defer_newcomer(active, total);
++            let defer_deadline = deferred.then(|| Instant::now() + self.defer_lease);
+             let last_pos = if resumed {
+                 prefix_tokens
+                     .saturating_add(expanded_extra)
+@@ -3749,7 +3778,9 @@
+                 max_tokens,
+                 prefill_offset: 0,
+                 prefill_done: false,
+-                deferred: Self::should_defer_newcomer(active, total),
++                deferred,
++                defer_deadline,
++                escaped: false,
+                 prefill_mixed: false,
+                 prefill_yoco: false,
+                 resumed,
+@@ -3987,6 +4018,20 @@
+         has_decode: bool,
+         cold: Option<usize>,
+     ) -> Option<usize> {
++        if let Some(index) = active
++            .iter()
++            .enumerate()
++            .filter(|(_, seq)| {
++                seq.escaped
++                    && !seq.prefill_done
++                    && seq.terminal.is_none()
++                    && seq.prefill_offset < seq.total
++            })
++            .min_by_key(|(_, seq)| seq.seq_id)
++            .map(|(index, _)| index)
++        {
++            return Some(index);
++        }
+         let prioritize_short = cold.is_some_and(|i| active[i].prefill_offset > 0);
+         active
+             .iter()
+@@ -4038,7 +4083,7 @@
+     fn cohort_finish_reserved(active: &[ActiveSeq]) -> bool {
+         let mut unfinished = 0usize;
+         for seq in active {
+-            if seq.deferred {
++            if seq.deferred || seq.escaped {
+                 continue;
+             }
+             if seq.prefill_done {
+@@ -4068,7 +4113,7 @@
+         let mut any_held = false;
+         let mut rows_left = false;
+         for seq in active.iter() {
+-            if seq.deferred {
++            if seq.deferred || seq.escaped {
+                 continue;
+             }
+             if held(seq) {
+@@ -4087,7 +4132,7 @@
+             return false;
+         }
+         for seq in active.iter_mut() {
+-            if !seq.deferred && held(seq) {
++            if !seq.deferred && !seq.escaped && held(seq) {
+                 seq.prefill_done = true;
+             }
+         }
+@@ -4100,6 +4145,7 @@
+     fn has_unfinished_cold(active: &[ActiveSeq]) -> bool {
+         active.iter().any(|seq| {
+             !seq.deferred
++                && !seq.escaped
+                 && seq.total >= COLD_PREFILL
+                 && !seq.prefill_done
+                 && seq.terminal.is_none()
+@@ -4115,6 +4161,41 @@
+         }
+     }
+ 
++    /// D329: expire the finite wall-clock lease on a waiting deferred request.
++    /// Pure regime (no non-escaped decoder, no YOCO) -> escaped solo burst;
++    /// otherwise explicit terminal rejection through normal drain/cancel path.
++    fn expire_deferred(active: &mut [ActiveSeq]) {
++        let now = Instant::now();
++        let mut expired: Vec<usize> = active
++            .iter()
++            .enumerate()
++            .filter(|(_, seq)| {
++                seq.deferred
++                    && !seq.escaped
++                    && seq.terminal.is_none()
++                    && seq.defer_deadline.is_some_and(|deadline| now >= deadline)
++            })
++            .map(|(index, _)| index)
++            .collect();
++        if expired.is_empty() {
++            return;
++        }
++        expired.sort_by_key(|&index| active[index].seq_id);
++        let pure = !active
++            .iter()
++            .any(|seq| !seq.deferred && !seq.escaped && seq.prefill_done && seq.terminal.is_none());
++        let exclusive = pure && !Self::has_active_yoco_prefill(active);
++        for index in expired {
++            let seq = &mut active[index];
++            if seq.total < COLD_PREFILL && exclusive {
++                seq.deferred = false;
++                seq.escaped = true;
++            } else {
++                seq.terminal = Some(Err(BackendError::Rejected(DEFER_LEASE_REFUSED.to_owned())));
++            }
++        }
++    }
++
+     /// [`Self::choose_prefill`] with the reserve applied: while it holds, a
+     /// candidate whose next chunk would finish it is not eligible. When every
+     /// remaining candidate would finish, the shipped order picks the next one
+@@ -4129,12 +4210,27 @@
+         if !reserve {
+             return Self::choose_prefill(active, cursor, has_decode, None);
+         }
++        if let Some(index) = active
++            .iter()
++            .enumerate()
++            .filter(|(_, seq)| {
++                seq.escaped
++                    && !seq.prefill_done
++                    && seq.terminal.is_none()
++                    && seq.prefill_offset < seq.total
++            })
++            .min_by_key(|(_, seq)| seq.seq_id)
++            .map(|(index, _)| index)
++        {
++            return Some(index);
++        }
+         let pick = |avoid_finish: bool| -> Option<usize> {
+             active
+                 .iter()
+                 .enumerate()
+                 .filter(|(_, seq)| {
+                     !seq.deferred
++                        && !seq.escaped
+                         && !seq.prefill_done
+                         && seq.terminal.is_none()
+                         && seq.prefill_offset < seq.total
+@@ -4159,6 +4255,7 @@
+             .enumerate()
+             .filter(|(_, seq)| {
+                 !seq.deferred
++                    && !seq.escaped
+                     && seq.total >= COLD_PREFILL
+                     && !seq.prefill_done
+                     && seq.terminal.is_none()
+@@ -4460,7 +4557,7 @@
+         }
+         let has_decode = active
+             .iter()
+-            .any(|seq| !seq.deferred && seq.prefill_done && seq.terminal.is_none());
++            .any(|seq| !seq.deferred && !seq.escaped && seq.prefill_done && seq.terminal.is_none());
+         let reserve = !has_decode && Self::cohort_finish_reserved(active);
+         let Some(chosen) = self.choose_prefill_reserved(active, *cursor, has_decode, reserve)
+         else {
+@@ -4602,7 +4699,9 @@
+         if last {
+             // Cohort finish reserve: a fully consumed sequence stays out of the
+             // decoder set until the admitted cohort has no prompt rows left.
+-            active[chosen].prefill_done = !Self::cohort_finish_reserved(active);
++            // Escaped short requests finish their own prefill immediately.
++            active[chosen].prefill_done =
++                active[chosen].escaped || !Self::cohort_finish_reserved(active);
+             active[chosen].prefill_yoco = false;
+         } else if can_yoco {
+             active[chosen].prefill_yoco = true;
+@@ -4702,6 +4801,7 @@
+         };
+         let mut prefill_cursor: u32 = 1;
+         let mut prefer_prefill = false;
++        let mut prefer_escape_prefill = false;
+         loop {
+             while let Some((control, control_seq)) = self.queue.pop_control() {
+                 match control {
+@@ -4847,6 +4947,7 @@
+                     seq.terminal = Some(Err(BackendError::Cancelled));
+                 }
+             }
++            Self::expire_deferred(&mut active);
+             self.drain_terminals(&mut active, &mut pending_cancels);
+             if active.len() < self.max_batch_seqs && pending_cancels.is_empty() {
+                 self.admit_pending(&mut active, &mut pending_cancels);
+@@ -4877,7 +4978,22 @@
+                 .iter()
+                 .any(|seq| !seq.deferred && !seq.prefill_done && seq.terminal.is_none());
+             if has_decode && has_prefill {
+-                if self.mixed_batch_enabled && self.ext.stage_prefill_tokens.is_some() {
++                let has_escaping = active
++                    .iter()
++                    .any(|seq| seq.escaped && seq.terminal.is_none());
++                if has_escaping {
++                    if prefer_escape_prefill {
++                        self.run_prefill_batch(
++                            &mut active,
++                            &mut pending_cancels,
++                            &mut prefill_cursor,
++                        );
++                        prefer_escape_prefill = false;
++                    } else {
++                        self.run_decode_batch(&mut active, &mut pending_cancels);
++                        prefer_escape_prefill = true;
++                    }
++                } else if self.mixed_batch_enabled && self.ext.stage_prefill_tokens.is_some() {
+                     self.run_mixed_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
+                 } else if prefer_prefill {
+                     self.run_prefill_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
+@@ -6375,6 +6491,8 @@
+             prefill_offset: 0,
+             prefill_done: false,
+             deferred: false,
++            defer_deadline: None,
++            escaped: false,
+             prefill_mixed: false,
+             prefill_yoco: false,
+             resumed: false,
+@@ -6786,6 +6904,7 @@
+             speculator: Some(speculator),
+             session_max_parked: 16,
+             session_ttl: Duration::from_secs(60),
++            defer_lease: DEFER_LEASE,
+         });
+         worker.ema = EmaState {
+             decode_step_us: 10_000,
+@@ -11060,6 +11179,7 @@
+                 speculator: None,
+                 session_max_parked: 16,
+                 session_ttl: Duration::from_secs(60),
++                defer_lease: DEFER_LEASE,
+             })
+         };
+         let make_tokens = |len: usize, salt: u32| -> Vec<u32> {
+@@ -11320,6 +11440,7 @@
+                 speculator: None,
+                 session_max_parked: 16,
+                 session_ttl: Duration::from_secs(60),
++                defer_lease: DEFER_LEASE,
+             });
+             worker.parked.insert(
+                 key,
+@@ -11461,6 +11582,7 @@
+                 speculator: None,
+                 session_max_parked: 16,
+                 session_ttl: Duration::from_secs(60),
++                defer_lease: DEFER_LEASE,
+             })
+         };
+         let make_tokens = |len: usize, salt: u32| -> Vec<u32> {

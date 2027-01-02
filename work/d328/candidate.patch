@@ -1,0 +1,112 @@
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -1273,7 +1273,12 @@
+                 const std::atomic<bool> *abort2 = nullptr);
+ 
+ struct AttentionBatch;
++struct DeferredTokenEvent {
++    hm_token_event_t event{};
++    std::string text;
++};
+ struct Engine {
++    std::vector<DeferredTokenEvent> deferred_callbacks;
+     hm_engine_config_t cfg{};
+     std::string index_path_str;
+     std::string tokenizer_path_str;
+@@ -1651,6 +1656,7 @@
+     hm_token_cb_t callback;
+     void *context;
+     hm_engine_status_t status = HM_ENGINE_OK;
++    std::vector<DeferredTokenEvent> *deferred = nullptr;
+     void emit(SeqState &s, unsigned slot, uint32_t token);
+ };
+ 
+@@ -1977,6 +1983,8 @@
+ hm_engine_status_t plan_build_words(const StepPlan &plan, std::vector<uint32_t> &words);
+ void plan_parse_words(const std::vector<uint32_t> &words, StepPlan &plan);
+ hm_engine_status_t forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_t cb, void *ctx);
++hm_engine_status_t flush_deferred_callbacks(hm_token_cb_t cb, void *ctx,
++                                            std::vector<DeferredTokenEvent> &events);
+ hm_engine_status_t sample_row(Engine &e, const float *local_logits, uint32_t n_local,
+                               uint32_t col_off, const SampleParams &sp, uint64_t step_id,
+                               uint32_t seq_id, uint32_t emit_index, uint32_t *token_out);
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -2746,11 +2746,38 @@
+         event.step_id = plan.step_id;
+         event.text = text.empty() ? nullptr : reinterpret_cast<const uint8_t *>(text.data());
+         event.text_len = uint32_t(text.size());
+-        if (callback(context,&event)) status = HM_ENGINE_E_PROTOCOL;
++        if (deferred) {
++            DeferredTokenEvent d;
++            d.event = event;
++            d.text = std::move(text);
++            deferred->push_back(std::move(d));
++            auto &back = deferred->back();
++            back.event.text = back.text.empty()
++                                  ? nullptr
++                                  : reinterpret_cast<const uint8_t *>(back.text.data());
++            back.event.text_len = uint32_t(back.text.size());
++        } else if (callback(context,&event)) {
++            status = HM_ENGINE_E_PROTOCOL;
++        }
+     }
+     ++s.emitted;
+     s.history.append(token, engine.suffix_limit != 0);
+     if (eos) s.finished = true;
++}
++
++hm_engine_status_t flush_deferred_callbacks(hm_token_cb_t cb, void *ctx,
++                                            std::vector<DeferredTokenEvent> &events) {
++    hm_engine_status_t st = HM_ENGINE_OK;
++    if (cb) {
++        for (auto &d : events) {
++            if (cb(ctx, &d.event)) {
++                st = HM_ENGINE_E_PROTOCOL;
++                break;
++            }
++        }
++    }
++    events.clear();
++    return st;
+ }
+ 
+ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb_t cb,
+@@ -3029,6 +3056,7 @@
+         }
+     }
+     TokenSink sink{e,cb,cb_ctx};
++    if (e.cfg.rank == 0 && cb) sink.deferred = &e.deferred_callbacks;
+     DraftRequest requests[kSpecSlots];
+     unsigned pending = 0, prefill_ready = 0;
+     auto finish = [&]() {
+--- a/runtime/src/engine.cpp
++++ b/runtime/src/engine.cpp
+@@ -59,6 +59,14 @@
+     if (out_arg1) *out_arg1 = rw[1];
+     if (out_arg2) *out_arg2 = rw[2];
+     return HM_ENGINE_OK;
++}
++
++// Existing worker idle heartbeat reports completion of the previous step:
++// workers post kCmdHeartbeat only after forward_execute and snapshot_publish
++// returned OK. Rank zero waits for that report before exposing callbacks.
++static hm_engine_status_t confirm_step_completion(Engine &e) {
++    if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
++    return exchange_cmd(e, kCmdHeartbeat, 0, 0, nullptr, nullptr, nullptr);
+ }
+ 
+ // Weights are gathered on rank zero. Workers agree on the layer boundary
+@@ -2046,8 +2054,12 @@
+         e.fabric_fatal = true;
+         return st;
+     }
++    e.deferred_callbacks.clear();
+     st = execute_and_clear_images(e, plan, cb, ctx);
+     if (st == HM_ENGINE_OK) st = snapshot_publish(e);
++    if (st == HM_ENGINE_OK) st = confirm_step_completion(e);
++    if (st == HM_ENGINE_OK) st = flush_deferred_callbacks(cb, ctx, e.deferred_callbacks);
++    else e.deferred_callbacks.clear();
+     if (st != HM_ENGINE_OK) {
+         std::fprintf(stderr, "halomesh_runtime: forward_execute failed: %d step=%llu hip_last=%d\n",
+                      int(st), static_cast<unsigned long long>(batch.step_id),

@@ -1,0 +1,70 @@
+--- a/src/integrated.hpp
++++ b/src/integrated.hpp
+@@ -5,6 +5,7 @@
+ 
+ #include "logit_compare.hpp"
+ #include "rank_evidence_adapter.hpp"
++#include "history_stream_adapter.hpp"
+ 
+ namespace d294 {
+ 
+@@ -121,7 +122,9 @@
+ // Fixed order: history/state -> rank evidence -> exact logits -> selection/draw ->
+ // commit/cancel. Per-row epoch/history bind mixed slots; D289 compare_arms runs
+ // per row for the bitwise shard pass.
+-inline IResult compare_integrated(const IntArm &a, const IntArm &b) {
++inline IResult compare_integrated_impl(const IntArm &a, const IntArm &b,
++                                       const d309::Witness *wa, const d309::Witness *wb,
++                                       uint32_t nw) {
+     const uint32_t na = uint32_t(a.rows.size()), nb = uint32_t(b.rows.size());
+     if (na != nb)
+         return issue(Verdict::Unknown, IStage::State, "ordered_inputs",
+@@ -138,7 +141,17 @@
+             if (d289::epoch_field(ra.epoch, f) != d289::epoch_field(rb.epoch, f))
+                 return issue(Verdict::Mismatch, IStage::State, "epoch", int32_t(o), -1, int32_t(f));
+ #ifndef D294_MUT_NO_HISTORY
+-        {
++        if (wa) {
++            if (o >= nw || !wb)
++                return issue(Verdict::Unknown, IStage::State, "history",
++                             int32_t(o), -1, -1);
++            d309::HResult hr = d309::compare_witness(wa[o], wb[o], o);
++            if (hr.verdict != d309::HVerdict::Equal)
++                return issue(hr.verdict == d309::HVerdict::Mismatch ? Verdict::Mismatch
++                                                                    : Verdict::Unknown,
++                             IStage::State, hr.sub ? hr.sub : "history",
++                             int32_t(o), -1, hr.local);
++        } else {
+             const History &ha = ra.hist, &hb = rb.hist;
+             if (ha.tokens_len < ha.end || hb.tokens_len < hb.end) {
+                 const uint32_t ma = ha.tokens_len < ha.end ? ha.tokens_len : UINT32_MAX;
+@@ -193,7 +206,9 @@
+         oa.active_mask = &ra.mask; ob.active_mask = &rb.mask;
+         oa.mode = &ra.mode; ob.mode = &rb.mode;
+         oa.epoch = &ra.epoch; ob.epoch = &rb.epoch;
+-        oa.history = &ra.hist; ob.history = &rb.hist;
++        d289::History empty_hist{};
++        const d289::History *hp = wa ? &empty_hist : &ra.hist;
++        oa.history = hp; ob.history = hp;
+         oa.rank_evidence = ob.rank_evidence = 7;
+         for (uint32_t r = 0; r < d289::kRanks; ++r) {
+             oa.shard_words[r] = ra.shard_words[r];
+@@ -293,6 +308,18 @@
+     return ok;
+ }
+ 
++inline IResult compare_integrated(const IntArm &a, const IntArm &b) {
++    return compare_integrated_impl(a, b, nullptr, nullptr, 0);
++}
++
++inline IResult compare_integrated_stream(const IntArm &a, const IntArm &b,
++                                         const std::vector<d309::Witness> &wa,
++                                         const std::vector<d309::Witness> &wb) {
++    if (wa.size() != wb.size()) return issue(Verdict::Unknown, IStage::State, "history", -1, -1, -1);
++    return compare_integrated_impl(a, b, wa.empty() ? nullptr : wa.data(),
++                                   wb.empty() ? nullptr : wb.data(), uint32_t(wa.size()));
++}
++
+ // ---- frame decisions parser (proves emitted JSON carries fields) ----
+ struct ParsedDec {
+     uint32_t seq = 0, emitted = 0, step_seq = 0, rows = 0, nslots = 0, row = 0;

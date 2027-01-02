@@ -1,0 +1,1429 @@
+--- .tmp_base/integrated.hpp
++++ src/integrated.hpp
+@@ -121,6 +121,17 @@
+     uint32_t emitted = 0;
+ };
+ 
++// D332: stream owner generation (frame slot alloc_gen) kept parallel to slots so
++// FrameSlot stays 52 B; explicit presence/null/overflow distinguish malformed
++// identity evidence from a missing slot.
++struct SlotOwner {
++    bool present = false, is_null = false, overflow = false;
++    uint64_t alloc_gen = 0;
++};
++constexpr uint32_t kMaxStreamSlots = 256u; // spec_telem::kMaxSlots
++constexpr uint32_t kJsonOrdinalMissing = 0xffffffffu;
++constexpr uint32_t kJsonOrdinalOverflow = 0xfffffffeu;
++
+ struct IntArm {
+     std::vector<IntRow> rows;
+     uint64_t step_id = 0, step_seq = 0, run = 0;
+@@ -134,8 +145,20 @@
+     uint32_t frame_marker_count = 0, frame_marker_limit = 0, frame_decision_count = 0;
+     uint64_t frame_marker_need = 0;
+     std::vector<FrameSlot> slots;
++    std::vector<SlotOwner> slot_owner; // parallel to slots (D332)
+ };
+ 
++inline void bind_slot_owner(IntArm &a, uint32_t i, uint64_t gen, bool present = true,
++                            bool is_null = false, bool overflow = false) {
++    if (a.slot_owner.size() < a.slots.size()) a.slot_owner.resize(a.slots.size());
++    if (i < a.slot_owner.size()) {
++        a.slot_owner[i].present = present;
++        a.slot_owner[i].is_null = is_null;
++        a.slot_owner[i].overflow = overflow;
++        a.slot_owner[i].alloc_gen = gen;
++    }
++}
++
+ inline IntArm clone_arm(const IntArm &a) {
+     IntArm b = a;
+     for (auto &r : b.rows) {
+@@ -151,6 +174,71 @@
+     x.ordinal = o; x.rank = r; x.local = l; return x;
+ }
+ 
++// D332: full stream-identity validation on one arm's ordered slot list.
++// local 0 missing slot key,1 null slot,2 slot>u32,3 slot>=256,4 missing alloc_gen,
++// 5 null alloc_gen,6 alloc_gen overflow,7 duplicate slot id,8 duplicate owner gen.
++inline IResult check_one_stream(const IntArm &arm, uint32_t i) {
++    const FrameSlot &s = arm.slots[i];
++    if (!s.slot_id_present)
++        return issue(Verdict::Unknown, IStage::Completeness, "stream_identity", int32_t(i), -1, 0);
++    if (s.slot_id_null)
++        return issue(Verdict::Unknown, IStage::Completeness, "stream_identity", int32_t(i), -1, 1);
++    if (s.slot_id == UINT32_MAX)
++        return issue(Verdict::Unknown, IStage::Completeness, "stream_identity", int32_t(i), -1, 2);
++    if (s.slot_id >= kMaxStreamSlots)
++        return issue(Verdict::Unknown, IStage::Completeness, "stream_identity", int32_t(i), -1, 3);
++    if (i >= arm.slot_owner.size() || !arm.slot_owner[i].present)
++        return issue(Verdict::Unknown, IStage::Completeness, "stream_identity", int32_t(i), -1, 4);
++    const SlotOwner &ow = arm.slot_owner[i];
++    if (ow.is_null)
++        return issue(Verdict::Unknown, IStage::Completeness, "stream_identity", int32_t(i), -1, 5);
++    if (ow.overflow)
++        return issue(Verdict::Unknown, IStage::Completeness, "stream_identity", int32_t(i), -1, 6);
++    for (uint32_t j = 0; j < i; ++j) {
++        const FrameSlot &pj = arm.slots[j];
++        if (pj.slot_id_present && !pj.slot_id_null && pj.slot_id == s.slot_id)
++            return issue(Verdict::Unknown, IStage::Completeness, "stream_identity", int32_t(i), -1, 7);
++        if (j < arm.slot_owner.size() && arm.slot_owner[j].present &&
++            !arm.slot_owner[j].is_null && !arm.slot_owner[j].overflow &&
++            arm.slot_owner[j].alloc_gen == ow.alloc_gen)
++            return issue(Verdict::Unknown, IStage::Completeness, "stream_identity", int32_t(i), -1, 8);
++    }
++    return IResult{};
++}
++
++inline IResult validate_stream_slots(const IntArm &a, const IntArm &b, uint32_t na) {
++    const uint32_t nsa = uint32_t(a.slots.size()), nsb = uint32_t(b.slots.size());
++    if (nsa != nsb)
++        return issue(Verdict::Unknown, IStage::Completeness, "stream_slots",
++                     int32_t(std::min(nsa, nsb)), -1, 0);
++    if (na > 0u && nsa == 0u)
++        return issue(Verdict::Unknown, IStage::Completeness, "stream_slots", 0, -1, 4);
++    for (uint32_t i = 0; i < nsa; ++i) {
++        const FrameSlot &sa = a.slots[i], &sb = b.slots[i];
++        if (!sa.present || !sb.present)
++            return issue(Verdict::Unknown, IStage::Completeness, "stream_slots", int32_t(i), -1, 1);
++        if (!sa.outcome_present || !sb.outcome_present)
++            return issue(Verdict::Unknown, IStage::Completeness, "stream_slots", int32_t(i), -1, 2);
++        if (sa.outcome <= 0 || sb.outcome <= 0 || sa.outcome == 6 || sb.outcome == 6 ||
++            sa.outcome > 6 || sb.outcome > 6)
++            return issue(Verdict::Unknown, IStage::Completeness, "stream_incomplete",
++                         int32_t(i), -1, 0);
++        if (!sa.stop_present || !sb.stop_present)
++            return issue(Verdict::Unknown, IStage::Completeness, "stream_slots", int32_t(i), -1, 3);
++        if (sa.stop < 0 || sb.stop < 0 || sa.stop > 4 || sb.stop > 4)
++            return issue(Verdict::Unknown, IStage::Completeness, "stream_slots", int32_t(i), -1, 5);
++        IResult ia = check_one_stream(a, i);
++        if (ia.stage != IStage::None) return ia;
++        IResult ib = check_one_stream(b, i);
++        if (ib.stage != IStage::None) return ib;
++        if (sa.slot_id != sb.slot_id)
++            return issue(Verdict::Mismatch, IStage::Completeness, "stream_identity", int32_t(i), -1, 0);
++        if (a.slot_owner[i].alloc_gen != b.slot_owner[i].alloc_gen)
++            return issue(Verdict::Mismatch, IStage::Completeness, "stream_identity", int32_t(i), -1, 1);
++    }
++    return IResult{};
++}
++
+ // Fixed order: history/state -> rank evidence -> exact logits -> selection/draw ->
+ // commit/cancel. Per-row epoch/history bind mixed slots; D289 compare_arms runs
+ // per row for the bitwise shard pass.
+@@ -167,6 +255,22 @@
+             if (d289::row_field(ra.meta, f) != d289::row_field(rb.meta, f))
+                 return issue(Verdict::Mismatch, IStage::State, "ordered_inputs",
+                              int32_t(o), -1, int32_t(f));
++        {
++            // D332: parsed frame decision ordinals are row identity evidence:
++            // malformed/missing (null/overflow/absent) -> UNKNOWN, valid diff -> MISMATCH.
++            const uint32_t ja[3] = {ra.json_emitted, ra.json_ems, ra.json_pl};
++            const uint32_t jb[3] = {rb.json_emitted, rb.json_ems, rb.json_pl};
++            for (uint32_t f = 0; f < 3u; ++f) {
++                const bool ma = ja[f] == kJsonOrdinalMissing || jb[f] == kJsonOrdinalMissing ||
++                                ja[f] == kJsonOrdinalOverflow || jb[f] == kJsonOrdinalOverflow;
++                if (ma)
++                    return issue(Verdict::Unknown, IStage::State, "frame_ordinal",
++                                 int32_t(o), -1, int32_t(f));
++                if (ja[f] != jb[f])
++                    return issue(Verdict::Mismatch, IStage::State, "frame_ordinal",
++                                 int32_t(o), -1, int32_t(f));
++            }
++        }
+         if (ra.mask != rb.mask)
+             return issue(Verdict::Mismatch, IStage::State, "active_mask", int32_t(o), -1, 0);
+         for (uint32_t f = 0; f < d289::kEpochFields; ++f)
+@@ -363,26 +467,8 @@
+             return issue(Verdict::Unknown, IStage::Completeness, "frame_decisions",
+                          int32_t(std::min(na, nb)), -1,
+                          a.frame_decision_count != na ? 1 : 0);
+-        const uint32_t nsa = uint32_t(a.slots.size()), nsb = uint32_t(b.slots.size());
+-        if (nsa != nsb)
+-            return issue(Verdict::Unknown, IStage::Completeness, "stream_slots",
+-                         int32_t(std::min(nsa, nsb)), -1, 0);
+-        for (uint32_t i = 0; i < nsa; ++i) {
+-            const FrameSlot &sa = a.slots[i], &sb = b.slots[i];
+-            if (!sa.present || !sb.present)
+-                return issue(Verdict::Unknown, IStage::Completeness, "stream_slots",
+-                             int32_t(i), -1, 1);
+-            if (!sa.outcome_present || !sb.outcome_present)
+-                return issue(Verdict::Unknown, IStage::Completeness, "stream_slots",
+-                             int32_t(i), -1, 2);
+-            if (sa.outcome <= 0 || sb.outcome <= 0 || sa.outcome == 6 || sb.outcome == 6)
+-                return issue(Verdict::Unknown, IStage::Completeness, "stream_incomplete",
+-                             int32_t(i), -1, 0);
+-            if (!sa.slot_id_present || !sb.slot_id_present || !sa.stop_present ||
+-                !sb.stop_present)
+-                return issue(Verdict::Unknown, IStage::Completeness, "stream_slots",
+-                             int32_t(i), -1, 3);
+-        }
++        IResult sv = validate_stream_slots(a, b, na);
++        if (sv.stage != IStage::None) return sv;
+     }
+     for (uint32_t o = 0; o < na; ++o) {
+         const IntRow &ra = a.rows[o], &rb = b.rows[o];
+@@ -480,9 +566,9 @@
+ 
+ // ---- frame decisions parser (proves emitted JSON carries fields) ----
+ struct ParsedDec {
+-    uint32_t seq = 0, emitted = 0, step_seq = 0, rows = 0, nslots = 0, row = 0;
+-    uint32_t pl = 0, pos = 0, tok = 0, k = 0, fl = 0, msk = 0, off = 0, cnt = 0;
+-    uint64_t st = 0, run = 0; uint32_t ems = 0;
++    uint32_t seq = 0, emitted = kJsonOrdinalMissing, step_seq = 0, rows = 0, nslots = 0, row = 0;
++    uint32_t pl = kJsonOrdinalMissing, pos = 0, tok = 0, k = 0, fl = 0, msk = 0, off = 0, cnt = 0;
++    uint64_t st = 0, run = 0; uint32_t ems = kJsonOrdinalMissing;
+     uint64_t scope = 0; uint32_t pt = 0, pid = 0, pstart = 0, pend = 0;
+     uint32_t out = 0, ev = 0, prs = 0, win = UINT32_MAX, winrank = 0xff;
+     bool has_smp = false;
+@@ -517,6 +603,48 @@
+     v = x; return true;
+ }
+ 
++// Returns false when the key is absent. present=true, is_null marks explicit
++// null; overflow=true marks malformed/overflowing decimal (D332 full validation).
++static inline bool d308_get_u64(const std::string &obj, const char *key, bool &present,
++                                bool &is_null, uint64_t &val, bool *overflow = nullptr,
++                                size_t from = 0) {
++    const std::string pat = std::string("\"") + key + "\":";
++    const size_t p = obj.find(pat, from);
++    if (p == std::string::npos) {
++        present = false; is_null = false; val = 0;
++        if (overflow) *overflow = false;
++        return false;
++    }
++    present = true;
++    if (overflow) *overflow = false;
++    size_t q = p + pat.size();
++    while (q < obj.size() && (obj[q] == ' ' || obj[q] == '\n' || obj[q] == '\r' ||
++                              obj[q] == '\t')) ++q;
++    auto delim_ok = [&](size_t e) {
++        return e >= obj.size() || obj[e] == ',' || obj[e] == '}' || obj[e] == ']' ||
++               obj[e] == ' ' || obj[e] == '\n' || obj[e] == '\r' || obj[e] == '\t';
++    };
++    if (obj.compare(q, 4, "null") == 0) {
++        is_null = true; val = 0;
++        if (!delim_ok(q + 4) && overflow) *overflow = true;
++        return true;
++    }
++    is_null = false;
++    uint64_t x = 0;
++    bool ov = false;
++    const size_t b = q;
++    while (q < obj.size() && obj[q] >= '0' && obj[q] <= '9') {
++        const uint64_t dg = uint64_t(obj[q] - '0');
++        if (x > (UINT64_MAX - dg) / 10u) ov = true;
++        else x = x * 10u + dg;
++        ++q;
++    }
++    if (q == b || !delim_ok(q)) ov = true;
++    val = ov ? 0 : x;
++    if (overflow) *overflow = ov;
++    return true;
++}
++
+ inline std::vector<ParsedDec> parse_decisions(const std::string &frame) {
+     std::vector<ParsedDec> out;
+     size_t p = frame.find("\"decisions\":[");
+@@ -535,15 +663,35 @@
+         std::string rec = frame.substr(ob, i - ob);
+         ParsedDec d;
+         uint64_t v = 0;
+-        if (jget(rec, 0, "\"o\":", v)) d.emitted = uint32_t(v);
++        {
++            bool kp = false, kn = false, kov = false;
++            uint64_t kv = 0;
++            if (d308_get_u64(rec, "o", kp, kn, kv, &kov, 0)) {
++                if (kn) d.emitted = kJsonOrdinalMissing;
++                else if (kov || kv > UINT32_MAX) d.emitted = kJsonOrdinalOverflow;
++                else d.emitted = uint32_t(kv);
++            }
++            if (d308_get_u64(rec, "emitted_in_run", kp, kn, kv, &kov, 0)) {
++                if (kn) d.ems = kJsonOrdinalMissing;
++                else if (kov || kv > UINT8_MAX) d.ems = kJsonOrdinalOverflow;
++                else d.ems = uint32_t(kv);
++            }
++        }
+         if (jget(rec, 0, "\"seq\":", v)) d.seq = uint32_t(v);
+         if (jget(rec, 0, "\"st\":", v)) d.st = v;
+         if (jget(rec, 0, "\"ss\":", v)) d.step_seq = uint32_t(v);
+         if (jget(rec, 0, "\"run\":\"", v, true)) d.run = v;
+-        if (jget(rec, 0, "\"emitted_in_run\":", v)) d.ems = uint32_t(v);
+         size_t in = rec.find("\"in\":{");
+         if (in != std::string::npos) {
+-            if (jget(rec, in, "\"pl\":", v)) d.pl = uint32_t(v);
++            {
++                bool kp = false, kn = false, kov = false;
++                uint64_t kv = 0;
++                if (d308_get_u64(rec, "pl", kp, kn, kv, &kov, in)) {
++                    if (kn) d.pl = kJsonOrdinalMissing;
++                    else if (kov || kv > UINT32_MAX) d.pl = kJsonOrdinalOverflow;
++                    else d.pl = uint32_t(kv);
++                }
++            }
+             if (jget(rec, in, "\"pos\":", v)) d.pos = uint32_t(v);
+             if (jget(rec, in, "\"tok\":", v)) d.tok = uint32_t(v);
+             if (jget(rec, in, "\"k\":", v)) d.k = uint32_t(v);
+@@ -649,26 +797,6 @@
+     return true;
+ }
+ 
+-// Returns false when the key is absent. present=true, is_null marks explicit null.
+-static inline bool d308_get_u64(const std::string &obj, const char *key, bool &present,
+-                                bool &is_null, uint64_t &val) {
+-    const std::string pat = std::string("\"") + key + "\":";
+-    const size_t p = obj.find(pat);
+-    if (p == std::string::npos) { present = false; is_null = false; val = 0; return false; }
+-    present = true;
+-    size_t q = p + pat.size();
+-    if (obj.compare(q, 4, "null") == 0) { is_null = true; val = 0; return true; }
+-    is_null = false;
+-    uint64_t x = 0;
+-    const size_t b = q;
+-    while (q < obj.size() && obj[q] >= '0' && obj[q] <= '9') {
+-        x = x * 10u + uint64_t(obj[q] - '0');
+-        ++q;
+-    }
+-    val = x;
+-    return q > b;
+-}
+-
+ inline void parse_frame_evidence(IntArm &arm, size_t decision_count = SIZE_MAX) {
+     const std::string &f = arm.frame;
+     arm.frame_present = !f.empty();
+@@ -684,6 +812,7 @@
+     arm.frame_marker_limit = 0;
+     arm.frame_decision_count = 0;
+     arm.slots.clear();
++    arm.slot_owner.clear();
+     if (!arm.frame_present) return;
+ 
+     size_t b = 0, e = f.size();
+@@ -764,14 +893,25 @@
+                 if (depth != 0) { arm.frame_truncated = true; break; }
+                 const std::string obj = f.substr(p, i - p);
+                 FrameSlot sl;
++                SlotOwner so;
+                 sl.present = true;
+                 {
+-                    bool present = false, is_null = false;
++                    bool present = false, is_null = false, ov = false;
+                     uint64_t v = 0;
+-                    if (d308_get_u64(obj, "slot", present, is_null, v)) {
++                    if (d308_get_u64(obj, "slot", present, is_null, v, &ov)) {
+                         sl.slot_id_present = true;
+                         sl.slot_id_null = is_null;
+-                        sl.slot_id = is_null ? UINT32_MAX : uint32_t(v);
++                        sl.slot_id = (is_null || ov || v > UINT32_MAX)
++                                         ? UINT32_MAX
++                                         : uint32_t(v);
++                    }
++                    bool gp = false, gn = false, gov = false;
++                    uint64_t gv = 0;
++                    if (d308_get_u64(obj, "alloc_gen", gp, gn, gv, &gov)) {
++                        so.present = true;
++                        so.is_null = gn && !gov;
++                        so.overflow = gov;
++                        if (!so.is_null && !so.overflow) so.alloc_gen = gv;
+                     }
+                     std::string s;
+                     if (d308_get_string(obj, "outcome", s)) {
+@@ -785,25 +925,27 @@
+                     const char *keys[4] = {"delivered_accepted", "delivered_refused",
+                                            "delivered_suppressed", "delivered_unattempted"};
+                     uint32_t vals[4] = {0, 0, 0, 0};
+-                    bool all_keys = true, any_null = false, all_null = true;
++                    bool all_keys = true, any_null = false, all_null = true, any_ov = false;
+                     for (int k = 0; k < 4; ++k) {
+-                        bool kp = false, kn = false;
++                        bool kp = false, kn = false, kov = false;
+                         uint64_t kv = 0;
+-                        if (!d308_get_u64(obj, keys[k], kp, kn, kv) || !kp) {
++                        if (!d308_get_u64(obj, keys[k], kp, kn, kv, &kov) || !kp) {
+                             all_keys = false;
+                             break;
+                         }
++                        if (kov || (!kn && kv > UINT32_MAX)) any_ov = true;
+                         if (kn) { any_null = true; }
+                         else { all_null = false; vals[k] = uint32_t(kv); }
+                     }
+-                    sl.delivery_present = all_keys && (!any_null || all_null);
+-                    sl.delivery_explicit_null = all_keys && all_null;
++                    sl.delivery_present = all_keys && !any_ov && (!any_null || all_null);
++                    sl.delivery_explicit_null = sl.delivery_present && all_null;
+                     if (sl.delivery_present && !sl.delivery_explicit_null) {
+                         sl.d_accepted = vals[0]; sl.d_refused = vals[1];
+                         sl.d_suppressed = vals[2]; sl.d_unattempted = vals[3];
+                     }
+                 }
+                 arm.slots.push_back(sl);
++                arm.slot_owner.push_back(so);
+                 p = i;
+             }
+         }
+@@ -835,19 +977,20 @@
+                 arm.frame_truncated = true;
+             } else {
+                 const std::string obj = f.substr(v, i - v);
+-                bool present = false, is_null = false;
++                bool present = false, is_null = false, ov = false;
+                 uint64_t val = 0;
+-                if (d308_get_u64(obj, "count", present, is_null, val) && present && !is_null) {
++                if (d308_get_u64(obj, "count", present, is_null, val, &ov) && present &&
++                    !is_null && !ov && val <= UINT32_MAX) {
+                     arm.frame_marker_count_present = true;
+                     arm.frame_marker_count = uint32_t(val);
+                 }
+-                if (d308_get_u64(obj, "need_bytes", present, is_null, val) && present &&
+-                    !is_null) {
++                if (d308_get_u64(obj, "need_bytes", present, is_null, val, &ov) && present &&
++                    !is_null && !ov) {
+                     arm.frame_marker_need_present = true;
+                     arm.frame_marker_need = val;
+                 }
+-                if (d308_get_u64(obj, "limit_bytes", present, is_null, val) && present &&
+-                    !is_null) {
++                if (d308_get_u64(obj, "limit_bytes", present, is_null, val, &ov) && present &&
++                    !is_null && !ov && val <= UINT32_MAX) {
+                     arm.frame_marker_limit_present = true;
+                     arm.frame_marker_limit = uint32_t(val);
+                 }
+@@ -855,11 +998,14 @@
+         } else {
+             uint64_t val = 0;
+             const size_t bnum = v;
++            bool ov = false;
+             while (v < f.size() && f[v] >= '0' && f[v] <= '9') {
+-                val = val * 10u + uint64_t(f[v] - '0');
++                const uint64_t dg = uint64_t(f[v] - '0');
++                if (val > (UINT64_MAX - dg) / 10u) ov = true;
++                else val = val * 10u + dg;
+                 ++v;
+             }
+-            if (v > bnum) {
++            if (v > bnum && !ov && val <= UINT32_MAX) {
+                 arm.frame_marker_count_present = true;
+                 arm.frame_marker_count = uint32_t(val);
+             }
+--- .tmp_base/d307_tests.hpp
++++ src/d307_tests.hpp
+@@ -600,6 +600,7 @@
+     sl.delivery_present = true; sl.d_accepted = 1;
+     sl.final_present = true; sl.finished = false; sl.emitted = 1;
+     a.slots.push_back(sl);
++    d294::bind_slot_owner(a, 0u, 0x33200u);
+     return a;
+ }
+ 
+--- .tmp_base/d309_tests.hpp
++++ src/d309_tests.hpp
+@@ -234,6 +234,7 @@
+     sl.delivery_present = true; sl.d_accepted = 1;
+     sl.final_present = true; sl.finished = false; sl.emitted = emitted;
+     a.slots.push_back(sl);
++    d294::bind_slot_owner(a, 0u, 0x33200u);
+     return a;
+ }
+ 
+@@ -276,6 +277,7 @@
+     a.frame_present = a.frame_decisions_present = a.frame_slots_present = true;
+     a.frame_decision_count = uint32_t(a.rows.size());
+     a.slots.clear();
++    a.slot_owner.clear();
+     for (uint32_t i = 0; i < 8u; ++i) {
+         d294::FrameSlot sl;
+         sl.present = true; sl.slot_id_present = true; sl.slot_id = i;
+@@ -283,6 +285,7 @@
+         sl.delivery_present = true; sl.d_accepted = 9;
+         sl.final_present = true; sl.finished = false; sl.emitted = 9;
+         a.slots.push_back(sl);
++        d294::bind_slot_owner(a, i, 0x33200u + i);
+     }
+ }
+ 
+--- .tmp_base/d324_tests.hpp
++++ src/d324_tests.hpp
+@@ -66,12 +66,14 @@
+     a.frame_present = a.frame_decisions_present = a.frame_slots_present = true;
+     a.frame_decision_count = uint32_t(a.rows.size());
+     a.slots.clear();
++    a.slot_owner.clear();
+     d294::FrameSlot sl;
+     sl.present = true; sl.slot_id_present = true; sl.slot_id = 0;
+     sl.outcome_present = true; sl.outcome = 1; sl.stop_present = true; sl.stop = 0;
+     sl.delivery_present = true; sl.d_accepted = emitted;
+     sl.final_present = true; sl.finished = false; sl.emitted = emitted;
+     a.slots.push_back(sl);
++    d294::bind_slot_owner(a, 0u, 0x33200u);
+ }
+ 
+ struct SmallPair {
+--- .tmp_base/harness.cpp
++++ src/harness.cpp
+@@ -2596,6 +2596,8 @@
+ 
+ #include "d324_tests.hpp"
+ 
++#include "d332_tests.hpp"
++
+ int main() {
+     reset_adapter();
+     const char *outdir = std::getenv("D241_OUT");
+@@ -2648,5 +2650,10 @@
+     int d324rc = (g_failed != failed_before_d324) ? 1 : 0;
+     (void)d324rc;
+     std::printf("D324 cpp checks=%d failed=%d\n", g_checks, g_failed);
++    int failed_before_d332 = g_failed;
++    d332t::run_all(outdir);
++    int d332rc = (g_failed != failed_before_d332) ? 1 : 0;
++    (void)d332rc;
++    std::printf("D332 cpp checks=%d failed=%d\n", g_checks, g_failed);
+     return (g_failed || d307rc) ? 1 : 0;
+ }
+--- .tmp_base/verify_d324.py
++++ src/verify_d324.py
+@@ -95,10 +95,10 @@
+     "d324_slot_count_mismatch": ("UNKNOWN", "completeness", "stream_slots", 0, -1, 0),
+ }
+ RESIDUAL = {
+-    "residual_slot_id_swap": ("EQUAL", "none", "-", -1, -1, -1),
+-    "residual_duplicate_slot_id": ("EQUAL", "none", "-", -1, -1, -1),
+-    "residual_nonempty_rows_empty_slots": ("EQUAL", "none", "-", -1, -1, -1),
+-    "residual_json_ordinal_fields_ignored": ("EQUAL", "none", "-", -1, -1, -1),
++    "residual_slot_id_swap": ("MISMATCH", "completeness", "stream_identity", 0, -1, 0),
++    "residual_duplicate_slot_id": ("UNKNOWN", "completeness", "stream_identity", 7, -1, 7),
++    "residual_nonempty_rows_empty_slots": ("UNKNOWN", "completeness", "stream_slots", 0, -1, 4),
++    "residual_json_ordinal_fields_ignored": ("MISMATCH", "history_state", "frame_ordinal", 0, -1, 0),
+ }
+ 
+ def load(p):
+@@ -188,11 +188,12 @@
+    "d278 pin")
+ 
+ # No raw tokens/scores/seeds/frames in aggregate outputs: only fixed keys + safe strings.
+-allowed_sub = set(v[2] for v in EXPECT.values()) | {"-", "ordered_inputs", "active_mask",
++allowed_sub = set(v[2] for v in EXPECT.values()) | set(v[2] for v in RESIDUAL.values()) | {"-", "ordered_inputs", "active_mask",
+     "epoch", "history", "request", "reuse", "reuse_pages", "append", "ring", "observer",
+     "sampling_mode", "rank_evidence", "logits", "selection_draw", "commit_cancel",
+     "frame_missing", "frame_truncated", "frame_refused", "frame_decisions", "frame_slots",
+-    "stream_slots", "stream_incomplete", "callback_missing", "callback_outcomes",
++    "stream_slots", "stream_incomplete", "stream_identity", "frame_ordinal",
++    "callback_missing", "callback_outcomes",
+     "delivery_census_missing", "delivery_census", "stop_settings_missing", "stop_settings",
+     "final_state_missing", "final_state"}
+ for r in rows:
+--- /dev/null
++++ src/d332_tests.hpp
+@@ -0,0 +1,702 @@
++#ifndef D332_TESTS_HPP
++#define D332_TESTS_HPP
++// D332: stream-identity correction controls + full-validation price.
++// Aggregate verdicts/coordinates/counts/ns only; raw frames stay in memory.
++
++#include <algorithm>
++#include <string>
++#include <vector>
++
++namespace d332t {
++
++using d294::IResult;
++using d294::IStage;
++using d294::IntArm;
++using d289::Verdict;
++
++struct Rec {
++    std::string name, verdict, stage, sub;
++    int ordinal = -1, rank = -1, local = -1;
++    uint64_t words = 0, n1 = 0, n2 = 0, n3 = 0;
++};
++static std::vector<Rec> g_rec;
++
++static uint64_t now_ns() {
++    timespec ts{};
++    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
++    return uint64_t(ts.tv_sec) * 1000000000ULL + uint64_t(ts.tv_nsec);
++}
++static const char *vname(Verdict v) { return d289::verdict_name(v); }
++static const char *sname(IStage s) { return d294::istage_name(s); }
++static void record(const char *name, IResult r, uint64_t n1 = 0, uint64_t n2 = 0,
++                   uint64_t n3 = 0) {
++    Rec o;
++    o.name = name; o.verdict = vname(r.verdict); o.stage = sname(r.stage);
++    o.sub = r.sub ? r.sub : "-";
++    o.ordinal = r.ordinal; o.rank = r.rank; o.local = r.local; o.words = r.words;
++    o.n1 = n1; o.n2 = n2; o.n3 = n3;
++    g_rec.push_back(o);
++}
++static void record_info(const char *name, uint64_t n1, uint64_t n2 = 0, uint64_t n3 = 0) {
++    Rec o; o.name = name; o.verdict = "INFO"; o.stage = "none"; o.sub = "-";
++    o.n1 = n1; o.n2 = n2; o.n3 = n3;
++    g_rec.push_back(o);
++}
++static void expect(const char *name, IResult got, Verdict ev, IStage es, const char *esub,
++                   int eo, int er, int el, uint64_t n1 = 0, uint64_t n2 = 0, uint64_t n3 = 0) {
++    bool ok = got.verdict == ev && got.stage == es && got.ordinal == eo && got.rank == er &&
++              got.local == el && (!esub || (got.sub && std::string(got.sub) == esub));
++    CHECK(ok, "D332 %s expected %d/%d/%s/%d/%d/%d got %d/%d/%s/%d/%d/%d", name, int(ev),
++          int(es), esub ? esub : "-", eo, er, el, int(got.verdict), int(got.stage),
++          got.sub ? got.sub : "-", got.ordinal, got.rank, got.local);
++    record(name, got, n1, n2, n3);
++}
++
++static void set_plain_slots(IntArm &a, uint32_t n, uint64_t gen_base = 0x33200u,
++                            uint32_t emitted = 1u) {
++    a.slots.clear();
++    a.slot_owner.clear();
++    for (uint32_t i = 0; i < n; ++i) {
++        d294::FrameSlot sl;
++        sl.present = true;
++        sl.slot_id_present = true; sl.slot_id = i;
++        sl.outcome_present = true; sl.outcome = 1;
++        sl.stop_present = true; sl.stop = 0;
++        sl.delivery_present = true; sl.d_accepted = emitted;
++        sl.final_present = true; sl.finished = false; sl.emitted = emitted;
++        a.slots.push_back(sl);
++        d294::bind_slot_owner(a, i, gen_base + i);
++    }
++    a.frame_decision_count = uint32_t(a.rows.size());
++    a.frame_present = a.frame_decisions_present = a.frame_slots_present = true;
++}
++
++struct SlotSpec {
++    std::string slot, gen;
++    const char *outcome = "plain";
++    const char *stop = "none";
++    bool deliv_null = false;
++    uint64_t acc = 9u;
++};
++static std::vector<SlotSpec> base8_specs() {
++    std::vector<SlotSpec> v;
++    for (uint32_t i = 0; i < 8u; ++i) {
++        SlotSpec s;
++        s.slot = std::to_string(i);
++        s.gen = std::to_string(3u + i);
++        v.push_back(s);
++    }
++    return v;
++}
++static std::string slot_json(const SlotSpec &s) {
++    std::string x = "{\"slot\":" + s.slot + ",\"alloc_gen\":" + s.gen +
++                    ",\"outcome\":\"" + s.outcome + "\",\"stop\":\"" + s.stop + "\",";
++    if (s.deliv_null) {
++        x += "\"delivered_accepted\":null,\"delivered_refused\":null,"
++             "\"delivered_suppressed\":null,\"delivered_unattempted\":null";
++    } else {
++        x += "\"delivered_accepted\":" + std::to_string(s.acc) +
++             ",\"delivered_refused\":0,\"delivered_suppressed\":0,"
++             "\"delivered_unattempted\":0";
++    }
++    x += "}";
++    return x;
++}
++static std::string slots_json(const std::vector<SlotSpec> &v) {
++    std::string x;
++    for (size_t i = 0; i < v.size(); ++i) {
++        if (i) x += ",";
++        x += slot_json(v[i]);
++    }
++    return x;
++}
++static void parse_slots_into(IntArm &a, const std::string &slots, size_t dec_count) {
++    a.frame = std::string("{\"decisions\":[],\"slots\":[") + slots + "]}";
++    d294::parse_frame_evidence(a, dec_count);
++}
++static void bind_finals(IntArm &a, uint32_t emitted = 9u) {
++    for (auto &sl : a.slots) {
++        if (sl.outcome_present && (sl.outcome == 5 || sl.outcome == 6)) continue;
++        sl.final_present = true; sl.finished = false; sl.emitted = emitted;
++    }
++    d294::bind_cancelled_slots(a);
++}
++static std::string dec_frame(const char *o, const char *ems, const char *pl) {
++    return std::string("{\"decisions\":[{\"o\":") + o + ",\"emitted_in_run\":" + ems +
++           ",\"seq\":7,\"in\":{\"pl\":" + pl + ",\"row\":0,\"rows\":1,\"ns\":1}}],"
++           "\"slots\":[]}";
++}
++
++static void run_all(const std::string &outdir) {
++    const int checks0 = g_checks;
++    const int failed0 = g_failed;
++    const uint64_t t_start = now_ns();
++    record_info("d332_sizes", sizeof(d294::IntRow), sizeof(d294::FrameSlot),
++                sizeof(d309::Witness));
++    record_info("d332_owner_cost", sizeof(d294::SlotOwner), sizeof(d294::IntArm),
++                8u * sizeof(d294::SlotOwner));
++
++    // ============ Baseline 72-row frame: fixed residuals + precedence ============
++    d307::BurstOpts bo;
++    bo.run_id = 0xD3320001ULL;
++    bo.all_greedy_full = true;
++    d324t::JoinedBurst jbA = d324t::make_joined_burst(bo);
++    d324t::JoinedBurst jbB = d324t::make_joined_burst(bo);
++    std::vector<d309::Witness> wa(jbA.w), wb(jbB.w);
++
++    // Equal control + candidate timing (median of 9 CPU-time reps).
++    uint64_t eq_ns[9]{};
++    IResult eqr{};
++    for (int rep = 0; rep < 9; ++rep) {
++        uint64_t t0 = now_ns();
++        eqr = d294::compare_integrated_stream(jbA.b.arm, jbB.b.arm, wa, wb);
++        eq_ns[rep] = now_ns() - t0;
++        CHECK(eqr.verdict == Verdict::Equal && eqr.words == 72ULL * 129280ULL,
++              "d332 burst equal rep=%d", rep);
++    }
++    std::sort(eq_ns, eq_ns + 9);
++    expect("d332_burst72_equal", eqr, Verdict::Equal, IStage::None, nullptr, -1, -1, -1,
++           eq_ns[4], 8ULL * (9ULL * 409600ULL + 36ULL), 72ULL * 129280ULL);
++    record_info("d332_burst72_spread_ns", eq_ns[0], eq_ns[4], eq_ns[8]);
++
++    // D324 residual pins now fixed (same mutations as d324_tests).
++    {
++        IntArm swap = d294::clone_arm(jbB.b.arm);
++        std::swap(swap.slots[0].slot_id, swap.slots[7].slot_id);
++        expect("d332_residual_slot_id_swap",
++               d294::compare_integrated_stream(jbA.b.arm, swap, wa, wb),
++               Verdict::Mismatch, IStage::Completeness, "stream_identity", 0, -1, 0);
++        IntArm dup = d294::clone_arm(jbB.b.arm);
++        dup.slots[7].slot_id = 0u;
++        expect("d332_residual_duplicate_slot_id",
++               d294::compare_integrated_stream(jbA.b.arm, dup, wa, wb),
++               Verdict::Unknown, IStage::Completeness, "stream_identity", 7, -1, 7);
++        IntArm e1 = d294::clone_arm(jbA.b.arm), e2 = d294::clone_arm(jbB.b.arm);
++        e1.slots.clear(); e2.slots.clear();
++        expect("d332_residual_nonempty_rows_empty_slots",
++               d294::compare_integrated_stream(e1, e2, wa, wb),
++               Verdict::Unknown, IStage::Completeness, "stream_slots", 0, -1, 4);
++        IntArm je = d294::clone_arm(jbB.b.arm);
++        je.rows[0].json_emitted ^= 1u; je.rows[0].json_ems ^= 1u; je.rows[0].json_pl ^= 1u;
++        expect("d332_residual_json_ordinal_fields",
++               d294::compare_integrated_stream(jbA.b.arm, je, wa, wb),
++               Verdict::Mismatch, IStage::State, "frame_ordinal", 0, -1, 0);
++    }
++
++    // Sparse round-local equal + order changes on 8-slot 72-row frame.
++    {
++        const uint32_t sparse[8] = {2u, 9u, 17u, 64u, 127u, 200u, 254u, 255u};
++        IntArm A = d294::clone_arm(jbA.b.arm), B = d294::clone_arm(jbB.b.arm);
++        for (uint32_t i = 0; i < 8u; ++i) A.slots[i].slot_id = B.slots[i].slot_id = sparse[i];
++        expect("d332_sparse_round_local_equal",
++               d294::compare_integrated_stream(A, B, wa, wb),
++               Verdict::Equal, IStage::None, nullptr, -1, -1, -1);
++        IntArm O = d294::clone_arm(B);
++        std::swap(O.slots[2].slot_id, O.slots[5].slot_id);
++        expect("d332_sparse_order_change",
++               d294::compare_integrated_stream(A, O, wa, wb),
++               Verdict::Mismatch, IStage::Completeness, "stream_identity", 2, -1, 0);
++        IntArm G = d294::clone_arm(B);
++        std::swap(G.slot_owner[0].alloc_gen, G.slot_owner[1].alloc_gen);
++        expect("d332_owner_order_change",
++               d294::compare_integrated_stream(A, G, wa, wb),
++               Verdict::Mismatch, IStage::Completeness, "stream_identity", 0, -1, 1);
++        IntArm R = d294::clone_arm(B);
++        std::swap(R.slots[0], R.slots[1]);
++        std::swap(R.slot_owner[0], R.slot_owner[1]);
++        expect("d332_slot_record_reorder",
++               d294::compare_integrated_stream(A, R, wa, wb),
++               Verdict::Mismatch, IStage::Completeness, "stream_identity", 0, -1, 0);
++    }
++
++    // ============ Lightweight 8-slot arm for full identity parser matrix ============
++    d324t::SmallPair mini = d324t::make_small_pair(64u, 732u);
++    set_plain_slots(mini.a, 8u);
++    set_plain_slots(mini.b, 8u);
++    std::vector<d309::Witness> mwa{mini.wa}, mwb{mini.wb};
++    auto cmp_mini = [&](const IntArm &A, const IntArm &B) {
++        return d294::compare_integrated_stream(A, B, mwa, mwb);
++    };
++    {
++        IntArm A = mini.a, B = mini.b;
++        expect("d332_mini_plain_equal", cmp_mini(A, B), Verdict::Equal, IStage::None, nullptr,
++               -1, -1, -1);
++        IntArm O = d294::clone_arm(B);
++        std::swap(O.slots[1].slot_id, O.slots[6].slot_id);
++        expect("d332_mini_slot_order_swap", cmp_mini(A, O), Verdict::Mismatch,
++               IStage::Completeness, "stream_identity", 1, -1, 0);
++        IntArm G = d294::clone_arm(B);
++        G.slot_owner[3].alloc_gen += 0x1000ULL;
++        expect("d332_mini_owner_mismatch", cmp_mini(A, G), Verdict::Mismatch,
++               IStage::Completeness, "stream_identity", 3, -1, 1);
++        IntArm R = d294::clone_arm(B);
++        std::swap(R.slots[2], R.slots[5]);
++        std::swap(R.slot_owner[2], R.slot_owner[5]);
++        expect("d332_mini_slot_reorder", cmp_mini(A, R), Verdict::Mismatch,
++               IStage::Completeness, "stream_identity", 2, -1, 0);
++    }
++    // Parsed slots: base valid + mutations (null/overflow/range/dup/owner/order).
++    {
++        const std::string base = slots_json(base8_specs());
++        IntArm A = mini.a, B = mini.b;
++        parse_slots_into(A, base, 1u); parse_slots_into(B, base, 1u);
++        bind_finals(A); bind_finals(B);
++        expect("d332_parsed_slots_base_equal", cmp_mini(A, B), Verdict::Equal, IStage::None,
++               nullptr, -1, -1, -1);
++
++        auto one_change = [&](const char *name, Verdict ev, int local,
++                              void (*mut)(std::vector<SlotSpec> &),
++                              const char *sub = "stream_identity") {
++            std::vector<SlotSpec> specs = base8_specs();
++            mut(specs);
++            IntArm X = mini.a, Y = mini.b;
++            parse_slots_into(X, base, 1u);
++            parse_slots_into(Y, slots_json(specs), 1u);
++            bind_finals(X); bind_finals(Y);
++            expect(name, cmp_mini(X, Y), ev, IStage::Completeness, sub, 3, -1, local);
++        };
++        one_change("d332_parsed_slot_null", Verdict::Unknown, 1,
++                   [](std::vector<SlotSpec> &s) { s[3].slot = "null"; s[3].gen = "null"; });
++        {
++            // Slot key absent (object still has alloc_gen/outcome/stop/delivery).
++            std::vector<SlotSpec> specs = base8_specs();
++            std::string sj;
++            for (uint32_t i = 0; i < 8u; ++i) {
++                if (i) sj += ",";
++                if (i == 3u) {
++                    sj += "{\"alloc_gen\":" + specs[3].gen +
++                          ",\"outcome\":\"plain\",\"stop\":\"none\","
++                          "\"delivered_accepted\":9,\"delivered_refused\":0,"
++                          "\"delivered_suppressed\":0,\"delivered_unattempted\":0}";
++                } else sj += slot_json(specs[i]);
++            }
++            IntArm X = mini.a, Y = mini.b;
++            parse_slots_into(X, base, 1u);
++            parse_slots_into(Y, sj, 1u);
++            bind_finals(X); bind_finals(Y);
++            expect("d332_parsed_slot_key_absent", cmp_mini(X, Y), Verdict::Unknown,
++                   IStage::Completeness, "stream_identity", 3, -1, 0);
++        }
++        {
++            IntArm X = mini.a, Y = mini.b;
++            parse_slots_into(X, base, 1u);
++            std::string sj;
++            for (uint32_t i = 0; i < 8u; ++i) {
++                if (i) sj += ",";
++                if (i == 3u) {
++                    sj += "{\"slot\":3,\"outcome\":\"plain\",\"stop\":\"none\","
++                          "\"delivered_accepted\":9,\"delivered_refused\":0,"
++                          "\"delivered_suppressed\":0,\"delivered_unattempted\":0}";
++                } else sj += slot_json(base8_specs()[i]);
++            }
++            parse_slots_into(Y, sj, 1u);
++            bind_finals(X); bind_finals(Y);
++            expect("d332_parsed_ownergen_missing", cmp_mini(X, Y), Verdict::Unknown,
++                   IStage::Completeness, "stream_identity", 3, -1, 4);
++        }
++        one_change("d332_parsed_ownergen_null", Verdict::Unknown, 5,
++                   [](std::vector<SlotSpec> &s) { s[3].gen = "null"; });
++        one_change("d332_parsed_slot_overflow_u32", Verdict::Unknown, 2,
++                   [](std::vector<SlotSpec> &s) { s[3].slot = "4294967296"; });
++        one_change("d332_parsed_slot_overflow_u64", Verdict::Unknown, 2,
++                   [](std::vector<SlotSpec> &s) { s[3].slot = "18446744073709551616"; });
++        one_change("d332_parsed_ownergen_overflow", Verdict::Unknown, 6,
++                   [](std::vector<SlotSpec> &s) { s[3].gen = "18446744073709551616"; });
++        one_change("d332_parsed_slot_out_of_range", Verdict::Unknown, 3,
++                   [](std::vector<SlotSpec> &s) { s[3].slot = "256"; });
++        one_change("d332_parsed_slot_huge_range", Verdict::Unknown, 3,
++                   [](std::vector<SlotSpec> &s) { s[3].slot = "4000000000"; });
++        one_change("d332_parsed_dup_slot_id", Verdict::Unknown, 7,
++                   [](std::vector<SlotSpec> &s) { s[3].slot = "1"; });
++        one_change("d332_parsed_dup_owner_gen", Verdict::Unknown, 8,
++                   [](std::vector<SlotSpec> &s) { s[3].gen = "4"; });
++        one_change("d332_parsed_order_change", Verdict::Mismatch, 0,
++                   [](std::vector<SlotSpec> &s) { std::swap(s[3].slot, s[5].slot); });
++        one_change("d332_parsed_stop_invalid", Verdict::Unknown, 5,
++                   [](std::vector<SlotSpec> &s) { s[3].stop = "bogus"; }, "stream_slots");
++        {
++            std::vector<SlotSpec> specs = base8_specs();
++            specs[3].outcome = "bogus";
++            IntArm X = mini.a, Y = mini.b;
++            parse_slots_into(X, base, 1u);
++            parse_slots_into(Y, slots_json(specs), 1u);
++            bind_finals(X); bind_finals(Y);
++            expect("d332_parsed_outcome_invalid", cmp_mini(X, Y), Verdict::Unknown,
++                   IStage::Completeness, "stream_incomplete", 3, -1, 0);
++        }
++        {
++            // Mixed null/number delivery census is malformed -> unavailable, not wrapped.
++            std::vector<SlotSpec> specs = base8_specs();
++            std::string sj;
++            for (uint32_t i = 0; i < 8u; ++i) {
++                if (i) sj += ",";
++                if (i == 3u) {
++                    sj += "{\"slot\":3,\"alloc_gen\":6,\"outcome\":\"plain\","
++                          "\"stop\":\"none\",\"delivered_accepted\":null,"
++                          "\"delivered_refused\":0,\"delivered_suppressed\":0,"
++                          "\"delivered_unattempted\":0}";
++                } else sj += slot_json(specs[i]);
++            }
++            IntArm X = mini.a, Y = mini.b;
++            parse_slots_into(X, base, 1u);
++            parse_slots_into(Y, sj, 1u);
++            bind_finals(X); bind_finals(Y);
++            expect("d332_delivery_null_mix", cmp_mini(X, Y), Verdict::Unknown,
++                   IStage::Delivery, "delivery_census_missing", 3, -1, 0);
++        }
++        // Delivery overflow (parsed -> missing evidence, not wrapped to 0).
++        {
++            std::vector<SlotSpec> specs = base8_specs();
++            std::string sj;
++            for (uint32_t i = 0; i < 8u; ++i) {
++                if (i) sj += ",";
++                if (i == 3u) {
++                    sj += "{\"slot\":3,\"alloc_gen\":6,\"outcome\":\"plain\","
++                          "\"stop\":\"none\",\"delivered_accepted\":4294967296,"
++                          "\"delivered_refused\":0,\"delivered_suppressed\":0,"
++                          "\"delivered_unattempted\":0}";
++                } else sj += slot_json(specs[i]);
++            }
++            IntArm X = mini.a, Y = mini.b;
++            parse_slots_into(X, base, 1u);
++            parse_slots_into(Y, sj, 1u);
++            bind_finals(X); bind_finals(Y);
++            expect("d332_delivery_overflow", cmp_mini(X, Y), Verdict::Unknown,
++                   IStage::Delivery, "delivery_census_missing", 3, -1, 0);
++        }
++        // Identical malformed on both arms stays UNKNOWN (not EQUAL).
++        {
++            std::vector<SlotSpec> specs = base8_specs();
++            specs[5].slot = "null"; specs[5].gen = "null";
++            const std::string sj = slots_json(specs);
++            IntArm X = mini.a, Y = mini.b;
++            parse_slots_into(X, sj, 1u); parse_slots_into(Y, sj, 1u);
++            bind_finals(X); bind_finals(Y);
++            expect("d332_dual_null_not_equal", cmp_mini(X, Y), Verdict::Unknown,
++                   IStage::Completeness, "stream_identity", 5, -1, 1);
++        }
++        {
++            std::vector<SlotSpec> specs = base8_specs();
++            specs[6].slot = "2";
++            const std::string sj = slots_json(specs);
++            IntArm X = mini.a, Y = mini.b;
++            parse_slots_into(X, sj, 1u); parse_slots_into(Y, sj, 1u);
++            bind_finals(X); bind_finals(Y);
++            expect("d332_dual_dup_slot_not_equal", cmp_mini(X, Y), Verdict::Unknown,
++                   IStage::Completeness, "stream_identity", 6, -1, 7);
++        }
++        {
++            std::vector<SlotSpec> specs = base8_specs();
++            specs[6].gen = "4";
++            const std::string sj = slots_json(specs);
++            IntArm X = mini.a, Y = mini.b;
++            parse_slots_into(X, sj, 1u); parse_slots_into(Y, sj, 1u);
++            bind_finals(X); bind_finals(Y);
++            expect("d332_dual_dup_owner_not_equal", cmp_mini(X, Y), Verdict::Unknown,
++                   IStage::Completeness, "stream_identity", 6, -1, 8);
++        }
++    }
++
++    // Empty decisions / empty slots / ordinal parser.
++    {
++        IntArm z1, z2;
++        z1.frame = "{\"decisions\":[],\"slots\":[]}";
++        z2.frame = z1.frame;
++        d294::parse_frame_evidence(z1); d294::parse_frame_evidence(z2);
++        expect("d332_empty_decisions_zero_rows_equal",
++               d294::compare_integrated_stream(z1, z2, {}, {}),
++               Verdict::Equal, IStage::None, nullptr, -1, -1, -1);
++        IntArm m = z1;
++        m.frame = "{\"slots\":[]}";
++        d294::parse_frame_evidence(m);
++        expect("d332_empty_decisions_missing_one_side",
++               d294::compare_integrated_stream(z1, m, {}, {}),
++               Verdict::Unknown, IStage::Completeness, "frame_decisions", 0, -1, 0);
++        IntArm ns = z1;
++        ns.frame = "{\"decisions\":[]}";
++        d294::parse_frame_evidence(ns);
++        expect("d332_empty_slots_key_missing_zero_rows",
++               d294::compare_integrated_stream(z1, ns, {}, {}),
++               Verdict::Unknown, IStage::Completeness, "frame_slots", 0, -1, 0);
++        IntArm e = d294::clone_arm(mini.b);
++        e.slots.clear(); e.slot_owner.clear();
++        std::string sj = slots_json(base8_specs());
++        IntArm ed = d294::clone_arm(mini.b);
++        ed.frame = "{\"decisions\":[],\"slots\":[" + sj + "]}";
++        d294::parse_frame_evidence(ed); // decision_count parsed = 0 != rows 1
++        std::vector<d309::Witness> ea{mini.wa}, eb{mini.wb};
++        expect("d332_empty_decisions_nonempty_rows",
++               d294::compare_integrated_stream(mini.a, ed, ea, eb),
++               Verdict::Unknown, IStage::Completeness, "frame_decisions", 1, -1, 0);
++        IntArm e1 = d294::clone_arm(mini.a), e2 = d294::clone_arm(mini.b);
++        e1.slots.clear(); e2.slots.clear(); e1.slot_owner.clear(); e2.slot_owner.clear();
++        expect("d332_one_row_empty_slots",
++               d294::compare_integrated_stream(e1, e2, ea, eb),
++               Verdict::Unknown, IStage::Completeness, "stream_slots", 0, -1, 4);
++        (void)e;
++    }
++    {
++        auto ds_ok = d294::parse_decisions(dec_frame("5", "2", "64"));
++        CHECK(ds_ok.size() == 1u && ds_ok[0].emitted == 5u && ds_ok[0].ems == 2u &&
++              ds_ok[0].pl == 64u, "d332 parse valid ordinals");
++        auto ds_null = d294::parse_decisions(dec_frame("null", "2", "64"));
++        CHECK(ds_null.size() == 1u && ds_null[0].emitted == d294::kJsonOrdinalMissing,
++              "d332 parse null ordinal");
++        auto ds_ov = d294::parse_decisions(dec_frame("4294967296", "2", "64"));
++        CHECK(ds_ov.size() == 1u && ds_ov[0].emitted == d294::kJsonOrdinalOverflow,
++              "d332 parse overflow ordinal");
++        auto ds_ems = d294::parse_decisions(dec_frame("5", "256", "64"));
++        CHECK(ds_ems.size() == 1u && ds_ems[0].ems == d294::kJsonOrdinalOverflow,
++              "d332 parse ems overflow");
++        auto mk = [&](const std::string &frame) {
++            d324t::SmallPair p = d324t::make_small_pair(64u, 733u);
++            auto ds = d294::parse_decisions(frame);
++            CHECK(ds.size() == 1u, "d332 parse row");
++            for (auto &arm : {&p.a, &p.b}) {
++                arm->rows[0].json_emitted = ds[0].emitted;
++                arm->rows[0].json_ems = ds[0].ems;
++                arm->rows[0].json_pl = ds[0].pl;
++            }
++            return p;
++        };
++        d324t::SmallPair p1 = mk(dec_frame("1", "2", "64"));
++        d324t::SmallPair p2 = mk(dec_frame("2", "2", "64"));
++        expect("d332_parsed_ordinal_equal",
++               d294::compare_integrated_stream(p1.a, p1.b, {p1.wa}, {p1.wb}),
++               Verdict::Equal, IStage::None, nullptr, -1, -1, -1);
++        expect("d332_parsed_ordinal_mutation",
++               d294::compare_integrated_stream(p1.a, p2.b, {p1.wa}, {p2.wb}),
++               Verdict::Mismatch, IStage::State, "frame_ordinal", 0, -1, 0);
++        d324t::SmallPair p3 = mk(dec_frame("4294967296", "2", "64"));
++        expect("d332_parsed_ordinal_overflow",
++               d294::compare_integrated_stream(p1.a, p3.b, {p1.wa}, {p3.wb}),
++               Verdict::Unknown, IStage::State, "frame_ordinal", 0, -1, 0);
++        d324t::SmallPair p4 = mk(dec_frame("1", "2", "null"));
++        expect("d332_parsed_ordinal_pl_null",
++               d294::compare_integrated_stream(p1.a, p4.b, {p1.wa}, {p4.wb}),
++               Verdict::Unknown, IStage::State, "frame_ordinal", 0, -1, 2);
++    }
++
++    // Ordinal mutations on full joined burst (precedence, missing, overflow).
++    {
++        IntArm B = d294::clone_arm(jbB.b.arm);
++        B.rows[0].json_emitted ^= 1u;
++        expect("d332_ordinal_o_mutation",
++               d294::compare_integrated_stream(jbA.b.arm, B, wa, wb),
++               Verdict::Mismatch, IStage::State, "frame_ordinal", 0, -1, 0);
++        B = d294::clone_arm(jbB.b.arm); B.rows[5].json_ems ^= 1u;
++        expect("d332_ordinal_ems_mutation",
++               d294::compare_integrated_stream(jbA.b.arm, B, wa, wb),
++               Verdict::Mismatch, IStage::State, "frame_ordinal", 5, -1, 1);
++        B = d294::clone_arm(jbB.b.arm); B.rows[71].json_pl ^= 1u;
++        expect("d332_ordinal_pl_mutation",
++               d294::compare_integrated_stream(jbA.b.arm, B, wa, wb),
++               Verdict::Mismatch, IStage::State, "frame_ordinal", 71, -1, 2);
++        B = d294::clone_arm(jbB.b.arm);
++        B.rows[10].json_pl ^= 1u; B.rows[3].json_emitted ^= 1u;
++        expect("d332_ordinal_earliest_row",
++               d294::compare_integrated_stream(jbA.b.arm, B, wa, wb),
++               Verdict::Mismatch, IStage::State, "frame_ordinal", 3, -1, 0);
++        B = d294::clone_arm(jbB.b.arm); B.rows[0].json_pl = d294::kJsonOrdinalMissing;
++        expect("d332_ordinal_missing_one_side",
++               d294::compare_integrated_stream(jbA.b.arm, B, wa, wb),
++               Verdict::Unknown, IStage::State, "frame_ordinal", 0, -1, 2);
++        IntArm A = d294::clone_arm(jbA.b.arm), Bm = d294::clone_arm(jbB.b.arm);
++        A.rows[0].json_emitted = Bm.rows[0].json_emitted = d294::kJsonOrdinalMissing;
++        expect("d332_ordinal_missing_both",
++               d294::compare_integrated_stream(A, Bm, wa, wb),
++               Verdict::Unknown, IStage::State, "frame_ordinal", 0, -1, 0);
++        B = d294::clone_arm(jbB.b.arm); B.rows[0].json_ems = d294::kJsonOrdinalOverflow;
++        expect("d332_ordinal_overflow",
++               d294::compare_integrated_stream(jbA.b.arm, B, wa, wb),
++               Verdict::Unknown, IStage::State, "frame_ordinal", 0, -1, 1);
++        // Precedence across stages/rows.
++        std::vector<d309t::TapeCtx> store;
++        std::vector<d309::Witness> wflip = d324t::with_flips(jbA, {{0u, 100}}, store);
++        IntArm Bj = d294::clone_arm(jbB.b.arm);
++        Bj.rows[5].json_emitted ^= 1u;
++        expect("d332_history_row0_before_json_row5",
++               d294::compare_integrated_stream(jbA.b.arm, Bj, jbB.w, wflip),
++               Verdict::Mismatch, IStage::State, "history", 0, -1, 105);
++        std::vector<d309t::TapeCtx> store2;
++        std::vector<d309::Witness> wflip5 = d324t::with_flips(jbA, {{5u, 100}}, store2);
++        IntArm Bj0 = d294::clone_arm(jbB.b.arm);
++        Bj0.rows[0].json_emitted ^= 1u;
++        expect("d332_json_row0_before_history_row5",
++               d294::compare_integrated_stream(jbA.b.arm, Bj0, jbB.w, wflip5),
++               Verdict::Mismatch, IStage::State, "frame_ordinal", 0, -1, 0);
++    }
++
++    // Duplicate owner on 72-row frame + late cancellation (parsed + cloned).
++    {
++        IntArm B = d294::clone_arm(jbB.b.arm);
++        B.slot_owner[4].alloc_gen = B.slot_owner[1].alloc_gen;
++        expect("d332_dup_owner_one_side",
++               d294::compare_integrated_stream(jbA.b.arm, B, wa, wb),
++               Verdict::Unknown, IStage::Completeness, "stream_identity", 4, -1, 8);
++        IntArm A = d294::clone_arm(jbA.b.arm);
++        A.slot_owner[4].alloc_gen = A.slot_owner[1].alloc_gen;
++        expect("d332_dup_owner_both",
++               d294::compare_integrated_stream(A, B, wa, wb),
++               Verdict::Unknown, IStage::Completeness, "stream_identity", 4, -1, 8);
++        B = d294::clone_arm(jbB.b.arm);
++        B.slots[7].slot_id = 0u;
++        IntArm A2 = d294::clone_arm(jbA.b.arm);
++        A2.slots[7].slot_id = 0u;
++        expect("d332_dup_slot_both",
++               d294::compare_integrated_stream(A2, B, wa, wb),
++               Verdict::Unknown, IStage::Completeness, "stream_identity", 7, -1, 7);
++        B = d294::clone_arm(jbB.b.arm);
++        B.slot_owner[7].alloc_gen ^= 0x100ULL;
++        expect("d332_late_cancel_owner_mismatch",
++               d294::compare_integrated_stream(jbA.b.arm, B, wa, wb),
++               Verdict::Mismatch, IStage::Completeness, "stream_identity", 7, -1, 1);
++    }
++    {
++        // Parsed late cancellation records: valid identity identical => EQUAL;
++        // null identity => UNKNOWN; cancelled vs plain => explicit stage mismatch.
++        auto specs = base8_specs();
++        specs[7].outcome = "cancelled";
++        specs[7].stop = "unknown";
++        specs[7].deliv_null = true;
++        const std::string cancel_sj = slots_json(specs);
++        IntArm A = mini.a, B = mini.b;
++        parse_slots_into(A, cancel_sj, 1u); parse_slots_into(B, cancel_sj, 1u);
++        bind_finals(A); bind_finals(B);
++        expect("d332_late_cancel_parsed_equal", cmp_mini(A, B), Verdict::Equal, IStage::None,
++               nullptr, -1, -1, -1);
++
++        auto plain = base8_specs();
++        const std::string plain_sj = slots_json(plain);
++        IntArm P = mini.b;
++        parse_slots_into(P, plain_sj, 1u); bind_finals(P);
++        IntArm Cb = mini.a;
++        parse_slots_into(Cb, cancel_sj, 1u); bind_finals(Cb);
++        expect("d332_late_cancel_vs_plain",
++               cmp_mini(Cb, P), Verdict::Mismatch,
++               IStage::Delivery, "delivery_census", 7, -1, 4);
++
++        auto ns = base8_specs();
++        ns[7].slot = "null"; ns[7].gen = "null";
++        ns[7].outcome = "cancelled"; ns[7].stop = "unknown"; ns[7].deliv_null = true;
++        const std::string ns_sj = slots_json(ns);
++        IntArm N1 = mini.a, N2 = mini.b;
++        parse_slots_into(N1, ns_sj, 1u); parse_slots_into(N2, ns_sj, 1u);
++        bind_finals(N1); bind_finals(N2);
++        expect("d332_late_cancel_null_slot", cmp_mini(N1, N2), Verdict::Unknown,
++               IStage::Completeness, "stream_identity", 7, -1, 1);
++
++        // Valid identity, cancelled vs plain with identical delivery census:
++        // cancellation terminal change reported at FinalState.
++        std::vector<SlotSpec> solid = base8_specs();
++        solid[7].outcome = "cancelled"; solid[7].stop = "unknown"; solid[7].deliv_null = false;
++        IntArm C = mini.b, Q = mini.b;
++        parse_slots_into(C, slots_json(solid), 1u);
++        for (auto &sl : C.slots) { sl.final_present = true; sl.finished = false; sl.emitted = 1; }
++        parse_slots_into(Q, plain_sj, 1u); bind_finals(Q, 1u);
++        expect("d332_late_cancel_final_state",
++               cmp_mini(C, Q), Verdict::Mismatch, IStage::FinalState, "final_state", 7, -1, 2);
++    }
++
++    // Precedence between identity, history, logits, delivery/final stages.
++    {
++        IntArm A = mini.a, B = d294::clone_arm(mini.b);
++        B.slots[2].slot_id = 256u;
++        B.slots[5].slot_id ^= 1u;
++        expect("d332_identity_earliest_index", cmp_mini(A, B), Verdict::Unknown,
++               IStage::Completeness, "stream_identity", 2, -1, 3);
++        B = d294::clone_arm(mini.b);
++        B.slots[2].slot_id = 77u;
++        B.rows[0].cb_outcome = 3u;
++        expect("d332_identity_before_delivery", cmp_mini(A, B), Verdict::Mismatch,
++               IStage::Completeness, "stream_identity", 2, -1, 0);
++        B = d294::clone_arm(mini.b);
++        B.slots[0].slot_id = 55u;
++        B.slots[5].emitted ^= 1u;
++        expect("d332_identity_before_final", cmp_mini(A, B), Verdict::Mismatch,
++               IStage::Completeness, "stream_identity", 0, -1, 0);
++        d324t::SmallPair flip = d324t::make_small_pair(200u, 734u, -1, 100);
++        set_plain_slots(flip.a, 8u); set_plain_slots(flip.b, 8u);
++        flip.b.slots[1].slot_id = 99u;
++        expect("d332_history_before_identity",
++               d294::compare_integrated_stream(flip.a, flip.b, {flip.wa}, {flip.wb}),
++               Verdict::Mismatch, IStage::State, "history", 0, -1, 105);
++        IntArm C = d294::clone_arm(jbB.b.arm);
++        C.rows[10].lgen->mut_rank = 2; C.rows[10].lgen->mut_local = 43071;
++        C.rows[10].lgen->mut_xor = 1;
++        C.slots[0].slot_id = 250u;
++        expect("d332_logits_before_identity",
++               d294::compare_integrated_stream(jbA.b.arm, C, wa, wb),
++               Verdict::Mismatch, IStage::Logits, "logits", 10, 2, 43071);
++    }
++
++    // ============ Full validation cost ============
++    {
++        // Identity validation alone on the 8-slot frame (median of 20001).
++        const int reps = 20001;
++        uint64_t samples[201]{};
++        for (int i = 0; i < reps; ++i) {
++            uint64_t t0 = now_ns();
++            IResult r = d294::validate_stream_slots(jbA.b.arm, jbB.b.arm, 72u);
++            uint64_t dt = now_ns() - t0;
++            CHECK(r.stage == IStage::None, "validate equal stage");
++            if (i < 201) samples[i] = dt;
++        }
++        std::sort(samples, samples + 201);
++        record_info("d332_validate_slots_ns", samples[100], uint64_t(reps),
++                    8u * (sizeof(d294::FrameSlot) + sizeof(d294::SlotOwner)));
++        // Frame parser (strict slot/owner/ordinal/delivery validation) median.
++        std::string frame = jbB.b.arm.frame;
++        uint64_t psamp[51]{};
++        IntArm scratch;
++        scratch.frame = frame;
++        for (int i = 0; i < 51; ++i) {
++            uint64_t t0 = now_ns();
++            d294::parse_frame_evidence(scratch);
++            psamp[i] = now_ns() - t0;
++            CHECK(scratch.slots.size() == 8u && scratch.slot_owner.size() == 8u,
++                  "parse slots/owner size");
++        }
++        std::sort(psamp, psamp + 51);
++        record_info("d332_parse_evidence_ns", psamp[25], uint64_t(frame.size()),
++                    uint64_t(scratch.slots.size()));
++        // Full joined compare cost is already recorded per candidate median in
++        // d332_burst72_equal (9 reps) and d324_burst72_joined_equal (3 reps).
++    }
++
++    const uint64_t elapsed = now_ns() - t_start;
++    struct rusage ru{};
++    getrusage(RUSAGE_SELF, &ru);
++    Rec tot;
++    tot.name = "d332_total"; tot.verdict = "INFO"; tot.stage = "none"; tot.sub = "-";
++    tot.n1 = elapsed; tot.n2 = uint64_t(ru.ru_maxrss);
++    tot.n3 = uint64_t(g_checks - checks0);
++    g_rec.push_back(tot);
++    FILE *jf = std::fopen((outdir + "/d332_results.jsonl").c_str(), "w");
++    if (!jf) return;
++    for (const auto &o : g_rec)
++        std::fprintf(jf, "{\"case\":\"%s\",\"verdict\":\"%s\",\"stage\":\"%s\",\"sub\":\"%s\","
++                         "\"ordinal\":%d,\"rank\":%d,\"local\":%d,\"words\":%llu,"
++                         "\"n1\":%llu,\"n2\":%llu,\"n3\":%llu}\n",
++                     o.name.c_str(), o.verdict.c_str(), o.stage.c_str(), o.sub.c_str(),
++                     o.ordinal, o.rank, o.local, (unsigned long long)o.words,
++                     (unsigned long long)o.n1, (unsigned long long)o.n2,
++                     (unsigned long long)o.n3);
++    std::fclose(jf);
++    FILE *sf = std::fopen((outdir + "/d332_summary.txt").c_str(), "w");
++    if (!sf) return;
++    std::fprintf(sf, "D332 cases=%zu checks=%d failed=%d elapsed_ns=%llu peak_rss_kib=%llu "
++                     "burst72_median_ns=%llu burst72_min_ns=%llu burst72_max_ns=%llu\n",
++                 g_rec.size(), g_checks - checks0, g_failed - failed0,
++                 (unsigned long long)elapsed, (unsigned long long)ru.ru_maxrss,
++                 (unsigned long long)eq_ns[4], (unsigned long long)eq_ns[0],
++                 (unsigned long long)eq_ns[8]);
++    std::fclose(sf);
++    std::printf("D332 cases=%zu checks=%d failed=%d elapsed_ns=%llu peak_rss_kib=%llu\n",
++                g_rec.size(), g_checks - checks0, g_failed - failed0,
++                (unsigned long long)elapsed, (unsigned long long)ru.ru_maxrss);
++}
++
++} // namespace d332t
++
++#endif
+--- /dev/null
++++ src/verify_d332.py
+@@ -0,0 +1,207 @@
++#!/usr/bin/env python3
++"""D332 verifier: baseline red residual pins, fixed candidate matrix, D324 green preservation, cost."""
++import json, pathlib, re, sys
++
++W = pathlib.Path(__file__).resolve().parent.parent
++OUT = W / "out"
++checks = 0
++fails = []
++
++def ck(c, m):
++    global checks
++    checks += 1
++    if not c:
++        fails.append(m)
++
++KEYS = {"case","verdict","stage","sub","ordinal","rank","local","words","n1","n2","n3"}
++
++def load(p):
++    return [json.loads(l) for l in p.read_text().splitlines() if l.strip()]
++
++EXPECT = {
++    "d332_burst72_equal": ("EQUAL","none","-",-1,-1,-1),
++    "d332_residual_slot_id_swap": ("MISMATCH","completeness","stream_identity",0,-1,0),
++    "d332_residual_duplicate_slot_id": ("UNKNOWN","completeness","stream_identity",7,-1,7),
++    "d332_residual_nonempty_rows_empty_slots": ("UNKNOWN","completeness","stream_slots",0,-1,4),
++    "d332_residual_json_ordinal_fields": ("MISMATCH","history_state","frame_ordinal",0,-1,0),
++    "d332_sparse_round_local_equal": ("EQUAL","none","-",-1,-1,-1),
++    "d332_sparse_order_change": ("MISMATCH","completeness","stream_identity",2,-1,0),
++    "d332_owner_order_change": ("MISMATCH","completeness","stream_identity",0,-1,1),
++    "d332_slot_record_reorder": ("MISMATCH","completeness","stream_identity",0,-1,0),
++    "d332_mini_plain_equal": ("EQUAL","none","-",-1,-1,-1),
++    "d332_mini_slot_order_swap": ("MISMATCH","completeness","stream_identity",1,-1,0),
++    "d332_mini_owner_mismatch": ("MISMATCH","completeness","stream_identity",3,-1,1),
++    "d332_mini_slot_reorder": ("MISMATCH","completeness","stream_identity",2,-1,0),
++    "d332_parsed_slots_base_equal": ("EQUAL","none","-",-1,-1,-1),
++    "d332_parsed_slot_null": ("UNKNOWN","completeness","stream_identity",3,-1,1),
++    "d332_parsed_slot_key_absent": ("UNKNOWN","completeness","stream_identity",3,-1,0),
++    "d332_parsed_ownergen_missing": ("UNKNOWN","completeness","stream_identity",3,-1,4),
++    "d332_parsed_ownergen_null": ("UNKNOWN","completeness","stream_identity",3,-1,5),
++    "d332_parsed_slot_overflow_u32": ("UNKNOWN","completeness","stream_identity",3,-1,2),
++    "d332_parsed_slot_overflow_u64": ("UNKNOWN","completeness","stream_identity",3,-1,2),
++    "d332_parsed_ownergen_overflow": ("UNKNOWN","completeness","stream_identity",3,-1,6),
++    "d332_parsed_slot_out_of_range": ("UNKNOWN","completeness","stream_identity",3,-1,3),
++    "d332_parsed_slot_huge_range": ("UNKNOWN","completeness","stream_identity",3,-1,3),
++    "d332_parsed_dup_slot_id": ("UNKNOWN","completeness","stream_identity",3,-1,7),
++    "d332_parsed_dup_owner_gen": ("UNKNOWN","completeness","stream_identity",3,-1,8),
++    "d332_parsed_order_change": ("MISMATCH","completeness","stream_identity",3,-1,0),
++    "d332_parsed_stop_invalid": ("UNKNOWN","completeness","stream_slots",3,-1,5),
++    "d332_parsed_outcome_invalid": ("UNKNOWN","completeness","stream_incomplete",3,-1,0),
++    "d332_delivery_null_mix": ("UNKNOWN","delivery","delivery_census_missing",3,-1,0),
++    "d332_delivery_overflow": ("UNKNOWN","delivery","delivery_census_missing",3,-1,0),
++    "d332_dual_null_not_equal": ("UNKNOWN","completeness","stream_identity",5,-1,1),
++    "d332_dual_dup_slot_not_equal": ("UNKNOWN","completeness","stream_identity",6,-1,7),
++    "d332_dual_dup_owner_not_equal": ("UNKNOWN","completeness","stream_identity",6,-1,8),
++    "d332_empty_decisions_zero_rows_equal": ("EQUAL","none","-",-1,-1,-1),
++    "d332_empty_decisions_missing_one_side": ("UNKNOWN","completeness","frame_decisions",0,-1,0),
++    "d332_empty_slots_key_missing_zero_rows": ("UNKNOWN","completeness","frame_slots",0,-1,0),
++    "d332_empty_decisions_nonempty_rows": ("UNKNOWN","completeness","frame_decisions",1,-1,0),
++    "d332_one_row_empty_slots": ("UNKNOWN","completeness","stream_slots",0,-1,4),
++    "d332_parsed_ordinal_equal": ("EQUAL","none","-",-1,-1,-1),
++    "d332_parsed_ordinal_mutation": ("MISMATCH","history_state","frame_ordinal",0,-1,0),
++    "d332_parsed_ordinal_overflow": ("UNKNOWN","history_state","frame_ordinal",0,-1,0),
++    "d332_parsed_ordinal_pl_null": ("UNKNOWN","history_state","frame_ordinal",0,-1,2),
++    "d332_ordinal_o_mutation": ("MISMATCH","history_state","frame_ordinal",0,-1,0),
++    "d332_ordinal_ems_mutation": ("MISMATCH","history_state","frame_ordinal",5,-1,1),
++    "d332_ordinal_pl_mutation": ("MISMATCH","history_state","frame_ordinal",71,-1,2),
++    "d332_ordinal_earliest_row": ("MISMATCH","history_state","frame_ordinal",3,-1,0),
++    "d332_ordinal_missing_one_side": ("UNKNOWN","history_state","frame_ordinal",0,-1,2),
++    "d332_ordinal_missing_both": ("UNKNOWN","history_state","frame_ordinal",0,-1,0),
++    "d332_ordinal_overflow": ("UNKNOWN","history_state","frame_ordinal",0,-1,1),
++    "d332_history_row0_before_json_row5": ("MISMATCH","history_state","history",0,-1,105),
++    "d332_json_row0_before_history_row5": ("MISMATCH","history_state","frame_ordinal",0,-1,0),
++    "d332_dup_owner_one_side": ("UNKNOWN","completeness","stream_identity",4,-1,8),
++    "d332_dup_owner_both": ("UNKNOWN","completeness","stream_identity",4,-1,8),
++    "d332_dup_slot_both": ("UNKNOWN","completeness","stream_identity",7,-1,7),
++    "d332_late_cancel_owner_mismatch": ("MISMATCH","completeness","stream_identity",7,-1,1),
++    "d332_late_cancel_parsed_equal": ("EQUAL","none","-",-1,-1,-1),
++    "d332_late_cancel_vs_plain": ("MISMATCH","delivery","delivery_census",7,-1,4),
++    "d332_late_cancel_null_slot": ("UNKNOWN","completeness","stream_identity",7,-1,1),
++    "d332_late_cancel_final_state": ("MISMATCH","final_state","final_state",7,-1,2),
++    "d332_identity_earliest_index": ("UNKNOWN","completeness","stream_identity",2,-1,3),
++    "d332_identity_before_delivery": ("MISMATCH","completeness","stream_identity",2,-1,0),
++    "d332_identity_before_final": ("MISMATCH","completeness","stream_identity",0,-1,0),
++    "d332_history_before_identity": ("MISMATCH","history_state","history",0,-1,105),
++    "d332_logits_before_identity": ("MISMATCH","logits","logits",10,2,43071),
++}
++ALLOWED_STAGE = {"none","history_state","rank_evidence","logits","selection_draw",
++                 "commit_cancel","completeness","delivery","stop_settings","final_state"}
++ALLOWED_SUB = {"-"}|{v[2] for v in EXPECT.values()}
++ALLOWED_SUB |= {"ordered_inputs","active_mask","epoch","history","request","reuse",
++                "reuse_pages","append","ring","observer","sampling_mode","rank_evidence",
++                "logits","selection_draw","commit_cancel","frame_missing","frame_truncated",
++                "frame_refused","frame_decisions","frame_slots","stream_slots",
++                "stream_incomplete","callback_missing","callback_outcomes",
++                "delivery_census_missing","delivery_census","stop_settings_missing",
++                "stop_settings","final_state_missing","final_state"}
++
++rows = load(OUT / "d332_results.jsonl")
++by = {r["case"]: r for r in rows}
++ck(len(rows) == len(by), "unique d332 cases")
++for r in rows:
++    ck(set(r) == KEYS, f"d332 keys {r.get('case')}")
++    ck(r["sub"] in ALLOWED_SUB, f"sub {r['case']} {r['sub']}")
++    ck(r["stage"] in ALLOWED_STAGE, f"stage {r['case']} {r['stage']}")
++    ck(r["verdict"] in ("EQUAL","MISMATCH","UNKNOWN","INFO"), "verdict enum")
++for name, exp in EXPECT.items():
++    ck(name in by, f"missing d332 {name}")
++    if name in by:
++        r = by[name]
++        got = (r["verdict"],r["stage"],r["sub"],r["ordinal"],r["rank"],r["local"])
++        ck(got == exp, f"{name} got {got} want {exp}")
++for info in ("d332_sizes","d332_owner_cost","d332_burst72_spread_ns",
++             "d332_validate_slots_ns","d332_parse_evidence_ns","d332_total"):
++    ck(info in by, f"missing info {info}")
++
++# Sizes and cost.
++ck(by["d332_sizes"]["n1"] == 288 and by["d332_sizes"]["n2"] == 52 and
++   by["d332_sizes"]["n3"] == 184, "d332 struct sizes preserved")
++ck(by["d332_owner_cost"]["n1"] == 16, "SlotOwner 16B")
++ck(by["d332_owner_cost"]["n3"] == 8 * 16, "8-slot owner sidecar bytes")
++eq = by["d332_burst72_equal"]
++ck(eq["words"] == 72 * 129280, "joined equal logits words")
++ck(eq["n2"] == 8 * (9 * 409600 + 36), "joined equal history words")
++ck(eq["n3"] == 72 * 129280, "joined equal cost logits")
++ck(eq["n1"] > 0, "joined equal timing")
++sp = by["d332_burst72_spread_ns"]
++ck(0 < sp["n1"] <= sp["n2"] <= sp["n3"], f"timing spread {sp}")
++ck(by["d332_validate_slots_ns"]["n1"] > 0 and by["d332_validate_slots_ns"]["n2"] == 20001 and
++   by["d332_validate_slots_ns"]["n3"] == 8 * (52 + 16), "validate-only cost")
++ck(by["d332_parse_evidence_ns"]["n1"] > 0 and by["d332_parse_evidence_ns"]["n2"] > 0 and
++   by["d332_parse_evidence_ns"]["n3"] == 8, "parse evidence cost")
++ck(by["d332_total"]["n2"] < 450 * 1024, f"d332 peak rss {by['d332_total']['n2']}")
++ck(by["d332_total"]["n3"] > 0, "d332 checks")
++tm = json.loads((OUT / "timing.json").read_text())
++ck(len(tm["base_ns"]) == 4 and len(tm["cand_ns"]) == 3, "timing repeat counts")
++ck(all(x > 0 for x in tm["base_ns"] + tm["cand_ns"]), "timing positive")
++ck(tm["base_median"] > 0 and tm["cand_median"] > 0, "timing medians")
++ck(tm["cand_median"] < tm["base_median"] * 1.25,
++   f"candidate equal compare within 25% of baseline ({tm['ratio']})")
++ck(len(tm["base_legacy72_ns"]) == 4 and len(tm["cand_legacy72_ns"]) == 3,
++   "legacy72 timing repeat counts")
++ck(tm["cand_legacy72_median"] < tm["base_legacy72_median"] * 1.25,
++   f"legacy72 within 25% ({tm['legacy72_ratio']})")
++
++# Baseline red residuals and candidate fixed residual pins (same names in d324_results).
++base = {r["case"]: r for r in load(OUT / "baseline_d324" / "d324_results.jsonl")}
++cand = {r["case"]: r for r in load(OUT / "d324_results.jsonl")}
++ck(len(base) == len(cand) and set(base) == set(cand), "d324 case sets preserved")
++RED_RES = {
++    "residual_slot_id_swap": ("EQUAL","none","-",-1,-1,-1),
++    "residual_duplicate_slot_id": ("EQUAL","none","-",-1,-1,-1),
++    "residual_nonempty_rows_empty_slots": ("EQUAL","none","-",-1,-1,-1),
++    "residual_json_ordinal_fields_ignored": ("EQUAL","none","-",-1,-1,-1),
++}
++FIX_RES = {
++    "residual_slot_id_swap": ("MISMATCH","completeness","stream_identity",0,-1,0),
++    "residual_duplicate_slot_id": ("UNKNOWN","completeness","stream_identity",7,-1,7),
++    "residual_nonempty_rows_empty_slots": ("UNKNOWN","completeness","stream_slots",0,-1,4),
++    "residual_json_ordinal_fields_ignored": ("MISMATCH","history_state","frame_ordinal",0,-1,0),
++}
++def sig(r):
++    return (r["verdict"],r["stage"],r["sub"],r["ordinal"],r["rank"],r["local"])
++for name, exp in RED_RES.items():
++    ck(sig(base[name]) == exp, f"baseline red {name}: {sig(base[name])}")
++for name, exp in FIX_RES.items():
++    ck(sig(cand[name]) == exp, f"candidate fixed {name}: {sig(cand[name])}")
++nreg = 0
++for name, b in base.items():
++    if name in RED_RES:
++        continue
++    c = cand[name]
++    ck(sig(b) == sig(c) and b["words"] == c["words"], f"d324 green regressed {name}")
++    nreg += 1
++ck(nreg == len(base) - len(RED_RES), "all non-residual d324 rows green")
++
++# Old suites preserved + stdout gates; candidate D324 summary count unchanged vs baseline.
++txt = (OUT / "candidate_stdout.txt").read_text()
++btxt = (OUT / "baseline_d324" / "stdout.txt").read_text()
++for pat in (r"INTEGRATED cases=23 checks=5950 failed=0",
++            r"D307 cases=44 checks=18623 failed=0",
++            r"D309 cases=99 checks=18743 failed=0",
++            r"D324 cases=\d+ checks=\d+ failed=0",
++            r"D332 cases=\d+ checks=\d+ failed=0"):
++    ck(re.search(pat, txt) is not None, f"stdout {pat}")
++for pat in (r"INTEGRATED cases=23 checks=5950 failed=0",
++            r"D307 cases=44 checks=18623 failed=0",
++            r"D309 cases=99 checks=18743 failed=0",
++            r"D324 cases=\d+ checks=\d+ failed=0"):
++    ck(re.search(pat, btxt) is not None, f"baseline_d324 stdout {pat}")
++def d324_summary_core(p):
++    t = p.read_text()
++    m = re.search(r"D324 cases=(\d+) checks=(\d+) failed=(\d+)", t)
++    return m.groups() if m else None
++ck(d324_summary_core(OUT / "d324_summary.txt") ==
++   d324_summary_core(OUT / "baseline_d324" / "d324_summary.txt"),
++   "D324 case/check counts unchanged by D332")
++err = (W / "logs" / "harness.err").read_text()
++ck(err == "", "harness stderr empty")
++
++out = {"checks": checks, "failures": len(fails), "d332_controls": len(EXPECT),
++       "d324_preserved": nreg, "red_residuals": len(RED_RES)}
++(OUT / "verify_d332.json").write_text(json.dumps(out) + "\n")
++print(f"D332 VERIFY checks={checks} failures={len(fails)} controls={len(EXPECT)} "
++      f"d324_preserved={nreg} red_residuals={len(RED_RES)}")
++for f in fails:
++    print("FAIL", f)
++sys.exit(1 if fails else 0)

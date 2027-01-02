@@ -1,0 +1,65 @@
+--- /tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/d268/caller.hpp	2026-12-30 15:09:50.385953540 +0000
++++ caller.hpp	2026-12-30 15:36:12.856840122 +0000
+@@ -453,6 +453,9 @@
+     bool missing_rank = false;
+     int missing_id = 2;
+     bool expect_terminal = false;
++    // d305 stop/carry/arrival seam: compact HM batch+requests to active slots. Inactive
++    // slots keep their full state untouched; 0xffffffff is D268-identical.
++    uint32_t active_mask = 0xffffffffu;
+ };
+ 
+ struct StepStats {
+@@ -1762,16 +1765,17 @@
+     batch.world_size = HM_ENGINE_WORLD_SIZE;
+     batch.step_id = in.propose_step;
+     batch.kv_generation = kv_generation;
+-    batch.n_slots = cfg.S;
+-    batch.n_inline_tokens = cfg.S;
++    batch.n_slots = 0;
+     for (unsigned si = 0; si < cfg.S; ++si) {
+-        auto &slot = batch.slots[si];
++        if (!(in.active_mask & (1u << si))) continue;
++        unsigned bi = batch.n_slots++;
++        auto &slot = batch.slots[bi];
+         slot = hm_step_slot_t{};
+         slot.seq_id = si + 1;
+         slot.pos = eng[0].slots[si].seq.processed;
+-        slot.token_offset = uint16_t(si);
++        slot.token_offset = uint16_t(bi);
+         auto &h0 = eng[0].slots[si].seq.history;
+-        batch.inline_tokens[si] = h0.end ? h0.at(h0.end - 1u) : eng[0].slots[si].anchor;
++        batch.inline_tokens[bi] = h0.end ? h0.at(h0.end - 1u) : eng[0].slots[si].anchor;
+         if (int(si) == in.cancel_slot) {
+             slot.token_count = 0;
+             slot.kind = 3;
+@@ -1782,6 +1786,7 @@
+             slot.flags = 1;
+         }
+     }
++    batch.n_inline_tokens = batch.n_slots;
+     cur_batch = batch;
+ 
+     struct StepWork {
+@@ -1834,15 +1839,17 @@
+             }
+         }
+         DraftRequest req[HM_STEP_MAX_SLOTS];
++        unsigned nreq = 0;
+         for (unsigned si = 0; si < cfg.S; ++si) {
+-            req[si].seq = fx.slot_seq[si];
+-            req[si].anchor = batch.inline_tokens[si];
++            if (!(in.active_mask & (1u << si))) continue;
++            unsigned bi = nreq++;
++            req[bi].seq = fx.slot_seq[si];
++            req[bi].anchor = batch.inline_tokens[bi];
+         }
+-        unsigned nreq = cfg.S;
+         if (in.swap_rank2 && r == 2 && nreq >= 2) std::swap(req[0], req[1]);
+         double t0 = now_ns();
+         hm_engine_status_t status = HM_ENGINE_OK;
+-        if (!in.no_propose) status = propose_batch(fx, {req, nreq}, cfg.S, in.propose_step);
++        if (!in.no_propose) status = propose_batch(fx, {req, nreq}, nreq, in.propose_step);
+         st.per_ns[r][ST_PROPOSE] += now_ns() - t0;
+         if (changed) {
+             for (unsigned si = 0; si < cfg.S; ++si) fx.slot_seq[si]->sp = saved[si];

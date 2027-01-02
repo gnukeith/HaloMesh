@@ -1,0 +1,379 @@
+{
+ "f20_manifest_sha256": "5f8cee64b24b73c9f060687bcae5654b7c0ec7f1829aaf4935f25af0672e235a",
+ "candidate_files": {
+  "base/candidate/runtime/src/runtime_internal.hpp": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+  "base/candidate/runtime/src/forward.cpp": "86f194b37fc9275ab0d7fb11b7ddb55ecd2468f26be32755d2d858e0c3f71920",
+  "base/candidate/runtime/src/spec.cpp": "93b5530658002a08074d298bfe2a766c5fc70bc5245f87ebf9598e416ed16021",
+  "base/candidate/runtime/src/collectives.cpp": "2be81a7e8a72a8a183f483353a38a99d665d49ba479bb814047e9d9d9ae05f86",
+  "base/candidate/runtime/src/prefix.cpp": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+  "base/candidate/runtime/src/math.cpp": "ce7a3619a374b1409b6b5b7fb9348360ed0d0d0e574ec2ef470564c4e2544711",
+  "base/candidate/runtime/src/decision_capture.hpp": "c0b843faca12b3ca72fe140f69602f438b34e037d260726262aa4f55aec16c38",
+  "base/candidate/runtime/src/spec_telemetry.hpp": "648483dfce174524c435d83e87d3e02c4e688746bd07e02ef8f0df21a9e4855a",
+  "base/candidate/include/halomesh_engine.h": "f61cebe3238d0278088a02f2f2a447d4f9800680626f0d67111c9f9693704c7f",
+  "base/candidate/include/halomesh_kernels.h": "fb7367e38bf2113d1de663479e6531ca41064a07f4974b242c4e8aecdc348acd",
+  "base/candidate/transport/include/halomesh_transport.h": "0acd887dbe9355de75745cbb933aab2ddabecb997f3c592e05082b5568f32ce2"
+ },
+ "patch_inputs": {
+  "patch/d263_decision_framing.patch": "0e51d1aaf2923f29680c7ffb238b0a75f2a460e4a4e3b92b662d13c00d663626",
+  "patch/d266.patch": "97f32031809d68a1b1449f6f2c335dfd702825d2e1eb17eaa89a5074d04cbd83",
+  "patch/d278_sampling_origin.patch": "d95f6c98d01b81e5688a9071343ddf921e502cc61357206be98c63f1825e3007",
+  "patch/d324_join_witnesses.patch": "5e62ad888fb855143d89616a4f05ba9ce57b8cc68eb72a064b862dc743b48687"
+ },
+ "d272_adapter": "98afd961db45dda0b8907cd0aaf985b4ea1c08a969c2166dc34b2d9c7255bc2d",
+ "d289_header": "735603233fede60de6096c896185e14da66a601c69d667bcc0b13777d8bcd480",
+ "types": [
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct TokenHistory {",
+   "start_line": 473,
+   "end_line": 508,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "2599cab73cfedf958cbbfa6d3f61ed6ebce15375c3fd5df346691650629bbe60",
+   "text": "struct TokenHistory {\n    static constexpr uint32_t capacity = 65536;\n    std::vector<uint32_t> tokens, previous, latest;\n    uint32_t end = 0, begin = 0;\n    uint32_t at(uint32_t pos) const { return tokens[pos % capacity]; }\n    void append(uint32_t token, bool index = true, bool capture_chain = false);\n    // D266: full ordered [0,end) identity. chain_state: 0 unstarted/off,\n    // 1 exact from pos 0, 2 origin unknown (late opt-in/partial ring).\n    uint64_t chain_lo = 0, chain_hi = 0;\n    uint64_t chain_owner = 0;\n    uint8_t chain_state = 0;\n    SeqState *view_owner = nullptr; // request view expires on committed append\n    void reset_ring() {\n        tokens.clear();\n        previous.clear();\n        latest.clear();\n        end = begin = 0;\n        key = 0;\n        chain_lo = chain_hi = chain_owner = 0;\n        chain_state = 0;\n        view_owner = nullptr;\n    }\n    void scrub() {\n        scrub_host_vec(tokens, false);\n        scrub_host_vec(previous, false);\n        scrub_host_vec(latest, false);\n        end = begin = 0;\n        chain_lo = chain_hi = chain_owner = 0;\n        chain_state = 0;\n        view_owner = nullptr;\n        explicit_bzero(&key, sizeof(key));\n    }\nprivate:\n    uint64_t key = 0;\n    void grow(uint32_t slot, bool index);\n};"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct SampleParams {",
+   "start_line": 391,
+   "end_line": 399,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "86733a549ec419e38b8b2862c4af360fa0831312a9a11099ebe802964a948b0e",
+   "text": "struct SampleParams {\n    float temperature = 1.0f;\n    float top_p = 1.0f;\n    uint32_t top_k = 0;\n    uint64_t seed = 0;\n    uint32_t max_tokens = 0;\n    uint32_t eos_token_id = kEosId;\n    uint32_t flags = 0;\n};"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct PrefixScope {",
+   "start_line": 582,
+   "end_line": 594,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "0262010ee94b9b2e87cb1a79d4f3ee12de29bea31514ebeb8a7bf796c8f4f162",
+   "text": "struct PrefixScope {\n    uint64_t owner = 0;\n    bool *open = nullptr;\n    PrefixScope() = default;\n    explicit PrefixScope(uint64_t v) : owner(v) {}\n    PrefixScope &operator=(uint64_t v) { owner = v; return *this; }\n    void bind(uint64_t v) { owner = v; }\n    void reopen() { if (open) *open = true; }\n    void close() { if (open) *open = false; }\n    uint64_t persistent() const { return owner; }\n    operator uint64_t() const { return owner; }\n    operator uint64_t() { return (open && !*open) ? 0 : owner; }\n};"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct PrefixKey {",
+   "start_line": 595,
+   "end_line": 604,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "b85321aa3804a9a7fb6676f11e38d01c5e75a2696c8c4a6720c6008aa69c8bf8",
+   "text": "struct PrefixKey {\n    PrefixScope scope;\n    PrefixDigest digest{};\n    PrefixKey() = default;\n    explicit PrefixKey(uint64_t s) : scope(s) {}\n    PrefixKey(uint64_t s, const PrefixDigest &d) : scope(s), digest(d) {}\n    bool operator==(const PrefixKey &o) const {\n        return scope.persistent() == o.scope.persistent() && digest == o.digest;\n    }\n};"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct PrefixRequest {",
+   "start_line": 622,
+   "end_line": 627,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "6555cc57f2f6a8a48551db3fa539cc75739a2ebe1cbac1bd76aba14fb9aca236",
+   "text": "struct PrefixRequest {\n    uint64_t scope = 0;\n    uint32_t target = 0, id = kNoPrefix;\n    PrefixCuts cuts{};\n    bool valid() const;\n};"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct PrefixCheckpoint {",
+   "start_line": 605,
+   "end_line": 617,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "b7db7f15cc6eb59fdd440a8e2d0c62dbc42e2c47b21103bdbd77694ff1665d49",
+   "text": "struct PrefixCheckpoint {\n    PrefixKey key;\n    uint64_t used = 0;\n    std::vector<uint32_t> pages;\n    int64_t eng_hist[3] = {-1, -1, -1};\n    uint32_t token_end = 0;\n    std::vector<uint32_t> tail;\n    // D266 opt-in full-history identity; zero unless synthetic capture is on\n    // and the source history started from known pos 0 under the same owner.\n    uint64_t hist_lo = 0, hist_hi = 0, hist_owner = 0;\n    uint32_t hist_end = 0;\n    uint8_t hist_valid = 0;\n};"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct RowPlan {",
+   "start_line": 892,
+   "end_line": 900,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "b64f1c9acb5273ba641ff6498186255d2e790543a3db149ea32feece32870514",
+   "text": "struct RowPlan {\n    uint32_t seq_id = 0;\n    uint32_t abs_pos = 0;\n    uint32_t token_id = 0;\n    uint32_t kind = 0; /* 0 text, 1 start, 2 image, 3 newline, 4 end */\n    uint32_t slot_index = 0;\n    uint32_t image_embed_row = UINT32_MAX;\n    uint32_t flags = 0; /* bit0 engram valid, bit1 emit logits, bit2 spec verify */\n};"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct SlotMeta {",
+   "start_line": 902,
+   "end_line": 912,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "111fcb383debdd890fa9a8fffc42a388bcad51ac6e8a53d9e73a4106456a560e",
+   "text": "struct SlotMeta {\n    uint32_t seq_id = 0;\n    uint32_t pos = 0;\n    uint32_t token_count = 0;\n    uint8_t kind = 0;\n    uint8_t flags = 0;\n    PrefixRequest prefix;\n    SampleParams sp;\n    uint32_t total_prompt_tokens = 0, late_flags = 0, draft_source = 0, prefix_start = 0;\n    bool deferred = false;\n};"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct StepPlan {",
+   "start_line": 913,
+   "end_line": 936,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "6842ccab358e267e86e1c71f81563ccf2b0eac04f2688e9db22d377e847d90e9",
+   "text": "struct StepPlan {\n    uint64_t step_id = 0;\n    uint64_t kv_generation = 0;\n    PrefixPins prefix_pins{};\n    bool pinned(unsigned id) const { return prefix_pins[id/64] & (uint64_t(1) << (id%64)); }\n    void pin(unsigned id) { prefix_pins[id/64] |= uint64_t(1) << (id%64); }\n    uint32_t flags = 0;\n    uint32_t tree_lo = 0, tree_hi = 0;\n    uint32_t n_image_rows = 0;\n    uint32_t spec_verify = 0;\n    uint32_t spec_replay = 0;\n    // Each slot owns token_count - 1 drafts at its first row offset. The bonus row is unused.\n    uint32_t spec_drafts[kSpecCompMaxRows] = {};\n    std::vector<SlotMeta> slots;\n    std::vector<RowPlan> rows;\n    void clear() {\n        rows.clear();\n        slots.clear();\n        prefix_pins = {};\n        step_id = kv_generation = flags = tree_lo = tree_hi = 0;\n        n_image_rows = spec_verify = spec_replay = 0;\n        std::fill_n(spec_drafts,kSpecCompMaxRows,0);\n    }\n};"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct HeadRows {",
+   "start_line": 939,
+   "end_line": 964,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "d726eca25b1acc81e6851df5ce0ac985a5d66b43da2d1fca98ea174746d1b236",
+   "text": "struct HeadRows {\n    unsigned source[kMaxRows], offset[HM_STEP_MAX_SLOTS], size = 0;\n    bool greedy = false;\n    bool all_greedy = false;\n    bool build(const StepPlan &plan) {\n        size = 0;\n        greedy = false;\n        all_greedy = true;\n        std::fill_n(offset,HM_STEP_MAX_SLOTS,UINT32_MAX);\n        if (plan.slots.size() > HM_STEP_MAX_SLOTS || plan.rows.size() > kMaxRows) return false;\n        for (unsigned r = 0; r < plan.rows.size(); ++r) {\n            auto &row = plan.rows[r];\n            if (!(row.flags & 2u)) continue;\n            unsigned i = row.slot_index;\n            if (i >= plan.slots.size()) return false;\n            if (offset[i] == UINT32_MAX) offset[i] = size;\n            else if (!plan.spec_verify) return false;\n            source[size++] = r;\n            const bool row_greedy = !(plan.slots[i].sp.temperature > 0.f);\n            greedy |= row_greedy;\n            all_greedy &= row_greedy;\n        }\n        all_greedy &= size > 0;\n        return true;\n    }\n};"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct Run {",
+   "start_line": 1894,
+   "end_line": 1900,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "b214da00c69065fac4da21146f6d6abf6cd03bb47aeead0ab6f8a3b7c1a3684f",
+   "text": "struct Run {\n    uint32_t slot_index;\n    uint32_t row0;\n    uint32_t count;\n    uint32_t p0;\n    int seqslot;\n};"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct Fabric {",
+   "start_line": 993,
+   "end_line": 998,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "9bfdef347ecc001f3e17fbbb1277896eab7147a36d6ce7d35be3c19c8fe629ea",
+   "text": "struct Fabric {\n    hm_rdma_engine_t *rdma = nullptr;\n    bool connected = false;\n    uint32_t node_id = 0;\n    int peer_link[3] = {-1, -1, -1};\n};"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct TokenSink {",
+   "start_line": 1728,
+   "end_line": 1747,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "c897e34443166fae6c056c0261d4aa82b104fde17111165e83af2c353e78c0b6",
+   "text": "struct TokenSink {\n    Engine &engine;\n    hm_token_cb_t callback;\n    void *context;\n    hm_engine_status_t status = HM_ENGINE_OK;\n    // F12 delivery census. The caller counts model commits; these count what the\n    // client callback did with them. A non-zero callback return latches\n    // `status`, so later commits are still committed but their callbacks are\n    // suppressed. No allocation, no logging, no reordering.\n    uint32_t delivered_accepted = 0;\n    uint32_t delivered_refused = 0;\n    uint32_t delivered_suppressed = 0;\n    uint32_t delivered_unattempted = 0;\n    uint64_t callback_ns = 0; // wall time inside client callbacks only\n    // Census of the stream being emitted, counted at the moment each event\n    // happens so no later failure can erase it. Null unless the call site armed\n    // it, and only armed while telemetry is enabled.\n    spec_telem::StreamCensus *stream = nullptr;\n    void emit(SeqState &s, unsigned slot, uint32_t token);\n};"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "struct Rng {",
+   "start_line": 378,
+   "end_line": 384,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "58b6291b0c0ba36f01cc0d1704febd706ea880323a4506f58f01f4ef2ee3aa9a",
+   "text": "struct Rng {\n    uint64_t state;\n    explicit Rng(uint64_t seed) : state(seed ? seed : 0x9e3779b97f4a7c15ULL) {}\n    uint64_t next();\n    double uniform01();\n    double exponential();\n};"
+  }
+ ],
+ "funcs": [
+  {
+   "path": "base/candidate/runtime/src/spec.cpp",
+   "anchor": "static inline uint64_t mix64(uint64_t x)",
+   "start_line": 12,
+   "end_line": 19,
+   "sha256_source": "93b5530658002a08074d298bfe2a766c5fc70bc5245f87ebf9598e416ed16021",
+   "sha256_slice": "98b438ba549c3c86de67a776b56d761c0c2eebd522928cb49623107c1d0a26cc",
+   "text": "static inline uint64_t mix64(uint64_t x) {\n    x ^= x >> 30;\n    x *= 0xbf58476d1ce4e5b9ULL;\n    x ^= x >> 27;\n    x *= 0x94d049bb133111ebULL;\n    x ^= x >> 31;\n    return x;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/spec.cpp",
+   "anchor": "bool spec_greedy(const SampleParams &sp)",
+   "start_line": 24,
+   "end_line": 24,
+   "sha256_source": "93b5530658002a08074d298bfe2a766c5fc70bc5245f87ebf9598e416ed16021",
+   "sha256_slice": "49de5de386148dcbaf3547c2a6ceaa1ce74f12ce3a184112138fac68d7652363",
+   "text": "bool spec_greedy(const SampleParams &sp) { return !(sp.temperature > 0.f); }"
+  },
+  {
+   "path": "base/candidate/runtime/src/prefix.cpp",
+   "anchor": "bool PrefixRequest::valid() const",
+   "start_line": 10,
+   "end_line": 19,
+   "sha256_source": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+   "sha256_slice": "c7d179da9af2bd1c7554ba7e12e049538774cbe7c3f3f6ccae378b6057106438",
+   "text": "bool PrefixRequest::valid() const {\n    if (id > kNoPrefix || target > HM_CONTEXT_MAX || target%kWindow) return false;\n    unsigned prev = 0;\n    for (auto cut : cuts) {\n        if (!cut) { prev = target; continue; }\n        if (cut%kWindow || cut <= prev || cut >= target) return false;\n        prev = cut;\n    }\n    return true;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/prefix.cpp",
+   "anchor": "bool chain_page(PrefixDigest &digest",
+   "start_line": 696,
+   "end_line": 701,
+   "sha256_source": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+   "sha256_slice": "c0a4dc125d63be76a0c1a313021b7d8d2a7d1ac487cade077f8d7e2292ea0c3f",
+   "text": "bool chain_page(PrefixDigest &digest, const uint32_t *tokens) {\n    std::array<uint8_t, SHA256_DIGEST_LENGTH + kWindow*sizeof(uint32_t)> block;\n    std::memcpy(block.data(), digest.data(), digest.size());\n    std::memcpy(block.data()+digest.size(), tokens, kWindow*sizeof(uint32_t));\n    return SHA256(block.data(), block.size(), digest.data()) != nullptr;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/prefix.cpp",
+   "anchor": "uint32_t reserve_prefix(Engine &e, const SeqState &s)",
+   "start_line": 721,
+   "end_line": 757,
+   "sha256_source": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+   "sha256_slice": "7ae9a064dcd4ffb69c84f516f2c7de6af0886107f74f49983f1b6614e4516037",
+   "text": "uint32_t reserve_prefix(Engine &e, const SeqState &s) {\n    for (auto &cp : e.prefixes) {\n        if (!cp.pages.empty() && cp.key == s.prefix && cp.token_end == s.history.end) {\n            cp.used = ++e.prefix_clock;\n            return kNoPrefix;\n        }\n    }\n    auto id = reclaim(e, true);\n    if (id < kNoPrefix) {\n        const uint32_t token_end = s.history.end;\n        uint32_t first = std::max(s.history.begin, token_end - std::min(32768u, token_end));\n        std::vector<uint32_t> tail;\n        tail.reserve(token_end - first);\n        for (; first < token_end; ++first) tail.push_back(s.history.at(first));\n        auto &cp = e.prefixes[id];\n        scrub_host_vec(cp.tail, false);\n        cp.tail = std::move(tail);\n        cp.key = s.prefix;\n        cp.key.scope.open = nullptr;\n        cp.token_end = token_end;\n        cp.hist_lo = cp.hist_hi = cp.hist_owner = 0;\n        cp.hist_end = 0;\n        cp.hist_valid = 0;\n        if (e.spec_telemetry.synthetic_decisions_enabled() &&\n            s.history.chain_state == 1 && s.history.end == token_end &&\n            s.history.chain_owner == s.prefix.scope.persistent()) {\n            cp.hist_lo = s.history.chain_lo;\n            cp.hist_hi = s.history.chain_hi;\n            cp.hist_owner = s.history.chain_owner;\n            cp.hist_end = token_end;\n            cp.hist_valid = 1;\n        }\n        std::copy_n(s.eng_hist, 3, cp.eng_hist);\n        e.plan.pin(id);\n    }\n    return id;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/prefix.cpp",
+   "anchor": "void pin_prefix(Engine &e, const SeqState &s, uint32_t id)",
+   "start_line": 759,
+   "end_line": 764,
+   "sha256_source": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+   "sha256_slice": "f9a3f9b03b127ee573f9e024ca55caa1bf50a55fa2655406420941908a9caaa6",
+   "text": "void pin_prefix(Engine &e, const SeqState &s, uint32_t id) {\n    auto &cp = e.prefixes[id];\n    cp.pages.assign(s.pages.begin(), s.pages.begin()+cp.token_end/kWindow);\n    for (auto page : cp.pages) ++e.kv_page_refcount.at(page);\n    cp.used = ++e.prefix_clock;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/spec.cpp",
+   "anchor": "void TokenHistory::grow(uint32_t slot, bool index)",
+   "start_line": 944,
+   "end_line": 958,
+   "sha256_source": "93b5530658002a08074d298bfe2a766c5fc70bc5245f87ebf9598e416ed16021",
+   "sha256_slice": "5bad9546611fd04bcf36ae3fe127dae5cea2ce84ebcbe32c27167bca8e7612ed",
+   "text": "void TokenHistory::grow(uint32_t slot, bool index) {\n    // Reserve once and double the initialized pages when full. The hash\n    // table needs all buckets immediately. Prefix pages stay contiguous.\n    static_assert(std::has_single_bit(capacity) && capacity % kWindow == 0);\n    if (tokens.empty()) {\n        tokens.reserve(capacity);\n        if (index) {\n            previous.reserve(capacity);\n            latest.resize(capacity);\n        }\n    }\n    const auto size = std::bit_ceil(std::max<unsigned>(kWindow, slot + 1));\n    tokens.resize(size);\n    if (!latest.empty()) previous.resize(size);\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/spec.cpp",
+   "anchor": "void TokenHistory::append(uint32_t token, bool index,",
+   "start_line": 960,
+   "end_line": 990,
+   "sha256_source": "93b5530658002a08074d298bfe2a766c5fc70bc5245f87ebf9598e416ed16021",
+   "sha256_slice": "1c14a2d257b6782767dcab4a3df1ef4a930a79525de74c784a9596c0e96e7ec7",
+   "text": "void TokenHistory::append(uint32_t token, bool index, bool capture_chain) {\n    const uint32_t pos = end, slot = pos % capacity;\n    if (slot >= tokens.size()) grow(slot, index);\n    tokens[slot] = token;\n    if (capture_chain) {\n        if (chain_state == 1) {\n            dec_cap::chain_step(chain_lo, chain_hi, token, pos);\n        } else if (chain_state == 0 && pos == 0 && begin == 0) {\n            chain_lo = chain_hi = 0;\n            dec_cap::chain_step(chain_lo, chain_hi, token, pos);\n            chain_state = 1;\n        } else {\n            // Never hash only the visible tail as if it were the whole history.\n            chain_lo = chain_hi = 0;\n            chain_state = 2;\n        }\n    }\n    ++end;\n    if (view_owner && view_owner->prefix_view_active &&\n        end > view_owner->prefix_view_until)\n        view_owner->consume_prefix_view();\n    if (previous.empty()) return;\n    // Roll the four-token polynomial modulo 2^64, dropping the oldest term.\n    constexpr uint64_t p = 131071;\n    key = key * p + token;\n    if (pos - begin >= 4) key -= at(pos - 4) * (p * p * p * p);\n    if (pos - begin < 3) return;\n    uint32_t &head = latest[mix64(key) % capacity];\n    previous[slot] = head;\n    head = end;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/math.cpp",
+   "anchor": "void split32_extents(int dim, int out[3])",
+   "start_line": 19,
+   "end_line": 22,
+   "sha256_source": "ce7a3619a374b1409b6b5b7fb9348360ed0d0d0e574ec2ef470564c4e2544711",
+   "sha256_slice": "63a98b31d9e23c83d97fd40216337c2845bcf4183679f9da9b1affa892e149e1",
+   "text": "void split32_extents(int dim, int out[3]) {\n    int blocks = dim / 32, base = blocks / 3, rem = blocks % 3;\n    for (int r = 0; r < 3; ++r) out[r] = (base + (r < rem ? 1 : 0)) * 32;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/collectives.cpp",
+   "anchor": "hm_engine_status_t inline_pick_batch(Engine &e,",
+   "start_line": 873,
+   "end_line": 943,
+   "sha256_source": "2be81a7e8a72a8a183f483353a38a99d665d49ba479bb814047e9d9d9ae05f86",
+   "sha256_slice": "4f0e05fdadd8e7353ad886b1d65e6ac5a28318c0c7e59a40cb081945da198cea",
+   "text": "hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint32_t *tokens,\n                                     uint32_t count, uint32_t *chosen,\n                                     dec_cap::PickTrace *trace) {\n    if (!count) return HM_ENGINE_OK;\n    if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;\n    const unsigned me = e.cfg.rank;\n    if (me >= HM_RDMA_WORLD_SIZE) return HM_ENGINE_E_PROTOCOL;\n    int sizes[3];\n    split32_extents(kVocab,sizes);\n    const unsigned offsets[] = {0u,unsigned(sizes[0]),unsigned(sizes[0]+sizes[1])};\n    const auto *links = e.fabric.peer_link;\n    int a = links[(me+1)%3], b = links[(me+2)%3];\n    if (a == b || unsigned(a) >= HM_RDMA_LINKS || unsigned(b) >= HM_RDMA_LINKS)\n        return HM_ENGINE_E_PROTOCOL;\n    hm_rdma_inline_exchange_t ex{};\n    for (uint32_t off = 0; off < count;) {\n        const uint32_t n = std::min(kInlinePicks, count - off);\n        ex.length = n*kPickBytes;\n        for (unsigned i = 0; i < n; ++i) {\n            unsigned local = tokens[off+i]-offsets[me];\n            if (local >= unsigned(sizes[me]) || !std::isfinite(scores[off+i]))\n                return HM_ENGINE_E_PROTOCOL;\n            auto *dst = ex.local+i*kPickBytes;\n            std::memcpy(dst,scores+off+i,sizeof(float));\n            dst[4] = local;\n            dst[5] = local>>8;\n        }\n        auto st = exchange_inline(e, ex, 0);\n        if (st != HM_ENGINE_OK) return st;\n        for (uint32_t i = 0; i < n; ++i) {\n            float best = scores[off + i];\n            uint32_t winner = tokens[off + i];\n            unsigned best_rank = me;\n            dec_cap::PickTrace *tr = trace ? &trace[off + i] : nullptr;\n            if (tr) {\n                *tr = dec_cap::PickTrace{};\n                for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) tr->tok[r] = UINT32_MAX;\n                tr->tok[me] = winner;\n                std::memcpy(&tr->score_bits[me], &best, sizeof(float));\n                tr->ranks_present = uint8_t(1u << me);\n            }\n            for (unsigned rank = 0; rank < HM_RDMA_WORLD_SIZE; ++rank) {\n                if (rank == me) continue;\n                auto *src = ex.peer[links[rank]]+i*kPickBytes;\n                float score;\n                std::memcpy(&score,src,sizeof(float));\n                unsigned local = src[4] | unsigned(src[5])<<8;\n                if (local >= unsigned(sizes[rank]) || !std::isfinite(score))\n                    return HM_ENGINE_E_PROTOCOL;\n                unsigned token = offsets[rank]+local;\n                if (tr) {\n                    tr->tok[rank] = token;\n                    std::memcpy(&tr->score_bits[rank], &score, sizeof(float));\n                    tr->ranks_present |= uint8_t(1u << rank);\n                }\n                if (score > best || (score == best && token < winner)) {\n                    best = score;\n                    winner = token;\n                    best_rank = rank;\n                }\n            }\n            if (tr) {\n                tr->winner = winner;\n                tr->winner_rank = uint8_t(best_rank);\n            }\n            chosen[off + i] = winner;\n        }\n        off += n;\n    }\n    return HM_ENGINE_OK;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/forward.cpp",
+   "anchor": "void TokenSink::emit(SeqState &s, unsigned slot, uint32_t token)",
+   "start_line": 2844,
+   "end_line": 2919,
+   "sha256_source": "86f194b37fc9275ab0d7fb11b7ddb55ecd2468f26be32755d2d858e0c3f71920",
+   "sha256_slice": "58ff79637d1a22e069580648237fef307b5751fa6633000aea671b122cdc8826",
+   "text": "void TokenSink::emit(SeqState &s, unsigned slot, uint32_t token) {\n    const bool eos = s.sp.eos_token_id && token == s.sp.eos_token_id;\n    const bool rank0 = !engine.cfg.rank;\n    // One pointer test decides whether any census work happens at all. The\n    // refusal latch below is engine state and always runs.\n    const bool timed = engine.spec_telemetry.enabled();\n    if (rank0 && callback) {\n        if (status == HM_ENGINE_OK) {\n            const auto &plan = engine.plan;\n            const bool known = slot < plan.slots.size() && plan.slots[slot].seq_id == s.seq_id;\n            const bool prefill = known && plan.slots[slot].kind == 1;\n            std::string text;\n            if (!eos && !engine.omit_text) tokenizer_text(engine,s,token,&text);\n            hm_token_event_t event{};\n            event.seq_id = s.seq_id;\n            event.slot_index = known ? slot : UINT32_MAX;\n            event.token_id = token;\n            event.index = s.emitted;\n            event.flags = (s.emitted ? 0u : 1u) | (eos ? 2u : 0u) | (prefill ? 8u : 0u);\n            event.step_id = plan.step_id;\n            event.text = text.empty() ? nullptr : reinterpret_cast<const uint8_t *>(text.data());\n            event.text_len = uint32_t(text.size());\n            // Only the client callback call is timed, and only while telemetry is\n            // enabled: a disabled engine pays one pointer test, not two clocks.\n            const uint64_t t0 = timed ? engine.spec_telemetry.now_ns() : 0u;\n            bool refused = false;\n            try {\n                refused = callback(context,&event) != 0;\n            } catch (...) {\n                // The callback ran and did not return. Its wall time up to the\n                // throw is known; what it did with the token is not knowable, so\n                // it is counted as unknown and never as a delivery outcome.\n                if (timed) {\n                    callback_ns += spec_telem::delta_ns(t0, engine.spec_telemetry.now_ns());\n                    if (stream) ++stream->unknown;\n                }\n                throw;\n            }\n            if (timed)\n                callback_ns += spec_telem::delta_ns(t0, engine.spec_telemetry.now_ns());\n            // The refusal latch is engine state and always runs. The census is\n            // telemetry: a disabled engine pays one pointer test, not four\n            // counter updates per committed token.\n            if (refused) {\n                status = HM_ENGINE_E_PROTOCOL;\n                if (timed) {\n                    ++delivered_refused;\n                    if (stream) ++stream->refused;\n                }\n            } else {\n                if (timed) {\n                    ++delivered_accepted;\n                    if (stream) ++stream->accepted;\n                }\n            }\n        } else {\n            // A latched refusal suppresses this callback. The token is still\n            // committed by the model and the engine status is unchanged.\n            if (timed) {\n                ++delivered_suppressed;\n                if (stream) ++stream->suppressed;\n            }\n        }\n    } else {\n        if (timed) {\n            ++delivered_unattempted;\n            if (stream) ++stream->unattempted;\n        }\n    }\n    ++s.emitted;\n    s.history.append(token, engine.suffix_limit != 0,\n                     engine.spec_telemetry.synthetic_decisions_enabled());\n    // Counted after the append: a token whose callback threw never got here.\n    if (timed && stream) ++stream->committed;\n    if (eos) s.finished = true;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/forward.cpp",
+   "anchor": "static dec_cap::DecisionRecord build_decision(Engine &e,",
+   "start_line": 2921,
+   "end_line": 2993,
+   "sha256_source": "86f194b37fc9275ab0d7fb11b7ddb55ecd2468f26be32755d2d858e0c3f71920",
+   "sha256_slice": "1081eeaf0932731b6812c791e69e5213242783a7abf3addb1858b4913b132336",
+   "text": "static dec_cap::DecisionRecord build_decision(Engine &e, SeqState &s, const StepPlan &plan,\n                                              const SlotMeta &sm, unsigned plan_slot, uint32_t row,\n                                              uint32_t token, uint8_t in_run,\n                                              const dec_cap::SampleTrace *smp = nullptr) {\n    dec_cap::DecisionRecord d{};\n    const RowPlan &rp = plan.rows[row];\n    const uint32_t prefill = sm.kind == 1 ? 1u : 0u;\n    d.run = e.spec_telemetry.run_id_public();\n    d.step_id = plan.step_id;\n    d.step_seq = e.spec_telemetry.step_seq_public();\n    d.rank = e.cfg.rank;\n    d.seq_id = s.seq_id;\n    d.slot = plan_slot;\n    d.engine_slot = s.slot >= 0 ? uint32_t(s.slot) : UINT32_MAX;\n    d.alloc_gen = s.alloc_gen;\n    d.emitted = s.emitted;\n    d.emitted_in_run = in_run;\n    d.prior_len = s.history.end;\n    d.prior_lo = s.history.chain_lo;\n    d.prior_hi = s.history.chain_hi;\n    d.abs_pos = rp.abs_pos;\n    d.in_token = rp.token_id;\n    d.kind = rp.kind;\n    d.row_flags = rp.flags;\n    d.mask = rp.kind == 0 ? 1u : 0u;\n    d.row_index = row;\n    d.rows = uint32_t(plan.rows.size());\n    d.slot_index = rp.slot_index;\n    d.nslots = uint32_t(plan.slots.size());\n    d.token_offset = sm.pos; // slot start pos (informational)\n    d.token_count = sm.token_count;\n    d.plan_flags = (plan.spec_verify ? 1u : 0u) | (plan.spec_replay ? 2u : 0u) |\n                   (spec_greedy(s.sp) ? 4u : 0u) | (plan.slots.size() > 1 ? 8u : 0u);\n    d.spec_cell = prefill | (sm.draft_source ? 16u : 0u);\n    const uint32_t page_last = rp.abs_pos / uint32_t(kWindow);\n    const uint32_t pages_used = std::min<uint32_t>(page_last + 1u, uint32_t(s.pages.size()));\n    d.pages_used = pages_used;\n    d.page_last = page_last;\n    dec_cap::fold_pages(d.pages_lo, d.pages_hi, s.pages.data(), pages_used);\n    d.prefix_scope = s.prefix.scope;\n    d.prefix_target = sm.prefix.target;\n    d.prefix_id = sm.prefix.id;\n    d.prefix_start = s.prefix_start;\n    d.prefix_end = s.prefix_end;\n    std::copy_n(s.cuts.begin(), dec_cap::kCuts, d.prefix_cuts);\n    std::memcpy(&d.prefix_digest_lo, s.prefix.digest.data(), 8);\n    std::memcpy(&d.prefix_digest_hi, s.prefix.digest.data() + 8, 8);\n    d.temp_bits = dec_cap::fbits(s.sp.temperature);\n    d.top_p_bits = dec_cap::fbits(s.sp.top_p);\n    d.top_k = s.sp.top_k;\n    d.max_tokens = s.sp.max_tokens;\n    d.eos_id = s.sp.eos_token_id;\n    d.sp_flags = s.sp.flags;\n    d.seed = s.sp.seed;\n    d.draft_source = sm.draft_source;\n    d.external_source = s.external_source;\n    if (row < e.dec_picks.size()) d.pick = e.dec_picks[row];\n    else {\n        // Missing pick is explicit absence, not invented rank-0 evidence.\n        for (auto &t : d.pick.tok) t = UINT32_MAX;\n        d.pick.winner = UINT32_MAX;\n    }\n    d.out_token = token;\n    d.event_flags = (s.emitted ? 0u : 1u) | ((s.sp.eos_token_id && token == s.sp.eos_token_id) ? 2u : 0u) |\n                    (prefill ? 8u : 0u);\n    d.eos_hit = (s.sp.eos_token_id && token == s.sp.eos_token_id) ? 1u : 0u;\n    d.tier = 1u;\n    if (smp) d.smp = *smp;\n    d.smp.chosen_row = row;\n    d.smp.sampled = token;\n    d.smp.relation = dec_cap::pick_relation(d.pick, token);\n    return d;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/forward.cpp",
+   "anchor": "hm_engine_status_t greedy_verify_picks(Engine &e,",
+   "start_line": 530,
+   "end_line": 554,
+   "sha256_source": "86f194b37fc9275ab0d7fb11b7ddb55ecd2468f26be32755d2d858e0c3f71920",
+   "sha256_slice": "d190c5e7afe6f26343a204f538a0f6a90a201c7c871a77734bf161de3b00344a",
+   "text": "hm_engine_status_t greedy_verify_picks(Engine &e, const StepPlan &plan, uint32_t remaining,\n                                       uint32_t eos) {\n    const uint32_t rows = uint32_t(plan.rows.size());\n    const uint32_t limit = std::min(rows, remaining);\n    auto &out = e.emitted_buf;\n    out.resize(limit);\n    for (uint32_t off = 0; off < limit; off += kInlinePicks) {\n        const uint32_t n = std::min(kInlinePicks, limit - off);\n        float scores[kInlinePicks];\n        std::memcpy(scores, e.arg_host_buf + rows + off, n * sizeof(float));\n        dec_cap::PickTrace *tr = e.spec_telemetry.synthetic_decisions_enabled() &&\n                                         off + n <= e.dec_picks.size()\n                                     ? e.dec_picks.data() + off : nullptr;\n        auto st = inline_pick_batch(e, scores, e.arg_host_buf + off, n, out.data() + off, tr);\n        if (st != HM_ENGINE_OK) return st;\n        // A mismatch emits the target token. Never exchange the next batch after rejection.\n        for (uint32_t r = off; r < off + n; ++r) {\n            if ((r + 1 < rows && out[r] != plan.spec_drafts[r]) || (eos && out[r] == eos)) {\n                out.resize(r + 1);\n                return HM_ENGINE_OK;\n            }\n        }\n    }\n    return HM_ENGINE_OK;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/spec.cpp",
+   "anchor": "SpecVerifyMode spec_verify_mode(",
+   "start_line": 188,
+   "end_line": 200,
+   "sha256_source": "93b5530658002a08074d298bfe2a766c5fc70bc5245f87ebf9598e416ed16021",
+   "sha256_slice": "38513680e3af6f070047365fb191278f05a7fdcda182fc4ff3f397161a4b83a9",
+   "text": "SpecVerifyMode spec_verify_mode(const SampleParams &sp, bool pending_deterministic,\n                                size_t q_probs_size, uint32_t rows, uint32_t q_sharded_count,\n                                uint32_t q_sparse_count) {\n    if (spec_greedy(sp)) return SpecVerifyMode::Greedy;\n    /* The last row (V - 1) samples a pure target bonus token; only the V - 1\n     * draft rows consume proposal distributions. */\n    if (rows <= 1) return SpecVerifyMode::Lossless;\n    if (pending_deterministic) return SpecVerifyMode::OneHot;\n    if (q_sharded_count >= rows - 1u) return SpecVerifyMode::Lossless;\n    if (q_sparse_count >= rows - 1u) return SpecVerifyMode::Lossless;\n    if (q_probs_size < size_t(rows - 1) * kVocab) return SpecVerifyMode::Missing;\n    return SpecVerifyMode::Lossless;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/runtime_internal.hpp",
+   "anchor": "template<class Sample>",
+   "start_line": 1714,
+   "end_line": 1726,
+   "sha256_source": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+   "sha256_slice": "b89614d0a563b84a097eb4b27815d7376d41a321b20b255b251206658d46e81a",
+   "text": "template<class Sample>\nhm_engine_status_t verify_one_hot(std::span<const uint32_t> drafts, unsigned remaining,\n                                  unsigned eos, std::vector<uint32_t> &out, Sample sample) {\n    out.clear();\n    for (unsigned i = 0; i <= drafts.size() && i < remaining; ++i) {\n        uint32_t token;\n        auto status = sample(i,&token);\n        if (status != HM_ENGINE_OK) return status;\n        out.push_back(token);\n        if (i == drafts.size() || token != drafts[i] || (eos && token == eos)) break;\n    }\n    return HM_ENGINE_OK;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/math.cpp",
+   "anchor": "uint64_t Rng::next()",
+   "start_line": 191,
+   "end_line": 196,
+   "sha256_source": "ce7a3619a374b1409b6b5b7fb9348360ed0d0d0e574ec2ef470564c4e2544711",
+   "sha256_slice": "397ea2c694bef9c4e4c4bdacde7bea14fb5317541e973fc0bfd8ec3437282ff0",
+   "text": "uint64_t Rng::next() {\n    uint64_t z = (state += 0x9e3779b97f4a7c15ULL);\n    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;\n    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;\n    return z ^ (z >> 31);\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/math.cpp",
+   "anchor": "double Rng::uniform01()",
+   "start_line": 197,
+   "end_line": 199,
+   "sha256_source": "ce7a3619a374b1409b6b5b7fb9348360ed0d0d0e574ec2ef470564c4e2544711",
+   "sha256_slice": "bba3a145f94b7939df5a1db7f3edcb3d25b7294e1d94de247459c27d7d4edc33",
+   "text": "double Rng::uniform01() {\n    return double(next() >> 11) * 0x1.0p-53;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/math.cpp",
+   "anchor": "uint32_t sample_distribution(const std::vector<double> &probs, Rng &rng)",
+   "start_line": 674,
+   "end_line": 687,
+   "sha256_source": "ce7a3619a374b1409b6b5b7fb9348360ed0d0d0e574ec2ef470564c4e2544711",
+   "sha256_slice": "98a512f55c61aa0f1f0a056b26ccbdcf75521cc62708efd564ab72c7875754a3",
+   "text": "uint32_t sample_distribution(const std::vector<double> &probs, Rng &rng) {\n    double total = 0.0;\n    for (double p : probs) total += p;\n    if (!(total > 0.0)) return 0;\n    double u = rng.uniform01() * total;\n    double acc = 0.0;\n    uint32_t last = 0;\n    for (size_t i = 0; i < probs.size(); ++i) {\n        if (probs[i] > 0.0) last = uint32_t(i);\n        acc += probs[i];\n        if (u < acc) return uint32_t(i);\n    }\n    return last;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/prefix.cpp",
+   "anchor": "void share_prefix(Engine &e, SeqState &s, uint32_t id)",
+   "start_line": 766,
+   "end_line": 784,
+   "sha256_source": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+   "sha256_slice": "de0bddc6e6cf1e86119a292d14795bb85457ca329e24e3c18573f2dcefc5fe97",
+   "text": "void share_prefix(Engine &e, SeqState &s, uint32_t id) {\n    auto &cp = e.prefixes[id];\n    s.history.reset_ring();\n    s.history.begin = s.history.end = cp.token_end-uint32_t(cp.tail.size());\n    for (auto token : cp.tail) s.history.append(token, e.suffix_limit != 0, false);\n    if (e.spec_telemetry.synthetic_decisions_enabled()) {\n        s.history.chain_lo = cp.hist_lo;\n        s.history.chain_hi = cp.hist_hi;\n        s.history.chain_owner = cp.hist_owner;\n        s.history.chain_state = cp.hist_valid ? 1 : 2;\n    }\n    s.processed = cp.token_end;\n    s.prefix = cp.key;\n    s.prefix.scope.close();\n    std::copy_n(cp.eng_hist, 3, s.eng_hist);\n    std::copy(cp.pages.begin(), cp.pages.end(), s.pages.begin());\n    for (auto page : cp.pages) ++e.kv_page_refcount.at(page);\n    cp.used = ++e.prefix_clock;\n}"
+  },
+  {
+   "path": "base/candidate/runtime/src/prefix.cpp",
+   "anchor": "hm_engine_status_t restore_prefix(Engine &e, SeqState &s, const SlotMeta &slot)",
+   "start_line": 786,
+   "end_line": 838,
+   "sha256_source": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+   "sha256_slice": "8f9d4b6d3d883e9f875ebc037cf5ba83d032178c8bd3522ee1a4c80b96d492cf",
+   "text": "hm_engine_status_t restore_prefix(Engine &e, SeqState &s, const SlotMeta &slot) {\n    const auto &request = slot.prefix;\n    const bool synthetic = e.spec_telemetry.synthetic_decisions_enabled();\n    s.consume_prefix_view();\n    s.prefix.scope.bind(request.scope);\n    s.prefix.digest.fill(0);\n    s.cuts = request.cuts;\n    s.prefix_end = request.target > slot.pos ? request.target : 0;\n    const auto id = request.id;\n    s.prefix_start = id != kNoPrefix ? slot.pos : 0;\n    if (id == kNoPrefix) {\n        if (slot.pos != 0) return HM_ENGINE_E_PROTOCOL;\n        if (synthetic) {\n            s.history.chain_lo = s.history.chain_hi = 0;\n            s.history.chain_owner = request.scope;\n            s.history.chain_state = (s.history.end || s.history.begin) ? 2u : 0u;\n        }\n        s.open_prefix_view(slot.pos, slot.token_count, request.target);\n        return HM_ENGINE_OK;\n    }\n    if (id >= kPrefixSlots || !(e.plan.pinned(id)) || s.processed ||\n        !slot.pos || slot.pos > request.target) return HM_ENGINE_E_PROTOCOL;\n    if (synthetic && (s.history.end || s.history.begin)) return HM_ENGINE_E_PROTOCOL;\n    const auto &cp = e.prefixes[id];\n    if (cp.key.scope.persistent() != request.scope || cp.pages.size()*kWindow != slot.pos ||\n        cp.token_end != slot.pos) return HM_ENGINE_E_PROTOCOL;\n    if (synthetic &&\n        (!cp.hist_valid || cp.hist_owner != request.scope || cp.hist_end != cp.token_end))\n        return HM_ENGINE_E_PROTOCOL;\n    share_prefix(e, s, id);\n    s.open_prefix_view(slot.pos, slot.token_count, request.target);\n    const auto *src = e.prefix_data(id);\n    auto stream = static_cast<hipStream_t>(e.stream);\n    auto copy = [&](void *dst, size_t offset, size_t bytes) {\n        return hipMemcpyAsync(dst, src+offset, bytes, hipMemcpyDeviceToDevice, stream) == hipSuccess;\n    };\n    if (hipMemcpyAsync(e.page_table_dev + size_t(s.slot)*kPageTableStride, s.pages.data(),\n                       cp.pages.size()*4, hipMemcpyHostToDevice, stream) != hipSuccess ||\n        !copy(e.window_ring + size_t(s.slot)*kSpecSnapWinBytes, 0, kSpecSnapWinBytes) ||\n        !copy(e.comp_state + size_t(s.slot)*3*4*kKVDim, kSpecSnapWinBytes, kSpecSnapCompBytes))\n        return HM_ENGINE_E_HIP;\n    if (e.w.has_ext_draft()) {\n        if (!copy(s.dfly_prev_x_norm, kPrefixDraftOffset, kHidden*2) ||\n            !copy(s.dfly_prev_topk, kPrefixDraftOffset+kHidden*2, 3*kIndexTopK*4) ||\n            !copy(e.dfly_window + size_t(s.slot)*3*kWindow*kKVDim, kPrefixDflyWindow, kDflyWindowBytes))\n            return HM_ENGINE_E_HIP;\n        s.dfly_prev_pos = s.processed-1;\n        s.dfly_prev_valid = true;\n    } else if (!copy(e.mtp_ring + size_t(s.slot)*kPrefixMtpBytes, kPrefixDraftOffset, kPrefixMtpBytes)) {\n        return HM_ENGINE_E_HIP;\n    }\n    return HM_ENGINE_OK;\n}"
+  }
+ ],
+ "prepare": {
+  "path": "base/candidate/runtime/src/forward.cpp",
+  "anchor": "hm_engine_status_t prepare(unsigned *picks, bool exchange)",
+  "start_line": 2387,
+  "end_line": 2441,
+  "sha256_source": "86f194b37fc9275ab0d7fb11b7ddb55ecd2468f26be32755d2d858e0c3f71920",
+  "sha256_slice": "6bf1888689258d095b5c7ec37e182c248e94dbd60da93bf5fb618195ad4bd8f1",
+  "text": "    hm_engine_status_t prepare(unsigned *picks, bool exchange) {\n        step_profile::StageScope prof(step_prof(e), step_profile::Stage::LmHead, e.stream);\n        if (!head.size) return HM_ENGINE_OK;\n        if (head.source[head.size-1]-head.source[0]+1 != head.size) {\n            std::copy_n(head.source,head.size,e.arg_host_buf);\n            if (hipMemcpyAsync(e.group_start_dev,e.arg_host_buf,head.size*sizeof(unsigned),\n                               hipMemcpyHostToDevice,static_cast<hipStream_t>(e.stream)) != hipSuccess)\n                return HM_ENGINE_E_HIP;\n        }\n        if (!head.greedy) return HM_ENGINE_OK;\n        const bool fuse_head_argmax =\n            e.tier1_fusions && head.all_greedy && head.size <= 16u &&\n            e.w.head_rows == e.w.head.rows && e.w.head.dtype == DType::BF16 &&\n            e.w.head.cols == kHidden && e.w.head_rows > 0u && e.w.head_rows <= 65535u &&\n            (e.w.head.is_zip3 || (uintptr_t(e.w.head.ptr) & 15u) == 0u);\n        if (fuse_head_argmax) {\n            const auto *src = head.source;\n            const uint16_t *input = e.x_norm + size_t(src[0]) * kHidden;\n            if (src[head.size - 1] - src[0] + 1 != head.size) {\n                ops::gather_rows_bf16(e.x_norm, kHidden, e.group_start_dev, head.size, e.tmp_bf16);\n                input = e.tmp_bf16;\n            }\n            auto st = ops::head_gemv_local_argmax(\n                e.w.head, input, head.size, e.w.head_off, e.tmp_u32,\n                reinterpret_cast<float *>(e.tmp_u32 + head.size), e.hc_counters);\n            if (st != HM_ENGINE_OK) return st;\n        } else {\n            for (unsigned i = 0; i < head.size; i += current.count) {\n                const float *logits = nullptr;\n                auto st = load(i,logits);\n                if (st != HM_ENGINE_OK) return st;\n                ops::logits_local_argmax(logits,current.count,e.w.head_rows,e.w.head_off,\n                                         e.tmp_u32+i,reinterpret_cast<float *>(e.tmp_u32+head.size+i));\n            }\n        }\n        auto st = readback_args(e,head.size);\n        if (st != HM_ENGINE_OK) return st;\n        for (unsigned i = 0; i < head.size; ++i)\n            if (e.arg_host_buf[i] >= kVocab) return HM_ENGINE_E_HIP;\n        if (!exchange) return HM_ENGINE_OK;\n        for (unsigned i = 0; i < head.size; i += kInlinePicks) {\n            const unsigned n = std::min(kInlinePicks,head.size-i);\n            float scores[kInlinePicks];\n            std::memcpy(scores,e.arg_host_buf+head.size+i,n*sizeof(float));\n            dec_cap::PickTrace tr[kInlinePicks];\n            const bool cap = e.spec_telemetry.synthetic_decisions_enabled();\n            st = inline_pick_batch(e,scores,e.arg_host_buf+i,n,picks+i,cap?tr:nullptr);\n            if (st != HM_ENGINE_OK) return st;\n            if (cap)\n                for (unsigned j = 0; j < n; ++j)\n                    if (head.source[i+j] < e.dec_picks.size())\n                        e.dec_picks[head.source[i+j]] = tr[j];\n        }\n        return HM_ENGINE_OK;\n    }"
+ },
+ "note_decision": {
+  "path": "base/candidate/runtime/src/forward.cpp",
+  "anchor": "auto note_decision = [&](SeqState &s, unsigned slot_i, uint32_t row, uint32_t tok,",
+  "start_line": 3421,
+  "end_line": 3426,
+  "sha256_source": "86f194b37fc9275ab0d7fb11b7ddb55ecd2468f26be32755d2d858e0c3f71920",
+  "sha256_slice": "8149e3fc44d20763c8494f07dcc76bb3bd2b1345ac3d76e8a4d353e602155f0c",
+  "text": "    auto note_decision = [&](SeqState &s, unsigned slot_i, uint32_t row, uint32_t tok,\n                             uint8_t in_run, const dec_cap::SampleTrace *smp = nullptr) {\n        if (!dec_capture_on || row >= plan.rows.size() || slot_i >= plan.slots.size()) return;\n        e.spec_telemetry.note_decision(\n            build_decision(e, s, plan, plan.slots[slot_i], slot_i, row, tok, in_run, smp));\n    };\n"
+ },
+ "spec_emit": {
+  "path": "base/candidate/runtime/src/forward.cpp",
+  "anchor": "if (!prefill && spec_telem_on) {",
+  "start_line": 3808,
+  "end_line": 3859,
+  "sha256_source": "86f194b37fc9275ab0d7fb11b7ddb55ecd2468f26be32755d2d858e0c3f71920",
+  "sha256_slice": "5595e5cb07047a96d753d50bd49a0512d8cb1ee67be4b69dd6727eb70cb9e752",
+  "text": "            auto dec_trace = [&](uint32_t row, uint32_t tok, uint32_t i) {\n                const uint16_t acc = uint16_t(prefill ? 0u\n                    : std::min<uint32_t>(i, count > 0u ? count - 1u : 0u));\n                uint16_t fl = uint16_t(dec_cap::kSmpExplicit |\n                                       (prefill ? uint16_t(dec_cap::kSmpPrefill) : 0u));\n                const bool draft_row = !prefill && count > 1u && i + 1u < count;\n                const bool draft_match = draft_row && tok == drafts[i];\n                if (prefill) {\n                    if (greedy)\n                        return dec_cap::trace_greedy(row, tok, dec_cap::kPathGreedyPick, fl, acc);\n                    return dec_cap::trace_sample_row(row, tok, sp.seed, sp.top_k, sp.top_p,\n                                                     plan.step_id, s->seq_id, s->emitted,\n                                                     e.cfg.rank, 0u, fl, acc);\n                }\n                if (greedy) {\n                    const uint8_t path = count == 1u\n                        ? dec_cap::kPathGreedyPick\n                        : (i + 1u >= count ? dec_cap::kPathGreedyBonus\n                                           : (draft_match ? dec_cap::kPathGreedyAccept\n                                                          : dec_cap::kPathGreedyCorrect));\n                    if (draft_row && !draft_match) fl |= dec_cap::kSmpRejected;\n                    return dec_cap::trace_greedy(row, tok, path, fl, acc);\n                }\n                if (dec_sharded) return dec_cap::trace_sample_sharded(row, tok, fl, acc);\n                if (count == 1u)\n                    return dec_cap::trace_sample_row(row, tok, sp.seed, sp.top_k, sp.top_p,\n                                                     plan.step_id, s->seq_id, s->emitted,\n                                                     e.cfg.rank, 0u, fl, acc);\n                if (vmode == SpecVerifyMode::OneHot) {\n                    const uint8_t path = i + 1u >= count ? dec_cap::kPathSampleBonus\n                                         : (draft_match ? dec_cap::kPathSampleAccept\n                                                        : dec_cap::kPathSampleCorrect);\n                    if (draft_row && !draft_match) fl |= dec_cap::kSmpRejected;\n                    return dec_cap::trace_sample_row(row, tok, sp.seed, sp.top_k, sp.top_p,\n                                                     plan.step_id, s->seq_id, s->emitted,\n                                                     e.cfg.rank, path, fl, acc);\n                }\n                const bool bonus = i + 1u >= count;\n                const uint8_t path = bonus ? dec_cap::kPathSampleBonus\n                                    : (draft_match ? dec_cap::kPathSampleAccept\n                                                   : dec_cap::kPathSampleResidual);\n                const uint8_t draws = path == dec_cap::kPathSampleResidual ? 2u : 1u;\n                if (draft_row && !draft_match) fl |= dec_cap::kSmpRejected;\n                return dec_cap::trace_spec_draw(row, tok, sp.seed, plan.step_id, s->seq_id,\n                                                s->emitted, path, draws, fl, acc);\n            };\n                if (!prefill && spec_telem_on) {\n                    const uint32_t acc0 = sink.delivered_accepted;\n                    const uint32_t ref0 = sink.delivered_refused;\n                    const uint32_t sup0 = sink.delivered_suppressed;\n                    const uint32_t una0 = sink.delivered_unattempted;\n                    uint32_t committed = 0;\n                    for (uint32_t tok_id : emitted_tokens) {\n                        const uint32_t row = prefill ? run.row0 + count - 1u\n                                                     : run.row0 + std::min(committed, count - 1u);\n                        const dec_cap::SampleTrace tr =\n                            dec_capture_on ? dec_trace(row, tok_id, committed)\n                                           : dec_cap::SampleTrace{};\n                        note_decision(*s, run.slot_index, row, tok_id, uint8_t(committed),\n                                      dec_capture_on ? &tr : nullptr);\n                        sink.emit(*s, run.slot_index, tok_id);\n                        ++committed;\n                        if (s->finished) break;\n                    }\n                    const uint32_t proposed = count > 1u ? count - 1u : 0u;\n                    const auto observation = spec_telem::observe_verify_decision(\n                        proposed ? plan.spec_drafts + run.row0 : nullptr, proposed,\n                        emitted_tokens.data(), committed, count, remaining, sp.eos_token_id,\n                        proposed ? &decision : nullptr);\n                    spec_telem::TokenDelivery delivery;\n                    delivery.accepted = sink.delivered_accepted - acc0;\n                    delivery.refused = sink.delivered_refused - ref0;\n                    delivery.suppressed = sink.delivered_suppressed - sup0;\n                    delivery.unattempted = sink.delivered_unattempted - una0;\n                    if (e.spec_telemetry.complete_stream(telemetry_slot, observation,\n                                                         valid_rows < count, s->alloc_gen,\n                                                         &delivery))\n                        observed.complete();\n                    else\n                        observed.publish();  // no planned record: keep the facts anyway\n                } else {\n                    uint32_t emitted_i = 0;\n                    for (uint32_t tok_id : emitted_tokens) {\n                        const uint32_t row = prefill ? run.row0 + count - 1u\n                                                     : run.row0 + std::min(emitted_i, count - 1u);\n                        const dec_cap::SampleTrace tr =\n                            dec_capture_on ? dec_trace(row, tok_id, emitted_i)\n                                           : dec_cap::SampleTrace{};\n                        note_decision(*s, run.slot_index, row, tok_id, uint8_t(emitted_i),\n                                      dec_capture_on ? &tr : nullptr);\n                        sink.emit(*s,run.slot_index,tok_id);\n                        ++emitted_i;\n                        if (s->finished) break;\n                    }\n                    // A prefill stream has no planned decode record: its commits\n                    // and callbacks go to the prefill census instead.\n                    if (spec_telem_on) observed.publish();\n                }"
+ },
+ "plain_loop": {
+  "path": "base/candidate/runtime/src/forward.cpp",
+  "anchor": "plain loop",
+  "start_line": 3900,
+  "end_line": 3976,
+  "sha256_source": "86f194b37fc9275ab0d7fb11b7ddb55ecd2468f26be32755d2d858e0c3f71920",
+  "sha256_slice": "7becf289e2a89ed9fcedb99e60ebb040be3c809096a3723d2b6c47297e516650",
+  "text": "    for (uint32_t r = 0; r < rows; ++r) {\n        if (!(plan.rows[r].flags & 2u)) continue;\n        SeqState *s = e.slot_seq[row_seqslot[r]];\n        if (!s) return HM_ENGINE_E_PROTOCOL;\n        step_profile::StageScope sample_prof(step_prof(e), step_profile::Stage::Sampling,\n                                             e.stream);\n        const SampleParams &sp = s->sp;\n        unsigned index = head.offset[plan.rows[r].slot_index];\n        uint32_t token = 0;\n        if (spec_greedy(sp)) token = picks[index];\n        else {\n            st = projection.sample(index,*s,s->emitted,&token);\n            if (st != HM_ENGINE_OK) return st;\n        }\n        // The batched greedy readback already checked the stream error word\n        // before any callback. Only sampled rows may have queued more work.\n        if (!spec_greedy(sp)) {\n            st = check_device_error(e);\n            if (st != HM_ENGINE_OK) return st;\n        }\n        const auto &meta = plan.slots[plan.rows[r].slot_index];\n        const bool track = !meta.kind && spec_telem_on;\n        uint32_t telemetry_slot = 0;\n        if (spec_telem_on) {\n            telemetry_slot = s->slot >= 0 && uint32_t(s->slot) < spec_telem::kMaxSlots\n                                 ? uint32_t(s->slot)\n                                 : std::numeric_limits<uint32_t>::max();\n            observed.arm(telemetry_slot, s->alloc_gen, meta.kind != 0);\n        }\n        const uint32_t acc0 = track ? sink.delivered_accepted : 0u;\n        const uint32_t ref0 = track ? sink.delivered_refused : 0u;\n        const uint32_t sup0 = track ? sink.delivered_suppressed : 0u;\n        const uint32_t una0 = track ? sink.delivered_unattempted : 0u;\n        if (spec_telem_on) {\n            dec_cap::SampleTrace tr;\n            if (dec_capture_on) {\n                uint16_t fl = uint16_t(dec_cap::kSmpExplicit |\n                                       (meta.kind == 1 ? uint16_t(dec_cap::kSmpPrefill) : 0u));\n                if (spec_greedy(sp))\n                    tr = dec_cap::trace_greedy(r, token, dec_cap::kPathGreedyPick, fl);\n                else\n                    tr = dec_cap::trace_sample_row(r, token, sp.seed, sp.top_k, sp.top_p,\n                                                   plan.step_id, s->seq_id, s->emitted,\n                                                   e.cfg.rank, 0u, fl);\n            }\n            note_decision(*s, plan.rows[r].slot_index, r, token, 0u,\n                          dec_capture_on ? &tr : nullptr);\n        }\n        sink.emit(*s,plan.rows[r].slot_index,token);\n        if (track) {\n            spec_telem::TokenDelivery delivery;\n            delivery.accepted = sink.delivered_accepted - acc0;\n            delivery.refused = sink.delivered_refused - ref0;\n            delivery.suppressed = sink.delivered_suppressed - sup0;\n            delivery.unattempted = sink.delivered_unattempted - una0;\n            if (e.spec_telemetry.complete_plain(telemetry_slot, 1u, false, s->alloc_gen,\n                                                &delivery))\n                observed.complete();\n            else\n                observed.publish();  // no planned record: keep the facts anyway\n        } else if (spec_telem_on) {\n            // A prefill row has no planned decode record: its commit and its\n            // callback go to the prefill census instead.\n            observed.publish();\n        }\n        if (!meta.kind) s->observe(1, 1);\n        if (!plan.spec_replay && batch_draft && (sp.flags & 1u) && !s->finished &&\n            (meta.kind == 0 || meta.kind == 1)) {\n            if (meta.kind == 0) {\n                if (pending >= kSpecSlots) return HM_ENGINE_E_PROTOCOL;\n                requests[pending++] = {s,token};\n            } else if (pending < kSpecSlots) {\n                requests[pending++] = {s,token};\n                ++prefill_ready;\n            }\n        }\n    }"
+ },
+ "init_dec": {
+  "path": "base/candidate/runtime/src/forward.cpp",
+  "anchor": "init_dec",
+  "start_line": 3072,
+  "end_line": 3078,
+  "sha256_source": "86f194b37fc9275ab0d7fb11b7ddb55ecd2468f26be32755d2d858e0c3f71920",
+  "sha256_slice": "aae6ffda3e5378a83c1d9591352fea1daae3199f580a7d76bbfc7abf726fa73e",
+  "text": "    if (dec_capture_on) {\n        e.dec_picks.assign(size_t(rows), dec_cap::PickTrace{});\n        for (auto &pt : e.dec_picks) {\n            for (auto &t : pt.tok) t = UINT32_MAX;\n            pt.winner = UINT32_MAX;\n        }\n    }"
+ }
+}

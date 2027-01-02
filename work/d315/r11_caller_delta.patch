@@ -1,0 +1,99 @@
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -2752,7 +2752,73 @@
+     s.history.append(token, engine.suffix_limit != 0);
+     if (eos) s.finished = true;
+ }
+ 
++namespace {
++/* D315 minimal R11 caller position/ancestor validation. Fixed one-fork R11
++ * topology/owner-rank seal lives in the existing 64-bit tree_lo/tree_hi wire
++ * fields; no StepPlan/hm_step_batch_t/wire ABI widening. Linear plans keep the
++ * original row predicate below; R16/shared plans do not match this seal. */
++constexpr uint32_t kR11PathRows = 11;
++constexpr uint32_t kR11PathMaxDepth = 9;
++constexpr uint32_t kR11PathSealLo = 0x52313101u; /* 'R','1','1', version 1 */
++constexpr uint8_t kR11PathDepth[kR11PathRows] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9};
++constexpr int8_t kR11PathParent[kR11PathRows] = {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8};
++constexpr uint16_t kR11PathMask[kR11PathRows] =
++    {0x001, 0x003, 0x007, 0x00f, 0x01f, 0x03f, 0x07f, 0x0ff, 0x1ff, 0x3ff, 0x5ff};
++constexpr uint8_t kR11PathOwner[kR11PathRows] = {0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1};
++
++constexpr uint32_t r11_path_seal_hi() {
++    uint32_t h = 2166136261u;
++    for (uint32_t i = 0; i < kR11PathRows; ++i) {
++        h = (h ^ i) * 16777619u;
++        h = (h ^ kR11PathDepth[i]) * 16777619u;
++        h = (h ^ uint32_t(int32_t(kR11PathParent[i]) + 1)) * 16777619u;
++        h = (h ^ kR11PathMask[i]) * 16777619u;
++        h = (h ^ kR11PathOwner[i]) * 16777619u;
++    }
++    /* High byte 0xA5 is disjoint from D255 packed 7x8 masks (top byte zero). */
++    return 0xA5000000u | (h & 0x00FFFFFFu);
++}
++constexpr uint32_t kR11PathSealHi = r11_path_seal_hi();
++
++bool r11_path_plan(const StepPlan &plan) {
++    return plan.tree_lo == kR11PathSealLo && plan.tree_hi == kR11PathSealHi &&
++           plan.rows.size() == kR11PathRows && plan.slots.size() == 1 &&
++           plan.spec_verify == 1 && plan.n_image_rows == 0;
++}
++
++bool valid_r11_path_run(const StepPlan &plan, const SeqState &s, const Run &run) {
++    if (!r11_path_plan(plan) || run.slot_index != 0 || run.count != kR11PathRows ||
++        run.row0 + run.count > plan.rows.size()) return false;
++    const auto &slot = plan.slots[0];
++    if (slot.kind || slot.deferred || slot.pos != run.p0 ||
++        slot.token_count != kR11PathRows) return false;
++    const uint32_t p0 = run.p0;
++    if (uint64_t(p0) + kR11PathMaxDepth >= HM_CONTEXT_MAX) return false;
++    if (s.history.end <= p0 || s.history.at(p0) != plan.rows[run.row0].token_id)
++        return false;
++    for (uint32_t r = 0; r < kR11PathRows; ++r) {
++        const auto &row = plan.rows[run.row0 + r];
++        if (row.seq_id != s.seq_id || row.kind || row.slot_index != 0 ||
++            row.token_id >= uint32_t(kVocab) ||
++            row.abs_pos != p0 + kR11PathDepth[r]) return false;
++        if (r && row.token_id != plan.spec_drafts[run.row0 + r - 1]) return false;
++        if (kR11PathParent[r] >= 0) {
++            const uint32_t par = uint32_t(kR11PathParent[r]);
++            if (plan.rows[run.row0 + par].abs_pos + 1 != row.abs_pos) return false;
++        }
++        uint16_t anc = uint16_t(1u << r);
++        int p = kR11PathParent[r];
++        for (uint32_t steps = 0; p >= 0 && steps <= kR11PathRows; ++steps) {
++            anc = uint16_t(anc | uint16_t(1u << p));
++            p = kR11PathParent[p];
++        }
++        if (anc != kR11PathMask[r]) return false;
++    }
++    return plan.rows[run.row0 + 9].token_id != plan.rows[run.row0 + 10].token_id;
++}
++} // namespace
++
+ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb_t cb,
+                                    void *cb_ctx) {
+     ops::set_ctx(e.stream, e.device_error);
+@@ -2819,12 +2885,20 @@
+         if (slot_index >= plan.slots.size()) return HM_ENGINE_E_PROTOCOL;
+         SeqState *s = seq_lookup(e, plan.slots[slot_index].seq_id, false);
+         if (!s) return HM_ENGINE_E_PROTOCOL;
+         Run run{slot_index, i, j - i, plan.rows[i].abs_pos, s->slot};
+         if (run.p0 != s->processed) return HM_ENGINE_E_PROTOCOL;
+-        if (uint64_t(run.p0) + run.count > HM_CONTEXT_MAX) return HM_ENGINE_E_CAPACITY;
++        const bool r11_path = r11_path_plan(plan);
++        if (r11_path) {
++            if (uint64_t(run.p0) + kR11PathMaxDepth >= HM_CONTEXT_MAX)
++                return HM_ENGINE_E_CAPACITY;
++            if (!valid_r11_path_run(plan, *s, run)) return HM_ENGINE_E_PROTOCOL;
++        } else if (uint64_t(run.p0) + run.count > HM_CONTEXT_MAX) {
++            return HM_ENGINE_E_CAPACITY;
++        }
+         for (uint32_t k = i; k < j; ++k) {
+-            if (plan.rows[k].seq_id != s->seq_id || plan.rows[k].abs_pos != run.p0 + k - i)
++            if (plan.rows[k].seq_id != s->seq_id ||
++                (!r11_path && plan.rows[k].abs_pos != run.p0 + k - i))
+                 return HM_ENGINE_E_PROTOCOL;
+             row_seqslot[k] = s->slot;
+         }
+         if (run_count >= HM_STEP_MAX_SLOTS) return HM_ENGINE_E_PROTOCOL;

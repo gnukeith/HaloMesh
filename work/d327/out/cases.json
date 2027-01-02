@@ -1,0 +1,1953 @@
+{
+  "cases": [
+    {
+      "detail": null,
+      "expected": {
+        "include_usage_has_usage_key": true,
+        "no_include_usage_has_usage_key": false
+      },
+      "name": "h_shape_role_include_usage_key",
+      "observed": {
+        "include_usage_has_usage_key": true,
+        "no_include_usage_has_usage_key": false
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "with_include_usage_keys": [
+          "choices",
+          "created",
+          "id",
+          "model",
+          "object",
+          "usage"
+        ],
+        "without": [
+          "choices",
+          "created",
+          "id",
+          "model",
+          "object"
+        ]
+      },
+      "name": "h_shape_delta_usage_key",
+      "observed": {
+        "with_include_usage_keys": [
+          "choices",
+          "created",
+          "id",
+          "model",
+          "object",
+          "usage"
+        ],
+        "without": [
+          "choices",
+          "created",
+          "id",
+          "model",
+          "object"
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "cached_tokens": 10,
+        "choices": [],
+        "reasoning_tokens": 1,
+        "total_tokens": 13
+      },
+      "name": "h_shape_usage_frame_clamped_fields",
+      "observed": {
+        "cached_tokens": 10,
+        "choices": [],
+        "reasoning_tokens": 1,
+        "total_tokens": 13
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "delta": {},
+        "finish_reason": "stop",
+        "len_choices": 1,
+        "usage": null
+      },
+      "name": "h_shape_finish_frame",
+      "observed": {
+        "delta": {},
+        "finish_reason": "stop",
+        "len_choices": 1,
+        "usage": null
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "code": 500,
+        "error_keys": [
+          "code",
+          "message",
+          "type"
+        ],
+        "type": "server_error"
+      },
+      "name": "h_shape_error_frame",
+      "observed": {
+        "code": 500,
+        "error_keys": [
+          "code",
+          "message",
+          "type"
+        ],
+        "type": "server_error"
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "done": "data: [DONE]\n\n",
+        "keepalive": ": keepalive\n\n",
+        "sse_prefix": "data: ",
+        "sse_suffix": "\n\n"
+      },
+      "name": "h_shape_sse_delimiters",
+      "observed": {
+        "done": "data: [DONE]\n\n",
+        "keepalive": ": keepalive\n\n",
+        "sse_prefix": "data: ",
+        "sse_suffix": "\n\n"
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "raised": false,
+        "stdout_tail": "timing gates pass"
+      },
+      "name": "original_test_meter_controls",
+      "observed": {
+        "error": null,
+        "raised": false,
+        "stdout": "meter pass 67 negative checks, 512 exact interval inversions, sparse and tool channel controls\ntiming gates pass"
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "accepted": true,
+        "contains_true_intervals": true,
+        "output": 401,
+        "rate_withheld": [
+          "short_interval"
+        ],
+        "visible_events": 400
+      },
+      "name": "h_valid_n401_stop_bounds",
+      "observed": {
+        "client": {
+          "channels": {
+            "visible": {
+              "events": 400,
+              "first_ns": 2002200000,
+              "gaps": {
+                "longest_ns": 50126,
+                "n": 399,
+                "p50_ns": 50125,
+                "p95_ns": 50126,
+                "p99_ns": 50126
+              },
+              "last_ns": 2022200000
+            }
+          },
+          "done_ns": 2023200000,
+          "eof_ns": 2023250000,
+          "headers_ns": 2500000,
+          "keepalives": 0,
+          "validated_action_complete_ns": null
+        },
+        "decode_ns_bounds": [
+          20000000,
+          20000000
+        ],
+        "finish": "stop",
+        "input": 131072,
+        "output": 401,
+        "post_first_commits": 400,
+        "producer_ttft_ns_bounds": [
+          2000000000,
+          2000999999
+        ],
+        "rate_withheld": [
+          "short_interval"
+        ],
+        "screen_rate_milli_floor": null,
+        "total_producer_ms_bounds": [
+          2021,
+          2021
+        ],
+        "total_producer_ns_bounds": [
+          2021000000,
+          2021999999
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "accepted": true,
+        "bounds_contain_true": true,
+        "output": 2,
+        "rate_withheld_has_short": "short_interval"
+      },
+      "name": "h_valid_short_n2_stop",
+      "observed": {
+        "client": {
+          "channels": {
+            "visible": {
+              "events": 1,
+              "first_ns": 2002200000,
+              "gaps": {
+                "longest_ns": null,
+                "n": 0
+              },
+              "last_ns": 2002200000
+            }
+          },
+          "done_ns": 2023200000,
+          "eof_ns": 2023250000,
+          "headers_ns": 2500000,
+          "keepalives": 0,
+          "validated_action_complete_ns": null
+        },
+        "decode_ns_bounds": [
+          19999601,
+          20000000
+        ],
+        "finish": "stop",
+        "input": 131072,
+        "output": 2,
+        "post_first_commits": 1,
+        "producer_ttft_ns_bounds": [
+          2000000000,
+          2000999999
+        ],
+        "rate_withheld": [
+          "short_interval"
+        ],
+        "screen_rate_milli_floor": null,
+        "total_producer_ms_bounds": [
+          2021,
+          2022
+        ],
+        "total_producer_ns_bounds": [
+          2021000000,
+          2022999999
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "accepted": true,
+        "decode_bounds_contain_11s": true,
+        "rate_withheld": [],
+        "screen_rate_milli_floor": 90
+      },
+      "name": "h_valid_n2_11s_screen_rate",
+      "observed": {
+        "client": {
+          "channels": {
+            "visible": {
+              "events": 1,
+              "first_ns": 2002200000,
+              "gaps": {
+                "longest_ns": null,
+                "n": 0
+              },
+              "last_ns": 2002200000
+            }
+          },
+          "done_ns": 13003200000,
+          "eof_ns": 13003250000,
+          "headers_ns": 2500000,
+          "keepalives": 0,
+          "validated_action_complete_ns": null
+        },
+        "decode_ns_bounds": [
+          10989010990,
+          11111111111
+        ],
+        "finish": "stop",
+        "input": 131072,
+        "output": 2,
+        "post_first_commits": 1,
+        "producer_ttft_ns_bounds": [
+          2000000000,
+          2000999999
+        ],
+        "rate_withheld": [],
+        "screen_rate_milli_floor": 90,
+        "total_producer_ms_bounds": [
+          12988,
+          13071
+        ],
+        "total_producer_ns_bounds": [
+          12988000000,
+          13071999999
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "accepted": true,
+        "rate_withheld_has": [
+          "short_interval",
+          "possible_burst"
+        ]
+      },
+      "name": "h_valid_burst_101ns_withheld",
+      "observed": {
+        "client": {
+          "channels": {
+            "visible": {
+              "events": 1,
+              "first_ns": 2002200000,
+              "gaps": {
+                "longest_ns": null,
+                "n": 0
+              },
+              "last_ns": 2002200000
+            }
+          },
+          "done_ns": 2003200101,
+          "eof_ns": 2003250101,
+          "headers_ns": 2500000,
+          "keepalives": 0,
+          "validated_action_complete_ns": null
+        },
+        "decode_ns_bounds": [
+          101,
+          101
+        ],
+        "finish": "stop",
+        "input": 131072,
+        "output": 2,
+        "post_first_commits": 1,
+        "producer_ttft_ns_bounds": [
+          2000000000,
+          2000999999
+        ],
+        "rate_withheld": [
+          "short_interval",
+          "possible_burst"
+        ],
+        "screen_rate_milli_floor": null,
+        "total_producer_ms_bounds": [
+          2001,
+          2002
+        ],
+        "total_producer_ns_bounds": [
+          2001000000,
+          2002999999
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "accepted": true,
+        "rate_withheld_has": "coarse_quantization"
+      },
+      "name": "h_valid_coarse_quantization_withheld",
+      "observed": {
+        "client": {
+          "channels": {
+            "visible": {
+              "events": 1,
+              "first_ns": 2002200000,
+              "gaps": {
+                "longest_ns": null,
+                "n": 0
+              },
+              "last_ns": 2002200000
+            }
+          },
+          "done_ns": 103003200000,
+          "eof_ns": 103003250000,
+          "headers_ns": 2500000,
+          "keepalives": 0,
+          "validated_action_complete_ns": null
+        },
+        "decode_ns_bounds": [
+          100000000001,
+          111111111111
+        ],
+        "finish": "stop",
+        "input": 131072,
+        "output": 2,
+        "post_first_commits": 1,
+        "producer_ttft_ns_bounds": [
+          2000000000,
+          2000999999
+        ],
+        "rate_withheld": [
+          "coarse_quantization"
+        ],
+        "screen_rate_milli_floor": null,
+        "total_producer_ms_bounds": [
+          100001,
+          105263
+        ],
+        "total_producer_ns_bounds": [
+          100001000000,
+          105263999999
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "accepted": true,
+        "finish": "length",
+        "output": 8192
+      },
+      "name": "h_valid_length_n8192_reserve",
+      "observed": {
+        "decode_bounds": [
+          4999996948,
+          5000000000
+        ],
+        "finish": "length",
+        "output": 8192,
+        "withheld": [
+          "short_interval"
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "every byte delivered in its own read",
+      "expected": {
+        "accepted": true,
+        "finish": "stop",
+        "output": 3,
+        "synthetic_channel_sha256_present": true
+      },
+      "name": "h_valid_byte_fragmented_stream",
+      "observed": {
+        "finish": "stop",
+        "output": 3,
+        "sha": {
+          "visible": "fbc1a729fce399d114a764dfd6ed722d9a08f69e09135381a39563ec5f163183"
+        },
+        "withheld": [
+          "short_interval"
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "accepted": true,
+        "keepalives": 1,
+        "output": 2
+      },
+      "name": "h_valid_keepalive_stream",
+      "observed": {
+        "keepalives": 1,
+        "output": 2,
+        "withheld": [
+          "short_interval"
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "accepted": true,
+        "reasoning_events": 1,
+        "reasoning_first_lt_visible_first": true,
+        "visible_events": 1
+      },
+      "name": "h_reasoning_first_channels",
+      "observed": {
+        "client": {
+          "channels": {
+            "reasoning": {
+              "events": 1,
+              "first_ns": 2002200000,
+              "gaps": {
+                "longest_ns": null,
+                "n": 0
+              },
+              "last_ns": 2002200000
+            },
+            "visible": {
+              "events": 1,
+              "first_ns": 2022200000,
+              "gaps": {
+                "longest_ns": null,
+                "n": 0
+              },
+              "last_ns": 2022200000
+            }
+          },
+          "done_ns": 2023200000,
+          "eof_ns": 2023250000,
+          "headers_ns": 2500000,
+          "keepalives": 0,
+          "validated_action_complete_ns": null
+        },
+        "decode_ns_bounds": [
+          19999801,
+          20000000
+        ],
+        "finish": "stop",
+        "input": 131072,
+        "output": 3,
+        "post_first_commits": 2,
+        "producer_ttft_ns_bounds": [
+          2000000000,
+          2000999999
+        ],
+        "rate_withheld": [
+          "short_interval"
+        ],
+        "screen_rate_milli_floor": null,
+        "total_producer_ms_bounds": [
+          2021,
+          2021
+        ],
+        "total_producer_ns_bounds": [
+          2021000000,
+          2021999999
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "H queues tool events, finish, usage, DONE in one finalize flush",
+      "expected": {
+        "accepted": true,
+        "action_complete_equals_first_due_to_coalescing": true,
+        "finish": "tool_calls",
+        "validated_action_events": 1,
+        "visible_events_absent": true
+      },
+      "name": "h_tool_delta_coalesced_finalize",
+      "observed": {
+        "client": {
+          "channels": {
+            "validated_action": {
+              "events": 1,
+              "first_ns": 2023200000,
+              "gaps": {
+                "longest_ns": null,
+                "n": 0
+              },
+              "last_ns": 2023200000
+            },
+            "validated_arguments": {
+              "events": 2,
+              "first_ns": 2023200000,
+              "gaps": {
+                "longest_ns": 0,
+                "n": 1
+              },
+              "last_ns": 2023200000
+            }
+          },
+          "done_ns": 2023200000,
+          "eof_ns": 2023250000,
+          "headers_ns": 2500000,
+          "keepalives": 0,
+          "validated_action_complete_ns": 2023200000
+        },
+        "decode_ns_bounds": [
+          19999901,
+          20000000
+        ],
+        "finish": "tool_calls",
+        "input": 131072,
+        "output": 5,
+        "post_first_commits": 4,
+        "producer_ttft_ns_bounds": [
+          2000000000,
+          2000999999
+        ],
+        "rate_withheld": [
+          "short_interval"
+        ],
+        "screen_rate_milli_floor": null,
+        "total_producer_ms_bounds": [
+          2021,
+          2021
+        ],
+        "total_producer_ns_bounds": [
+          2021000000,
+          2021999999
+        ],
+        "validated_arguments_events": 2
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "accepted": true,
+        "done_ns_gt_headers_ns": true,
+        "output": 2
+      },
+      "name": "h_valid_split_final_frames",
+      "observed": {
+        "client": {
+          "channels": {
+            "visible": {
+              "events": 1,
+              "first_ns": 2002200000,
+              "gaps": {
+                "longest_ns": null,
+                "n": 0
+              },
+              "last_ns": 2002200000
+            }
+          },
+          "done_ns": 2023202000,
+          "eof_ns": 2023252000,
+          "headers_ns": 2500000,
+          "keepalives": 0,
+          "validated_action_complete_ns": null
+        },
+        "decode_ns_bounds": [
+          19999601,
+          20000000
+        ],
+        "finish": "stop",
+        "input": 131072,
+        "output": 2,
+        "post_first_commits": 1,
+        "producer_ttft_ns_bounds": [
+          2000000000,
+          2000999999
+        ],
+        "rate_withheld": [
+          "short_interval"
+        ],
+        "screen_rate_milli_floor": null,
+        "total_producer_ms_bounds": [
+          2021,
+          2022
+        ],
+        "total_producer_ns_bounds": [
+          2021000000,
+          2022999999
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "client_overlap_before_prefix_lookup_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "client_completion_status_500_rejected",
+      "observed": {
+        "error": {
+          "message": "unexpected status 500",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "h_no_include_usage_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "output": 2,
+        "raised": false
+      },
+      "name": "h_include_usage_request_field_sufficient",
+      "observed": {
+        "error": null,
+        "output": 2,
+        "raised": false
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true,
+        "reason": "finish length requires n==8192"
+      },
+      "name": "h_short_length_n2_rejected_by_reserve_rule",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "h_single_token_length_n1_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "no visible/validated_action channel and no decode sample",
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "h_zero_raw_tokens_clamped_stop_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "h_cached_tokens_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "h_short_prompt_131071_rejected_default_positions",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "output": 2,
+        "raised": false
+      },
+      "name": "single_parameter_positions_131071_accepts",
+      "observed": {
+        "error": null,
+        "output": 2,
+        "raised": false
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "h_wrong_model_string_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "protocol_id_change_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "protocol_created_change_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "protocol_model_change_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "fail-closed frame control",
+      "expected": {
+        "raised": true
+      },
+      "name": "missing_usage_before_done",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "fail-closed frame control",
+      "expected": {
+        "raised": true
+      },
+      "name": "duplicate_usage",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "fail-closed frame control",
+      "expected": {
+        "raised": true
+      },
+      "name": "usage_before_finish",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "fail-closed frame control",
+      "expected": {
+        "raised": true
+      },
+      "name": "frame_after_done",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "fail-closed frame control",
+      "expected": {
+        "raised": true
+      },
+      "name": "keepalive_after_finish",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "fail-closed frame control",
+      "expected": {
+        "raised": true
+      },
+      "name": "finish_missing_usage_field",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "fail-closed frame control",
+      "expected": {
+        "raised": true
+      },
+      "name": "duplicate_json_key",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "fail-closed frame control",
+      "expected": {
+        "raised": true
+      },
+      "name": "nonfinite_json",
+      "observed": {
+        "error": {
+          "message": "nonfinite",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "fail-closed frame control",
+      "expected": {
+        "raised": true
+      },
+      "name": "bad_utf8_complete_frame",
+      "observed": {
+        "error": {
+          "message": "'utf-8' codec can't decode byte 0xff in position 145: invalid start byte",
+          "type": "UnicodeDecodeError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "exact H emits empty delta only on finish chunk; non-finish empty delta rejected",
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "empty_delta_without_finish_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "raised": false,
+        "visible_events": 1
+      },
+      "name": "empty_content_delta_ignored_not_channel_event",
+      "observed": {
+        "raised": false,
+        "visible_events": 1
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "checked": 108,
+        "failures": 0
+      },
+      "name": "interval_inversion_and_rate_screen_grid",
+      "observed": {
+        "checked": 108,
+        "failures": 0,
+        "first_failures": []
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "screen_nonnull": false,
+        "withheld_contains": [
+          "short_interval",
+          "possible_burst"
+        ]
+      },
+      "name": "rate_short_interval_withheld",
+      "observed": {
+        "decode_bounds": [
+          7,
+          7
+        ],
+        "screen": null,
+        "withheld": [
+          "short_interval",
+          "possible_burst"
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "screen_nonnull": false,
+        "withheld_contains": [
+          "short_interval",
+          "possible_burst"
+        ]
+      },
+      "name": "rate_burst_boundary_999999_withheld",
+      "observed": {
+        "decode_bounds": [
+          999999,
+          999999
+        ],
+        "screen": null,
+        "withheld": [
+          "short_interval",
+          "possible_burst"
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "screen_nonnull": false,
+        "withheld_contains": [
+          "short_interval"
+        ]
+      },
+      "name": "rate_at_1ms_still_short",
+      "observed": {
+        "decode_bounds": [
+          1000000,
+          1000000
+        ],
+        "screen": null,
+        "withheld": [
+          "short_interval"
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "screen_nonnull": false,
+        "withheld_contains": [
+          "short_interval"
+        ]
+      },
+      "name": "rate_at_10s_lower_boundary_still_short",
+      "observed": {
+        "decode_bounds": [
+          9966777409,
+          10000000000
+        ],
+        "screen": null,
+        "withheld": [
+          "short_interval"
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "screen_nonnull": true,
+        "withheld_contains": []
+      },
+      "name": "rate_qualifying_1001_11s",
+      "observed": {
+        "decode_bounds": [
+          10999890002,
+          11000011000
+        ],
+        "screen": 90909,
+        "withheld": []
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "screen_nonnull": false,
+        "withheld_contains": [
+          "coarse_quantization"
+        ]
+      },
+      "name": "rate_coarse_quantization_101s",
+      "observed": {
+        "decode_bounds": [
+          100000000001,
+          111111111111
+        ],
+        "screen": null,
+        "withheld": [
+          "coarse_quantization"
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "role/first body byte at 6ms creates no channel event; first visible frame completed at 10ms",
+      "expected": {
+        "channels": [
+          "visible"
+        ],
+        "done_ns": 12000000,
+        "eof_ns": 13000000,
+        "headers_ns": 5000000,
+        "visible_first_ns": 10000000
+      },
+      "name": "timestamp_headers_first_byte_first_visible",
+      "observed": {
+        "channels": [
+          "visible"
+        ],
+        "done_ns": 12000000,
+        "eof_ns": 13000000,
+        "headers_ns": 5000000,
+        "visible_first_ns": 10000000
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "first byte of visible frame arrives at 7ms; event stamped when final byte completes frame at 11ms",
+      "expected": {
+        "not_first_byte_7ms": true,
+        "not_mid_9ms": true,
+        "visible_first_ns": 11000000
+      },
+      "name": "timestamp_fragmented_frame_completion_read",
+      "observed": {
+        "done_ns": 12000000,
+        "headers_ns": 5000000,
+        "visible_first_ns": 11000000
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "done_ns": 12000000,
+        "usage_time_key_absent": true,
+        "visible_first_ns": 8000000
+      },
+      "name": "timestamp_final_usage_not_stored_done_stored",
+      "observed": {
+        "done_ns": 12000000,
+        "report_keys": [
+          "channels",
+          "deliveries",
+          "done_ns",
+          "eof_ns",
+          "finish",
+          "headers_ns",
+          "keepalives",
+          "synthetic_channel_sha256",
+          "validated_action_complete_ns"
+        ],
+        "visible_first_ns": 8000000
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "coalesced read stamps all frames with the same completion time",
+      "expected": {
+        "accepted": true,
+        "longest_gap_ns": 0,
+        "post_first_commits": 3,
+        "visible_events": 3,
+        "visible_first_eq_last": true
+      },
+      "name": "timestamp_token_burst_same_time_zero_gap",
+      "observed": {
+        "client": {
+          "channels": {
+            "visible": {
+              "events": 3,
+              "first_ns": 2023200000,
+              "gaps": {
+                "longest_ns": 0,
+                "n": 2,
+                "p50_ns": 0
+              },
+              "last_ns": 2023200000
+            }
+          },
+          "done_ns": 2023200000,
+          "eof_ns": 2023250000,
+          "headers_ns": 2500000,
+          "keepalives": 0,
+          "validated_action_complete_ns": null
+        },
+        "decode_ns_bounds": [
+          19999867,
+          20000000
+        ],
+        "finish": "stop",
+        "input": 131072,
+        "output": 4,
+        "post_first_commits": 3,
+        "producer_ttft_ns_bounds": [
+          2000000000,
+          2000999999
+        ],
+        "rate_withheld": [
+          "short_interval"
+        ],
+        "screen_rate_milli_floor": null,
+        "total_producer_ms_bounds": [
+          2021,
+          2021
+        ],
+        "total_producer_ns_bounds": [
+          2021000000,
+          2021999999
+        ]
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "cancellation_error_only",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "cancellation_after_role",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "cancellation_after_delta",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "truncated_eof_after_finish_no_usage_done",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "truncated_eof_after_usage_no_done",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "truncated_eof_mid_frame",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "truncated_trailing_byte_after_done",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "duplicate_stream_after_done_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "UnicodeDecodeError",
+        "raised": true
+      },
+      "name": "invalid_utf8_complete_frame_rejected",
+      "observed": {
+        "error": {
+          "message": "'utf-8' codec can't decode byte 0xff in position 145: invalid start byte",
+          "type": "UnicodeDecodeError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "invalid_utf8_partial_trailing_eof_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "raised": false
+      },
+      "name": "valid_utf8_split_across_reads_accepted",
+      "observed": {
+        "error": null,
+        "raised": false,
+        "visible_first_ns": 7225000
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "action_complete is stamped on finish frame, not args frame",
+      "expected": {
+        "validated_action_complete_ns": 9000000,
+        "validated_action_first_ns": 7000000,
+        "validated_arguments_first_ns": 8000000
+      },
+      "name": "tool_delta_timestamp_split",
+      "observed": {
+        "validated_action_complete_ns": 9000000,
+        "validated_action_first_ns": 7000000,
+        "validated_arguments_first_ns": 8000000
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "raised": true
+      },
+      "name": "tool_wrong_name",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "raised": true
+      },
+      "name": "tool_bad_json_args",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "raised": true
+      },
+      "name": "tool_finish_without_call",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "raised": true
+      },
+      "name": "tool_missing_start_args",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_is_value_error": true,
+        "raised": true
+      },
+      "name": "metrics_ttft_min_off_by_1",
+      "observed": {
+        "error": {
+          "message": "metrics_range_order",
+          "type": "BadDoc"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_is_value_error": true,
+        "raised": true
+      },
+      "name": "metrics_ttft_avg_off_by_1",
+      "observed": {
+        "error": {
+          "message": "metrics_range_order",
+          "type": "BadDoc"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_is_value_error": true,
+        "raised": true
+      },
+      "name": "metrics_ttft_max_off_by_1",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_is_value_error": true,
+        "raised": true
+      },
+      "name": "metrics_decode_min_off_by_1",
+      "observed": {
+        "error": {
+          "message": "metrics_range_order",
+          "type": "BadDoc"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_is_value_error": true,
+        "raised": true
+      },
+      "name": "metrics_requests_off_by_1",
+      "observed": {
+        "error": {
+          "message": "metrics_per_series_requests_mismatch",
+          "type": "BadDoc"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_is_value_error": true,
+        "raised": true
+      },
+      "name": "metrics_input_tokens_off_by_1",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_is_value_error": true,
+        "raised": true
+      },
+      "name": "metrics_output_tokens_off_by_1",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_is_value_error": true,
+        "raised": true
+      },
+      "name": "metrics_prefix_lookups_off_by_1",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_is_value_error": true,
+        "raised": true
+      },
+      "name": "metrics_prefix_cache_hits_off_by_1",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_is_value_error": true,
+        "raised": true
+      },
+      "name": "metrics_per_user_extra",
+      "observed": {
+        "error": {
+          "message": "metrics_per_series_requests_mismatch",
+          "type": "BadDoc"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_is_value_error": true,
+        "raised": true
+      },
+      "name": "metrics_per_model_extra",
+      "observed": {
+        "error": {
+          "message": "metrics_per_series_requests_mismatch",
+          "type": "BadDoc"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "timing_ttft_lower_bound_exceeds_earliest_visible",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "timing_decode_slower_bound_breaks_consistency",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "timing_done_before_producer_lower_bound_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "timestamp_nonmonotonic_rejected",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "raised": false
+      },
+      "name": "readiness_all_true_passes",
+      "observed": {
+        "error": null,
+        "raised": false
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "H /ready status only requires backend; client requires audio True too",
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "readiness_audio_false_rejected_by_client",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": "H /ready status only requires backend; client requires armor True too",
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "readiness_armor_false_rejected_by_client",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "readiness_backend_false_503_rejected",
+      "observed": {
+        "error": {
+          "message": "unexpected status 503",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "client_mode_extra_trailing_byte",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "client_mode_partial_trailing",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "client_mode_error_frame",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "client_mode_double_stream",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    },
+    {
+      "detail": null,
+      "expected": {
+        "error_type": "ValueError",
+        "raised": true
+      },
+      "name": "client_mode_unfinished",
+      "observed": {
+        "error": {
+          "message": "sample outside protocol",
+          "type": "ValueError"
+        },
+        "raised": true
+      },
+      "status": "PASS"
+    }
+  ],
+  "checks_failed": 0,
+  "checks_passed": 94,
+  "checks_total": 94,
+  "limitations": [
+    "L2 offline synthetic bytes and fake monotonic clock only; no live H server, socket, network, model, or hardware.",
+    "H frame field/value shapes derived from source; JSON key order and byte escaping are not asserted.",
+    "HTTP chunking is scripted read1 returns; no real TCP fragmentation or cancellation timing.",
+    "Metrics snapshots use the pinned issuer.py Metrics model verified against H metrics.rs structure."
+  ],
+  "model": "deepseek-v4.1-flash-1214",
+  "positions": 131072,
+  "reserve": 8192,
+  "schema": "halomesh.d327.v1",
+  "status": "PASS"
+}

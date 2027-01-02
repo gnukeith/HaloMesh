@@ -1,0 +1,240 @@
+--- src/d274/engram_reader.hpp	2026-12-30 15:47:34.723017839 +0000
++++ src/futuse/engram_reader.hpp	2026-12-30 15:54:59.505687878 +0000
+@@ -62,6 +62,7 @@
+         uint32_t chunk_begin;
+         uint32_t chunk_end;
+         uint32_t earliest_chunk;
++        uint32_t read_chunk;
+         uint32_t late_head;
+     };
+     /* A later chunk that references a block whose read is still outstanding.
+@@ -99,6 +100,12 @@
+     std::vector<uint8_t> prog_page_bytes;
+     uint32_t prog_page_next = 0;
+     uint32_t prog_page_cap = 0;
++    std::vector<uint64_t> prog_future_keys;
++    std::vector<uint32_t> prog_future_last;
++    std::vector<uint64_t> prog_future_bloom;
++    uint64_t prog_future_mask = 0;
++    uint32_t prog_future_cap = 0;
++    uint32_t prog_future_count = 0;
+ 
+     uint64_t row_limit() const {
+         return (file_size / HM_ENGRAM_BLOCK_BYTES) * HM_ENGRAM_ROWS_PER_BLOCK;
+--- src/d274/engram_io.cpp	2026-12-30 15:47:34.722995917 +0000
++++ src/futuse/engram_io.cpp	2026-12-30 15:57:19.254173570 +0000
+@@ -1722,6 +1722,102 @@
+     return true;
+ }
+ 
++constexpr uint32_t kProgFutureBloomBits = 65536u;
++
++/* Exact per-block last-use chunk, built in the validation scan. The open
++ * table is bounded to the same qd*num_chunks entry cap as the retirement
++ * index; blocks beyond the cap are simply not retained as future-used (they
++ * keep the existing top-up path). The fixed Bloom prefilter has no false
++ * negatives, so a cleared bit proves the block was never inserted. */
++bool prog_future_reset(hm_engram_reader_t *r, uint32_t cap) {
++    r->prog_future_cap = cap;
++    r->prog_future_count = 0;
++    r->prog_future_keys.clear();
++    r->prog_future_last.clear();
++    r->prog_future_bloom.clear();
++    r->prog_future_mask = 0;
++    if (cap == 0) {
++        return true;
++    }
++    uint64_t table = 16;
++    while (table < 2ull * static_cast<uint64_t>(cap)) table <<= 1;
++    if (table > (1ULL << 32)) {
++        return false;
++    }
++    r->prog_future_keys.assign(static_cast<size_t>(table), UINT64_MAX);
++    r->prog_future_last.assign(static_cast<size_t>(table), 0u);
++    r->prog_future_bloom.assign(kProgFutureBloomBits / 64u, 0ULL);
++    r->prog_future_mask = table - 1u;
++    return true;
++}
++
++void prog_future_note(
++    hm_engram_reader_t *r,
++    uint64_t block,
++    uint32_t chunk) {
++    if (r->prog_future_cap == 0) {
++        return;
++    }
++    const uint64_t h = mix64(block);
++    const uint64_t bb = h & (kProgFutureBloomBits - 1u);
++    if ((r->prog_future_bloom[static_cast<size_t>(bb >> 6)] &
++         (1ULL << (bb & 63u))) == 0ULL &&
++        r->prog_future_count >= r->prog_future_cap) {
++        return;
++    }
++    uint64_t pos = h & r->prog_future_mask;
++    for (;;) {
++        uint64_t &key = r->prog_future_keys[static_cast<size_t>(pos)];
++        if (key == UINT64_MAX) {
++            if (r->prog_future_count < r->prog_future_cap) {
++                key = block;
++                r->prog_future_last[static_cast<size_t>(pos)] = chunk;
++                r->prog_future_count++;
++                r->prog_future_bloom[static_cast<size_t>(bb >> 6)] |=
++                    (1ULL << (bb & 63u));
++            }
++            return;
++        }
++        if (key == block) {
++            uint32_t &last = r->prog_future_last[static_cast<size_t>(pos)];
++            if (last < chunk) {
++                last = chunk;
++            }
++            return;
++        }
++        pos = (pos + 1u) & r->prog_future_mask;
++    }
++}
++
++bool prog_future_lookup(
++    const hm_engram_reader_t *r,
++    uint64_t block,
++    uint32_t *last_chunk) {
++    if (r->prog_future_cap == 0) {
++        return false;
++    }
++    const uint64_t h = mix64(block);
++    const uint64_t bb = h & (kProgFutureBloomBits - 1u);
++    if ((r->prog_future_bloom[static_cast<size_t>(bb >> 6)] &
++         (1ULL << (bb & 63u))) == 0ULL) {
++        return false;
++    }
++    uint64_t pos = h & r->prog_future_mask;
++    for (;;) {
++        const uint64_t key = r->prog_future_keys[static_cast<size_t>(pos)];
++        if (key == UINT64_MAX) {
++            return false;
++        }
++        if (key == block) {
++            if (last_chunk != nullptr) {
++                *last_chunk = r->prog_future_last[static_cast<size_t>(pos)];
++            }
++            return true;
++        }
++        pos = (pos + 1u) & r->prog_future_mask;
++    }
++}
++
+ /* Bounded retirement index: one entry per completed block, each with at most
+  * one sink reference per local row (never one per duplicate occurrence). */
+ bool prog_retire_reset(hm_engram_reader_t *r, uint32_t entry_cap) {
+@@ -1831,11 +1927,6 @@
+     }
+     uint32_t slot;
+     if (r->prog_page_owner.size() < r->prog_page_cap) {
+-        const size_t need =
+-            static_cast<size_t>(r->prog_page_cap) * HM_ENGRAM_BLOCK_BYTES;
+-        if (r->prog_page_bytes.capacity() < need) {
+-            r->prog_page_bytes.reserve(need);
+-        }
+         slot = static_cast<uint32_t>(r->prog_page_owner.size());
+         r->prog_page_owner.push_back(entry);
+         r->prog_page_bytes.insert(
+@@ -1917,14 +2008,32 @@
+         const uint64_t block_div =
+             static_cast<uint64_t>(HM_ENGRAM_COLS_PER_RANK) * run_chunk;
+ 
+-        /* Up-front validation option: check every row id before any read,
+-         * callback, sink write or cache lookup. Matches original BAD_LAYOUT
+-         * zero-read/zero-callback behavior at the cost of one contiguous pass. */
++        const uint32_t qd = r == nullptr
++            ? 0u
++            : std::min<uint32_t>(
++                  r->queue_depth,
++                  std::min<uint32_t>(r->staging_capacity, r->ring.sq_entries));
++        /* Up-front validation: check every row id and build the exact
++         * per-block last-use chunk predicate before any read, callback, sink
++         * write or cache lookup. Matches original BAD_LAYOUT zero-read/
++         * zero-callback behavior at the cost of one contiguous pass. */
+         if (r != nullptr) {
++            const uint64_t future_entries =
++                static_cast<uint64_t>(qd) * static_cast<uint64_t>(num_chunks);
++            const uint32_t future_cap =
++                future_entries > UINT32_MAX ? UINT32_MAX
++                                            : static_cast<uint32_t>(future_entries);
++            if (!prog_future_reset(r, future_cap)) {
++                return HM_TRANSPORT_E_CAPACITY;
++            }
+             for (uint32_t idx = 0; idx < total; ++idx) {
+-                if (local_rows[idx] >= r->row_limit()) {
++                const uint64_t row = local_rows[idx];
++                if (row >= r->row_limit()) {
+                     return HM_TRANSPORT_E_BAD_LAYOUT;
+                 }
++                prog_future_note(
++                    r, row / HM_ENGRAM_ROWS_PER_BLOCK,
++                    static_cast<uint32_t>(idx / block_div));
+             }
+         }
+ 
+@@ -2172,6 +2281,7 @@
+                 desc.chunk_begin = chunk_begin;
+                 desc.chunk_end = chunk_begin + 1u;
+                 desc.earliest_chunk = topup ? 1u : 0u;
++                desc.read_chunk = c;
+                 desc.late_head = UINT32_MAX;
+                 prog_map_insert(r, block,
+                                 static_cast<uint32_t>(r->prog_blocks.size()));
+@@ -2185,9 +2295,6 @@
+         };
+ 
+         uint32_t next_chunk = 0;
+-        const uint32_t qd = std::min<uint32_t>(
+-            r->queue_depth,
+-            std::min<uint32_t>(r->staging_capacity, r->ring.sq_entries));
+         if (qd == 0) {
+             r->failed = true;
+             return HM_TRANSPORT_E_IO;
+@@ -2281,17 +2388,33 @@
+                     r->failed = true;
+                     continue;
+                 }
+-                if (next_chunk < num_chunks && r->prog_retire_cap != 0) {
+-                    uint32_t entry = prog_retire_find(r, b.block);
+-                    if (entry == UINT32_MAX) {
+-                        entry = prog_retire_insert(r, b.block);
+-                    }
+-                    if (entry != UINT32_MAX) {
+-                        prog_retire_record_block(r, entry, b);
+-                        r->prog_retire_stage[entry] = slot;
+-                        r->prog_stage_owner[slot] = entry;
+-                        if (b.earliest_chunk != 0 && r->prog_page_cap != 0) {
+-                            prog_page_put(r, entry, page);
++                if (next_chunk < num_chunks) {
++                    uint32_t max_chunk = b.read_chunk;
++                    for (uint32_t ref = b.late_head; ref != UINT32_MAX;
++                         ref = r->prog_late_refs[ref].next) {
++                        const uint32_t c = r->prog_late_refs[ref].chunk;
++                        if (c > max_chunk) max_chunk = c;
++                    }
++                    uint32_t future_last = 0;
++                    const bool future_known =
++                        prog_future_lookup(r, b.block, &future_last);
++                    const bool future_used =
++                        future_known && future_last > max_chunk;
++                    if (!future_known || future_used) {
++                        if (r->prog_retire_cap != 0) {
++                            uint32_t entry = prog_retire_find(r, b.block);
++                            if (entry == UINT32_MAX) {
++                                entry = prog_retire_insert(r, b.block);
++                            }
++                            if (entry != UINT32_MAX) {
++                                prog_retire_record_block(r, entry, b);
++                                r->prog_retire_stage[entry] = slot;
++                                r->prog_stage_owner[slot] = entry;
++                                if ((future_used || b.earliest_chunk != 0) &&
++                                    r->prog_page_cap != 0) {
++                                    prog_page_put(r, entry, page);
++                                }
++                            }
+                         }
+                     }
+                 }

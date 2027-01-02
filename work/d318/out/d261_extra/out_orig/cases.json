@@ -1,0 +1,407 @@
+[
+  {
+    "case": "E1_clean_10pair_ABBA_three_rank",
+    "denials": [],
+    "eligible": true,
+    "entry": {
+      "arm": "y12",
+      "case": "E1_clean_10pair_ABBA_three_rank",
+      "claims": {
+        "authorized": false,
+        "evidence_level": "L2",
+        "hardware_speed": null,
+        "primary": false,
+        "reason": "fixture-only integration; synthesized metadata does not prove a real run",
+        "status": "synthetic_only"
+      },
+      "cohort": {
+        "pairs_verified": 10,
+        "ranks": [
+          0,
+          1,
+          2
+        ],
+        "repeat_base": 0,
+        "scenario": "cold"
+      },
+      "epoch": 1,
+      "md1_direction": "improvement",
+      "md1_outcome": "change",
+      "md4_attempt_dir_digest": "64e34992203f84413d5e2317f576cd1c4bb00345b6cc949bad443d5e61094817",
+      "md4_evidence_digest": "a09fe487ff2c8832034f347bdabec0b26584a37fa7b6b2778f823d31eca4b2be",
+      "observer_close_digest": "072e4631a253638bafbd911e7c8c432db0975d414fb20550627b1e81aa10cdfc",
+      "observer_receipt_artifact_digest": "09f97a0fb191bf6c3cd02c0e3acd624a9c5933526479bd74006f18fbbe2d816e",
+      "order_balance": {
+        "AB": 5,
+        "BA": 5
+      },
+      "paired_ratio": 1.110859761086557,
+      "paired_verdict": "faster",
+      "pairs": 10,
+      "per_stream_floor_min": 1122,
+      "schema": "md7-integrated-entry/1",
+      "verdict": "improvement",
+      "work_target": 1350
+    },
+    "expect": "eligible",
+    "first_missing_event": null,
+    "note": "synthetic clean case; no real run",
+    "observations": [
+      "path_b status=synthetic_only verdict=improvement",
+      "path_b replay verdict=improvement",
+      "path_a outcome=change direction=improvement",
+      "per_stream_floor_min=1122 over 40 stream rows",
+      "rank_cohort pairs=10 ranks=0,1,2 status=NO_DIVERGENCE"
+    ],
+    "observer_seconds": 0.001269,
+    "score_seconds": 16.733865
+  },
+  {
+    "case": "E2_stop_mid_emission",
+    "denials": [
+      {
+        "detail": "attempt stopped at stage 'candidate' before real completion; no entry exists",
+        "gate": "interruption"
+      }
+    ],
+    "eligible": false,
+    "entry": null,
+    "expect": "denied",
+    "first_missing_event": {
+      "detail": "attempt stopped at stage 'candidate' before real completion; no entry exists",
+      "gate": "interruption"
+    },
+    "note": "stop_after=candidate",
+    "observations": [
+      "interrupted at stage=candidate authorized=False",
+      "replay of the interrupted attempt refused: replay: there is no sealed evidence",
+      "observer recorded an interruption; eligibility refused: ledger: observer terminal record is not a close",
+      "close on the seal-only receipt refused: local journal holds 9 records, expected 23"
+    ],
+    "observer_seconds": 0.001366,
+    "score_seconds": 1.660973
+  },
+  {
+    "case": "E3_stop_after_sealing",
+    "denials": [
+      {
+        "detail": "attempt stopped at stage 'sealed' before real completion; no entry exists",
+        "gate": "interruption"
+      }
+    ],
+    "eligible": false,
+    "entry": null,
+    "expect": "denied",
+    "first_missing_event": {
+      "detail": "attempt stopped at stage 'sealed' before real completion; no entry exists",
+      "gate": "interruption"
+    },
+    "note": "stop_after=sealed",
+    "observations": [
+      "interrupted at stage=sealed authorized=False",
+      "replay of the interrupted attempt refused: chain: a closed attempt holds an interruption marker",
+      "observer recorded an interruption; eligibility refused: ledger: observer terminal record is not a close",
+      "close on the seal-only receipt refused: local journal record 22 does not match the sealed chain"
+    ],
+    "observer_seconds": 0.001498,
+    "score_seconds": 3.14808
+  },
+  {
+    "case": "E4_recovery_new_epoch_fresh_histories",
+    "denials": [],
+    "eligible": true,
+    "entry": {
+      "arm": "y12",
+      "case": "E4_recovery_new_epoch_fresh_histories",
+      "claims": {
+        "authorized": false,
+        "evidence_level": "L2",
+        "hardware_speed": null,
+        "primary": false,
+        "reason": "fixture-only integration; synthesized metadata does not prove a real run",
+        "status": "synthetic_only"
+      },
+      "cohort": {
+        "pairs_verified": 10,
+        "ranks": [
+          0,
+          1,
+          2
+        ],
+        "repeat_base": 1,
+        "scenario": "cached"
+      },
+      "epoch": 2,
+      "md1_direction": "improvement",
+      "md1_outcome": "change",
+      "md4_attempt_dir_digest": "893cc02489468f5c521a421a9743a435ff61a3710f3ffb84b38b4e409ff1152e",
+      "md4_evidence_digest": "f8c9615ccb9afc61a374fa4e093382ac59da6573601d2cc39ca1825c85af9619",
+      "observer_close_digest": "1a313445997a0c22e6e1b635c6f8322e444846f7926ca6dc4e4aea10f93e70b8",
+      "observer_receipt_artifact_digest": "1596948475ed13112cb8a0297fcbf2efe7403a7ba80b4fd8686984298b590251",
+      "order_balance": {
+        "AB": 5,
+        "BA": 5
+      },
+      "paired_ratio": 1.110859761086557,
+      "paired_verdict": "faster",
+      "pairs": 10,
+      "per_stream_floor_min": 1122,
+      "schema": "md7-integrated-entry/1",
+      "verdict": "improvement",
+      "work_target": 1350
+    },
+    "expect": "eligible",
+    "first_missing_event": null,
+    "note": "epoch 2 recovers the E2 interruption; cohort scenario and repeat differ",
+    "observations": [
+      "path_b status=synthetic_only verdict=improvement",
+      "path_b replay verdict=improvement",
+      "path_a outcome=change direction=improvement",
+      "per_stream_floor_min=1122 over 40 stream rows",
+      "rank_cohort pairs=10 ranks=0,1,2 status=NO_DIVERGENCE"
+    ],
+    "observer_seconds": 0.004343,
+    "score_seconds": 12.84006
+  },
+  {
+    "case": "M1_rank_order",
+    "denials": [
+      {
+        "detail": "pair 0 REJECTED INPUT_MISMATCH_BEFORE_DECISION",
+        "gate": "rank_cohort"
+      }
+    ],
+    "eligible": false,
+    "entry": null,
+    "expect": "denied",
+    "first_missing_event": {
+      "detail": "pair 0 REJECTED INPUT_MISMATCH_BEFORE_DECISION",
+      "gate": "rank_cohort"
+    },
+    "note": "cohort rank ids swapped at one ordinal",
+    "observations": [
+      "path_b status=synthetic_only verdict=improvement",
+      "path_b replay verdict=improvement",
+      "path_a outcome=change direction=improvement",
+      "per_stream_floor_min=1122 over 40 stream rows"
+    ],
+    "observer_seconds": 0.0,
+    "score_seconds": 12.379207
+  },
+  {
+    "case": "M2_missing_receipt",
+    "denials": [
+      {
+        "detail": "ledger: attempt has no terminal close",
+        "gate": "observer_receipt"
+      }
+    ],
+    "eligible": false,
+    "entry": null,
+    "expect": "denied",
+    "first_missing_event": {
+      "detail": "ledger: attempt has no terminal close",
+      "gate": "observer_receipt"
+    },
+    "note": "observer open without a terminal close",
+    "observations": [
+      "path_b status=synthetic_only verdict=improvement",
+      "path_b replay verdict=improvement",
+      "path_a outcome=change direction=improvement",
+      "per_stream_floor_min=1122 over 40 stream rows",
+      "rank_cohort pairs=10 ranks=0,1,2 status=NO_DIVERGENCE"
+    ],
+    "observer_seconds": 0.000928,
+    "score_seconds": 11.959189
+  },
+  {
+    "case": "M3_relabelled_histories",
+    "denials": [
+      {
+        "detail": "matched_work: pair 0 fails its own pair predicates: ['independent_histories']; matched_work: pair 1 fails its own pair predicates: ['independent_histories']; matched_work: pair 2 fails its own pair predicates: ['independent_histories']; matched_work: pair 3 fails its own pair predicates: ['independent_histories']",
+        "gate": "path_b_run_attempt"
+      }
+    ],
+    "eligible": false,
+    "entry": null,
+    "expect": "denied",
+    "first_missing_event": {
+      "detail": "matched_work: pair 0 fails its own pair predicates: ['independent_histories']; matched_work: pair 1 fails its own pair predicates: ['independent_histories']; matched_work: pair 2 fails its own pair predicates: ['independent_histories']; matched_work: pair 3 fails its own pair predicates: ['independent_histories']",
+      "gate": "path_b_run_attempt"
+    },
+    "note": "shared history across arms",
+    "observations": [],
+    "observer_seconds": 0.0,
+    "score_seconds": 2.818414
+  },
+  {
+    "case": "M4_cache_restore",
+    "denials": [
+      {
+        "detail": "matched_work: pair 0 fails its own pair predicates: ['history_counts']; matched_work: pair 0 stream 0 arms do not match on prefill input, reused and executed counts; matched_work: pair 0 stream 1 arms do not match on prefill input, reused and executed counts; matched_work: pair 0 arm status base=ok candidate=failed",
+        "gate": "path_b_run_attempt"
+      }
+    ],
+    "eligible": false,
+    "entry": null,
+    "expect": "denied",
+    "first_missing_event": {
+      "detail": "matched_work: pair 0 fails its own pair predicates: ['history_counts']; matched_work: pair 0 stream 0 arms do not match on prefill input, reused and executed counts; matched_work: pair 0 stream 1 arms do not match on prefill input, reused and executed counts; matched_work: pair 0 arm status base=ok candidate=failed",
+      "gate": "path_b_run_attempt"
+    },
+    "note": "restore failed on the warm attach",
+    "observations": [],
+    "observer_seconds": 0.0,
+    "score_seconds": 2.452433
+  },
+  {
+    "case": "M5_first_visible",
+    "denials": [
+      {
+        "detail": "event_ordinals: pair 0 candidate: stream 1 ordinals are not exactly 0..5558; matched_work: pair 0 arm status base=ok candidate=incomplete",
+        "gate": "path_b_run_attempt"
+      }
+    ],
+    "eligible": false,
+    "entry": null,
+    "expect": "denied",
+    "first_missing_event": {
+      "detail": "event_ordinals: pair 0 candidate: stream 1 ordinals are not exactly 0..5558; matched_work: pair 0 arm status base=ok candidate=incomplete",
+      "gate": "path_b_run_attempt"
+    },
+    "note": "first visible answer dropped on one stream",
+    "observations": [],
+    "observer_seconds": 0.0,
+    "score_seconds": 2.863355
+  },
+  {
+    "case": "M6_missing_cold_completion",
+    "denials": [
+      {
+        "detail": "event_order: pair 0 candidate stream 0 does not hold exactly one of each lifecycle event; event_order: pair 0 candidate stream 1 does not hold exactly one of each lifecycle event; matched_work: pair 0 stream 0 arms do not match on prefill input, reused and executed counts; matched_work: pair 0 stream 1 arms do not match on prefill input, reused and executed counts",
+        "gate": "path_b_run_attempt"
+      }
+    ],
+    "eligible": false,
+    "entry": null,
+    "expect": "denied",
+    "first_missing_event": {
+      "detail": "event_order: pair 0 candidate stream 0 does not hold exactly one of each lifecycle event; event_order: pair 0 candidate stream 1 does not hold exactly one of each lifecycle event; matched_work: pair 0 stream 0 arms do not match on prefill input, reused and executed counts; matched_work: pair 0 stream 1 arms do not match on prefill input, reused and executed counts",
+      "gate": "path_b_run_attempt"
+    },
+    "note": "no completion event",
+    "observations": [],
+    "observer_seconds": 0.0,
+    "score_seconds": 2.455833
+  },
+  {
+    "case": "M7_censored_stall",
+    "denials": [
+      {
+        "detail": "event_ordinals: pair 0 candidate: stream 0 ordinals are not exactly 0..2782; event_order: pair 0 candidate stream 0 does not hold exactly one of each lifecycle event; event_order: pair 0 candidate stream 1 does not hold exactly one of each lifecycle event; matched_work: pair 0 stream 0 arms do not match on prefill input, reused and executed counts",
+        "gate": "path_b_run_attempt"
+      }
+    ],
+    "eligible": false,
+    "entry": null,
+    "expect": "denied",
+    "first_missing_event": {
+      "detail": "event_ordinals: pair 0 candidate: stream 0 ordinals are not exactly 0..2782; event_order: pair 0 candidate stream 0 does not hold exactly one of each lifecycle event; event_order: pair 0 candidate stream 1 does not hold exactly one of each lifecycle event; matched_work: pair 0 stream 0 arms do not match on prefill input, reused and executed counts",
+      "gate": "path_b_run_attempt"
+    },
+    "note": "censored delivery observation",
+    "observations": [],
+    "observer_seconds": 0.0,
+    "score_seconds": 2.256115
+  },
+  {
+    "case": "M7b_stall_no_masking",
+    "denials": [
+      {
+        "detail": "matched_work: pair 0 arm status base=ok candidate=invalid; matched_work: pair 1 arm status base=ok candidate=invalid; matched_work: pair 2 arm status base=ok candidate=invalid; matched_work: pair 3 arm status base=ok candidate=invalid",
+        "gate": "path_b_run_attempt"
+      }
+    ],
+    "eligible": false,
+    "entry": null,
+    "expect": "denied",
+    "first_missing_event": {
+      "detail": "matched_work: pair 0 arm status base=ok candidate=invalid; matched_work: pair 1 arm status base=ok candidate=invalid; matched_work: pair 2 arm status base=ok candidate=invalid; matched_work: pair 3 arm status base=ok candidate=invalid",
+      "gate": "path_b_run_attempt"
+    },
+    "note": "one stream stalls while the arm is faster",
+    "observations": [],
+    "observer_seconds": 0.0,
+    "score_seconds": 2.453509
+  },
+  {
+    "case": "M8_replayed_receipt",
+    "denials": [
+      {
+        "detail": "observer refused: controller identity was reused at record 9; attempt identity was reused at record 9",
+        "gate": "observer_receipt"
+      }
+    ],
+    "eligible": false,
+    "entry": null,
+    "expect": "denied",
+    "first_missing_event": {
+      "detail": "observer refused: controller identity was reused at record 9; attempt identity was reused at record 9",
+      "gate": "observer_receipt"
+    },
+    "note": "a fresh attempt replays the E1 observer identity",
+    "observations": [
+      "path_b status=synthetic_only verdict=improvement",
+      "path_b replay verdict=improvement",
+      "path_a outcome=change direction=improvement",
+      "per_stream_floor_min=1122 over 40 stream rows",
+      "rank_cohort pairs=10 ranks=0,1,2 status=NO_DIVERGENCE"
+    ],
+    "observer_seconds": 0.0,
+    "score_seconds": 12.45514
+  },
+  {
+    "case": "M9_stale_readiness",
+    "denials": [
+      {
+        "detail": "chain: record 4 carries label 'ready' where 'ready' is expected",
+        "gate": "path_b_replay"
+      }
+    ],
+    "eligible": false,
+    "entry": null,
+    "expect": "denied",
+    "first_missing_event": {
+      "detail": "chain: record 4 carries label 'ready' where 'ready' is expected",
+      "gate": "path_b_replay"
+    },
+    "note": "a ready receipt is rewritten to a stale key",
+    "observations": [
+      "path_b status=synthetic_only verdict=improvement"
+    ],
+    "observer_seconds": 0.0,
+    "score_seconds": 6.30908
+  },
+  {
+    "case": "F1_flip_profile_vs_recipe",
+    "denials": [
+      {
+        "detail": "recipe_binding: recipe entry 0 declares a different candidate profile",
+        "gate": "path_b_replay"
+      }
+    ],
+    "eligible": false,
+    "entry": null,
+    "expect": "denied",
+    "first_missing_event": {
+      "detail": "recipe_binding: recipe entry 0 declares a different candidate profile",
+      "gate": "path_b_replay"
+    },
+    "note": "sealed candidate_profile edited away from the recipe (a146 flip)",
+    "observations": [
+      "path_b status=synthetic_only verdict=improvement"
+    ],
+    "observer_seconds": 0.0,
+    "score_seconds": 6.722609
+  }
+]

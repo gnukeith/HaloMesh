@@ -1,0 +1,2188 @@
+{
+ "cases": [
+  {
+   "category": "source",
+   "check_count": 86,
+   "checks": [
+    {
+     "detail": "public request bytes complete boundary",
+     "name": "anchor:http.rs:454",
+     "ok": true
+    },
+    {
+     "detail": "client stream Drop",
+     "name": "anchor:http.rs:1578",
+     "ok": true
+    },
+    {
+     "detail": "Drop sets only the per-request cancel flag",
+     "name": "anchor:http.rs:1580",
+     "ok": true
+    },
+    {
+     "detail": "terminal fail path",
+     "name": "anchor:http.rs:1715",
+     "ok": true
+    },
+    {
+     "detail": "fail sets cancel",
+     "name": "anchor:http.rs:1716",
+     "ok": true
+    },
+    {
+     "detail": "fail queues only an error frame",
+     "name": "anchor:http.rs:1721",
+     "ok": true
+    },
+    {
+     "detail": "Armor gate failure fails stream",
+     "name": "anchor:http.rs:1909",
+     "ok": true
+    },
+    {
+     "detail": "pending tool events held until after allow",
+     "name": "anchor:http.rs:1916",
+     "ok": true
+    },
+    {
+     "detail": "finish chunk after Armor allow",
+     "name": "anchor:http.rs:1921",
+     "ok": true
+    },
+    {
+     "detail": "DONE queued after finish/usage",
+     "name": "anchor:http.rs:1940",
+     "ok": true
+    },
+    {
+     "detail": "idle timeout terminal error frame",
+     "name": "anchor:http.rs:2063",
+     "ok": true
+    },
+    {
+     "detail": "/ready handler",
+     "name": "anchor:http.rs:335",
+     "ok": true
+    },
+    {
+     "detail": "/ready backend boolean",
+     "name": "anchor:http.rs:346",
+     "ok": true
+    },
+    {
+     "detail": "/ready armor boolean",
+     "name": "anchor:http.rs:347",
+     "ok": true
+    },
+    {
+     "detail": "/ready audio boolean",
+     "name": "anchor:http.rs:348",
+     "ok": true
+    },
+    {
+     "detail": "Armor cancel grace bound",
+     "name": "anchor:http.rs:623",
+     "ok": true
+    },
+    {
+     "detail": "bounded wait; blocking worker may outlive grace",
+     "name": "anchor:http.rs:684",
+     "ok": true
+    },
+    {
+     "detail": "single fail-closed Armor gate",
+     "name": "anchor:http.rs:758",
+     "ok": true
+    },
+    {
+     "detail": "Armor allow receipt path",
+     "name": "anchor:http.rs:790",
+     "ok": true
+    },
+    {
+     "detail": "final Armor allow decision",
+     "name": "anchor:http.rs:794",
+     "ok": true
+    },
+    {
+     "detail": "default idle timeout",
+     "name": "anchor:http.rs:77",
+     "ok": true
+    },
+    {
+     "detail": "default keepalive",
+     "name": "anchor:http.rs:78",
+     "ok": true
+    },
+    {
+     "detail": "session header requests parking",
+     "name": "anchor:http.rs:431",
+     "ok": true
+    },
+    {
+     "detail": "/metrics route",
+     "name": "anchor:http.rs:2632",
+     "ok": true
+    },
+    {
+     "detail": "/metrics only renders scalar metrics",
+     "name": "anchor:http.rs:2634",
+     "ok": true
+    },
+    {
+     "detail": "world size constant",
+     "name": "anchor:ffi.rs:56",
+     "ok": true
+    },
+    {
+     "detail": "rank-0 constant",
+     "name": "anchor:ffi.rs:111",
+     "ok": true
+    },
+    {
+     "detail": "token event definition",
+     "name": "anchor:ffi.rs:275",
+     "ok": true
+    },
+    {
+     "detail": "completion guard",
+     "name": "anchor:ffi.rs:1259",
+     "ok": true
+    },
+    {
+     "detail": "abandoned completion only marks broken",
+     "name": "anchor:ffi.rs:1262",
+     "ok": true
+    },
+    {
+     "detail": "completion callback entry",
+     "name": "anchor:ffi.rs:1401",
+     "ok": true
+    },
+    {
+     "detail": "parked bit passed to completion callback",
+     "name": "anchor:ffi.rs:1403",
+     "ok": true
+    },
+    {
+     "detail": "private engine worker handle",
+     "name": "anchor:ffi.rs:1898",
+     "ok": true
+    },
+    {
+     "detail": "global backend teardown",
+     "name": "anchor:ffi.rs:1914",
+     "ok": true
+    },
+    {
+     "detail": "teardown closes queue",
+     "name": "anchor:ffi.rs:1927",
+     "ok": true
+    },
+    {
+     "detail": "teardown joins worker",
+     "name": "anchor:ffi.rs:1940",
+     "ok": true
+    },
+    {
+     "detail": "lazy worker start",
+     "name": "anchor:ffi.rs:2115",
+     "ok": true
+    },
+    {
+     "detail": "async submission",
+     "name": "anchor:ffi.rs:2175",
+     "ok": true
+    },
+    {
+     "detail": "submission starts worker",
+     "name": "anchor:ffi.rs:2207",
+     "ok": true
+    },
+    {
+     "detail": "pending cancel owns job completion",
+     "name": "anchor:ffi.rs:2337",
+     "ok": true
+    },
+    {
+     "detail": "pending cancel success path",
+     "name": "anchor:ffi.rs:2345",
+     "ok": true
+    },
+    {
+     "detail": "cancel success invokes completion callback",
+     "name": "anchor:ffi.rs:2350",
+     "ok": true
+    },
+    {
+     "detail": "session parking",
+     "name": "anchor:ffi.rs:3134",
+     "ok": true
+    },
+    {
+     "detail": "parked completion callback before ParkedSeq retained",
+     "name": "anchor:ffi.rs:3173",
+     "ok": true
+    },
+    {
+     "detail": "terminal drain",
+     "name": "anchor:ffi.rs:3214",
+     "ok": true
+    },
+    {
+     "detail": "parking condition",
+     "name": "anchor:ffi.rs:3229",
+     "ok": true
+    },
+    {
+     "detail": "cancel-step execution",
+     "name": "anchor:ffi.rs:3257",
+     "ok": true
+    },
+    {
+     "detail": "HM cancel step kind",
+     "name": "anchor:ffi.rs:3289",
+     "ok": true
+    },
+    {
+     "detail": "complete only after step status Ok",
+     "name": "anchor:ffi.rs:3307",
+     "ok": true
+    },
+    {
+     "detail": "cancel-step failure marks broken",
+     "name": "anchor:ffi.rs:3311",
+     "ok": true
+    },
+    {
+     "detail": "staged cancel success",
+     "name": "anchor:ffi.rs:3348",
+     "ok": true
+    },
+    {
+     "detail": "staged cancel completes",
+     "name": "anchor:ffi.rs:3350",
+     "ok": true
+    },
+    {
+     "detail": "staged cancel failure",
+     "name": "anchor:ffi.rs:3354",
+     "ok": true
+    },
+    {
+     "detail": "purge acknowledgement path",
+     "name": "anchor:ffi.rs:4733",
+     "ok": true
+    },
+    {
+     "detail": "missing worker path",
+     "name": "anchor:ffi.rs:4750",
+     "ok": true
+    },
+    {
+     "detail": "no-scope purge",
+     "name": "anchor:ffi.rs:4751",
+     "ok": true
+    },
+    {
+     "detail": "missing worker returns Ok(0)",
+     "name": "anchor:ffi.rs:4752",
+     "ok": true
+    },
+    {
+     "detail": "purge bounded wait",
+     "name": "anchor:ffi.rs:4777",
+     "ok": true
+    },
+    {
+     "detail": "purge timeout marks broken",
+     "name": "anchor:ffi.rs:4780",
+     "ok": true
+    },
+    {
+     "detail": "availability check",
+     "name": "anchor:ffi.rs:4788",
+     "ok": true
+    },
+    {
+     "detail": "availability broken check",
+     "name": "anchor:ffi.rs:4789",
+     "ok": true
+    },
+    {
+     "detail": "availability health check",
+     "name": "anchor:ffi.rs:4792",
+     "ok": true
+    },
+    {
+     "detail": "availability can be true with worker absent",
+     "name": "anchor:ffi.rs:4801",
+     "ok": true
+    },
+    {
+     "detail": "discard parked session control",
+     "name": "anchor:ffi.rs:4867",
+     "ok": true
+    },
+    {
+     "detail": "discard is async with no completion ack",
+     "name": "anchor:ffi.rs:4870",
+     "ok": true
+    },
+    {
+     "detail": "internal running count (not routed)",
+     "name": "anchor:scheduler.rs:948",
+     "ok": true
+    },
+    {
+     "detail": "scheduler discard",
+     "name": "anchor:scheduler.rs:984",
+     "ok": true
+    },
+    {
+     "detail": "per-user purge",
+     "name": "anchor:scheduler.rs:993",
+     "ok": true
+    },
+    {
+     "detail": "checked per-user purge",
+     "name": "anchor:scheduler.rs:1000",
+     "ok": true
+    },
+    {
+     "detail": "submission driver",
+     "name": "anchor:scheduler.rs:1228",
+     "ok": true
+    },
+    {
+     "detail": "completion driver",
+     "name": "anchor:scheduler.rs:1339",
+     "ok": true
+    },
+    {
+     "detail": "lease release conditional",
+     "name": "anchor:scheduler.rs:1340",
+     "ok": true
+    },
+    {
+     "detail": "lease released only when not parked",
+     "name": "anchor:scheduler.rs:1341",
+     "ok": true
+    },
+    {
+     "detail": "session header",
+     "name": "anchor:session.rs:8",
+     "ok": true
+    },
+    {
+     "detail": "park flag",
+     "name": "anchor:session.rs:39",
+     "ok": true
+    },
+    {
+     "detail": "speculator purge is per user",
+     "name": "anchor:speculation.rs:291",
+     "ok": true
+    },
+    {
+     "detail": "finish writer",
+     "name": "anchor:wire.rs:2198",
+     "ok": true
+    },
+    {
+     "detail": "usage writer",
+     "name": "anchor:wire.rs:2215",
+     "ok": true
+    },
+    {
+     "detail": "error frame writer",
+     "name": "anchor:wire.rs:2243",
+     "ok": true
+    },
+    {
+     "detail": "HmTokenEvent fields have no rank",
+     "name": "anchor:ffi:HmTokenEvent_no_rank",
+     "ok": true
+    },
+    {
+     "detail": "/ready has only backend/armor/audio",
+     "name": "anchor:http:ready_no_worker_rank_fields",
+     "ok": true
+    },
+    {
+     "detail": "metrics.rs has no worker/parked/rank/active/running",
+     "name": "anchor:metrics:no_release_field",
+     "ok": true
+    },
+    {
+     "detail": "world size 3 / local rank 0 constants",
+     "name": "anchor:ffi:world_rank_constants",
+     "ok": true
+    },
+    {
+     "detail": "anchors=82",
+     "name": "source_all_anchors_ok",
+     "ok": true
+    },
+    {
+     "detail": "['worker_thread_present', 'worker_thread_joined_or_destroyed', 'worker_queue_depth', 'active_sequence_count', 'pending_cancel_count', 'parked_session_count', 'engine_sequence_released', 'per_request_cancel_step_status', 'per_request_completion_callback_invoked', 'per_request_admission_lease_released', 'rank_agreement_state', 'per_rank_ready_inventory', 'late_rank_agreement_time', 'speculator_resid",
+     "name": "unknown_fields_exact_count",
+     "ok": true
+    },
+    {
+     "detail": "[]",
+     "name": "missing_inputs_empty",
+     "ok": true
+    }
+   ],
+   "expected": "all anchors OK",
+   "name": "source_anchors_and_inputs",
+   "observed": {
+    "anchors": 82,
+    "missing_inputs": [],
+    "source_ok": true
+   },
+   "ok": true
+  },
+  {
+   "category": "lifecycle",
+   "check_count": 4,
+   "checks": [
+    {
+     "detail": "",
+     "name": "no_body_public_bytes_incomplete_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "no_body_internal_witness_false",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "no_body_gate_denied",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "no_body_read_body_boundary_present",
+     "ok": true
+    }
+   ],
+   "expected": "window cannot start before read_body completes; gate denies",
+   "name": "public_request_bytes_incomplete",
+   "observed": {
+    "gate": "DENY_REFERENCE_PREFLIGHT",
+    "reasons": [
+     "public_request_bytes_incomplete",
+     "client_terminal_state:DISCONNECTED",
+     "client_close_no_release_witness",
+     "first_visible_callback_absent",
+     "cancellation_callback_success_absent",
+     "completion_callback_not_invoked",
+     "admission_lease_not_released"
+    ]
+   },
+   "ok": true
+  },
+  {
+   "category": "client+release",
+   "check_count": 9,
+   "checks": [
+    {
+     "detail": "COMPLETE",
+     "name": "receipt_COMPLETE",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "receipt_visible_present",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "receipt_first_visible_time",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "receipt_denies_observable",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "internal_witness_true",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "public_release_proof_false",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "public_status_internal_only",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "complete_unknown_fields_all_unknown",
+     "ok": true
+    },
+    {
+     "detail": "[]",
+     "name": "complete_reasons_empty",
+     "ok": true
+    }
+   ],
+   "expected": "COMPLETE; D267 denies observable; internal witness only; 17 unknown",
+   "name": "sse_complete_stateless",
+   "observed": {
+    "decision": "DENY_INSUFFICIENT_OBSERVABLE",
+    "internal_witness": true,
+    "reasons": [],
+    "terminal": "COMPLETE"
+   },
+   "ok": true
+  },
+  {
+   "category": "release",
+   "check_count": 5,
+   "checks": [
+    {
+     "detail": "",
+     "name": "parked_internal_witness_false",
+     "ok": true
+    },
+    {
+     "detail": "['session_requested_parking_possible', 'parked_session_retains_engine_sequence_and_lease', 'cancellation_callback_success_absent', 'admission_lease_not_released']",
+     "name": "parked_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "session_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "parked_lease_not_released",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "parked_final_byte_not_release_proof",
+     "ok": true
+    }
+   ],
+   "expected": "final byte not proof; parked retains seq+lease",
+   "name": "complete_session_parked",
+   "observed": {
+    "reasons": [
+     "session_requested_parking_possible",
+     "parked_session_retains_engine_sequence_and_lease",
+     "cancellation_callback_success_absent",
+     "admission_lease_not_released"
+    ]
+   },
+   "ok": true
+  },
+  {
+   "category": "negative",
+   "check_count": 7,
+   "checks": [
+    {
+     "detail": "",
+     "name": "same_last_byte_value",
+     "ok": true
+    },
+    {
+     "detail": "DISCONNECTED",
+     "name": "before_terminal_DISCONNECTED",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "before_partial_trailing_positive",
+     "ok": true
+    },
+    {
+     "detail": "['disconnect_missing_done', 'disconnect_incomplete_trailing_frame']",
+     "name": "before_reason_incomplete_frame",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "before_client_close_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "before_internal_witness_false",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "before_visible_partial_answer",
+     "ok": true
+    }
+   ],
+   "expected": "DISCONNECTED; partial trailing; client close sets cancel only",
+   "name": "disconnect_before_final_byte",
+   "observed": {
+    "partial": 13,
+    "reasons": [
+     "client_terminal_state:DISCONNECTED",
+     "client_close_no_release_witness",
+     "cancellation_callback_success_absent",
+     "completion_callback_not_invoked",
+     "admission_lease_not_released"
+    ],
+    "terminal": "DISCONNECTED"
+   },
+   "ok": true
+  },
+  {
+   "category": "negative",
+   "check_count": 6,
+   "checks": [
+    {
+     "detail": "",
+     "name": "after_terminal_COMPLETE",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "after_partial_zero",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "after_close_not_incomplete_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "after_distinction_recorded",
+     "ok": true
+    },
+    {
+     "detail": "[]",
+     "name": "after_not_before_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "after_no_public_proof",
+     "ok": true
+    }
+   ],
+   "expected": "COMPLETE after final byte; close-after is not release proof",
+   "name": "disconnect_after_final_byte",
+   "observed": {
+    "distinctions": [
+     "client_closed_after_final_byte"
+    ],
+    "reasons": [],
+    "terminal": "COMPLETE"
+   },
+   "ok": true
+  },
+  {
+   "category": "negative",
+   "check_count": 5,
+   "checks": [
+    {
+     "detail": "",
+     "name": "last_visible_terminal_DISCONNECTED",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "last_visible_present",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "last_visible_missing_done_finish",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "last_visible_no_release_proof",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "last_visible_no_further_output_milestone",
+     "ok": true
+    }
+   ],
+   "expected": "visible partial answer then disconnect; no release proof",
+   "name": "disconnect_after_last_visible_before_final",
+   "observed": {
+    "reasons": [
+     "client_terminal_state:DISCONNECTED",
+     "client_close_no_release_witness",
+     "cancellation_callback_success_absent",
+     "completion_callback_not_invoked",
+     "admission_lease_not_released"
+    ],
+    "terminal": "DISCONNECTED"
+   },
+   "ok": true
+  },
+  {
+   "category": "negative",
+   "check_count": 5,
+   "checks": [
+    {
+     "detail": "",
+     "name": "idle_terminal_INTERRUPTED",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "idle_error_preserved",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "idle_timeout_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "idle_event_open_edge_outside",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "idle_internal_witness_false",
+     "ok": true
+    }
+   ],
+   "expected": "INTERRUPTED_ERROR_FRAME timeout 504; no release proof",
+   "name": "terminal_stream_idle_timeout",
+   "observed": {
+    "error": {
+     "code": 504,
+     "message": "stream idle timeout",
+     "type": "timeout"
+    },
+    "reasons": [
+     "client_terminal_state:INTERRUPTED_ERROR_FRAME",
+     "terminal_timeout:stream_idle_timeout",
+     "cancellation_callback_success_absent",
+     "completion_callback_not_invoked",
+     "admission_lease_not_released",
+     "event_at_or_after_open_window_end"
+    ],
+    "terminal": "INTERRUPTED_ERROR_FRAME"
+   },
+   "ok": true
+  },
+  {
+   "category": "negative",
+   "check_count": 4,
+   "checks": [
+    {
+     "detail": "",
+     "name": "backend_terminal_INTERRUPTED",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "backend_error_message_preserved",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "timeout_sources_distinct",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "backend_timeout_not_complete",
+     "ok": true
+    }
+   ],
+   "expected": "backend timeout error frame distinct from idle timeout",
+   "name": "terminal_backend_timeout",
+   "observed": {
+    "error": {
+     "code": 504,
+     "message": "model backend timed out",
+     "type": "timeout"
+    },
+    "reasons": [
+     "client_terminal_state:INTERRUPTED_ERROR_FRAME",
+     "terminal_timeout:backend_timeout",
+     "cancellation_callback_success_absent",
+     "completion_callback_not_invoked",
+     "admission_lease_not_released"
+    ],
+    "terminal": "INTERRUPTED_ERROR_FRAME"
+   },
+   "ok": true
+  },
+  {
+   "category": "negative",
+   "check_count": 4,
+   "checks": [
+    {
+     "detail": "",
+     "name": "armor_timeout_terminal_INTERRUPTED",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "armor_timeout_grace_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "armor_grace_bound_100ms",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "armor_timeout_no_release_proof",
+     "ok": true
+    }
+   ],
+   "expected": "Armor timeout waits 100ms grace; worker may outlive; error frame denies",
+   "name": "armor_timeout_cancel_grace",
+   "observed": {
+    "reasons": [
+     "client_terminal_state:INTERRUPTED_ERROR_FRAME",
+     "terminal_timeout:armor_timeout_grace",
+     "armor_worker_may_outlive_cancel_grace",
+     "cancellation_callback_success_absent",
+     "completion_callback_not_invoked",
+     "admission_lease_not_released"
+    ],
+    "terminal": "INTERRUPTED_ERROR_FRAME"
+   },
+   "ok": true
+  },
+  {
+   "category": "negative",
+   "check_count": 4,
+   "checks": [
+    {
+     "detail": "",
+     "name": "reasoning_MISSING_VISIBLE",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "reasoning_only_cap_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "reasoning_first_visible_absent_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "reasoning_unknown_fields_still_unknown",
+     "ok": true
+    }
+   ],
+   "expected": "MISSING_VISIBLE; no first visible callback; deny",
+   "name": "reasoning_only_no_visible",
+   "observed": {
+    "reasons": [
+     "client_terminal_state:MISSING_VISIBLE",
+     "first_visible_callback_absent"
+    ],
+    "terminal": "MISSING_VISIBLE"
+   },
+   "ok": true
+  },
+  {
+   "category": "client+lifecycle",
+   "check_count": 8,
+   "checks": [
+    {
+     "detail": "",
+     "name": "tool_terminal_COMPLETE",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "tool_visible_present",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "tool_first_visible_time_set",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "tool_id_preserved",
+     "ok": true
+    },
+    {
+     "detail": "[]",
+     "name": "tool_allow_continuation_reasons_clean",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "tool_allow_receipt_milestone",
+     "ok": true
+    },
+    {
+     "detail": "['allow_receipt_absent']",
+     "name": "allow_receipt_absent_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "allow_receipt_absent_gate_denied",
+     "ok": true
+    }
+   ],
+   "expected": "tool call is first visible callback; allow+continuation clean",
+   "name": "tool_first_visible_callback",
+   "observed": {
+    "first_visible": {
+     "done": 1000,
+     "finish": 1000,
+     "first_content": null,
+     "first_reasoning": 1000,
+     "first_role": 1000,
+     "first_tool": 1000,
+     "first_visible": 1000,
+     "stream_start": 1000,
+     "usage": 1000
+    },
+    "reasons": [],
+    "terminal": "COMPLETE"
+   },
+   "ok": true
+  },
+  {
+   "category": "negative",
+   "check_count": 7,
+   "checks": [
+    {
+     "detail": "",
+     "name": "close_only_has_close_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "close_only_not_null_service_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "null_only_has_null_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "null_only_not_close_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "health_only_D267_denied",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "health_only_release_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "health_only_ready_no_worker_inventory",
+     "ok": true
+    }
+   ],
+   "expected": "client close, null service and health-only remain distinct denials",
+   "name": "client_close_vs_null_service_evidence",
+   "observed": {
+    "close_reasons": [
+     "client_terminal_state:DISCONNECTED",
+     "client_close_no_release_witness",
+     "cancellation_callback_success_absent",
+     "completion_callback_not_invoked",
+     "admission_lease_not_released"
+    ],
+    "health_decision": "DENY_SERVICE_HEALTH_ONLY",
+    "health_reasons": [
+     "client_terminal_state:HEALTH_ONLY",
+     "service_health_only_not_release_proof",
+     "first_visible_callback_absent",
+     "cancellation_callback_success_absent",
+     "completion_callback_not_invoked",
+     "admission_lease_not_released"
+    ],
+    "null_reasons": [
+     "client_terminal_state:HEALTH_ONLY",
+     "service_evidence_null",
+     "first_visible_callback_absent",
+     "cancellation_callback_success_absent",
+     "completion_callback_not_invoked",
+     "admission_lease_not_released"
+    ]
+   },
+   "ok": true
+  },
+  {
+   "category": "negative",
+   "check_count": 5,
+   "checks": [
+    {
+     "detail": "",
+     "name": "ready_true_with_missing_worker_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "missing_worker_not_distinguishable_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "missing_worker_worker_field_unknown",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "missing_worker_internal_witness_false",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "source_is_available_has_no_worker_check",
+     "ok": true
+    }
+   ],
+   "expected": "missing worker can coexist with ready=true; no release proof",
+   "name": "missing_worker_ready_true",
+   "observed": {
+    "ready_backend": true,
+    "reasons": [
+     "client_terminal_state:INTERRUPTED_ERROR_FRAME",
+     "ready_true_with_missing_worker",
+     "missing_worker_not_distinguishable_from_ready",
+     "cancellation_callback_success_absent",
+     "completion_callback_not_invoked",
+     "admission_lease_not_released"
+    ]
+   },
+   "ok": true
+  },
+  {
+   "category": "negative+math",
+   "check_count": 11,
+   "checks": [
+    {
+     "detail": "",
+     "name": "late_rank_unobservable_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "late_rank_field_unknown",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "window_inside_end_minus_1",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "window_end_open_excluded",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "window_after_end_excluded",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "window_before_start_excluded",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "late_event_outside_window",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "short_window_censored",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "cleanup_bound_is_120s_default",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "keepalive_is_15s_default",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "late_rank_internal_witness_present",
+     "ok": true
+    }
+   ],
+   "expected": "late rank agreement unobservable; [start,end) excludes end",
+   "name": "late_rank_agreement_and_window_boundary",
+   "observed": {
+    "reasons": [
+     "late_rank_agreement_unobservable",
+     "event_at_or_after_open_window_end"
+    ],
+    "window": {
+     "armor_cancel_grace_ns": 100000000,
+     "bound_ns": 120000000000,
+     "censored": false,
+     "end_ns": 120000000000,
+     "event_inside": false,
+     "event_time_ns": 120000000000,
+     "keepalive_ns": 15000000000,
+     "span_ns": 120000000000,
+     "start_ns": 0
+    }
+   },
+   "ok": true
+  },
+  {
+   "category": "negative+guard",
+   "check_count": 9,
+   "checks": [
+    {
+     "detail": "[]",
+     "name": "positive_tape_missing_allow_empty",
+     "ok": true
+    },
+    {
+     "detail": "[]",
+     "name": "positive_tape_checks_all_ok",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "positive_task_join_eligible",
+     "ok": true
+    },
+    {
+     "detail": "['tool_result_receipt', 'ingestion', 'resumed_engine_generation', 'resumed_visible_answer']",
+     "name": "missing_tape_requires_four_continuation_fields",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "missing_tape_task_outcome_TRUE",
+     "ok": true
+    },
+    {
+     "detail": "{'verdict': 'DENY_TASK_INELIGIBLE', 'primary_reason': 'tool_allowed_without_continuation:missing=tool_result_receipt,ingestion,resumed_engine_generation,resumed_visible_answer', 'expected': 'tool_allowed_without_continuation:missing=tool_result_receipt,ingestion,resumed_engine_generation,resumed_visible_answer'}",
+     "name": "missing_tape_task_join_denies_exact_reason",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "missing_tape_continuation_unknown_separate",
+     "ok": true
+    },
+    {
+     "detail": "['tool_allowed_without_continuation:missing=tool_result_receipt,ingestion,resumed_engine_generation,resumed_visible_answer']",
+     "name": "missing_tape_not_task_outcome_failure",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "missing_tape_guard_allowed_and_receipt_present",
+     "ok": true
+    }
+   ],
+   "expected": "task_success=true plus allow receipt but missing continuation -> deny exact",
+   "name": "task_true_missing_guard_continuation",
+   "observed": {
+    "missing_allow": [
+     "tool_result_receipt",
+     "ingestion",
+     "resumed_engine_generation",
+     "resumed_visible_answer"
+    ],
+    "missing_outcome": "TRUE",
+    "missing_primary": "tool_allowed_without_continuation:missing=tool_result_receipt,ingestion,resumed_engine_generation,resumed_visible_answer",
+    "missing_verdict": "DENY_TASK_INELIGIBLE",
+    "positive": "ELIGIBLE_TASK_QUALIFIED_SYNTHETIC_ONLY"
+   },
+   "ok": true
+  },
+  {
+   "category": "gate",
+   "check_count": 11,
+   "checks": [
+    {
+     "detail": "ALLOW_OWNER_ONLY_ISOLATED_REFERENCE_PREFLIGHT_SYNTHETIC_ONLY",
+     "name": "gate_positive_allowed",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "gate_positive_claims",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "gate_positive_owner_sole_operator",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "gate_positive_all_work_release_claim_false",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "gate_positive_unknown_fields_all_unknown",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "gate_shared_denied",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "gate_unreviewed_denied",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "gate_cleanup_denied",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "gate_missing_worker_denied",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "gate_parked_denied",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "gate_guard_missing_denied",
+     "ok": true
+    }
+   ],
+   "expected": "isolated reviewed owner positive; shared/unreviewed/purge/worker/parked/guard denied",
+   "name": "reference_preflight_gate",
+   "observed": {
+    "allow": "ALLOW_OWNER_ONLY_ISOLATED_REFERENCE_PREFLIGHT_SYNTHETIC_ONLY",
+    "cleanup": "DENY_REFERENCE_PREFLIGHT",
+    "guard_missing": "DENY_REFERENCE_PREFLIGHT",
+    "missing_worker": "DENY_REFERENCE_PREFLIGHT",
+    "parked": "DENY_REFERENCE_PREFLIGHT",
+    "shared": "DENY_REFERENCE_PREFLIGHT",
+    "unreviewed": "DENY_REFERENCE_PREFLIGHT"
+   },
+   "ok": true
+  },
+  {
+   "category": "unknown",
+   "check_count": 9,
+   "checks": [
+    {
+     "detail": "",
+     "name": "unknown_fields_unique_and_17",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "unknown_fields_all_have_anchor_and_why",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "client_receipt_contains_no_release_fields",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "health_receipt_contains_no_release_fields",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "complete_assessment_has_exact_field_set",
+     "ok": true
+    },
+    {
+     "detail": "[]",
+     "name": "all_unknown_field_claims_rejected",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "reference_window_answer_public_no",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "reference_window_unknown_count",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "cleanup_paths_no_unrelated_required",
+     "ok": true
+    }
+   ],
+   "expected": "17 exact release fields unknown; any claimed-known rejected",
+   "name": "exact_unknown_field_set",
+   "observed": {
+    "reference_window_answer": {
+     "cleanup_paths": [
+      {
+       "path": "per-request cancel flag (SseState::Drop/fail)",
+       "proves_release": false,
+       "source": "http.rs:1578-1582,1715-1724",
+       "touches_unrelated_clients": false,
+       "why": "sets only request cancel flag; no completion/worker observation"
+      },
+      {
+       "path": "internal cancel-step completion callback",
+       "proves_release": true,
+       "scope": "stateless non-parked active sequence; internal only, not public",
+       "source": "ffi.rs:3257-3328,2337-2369; scheduler.rs:1339-1343",
+       "touches_unrelated_clients": false,
+       "why": "cancel step status Ok precedes PendingCancel::complete and lease release"
+      },
+      {
+       "path": "session parking (park_on_finish)",
+       "proves_release": false,
+       "source": "http.rs:431; ffi.rs:3134-3208,3173",
+       "touches_unrelated_clients": false,
+       "why": "completion callback with parked=true runs before ParkedSeq insertion; lease/sequence retained"
+      },
+      {
+       "path": "QueueControl::DiscardSession",
+       "proves_release": false,
+       "source": "ffi.rs:4543,4867-4871; scheduler.rs:984-986",
+       "touches_unrelated_clients": false,
+       "why": "internal async control with no completion acknowledgement; not public"
+      },
+      {
+       "path": "per-user purge / admin revocation",
+       "proves_release": false,
+       "source": "scheduler.rs:993-1013; ffi.rs:4546-4630,4733-4783",
+       "touches_unrelated_clients": true,
+       "why": "cancels/clears all sessions/speculation/queues for user; failure can mark backend broken"
+      },
+      {
+       "path": "global FfiBackend shutdown/drop",
+       "proves_release": true,
+       "scope": "all clients in that backend/process",
+       "source": "ffi.rs:1914-1949; main.rs:560-575",
+       "touches_unrelated_clients": true,
+       "why": "joins worker and destroys engine; cannot be used while unrelated clients share process"
+      }
+     ],
+     "existing_source_supported_internal_sequence_witness": true,
+     "existing_source_supported_public_way": false,
+     "original_reference_window_public_release_proof": false,
+     "source_supported_way_without_unrelated_clients": "ONLY_IF_DEDICATED_ISOLATED_BACKEND_PROCESS_HAS_NO_UNRELATED_CLIENTS_AND_OWNER_TEARS_DOWN",
+     "unknown_field_count": 17,
+     "unknown_fields": [
+      "worker_thread_present",
+      "worker_thread_joined_or_destroyed",
+      "worker_queue_depth",
+      "active_sequence_count",
+      "pending_cancel_count",
+      "parked_session_count",
+      "engine_sequence_released",
+      "per_request_cancel_step_status",
+      "per_request_completion_callback_invoked",
+      "per_request_admission_lease_released",
+      "rank_agreement_state",
+      "per_rank_ready_inventory",
+      "late_rank_agreement_time",
+      "speculator_residual_state",
+      "prefix_cache_residual_state",
+      "backend_broken_or_panic_state",
+      "service_release_watermark"
+     ]
+    },
+    "unknown_fields": [
+     "worker_thread_present",
+     "worker_thread_joined_or_destroyed",
+     "worker_queue_depth",
+     "active_sequence_count",
+     "pending_cancel_count",
+     "parked_session_count",
+     "engine_sequence_released",
+     "per_request_cancel_step_status",
+     "per_request_completion_callback_invoked",
+     "per_request_admission_lease_released",
+     "rank_agreement_state",
+     "per_rank_ready_inventory",
+     "late_rank_agreement_time",
+     "speculator_residual_state",
+     "prefix_cache_residual_state",
+     "backend_broken_or_panic_state",
+     "service_release_watermark"
+    ]
+   },
+   "ok": true
+  },
+  {
+   "category": "coverage",
+   "check_count": 7,
+   "checks": [
+    {
+     "detail": "",
+     "name": "milestone_present:public_request_bytes_complete",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "milestone_present:first_visible_callback",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "milestone_present:allow_receipt",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "milestone_present:no_further_output",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "milestone_present:cancellation_callback_success",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "milestone_present:late_rank_agreement",
+     "ok": true
+    },
+    {
+     "detail": "",
+     "name": "milestone_present:missing_worker",
+     "ok": true
+    }
+   ],
+   "expected": "all dispatched milestones explicitly represented",
+   "name": "required_lifecycle_milestones",
+   "observed": {
+    "milestones": [
+     "public_request_bytes_complete",
+     "first_visible_callback",
+     "allow_receipt",
+     "no_further_output",
+     "cancellation_callback_success",
+     "late_rank_agreement",
+     "missing_worker"
+    ]
+   },
+   "ok": true
+  }
+ ],
+ "claims": {
+  "agent_approved": false,
+  "authorized": false,
+  "evidence_level": "L2",
+  "owner_approved": false,
+  "qualified": false,
+  "synthetic_only": true
+ },
+ "cost_scope": "python stdlib + read-only assigned D267/D253 modules; synthetic bytes/ticks only; no service/socket/signal",
+ "milestones": [
+  "public_request_bytes_complete",
+  "first_visible_callback",
+  "allow_receipt",
+  "no_further_output",
+  "cancellation_callback_success",
+  "late_rank_agreement",
+  "missing_worker"
+ ],
+ "reference_preflight_gate_summary": {
+  "agent_approved": false,
+  "all_work_released_claim_allowed": false,
+  "owner_sole_operator": true,
+  "release_scope": "isolated_owner_process_teardown_only_no_shared_clients",
+  "verdict": "ALLOW_OWNER_ONLY_ISOLATED_REFERENCE_PREFLIGHT_SYNTHETIC_ONLY"
+ },
+ "reference_window_answer": {
+  "cleanup_paths": [
+   {
+    "path": "per-request cancel flag (SseState::Drop/fail)",
+    "proves_release": false,
+    "source": "http.rs:1578-1582,1715-1724",
+    "touches_unrelated_clients": false,
+    "why": "sets only request cancel flag; no completion/worker observation"
+   },
+   {
+    "path": "internal cancel-step completion callback",
+    "proves_release": true,
+    "scope": "stateless non-parked active sequence; internal only, not public",
+    "source": "ffi.rs:3257-3328,2337-2369; scheduler.rs:1339-1343",
+    "touches_unrelated_clients": false,
+    "why": "cancel step status Ok precedes PendingCancel::complete and lease release"
+   },
+   {
+    "path": "session parking (park_on_finish)",
+    "proves_release": false,
+    "source": "http.rs:431; ffi.rs:3134-3208,3173",
+    "touches_unrelated_clients": false,
+    "why": "completion callback with parked=true runs before ParkedSeq insertion; lease/sequence retained"
+   },
+   {
+    "path": "QueueControl::DiscardSession",
+    "proves_release": false,
+    "source": "ffi.rs:4543,4867-4871; scheduler.rs:984-986",
+    "touches_unrelated_clients": false,
+    "why": "internal async control with no completion acknowledgement; not public"
+   },
+   {
+    "path": "per-user purge / admin revocation",
+    "proves_release": false,
+    "source": "scheduler.rs:993-1013; ffi.rs:4546-4630,4733-4783",
+    "touches_unrelated_clients": true,
+    "why": "cancels/clears all sessions/speculation/queues for user; failure can mark backend broken"
+   },
+   {
+    "path": "global FfiBackend shutdown/drop",
+    "proves_release": true,
+    "scope": "all clients in that backend/process",
+    "source": "ffi.rs:1914-1949; main.rs:560-575",
+    "touches_unrelated_clients": true,
+    "why": "joins worker and destroys engine; cannot be used while unrelated clients share process"
+   }
+  ],
+  "existing_source_supported_internal_sequence_witness": true,
+  "existing_source_supported_public_way": false,
+  "original_reference_window_public_release_proof": false,
+  "source_supported_way_without_unrelated_clients": "ONLY_IF_DEDICATED_ISOLATED_BACKEND_PROCESS_HAS_NO_UNRELATED_CLIENTS_AND_OWNER_TEARS_DOWN",
+  "unknown_field_count": 17,
+  "unknown_fields": [
+   "worker_thread_present",
+   "worker_thread_joined_or_destroyed",
+   "worker_queue_depth",
+   "active_sequence_count",
+   "pending_cancel_count",
+   "parked_session_count",
+   "engine_sequence_released",
+   "per_request_cancel_step_status",
+   "per_request_completion_callback_invoked",
+   "per_request_admission_lease_released",
+   "rank_agreement_state",
+   "per_rank_ready_inventory",
+   "late_rank_agreement_time",
+   "speculator_residual_state",
+   "prefix_cache_residual_state",
+   "backend_broken_or_panic_state",
+   "service_release_watermark"
+  ]
+ },
+ "schema": "halomesh-d306-lifecycle-v1",
+ "source_anchors": [
+  {
+   "fact": "public request bytes complete boundary",
+   "file": "H/src/http.rs",
+   "line": 454,
+   "ok": true,
+   "snippet": "async fn read_body(req: Request, limit: usize) -> Result<Bytes, ApiError> {"
+  },
+  {
+   "fact": "client stream Drop",
+   "file": "H/src/http.rs",
+   "line": 1578,
+   "ok": true,
+   "snippet": "impl Drop for SseState {"
+  },
+  {
+   "fact": "Drop sets only the per-request cancel flag",
+   "file": "H/src/http.rs",
+   "line": 1580,
+   "ok": true,
+   "snippet": "self.cancel.store(true, Ordering::Release);"
+  },
+  {
+   "fact": "terminal fail path",
+   "file": "H/src/http.rs",
+   "line": 1715,
+   "ok": true,
+   "snippet": "fn fail(&mut self, message: &str, kind: &str, code: u16) {"
+  },
+  {
+   "fact": "fail sets cancel",
+   "file": "H/src/http.rs",
+   "line": 1716,
+   "ok": true,
+   "snippet": "self.cancel.store(true, Ordering::Release);"
+  },
+  {
+   "fact": "fail queues only an error frame",
+   "file": "H/src/http.rs",
+   "line": 1721,
+   "ok": true,
+   "snippet": ".push_back(Bytes::from(sse_error_frame(message, kind, code)));"
+  },
+  {
+   "fact": "Armor gate failure fails stream",
+   "file": "H/src/http.rs",
+   "line": 1909,
+   "ok": true,
+   "snippet": "self.fail(&message, failure.kind(), failure.status().as_u16());"
+  },
+  {
+   "fact": "pending tool events held until after allow",
+   "file": "H/src/http.rs",
+   "line": 1916,
+   "ok": true,
+   "snippet": "let pending = std::mem::take(&mut self.pending_tool_events);"
+  },
+  {
+   "fact": "finish chunk after Armor allow",
+   "file": "H/src/http.rs",
+   "line": 1921,
+   "ok": true,
+   "snippet": "self.push_json(finish_chunk(&self.meta, finish_reason));"
+  },
+  {
+   "fact": "DONE queued after finish/usage",
+   "file": "H/src/http.rs",
+   "line": 1940,
+   "ok": true,
+   "snippet": "self.queue.push_back(Bytes::from(\"data: [DONE]\\n\\n\"));"
+  },
+  {
+   "fact": "idle timeout terminal error frame",
+   "file": "H/src/http.rs",
+   "line": 2063,
+   "ok": true,
+   "snippet": "self.fail(\"stream idle timeout\", \"timeout\", 504);"
+  },
+  {
+   "fact": "/ready handler",
+   "file": "H/src/http.rs",
+   "line": 335,
+   "ok": true,
+   "snippet": "async fn ready(State(state): State<AppState>) -> (StatusCode, Json<Value>) {"
+  },
+  {
+   "fact": "/ready backend boolean",
+   "file": "H/src/http.rs",
+   "line": 346,
+   "ok": true,
+   "snippet": "\"backend\": backend,"
+  },
+  {
+   "fact": "/ready armor boolean",
+   "file": "H/src/http.rs",
+   "line": 347,
+   "ok": true,
+   "snippet": "\"armor\": state.armor.is_available(),"
+  },
+  {
+   "fact": "/ready audio boolean",
+   "file": "H/src/http.rs",
+   "line": 348,
+   "ok": true,
+   "snippet": "\"audio\": state.audio.is_available(),"
+  },
+  {
+   "fact": "Armor cancel grace bound",
+   "file": "H/src/http.rs",
+   "line": 623,
+   "ok": true,
+   "snippet": "const ARMOR_CANCEL_GRACE_MS: u64 = 100;"
+  },
+  {
+   "fact": "bounded wait; blocking worker may outlive grace",
+   "file": "H/src/http.rs",
+   "line": 684,
+   "ok": true,
+   "snippet": "let _ = tokio::time::timeout(Duration::from_millis(ARMOR_CANCEL_GRACE_MS), &mut handle)"
+  },
+  {
+   "fact": "single fail-closed Armor gate",
+   "file": "H/src/http.rs",
+   "line": 758,
+   "ok": true,
+   "snippet": "async fn armor_gate("
+  },
+  {
+   "fact": "Armor allow receipt path",
+   "file": "H/src/http.rs",
+   "line": 790,
+   "ok": true,
+   "snippet": "Ok(ArmorVerdict::Allow) => (0, ARMOR_FAIL_NONE),"
+  },
+  {
+   "fact": "final Armor allow decision",
+   "file": "H/src/http.rs",
+   "line": 794,
+   "ok": true,
+   "snippet": "match halomesh_core::armor_final_decision(armor_decision, has_calls, verdict, failure) {"
+  },
+  {
+   "fact": "default idle timeout",
+   "file": "H/src/http.rs",
+   "line": 77,
+   "ok": true,
+   "snippet": "stream_idle_timeout: Duration::from_secs(120),"
+  },
+  {
+   "fact": "default keepalive",
+   "file": "H/src/http.rs",
+   "line": 78,
+   "ok": true,
+   "snippet": "stream_keepalive: Duration::from_secs(15),"
+  },
+  {
+   "fact": "session header requests parking",
+   "file": "H/src/http.rs",
+   "line": 431,
+   "ok": true,
+   "snippet": "park_on_finish: true,"
+  },
+  {
+   "fact": "/metrics route",
+   "file": "H/src/http.rs",
+   "line": 2632,
+   "ok": true,
+   "snippet": "async fn metrics(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {"
+  },
+  {
+   "fact": "/metrics only renders scalar metrics",
+   "file": "H/src/http.rs",
+   "line": 2634,
+   "ok": true,
+   "snippet": "let mut response = (StatusCode::OK, state.metrics.render_prometheus()).into_response();"
+  },
+  {
+   "fact": "world size constant",
+   "file": "H/src/ffi.rs",
+   "line": 56,
+   "ok": true,
+   "snippet": "pub const HM_ENGINE_WORLD_SIZE: u16 = 3;"
+  },
+  {
+   "fact": "rank-0 constant",
+   "file": "H/src/ffi.rs",
+   "line": 111,
+   "ok": true,
+   "snippet": "pub const HM_ENGINE_WORLD_RANK: u32 = 0;"
+  },
+  {
+   "fact": "token event definition",
+   "file": "H/src/ffi.rs",
+   "line": 275,
+   "ok": true,
+   "snippet": "pub struct HmTokenEvent {"
+  },
+  {
+   "fact": "completion guard",
+   "file": "H/src/ffi.rs",
+   "line": 1259,
+   "ok": true,
+   "snippet": "impl Drop for GuardedCompletion {"
+  },
+  {
+   "fact": "abandoned completion only marks broken",
+   "file": "H/src/ffi.rs",
+   "line": 1262,
+   "ok": true,
+   "snippet": "self.broken.store(true, Ordering::Release);"
+  },
+  {
+   "fact": "completion callback entry",
+   "file": "H/src/ffi.rs",
+   "line": 1401,
+   "ok": true,
+   "snippet": "fn complete_job(mut job: Job, result: Result<BatchResult, BackendError>, parked: bool) {"
+  },
+  {
+   "fact": "parked bit passed to completion callback",
+   "file": "H/src/ffi.rs",
+   "line": 1403,
+   "ok": true,
+   "snippet": "completion.complete(BackendCompletion { result, parked });"
+  },
+  {
+   "fact": "private engine worker handle",
+   "file": "H/src/ffi.rs",
+   "line": 1898,
+   "ok": true,
+   "snippet": "worker: Mutex<Option<std::thread::JoinHandle<()>>>,"
+  },
+  {
+   "fact": "global backend teardown",
+   "file": "H/src/ffi.rs",
+   "line": 1914,
+   "ok": true,
+   "snippet": "impl Drop for FfiBackend {"
+  },
+  {
+   "fact": "teardown closes queue",
+   "file": "H/src/ffi.rs",
+   "line": 1927,
+   "ok": true,
+   "snippet": "self.queue.shutdown();"
+  },
+  {
+   "fact": "teardown joins worker",
+   "file": "H/src/ffi.rs",
+   "line": 1940,
+   "ok": true,
+   "snippet": "let _ = handle.join();"
+  },
+  {
+   "fact": "lazy worker start",
+   "file": "H/src/ffi.rs",
+   "line": 2115,
+   "ok": true,
+   "snippet": "fn start_worker(&self) -> Result<(), BackendError> {"
+  },
+  {
+   "fact": "async submission",
+   "file": "H/src/ffi.rs",
+   "line": 2175,
+   "ok": true,
+   "snippet": "fn submit_async_inner("
+  },
+  {
+   "fact": "submission starts worker",
+   "file": "H/src/ffi.rs",
+   "line": 2207,
+   "ok": true,
+   "snippet": "self.start_worker()?;"
+  },
+  {
+   "fact": "pending cancel owns job completion",
+   "file": "H/src/ffi.rs",
+   "line": 2337,
+   "ok": true,
+   "snippet": "struct PendingCancel {"
+  },
+  {
+   "fact": "pending cancel success path",
+   "file": "H/src/ffi.rs",
+   "line": 2345,
+   "ok": true,
+   "snippet": "fn complete(self) {"
+  },
+  {
+   "fact": "cancel success invokes completion callback",
+   "file": "H/src/ffi.rs",
+   "line": 2350,
+   "ok": true,
+   "snippet": "completion.complete(BackendCompletion {"
+  },
+  {
+   "fact": "session parking",
+   "file": "H/src/ffi.rs",
+   "line": 3134,
+   "ok": true,
+   "snippet": "fn park_seq(&mut self, mut seq: ActiveSeq, result: BatchResult) -> Option<PendingCancel> {"
+  },
+  {
+   "fact": "parked completion callback before ParkedSeq retained",
+   "file": "H/src/ffi.rs",
+   "line": 3173,
+   "ok": true,
+   "snippet": "complete_job(job, Ok(result), true);"
+  },
+  {
+   "fact": "terminal drain",
+   "file": "H/src/ffi.rs",
+   "line": 3214,
+   "ok": true,
+   "snippet": "fn drain_terminals("
+  },
+  {
+   "fact": "parking condition",
+   "file": "H/src/ffi.rs",
+   "line": 3229,
+   "ok": true,
+   "snippet": "&& seq.park_on_finish"
+  },
+  {
+   "fact": "cancel-step execution",
+   "file": "H/src/ffi.rs",
+   "line": 3257,
+   "ok": true,
+   "snippet": "fn execute_cancels(&mut self, pending: &mut Vec<PendingCancel>) -> Option<BackendError> {"
+  },
+  {
+   "fact": "HM cancel step kind",
+   "file": "H/src/ffi.rs",
+   "line": 3289,
+   "ok": true,
+   "snippet": "slot.kind = HM_STEP_KIND_CANCEL;"
+  },
+  {
+   "fact": "complete only after step status Ok",
+   "file": "H/src/ffi.rs",
+   "line": 3307,
+   "ok": true,
+   "snippet": "item.complete();"
+  },
+  {
+   "fact": "cancel-step failure marks broken",
+   "file": "H/src/ffi.rs",
+   "line": 3311,
+   "ok": true,
+   "snippet": "self.broken.store(true, Ordering::Release);"
+  },
+  {
+   "fact": "staged cancel success",
+   "file": "H/src/ffi.rs",
+   "line": 3348,
+   "ok": true,
+   "snippet": "fn complete_staged_cancels(&mut self) {"
+  },
+  {
+   "fact": "staged cancel completes",
+   "file": "H/src/ffi.rs",
+   "line": 3350,
+   "ok": true,
+   "snippet": "item.complete();"
+  },
+  {
+   "fact": "staged cancel failure",
+   "file": "H/src/ffi.rs",
+   "line": 3354,
+   "ok": true,
+   "snippet": "fn fail_staged_cancels(&mut self, err: &BackendError) {"
+  },
+  {
+   "fact": "purge acknowledgement path",
+   "file": "H/src/ffi.rs",
+   "line": 4733,
+   "ok": true,
+   "snippet": "fn purge_sessions_ack("
+  },
+  {
+   "fact": "missing worker path",
+   "file": "H/src/ffi.rs",
+   "line": 4750,
+   "ok": true,
+   "snippet": "if !started {"
+  },
+  {
+   "fact": "no-scope purge",
+   "file": "H/src/ffi.rs",
+   "line": 4751,
+   "ok": true,
+   "snippet": "if canonical_scope == 0 {"
+  },
+  {
+   "fact": "missing worker returns Ok(0)",
+   "file": "H/src/ffi.rs",
+   "line": 4752,
+   "ok": true,
+   "snippet": "return Ok(0);"
+  },
+  {
+   "fact": "purge bounded wait",
+   "file": "H/src/ffi.rs",
+   "line": 4777,
+   "ok": true,
+   "snippet": "match rx.recv_timeout(self.purge_timeout) {"
+  },
+  {
+   "fact": "purge timeout marks broken",
+   "file": "H/src/ffi.rs",
+   "line": 4780,
+   "ok": true,
+   "snippet": "self.broken.store(true, Ordering::Release);"
+  },
+  {
+   "fact": "availability check",
+   "file": "H/src/ffi.rs",
+   "line": 4788,
+   "ok": true,
+   "snippet": "fn is_available(&self) -> bool {"
+  },
+  {
+   "fact": "availability broken check",
+   "file": "H/src/ffi.rs",
+   "line": 4789,
+   "ok": true,
+   "snippet": "if self.broken.load(Ordering::Acquire) {"
+  },
+  {
+   "fact": "availability health check",
+   "file": "H/src/ffi.rs",
+   "line": 4792,
+   "ok": true,
+   "snippet": "if let Some(health) = self.engine_health {"
+  },
+  {
+   "fact": "availability can be true with worker absent",
+   "file": "H/src/ffi.rs",
+   "line": 4801,
+   "ok": true,
+   "snippet": "true"
+  },
+  {
+   "fact": "discard parked session control",
+   "file": "H/src/ffi.rs",
+   "line": 4867,
+   "ok": true,
+   "snippet": "fn discard_parked_session(&self, key: SessionKey) {"
+  },
+  {
+   "fact": "discard is async with no completion ack",
+   "file": "H/src/ffi.rs",
+   "line": 4870,
+   "ok": true,
+   "snippet": ".push_control(QueueControl::DiscardSession { key });"
+  },
+  {
+   "fact": "internal running count (not routed)",
+   "file": "H/src/scheduler.rs",
+   "line": 948,
+   "ok": true,
+   "snippet": "pub fn running(&self) -> u32 {"
+  },
+  {
+   "fact": "scheduler discard",
+   "file": "H/src/scheduler.rs",
+   "line": 984,
+   "ok": true,
+   "snippet": "pub fn discard_parked_session(&self, key: crate::session::SessionKey) {"
+  },
+  {
+   "fact": "per-user purge",
+   "file": "H/src/scheduler.rs",
+   "line": 993,
+   "ok": true,
+   "snippet": "pub fn purge_user(&self, user_id: u32) -> usize {"
+  },
+  {
+   "fact": "checked per-user purge",
+   "file": "H/src/scheduler.rs",
+   "line": 1000,
+   "ok": true,
+   "snippet": "pub fn try_purge_user("
+  },
+  {
+   "fact": "submission driver",
+   "file": "H/src/scheduler.rs",
+   "line": 1228,
+   "ok": true,
+   "snippet": "pub fn submit_async_with_prefix_hints("
+  },
+  {
+   "fact": "completion driver",
+   "file": "H/src/scheduler.rs",
+   "line": 1339,
+   "ok": true,
+   "snippet": "let driver: BackendCompletionFn = Box::new(move |outcome: BackendCompletion| {"
+  },
+  {
+   "fact": "lease release conditional",
+   "file": "H/src/scheduler.rs",
+   "line": 1340,
+   "ok": true,
+   "snippet": "if !outcome.parked {"
+  },
+  {
+   "fact": "lease released only when not parked",
+   "file": "H/src/scheduler.rs",
+   "line": 1341,
+   "ok": true,
+   "snippet": "completion_lease.release();"
+  },
+  {
+   "fact": "session header",
+   "file": "H/src/session.rs",
+   "line": 8,
+   "ok": true,
+   "snippet": "pub const SESSION_HEADER: &str = \"x-halomesh-session-id\";"
+  },
+  {
+   "fact": "park flag",
+   "file": "H/src/session.rs",
+   "line": 39,
+   "ok": true,
+   "snippet": "pub park_on_finish: bool,"
+  },
+  {
+   "fact": "speculator purge is per user",
+   "file": "H/src/speculation.rs",
+   "line": 291,
+   "ok": true,
+   "snippet": "pub fn purge_user(&mut self, user_id: u32) -> usize {"
+  },
+  {
+   "fact": "finish writer",
+   "file": "H/src/wire.rs",
+   "line": 2198,
+   "ok": true,
+   "snippet": "pub fn finish_chunk(meta: &ChunkMeta, finish_reason: &str) -> String {"
+  },
+  {
+   "fact": "usage writer",
+   "file": "H/src/wire.rs",
+   "line": 2215,
+   "ok": true,
+   "snippet": "pub fn usage_chunk("
+  },
+  {
+   "fact": "error frame writer",
+   "file": "H/src/wire.rs",
+   "line": 2243,
+   "ok": true,
+   "snippet": "pub fn sse_error_frame(message: &str, kind: &str, code: u16) -> String {"
+  },
+  {
+   "fact": "no rank in HmTokenEvent",
+   "file": "H/src/ffi.rs",
+   "line": 275,
+   "ok": true,
+   "snippet": "pub struct HmTokenEvent {\n    pub seq_id: u32,\n    pub token_id: u32,\n    pub index: u32,\n    pub flags: u32,\n    pub step_id: u64,\n    pub text: *const u8,\n    pub text_len: u32,\n    pub slot_index: u32,\n}"
+  },
+  {
+   "fact": "/ready surface",
+   "file": "H/src/http.rs",
+   "line": 335,
+   "ok": true,
+   "snippet": "        Json(json!({\n            \"status\": if backend { \"ready\" } else { \"not_ready\" },\n            \"backend\": backend,\n            \"armor\": state.armor.is_available(),\n            \"audio\": state.audio.is_available(),\n        })),"
+  },
+  {
+   "fact": "no release fields",
+   "file": "H/src/metrics.rs",
+   "line": 83,
+   "ok": true,
+   "snippet": "MetricsSnapshot"
+  }
+ ],
+ "source_ok": true,
+ "totals": {
+  "cases": 19,
+  "checks": 206,
+  "failures": 0,
+  "ok": true
+ }
+}

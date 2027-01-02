@@ -1,0 +1,108 @@
+--- a/runtime/src/decision_capture.hpp
++++ b/runtime/src/decision_capture.hpp
+@@ -20,7 +20,8 @@
+ inline constexpr uint32_t kMaxDecisions = 576u; // kSpecBatchRows
+ inline constexpr uint32_t kPickBytes = 6u; // float score + uint16 local over wire
+ inline constexpr uint32_t kTierABytes = 0u; // extra wire bytes, see record
+-// Upper bound for one complete record JSON, excluding the NUL terminator.
++// Upper bound for one complete record JSON, excluding the NUL terminator
++// (all-fields-max width measured 1060 B by controls/max_one).
+ inline constexpr size_t kMaxDecisionJsonBytes = 1088u;
+ 
+ inline uint64_t mix64(uint64_t x) {
+@@ -151,9 +152,11 @@
+             n += size_t(r);
+         };
+         put("{\"o\":%u,\"r\":%u,\"s\":%u,\"g\":%llu,\"sl\":%u,\"es\":%u,"
+-            "\"seq\":%u,\"st\":%llu,\"ss\":%u,",
++            "\"seq\":%u,\"st\":%llu,\"ss\":%u,"
++            "\"run\":\"%016llx\",\"emitted_in_run\":%u,",
+             d.emitted, d.rank, d.slot, (unsigned long long)d.alloc_gen, d.slot_index,
+-            d.engine_slot, d.seq_id, (unsigned long long)d.step_id, d.step_seq);
++            d.engine_slot, d.seq_id, (unsigned long long)d.step_id, d.step_seq,
++            (unsigned long long)d.run, unsigned(d.emitted_in_run));
+         put("\"in\":{\"pl\":%u,\"ph\":[\"%016llx\",\"%016llx\"],\"pos\":%u,\"tok\":%u,"
+             "\"k\":%u,\"fl\":%u,\"msk\":%u,\"row\":%u,\"rows\":%u,\"off\":%u,\"cnt\":%u,",
+             d.prior_len, (unsigned long long)d.prior_lo, (unsigned long long)d.prior_hi,
+--- a/runtime/src/spec_telemetry.hpp
++++ b/runtime/src/spec_telemetry.hpp
+@@ -2370,20 +2370,20 @@
+         if (scratch.prefill.any()) write_observed(out, "prefill", scratch.prefill);
+         if (synthetic_decisions && dec_n) {
+             size_t json_bytes = 0;
+-            bool fits = !out.overflow;
+-            for (uint32_t i = 0; i < dec_n && fits; ++i) {
++            bool render_ok = !out.overflow;
++            for (uint32_t i = 0; i < dec_n && render_ok; ++i) {
+                 const size_t dlen = dec_cap::render_json(nullptr, 0u, dec[i]);
+-                if (!dlen || dlen > dec_cap::kMaxDecisionJsonBytes ||
+-                    dlen > kMaxRecordBytes - json_bytes) {
+-                    fits = false;
++                if (!dlen || dlen > dec_cap::kMaxDecisionJsonBytes) {
++                    render_ok = false;
+                     break;
+                 }
+                 json_bytes += dlen;
+             }
+             const size_t overhead = (sizeof(",\"decisions\":[") - 1u) +
+                                     (dec_n > 1u ? size_t(dec_n - 1u) : 0u) + 1u + 2u;
+-            if (fits && out.size + overhead <= kMaxRecordBytes &&
+-                json_bytes <= kMaxRecordBytes - out.size - overhead) {
++            const uint64_t need = uint64_t(out.size) + uint64_t(overhead) +
++                                  uint64_t(json_bytes);
++            if (render_ok && need <= uint64_t(kMaxRecordBytes)) {
+                 out.puts(",\"decisions\":[");
+                 char buf[dec_cap::kMaxDecisionJsonBytes];
+                 for (uint32_t i = 0; i < dec_n; ++i) {
+@@ -2396,14 +2396,35 @@
+                     out.append(buf, dlen);
+                 }
+                 if (!out.overflow) out.put(']');
+-            } else if (!out.overflow && !step_v2_base()) {
+-                // Fail closed: omit optional decisions and keep the base frame v1.
+-                for (size_t i = 0; i + 4u <= out.size && i < 64u; ++i) {
+-                    if (std::memcmp(out.data + i, ".v2\"", 4) == 0) {
+-                        out.data[i + 2u] = '1';
+-                        break;
++            } else if (!out.overflow) {
++                // Explicit refusal: keep the base accounting frame intact even
++                // when the decision array cannot fit the 64 KiB line bound.
++                if (!step_v2_base()) {
++                    for (size_t i = 0; i + 4u <= out.size && i < 64u; ++i) {
++                        if (std::memcmp(out.data + i, ".v2\"", 4) == 0) {
++                            out.data[i + 2u] = '1';
++                            break;
++                        }
+                     }
+                 }
++                char mark[128];
++                const uint64_t reported =
++                    render_ok ? need : uint64_t(kMaxRecordBytes) + 1u;
++                const int mlen = std::snprintf(
++                    mark, sizeof(mark),
++                    ",\"decisions_refused\":{\"count\":%u,\"need_bytes\":%llu,"
++                    "\"limit_bytes\":%u}",
++                    dec_n, (unsigned long long)reported, unsigned(kMaxRecordBytes));
++                const size_t room =
++                    out.size + 2u <= kMaxRecordBytes ? kMaxRecordBytes - out.size - 2u : 0u;
++                if (mlen > 0 && size_t(mlen) <= room) {
++                    out.append(mark, size_t(mlen));
++                } else {
++                    const int mshort = std::snprintf(mark, sizeof(mark),
++                                                      ",\"decisions_refused\":%u", dec_n);
++                    if (mshort > 0 && size_t(mshort) <= room)
++                        out.append(mark, size_t(mshort));
++                }
+             }
+         }
+         out.puts("}\n");
+@@ -2760,7 +2781,8 @@
+     void build_step(uint64_t engine_steps, int status, uint64_t end_ns_override, bool &emitted) {
+         emitted = false;
+         if (!scratch.active) return;
+-        if (scratch.record_count == 0u && status == 0 && !scratch.draft_work) {
++        if (scratch.record_count == 0u && status == 0 && !scratch.draft_work &&
++            !(synthetic_decisions && dec_n != 0u)) {
+             // The step emits nothing, but refused streams and unmatched
+             // observations still happened on it: keep them in the census instead
+             // of dropping them with the scratch record.

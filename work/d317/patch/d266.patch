@@ -1,0 +1,238 @@
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -469,19 +469,37 @@
+     return -logf(-logf((float(h)+.5f)*0x1p-64f));
+ }
+ Rng filtered_rng(uint64_t seed, uint64_t step, uint32_t sequence, uint32_t position);
++struct SeqState;
+ struct TokenHistory {
+     static constexpr uint32_t capacity = 65536;
+     std::vector<uint32_t> tokens, previous, latest;
+     uint32_t end = 0, begin = 0;
+     uint32_t at(uint32_t pos) const { return tokens[pos % capacity]; }
+     void append(uint32_t token, bool index = true, bool capture_chain = false);
+-    uint64_t chain_lo = 0, chain_hi = 0; // D222 rolling prompt+commit identity
++    // D266: full ordered [0,end) identity. chain_state: 0 unstarted/off,
++    // 1 exact from pos 0, 2 origin unknown (late opt-in/partial ring).
++    uint64_t chain_lo = 0, chain_hi = 0;
++    uint64_t chain_owner = 0;
++    uint8_t chain_state = 0;
++    SeqState *view_owner = nullptr; // request view expires on committed append
++    void reset_ring() {
++        tokens.clear();
++        previous.clear();
++        latest.clear();
++        end = begin = 0;
++        key = 0;
++        chain_lo = chain_hi = chain_owner = 0;
++        chain_state = 0;
++        view_owner = nullptr;
++    }
+     void scrub() {
+         scrub_host_vec(tokens, false);
+         scrub_host_vec(previous, false);
+         scrub_host_vec(latest, false);
+         end = begin = 0;
+-        chain_lo = chain_hi = 0;
++        chain_lo = chain_hi = chain_owner = 0;
++        chain_state = 0;
++        view_owner = nullptr;
+         explicit_bzero(&key, sizeof(key));
+     }
+ private:
+@@ -558,10 +576,31 @@
+     }
+ };
+ bool vision_key(const ImageStore &image, const PrefixDigest &manifest, unsigned policy, PrefixDigest &key);
++// D266 request-local scope view: a mutable read (decision payload) sees 0 once
++// the view is closed; const reads (parked/purge/checkpoint keys) keep owner.
++// open points at SeqState::prefix_view_active; null keys are always persistent.
++struct PrefixScope {
++    uint64_t owner = 0;
++    bool *open = nullptr;
++    PrefixScope() = default;
++    explicit PrefixScope(uint64_t v) : owner(v) {}
++    PrefixScope &operator=(uint64_t v) { owner = v; return *this; }
++    void bind(uint64_t v) { owner = v; }
++    void reopen() { if (open) *open = true; }
++    void close() { if (open) *open = false; }
++    uint64_t persistent() const { return owner; }
++    operator uint64_t() const { return owner; }
++    operator uint64_t() { return (open && !*open) ? 0 : owner; }
++};
+ struct PrefixKey {
+-    uint64_t scope = 0;
++    PrefixScope scope;
+     PrefixDigest digest{};
+-    bool operator==(const PrefixKey &) const = default;
++    PrefixKey() = default;
++    explicit PrefixKey(uint64_t s) : scope(s) {}
++    PrefixKey(uint64_t s, const PrefixDigest &d) : scope(s), digest(d) {}
++    bool operator==(const PrefixKey &o) const {
++        return scope.persistent() == o.scope.persistent() && digest == o.digest;
++    }
+ };
+ struct PrefixCheckpoint {
+     PrefixKey key;
+@@ -570,6 +609,11 @@
+     int64_t eng_hist[3] = {-1, -1, -1};
+     uint32_t token_end = 0;
+     std::vector<uint32_t> tail;
++    // D266 opt-in full-history identity; zero unless synthetic capture is on
++    // and the source history started from known pos 0 under the same owner.
++    uint64_t hist_lo = 0, hist_hi = 0, hist_owner = 0;
++    uint32_t hist_end = 0;
++    uint8_t hist_valid = 0;
+ };
+ struct PromptBaseline {
+     uint64_t scope = 0;
+@@ -604,6 +648,24 @@
+     uint32_t prefix_start = 0;
+     uint32_t prefix_end = 0;
+     PrefixCuts cuts{};
++    uint32_t prefix_view_until = 0;
++    bool prefix_view_active = false;
++    void open_prefix_view(uint32_t pos, uint32_t count, uint32_t target) {
++        prefix.scope.open = &prefix_view_active;
++        prefix_view_active = true;
++        prefix_view_until = std::max(target, pos + (count ? count : 1u));
++        prefix.scope.reopen();
++        history.view_owner = this;
++    }
++    void consume_prefix_view() {
++        prefix_view_active = false;
++        if (prefix.scope.open) *prefix.scope.open = false;
++        prefix.digest.fill(0);
++        prefix_start = prefix_end = 0;
++        cuts = {};
++        prefix_view_until = 0;
++        history.view_owner = nullptr;
++    }
+     Captures captures;
+     bool target(uint32_t pos) const {
+         return pos == prefix_end || std::find(cuts.begin(),cuts.end(),pos) != cuts.end();
+--- a/runtime/src/prefix.cpp
++++ b/runtime/src/prefix.cpp
+@@ -121,10 +121,9 @@
+     // Revoke requires cancel-before-revoke and fails closed if any remain.
+     for (auto &[id,seq] : e.seqs) {
+         if (!seq) { precondition_violated = true; continue; }
+-        if (seq->prefix.scope != scope) continue;
++        if (seq->prefix.scope.persistent() != scope) continue;
+         if (strict) precondition_violated = true;
+-        seq->prefix_end = 0;
+-        seq->cuts = {};
++        seq->consume_prefix_view();
+         seq->captures = {};
+         seq->prefix = {};
+     }
+@@ -737,7 +736,20 @@
+         scrub_host_vec(cp.tail, false);
+         cp.tail = std::move(tail);
+         cp.key = s.prefix;
++        cp.key.scope.open = nullptr;
+         cp.token_end = token_end;
++        cp.hist_lo = cp.hist_hi = cp.hist_owner = 0;
++        cp.hist_end = 0;
++        cp.hist_valid = 0;
++        if (e.spec_telemetry.synthetic_decisions_enabled() &&
++            s.history.chain_state == 1 && s.history.end == token_end &&
++            s.history.chain_owner == s.prefix.scope.persistent()) {
++            cp.hist_lo = s.history.chain_lo;
++            cp.hist_hi = s.history.chain_hi;
++            cp.hist_owner = s.history.chain_owner;
++            cp.hist_end = token_end;
++            cp.hist_valid = 1;
++        }
+         std::copy_n(s.eng_hist, 3, cp.eng_hist);
+         e.plan.pin(id);
+     }
+@@ -753,13 +765,18 @@
+ 
+ void share_prefix(Engine &e, SeqState &s, uint32_t id) {
+     auto &cp = e.prefixes[id];
+-    s.history = {};
++    s.history.reset_ring();
+     s.history.begin = s.history.end = cp.token_end-uint32_t(cp.tail.size());
+-    for (auto token : cp.tail)
+-        s.history.append(token, e.suffix_limit != 0,
+-                         e.spec_telemetry.synthetic_decisions_enabled());
++    for (auto token : cp.tail) s.history.append(token, e.suffix_limit != 0, false);
++    if (e.spec_telemetry.synthetic_decisions_enabled()) {
++        s.history.chain_lo = cp.hist_lo;
++        s.history.chain_hi = cp.hist_hi;
++        s.history.chain_owner = cp.hist_owner;
++        s.history.chain_state = cp.hist_valid ? 1 : 2;
++    }
+     s.processed = cp.token_end;
+     s.prefix = cp.key;
++    s.prefix.scope.close();
+     std::copy_n(cp.eng_hist, 3, s.eng_hist);
+     std::copy(cp.pages.begin(), cp.pages.end(), s.pages.begin());
+     for (auto page : cp.pages) ++e.kv_page_refcount.at(page);
+@@ -768,18 +785,35 @@
+ 
+ hm_engine_status_t restore_prefix(Engine &e, SeqState &s, const SlotMeta &slot) {
+     const auto &request = slot.prefix;
+-    s.prefix.scope = request.scope;
++    const bool synthetic = e.spec_telemetry.synthetic_decisions_enabled();
++    s.consume_prefix_view();
++    s.prefix.scope.bind(request.scope);
++    s.prefix.digest.fill(0);
+     s.cuts = request.cuts;
+     s.prefix_end = request.target > slot.pos ? request.target : 0;
+     const auto id = request.id;
+     s.prefix_start = id != kNoPrefix ? slot.pos : 0;
+-    if (id == kNoPrefix) return slot.pos == 0 ? HM_ENGINE_OK : HM_ENGINE_E_PROTOCOL;
++    if (id == kNoPrefix) {
++        if (slot.pos != 0) return HM_ENGINE_E_PROTOCOL;
++        if (synthetic) {
++            s.history.chain_lo = s.history.chain_hi = 0;
++            s.history.chain_owner = request.scope;
++            s.history.chain_state = (s.history.end || s.history.begin) ? 2u : 0u;
++        }
++        s.open_prefix_view(slot.pos, slot.token_count, request.target);
++        return HM_ENGINE_OK;
++    }
+     if (id >= kPrefixSlots || !(e.plan.pinned(id)) || s.processed ||
+         !slot.pos || slot.pos > request.target) return HM_ENGINE_E_PROTOCOL;
++    if (synthetic && (s.history.end || s.history.begin)) return HM_ENGINE_E_PROTOCOL;
+     const auto &cp = e.prefixes[id];
+-    if (cp.key.scope != request.scope || cp.pages.size()*kWindow != slot.pos ||
++    if (cp.key.scope.persistent() != request.scope || cp.pages.size()*kWindow != slot.pos ||
+         cp.token_end != slot.pos) return HM_ENGINE_E_PROTOCOL;
++    if (synthetic &&
++        (!cp.hist_valid || cp.hist_owner != request.scope || cp.hist_end != cp.token_end))
++        return HM_ENGINE_E_PROTOCOL;
+     share_prefix(e, s, id);
++    s.open_prefix_view(slot.pos, slot.token_count, request.target);
+     const auto *src = e.prefix_data(id);
+     auto stream = static_cast<hipStream_t>(e.stream);
+     auto copy = [&](void *dst, size_t offset, size_t bytes) {
+--- a/runtime/src/spec.cpp
++++ b/runtime/src/spec.cpp
+@@ -961,8 +961,23 @@
+     const uint32_t pos = end, slot = pos % capacity;
+     if (slot >= tokens.size()) grow(slot, index);
+     tokens[slot] = token;
+-    if (capture_chain) dec_cap::chain_step(chain_lo, chain_hi, token, pos);
++    if (capture_chain) {
++        if (chain_state == 1) {
++            dec_cap::chain_step(chain_lo, chain_hi, token, pos);
++        } else if (chain_state == 0 && pos == 0 && begin == 0) {
++            chain_lo = chain_hi = 0;
++            dec_cap::chain_step(chain_lo, chain_hi, token, pos);
++            chain_state = 1;
++        } else {
++            // Never hash only the visible tail as if it were the whole history.
++            chain_lo = chain_hi = 0;
++            chain_state = 2;
++        }
++    }
+     ++end;
++    if (view_owner && view_owner->prefix_view_active &&
++        end > view_owner->prefix_view_until)
++        view_owner->consume_prefix_view();
+     if (previous.empty()) return;
+     // Roll the four-token polynomial modulo 2^64, dropping the oldest term.
+     constexpr uint64_t p = 131071;

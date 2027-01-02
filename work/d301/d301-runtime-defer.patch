@@ -1,0 +1,208 @@
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -2289,6 +2289,9 @@
+     max_tokens: u32,
+     prefill_offset: usize,
+     prefill_done: bool,
++    /// Admitted while a cold cohort finishes: keeps its slot and lease but is
++    /// excluded from dispatch until the cohort's cold prompt rows are gone.
++    deferred: bool,
+     /// True once this sequence has prefilled inside a mixed batch; it must
+     /// keep using the latency-budgeted path afterward.
+     prefill_mixed: bool,
+@@ -3445,7 +3448,8 @@
+             return false;
+         }
+         active.iter().any(|seq| {
+-            !seq.prefill_done
++            !seq.deferred
++                && !seq.prefill_done
+                 && seq.terminal.is_none()
+                 && seq.job.request.scope_hash == req.scope_hash
+                 && seq.job.request.images.is_empty()
+@@ -3456,9 +3460,9 @@
+     }
+ 
+     fn has_active_yoco_prefill(active: &[ActiveSeq]) -> bool {
+-        active
+-            .iter()
+-            .any(|seq| seq.prefill_yoco && !seq.prefill_done && seq.terminal.is_none())
++        active.iter().any(|seq| {
++            !seq.deferred && seq.prefill_yoco && !seq.prefill_done && seq.terminal.is_none()
++        })
+     }
+ 
+     fn admit_pending(
+@@ -3745,6 +3749,7 @@
+                 max_tokens,
+                 prefill_offset: 0,
+                 prefill_done: false,
++                deferred: Self::should_defer_newcomer(active, total),
+                 prefill_mixed: false,
+                 prefill_yoco: false,
+                 resumed,
+@@ -3862,7 +3867,7 @@
+     ) {
+         self.decode_indices.clear();
+         for (index, seq) in active.iter().enumerate() {
+-            if seq.prefill_done && seq.terminal.is_none() {
++            if !seq.deferred && seq.prefill_done && seq.terminal.is_none() {
+                 self.decode_indices.push(index);
+                 if self.decode_indices.len() == HM_STEP_MAX_SLOTS {
+                     break;
+@@ -3986,7 +3991,7 @@
+         active
+             .iter()
+             .enumerate()
+-            .filter(|(_, seq)| !seq.prefill_done && seq.terminal.is_none())
++            .filter(|(_, seq)| !seq.deferred && !seq.prefill_done && seq.terminal.is_none())
+             .min_by_key(|&(index, seq)| {
+                 Self::prefill_key(index, seq, cursor, has_decode, prioritize_short)
+             })
+@@ -4019,6 +4024,12 @@
+         remaining.min(chunk_cap).max(1)
+     }
+ 
++    /// A non-fitting newcomer (remaining prompt below COLD_PREFILL) is
++    /// reserved out of dispatch while the cold cohort finish reserve is active.
++    fn should_defer_newcomer(active: &[ActiveSeq], total: usize) -> bool {
++        total < COLD_PREFILL && Self::cohort_finish_reserved(active)
++    }
++
+     /// Cohort finish reserve. A cold sequence's final chunk is held back while
+     /// any other admitted sequence still has prompt rows, so the cohort never
+     /// hands the mixed gate a cold prefill with a stale progress clock. Only
+@@ -4027,6 +4038,9 @@
+     fn cohort_finish_reserved(active: &[ActiveSeq]) -> bool {
+         let mut unfinished = 0usize;
+         for seq in active {
++            if seq.deferred {
++                continue;
++            }
+             if seq.prefill_done {
+                 if seq.terminal.is_none() {
+                     return false;
+@@ -4054,6 +4068,9 @@
+         let mut any_held = false;
+         let mut rows_left = false;
+         for seq in active.iter() {
++            if seq.deferred {
++                continue;
++            }
+             if held(seq) {
+                 any_held = true;
+             } else if !seq.prefill_done
+@@ -4070,13 +4087,34 @@
+             return false;
+         }
+         for seq in active.iter_mut() {
+-            if held(seq) {
++            if !seq.deferred && held(seq) {
+                 seq.prefill_done = true;
+             }
+         }
+         true
+     }
+ 
++    /// A deferred reservation is admitted but held out of dispatch until every
++    /// non-deferred cold prefill row is gone. It keeps its slot and lease, so a
++    /// parked session cannot expire while waiting in the queue.
++    fn has_unfinished_cold(active: &[ActiveSeq]) -> bool {
++        active.iter().any(|seq| {
++            !seq.deferred
++                && seq.total >= COLD_PREFILL
++                && !seq.prefill_done
++                && seq.terminal.is_none()
++        })
++    }
++
++    fn release_deferred(active: &mut [ActiveSeq]) {
++        if Self::has_unfinished_cold(active) {
++            return;
++        }
++        for seq in active.iter_mut() {
++            seq.deferred = false;
++        }
++    }
++
+     /// [`Self::choose_prefill`] with the reserve applied: while it holds, a
+     /// candidate whose next chunk would finish it is not eligible. When every
+     /// remaining candidate would finish, the shipped order picks the next one
+@@ -4096,7 +4134,8 @@
+                 .iter()
+                 .enumerate()
+                 .filter(|(_, seq)| {
+-                    !seq.prefill_done
++                    !seq.deferred
++                        && !seq.prefill_done
+                         && seq.terminal.is_none()
+                         && seq.prefill_offset < seq.total
+                         && (!avoid_finish
+@@ -4119,7 +4158,10 @@
+             .iter()
+             .enumerate()
+             .filter(|(_, seq)| {
+-                seq.total >= COLD_PREFILL && !seq.prefill_done && seq.terminal.is_none()
++                !seq.deferred
++                    && seq.total >= COLD_PREFILL
++                    && !seq.prefill_done
++                    && seq.terminal.is_none()
+             })
+             .min_by_key(|(_, seq)| seq.progress_at)
+             .map(|(i, _)| i)
+@@ -4183,7 +4225,7 @@
+         };
+         self.decode_indices.clear();
+         for (index, seq) in active.iter().enumerate() {
+-            if index != chosen && seq.prefill_done && seq.terminal.is_none() {
++            if index != chosen && !seq.deferred && seq.prefill_done && seq.terminal.is_none() {
+                 self.decode_indices.push(index);
+                 if self.decode_indices.len() + 1 == HM_STEP_MAX_SLOTS {
+                     break;
+@@ -4418,7 +4460,7 @@
+         }
+         let has_decode = active
+             .iter()
+-            .any(|seq| seq.prefill_done && seq.terminal.is_none());
++            .any(|seq| !seq.deferred && seq.prefill_done && seq.terminal.is_none());
+         let reserve = !has_decode && Self::cohort_finish_reserved(active);
+         let Some(chosen) = self.choose_prefill_reserved(active, *cursor, has_decode, reserve)
+         else {
+@@ -4449,7 +4491,7 @@
+                 && pending_cancels.is_empty()
+                 && active[chosen].terminal.is_none()
+                 && (!active[chosen].resumed || remaining > HM_LIVE_PREFIX_GRANULARITY as usize)
+-                && ((active.len() == 1 && !has_other_ready)
++                && ((active.iter().filter(|seq| !seq.deferred).count() == 1 && !has_other_ready)
+                     || remaining <= self.solo_prefill_chunk));
+         let chunk = self.planned_chunk(&active[chosen], has_decode);
+         let step_id = match self.peek_step_id() {
+@@ -4812,6 +4854,7 @@
+                     continue;
+                 }
+             }
++            Self::release_deferred(&mut active);
+             if active.is_empty() {
+                 if !pending_cancels.is_empty() {
+                     if self.execute_cancels(&mut pending_cancels).is_some() {
+@@ -4829,10 +4872,10 @@
+             }
+             let has_decode = active
+                 .iter()
+-                .any(|seq| seq.prefill_done && seq.terminal.is_none());
++                .any(|seq| !seq.deferred && seq.prefill_done && seq.terminal.is_none());
+             let has_prefill = active
+                 .iter()
+-                .any(|seq| !seq.prefill_done && seq.terminal.is_none());
++                .any(|seq| !seq.deferred && !seq.prefill_done && seq.terminal.is_none());
+             if has_decode && has_prefill {
+                 if self.mixed_batch_enabled && self.ext.stage_prefill_tokens.is_some() {
+                     self.run_mixed_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
+@@ -6331,6 +6374,7 @@
+             max_tokens: 4,
+             prefill_offset: 0,
+             prefill_done: false,
++            deferred: false,
+             prefill_mixed: false,
+             prefill_yoco: false,
+             resumed: false,
