@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <vector>
 
 namespace hm::layout::ops {
@@ -22,6 +23,7 @@ struct BatchNormParams {
     const float *running_mean = nullptr;
     const float *running_var = nullptr;
     float eps = 1e-5f;
+    bool frozen = true;
 };
 
 struct LayerNormParams {
@@ -44,25 +46,38 @@ private:
 };
 
 // Exact FP32 activations.
-inline float silu_f32(float x) noexcept { return x / (1.0f + std::exp(-x)); }
-inline float sigmoid_f32(float x) noexcept {
-    if (x >= 0.0f) {
-        const float z = std::exp(-x);
-        return 1.0f / (1.0f + z);
-    }
-    const float z = std::exp(x);
-    return z / (1.0f + z);
+// Match the CPU vector activation's F32 range reduction and rounding.
+// The decoder softmax uses this same path. Flash attention uses its own exponent.
+inline float activation_exp_f32(float x) noexcept {
+    if (x > 88.722839f) return std::numeric_limits<float>::infinity();
+    if (x < -105.0f) return 0.0f;
+    if (std::isnan(x)) return x;
+    const float n = std::nearbyint(x * 0x1.715476p+0f);
+    float r = std::fma(-n, 0.693145751953125f, x);
+    r = std::fma(-n, 1.428606765330187e-6f, r);
+    float p = std::fma(0.00019852761761285365f, r, 0.0013930435525253415f);
+    p = std::fma(p, r, 0.008333360776003523f);
+    p = std::fma(p, r, 0.041666485369205475f);
+    p = std::fma(p, r, 0.1666666716337204f);
+    p = std::fma(p, r, 0.5f);
+    return std::ldexp(std::fma(p, r * r, r) + 1.0f, static_cast<int>(n));
 }
-inline float gelu_exact_f32(float x) noexcept {
-    constexpr float kInvSqrt2 = 0.70710678118654752440f;
-    return 0.5f * x * (1.0f + std::erff(x * kInvSqrt2));
+inline float silu_f32(float x) noexcept { return x / (1.0f + activation_exp_f32(-x)); }
+inline float sigmoid_f32(float x) noexcept { return 1.0f / (1.0f + activation_exp_f32(-x)); }
+// CPU TensorIterator processes two 16-float vectors per iteration.
+// The contiguous remainder uses the scalar libm exponential.
+inline float sigmoid_element_f32(float x, size_t index, size_t count) noexcept {
+    if (index < count - count % 32u) return sigmoid_f32(x);
+    return 1.0f / (1.0f + std::exp(-x));
 }
+float gelu_exact_f32(float x) noexcept;
+float layout_log_f32(float x) noexcept;
 inline float inverse_sigmoid_f32(float x, float eps = 1e-5f) noexcept {
     if (x < 0.0f) x = 0.0f;
     if (x > 1.0f) x = 1.0f;
     float x1 = x < eps ? eps : x;
     float x2 = (1.0f - x) < eps ? eps : (1.0f - x);
-    return std::log(x1 / x2);
+    return layout_log_f32(x1 / x2);
 }
 
 void apply_activation_inplace(float *data, size_t n, Act act) noexcept;
@@ -150,6 +165,8 @@ void max_pool2d_k2s1_f32(const float *x, size_t c, size_t h, size_t w, float *y)
 // Exact 2x nearest-neighbor upsample for FPN: [c, h, w] -> [c, 2*h, 2*w].
 void upsample_nearest_2x_f32(const float *x, size_t c, size_t h, size_t w, float *y);
 
+float layout_sum_f32(const float *x, size_t n) noexcept;
+
 // Numerically stable softmax along last dimension `cols` for `rows` rows.
 void softmax_rows_f32(float *x, size_t rows, size_t cols);
 
@@ -166,7 +183,7 @@ void self_attention_f32(const ExecPool &pool,
                         const float *wk, const float *bk,
                         const float *wv, const float *bv,
                         const float *wo, const float *bo,
-                        float *out);
+                        float *out, bool transposed_input = false);
 
 // Exact PyTorch F.grid_sample(mode="bilinear", padding_mode="zeros", align_corners=False)
 // specialized for MultiScaleDeformableAttention:

@@ -104,7 +104,7 @@ void generate_quad_anchors(const std::vector<std::pair<size_t, size_t>> &shapes,
                 valid_out[pos] = valid ? 1u : 0u;
                 float *dst = anchors_out.data() + pos * 10u;
                 if (valid) {
-                    for (size_t c = 0; c < 10u; ++c) dst[c] = std::log(a[c] / (1.0f - a[c]));
+                    for (size_t c = 0; c < 10u; ++c) dst[c] = ops::layout_log_f32(a[c] / (1.0f - a[c]));
                 } else {
                     for (size_t c = 0; c < 10u; ++c) dst[c] = kFltMax;
                 }
@@ -188,7 +188,7 @@ void run_global_pointer(const ops::ExecPool &pool,
         for (size_t j = 0; j < n; ++j) {
             const float *kj = k.data() + j * hd;
             float dot = 0.0f;
-            for (size_t m = 0; m < hd; ++m) dot += qi[m] * kj[m];
+            for (size_t m = 0; m < hd; ++m) dot = std::fma(qi[m], kj[m], dot);
             raw[i * n + j] = dot * scale;
         }
     }
@@ -218,16 +218,13 @@ void run_s2r_fusion(const std::vector<float> &rel_raw,
                     std::vector<float> &out) {
     std::vector<float> adj(n * n, 0.0f);
     for (size_t i = 0; i < n; ++i) {
-        float row_sum = 0.0f;
         for (size_t j = 0; j < n; ++j) {
             if (i == j) continue;
-            const float p = ops::sigmoid_f32(succ_logits[i * n + j]);
+            const float p = ops::sigmoid_element_f32(succ_logits[i * n + j], i * n + j, n * n);
             adj[i * n + j] = p;
-            row_sum += p;
         }
-        const float denom = row_sum > 1.0f ? row_sum : 1.0f;
-        const float inv = 1.0f / denom;
-        for (size_t j = 0; j < n; ++j) adj[i * n + j] *= inv;
+        const float denom = std::max(1.0f, ops::layout_sum_f32(adj.data() + i * n, n));
+        for (size_t j = 0; j < n; ++j) adj[i * n + j] /= denom;
     }
 
     std::vector<float> closure = adj;
@@ -244,8 +241,8 @@ void run_s2r_fusion(const std::vector<float> &rel_raw,
     out.resize(n * n);
     for (size_t i = 0; i < n; ++i) {
         for (size_t j = 0; j < n; ++j) {
-            out[i * n + j] = closure_weight * (closure[i * n + j] - closure[j * n + i]) +
-                             rel_raw[i * n + j];
+            const volatile float adjustment = closure_weight * (closure[i * n + j] - closure[j * n + i]);
+            out[i * n + j] = adjustment + rel_raw[i * n + j];
         }
     }
 }
@@ -310,6 +307,7 @@ hm_ocr_status_t PPDocLayoutV4Model::load(std::string_view model_dir,
 
     auto bind_bn = [&](const std::string &prefix, uint32_t c, ops::BatchNormParams &bn) -> hm_ocr_status_t {
         bn.eps = cfg_.batch_norm_eps;
+        bn.frozen = prefix.starts_with("model.backbone.");
         hm_ocr_status_t r;
         if ((r = req_f32(prefix + ".weight", {c}, bn.weight)) != HM_OCR_OK) return r;
         if ((r = req_f32(prefix + ".bias", {c}, bn.bias)) != HM_OCR_OK) return r;
@@ -897,7 +895,7 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
                                     layer.self_attn.k_proj.weight, layer.self_attn.k_proj.bias,
                                     layer.self_attn.v_proj.weight, layer.self_attn.v_proj.bias,
                                     layer.self_attn.out_proj.weight, layer.self_attn.out_proj.bias,
-                                    attn_out.data());
+                                    attn_out.data(), true);
             for (size_t i = 0; i < seq * eh; ++i) x[i] += attn_out[i];
             ops::layer_norm_f32(x.data(), x.data(), seq, eh, layer.self_attn_ln);
 
@@ -989,11 +987,18 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
         std::memcpy(din.data(), pan_maps[dl].data(), eh * dhw * sizeof(float));
         float *gx_plane = din.data() + eh * dhw;
         float *gy_plane = din.data() + (eh + 1u) * dhw;
+        // CPU linspace measures each half from its nearest endpoint.
+        auto coordinate = [](size_t index, size_t length) {
+            if (length == 1) return -1.0f;
+            const float step = 2.0f / static_cast<float>(length - 1);
+            return index < length / 2
+                       ? std::fma(static_cast<float>(index), step, -1.0f)
+                       : std::fma(-static_cast<float>(length - index - 1), step, 1.0f);
+        };
         for (size_t y = 0; y < dh; ++y) {
-            const float gy = (dh > 1u) ? (-1.0f + 2.0f * static_cast<float>(y) / static_cast<float>(dh - 1u)) : 0.0f;
+            const float gy = coordinate(y, dh);
             for (size_t x = 0; x < dw; ++x) {
-                const float gx = (dw > 1u) ? (-1.0f + 2.0f * static_cast<float>(x) / static_cast<float>(dw - 1u)) : 0.0f;
-                gx_plane[y * dw + x] = gx;
+                gx_plane[y * dw + x] = coordinate(x, dw);
                 gy_plane[y * dw + x] = gy;
             }
         }
@@ -1012,11 +1017,11 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
         ops::softmax_rows_f32(attn.data(), 1u, dhw);
         const size_t pool_ch = deform_body_[3].c_out - 1u;
         std::vector<float> pooled(pool_ch, 0.0f);
+        std::vector<float> terms(dhw);
         for (size_t c = 0; c < pool_ch; ++c) {
             const float *plane = dcur.data() + (c + 1u) * dhw;
-            double acc = 0.0;
-            for (size_t p = 0; p < dhw; ++p) acc += static_cast<double>(attn[p]) * static_cast<double>(plane[p]);
-            pooled[c] = static_cast<float>(acc);
+            for (size_t p = 0; p < dhw; ++p) terms[p] = attn[p] * plane[p];
+            pooled[c] = ops::layout_sum_f32(terms.data(), dhw);
         }
         std::vector<float> qprob(pooled.data(), pooled.data() + 4u);
         ops::softmax_rows_f32(qprob.data(), 1u, 4u);
@@ -1028,10 +1033,11 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
                 best_q = q;
             }
         }
-        double roll = 90.0 * static_cast<double>(best_q) + 45.0 * static_cast<double>(pooled[4]);
-        roll = std::fmod(roll + 180.0, 360.0);
-        if (roll < 0.0) roll += 360.0;
-        roll -= 180.0;
+        const volatile float residual = 45.0f * pooled[4];
+        float roll = 90.0f * static_cast<float>(best_q) + residual;
+        roll = std::fmod(roll + 180.0f, 360.0f);
+        if (roll < 0.0f) roll += 360.0f;
+        roll -= 180.0f;
         const float shear = 45.0f * pooled[5];
 
         const uint32_t kb = cfg_.deform_kbins;
@@ -1039,14 +1045,13 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
         std::vector<float> kyp(pooled.data() + 6u + kb, pooled.data() + 6u + 2u * kb);
         ops::softmax_rows_f32(kxp.data(), 1u, kb);
         ops::softmax_rows_f32(kyp.data(), 1u, kb);
-        double kx = 0.0, ky = 0.0;
         for (uint32_t b = 0; b < kb; ++b) {
-            kx += static_cast<double>(kxp[b]) * static_cast<double>(deform_bin_centers_[b]);
-            ky += static_cast<double>(kyp[b]) * static_cast<double>(deform_bin_centers_[b]);
+            kxp[b] *= deform_bin_centers_[b];
+            kyp[b] *= deform_bin_centers_[b];
         }
         out.has_warp_params = true;
-        out.warp_params = {static_cast<float>(roll), best_qp, shear,
-                           static_cast<float>(kx), static_cast<float>(ky)};
+        out.warp_params = {roll, best_qp, shear, ops::layout_sum_f32(kxp.data(), kb),
+                           ops::layout_sum_f32(kyp.data(), kb)};
         if (diag) {
             std::vector<float> wp(out.warp_params.begin(), out.warp_params.end());
             record("deform_head.warp_params", wp);
@@ -1133,7 +1138,7 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
         const size_t idx = max_scores[q].second;
         for (size_t c = 0; c < 10u; ++c) {
             const float unact = enc_coord_delta[q * 10u + c] + anchors[idx * 10u + c];
-            ref_points[q * 10u + c] = ops::sigmoid_f32(unact);
+            ref_points[q * 10u + c] = ops::sigmoid_element_f32(unact, q * 10u + c, ref_points.size());
         }
     }
     output_memory.clear();
@@ -1214,8 +1219,11 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
             const size_t count = n_heads * n_levels * n_pts;
             for (size_t k = 0; k < count; ++k) {
                 const size_t idx = (base + k) * 2u;
-                samp_loc[idx + 0u] = rcx + samp_off[idx + 0u] * sx;
-                samp_loc[idx + 1u] = rcy + samp_off[idx + 1u] * sy;
+                // The point offsets round to F32 before adding the center.
+                const volatile float dx = samp_off[idx] * sx;
+                const volatile float dy = samp_off[idx + 1] * sy;
+                samp_loc[idx] = rcx + dx;
+                samp_loc[idx + 1] = rcy + dy;
             }
         }
 
@@ -1237,7 +1245,8 @@ hm_ocr_status_t PPDocLayoutV4Model::forward(const ops::ExecPool &pool,
         // Iterative quad refinement.
         run_mlp_head(pool, dec_bbox_embed_[li], hidden_states.data(), nq, bbox_delta);
         for (size_t i = 0; i < nq * 10u; ++i) {
-            ref_points[i] = ops::sigmoid_f32(bbox_delta[i] + ops::inverse_sigmoid_f32(ref_points[i], 1e-5f));
+            ref_points[i] = ops::sigmoid_element_f32(
+                bbox_delta[i] + ops::inverse_sigmoid_f32(ref_points[i], 1e-5f), i, ref_points.size());
         }
         record("decoder.layer" + std::to_string(li), hidden_states);
     }

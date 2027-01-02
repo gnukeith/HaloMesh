@@ -28,6 +28,8 @@ if(NOT EXISTS "${HALOMESH_OCR_ABI_DIR}/halomesh_ocr.h")
 endif()
 
 set(LAYOUT_SOURCES
+    src/layout_log.cpp
+    src/gelu.cpp
     src/safetensors.cpp
     src/config.cpp
     src/preprocess.cpp
@@ -36,6 +38,12 @@ set(LAYOUT_SOURCES
     src/postprocess.cpp
     src/layout_api.cpp
 )
+
+# VML rounds every reduced logarithm multiply before the next addition.
+set_source_files_properties(src/layout_log.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+
+# Bicubic coefficients require explicit FMA boundaries before uint8 rounding.
+set_source_files_properties(src/preprocess.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
 set(LAYOUT_CXX_FLAGS
     -std=c++20
@@ -62,23 +70,18 @@ else()
     endif()
 endif()
 
-add_library(halomesh_ocr_layout SHARED ${LAYOUT_SOURCES})
-target_include_directories(halomesh_ocr_layout
-    PUBLIC include "${HALOMESH_OCR_ABI_DIR}"
-    PRIVATE src
-)
-target_compile_options(halomesh_ocr_layout PRIVATE ${LAYOUT_CXX_FLAGS})
-target_link_options(halomesh_ocr_layout PRIVATE ${LAYOUT_LINK_FLAGS})
-target_link_libraries(halomesh_ocr_layout PRIVATE pthread)
+add_library(halomesh_ocr_layout_objects OBJECT ${LAYOUT_SOURCES})
+set_target_properties(halomesh_ocr_layout_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(halomesh_ocr_layout_objects PRIVATE src include "${HALOMESH_OCR_ABI_DIR}")
+target_compile_options(halomesh_ocr_layout_objects PRIVATE ${LAYOUT_CXX_FLAGS})
 
-add_library(halomesh_ocr_layout_static STATIC ${LAYOUT_SOURCES})
-target_include_directories(halomesh_ocr_layout_static
-    PUBLIC include "${HALOMESH_OCR_ABI_DIR}"
-    PRIVATE src
-)
-target_compile_options(halomesh_ocr_layout_static PRIVATE ${LAYOUT_CXX_FLAGS})
-target_link_options(halomesh_ocr_layout_static PRIVATE ${LAYOUT_LINK_FLAGS})
-target_link_libraries(halomesh_ocr_layout_static PRIVATE pthread)
+add_library(halomesh_ocr_layout SHARED $<TARGET_OBJECTS:halomesh_ocr_layout_objects>)
+add_library(halomesh_ocr_layout_static STATIC $<TARGET_OBJECTS:halomesh_ocr_layout_objects>)
+foreach(target halomesh_ocr_layout halomesh_ocr_layout_static)
+    target_include_directories(${target} PUBLIC include "${HALOMESH_OCR_ABI_DIR}")
+    target_link_options(${target} PRIVATE ${LAYOUT_LINK_FLAGS})
+    target_link_libraries(${target} PRIVATE pthread)
+endforeach()
 
 enable_testing()
 
