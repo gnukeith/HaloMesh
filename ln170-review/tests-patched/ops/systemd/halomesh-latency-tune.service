@@ -1,0 +1,13 @@
+[Unit]
+Description=HaloMesh per-CPU PM QoS latency cap
+After=local-fs.target
+Before=halomesh-infer.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=-/etc/default/halomesh-latency
+ExecStart=/usr/local/sbin/halomesh-latency-tune
+
+[Install]
+WantedBy=multi-user.target
