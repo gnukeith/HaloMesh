@@ -1,0 +1,207 @@
+--- a/hip/linear.hip
++++ b/hip/linear.hip
+@@ -1600,19 +1600,12 @@
+ __device__ __forceinline__ void grouped_tile(const auto &p, unsigned *err, unsigned index,
+                                              unsigned start, unsigned total) {
+     GroupedScratch s(p);
+-    // One weight staging serves every tile of a chain. The panel fetch stays
+-    // in the K loop, so a chain costs one fetch per K step instead of one per
+-    // (tile, K step).
++    // Every tile of a chain reads one expert, so the packed fetch and, unless
++    // the panel is phased, the decode and staging run once per K step instead
++    // of once per (tile, K step).
+     unsigned length =
+         Shared ? min(Chain, total - index) : chain_length(s.tiles, total, index, Chain);
+-    ExpertTile chain[Chain];
+-    auto stage_chain = [&]<unsigned C>() {
+-        unsigned at = index + C;
+-        chain[C] = Shared ? ExpertTile{p.experts, Rows * at, ((p.m - Rows * at < Rows) ? p.m - Rows * at : Rows), index}
+-                          : s.tiles[at];
+-    };
+-    chain_visit<0, Chain>(length, stage_chain);
+-    auto w = expert<Shared>(p, chain[0].id);
++    if (!length) return;
+     unsigned t = threadIdx.x;
+     // Recompute lane addresses per tile so they do not stay live for
+     // the entire queue. This is a compiler constraint, no ISA is issued.
+@@ -1640,8 +1633,6 @@
+     const auto *input = First ? s.out : s.mid;
+     const auto *scales = First ? reinterpret_cast<float *>(s.out + size_t(p.m) * p.k) : s.mid_scale;
+     if constexpr (First && Shared) scales += size_t(p.m) * p.k / 32;
+-    // The activation row source depends on the tile; load_activations
+-    // resolves it for one chain entry.
+     constexpr unsigned projections = First ? 2 : 1;
+     constexpr unsigned loaders = !Shared && Layout == Panel::compact_bk64 ? 2 : 4;
+     constexpr unsigned depth = WeightPanel<Shared, loaders>::depth;
+@@ -1665,6 +1656,23 @@
+     __shared__ W weights[planes][depth];
+     Acc result[Chain][projections][columns]{};
+     WeightLoad next_w[projections][loads];
++    // Chain records and activation row sources are resolved once, outside the
++    // K loop. Both are indexed by compile-time chain position, so they stay in
++    // registers. src stays 32-bit: it is below 7 * m + Rows with m <= 65535.
++    ExpertTile chain[Chain];
++    unsigned src[Chain];
++    auto stage_chain = [&]<unsigned C>() {
++        unsigned at = index + C;
++        chain[C] = Shared ? ExpertTile{p.experts, Rows * at, ((p.m - Rows * at < Rows) ? p.m - Rows * at : Rows), index}
++                          : s.tiles[at];
++        src[C] = chain[C].begin + row;
++        if constexpr (First && !Shared) {
++            if (row < chain[C].rows) src[C] = p.jobs[src[C]] / 6;
++        } else if constexpr (!First && Shared)
++            src[C] += 6 * p.m;
++    };
++    chain_visit<0, Chain>(length, stage_chain);
++    auto w = expert<Shared>(p, chain[0].id);
+     auto fetch_plane = [&](unsigned q, unsigned z) {
+         if constexpr (workers > bn * loaders)
+             if (t >= bn * loaders) return;
+@@ -1705,89 +1713,94 @@
+             }
+         }
+     };
+-    auto load_activations = [&](const ExpertTile &tile, unsigned z, Eight *next_x,
+-                                float *next_scale) {
+-        size_t src = tile.begin + row;
+-        if constexpr (First && !Shared) {
+-            if (row < tile.rows) src = p.jobs[src] / 6;
+-        } else if constexpr (!First && Shared)
+-            src += 6 * p.m;
++    auto load_activations = [&]<unsigned C>(unsigned z, Eight *next_x, float *next_scale) {
+ #pragma unroll
+         for (unsigned b = 0; b < depth; ++b) {
+-            bool valid = row < tile.rows && z + b < blocks;
+-            size_t i = src * blocks + z + b;
++            bool valid = row < chain[C].rows && z + b < blocks;
++            size_t i = size_t(src[C]) * blocks + z + b;
+             next_x[b] = valid ? load<Eight>(input + i * 32 + 8 * strip) : Eight{};
+             next_scale[b] = valid ? scales[i] : 0.f;
+         }
+     };
+-    // One body per (K step, tile). The next panel is fetched on the last tile
+-    // of the chain, after every earlier tile has staged this step's weights.
+-    auto tile_body = [&]<unsigned C>(unsigned z) {
+-        // Issue activation loads while finishing the previous tile, then
+-        // decode the prefetched weights before consuming the activations.
++    // One body per (K step, chain entry). Issue activation loads while
++    // finishing the previous entry, then decode the prefetched weights before
++    // consuming the activations.
++    auto step = [&]<unsigned C>(unsigned z) {
+         Eight next_x[depth];
+         float next_scale[depth];
+-        load_activations(chain[C], z, next_x, next_scale);
+-        if (z || C) sync_lds();
++        load_activations.template operator()<C>(z, next_x, next_scale);
+         if constexpr (phased_weights) {
++            if (z || C) sync_lds();
++            auto accumulate = [&]<unsigned Q>() {
++                if (!active_wave || base >= chain[C].rows || col >= n) return;
++#pragma unroll
++                for (unsigned b = 0; b < depth; ++b) {
++                    if (z + b >= blocks) break;
++                    auto lo = a[b].data.get(base + lane, 0);
++                    auto hi = a[b].data.get(base + lane, 1);
++                    const float *sp = &a[b].scale[half][base >> 1];
++                    float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
++                    Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
++                    grouped_columns2<Shared>(result[C][Q][0], result[C][Q][1], lo, hi, sx,
++                                             weights[0][b], bc + lane, bc + 16 + lane, b);
++                }
++            };
+             auto phase = [&]<unsigned Q>() {
+                 stage_plane(Q, 0, z);
+                 if constexpr (!Q) stage_activations(next_x, next_scale);
+                 sync_lds();
+                 if (C + 1 == length && z + depth < blocks) fetch_plane(Q, z + depth);
+-                if (active_wave && base < chain[C].rows && col < n) {
+-#pragma unroll
+-                    for (unsigned b = 0; b < depth; ++b) {
+-                        if (z + b >= blocks) break;
+-                        auto lo = a[b].data.get(base + lane, 0);
+-                        auto hi = a[b].data.get(base + lane, 1);
+-                        const float *sp = &a[b].scale[half][base >> 1];
+-                        float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
+-                        Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
+-                        grouped_columns2<Shared>(result[C][Q][0], result[C][Q][1], lo, hi, sx,
+-                                                 weights[0][b], bc + lane, bc + 16 + lane, b);
+-                    }
+-                }
++                accumulate.template operator()<Q>();
+             };
+             phase.template operator()<0>();
+             sync_lds(); // retire every W1 read before W3 reuses the panel
+             phase.template operator()<1>();
+         } else {
++            if (C) sync_lds(); // retire the previous entry's activation reads
++            if constexpr (C == 0) {
++                // The chain head decodes and stages this K step's panel once
++                // for the whole chain, then prefetches the next one. Every
++                // later entry reads the panel the head staged.
++                if (z) sync_lds(); // retire the previous K step's panel reads
+ #pragma unroll
+-            for (unsigned q = 0; q < projections; ++q) stage_plane(q, q, z);
++                for (unsigned q = 0; q < projections; ++q) stage_plane(q, q, z);
++                if (z + depth < blocks) fetch_panel(z + depth);
++            }
+             stage_activations(next_x, next_scale);
+             sync_lds();
+-            if (C + 1 == length && z + depth < blocks) fetch_panel(z + depth);
+-            if (!active_wave || base >= chain[C].rows || col >= n) return;
++            auto accumulate = [&]() {
++                if (!active_wave || base >= chain[C].rows || col >= n) return;
+ #pragma unroll
+-            for (unsigned b = 0; b < depth; ++b) {
+-                if (z + b >= blocks) break;
+-                auto lo = a[b].data.get(base + lane, 0);
+-                auto hi = a[b].data.get(base + lane, 1);
+-                const float *sp = &a[b].scale[half][base >> 1];
+-                float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
+-                Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
+-                if constexpr (columns == 2) {
++                for (unsigned b = 0; b < depth; ++b) {
++                    if (z + b >= blocks) break;
++                    auto lo = a[b].data.get(base + lane, 0);
++                    auto hi = a[b].data.get(base + lane, 1);
++                    const float *sp = &a[b].scale[half][base >> 1];
++                    float4 s_lo = load<float4>(sp), s_hi = load<float4>(sp + 4);
++                    Acc sx{s_lo.x, s_lo.y, s_lo.z, s_lo.w, s_hi.x, s_hi.y, s_hi.z, s_hi.w};
++                    if constexpr (columns == 2) {
+ #pragma unroll
+-                    for (unsigned q = 0; q < projections; ++q)
+-                        grouped_columns2<Shared>(result[C][q][0], result[C][q][1], lo, hi, sx,
+-                                                 weights[q][b], bc + lane, bc + 16 + lane, b);
+-                } else {
++                        for (unsigned q = 0; q < projections; ++q)
++                            grouped_columns2<Shared>(result[C][q][0], result[C][q][1], lo, hi, sx,
++                                                     weights[q][b], bc + lane, bc + 16 + lane, b);
++                    } else {
+ #pragma unroll
+-                    for (unsigned q = 0; q < projections; ++q)
++                        for (unsigned q = 0; q < projections; ++q)
+ #pragma unroll
+-                        for (unsigned j = 0; j < columns; ++j) {
+-                            if constexpr (wide_n && columns == 4)
+-                                if (j == 2) __builtin_amdgcn_sched_barrier(0);
+-                            grouped_dot<Shared>(result[C][q][j], lo, hi, sx, weights[q][b],
+-                                                bc + 16 * j + lane, b);
+-                        }
++                            for (unsigned j = 0; j < columns; ++j) {
++                                if constexpr (wide_n && columns == 4)
++                                    if (j == 2) __builtin_amdgcn_sched_barrier(0);
++                                grouped_dot<Shared>(result[C][q][j], lo, hi, sx, weights[q][b],
++                                                    bc + 16 * j + lane, b);
++                            }
++                    }
+                 }
+-            }
++            };
++            accumulate();
+         }
+     };
+     fetch_panel(0);
+-    for (unsigned z = 0; z < blocks; z += depth) chain_visit<0, Chain>(length, tile_body, z);
++    for (unsigned z = 0; z < blocks; z += depth) chain_visit<0, Chain>(length, step, z);
+     if constexpr (narrow || split_first) {
+         // Adjacent waves own 16 columns each and agree on one activation
+         // scale per 32 columns, even on a short final tile.

@@ -1,0 +1,299 @@
+--- f13base/runtime/src/spec_telemetry.hpp	2026-12-30 10:46:54.178439984 +0000
++++ src/spec_telemetry.hpp	2026-12-30 10:53:07.790588036 +0000
+@@ -997,6 +997,35 @@
+     }
+ };
+ 
++// Every split-aggregate piece must fit the framing bound. A piece that does not
++// is dropped and accounted by its caller; it is never emitted oversized.
++inline bool fits_split_frame(const LineBuffer &b) {
++    return !b.overflow && b.size <= kMaxSplitSummaryBytes;
++}
++
++// Same %.6f rounding as the fixed format. When trim_trailing is set, redundant
++// trailing fractional zeros (and a bare trailing dot) are dropped: the JSON
++// number denotes the exact same value with the same unit and no field removed.
++inline void append_fixed6(LineBuffer &out, double v, bool trim_trailing) {
++    if (!trim_trailing) {
++        out.printf("%.6f", v);
++        return;
++    }
++    char buf[512];
++    const int n = std::snprintf(buf, sizeof(buf), "%.6f", v);
++    if (n < 0 || static_cast<size_t>(n) >= sizeof(buf)) {
++        out.printf("%.6f", v);
++        return;
++    }
++    size_t len = static_cast<size_t>(n);
++    if (std::strchr(buf, '.') != nullptr) {
++        while (len > 0 && buf[len - 1] == '0') --len;
++        if (len > 0 && buf[len - 1] == '.') --len;
++        buf[len] = '\0';
++    }
++    out.puts(buf);
++}
++
+ inline bool exclusive_fd_check(int fd, const struct stat &target, int &err) {
+     DIR *dir = ::opendir("/proc/self/fd");
+     if (!dir) {
+@@ -1731,15 +1760,13 @@
+         d.wall_ns = sat_add(d.wall_ns, s.wall_ns);
+     }
+ 
+-    static void write_group(LineBuffer &out, const Counts &c) {
++    static void write_group(LineBuffer &out, const Counts &c, bool trim_trailing = false) {
+         out.printf(
+             "{\"steps\":%llu,\"decode_streams\":%llu,\"spec_streams\":%llu,"
+             "\"plain_streams\":%llu,\"failed_streams\":%llu,\"failed_steps\":%llu,"
+             "\"proposed\":%llu,\"reached\":%llu,\"accepted\":%llu,\"committed\":%llu,"
+             "\"verify_rows\":%llu,\"wasted\":%llu,\"all_accepted\":%llu,"
+-            "\"rejected\":%llu,\"truncated\":%llu,\"plain\":%llu,\"cancelled\":%llu,"
+-            "\"draft_ms\":%.6f,\"draft_gen_ms\":%.6f,\"verify_ms\":%.6f,"
+-            "\"rollback_ms\":%.6f,\"wall_ms\":%.6f,\"committed_per_ms\":%.6f}",
++            "\"rejected\":%llu,\"truncated\":%llu,\"plain\":%llu,\"cancelled\":%llu",
+             (unsigned long long)c.steps, (unsigned long long)c.decode_streams,
+             (unsigned long long)c.spec_streams, (unsigned long long)c.plain_streams,
+             (unsigned long long)c.failed_streams, (unsigned long long)c.failed_steps,
+@@ -1748,9 +1775,20 @@
+             (unsigned long long)c.verify_rows, (unsigned long long)c.wasted_verify_rows,
+             (unsigned long long)c.all_accepted, (unsigned long long)c.rejected,
+             (unsigned long long)c.truncated, (unsigned long long)c.plain,
+-            (unsigned long long)c.cancelled, ns_to_ms(c.draft_ns), ns_to_ms(c.proposal_ns),
+-            ns_to_ms(c.verify_ns), ns_to_ms(c.rollback_ns), ns_to_ms(c.wall_ns),
+-            rate_per_ms(c.committed, c.wall_ns));
++            (unsigned long long)c.cancelled);
++        out.puts(",\"draft_ms\":");
++        append_fixed6(out, ns_to_ms(c.draft_ns), trim_trailing);
++        out.puts(",\"draft_gen_ms\":");
++        append_fixed6(out, ns_to_ms(c.proposal_ns), trim_trailing);
++        out.puts(",\"verify_ms\":");
++        append_fixed6(out, ns_to_ms(c.verify_ns), trim_trailing);
++        out.puts(",\"rollback_ms\":");
++        append_fixed6(out, ns_to_ms(c.rollback_ns), trim_trailing);
++        out.puts(",\"wall_ms\":");
++        append_fixed6(out, ns_to_ms(c.wall_ns), trim_trailing);
++        out.puts(",\"committed_per_ms\":");
++        append_fixed6(out, rate_per_ms(c.committed, c.wall_ns), trim_trailing);
++        out.put('}');
+     }
+ 
+     // Zero-valued F12 additions are omitted from slot/generation rows so an
+@@ -1835,7 +1873,8 @@
+     }
+ 
+     void write_positions(LineBuffer &out, const uint64_t *prop, const uint64_t *reached,
+-                         const uint64_t *accepted, uint32_t len) const {
++                         const uint64_t *accepted, uint32_t len,
++                         bool trim_trailing = false) const {
+         const char *names[4] = {"proposed_by_pos", "reached_by_pos", "accepted_by_pos",
+                                 "cond_survival_by_pos"};
+         const uint64_t *arrays[3] = {prop, reached, accepted};
+@@ -1848,7 +1887,7 @@
+                 } else {
+                     const double v = safe_div(static_cast<double>(accepted[i]),
+                                               static_cast<double>(reached[i]));
+-                    out.printf("%.6f", v);
++                    append_fixed6(out, v, trim_trailing);
+                 }
+             }
+             out.put(']');
+@@ -1893,15 +1932,16 @@
+     //     "shared_batch_non_additive;verify_excludes_client_callback"
+     // No value is dropped; aggregate_end still carries the full field names.
+     static void write_delivery_compact(LineBuffer &out, const DeliveryCensus &d,
+-                                       uint64_t callback_ns) {
++                                       uint64_t callback_ns,
++                                       bool trim_trailing = false) {
+         out.printf(",\"delivery\":{\"a\":%llu,\"r\":%llu,\"s\":%llu,\"u\":%llu,"
+-                   "\"n\":%llu,\"i\":%llu,\"ok\":%s},\"cb\":%.6f,"
+-                   "\"phase_scope\":\"batch_nonadd;no_cb\"",
++                   "\"n\":%llu,\"i\":%llu,\"ok\":%s},\"cb\":",
+                    (unsigned long long)d.accepted, (unsigned long long)d.refused,
+                    (unsigned long long)d.suppressed, (unsigned long long)d.unattempted,
+                    (unsigned long long)d.streams,
+-                   (unsigned long long)d.incomplete_streams, d.ok() ? "true" : "false",
+-                   ns_to_ms(callback_ns));
++                   (unsigned long long)d.incomplete_streams, d.ok() ? "true" : "false");
++        append_fixed6(out, ns_to_ms(callback_ns), trim_trailing);
++        out.puts(",\"phase_scope\":\"batch_nonadd;no_cb\"");
+     }
+ 
+     void write_slot(LineBuffer &out, const PendingStream &r) const {
+@@ -2052,7 +2092,8 @@
+     void write_aggregate_base(LineBuffer &out, uint64_t aggregate_id, uint64_t engine_steps,
+                               const char *event, bool complete, bool include_complete,
+                               int64_t ddropped, uint32_t detail_chunks,
+-                              bool aggregate_overflow, bool compact_delivery = false) const {
++                              bool aggregate_overflow, bool compact_delivery = false,
++                              bool trim_trailing = false) const {
+         const OutputHealth h = sink.health();
+         out.printf("{\"schema\":\"halomesh.spec_telemetry.v1\",\"event\":\"%s\",", event);
+         if (include_complete) out.printf("\"complete\":%s,", complete ? "true" : "false");
+@@ -2064,13 +2105,7 @@
+             "\"failed_steps\":%llu,\"proposed\":%llu,\"reached\":%llu,"
+             "\"accepted\":%llu,\"committed\":%llu,\"verify_rows\":%llu,"
+             "\"wasted\":%llu,\"all_accepted\":%llu,\"rejected\":%llu,"
+-            "\"truncated\":%llu,\"plain\":%llu,\"draft_ms\":%.6f,"
+-            "\"draft_gen_ms\":%.6f,\"verify_ms\":%.6f,\"rollback_ms\":%.6f,"
+-            "\"wall_ms\":%.6f,\"committed_per_ms\":%.6f,\"device_elapsed_ms\":null,"
+-            "\"timing_scope\":\"host_wall_no_added_sync\","
+-            "\"expert_traffic\":\"unavailable\","
+-            "\"row_proxy\":\"verify_rows_per_committed_tok\","
+-            "\"row_proxy_value\":%.6f,",
++            "\"truncated\":%llu,\"plain\":%llu",
+             (unsigned long long)aggregate_id, (unsigned long long)run_id,
+             (unsigned long long)engine_steps,
+             (unsigned long long)total.steps, (unsigned long long)total.decode_steps,
+@@ -2085,12 +2120,28 @@
+             (unsigned long long)total.verify_rows,
+             (unsigned long long)total.wasted_verify_rows,
+             (unsigned long long)total.all_accepted, (unsigned long long)total.rejected,
+-            (unsigned long long)total.truncated, (unsigned long long)total.plain,
+-            ns_to_ms(total.draft_ns), ns_to_ms(total.proposal_ns),
+-            ns_to_ms(total.verify_ns), ns_to_ms(total.rollback_ns),
+-            ns_to_ms(total.wall_ns), rate_per_ms(total.committed, total.wall_ns),
+-            safe_div(static_cast<double>(total.verify_rows),
+-                     static_cast<double>(total.committed)));
++            (unsigned long long)total.truncated, (unsigned long long)total.plain);
++        out.puts(",\"draft_ms\":");
++        append_fixed6(out, ns_to_ms(total.draft_ns), trim_trailing);
++        out.puts(",\"draft_gen_ms\":");
++        append_fixed6(out, ns_to_ms(total.proposal_ns), trim_trailing);
++        out.puts(",\"verify_ms\":");
++        append_fixed6(out, ns_to_ms(total.verify_ns), trim_trailing);
++        out.puts(",\"rollback_ms\":");
++        append_fixed6(out, ns_to_ms(total.rollback_ns), trim_trailing);
++        out.puts(",\"wall_ms\":");
++        append_fixed6(out, ns_to_ms(total.wall_ns), trim_trailing);
++        out.puts(",\"committed_per_ms\":");
++        append_fixed6(out, rate_per_ms(total.committed, total.wall_ns), trim_trailing);
++        out.puts(",\"device_elapsed_ms\":null,"
++                 "\"timing_scope\":\"host_wall_no_added_sync\","
++                 "\"expert_traffic\":\"unavailable\","
++                 "\"row_proxy\":\"verify_rows_per_committed_tok\","
++                 "\"row_proxy_value\":");
++        append_fixed6(out, safe_div(static_cast<double>(total.verify_rows),
++                                    static_cast<double>(total.committed)),
++                      trim_trailing);
++        out.put(',');
+         write_health(out, h);
+         out.printf(
+             ",\"generation_overflow\":%llu,\"aggregate_overflow\":%u,"
+@@ -2103,7 +2154,7 @@
+             out.printf("\"detail_dropped\":%lld", (long long)ddropped);
+         const uint32_t plen = std::min(max_proposed_seen, kMaxK);
+         write_positions(out, total.proposed_by_pos, total.reached_by_pos,
+-                        total.accepted_by_pos, plen);
++                        total.accepted_by_pos, plen, trim_trailing);
+         out.puts(",\"rejection_depth_hist\":[");
+         for (uint32_t i = 0; i < kMaxK; ++i) {
+             if (i) out.put(',');
+@@ -2117,18 +2168,18 @@
+                    (unsigned long long)total.pos_overflow_accepted);
+         write_census(out, invalid, unverified, split);
+         if (compact_delivery)
+-            write_delivery_compact(out, delivery, callback_ns);
++            write_delivery_compact(out, delivery, callback_ns, trim_trailing);
+         else
+             write_delivery(out, delivery, callback_ns);
+     }
+ 
+-    void write_buckets(LineBuffer &out) const {
++    void write_buckets(LineBuffer &out, bool trim_trailing = false) const {
+         out.puts(",\"buckets\":{");
+         static const char *const names[kBucketCount] = {"1", "2", "3-4", "5-8", "9+"};
+         for (uint32_t b = 0; b < kBucketCount; ++b) {
+             if (b) out.put(',');
+             out.printf("\"%s\":", names[b]);
+-            write_group(out, buckets[b]);
++            write_group(out, buckets[b], trim_trailing);
+         }
+         out.put('}');
+     }
+@@ -2188,24 +2239,40 @@
+         out.puts("}\n");
+     }
+ 
+-    // The existing framing contract keeps split summaries <= 4096 bytes. Build
+-    // the full-name form first; only when it would break that bound is the
+-    // summary rewritten with compact, value-complete aliases.
+-    void write_aggregate_summary(LineBuffer &out, uint64_t aggregate_id, uint64_t engine_steps,
+-                                 const char *event, bool complete, bool include_complete,
+-                                 uint32_t detail_chunks) const {
++    // One split-summary form. compact_delivery selects the delivery aliases;
++    // trim_trailing shortens only the fractional representation of the same
++    // numeric values (no field, bucket or unit is removed).
++    void write_aggregate_summary_form(LineBuffer &out, uint64_t aggregate_id,
++                                      uint64_t engine_steps, const char *event, bool complete,
++                                      bool include_complete, uint32_t detail_chunks,
++                                      bool compact_delivery, bool trim_trailing) const {
+         write_aggregate_base(out, aggregate_id, engine_steps, event, complete, include_complete,
+-                             -1, detail_chunks, true, false);
++                             -1, detail_chunks, true, compact_delivery, trim_trailing);
+         out.puts(",\"by_S\":{}");
+-        write_buckets(out);
++        write_buckets(out, trim_trailing);
+         out.puts(",\"slots\":[],\"generations\":[]}\n");
+-        if (!out.overflow && out.size <= kMaxSplitSummaryBytes) return;
++    }
++
++    // The existing framing contract keeps split summaries <= 4096 bytes. Build
++    // the full-name form first; when it would break that bound rewrite with the
++    // compact, value-complete delivery aliases; when even that exceeds the bound,
++    // drop only redundant trailing fractional zeros (the same rounded values in
++    // JSON). Returns false when no v1 summary form fits, so the caller drops the
++    // summary and accounts it instead of emitting an oversized frame.
++    bool write_aggregate_summary(LineBuffer &out, uint64_t aggregate_id, uint64_t engine_steps,
++                                 const char *event, bool complete, bool include_complete,
++                                 uint32_t detail_chunks) const {
++        write_aggregate_summary_form(out, aggregate_id, engine_steps, event, complete,
++                                     include_complete, detail_chunks, false, false);
++        if (fits_split_frame(out)) return true;
+         out.clear();
+-        write_aggregate_base(out, aggregate_id, engine_steps, event, complete, include_complete,
+-                             -1, detail_chunks, true, true);
+-        out.puts(",\"by_S\":{}");
+-        write_buckets(out);
+-        out.puts(",\"slots\":[],\"generations\":[]}\n");
++        write_aggregate_summary_form(out, aggregate_id, engine_steps, event, complete,
++                                     include_complete, detail_chunks, true, false);
++        if (fits_split_frame(out)) return true;
++        out.clear();
++        write_aggregate_summary_form(out, aggregate_id, engine_steps, event, complete,
++                                     include_complete, detail_chunks, true, true);
++        return fits_split_frame(out);
+     }
+ 
+     void write_aggregate_end(LineBuffer &out, uint64_t aggregate_id, uint32_t detail_chunks,
+@@ -2300,10 +2367,10 @@
+         const uint32_t planned = count_details();
+         // Summary first so an overflowed pipe still carries totals + loss ledger.
+         work_buf.clear();
+-        write_aggregate_summary(work_buf, aggregate_id, engine_steps, event, complete,
+-                                include_complete, planned);
++        const bool summary_fits = write_aggregate_summary(
++            work_buf, aggregate_id, engine_steps, event, complete, include_complete, planned);
+         bool summary_ok = false;
+-        if (work_buf.overflow) {
++        if (!summary_fits) {
+             sink.note_unbuilt_drop();
+             ++split.summary_missing;
+         } else {
+@@ -2314,7 +2381,7 @@
+         uint32_t sent = 0, dropped = 0, index = 0;
+         auto detail = [&](LineBuffer &b) {
+             ++detail_attempted;
+-            if (b.overflow) {
++            if (!fits_split_frame(b)) {
+                 sink.note_unbuilt_drop();
+                 ++detail_dropped;
+                 ++dropped;
+@@ -2350,7 +2417,7 @@
+         // The terminator decides whether a consumer can trust the split aggregate.
+         // Its outcome used to be discarded; now it is counted either way.
+         bool end_ok = false;
+-        if (work_buf.overflow) {
++        if (!fits_split_frame(work_buf)) {
+             sink.note_unbuilt_drop();
+             ++split.end_missing;
+         } else if (emit_one(work_buf.data, work_buf.size)) {

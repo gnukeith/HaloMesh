@@ -1,0 +1,132 @@
+--- a/kernels/runtime/src/runtime_internal.hpp
++++ b/kernels/runtime/src/runtime_internal.hpp
+@@ -2009,8 +2009,12 @@
+ };
+ bool combine_sharded_softmax_stats(const float local_max[3], const float local_sum[3],
+                                    ShardedSoftmaxGlobal &out);
+-void select_sharded_owner(const double w[3], const float local_sum[3], double u_unit,
+-                          int &owner, float &local_target);
++/* Greatest binary32 <= target for target in [0, FLT_MAX]; false otherwise.
++ * The sampling kernels compare strict `inc > local_target` on binary32 CDF
++ * boundaries, so a round-to-nearest upward narrowing loses buckets. */
++bool sample_target_f32_floor(double target, float &out);
++hm_engine_status_t select_sharded_owner(const double w[3], const float local_sum[3],
++                                        double u_unit, int &owner, float &local_target);
+ hm_engine_status_t exchange_softmax_stats(Engine &e, const float *local_max,
+                                           const float *local_sum,
+                                           const float *local_draft_logit,
+--- a/kernels/runtime/src/collectives.cpp
++++ b/kernels/runtime/src/collectives.cpp
+@@ -5,6 +5,7 @@
+ #include <chrono>
+ #include <cmath>
+ #include <cstdio>
++#include <limits>
+ #if defined(__x86_64__)
+ #include <immintrin.h>
+ #endif
+@@ -953,28 +954,55 @@
+     return true;
+ }
+ 
+-void select_sharded_owner(const double w[3], const float local_sum[3], double u_unit,
+-                          int &owner, float &local_target) {
++bool sample_target_f32_floor(double target, float &out) {
++    if (!std::isfinite(target) || target < 0.0 ||
++        target > double(std::numeric_limits<float>::max()))
++        return false;
++    if (target == 0.0) {
++        out = 0.0f;
++        return true;
++    }
++    float f = static_cast<float>(target);
++    if (double(f) > target) f = std::nextafterf(f, 0.0f);
++    out = f;
++    return true;
++}
++
++hm_engine_status_t select_sharded_owner(const double w[3], const float local_sum[3],
++                                        double u_unit, int &owner, float &local_target) {
++    if (!std::isfinite(u_unit) || u_unit < 0.0 || u_unit > 1.0) return HM_ENGINE_E_INVALID;
++    for (int r = 0; r < 3; ++r) {
++        if (!std::isfinite(w[r]) || w[r] < 0.0) return HM_ENGINE_E_INVALID;
++        if (!std::isfinite(local_sum[r]) || local_sum[r] < 0.f) return HM_ENGINE_E_INVALID;
++        if (w[r] > 0.0 && !(local_sum[r] > 0.f)) return HM_ENGINE_E_INVALID;
++    }
+     const double total = w[0] + w[1] + w[2];
+-    double rem = std::clamp(u_unit, 0.0, 1.0) * total;
+-    owner = -1;
++    if (!(total > 0.0) || !std::isfinite(total)) return HM_ENGINE_E_INVALID;
++    double rem = u_unit * total;
++    int chosen = -1;
+     int last_pos = 0;
+     for (int r = 0; r < 3; ++r) {
+         if (w[r] > 0.0 && local_sum[r] > 0.f) {
+             last_pos = r;
+-            if (owner < 0 && rem < w[r]) {
+-                owner = r;
++            if (chosen < 0 && rem < w[r]) {
++                chosen = r;
+                 break;
+             }
+         }
+         rem -= w[r];
+     }
+-    if (owner < 0) {
+-        owner = last_pos;
+-        rem = w[owner];
++    if (chosen < 0) {
++        chosen = last_pos;
++        rem = w[chosen];
+     }
+-    const double frac = w[owner] > 0.0 ? std::clamp(rem / w[owner], 0.0, 1.0) : 0.0;
+-    local_target = float(frac * double(local_sum[owner]));
++    if (!(w[chosen] > 0.0) || !(local_sum[chosen] > 0.f)) return HM_ENGINE_E_INVALID;
++    const double frac = std::clamp(rem / w[chosen], 0.0, 1.0);
++    float rounded = 0.f;
++    if (!sample_target_f32_floor(frac * double(local_sum[chosen]), rounded))
++        return HM_ENGINE_E_INVALID;
++    owner = chosen;
++    local_target = rounded;
++    return HM_ENGINE_OK;
+ }
+ 
+ hm_engine_status_t exchange_softmax_stats(Engine &e, const float *local_max,
+--- a/kernels/runtime/src/spec.cpp
++++ b/kernels/runtime/src/spec.cpp
+@@ -129,8 +129,9 @@
+         Rng rng(mix64(dp.seed ^ (step_id * 0x9e3779b97f4a7c15ULL) ^
+                       (uint64_t(seq.seq_id) << 32) ^ (seq.emitted * 131u + 1000u + rng_depth)));
+         float local_target = 0.f;
+-        select_sharded_owner(globals[k].w, globals[k].local_sum, rng.uniform01(), owners[k],
+-                             local_target);
++        st = select_sharded_owner(globals[k].w, globals[k].local_sum, rng.uniform01(),
++                                  owners[k], local_target);
++        if (st != HM_ENGINE_OK) return st;
+         if (owners[k] == me) {
+             owned_pos[owned_count] = k;
+             h_samp[owned_count] = {sh_idx[k], inv_t[k], globals[k].local_max[me], local_target};
+--- a/kernels/runtime/src/forward.cpp
++++ b/kernels/runtime/src/forward.cpp
+@@ -2529,7 +2529,9 @@
+             }
+             int owner = 0;
+             float local_target = 0.f;
+-            select_sharded_owner(ps.w, ps.local_sum, vrng.uniform01(), owner, local_target);
++            hm_engine_status_t st =
++                select_sharded_owner(ps.w, ps.local_sum, vrng.uniform01(), owner, local_target);
++            if (st != HM_ENGINE_OK) return st;
+             bonus_tasks[n_bonus++] = {run.slot_index, vr.head_row,         vr.chunk_first,
+                                       qr.inv_t_p,     ps.local_max[me],    owner,
+                                       local_target};
+@@ -2586,7 +2588,9 @@
+             if (total > 0.0 && std::isfinite(total)) {
+                 float local_target = 0.f;
+                 int owner = 0;
+-                select_sharded_owner(w, r_sums[i], res_tasks[r0 + i].u_res, owner, local_target);
++                st = select_sharded_owner(w, r_sums[i], res_tasks[r0 + i].u_res, owner,
++                                          local_target);
++                if (st != HM_ENGINE_OK) return st;
+                 const uint32_t gi = n_gpu++;
+                 gpu_idx[gi] = r0 + i;
+                 owners[gi] = owner;

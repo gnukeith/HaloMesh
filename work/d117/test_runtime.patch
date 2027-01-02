@@ -1,0 +1,367 @@
+--- a/runtime/tests/test_runtime.cpp
++++ b/runtime/tests/test_runtime.cpp
+@@ -5124,6 +5124,8 @@
+     if (!gpu_tests()) return;
+     constexpr unsigned k = 2048, n = 25600;
+     constexpr size_t plane = size_t(kEngramChunkRows) * k;
++    constexpr size_t out_rows = size_t(kEngramChunkRows) + 1;
++    constexpr uint32_t out_sentinel = 0xa5a5a5a5u;
+     oracle::DeviceOracle gpu;
+     auto &e = gpu.e;
+     hipStream_t stream;
+@@ -5141,14 +5143,21 @@
+     for (size_t s = 0; s < payload.size() / HM_ENGRAM_ROW_SLOT_BYTES; ++s)
+         engram_operand_slot(payload.data() + s * HM_ENGRAM_ROW_SLOT_BYTES, s,
+                             unsigned(s / 8) % 3u);
++    std::vector<uint8_t> payload_alt(payload.size());
++    for (size_t s = 0; s < payload_alt.size() / HM_ENGRAM_ROW_SLOT_BYTES; ++s)
++        engram_operand_slot(payload_alt.data() + s * HM_ENGRAM_ROW_SLOT_BYTES, s, 2u);
++    CHECK(payload != payload_alt);
+ 
+     hm_weights ww{gpu.upload(weights), gpu.upload(wscales)};
+     auto *source = gpu.upload(payload);
++    auto *source_alt = gpu.upload(payload_alt);
+     auto *embed = gpu.alloc<uint16_t>(plane);
+     auto *operand = gpu.alloc<uint16_t>(plane);
+     auto *operand_scale = gpu.alloc<uint8_t>(plane / 32);
+-    auto *y_stock = gpu.alloc<float>(size_t(kEngramChunkRows) * n);
+-    auto *y_operand = gpu.alloc<float>(size_t(kEngramChunkRows) * n);
++    auto *y_stock = gpu.alloc<float>(out_rows * n);
++    auto *y_operand = gpu.alloc<float>(out_rows * n);
++    auto *decode = gpu.alloc<DecodeState>(1);
++    auto *guard = gpu.alloc<uint64_t>(1);
+     auto project_stock = [&](unsigned rows) {
+         CHECK(hm_fp8_ue8m0_gemm_wmma_bf16(ctx, reinterpret_cast<const hm_bf16 *>(embed), ww,
+                                           y_stock, HM_FP32, rows, n, k) == HM_OK);
+@@ -5169,89 +5178,278 @@
+             CHECK(false);
+         }
+     };
++    auto expect_tail = [&](const char *what, unsigned rows, const float *y) {
++        auto got = gpu.download(y + size_t(rows) * n, (out_rows - rows) * n);
++        for (size_t i = 0; i < got.size(); ++i)
++            if (__builtin_bit_cast(uint32_t, got[i]) != out_sentinel) {
++                std::fprintf(stderr, "%s rows=%u: output past live rows at %zu is %08x\n", what,
++                             rows, i, __builtin_bit_cast(uint32_t, got[i]));
++                CHECK(false);
++            }
++    };
++    auto expect_u16 = [&](const char *what, const uint16_t *p, size_t count, uint16_t want) {
++        if (!count) return;
++        auto got = gpu.download(p, count);
++        for (size_t i = 0; i < got.size(); ++i)
++            if (got[i] != want) {
++                std::fprintf(stderr, "%s: word %zu is %04x want %04x\n", what, i, got[i], want);
++                CHECK(false);
++            }
++    };
++    auto expect_u8 = [&](const char *what, const uint8_t *p, size_t count, uint8_t want) {
++        if (!count) return;
++        auto got = gpu.download(p, count);
++        for (size_t i = 0; i < got.size(); ++i)
++            if (got[i] != want) {
++                std::fprintf(stderr, "%s: byte %zu is %02x want %02x\n", what, i, got[i], want);
++                CHECK(false);
++            }
++    };
++    auto poison_planes = [&](uint8_t fill) {
++        CHECK(hipMemsetAsync(embed, fill, plane * 2, stream) == hipSuccess);
++        CHECK(hipMemsetAsync(operand, fill, plane * 2, stream) == hipSuccess);
++        CHECK(hipMemsetAsync(operand_scale, fill, plane / 32, stream) == hipSuccess);
++    };
++    auto poison_outputs = [&] {
++        CHECK(hipMemsetAsync(y_stock, 0xa5, out_rows * n * sizeof(float), stream) == hipSuccess);
++        CHECK(hipMemsetAsync(y_operand, 0xa5, out_rows * n * sizeof(float), stream) == hipSuccess);
++    };
+ 
+     for (unsigned rows : {1u, 2u, 16u, 17u, 32u, 33u, 64u, 65u, 100u, 256u}) {
+         // Poisoned padding: a masked tile must never read past the live rows,
+         // and the stock path must never read the operand planes.
+-        CHECK(hipMemsetAsync(operand, 0xff, plane * 2, stream) == hipSuccess);
+-        CHECK(hipMemsetAsync(operand_scale, 0xff, plane / 32, stream) == hipSuccess);
++        poison_planes(0xff);
++        poison_outputs();
+         ops::dequant_engram_rows(source, embed, rows);
+         project_stock(rows);
+         CHECK(check_device_error(e) == HM_ENGINE_OK);
++        expect_u16("stock producer padding", embed + size_t(rows) * k,
++                   plane - size_t(rows) * k, 0xffff);
++        expect_u16("stock producer operand", operand, plane, 0xffff);
++        expect_u8("stock producer scale", operand_scale, plane / 32, 0xff);
++        expect_tail("stock projection", rows, y_stock);
+         // The operand path must not read the stock plane either.
+         CHECK(hipMemsetAsync(embed, 0xff, plane * 2, stream) == hipSuccess);
+         ops::dequant_engram_operand_rows(source, operand, operand_scale, rows);
+         project_operand(rows);
+         CHECK(check_device_error(e) == HM_ENGINE_OK);
+         same("projection", rows);
+-        auto untouched = gpu.download(embed, size_t(rows) * k);
+-        CHECK(std::all_of(untouched.begin(), untouched.end(),
+-                          [](uint16_t v) { return v == 0xffffu; }));
++        expect_tail("projection", rows, y_operand);
++        expect_u16("operand producer embed", embed, plane, 0xffff);
++        expect_u16("operand producer padding", operand + size_t(rows) * k,
++                   plane - size_t(rows) * k, 0xffff);
++        expect_u8("operand scale padding", operand_scale + size_t(rows) * (k / 32),
++                  (plane / 32) - size_t(rows) * (k / 32), 0xff);
+     }
+ 
+-    // Guarded producer branch: a live ticket selects decode->engram and must
+-    // match the direct payload; a stale one must reject on both paths and leave
+-    // a plane that projects exactly like the stock zero row.
+-    {
+-        constexpr unsigned rows = 17;
++    // Guarded live tickets at CP widths 1 and 16. Both operand planes are
++    // poisoned before every call, and successive tickets alternate payloads so
++    // a no-write cannot pass on the previous call's plane contents.
++    auto live_ticket = [&](const char *what, unsigned rows, unsigned layer,
++                           const uint8_t *layer0, const uint8_t *layer1) {
+         DecodeState d(0, rows);
+-        d.engram[0] = source;
+-        auto *decode = gpu.alloc<DecodeState>(1);
+-        auto *guard = gpu.upload(std::vector<uint64_t>{1});
++        d.engram[0] = layer0;
++        d.engram[1] = layer1;
+         CHECK(hipMemcpy(decode, &d, sizeof(d), hipMemcpyHostToDevice) == hipSuccess);
+-        ops::dequant_engram_rows(nullptr, embed, rows, decode, 0, guard);
+-        ops::dequant_engram_operand_rows(nullptr, operand, operand_scale, rows, decode, 0, guard);
+-        project_stock(rows);
+-        project_operand(rows);
++        uint64_t one = 1;
++        CHECK(hipMemcpy(guard, &one, sizeof(one), hipMemcpyHostToDevice) == hipSuccess);
++        poison_planes(0xff);
++        poison_outputs();
++        // Stock separately, from the descriptor layer and its own poisoned plane.
++        ops::dequant_engram_rows(nullptr, embed, rows, decode, layer, guard);
+         CHECK(check_device_error(e) == HM_ENGINE_OK);
+-        same("guarded projection", rows);
+-
+-        CHECK(hipMemsetAsync(guard, 0, sizeof(uint64_t), stream) == hipSuccess);
+-        ops::dequant_engram_rows(nullptr, embed, rows, decode, 0, guard);
+-        CHECK(check_device_error(e) == HM_ENGINE_E_HIP);
+-        clear_device_error(e);
+-        ops::dequant_engram_operand_rows(nullptr, operand, operand_scale, rows, decode, 0, guard);
+-        CHECK(check_device_error(e) == HM_ENGINE_E_HIP);
+-        clear_device_error(e);
+-        auto codes = gpu.download(operand, size_t(rows) * k);
+-        auto scales = gpu.download(operand_scale, size_t(rows) * (k / 32));
+-        CHECK(std::all_of(codes.begin(), codes.end(), [](uint16_t v) { return v == 0; }));
+-        // activation_scale(1e-4f) is 2^-22, biased exponent 105: the scale a
+-        // zero strip produces in the stock path.
+-        CHECK(std::all_of(scales.begin(), scales.end(), [](uint8_t b) { return b == 105; }));
+         project_stock(rows);
++        CHECK(check_device_error(e) == HM_ENGINE_OK);
++        expect_u16("live stock padding", embed + size_t(rows) * k,
++                   plane - size_t(rows) * k, 0xffff);
++        expect_u16("live stock operand", operand, plane, 0xffff);
++        expect_u8("live stock scale", operand_scale, plane / 32, 0xff);
++        expect_tail("live stock", rows, y_stock);
++        // Operand path must not read the stock plane; poison both operand planes.
++        poison_planes(0xff);
++        ops::dequant_engram_operand_rows(nullptr, operand, operand_scale, rows, decode, layer,
++                                         guard);
++        CHECK(check_device_error(e) == HM_ENGINE_OK);
+         project_operand(rows);
+         CHECK(check_device_error(e) == HM_ENGINE_OK);
+-        same("rejected plane", rows);
++        same(what, rows);
++        expect_tail(what, rows, y_operand);
++        expect_u16("live operand embed", embed, plane, 0xffff);
++        expect_u16("live operand padding", operand + size_t(rows) * k,
++                   plane - size_t(rows) * k, 0xffff);
++        expect_u8("live scale padding", operand_scale + size_t(rows) * (k / 32),
++                  (plane / 32) - size_t(rows) * (k / 32), 0xff);
++    };
++    live_ticket("live cp1 layer0", 1, 0, source, source_alt);
++    live_ticket("live cp1 layer1", 1, 1, source, source_alt);
++    live_ticket("live cp16 layer1", 16, 1, source_alt, source);
++    live_ticket("live cp16 layer0", 16, 0, source_alt, source);
++    // Preserve the former guarded rows=17 check, now with the second layer.
++    live_ticket("live row17 layer1", 17, 1, source_alt, source);
++
++    // Invalid descriptor tickets: zero, stale 2, and the failure sentinel must
++    // reject on both paths and leave planes that project like the stock zero
++    // row. Stock and operand are prepared and projected separately.
++    const uint64_t bad_guards[] = {0, 2, HM_RDMA_SIGNAL_ERROR};
++    const char *bad_names[] = {"zero", "stale", "failure"};
++    for (unsigned rows : {1u, 16u}) {
++        const unsigned layer = rows == 16u ? 1u : 0u;
++        DecodeState d(0, rows);
++        d.engram[0] = source;
++        d.engram[1] = source_alt;
++        CHECK(hipMemcpy(decode, &d, sizeof(d), hipMemcpyHostToDevice) == hipSuccess);
++        for (unsigned gi = 0; gi < 3; ++gi) {
++            uint64_t bad = bad_guards[gi];
++            CHECK(hipMemcpy(guard, &bad, sizeof(bad), hipMemcpyHostToDevice) == hipSuccess);
++            char name[48];
++            std::snprintf(name, sizeof(name), "rejected %s rows=%u", bad_names[gi], rows);
++            poison_planes(0xff);
++            poison_outputs();
++            ops::dequant_engram_rows(nullptr, embed, rows, decode, layer, guard);
++            CHECK(check_device_error(e) == HM_ENGINE_E_HIP);
++            clear_device_error(e);
++            expect_u16("reject stock codes", embed, size_t(rows) * k, 0);
++            expect_u16("reject stock padding", embed + size_t(rows) * k,
++                       plane - size_t(rows) * k, 0xffff);
++            expect_u16("reject stock operand", operand, plane, 0xffff);
++            expect_u8("reject stock scale", operand_scale, plane / 32, 0xff);
++            project_stock(rows);
++            CHECK(check_device_error(e) == HM_ENGINE_OK);
++            expect_tail("reject stock output", rows, y_stock);
++            poison_planes(0xff);
++            ops::dequant_engram_operand_rows(nullptr, operand, operand_scale, rows, decode, layer,
++                                             guard);
++            CHECK(check_device_error(e) == HM_ENGINE_E_HIP);
++            clear_device_error(e);
++            expect_u16("reject operand codes", operand, size_t(rows) * k, 0);
++            expect_u16("reject operand padding", operand + size_t(rows) * k,
++                       plane - size_t(rows) * k, 0xffff);
++            // activation_scale(1e-4f) is 2^-22, biased exponent 105.
++            expect_u8("reject operand scales", operand_scale, size_t(rows) * (k / 32), 105);
++            expect_u8("reject scale padding", operand_scale + size_t(rows) * (k / 32),
++                      (plane / 32) - size_t(rows) * (k / 32), 0xff);
++            project_operand(rows);
++            CHECK(check_device_error(e) == HM_ENGINE_OK);
++            same(name, rows);
++            expect_tail(name, rows, y_operand);
++            expect_u16("reject operand embed", embed, plane, 0xffff);
++        }
+     }
+ 
+-    // A nonfinite activation must fail closed on both paths: the stock
+-    // projection rejects while quantizing, the operand producer while rounding.
+-    // Outputs after a reject are undefined, so only status is compared.
+-    {
+-        std::vector<uint8_t> bad(8 * HM_ENGRAM_ROW_SLOT_BYTES);
+-        for (size_t s = 0; s < 8; ++s)
+-            engram_operand_slot(bad.data() + s * HM_ENGRAM_ROW_SLOT_BYTES, s, 0);
+-        bad[5] = 0x7f;                              // FP8 NaN magnitude
+-        bad[HM_ENGRAM_ROW_SLOT_BYTES] = 0x7e;       // 448 ...
+-        bad[HM_ENGRAM_ROW_SLOT_BYTES + 256] = 254;  // ... times 2^127 is inf
++    // Isolate each nonfinite or overflow group at both peak widths. Rows=1
++    // selects gemv's 8-value strips; rows=16 selects small_gemm's 16-value
++    // halves. Stock producer, stock projection, operand producer, and operand
++    // projection errors are checked separately.
++    auto reject_case = [&](const char *what, unsigned rows, const std::vector<uint8_t> &bad,
++                           int want_scale, int want_code, size_t code_at) {
+         auto *poison = gpu.upload(bad);
+-        ops::dequant_engram_rows(poison, embed, 1);
+-        project_stock(1);
++        poison_planes(0xff);
++        poison_outputs();
++        ops::dequant_engram_rows(poison, embed, rows);
++        CHECK(check_device_error(e) == HM_ENGINE_OK);
++        expect_u16("nonfinite stock padding", embed + size_t(rows) * k,
++                   plane - size_t(rows) * k, 0xffff);
++        project_stock(rows);
+         CHECK(check_device_error(e) == HM_ENGINE_E_HIP);
+         clear_device_error(e);
+-        ops::dequant_engram_operand_rows(poison, operand, operand_scale, 1);
+-        project_operand(1);
++        expect_tail("nonfinite stock output", rows, y_stock);
++        poison_planes(0xff);
++        ops::dequant_engram_operand_rows(poison, operand, operand_scale, rows);
+         CHECK(check_device_error(e) == HM_ENGINE_E_HIP);
++        if (want_scale >= 0) {
++            auto got = gpu.download(operand_scale, 1);
++            if (got[0] != uint8_t(want_scale)) {
++                std::fprintf(stderr, "%s rows=%u: scale byte %u want %d\n", what, rows,
++                             unsigned(got[0]), want_scale);
++                CHECK(false);
++            }
++        }
++        if (want_code >= 0) {
++            auto got = gpu.download(operand + code_at, 1);
++            if (got[0] != uint16_t(want_code)) {
++                std::fprintf(stderr, "%s rows=%u: code %04x want %04x\n", what, rows,
++                             unsigned(got[0]), unsigned(want_code));
++                CHECK(false);
++            }
++        }
++        expect_u16("nonfinite operand padding", operand + size_t(rows) * k,
++                   plane - size_t(rows) * k, 0xffff);
++        expect_u8("nonfinite scale padding", operand_scale + size_t(rows) * (k / 32),
++                  (plane / 32) - size_t(rows) * (k / 32), 0xff);
+         clear_device_error(e);
++        project_operand(rows);
++        CHECK(check_device_error(e) == HM_ENGINE_E_HIP);
++        clear_device_error(e);
++        expect_tail("nonfinite operand output", rows, y_operand);
++        expect_u16("nonfinite operand embed", embed, plane, 0xffff);
++    };
++    for (unsigned rows : {1u, 16u}) {
++        std::vector<uint8_t> bad(size_t(rows) * 8 * HM_ENGRAM_ROW_SLOT_BYTES, 0);
++        // FP8 NaN magnitude 127 at group 0 with a finite scale.
++        bad[0] = 0x7f;
++        bad[256] = 116;
++        reject_case("fp8 nan", rows, bad, 105, -1, 0);
++        bad.assign(bad.size(), 0);
++        // UE8M0 255 is NaN; a finite FP8 code in that group also becomes NaN.
++        bad[0] = 0x38;
++        bad[256] = 255;
++        reject_case("scale nan", rows, bad, 105, -1, 0);
++        bad.assign(bad.size(), 0);
++        // 448 * 2^127 overflows to inf in bf16.
++        bad[0] = 0x7e;
++        bad[256] = 254;
++        reject_case("scale overflow", rows, bad, 247, 0x7f80, 0);
++        bad.assign(bad.size(), 0);
++        // NaN in the low 8-value strip and 0.21875 in the adjacent strip of the
++        // same 16-value half. Width 8 keeps 0.21875: scale 116, code 0x43e0.
++        // Width 16 collapses that half to the 1e-4 floor: scale 105, code 0x4960.
++        bad[0] = 0x7f;
++        bad[8] = 0x7e;
++        bad[256] = 116;
++        reject_case("nan half peak", rows, bad, rows == 1u ? 116 : 105,
++                    rows == 1u ? 0x43e0 : 0x4960, 8);
+     }
+ 
+-    // Status path: the operand projection is bounded by the Engram chunk.
+-    CHECK(hm_engram_operand_projection(ctx, reinterpret_cast<const hm_bf16 *>(operand),
+-                                       operand_scale, ww, y_operand, 0) == HM_INVALID_ARGUMENT);
+-    CHECK(hm_engram_operand_projection(ctx, reinterpret_cast<const hm_bf16 *>(operand),
+-                                       operand_scale, ww, y_operand,
+-                                       kEngramChunkRows + 1) == HM_INVALID_ARGUMENT);
++    // Bounds and argument contract: every guard rejects without launching,
++    // leaving the device error word clear and the output buffer untouched.
++    clear_device_error(e);
++    CHECK(hipMemsetAsync(y_operand, 0xa5, out_rows * n * sizeof(float), stream) == hipSuccess);
++    auto invalid = [&](const char *what, hm_context c, const hm_bf16 *x, const uint8_t *scale,
++                       hm_weights w, float *y, uint32_t rows) {
++        if (hm_engram_operand_projection(c, x, scale, w, y, rows) != HM_INVALID_ARGUMENT) {
++            std::fprintf(stderr, "%s: projection did not reject\n", what);
++            CHECK(false);
++        }
++        CHECK(check_device_error(e) == HM_ENGINE_OK);
++    };
++    const auto *x_ok = reinterpret_cast<const hm_bf16 *>(operand);
++    const auto *x_bad = reinterpret_cast<const hm_bf16 *>(
++        reinterpret_cast<const uint8_t *>(operand) + 2);
++    const auto *w_bad = reinterpret_cast<const uint8_t *>(
++        reinterpret_cast<const uint8_t *>(ww.data) + 1);
++    auto *y_bad = reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(y_operand) + 2);
++    auto *err_bad = reinterpret_cast<uint32_t *>(reinterpret_cast<uint8_t *>(e.device_error) + 1);
++    invalid("context null error", hm_context{stream, nullptr}, x_ok, operand_scale, ww,
++            y_operand, 1);
++    invalid("context misaligned error", hm_context{stream, err_bad}, x_ok, operand_scale, ww,
++            y_operand, 1);
++    invalid("operand null", ctx, nullptr, operand_scale, ww, y_operand, 1);
++    invalid("operand unaligned", ctx, x_bad, operand_scale, ww, y_operand, 1);
++    invalid("scale null", ctx, x_ok, nullptr, ww, y_operand, 1);
++    invalid("weight data null", ctx, x_ok, operand_scale, hm_weights{nullptr, ww.scales},
++            y_operand, 1);
++    invalid("weight data unaligned", ctx, x_ok, operand_scale, hm_weights{w_bad, ww.scales},
++            y_operand, 1);
++    invalid("weight scales null", ctx, x_ok, operand_scale, hm_weights{ww.data, nullptr},
++            y_operand, 1);
++    invalid("output null", ctx, x_ok, operand_scale, ww, nullptr, 1);
++    invalid("output unaligned", ctx, x_ok, operand_scale, ww, y_bad, 1);
++    invalid("rows zero", ctx, x_ok, operand_scale, ww, y_operand, 0);
++    invalid("rows past operand plane", ctx, x_ok, operand_scale, ww, y_operand,
++            kEngramChunkRows + 1);
++    invalid("rows max", ctx, x_ok, operand_scale, ww, y_operand, UINT32_MAX);
++    expect_u8("invalid projection output",
++              reinterpret_cast<const uint8_t *>(y_operand), out_rows * n * sizeof(float), 0xa5);
+     CHECK(check_device_error(e) == HM_ENGINE_OK);
+     CHECK(hipStreamDestroy(stream) == hipSuccess);
+ }

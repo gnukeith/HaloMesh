@@ -1,0 +1,26 @@
+{
+    global:
+        hm_engine_alloc;
+        hm_engine_attach_prefix;
+        hm_engine_attach_prefix_ex;
+        hm_engine_connect_fabric;
+        hm_engine_create;
+        hm_engine_destroy;
+        hm_engine_free;
+        hm_engine_get_parked_state;
+        hm_engine_health;
+        hm_engine_load_shards;
+        hm_engine_purge_scope;
+        hm_engine_revoke_scope;
+        hm_engine_run_worker_loop;
+        hm_engine_seed_drafts;
+        hm_engine_set_seq_images;
+        hm_engine_set_seq_images_scoped;
+        hm_engine_set_seq_sampling;
+        hm_engine_set_text_mode;
+        hm_engine_stage_prefill_tokens;
+        hm_engine_step_batch;
+        hm_engine_tokenize;
+        hm_engine_vision_slice;
+    local: *;
+};

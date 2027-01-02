@@ -1,0 +1,206 @@
+[
+ {
+  "label": "routed first  rows64 padded  (phased)",
+  "stock": {
+   "chain": 1,
+   "wmma_per_tile": 320.0,
+   "stage_per_tile": 80.0,
+   "jobs_per_tile": 9.0,
+   "hazards": 280,
+   "first_hazard": [
+    "WAW",
+    "stage_a",
+    "a",
+    14
+   ]
+  },
+  "q05": {
+   "chain": 2,
+   "wmma_per_tile": 320.0,
+   "stage_per_tile": 80.0,
+   "jobs_per_tile": 48.0,
+   "hazards": 560,
+   "first_hazard": [
+    "WAW",
+    "stage_a",
+    "a",
+    16
+   ]
+  },
+  "q06": {
+   "chain": 2,
+   "wmma_per_tile": 640.0,
+   "stage_per_tile": 80.0,
+   "jobs_per_tile": 9.0,
+   "hazards": 560,
+   "first_hazard": [
+    "WAW",
+    "stage_a",
+    "a",
+    17
+   ]
+  }
+ },
+ {
+  "label": "routed first  rows32 padded",
+  "stock": {
+   "error": "unbalanced ()"
+  },
+  "q05": {
+   "error": "unbalanced ()"
+  },
+  "q06": {
+   "error": "unbalanced ()"
+  }
+ },
+ {
+  "label": "routed second rows32 padded",
+  "stock": {
+   "error": "unbalanced {}"
+  },
+  "q05": {
+   "error": "unbalanced {}"
+  },
+  "q06": {
+   "error": "unbalanced {}"
+  }
+ },
+ {
+  "label": "shared first  rows64 padded",
+  "stock": {
+   "chain": 1,
+   "wmma_per_tile": 320.0,
+   "stage_per_tile": 160.0,
+   "jobs_per_tile": 8.0,
+   "hazards": 320,
+   "first_hazard": [
+    "WAW",
+    "stage",
+    "weights",
+    8
+   ]
+  },
+  "q05": {
+   "chain": 2,
+   "wmma_per_tile": 320.0,
+   "stage_per_tile": 160.0,
+   "jobs_per_tile": 8.0,
+   "hazards": 640,
+   "first_hazard": [
+    "WAW",
+    "stage",
+    "weights",
+    10
+   ]
+  },
+  "q06": {
+   "chain": 2,
+   "wmma_per_tile": 320.0,
+   "stage_per_tile": 80.0,
+   "jobs_per_tile": 8.0,
+   "hazards": 560,
+   "first_hazard": [
+    "WAW",
+    "stage",
+    "weights",
+    10
+   ]
+  }
+ },
+ {
+  "label": "shared second rows64 padded",
+  "stock": {
+   "error": "unbalanced {}"
+  },
+  "q05": {
+   "error": "unbalanced {}"
+  },
+  "q06": {
+   "error": "unbalanced {}"
+  }
+ },
+ {
+  "label": "routed first  rows64 compact",
+  "stock": {
+   "chain": 1,
+   "wmma_per_tile": 320.0,
+   "stage_per_tile": 80.0,
+   "jobs_per_tile": 9.0,
+   "hazards": 320,
+   "first_hazard": [
+    "WAW",
+    "stage",
+    "weights",
+    13
+   ]
+  },
+  "q05": {
+   "chain": 1,
+   "wmma_per_tile": 320.0,
+   "stage_per_tile": 80.0,
+   "jobs_per_tile": 48.0,
+   "hazards": 320,
+   "first_hazard": [
+    "WAW",
+    "stage",
+    "weights",
+    14
+   ]
+  },
+  "q06": {
+   "chain": 1,
+   "wmma_per_tile": 320.0,
+   "stage_per_tile": 80.0,
+   "jobs_per_tile": 9.0,
+   "hazards": 320,
+   "first_hazard": [
+    "WAW",
+    "stage",
+    "weights",
+    14
+   ]
+  }
+ },
+ {
+  "label": "shared first  rows64 compact",
+  "stock": {
+   "chain": 1,
+   "wmma_per_tile": 320.0,
+   "stage_per_tile": 160.0,
+   "jobs_per_tile": 8.0,
+   "hazards": 320,
+   "first_hazard": [
+    "WAW",
+    "stage",
+    "weights",
+    8
+   ]
+  },
+  "q05": {
+   "chain": 1,
+   "wmma_per_tile": 320.0,
+   "stage_per_tile": 160.0,
+   "jobs_per_tile": 8.0,
+   "hazards": 320,
+   "first_hazard": [
+    "WAW",
+    "stage",
+    "weights",
+    9
+   ]
+  },
+  "q06": {
+   "chain": 1,
+   "wmma_per_tile": 320.0,
+   "stage_per_tile": 160.0,
+   "jobs_per_tile": 8.0,
+   "hazards": 320,
+   "first_hazard": [
+    "WAW",
+    "stage",
+    "weights",
+    9
+   ]
+  }
+ }
+]

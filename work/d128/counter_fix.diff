@@ -1,0 +1,543 @@
+--- prior/q06_counter.py
++++ fixed/q06_counter.py
+@@ -1,35 +1,15 @@
+ #!/usr/bin/env python3
+-"""q06 source-bound work counter and LDS hazard model.
++"""Fixed source-bound grouped_tile work counter and LDS hazard library.
+ 
+-Reads the actual HIP source of three variants of hip/linear.hip (stock, q05,
+-q06), extracts grouped_tile, and *simulates* its control structure with the
+-real guards, real constexpr values and the real chain_visit expansion. It
+-reports, per tile over the whole K loop:
+-
+-  metadata   ExpertTile records read from s.tiles, chain_length scans,
+-             chain_head stamps in grouped_schedule
+-  fetch      fetch_weight executions (packed weight global loads)
+-  stage      stage_weight executions (decode + LDS panel write)
+-  jobs       p.jobs[...] lookups inside the K loop
+-  act        activation global loads
+-  barrier    sync_lds() workgroup barriers
+-
+-It also runs a conservative single-wave LDS hazard model over the emitted
+-event order and a set of discriminating assertions, including two
+-intentionally faulty q06 variants that must be caught.
+-
+-This is a static work count. It is not a speed measurement.
++Lifted from the interrupted q06_counter.py and corrected: else-if and nested
++unbraced control parsing, standalone blocks, return/ternary reachability,
++peaks declaration/write regexes, false WAW hazards, and scoped checks.  The
++CLI validation is tests/validate_q06.py; CONFIGS/main from the prior partial
++counter were replaced by ragged metadata-driven coverage there.
+ """
+-import argparse
+-import hashlib
+-import json
+ import os
+ import re
+-import sys
+ 
+-UNKNOWN = "unknown"
+-
+-
+ class Unknown(Exception):
+     pass
+ 
+@@ -303,7 +283,7 @@
+     ("tile", r"\bs\.tiles\[", (), ()),
+     ("chain_len", r"\bchain_length\s*\(", (), ()),
+     ("peaks_w", r"\bpeaks\[[^\]]*\]\[[^\]]*\]\s*=", (), ("peaks",)),
+-    ("peaks_r", r"\bpeaks\[", ("peaks",), ()),
++    ("peaks_r", r"(?<!float )\bpeaks\[[^\]]*\]\[[^\]]*\](?!\s*[;=])", ("peaks",), ()),
+ ]
+ EVENT_RE = [(k, re.compile(p), r, w) for k, p, r, w in EVENTS]
+ 
+@@ -382,7 +362,86 @@
+     def emit(self, kind, reads, writes):
+         self.events.append({"kind": kind, "region": self.region, "reads": reads, "writes": writes})
+ 
++    def mask_ternaries(self, text):
++        while True:
++            depth, qpos = 0, None
++            i = 0
++            while i < len(text):
++                ch = text[i]
++                if ch in "\"'":
++                    j = i + 1
++                    while j < len(text) and text[j] != ch:
++                        j += 2 if text[j] == "\\" else 1
++                    i = j + 1
++                    continue
++                if ch in "([{":
++                    depth += 1
++                elif ch in ")]}":
++                    depth -= 1
++                elif ch == "?" and depth == 0:
++                    qpos = i
++                    break
++                i += 1
++            if qpos is None:
++                return text
++            depth, k = 0, qpos - 1
++            while k >= 0:
++                ch = text[k]
++                if ch in ")]}":
++                    depth += 1
++                elif ch in "([{":
++                    if depth == 0:
++                        break
++                    depth -= 1
++                elif depth == 0 and ch == "=":
++                    if k > 0 and text[k - 1] in "=!<>":
++                        k -= 1
++                        continue
++                    break
++                elif depth == 0 and ch == ";":
++                    break
++                k -= 1
++            cond_start = k + 1
++            cond = text[cond_start:qpos].strip()
++            if cond.startswith("return "):
++                offset = text[cond_start:qpos].find("return")
++                cond_start += offset + len("return")
++                cond = cond[7:].strip()
++            taken = guard(cond, self.env)
++            depth, tern, colon, j = 0, 1, None, qpos + 1
++            while j < len(text):
++                ch = text[j]
++                if ch in "\"'":
++                    t = j + 1
++                    while t < len(text) and text[t] != ch:
++                        t += 2 if text[t] == "\\" else 1
++                    j = t + 1
++                    continue
++                if ch in "([{":
++                    depth += 1
++                elif ch in ")]}":
++                    depth -= 1
++                elif ch == "?" and depth == 0:
++                    tern += 1
++                elif ch == ":" and depth == 0:
++                    if j + 1 < len(text) and text[j + 1] == ":":
++                        j += 2
++                        continue
++                    if j > 0 and text[j - 1] == ":":
++                        j += 1
++                        continue
++                    tern -= 1
++                    if tern == 0:
++                        colon = j
++                        break
++                j += 1
++            if colon is None or taken is None:
++                return text
++            chosen = text[qpos + 1:colon] if taken else text[colon + 1:]
++            text = text[:cond_start] + chosen
++
+     def statement(self, text):
++        text = self.mask_ternaries(text)
+         m = CHAIN_VISIT_RE.search(text)
+         if m:
+             for at in range(int(self.env["length"])):
+@@ -414,6 +473,88 @@
+         else:
+             self.env[tparam] = saved
+ 
++    def skip_layout(self, text, pos):
++        n = len(text)
++        while pos < n:
++            c = text[pos]
++            if c.isspace():
++                pos += 1
++            elif c == "#":
++                nl = text.find("\n", pos)
++                pos = n if nl < 0 else nl + 1
++            else:
++                break
++        return pos
++
++    def statement_end(self, text, pos):
++        """Index just past one statement, including nested unbraced controls."""
++        pos = self.skip_layout(text, pos)
++        n = len(text)
++        if pos >= n:
++            return pos
++        if text[pos] == "{":
++            return match_pair(text, pos, "{", "}") + 1
++        m = re.match(r"if\s*(constexpr\s*)?\(", text[pos:])
++        if m:
++            close = match_pair(text, pos + m.end() - 1, "(", ")")
++            end = self.statement_end(text, close + 1)
++            k = self.skip_layout(text, end)
++            if k < n and text.startswith("else", k) and (
++                    k + 4 >= n or not (text[k + 4].isalnum() or text[k + 4] == "_")):
++                end = self.statement_end(text, k + 4)
++            return end
++        m = re.match(r"(?:for|while)\s*\(", text[pos:])
++        if m:
++            close = match_pair(text, pos + m.end() - 1, "(", ")")
++            return self.statement_end(text, close + 1)
++        depth, i = 0, pos
++        while i < n:
++            ch = text[i]
++            if ch in "([{":
++                depth += 1
++            elif ch in ")]}":
++                if depth == 0:
++                    break
++                depth -= 1
++            elif ch == ";" and depth == 0:
++                return i + 1
++            i += 1
++        return i
++
++    def body_at(self, text, pos):
++        start = self.skip_layout(text, pos)
++        end = self.statement_end(text, start)
++        if start < len(text) and text[start] == "{":
++            return text[start + 1:end - 1], end
++        return text[start:end], end
++
++    def if_chain(self, text, i):
++        """Parse an if/else-if/else chain starting at text[i].
++
++        Returns (branches, end) with branches as (cond, body, is_else).
++        """
++        branches = []
++        pos = i
++        while True:
++            m = re.match(r"if\s*(constexpr\s*)?\(", text[pos:])
++            if not m:
++                raise Unknown("if expected %r" % text[pos:pos + 32])
++            close = match_pair(text, pos + m.end() - 1, "(", ")")
++            cond = text[pos + m.end():close]
++            body, end = self.body_at(text, close + 1)
++            branches.append((cond, body, False))
++            k = self.skip_layout(text, end)
++            if k < len(text) and text.startswith("else", k) and (
++                    k + 4 >= len(text) or not (text[k + 4].isalnum() or text[k + 4] == "_")):
++                k = self.skip_layout(text, k + 4)
++                if re.match(r"if\s*(constexpr\s*)?\(", text[k:]):
++                    pos = k
++                    continue
++                body, end = self.body_at(text, k)
++                branches.append((None, body, True))
++                return branches, end
++            return branches, end
++
+     def block(self, text):
+         i, n = 0, len(text)
+         while i < n:
+@@ -427,6 +568,13 @@
+                 continue
+             if c == "}":
+                 return "normal"
++            if c == "{":
++                end = match_pair(text, i, "{", "}")
++                signal = self.block(text[i + 1:end])
++                if signal != "normal":
++                    return signal
++                i = end + 1
++                continue
+             m = re.match(r"auto\s+(\w+)\s*=\s*\[[^\]]*\]\s*(?:<([^>]*)>)?\s*\(", text[i:])
+             if m:
+                 paren = text.index("(", i + m.end() - 1)
+@@ -437,38 +585,25 @@
+                 continue
+             m = re.match(r"if\s*(constexpr\s*)?\(", text[i:])
+             if m:
+-                paren = text.index("(", i + m.end() - 1)
+-                close = match_pair(text, paren, "(", ")")
+-                cond = text[paren + 1:close]
+-                j = close + 1
+-                while j < n and text[j].isspace():
+-                    j += 1
+-                if text[j] == "{":
+-                    end = match_pair(text, j, "{", "}")
+-                    then_text, j = text[j + 1:end], end + 1
+-                else:
+-                    end = text.index(";", j)
+-                    then_text, j = text[j:end + 1], end + 1
+-                else_text = None
+-                k = j
+-                while k < n and text[k].isspace():
+-                    k += 1
+-                if text[k:k + 4] == "else":
+-                    k += 4
+-                    while k < n and text[k].isspace():
+-                        k += 1
+-                    if text[k] == "{":
+-                        end = match_pair(text, k, "{", "}")
+-                        else_text, j = text[k + 1:end], end + 1
+-                    else:
+-                        end = text.index(";", k)
+-                        else_text, j = text[k:end + 1], end + 1
+-                taken = guard(cond, self.env)
+-                chosen = then_text if taken is not False else else_text
++                branches, j = self.if_chain(text, i)
++                chosen = None
++                definite = False
++                for cond, branch_text, is_else in branches:
++                    if is_else:
++                        chosen, definite = branch_text, True
++                        break
++                    taken = guard(cond, self.env)
++                    if taken is True:
++                        chosen, definite = branch_text, True
++                        break
++                    if taken is None:
++                        chosen, definite = branch_text, False
++                        break
+                 if chosen:
+                     signal = self.block(chosen)
+                     if signal != "normal":
+-                        return signal
++                        if definite or signal != "return":
++                            return signal
+                 i = j
+                 continue
+             m = re.match(r"for\s*\(", text[i:])
+@@ -476,17 +611,12 @@
+                 paren = text.index("(", i + m.end() - 1)
+                 close = match_pair(text, paren, "(", ")")
+                 header = text[paren + 1:close]
+-                j = close + 1
+-                while j < n and text[j].isspace():
+-                    j += 1
+-                if text[j] == "{":
+-                    end = match_pair(text, j, "{", "}")
+-                    body, j = text[j + 1:end], end + 1
+-                else:
+-                    end = text.index(";", j)
+-                    body, j = text[j:end + 1], end + 1
+-                if self.loop(header, body) != "normal":
++                body, j = self.body_at(text, close + 1)
++                signal = self.loop(header, body)
++                if signal == "break":
+                     return "break"
++                if signal == "return":
++                    return "return"
+                 i = j
+                 continue
+             depth, j = 0, i
+@@ -499,8 +629,11 @@
+                 elif ch == ";" and depth == 0:
+                     break
+                 j += 1
+-            if text[i:j].strip() == "break":
++            stripped = text[i:j].strip()
++            if stripped == "break":
+                 return "break"
++            if stripped == "return" or stripped.startswith("return "):
++                return "return"
+             self.statement(text[i:j])
+             i = j + 1
+         return "normal"
+@@ -520,8 +653,12 @@
+         while guard(cond, self.env) is not False:
+             if steps >= MAX_ITER:
+                 raise Unknown("loop runaway")
+-            if self.block(body) == "break":
++            signal = self.block(body)
++            if signal == "break":
+                 break
++            if signal == "return":
++                self.region = saved
++                return "return"
+             if incr.startswith("++"):
+                 self.env[var] += 1
+             elif incr.endswith("++"):
+@@ -558,8 +695,6 @@
+         for region in ev["writes"]:
+             if reads.get(region):
+                 found.append(("WAR", ev["kind"], region, index))
+-            if writes.get(region):
+-                found.append(("WAW", ev["kind"], region, index))
+             writes.setdefault(region, []).append(index)
+         for region in ev["reads"]:
+             if writes.get(region):
+@@ -577,16 +712,6 @@
+     return total, per_tile
+ 
+ 
+-def schedule_metadata(variant):
+-    body = variant.schedule
+-    return {
+-        "expert_tile_sites": len(re.findall(r"\bexpert_tile\s*\(", body)),
+-        "chain_head_sites": len(re.findall(r"\bchain_head\s*\(", body)),
+-        "jobs_sites": len(re.findall(r"\bp\.jobs\[", body)),
+-        "has_head_field": "head" in variant.text and "chain_head" in variant.text,
+-    }
+-
+-
+ def panel_values(pinned):
+     src = open(os.path.join(pinned, "candidate/hip/variants.hpp"), encoding="utf-8").read()
+     m = PANEL_ENUM_RE.search(strip_comments(src))
+@@ -618,168 +743,3 @@
+     return int(evaluate(rule, env))
+ 
+ 
+-CONFIGS = [
+-    ("routed first  rows64 padded  (phased)", dict(First=True, Shared=False, Rows=64, Layout="padded")),
+-    ("routed first  rows32 padded", dict(First=True, Shared=False, Rows=32, Layout="padded")),
+-    ("routed second rows32 padded", dict(First=False, Shared=False, Rows=32, Layout="padded")),
+-    ("shared first  rows64 padded", dict(First=True, Shared=True, Rows=64, Layout="padded")),
+-    ("shared second rows64 padded", dict(First=False, Shared=True, Rows=64, Layout="padded")),
+-    ("routed first  rows64 compact", dict(First=True, Shared=False, Rows=64, Layout="compact_bk128")),
+-    ("shared first  rows64 compact", dict(First=True, Shared=True, Rows=64, Layout="compact_bk128")),
+-]
+-
+-
+-def faulty_variants(q06_text):
+-    """Two deliberately broken q06 variants, derived from the real source."""
+-    out = {}
+-    marker = "                if (z) sync_lds(); // retire the previous K step's panel reads\n"
+-    if marker not in q06_text:
+-        raise Unknown("faulty barrier anchor missing")
+-    out["q06-faulty-barrier"] = q06_text.replace(marker, "", 1)
+-    head = "            if constexpr (C == 0) {\n"
+-    if head not in q06_text:
+-        raise Unknown("faulty staging anchor missing")
+-    out["q06-faulty-stage"] = q06_text.replace(head, "            {\n", 1)
+-    return out
+-
+-
+-def main():
+-    ap = argparse.ArgumentParser()
+-    ap.add_argument("--pin", default="/tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/q05")
+-    ap.add_argument("--q06", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "hip", "linear.hip"))
+-    ap.add_argument("--scratch", default=None, help="directory for the faulty variants")
+-    ap.add_argument("--k", type=int, default=5120)
+-    ap.add_argument("--hidden", type=int, default=4096)
+-    ap.add_argument("--json", default=None)
+-    args = ap.parse_args()
+-
+-    pin = args.pin
+-    panel = panel_values(pin)
+-    rule = panel_depth_rule(pin)
+-    paths = {
+-        "stock": os.path.join(pin, "base/hip/linear.hip"),
+-        "q05": os.path.join(pin, "candidate/hip/linear.hip"),
+-        "q06": os.path.abspath(args.q06),
+-    }
+-    variants = {}
+-    for name, path in paths.items():
+-        v = Variant(name, path)
+-        v.panel_depth_rule = rule
+-        variants[name] = v
+-
+-    scratch = args.scratch or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build")
+-    os.makedirs(scratch, exist_ok=True)
+-    q06_text = open(paths["q06"], encoding="utf-8").read()
+-    for name, text in faulty_variants(q06_text).items():
+-        path = os.path.join(scratch, name + ".hip")
+-        with open(path, "w", encoding="utf-8") as fh:
+-            fh.write(text)
+-        v = Variant(name, path)
+-        v.panel_depth_rule = rule
+-        variants[name] = v
+-
+-    failures = []
+-    report = {"shape": {"k": args.k, "hidden": args.hidden}, "configs": {}}
+-
+-    for label, cfg in CONFIGS:
+-        cfg = dict(cfg, k=args.k, hidden=args.hidden)
+-        entry = {"cfg": {k: v for k, v in cfg.items() if k != "k" and k != "hidden"}}
+-        for name, v in variants.items():
+-            chain = chain_for(v, cfg, panel)
+-            length = min(chain, 2)
+-            sim = Sim(v, cfg, chain, length, panel)
+-            events = sim.run()
+-            total, per_tile = summarize(events, length)
+-            entry[name] = {
+-                "chain": chain,
+-                "length": length,
+-                "per_tile": per_tile,
+-                "per_cta": total,
+-                "hazards": hazards(events),
+-                "phased": bool(sim.env["phased_weights"]),
+-                "steps": -(-sim.env["blocks"] // int(sim.env["depth"])),
+-                "projections": int(sim.env["projections"]),
+-                "loads": int(sim.env["loads"]),
+-                "depth": int(sim.env["depth"]),
+-            }
+-        report["configs"][label] = entry
+-
+-        s, q5, q6 = entry["stock"], entry["q05"], entry["q06"]
+-        fb, fs = entry["q06-faulty-barrier"], entry["q06-faulty-stage"]
+-        phased = q6["phased"]
+-
+-        def check(cond, msg):
+-            if not cond:
+-                failures.append("%s: %s" % (label, msg))
+-
+-        check(chain_for(variants["q05"], cfg, panel) == chain_for(variants["q06"], cfg, panel),
+-              "chain instantiation differs between q05 and q06")
+-        check(not s["hazards"], "stock has LDS hazards %s" % s["hazards"][:3])
+-        check(not q5["hazards"], "q05 has LDS hazards %s" % q5["hazards"][:3])
+-        check(not q6["hazards"], "q06 has LDS hazards %s" % q6["hazards"][:3])
+-        check(fb["hazards"], "faulty barrier variant was not detected")
+-        check(fs["hazards"], "faulty staging variant was not detected")
+-        check(fs["per_tile"]["stage"] == q5["per_tile"]["stage"],
+-              "faulty staging variant did not regress the staging count")
+-        check(q6["per_tile"]["jobs"] == s["per_tile"]["jobs"],
+-              "q06 job lookups %s != stock %s" % (q6["per_tile"]["jobs"], s["per_tile"]["jobs"]))
+-        check(q5["per_tile"]["jobs"] > s["per_tile"]["jobs"],
+-              "q05 job lookups are not above stock")
+-        check(q6["per_tile"]["fetch"] == q5["per_tile"]["fetch"],
+-              "q06 changed the packed fetch count")
+-        check(q6["per_tile"]["barrier"] == q5["per_tile"]["barrier"],
+-              "q06 changed the barrier count")
+-        check(q6["per_tile"]["act"] == q5["per_tile"]["act"] == s["per_tile"]["act"],
+-              "activation loads changed")
+-        if q6["chain"] == 1:
+-            check(q6["per_tile"]["stage"] == q5["per_tile"]["stage"] == s["per_tile"]["stage"],
+-                  "compact path staging changed")
+-            check(q6["per_tile"]["fetch"] == q5["per_tile"]["fetch"] == s["per_tile"]["fetch"],
+-                  "compact path fetch changed")
+-        elif phased:
+-            check(q6["per_tile"]["stage"] == q5["per_tile"]["stage"] == s["per_tile"]["stage"],
+-                  "phased panel staging must stay unchanged")
+-        else:
+-            check(abs(q6["per_tile"]["stage"] * 2 - q5["per_tile"]["stage"]) < 1e-9,
+-                  "q06 staging %s is not half of q05 %s" % (q6["per_tile"]["stage"], q5["per_tile"]["stage"]))
+-            check(abs(q5["per_tile"]["fetch"] * 2 - s["per_tile"]["fetch"]) < 1e-9,
+-                  "q05 fetch is not half of stock")
+-
+-    meta = {name: schedule_metadata(v) for name, v in variants.items()}
+-    report["schedule_metadata"] = meta
+-    if meta["q06"]["chain_head_sites"] != 1 or meta["q06"]["expert_tile_sites"] != 1:
+-        failures.append("schedule metadata call sites changed")
+-
+-    print("%-38s %-22s %8s %8s %8s %8s %8s %8s" %
+-          ("configuration", "variant", "chain", "stage", "fetch", "jobs", "barrier", "act"))
+-    for label, entry in report["configs"].items():
+-        for name in ("stock", "q05", "q06", "q06-faulty-barrier", "q06-faulty-stage"):
+-            d = entry[name]
+-            print("%-38s %-22s %8s %8.1f %8.1f %8.1f %8.1f %8.1f%s" %
+-                  (label, name, "%d/%d" % (d["chain"], d["length"]),
+-                   d["per_tile"]["stage"], d["per_tile"]["fetch"], d["per_tile"]["jobs"],
+-                   d["per_tile"]["barrier"], d["per_tile"]["act"],
+-                   "  HAZARDS=%d" % len(d["hazards"]) if d["hazards"] else ""))
+-        print()
+-    print("metadata per tile (grouped_schedule call sites): %s" % json.dumps(meta["q06"]))
+-    print("q06 hazards: %s" % {l: len(e["q06"]["hazards"]) for l, e in report["configs"].items()})
+-    print("faulty barrier hazards: %s" %
+-          {l: len(e["q06-faulty-barrier"]["hazards"]) for l, e in report["configs"].items()})
+-
+-    if args.json:
+-        with open(args.json, "w", encoding="utf-8") as fh:
+-            json.dump({"report": report, "failures": failures}, fh, indent=1, default=str)
+-
+-    if failures:
+-        print("\nFAIL (%d)" % len(failures))
+-        for f in failures:
+-            print("  - " + f)
+-        return 1
+-    print("\nPASS: q06 halves decode+staging per tile outside the phased panel, restores the\n"
+-          "      stock job-lookup count, keeps fetch/barrier/activation counts, and both\n"
+-          "      intentionally faulty variants are detected.")
+-    return 0
+-
+-
+-if __name__ == "__main__":
+-    sys.exit(main())

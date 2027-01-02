@@ -1,0 +1,169 @@
+{
+ "shapes": {
+  "routed F r32 padded split": {
+   "perC_lens": {
+    "stock": [
+     320,
+     0
+    ],
+    "q05": [
+     320,
+     320
+    ],
+    "q06": [
+     320,
+     320
+    ]
+   },
+   "rows": [
+    32,
+    13
+   ],
+   "L": 2,
+   "equal": true
+  },
+  "routed S r32 padded wide2": {
+   "perC_lens": {
+    "stock": [
+     1280,
+     0
+    ],
+    "q05": [
+     1280,
+     1280
+    ],
+    "q06": [
+     1280,
+     1280
+    ]
+   },
+   "rows": [
+    32,
+    13
+   ],
+   "L": 2,
+   "equal": true
+  },
+  "routed F r64 padded phased": {
+   "perC_lens": {
+    "stock": [
+     320,
+     0
+    ],
+    "q05": [
+     320,
+     320
+    ],
+    "q06": [
+     320,
+     320
+    ]
+   },
+   "rows": [
+    64,
+    37
+   ],
+   "L": 2,
+   "equal": true
+  },
+  "routed F r16 compact128 narrow": {
+   "perC_lens": {
+    "stock": [
+     10
+    ],
+    "q05": [
+     10
+    ],
+    "q06": [
+     10
+    ]
+   },
+   "rows": [
+    5
+   ],
+   "L": 1,
+   "equal": true
+  },
+  "routed F r64 compact64 (guard)": {
+   "perC_lens": {
+    "stock": [
+     10
+    ],
+    "q05": [
+     10
+    ],
+    "q06": [
+     10
+    ]
+   },
+   "rows": [
+    37
+   ],
+   "L": 1,
+   "equal": true
+  },
+  "shared F r64 padded full": {
+   "perC_lens": {
+    "stock": [
+     320,
+     0
+    ],
+    "q05": [
+     320,
+     320
+    ],
+    "q06": [
+     320,
+     320
+    ]
+   },
+   "rows": [
+    64,
+    64
+   ],
+   "L": 2,
+   "equal": true
+  },
+  "shared S r64 padded rowtail": {
+   "perC_lens": {
+    "stock": [
+     160,
+     0
+    ],
+    "q05": [
+     160,
+     160
+    ],
+    "q06": [
+     160,
+     160
+    ]
+   },
+   "rows": [
+    64,
+    1
+   ],
+   "L": 2,
+   "equal": true
+  },
+  "shared F r64 padded len1": {
+   "perC_lens": {
+    "stock": [
+     10
+    ],
+    "q05": [
+     10
+    ],
+    "q06": [
+     10
+    ]
+   },
+   "rows": [
+    1
+   ],
+   "L": 1,
+   "equal": true
+  }
+ },
+ "failures": []
+}

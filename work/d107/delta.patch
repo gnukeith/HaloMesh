@@ -1,0 +1,98 @@
+--- a/hip/engram_operand.hpp
++++ b/hip/engram_operand.hpp
+@@ -32,9 +32,9 @@
+ constexpr unsigned operand_rows = 256, operand_n = 25600, operand_k = 2048;
+ 
+ // The group scale is always a normal positive power of two, so one biased
+-// exponent byte reproduces activation_scale() bit for bit. Only bytes 105..247
+-// are reachable, which host/diff.cpp proves over the whole 16-bit activation
+-// space, so no byte has to be reserved.
++// exponent byte reproduces activation_scale() bit for bit. The peak is at
++// least 1e-4 and at most +inf, which keeps the biased exponent in 105..247, so
++// every reachable byte round-trips and none has to be reserved.
+ HM_OP_INLINE uint8_t operand_scale_byte(float sx) { return uint8_t(bits(sx) >> 23); }
+ HM_OP_INLINE float operand_scale_value(uint8_t e) { return real(uint32_t(e) << 23); }
+ 
+@@ -46,9 +46,8 @@
+ 
+ // Which kernel a row count selects. This repeats the stock launch_gemv and
+ // launch_gemm rules at the one shape that has an operand specialisation, so a
+-// change to either must be mirrored here; host/diff.cpp checks every row count
+-// against the stock rules. k is fixed, so blocks is always 64: the GEMV takes
+-// 32 lanes and small_gemm takes eight waves.
++// change to either must be mirrored here. k is fixed, so blocks is always 64:
++// the GEMV takes 32 lanes and small_gemm takes eight waves.
+ enum class OperandKernel { gemv, small1, small2, gemm64, gemm128 };
+ HM_OP_INLINE OperandKernel operand_kernel(unsigned rows) {
+     if (rows == 1) return OperandKernel::gemv;
+@@ -56,5 +55,14 @@
+     if (cols == 16) return rows > 16 ? OperandKernel::small2 : OperandKernel::small1;
+     return cols == 64 ? OperandKernel::gemm64 : OperandKernel::gemm128;
+ }
++
++// Peak width of the active conversion: small_gemm combines peaks per 16-value
++// half, while gemv and gemm combine peaks per 8-value strip. Finite groups
++// agree either way; rejected groups with NaN beside a larger magnitude in the
++// same half only match stock when the producer uses the active kernel's width.
++HM_OP_INLINE bool operand_half_peak(unsigned rows) {
++    OperandKernel kernel = operand_kernel(rows);
++    return kernel == OperandKernel::small1 || kernel == OperandKernel::small2;
++}
+ } // namespace hm
+ #undef HM_OP_INLINE
+--- a/runtime/src/runtime_ops.hip
++++ b/runtime/src/runtime_ops.hip
+@@ -758,15 +758,17 @@
+ // assignment is unchanged (thread d owns element d of a 256-value column), so
+ // one 32-value group is exactly one wave32 and the launcher must keep 256
+ // threads per row; any other block size fails fast instead of reading the scale
+-// bytes as data. The group peak is taken per 8-value strip with the 1e-4 floor
+-// applied per strip, exactly as the consumer does: a single 32-lane maximum
+-// would differ when one strip holds inf and another holds NaN, because
+-// fmaxf(1.e-4f, NaN) hides the NaN strip's magnitude. No extra launch, no
+-// lookup, no cross-row state, and no BF16 row: the caller has no reader for
++// bytes as data. The peak width follows the active projection dispatch,
++// selected by half_peak: small_gemm combines peaks per 16-value half, while
++// gemv and gemm combine 8-value strip peaks. Finite groups agree either way;
++// rejected groups with NaN and a larger magnitude in one half only produce the
++// stock scale and codes when the width matches that dispatch. No extra launch,
++// no lookup, no cross-row state, and no BF16 row: the caller has no reader for
+ // eng_embed in this window.
+ __global__ void k_dequant_engram_operand(const uint8_t *payload, uint16_t *operand,
+                                          uint8_t *operand_scale, const DecodeState *decode,
+-                                         unsigned layer, const uint64_t *guard, uint32_t *err) {
++                                         unsigned layer, const uint64_t *guard, uint32_t *err,
++                                         bool half_peak) {
+     uint32_t r = blockIdx.x;
+     const uint32_t lane = threadIdx.x & 31u;
+     if (blockDim.x != 256) {
+@@ -790,9 +792,17 @@
+         const uint32_t d = threadIdx.x;
+         const uint16_t v = bf16(fp8(p[d]) * e8m0(p[256 + d / 32]));
+         unsigned high = unsigned(v) & 0x7fffu;
+-        for (int m = 1; m < 8; m <<= 1) high = max(high, __shfl_xor(high, m, 8));
+-        if (high >= 0x7f80u) hm::reject(err);
+-        float sx = hm::activation_scale(hm::maximum<32>(fmaxf(1.e-4f, expand(uint16_t(high)))));
++        float sx;
++        if (half_peak) {
++            for (int m = 1; m < 16; m <<= 1) high = max(high, __shfl_xor(high, m, 16));
++            if (high >= 0x7f80u) hm::reject(err);
++            float half_high = fmaxf(1.e-4f, expand(uint16_t(high)));
++            sx = hm::activation_scale(fmaxf(half_high, hm::exchange<16>(half_high)));
++        } else {
++            for (int m = 1; m < 8; m <<= 1) high = max(high, __shfl_xor(high, m, 8));
++            if (high >= 0x7f80u) hm::reject(err);
++            sx = hm::activation_scale(hm::maximum<32>(fmaxf(1.e-4f, expand(uint16_t(high)))));
++        }
+         float inv = hm::inverse_activation_scale(sx);
+         if (!lane)
+             operand_scale[size_t(r) * 64 + col * 8 + (d >> 5)] = hm::operand_scale_byte(sx);
+@@ -5235,7 +5245,7 @@
+                                  const DecodeState *decode, unsigned layer,
+                                  const uint64_t *guard) {
+     if (rows) k_dequant_engram_operand<<<rows,256,0,g_stream>>>(
+-        payload,operand,operand_scale,decode,layer,guard,g_err);
++        payload,operand,operand_scale,decode,layer,guard,g_err,hm::operand_half_peak(rows));
+ }
+ 
+ bool cp_transfer(const CpBuffers *slot, const uint64_t *guard, const void *src, void *dst,

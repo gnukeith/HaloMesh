@@ -1,0 +1,36 @@
+--- /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/y15/candidate/runtime/src/dspine2.cpp	2026-12-30 11:52:48.096014253 +0000
++++ fixed/src/dspine2.cpp	2026-12-30 12:03:29.806674288 +0000
+@@ -2006,6 +2006,7 @@
+                                     h_corr, bs);
+         if (down_out != e.attn_out_x && (st = record_consumed(e)) != HM_ENGINE_OK) return st;
+ 
++        const uint32_t ran_mask = active_mask;
+         // 4. Score locally owned Top-1024 candidates and select y_j on host.  Greedy gathers
+         //    only this rank's owned FP32 positions to the owner in original shortlist order;
+         //    sampled keeps the dense allreduce untouched.  No replica, no distributed exp.
+@@ -2050,7 +2051,6 @@
+             if (st != HM_ENGINE_OK) return st;
+         }
+ 
+-        const uint32_t ran_mask = active_mask;
+         local_agree = {};
+         hm_engine_status_t sel_st = HM_ENGINE_OK;
+         // Only the owner holds the gathered scores, so only the owner decides; the rest adopt
+--- /tmp/hm-delivery-study.CoKUaGGX/review/cycle/pinned/y15/candidate/runtime/src/dspine2_greedy_tail.hpp	2026-12-30 11:52:48.096204332 +0000
++++ fixed/src/dspine2_greedy_tail.hpp	2026-12-30 12:03:29.806343863 +0000
+@@ -22,8 +22,6 @@
+ #include <limits>
+ #include <vector>
+ 
+-namespace hmrt {
+-
+ // ---- exactness -----------------------------------------------------------------------------
+ // transport/src/reduce3.hpp:20-22 pins this operand order so the first NaN wins and an sNaN is
+ // quieted with sign and payload preserved; the AVX-512 path pins the same order with an
+@@ -206,6 +204,5 @@
+     return h;
+ }
+ 
+-}  // namespace hmrt
+ 
+ #endif  // HM_RUNTIME_DSPINE2_GREEDY_TAIL_HPP
