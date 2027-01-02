@@ -187,7 +187,7 @@ void index_scores(const float *idx_q, const float *idx_w, const uint8_t *pages,
                   uint32_t page_bytes);
 void select_top2048(const float *scores, uint32_t nkeys, int32_t *out, uint32_t rows,
                     unsigned *err);
-[[nodiscard]] bool mqa_attention(const float *q, const uint8_t *pages, const uint32_t *tables,
+void mqa_attention(const float *q, const uint8_t *pages, const uint32_t *tables,
                    const uint32_t *pos, const uint32_t *slot, const int32_t *topk,
                    float *out, uint32_t rows, uint32_t layer, uint32_t page_bytes);
 void store_weighted_slots(const float *down, const uint32_t *dest, const float *w, float *dst,

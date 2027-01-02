@@ -1296,9 +1296,9 @@ static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_toke
             }
             st = lin_f32x(e, ws, L.aq, ws.x, rows, ws.qbuf, nemo::kAttnDim, 0);
             if (st != HM_ENGINE_OK) return st;
-            if (!ops::mqa_attention(ws.qbuf, e.kv_pages, e.page_table_dev, ws.row_pos,
+            ops::mqa_attention(ws.qbuf, e.kv_pages, e.page_table_dev, ws.row_pos,
                                ws.row_slot, sparse ? ws.idx_topk : nullptr, ws.mixed, rows,
-                               uint32_t(L.attn_index), nemo::kPageBytes)) return HM_ENGINE_E_HIP;
+                               uint32_t(L.attn_index), nemo::kPageBytes);
             st = lin_f32x(e, ws, L.ao, ws.mixed, rows, ws.f32_full, nemo::kD, 0);
             if (st != HM_ENGINE_OK) return st;
         }
