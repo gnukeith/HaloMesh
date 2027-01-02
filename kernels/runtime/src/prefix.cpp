@@ -200,7 +200,8 @@ hm_engine_status_t restore_prefix(Engine &e, SeqState &s, const SlotMeta &slot) 
             return HM_ENGINE_E_HIP;
         s.dfly_prev_pos = s.processed-1;
         s.dfly_prev_valid = true;
-    } else if (!copy(e.mtp_ring + size_t(s.slot)*kPrefixMtpBytes, kPrefixDraftOffset, kPrefixMtpBytes)) {
+    } else if (e.w.has_mtp() &&
+               !copy(e.mtp_ring + size_t(s.slot)*kPrefixMtpBytes, kPrefixDraftOffset, kPrefixMtpBytes)) {
         return HM_ENGINE_E_HIP;
     }
     return HM_ENGINE_OK;

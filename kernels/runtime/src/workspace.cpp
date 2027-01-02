@@ -13,6 +13,7 @@ bool UnpackedRows::update(unsigned next, unsigned seq, unsigned pos, unsigned ro
 }
 
 WorkspaceBytes workspace_layout(Engine &e) {
+    if (e.cfg.rank >= HM_ENGINE_WORLD_SIZE) return {};
     constexpr size_t rows = kMaxRows;
     const bool dual = e.pingpong;
     const bool dfly = bool(e.w.dfly);
@@ -57,7 +58,10 @@ WorkspaceBytes workspace_layout(Engine &e) {
     scratch(&Engine::window_tmp,(kAttnBatchRows+kWindow)*kWindowBytes);
     region(&Engine::topk_pos,rows*kIndexTopK*4);
     region(&Engine::cand_ids,rows*kCandidateBlocks*4);
-    region(&Engine::main_hidden,dfly ? 0 : rows*kMtpLayers*kHidden*2);
+    region(&Engine::dfly_vocab_dev,e.dfly_vocab.size()*sizeof(uint32_t));
+    region(&Engine::dfly_head,size_t(e.dfly_layout.width(e.cfg.rank))*kHidden*sizeof(uint16_t));
+    region(&Engine::dfly_embed,e.dfly_ids.size()*kHidden*sizeof(uint16_t));
+    region(&Engine::main_hidden,e.w.has_mtp() ? rows*kMtpLayers*kHidden*2 : 0);
     region(&Engine::img_embed,rows*kHidden*2);
     sliced(&Engine::hc_mix,24*4);
     region(&Engine::hc_attn24,rows*24*4);
@@ -110,7 +114,7 @@ WorkspaceBytes workspace_layout(Engine &e) {
     region(&Engine::gate_bias_buf,biases*4);
     region(&Engine::gate_bias_vl_buf,biases*4);
     region(&Engine::window_ring,kMaxSeqSlots*kSpecSnapWinBytes);
-    region(&Engine::mtp_ring,dfly ? 0 : size_t(kMaxSeqSlots)*kMtpStages*kWindow*kKVDim*2);
+    region(&Engine::mtp_ring,e.w.has_mtp() ? size_t(kMaxSeqSlots)*kPrefixMtpBytes : 0);
     region(&Engine::dfly_hidden,dfly ? kMaxSeqSlots*kHidden*2 : 0);
     region(&Engine::dfly_picks,dfly ? kMaxSeqSlots*3*kIndexTopK*4 : 0);
     region(&Engine::dfly_topk_save,dfly ? kSpecCompMaxRows*3*kIndexTopK*4 : 0);
@@ -123,7 +127,7 @@ WorkspaceBytes workspace_layout(Engine &e) {
     const size_t pages = std::min<uint64_t>(HM_KV_PAGE_SLOTS,e.cfg.kv_pool_bytes/HM_KV_PAGE_BYTES);
     const size_t global = dfly ? std::min<size_t>(e.dfly_kv_page_cap,pages) : 0;
     region(&Engine::dfly_global_kv,global*kWindow*kKVDim*2);
-    region(&Engine::prefix_storage,kPrefixSlots*prefix_bytes(dfly));
+    region(&Engine::prefix_storage,kPrefixSlots*e.w.prefix_size());
     size.pages = (pages+unsigned(e.hip_graphs))*HM_KV_PAGE_BYTES;
     auto descriptors = [&](const auto &layers) {
         for (const auto &l : layers)
@@ -133,7 +137,8 @@ WorkspaceBytes workspace_layout(Engine &e) {
     if (dfly) descriptors(e.w.dfly->layers);
     size.staging = rows*kTopK*4*4 + 2*kLayers*sizeof(AttentionBatch) + kMaxRows*2*4 +
                    kEngramLandingBytes + kGatherBytes*(1+unsigned(dual)) +
-                   (dual ? 4096 : 0) + (e.gpu_spin_sync && e.rdma_zero_copy ? 4096 : 0);
+                   (dual || !e.dfly_ids.empty() ? 4096 : 0) +
+                   (e.gpu_spin_sync && e.rdma_zero_copy ? 4096 : 0);
     if (e.cp_graph) {
         // Engram waits only have a completion signal. Each reduction has three.
         size.signals = (3*kCpOps-2*std::size(kEngramLayers))*sizeof(uint64_t);

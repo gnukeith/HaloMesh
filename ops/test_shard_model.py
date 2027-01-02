@@ -457,6 +457,59 @@ def tiny_dfly2_tensors(spec: sm.ModelSpec) -> dict[str, tuple[str, tuple[int, ..
 
 
 class ShardModelTests(unittest.TestCase):
+    def test_dfly_scale_format_is_per_layer(self) -> None:
+        def scale(layer, expert, storage):
+            return {"name": f"model.layers.{layer}.ffn.experts.{expert}.w1.scale",
+                    "dtype": "F8_E8M0", "destination": {"storage": storage}}
+
+        entries = [scale(0, 0, "raw"), scale(1, 0, "ue8m0_2bit"), scale(1, 1, "ue8m0_2bit")]
+        sm._check_dfly_scales(entries)
+        with self.assertRaisesRegex(sm.ShardError, "mixed raw and HMU2"):
+            sm._check_dfly_scales([*entries, scale(1, 2, "raw")])
+
+    def test_dfly_hmu2_cli(self) -> None:
+        # Each rank needs enough scale bytes to amortize the HMU2 header.
+        spec = replace(sm.tiny_dfly2_spec(), hidden=256, moe_inter=384)
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(td)
+            model = write_safetensors_set(root / "model", tiny_dfly2_tensors(spec),
+                                         data_fn=structured_data)
+            original = sm.real_dfly2_spec
+            sm.real_dfly2_spec = lambda: spec
+            try:
+                for path, flags in (("raw", []), ("packed", ["--pack-hmu2", "--pack-zip3"])):
+                    args = ["--dfly2", "--model-dir", str(model), "--quiet",
+                            "--output-dir", str(root / path)]
+                    self.assertEqual(sm._cli([*args, *flags]), 0)
+                    self.assertEqual(sm._cli([*args, "--verify"]), 0)
+                self.assertEqual(sm._cli(["--repack-hmu2", "--repack-zip3",
+                                          "--in-dir", str(root / "raw"),
+                                          "--out-dir", str(root / "repacked")]), 0)
+                self.assertEqual(sm._cli(["--dfly2", "--model-dir", str(model), "--quiet",
+                                          "--output-dir", str(root / "repacked"), "--verify"]), 0)
+            finally:
+                sm.real_dfly2_spec = original
+            for path in ("packed", "repacked"):
+                for rank in range(3):
+                    manifest = json.loads((root / path / f"rank{rank}.dfly.manifest.json").read_bytes())
+                    modes = {t["destination"]["storage"] for t in manifest["tensors"]
+                             if t["dtype"] == "F8_E8M0"}
+                    self.assertEqual(modes, {"ue8m0_2bit"})
+
+            # A valid top-level digest must not hide an unusable layer layout.
+            path = root / "packed"
+            rank_path = path / "rank0.dfly.manifest.json"
+            manifest = json.loads(rank_path.read_bytes())
+            scale = next(t for t in manifest["tensors"] if t["dtype"] == "F8_E8M0")
+            scale["destination"]["storage"] = "raw"
+            rank_path.write_bytes(sm._json_payload(manifest))
+            top_path = path / "halomesh_manifest.dfly.json"
+            top = json.loads(top_path.read_bytes())
+            top["rank_manifests"][0]["sha256"] = hashlib.sha256(rank_path.read_bytes()).hexdigest()
+            top_path.write_bytes(sm._json_payload(top))
+            with self.assertRaisesRegex(sm.ShardError, "mixed raw and HMU2"):
+                sm.verify_shards(spec, sm.Checkpoint(model), path, verbose=False)
+
     def test_pack_and_repack_hmu2_cli(self) -> None:
         spec = replace(sm.tiny_target_spec(), hidden=256, vocab=192)
         with tempfile.TemporaryDirectory() as td:

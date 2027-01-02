@@ -69,6 +69,25 @@ static void kv_extents(int rank, uint32_t *local, uint32_t *off) {
 
 using Layout = std::unordered_map<std::string, IndexTensor>;
 
+// One launch covers all routed experts of a layer. A raw pointer cannot
+// address an HMU2 scale directory, even for a single projection.
+static bool bind_expert(ModelWeights::LayerW &layer, unsigned index,
+                        const TensorRef &w1, const TensorRef &s1, const TensorRef &w3,
+                        const TensorRef &s3, const TensorRef &w2, const TensorRef &s2) {
+    bool packed = s1.scales2.codes;
+    if (packed != bool(s3.scales2.codes) || packed != bool(s2.scales2.codes) ||
+        (index && packed != !layer.experts_u2.empty())) return false;
+    if (packed) {
+        hm_expert_u2 u{{w1.ptr,s1.scales2},{w3.ptr,s3.scales2},{w2.ptr,s2.scales2}};
+        if (!hm::valid_u2(u.w1) || !hm::valid_u2(u.w3) || !hm::valid_u2(u.w2)) return false;
+        layer.experts_u2.push_back(u);
+        layer.experts[index] = {};
+    } else {
+        layer.experts[index] = {{w1.ptr,s1.ptr},{w3.ptr,s3.ptr},{w2.ptr,s2.ptr}};
+    }
+    return true;
+}
+
 // Generate the canonical name set and the actual bindings from the same TP rules.
 // Packed expert offsets use physical bytes, including for the 24-column scales.
 static bool dfly_table(uint32_t rank, ModelWeights::DflyW &w, Layout *layout,
@@ -166,16 +185,18 @@ static bool dfly_table(uint32_t rank, ModelWeights::DflyW &w, Layout *layout,
         a.sh_w1 = tensor(p + "shared_experts.w1.weight", kMoeInter, kHidden, bf, 1);
         a.sh_w3 = tensor(p + "shared_experts.w3.weight", kMoeInter, kHidden, bf, 1);
         a.sh_w2 = tensor(p + "shared_experts.w2.weight", kHidden, kMoeInter, bf, 2);
+        if (refs) a.experts.resize(kMtpExperts);
         for (expert = 0; expert < kMtpExperts; ++expert) {
             std::string ep = p + "experts." + std::to_string(expert) + ".";
             auto pair = [&](std::string proj, uint32_t r, uint32_t k, int axis) {
                 auto mat = tensor(ep + proj + ".weight", r, k/2, DType::I8, axis);
                 auto scale = tensor(ep + proj + ".scale", r, k/32, DType::E8M0, axis);
-                return hm_weights{mat.ptr, scale.ptr};
+                return std::pair{mat,scale};
             };
-            a.experts.push_back({pair("w1", kMoeInter, kHidden, 1),
-                                 pair("w3", kMoeInter, kHidden, 1),
-                                 pair("w2", kHidden, kMoeInter, 2)});
+            auto [w1,s1] = pair("w1", kMoeInter, kHidden, 1);
+            auto [w3,s3] = pair("w3", kMoeInter, kHidden, 1);
+            auto [w2,s2] = pair("w2", kHidden, kMoeInter, 2);
+            if (refs && (!ok || !bind_expert(a,expert,w1,s1,w3,s3,w2,s2))) return false;
         }
         expert = -1;
     }
@@ -934,9 +955,16 @@ static bool apply_patches(std::vector<uint8_t> &out, size_t off, uint32_t total,
 }
 bool routed_u2(const IndexTensor &t) {
     return t.storage == HM_HMIDX_STORAGE_UE8M0_2BIT && t.dtype == DType::E8M0 &&
-           t.section <= HM_HMIDX_SECTION_MTP && t.name.find(".ffn.experts.") != std::string::npos &&
+           (t.section <= HM_HMIDX_SECTION_MTP || t.section == HM_HMIDX_SECTION_DFLY) &&
+           t.name.find(".ffn.experts.") != std::string::npos &&
            (t.name.ends_with(".w1.scale") || t.name.ends_with(".w3.scale") ||
             t.name.ends_with(".w2.scale"));
+}
+
+bool dfly_storage(const IndexTensor &t) {
+    return t.section == HM_HMIDX_SECTION_DFLY &&
+           (t.storage == HM_HMIDX_STORAGE_RAW || routed_u2(t) ||
+            (t.storage == HM_HMIDX_STORAGE_ZIPSERV3B && t.dtype == DType::BF16));
 }
 
 // Validate host bytes before publishing a device address. Page offsets are
@@ -1506,7 +1534,9 @@ hm_engine_status_t build_model_table(Engine &e) {
     if (!ok) return HM_ENGINE_E_LOAD;
     w.head_rows = w.head.rows;
     w.head_off = w.head.row_off;
-    w.layers.resize(w.dfly ? kLayers : kLayers + kMtpLayers);
+    if (w.target_only && (w.dfly || opt("mtp.0.main_proj.weight") || opt("mtp.2.markov_head.embed.weight")))
+        return HM_ENGINE_E_LOAD;
+    w.layers.resize(w.has_mtp() ? kLayers + kMtpLayers : kLayers);
     for (int l = 0; l < int(w.layers.size()); ++l) {
         auto &L = w.layers[l];
         bool text = l < kLayers;
@@ -1616,19 +1646,7 @@ hm_engine_status_t build_model_table(Engine &e) {
             TensorRef *w1 = get(ep + "w1.weight"), *s1 = get(ep + "w1.scale");
             TensorRef *w3 = get(ep + "w3.weight"), *s3 = get(ep + "w3.scale");
             TensorRef *w2 = get(ep + "w2.weight"), *s2 = get(ep + "w2.scale");
-            if (!ok) return HM_ENGINE_E_LOAD;
-            bool packed = s1->scales2.codes;
-            if (packed != bool(s3->scales2.codes) || packed != bool(s2->scales2.codes) ||
-                (ex && packed != !L.experts_u2.empty())) return HM_ENGINE_E_LOAD;
-            if (packed) {
-                hm_expert_u2 u{{w1->ptr,s1->scales2},{w3->ptr,s3->scales2},{w2->ptr,s2->scales2}};
-                if (!hm::valid_u2(u.w1) || !hm::valid_u2(u.w3) || !hm::valid_u2(u.w2))
-                    return HM_ENGINE_E_LOAD;
-                L.experts_u2.push_back(u);
-                L.experts[ex] = {};
-            } else {
-                L.experts[ex] = hm_expert{{w1->ptr, s1->ptr}, {w3->ptr, s3->ptr}, {w2->ptr, s2->ptr}};
-            }
+            if (!ok || !bind_expert(L,ex,*w1,*s1,*w3,*s3,*w2,*s2)) return HM_ENGINE_E_LOAD;
         }
         L.experts[L.experts_count] = hm_expert{{L.sh_w1.ptr, L.sh_s1.ptr},
                                                {L.sh_w3.ptr, L.sh_s3.ptr},
@@ -1704,11 +1722,7 @@ static hm_engine_status_t load_fail(Engine &e, hm_load_shards_out_t *out, hm_eng
     w.vision_arena.release();
     w.dfly_arena.release();
     w.dfly_side.release();
-    w.dfly.reset();
-    w.arena_host = w.side_host = nullptr;
-    w.arena_dev = w.side_dev = nullptr;
-    w.tensors.clear();
-    w.layers.clear();
+    w = {};
     return st;
 }
 
@@ -1786,6 +1800,14 @@ bool resolve_engram_files(ModelWeights &w, const EngramSizes &bytes) {
 hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_load_shards_out_t *out) {
     if (out) std::memset(out, 0, sizeof(*out));
     if (!e.cfg.index_path) return HM_ENGINE_E_INVALID;
+    // Omitting a required MTP path by mistake must still fail a normal load.
+    const char *mode = std::getenv("HALOMESH_TARGET_ONLY");
+    if (mode && std::strcmp(mode,"0") && std::strcmp(mode,"1")) return HM_ENGINE_E_INVALID;
+    const bool target_only = mode && *mode == '1';
+    if (target_only && (req.mtp_path || req.expected_bytes[HM_HMIDX_SECTION_MTP] ||
+                        std::getenv("HALOMESH_DFLY_INDEX") || std::getenv("HALOMESH_DFLY_SHARD") ||
+                        std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR")))
+        return HM_ENGINE_E_INVALID;
     double t0 = mono_ns();
     IndexFile idx;
     hm_engine_status_t st = parse_index_file(e.cfg.index_path, e.cfg.rank, &idx);
@@ -1797,6 +1819,10 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
     if (bool(index) != bool(shard) || (index && (!*index || !*shard))) return HM_ENGINE_E_INVALID;
     const char *paths[4] = {req.text_path, req.mtp_path, req.vision_path, shard};
     if (idx.section_sizes[HM_HMIDX_SECTION_DFLY] != 0) return load_fail(e, out, HM_ENGINE_E_LOAD, 1, 3, 0);
+    if (index || target_only) {
+        std::erase_if(idx.tensors, [](const auto &t) { return t.section == HM_HMIDX_SECTION_MTP; });
+        idx.section_sizes[HM_HMIDX_SECTION_MTP] = 0;
+    }
     if (index) {
         IndexFile draft;
         st = parse_index_file(index, e.cfg.rank, &draft);
@@ -1806,8 +1832,6 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
             draft.digest_alg != HM_HMIDX_DIGEST_SHA256 ||
             draft.section_sizes[section] > (uint64_t(4) << 30))
             return load_fail(e, out, HM_ENGINE_E_LOAD, 1, section, 0);
-        std::erase_if(idx.tensors, [](const auto &t) { return t.section == HM_HMIDX_SECTION_MTP; });
-        idx.section_sizes[HM_HMIDX_SECTION_MTP] = 0;
         idx.section_sizes[section] = draft.section_sizes[section];
         idx.section_has_sha[section] = draft.section_has_sha[section];
         std::memcpy(idx.section_sha[section], draft.section_sha[section], 32);
@@ -1815,10 +1839,8 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
                   [](auto &x, auto &y) { return x.dest_off < y.dest_off; });
         uint64_t prev = 0;
         for (auto &t : draft.tensors) {
-            if (t.section != section || t.dest_off < prev || !t.stored_len ||
-                t.stored_len > t.logical_len || !t.has_sha ||
-                (t.storage != HM_HMIDX_STORAGE_RAW &&
-                 !(t.storage == HM_HMIDX_STORAGE_ZIPSERV3B && t.dtype == DType::BF16)))
+            if (!dfly_storage(t) || t.dest_off < prev || !t.stored_len ||
+                t.stored_len > t.logical_len || !t.has_sha)
                 return load_fail(e, out, HM_ENGINE_E_LOAD, 1, section, 0);
             prev = t.dest_off + t.stored_len;
             idx.tensors.push_back(std::move(t));
@@ -1831,6 +1853,7 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
     const uint64_t total = layout.main_arena_bytes;
     if (layout.resident_total_bytes == 0) return load_fail(e, out, HM_ENGINE_E_LOAD, 1, 0, 0);
     ModelWeights &w = e.w;
+    w.target_only = target_only;
     if (total && !alloc_arena(size_t(total), &w.arena_host, &w.arena_dev,
                               &w.arena_host_malloc, &w.arena_registered))
         return load_fail(e, out, HM_ENGINE_E_HIP, 2, 0, 0);

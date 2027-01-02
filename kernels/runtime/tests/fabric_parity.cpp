@@ -135,7 +135,7 @@ Result prefill(hm_engine &e, const std::vector<unsigned> &tokens, unsigned chunk
             result.ring.record(e.dfly_window+slot*kDflyWindowBytes/2,kDflyWindowBytes);
             result.ring.record(seq->dfly_prev_x_norm,kHidden*2);
             result.ring.record(seq->dfly_prev_topk,3*kIndexTopK*4);
-        } else result.ring.record(e.mtp_ring+slot*kPrefixMtpBytes,kPrefixMtpBytes);
+        } else if (e.w.has_mtp()) result.ring.record(e.mtp_ring+slot*kPrefixMtpBytes,kPrefixMtpBytes);
         result.ring.record(seq->eng_hist,sizeof(seq->eng_hist),false);
     };
     record_state();
@@ -144,7 +144,7 @@ Result prefill(hm_engine &e, const std::vector<unsigned> &tokens, unsigned chunk
         if (cp.pages.empty() || cp.key.scope != scope) continue;
         result.checkpoint.record(cp.key.digest.data(),cp.key.digest.size(),false);
         result.checkpoint.record(cp.eng_hist,sizeof(cp.eng_hist),false);
-        result.checkpoint.record(e.prefix_data(i),prefix_bytes(bool(e.w.dfly)));
+        result.checkpoint.record(e.prefix_data(i),e.w.prefix_size());
     }
     require(!result.checkpoint.data.empty(),"missing prefix capture");
     if (!e.cfg.rank) {
@@ -220,13 +220,163 @@ void compare_graphs(hm_engine &e, std::vector<unsigned> prompt, unsigned scope, 
     e.suffix_limit = limit;
 }
 
+// Compare a full shard and a masked shard against the same CPU ordering.
+void compare_draft_filters(hm_engine &e) {
+    const unsigned n = e.w.head.rows, offset = e.w.head.row_off;
+    std::vector<float> logits(2*n);
+    for (unsigned i = 0; i < n; ++i) {
+        logits[i] = float(int((i*739)%181)-90)/8;
+        logits[n+i] = i%17 ? -INFINITY : logits[i];
+    }
+    ops::set_ctx(e.stream,e.device_error);
+    clear_device_error(e);
+    auto stream = static_cast<hipStream_t>(e.stream);
+    require(hipMemcpyAsync(e.index_logits,logits.data(),logits.size()*sizeof(float),
+                           hipMemcpyHostToDevice,stream) == hipSuccess,"draft logits");
+    auto *out = reinterpret_cast<DraftCandidates *>(e.gather_buf);
+    DraftTemperatures temp{{1.f,spec_inv_temp(.7f)}};
+    ops::dfly_candidates(e.index_logits,n,offset,2,temp,out);
+    auto *values = reinterpret_cast<float *>(e.tmp_u32+2);
+    ops::logits_local_argmax(e.index_logits,2,n,offset,e.tmp_u32,values,nullptr,values+2);
+    check(readback_args(e,2,true),"draft confidence");
+    check(check_device_error(e),"draft filters");
+    float scores[4];
+    std::memcpy(scores,e.arg_host_buf+2,sizeof(scores));
+    for (unsigned row = 0; row < 2; ++row) {
+        auto *x = logits.data()+row*n;
+        auto *top = std::max_element(x,x+n);
+        require(e.arg_host_buf[row] == offset+unsigned(top-x) && scores[row] == *top &&
+                out[row].maximum == *top,"draft shard maximum");
+        auto mass = [&](float inv) {
+            double sum = 0;
+            for (unsigned i = 0; i < n; ++i) sum += std::exp(double(x[i]-*top)*inv);
+            return sum;
+        };
+        require(std::abs(scores[row+2]/mass(1.f)-1) < 2e-5 &&
+                std::abs(out[row].mass/mass(temp.inv[row])-1) < 2e-5,"draft shard mass");
+        std::vector<uint64_t> keys(n);
+        for (unsigned i = 0; i < n; ++i) keys[i] = shortlist_key(x[i],i);
+        std::partial_sort(keys.begin(),keys.begin()+kDraftTop,keys.end(),std::greater<>());
+        uint64_t found[kDraftTop];
+        for (unsigned i = 0; i < kDraftTop; ++i) {
+            auto c = out[row].best[i];
+            require(c.token-offset < n && c.logit == x[c.token-offset],"draft candidate value");
+            found[i] = shortlist_key(c.logit,c.token-offset);
+        }
+        std::sort(found,found+kDraftTop,std::greater<>());
+        require(std::equal(found,found+kDraftTop,keys.begin()),"draft candidate set");
+    }
+}
+
+// Rebuild every cached row at decode widths, across both BF16 transport modes.
+void compare_draft_embeddings(hm_engine &e) {
+    require(e.dfly_embed && e.w.dfly,"static draft embeddings");
+    auto *norm = reinterpret_cast<const uint16_t *>(e.w.dfly->embed_norm.ptr);
+    unsigned count = e.dfly_ids.size();
+    for (unsigned i = 0, batch = 0; i < count; ++batch) {
+        unsigned rows = std::min(1+batch%kDflySlots,count-i);
+        size_t bytes = size_t(rows)*kHidden*sizeof(uint16_t);
+        require(hipMemcpyAsync(e.group_start_dev,e.dfly_ids.data()+i,rows*sizeof(unsigned),
+                hipMemcpyHostToDevice,static_cast<hipStream_t>(e.stream)) == hipSuccess,"draft IDs");
+        ops::fill_zero(e.attn_out_x,bytes);
+        ops::embed_gather(e.w.embed,rows,e.group_start_dev,e.attn_out_x,kHidden);
+        check(allreduce_bf16_inplace(e,e.attn_out_x,rows*kHidden),"embedding reduction");
+        ops::dfly_norm(e.attn_out_x,norm,e.ffn_out_x,rows);
+        check(check_device_error(e),"embedding finish");
+        Trace original, cached;
+        original.record(e.ffn_out_x,bytes);
+        cached.record(e.dfly_embed+size_t(i)*kHidden,bytes);
+        original.compare(cached,"normalized BF16 draft embeddings");
+        i += rows;
+    }
+    std::printf("rank %u: %u normalized BF16 draft embeddings identical\n",e.cfg.rank,count);
+}
+
+// Compute the same rows from the original packed tensor and the distributed
+// copy. The first input is zero so every selected token ties across ranks.
+void compare_balanced_head(hm_engine &e) {
+    const auto &w = e.w.head;
+    const unsigned rank = e.cfg.rank, local = e.dfly_vocab.size();
+    require(e.dfly_head && e.dfly_vocab_dev && local && e.dfly_ids.size() < kVocab,"static draft head");
+    ops::set_ctx(e.stream,e.device_error);
+    clear_device_error(e);
+    compare_draft_embeddings(e);
+    std::vector<uint16_t> x(kDflySlots*kHidden);
+    for (unsigned i = kHidden; i < x.size(); ++i)
+        x[i] = f32_to_bf16(float(int((i*839u)%487)-243)/111.f);
+    require(hipMemcpyAsync(e.ffn_out_x,x.data(),x.size()*2,hipMemcpyHostToDevice,
+                           static_cast<hipStream_t>(e.stream)) == hipSuccess,"head inputs");
+    auto pick = [&](unsigned rows, bool direct) {
+        if (!direct)
+            ops::logits_local_argmax(e.index_logits,rows,local,w.row_off,e.tmp_u32,
+                reinterpret_cast<float *>(e.tmp_u32+rows),e.dfly_vocab_dev,nullptr,{},true);
+        check(readback_args(e,rows),"draft pick readback");
+        std::vector<unsigned> result(rows);
+        float scores[kDflySlots];
+        std::memcpy(scores,e.arg_host_buf+rows,rows*sizeof(float));
+        check(inline_pick_batch(e,scores,e.arg_host_buf,rows,result.data(),nullptr,nullptr,direct),
+              "draft pick exchange");
+        require(result.front() == e.dfly_ids.front(),"global draft tie");
+        return result;
+    };
+    for (unsigned rows = 1; rows <= kDflySlots; ++rows) {
+        for (bool scatter : {false,true}) {
+            size_t bytes = size_t(rows)*(scatter ? w.rows : local)*sizeof(float);
+            check(ops::dense_rows(w,e.ffn_out_x,rows,e.index_logits,HM_FP32,
+                                  ops::DenseOrder::Sequential,e.dfly_vocab_dev,local,{},true,scatter),
+                  "indexed head");
+            check(check_device_error(e),"indexed head finish");
+            Trace reference, balanced;
+            reference.record(e.index_logits,bytes);
+            if (!scatter) {
+                auto expected = pick(rows,false);
+                TensorRef raw{reinterpret_cast<const uint8_t *>(e.dfly_head),0,DType::BF16};
+                raw.rows = e.dfly_layout.width(rank);
+                raw.cols = kHidden;
+                check(ops::dense_rows(raw,e.ffn_out_x,rows,e.index_logits,HM_FP32),"raw head");
+                ops::logits_local_argmax(e.index_logits,rows,raw.rows,e.dfly_layout.begin[rank],
+                    e.tmp_u32,reinterpret_cast<float *>(e.tmp_u32+rows));
+                check(readback_args(e,rows),"unfused pick readback");
+                std::vector<unsigned> winners(e.arg_host_buf,e.arg_host_buf+2*rows);
+                require(hipMemsetAsync(e.tmp_u32,0xff,rows*8,static_cast<hipStream_t>(e.stream))
+                        == hipSuccess,"poison draft picks");
+                check(project_draft_head(e,rows,false,false),"direct draft");
+                require(expected == pick(rows,true),"balanced greedy tokens");
+                require(std::equal(winners.begin(),winners.end(),e.arg_host_buf),
+                        "balanced local ordinals and FP32 winners");
+            }
+            check(project_draft_head(e,rows,true,scatter),"distributed head");
+            check(drain_pipe(e),"draft RDMA");
+            check(check_device_error(e),"distributed head finish");
+            balanced.record(e.index_logits,bytes);
+            reference.compare(balanced,"balanced FP32 draft scores");
+        }
+    }
+    std::printf("rank %u: %u original, %u balanced rows, greedy IDs and FP32 scores identical\n",
+                rank,local,e.dfly_layout.width(rank));
+}
+
 // Use the very same prefix pages and anchors for scalar and batched drafting.
 // Vary K within a cohort so the shorter correction rows finish first.
-void compare_drafts(hm_engine &e, bool sampled) {
+void compare_drafts(hm_engine &e, bool sampled, unsigned top_k = 0, bool mixed = false) {
     constexpr unsigned n = kDflySlots;
     std::array<DraftRequest,n> requests{};
     std::array<std::vector<unsigned>,n> expected;
     std::array<std::vector<double>,n> probabilities;
+    std::array<Trace,n> shards;
+    auto sharded = [&](const SeqState &s, unsigned count) {
+        Trace trace;
+        require(s.sharded_q_count() >= count,"sharded draft count");
+        for (unsigned j = 0; j < count; ++j) {
+            const auto &q = s.pending_q_sharded_rows[j];
+            require(q.slab_row < kSpecQSlabRows && q.q_d > 0 && q.q_d <= 1,"sharded probability");
+            trace.record(&q.q_d,sizeof(q.q_d),false);
+            trace.record(&q.sum_q,sizeof(q.sum_q),false);
+            trace.record(&q.max_q,sizeof(q.max_q),false);
+            trace.record(e.spec_q_logits+size_t(q.slab_row)*kSpecQMaxHeadRows,e.w.head.rows*4);
+        }
+        return trace;
+    };
     const auto &prefix = e.prefixes[0];
     require(!prefix.pages.empty(),"drafter prefix");
     const auto saved_pins = e.plan.prefix_pins;
@@ -246,15 +396,40 @@ void compare_drafts(hm_engine &e, bool sampled) {
         seq->sp.max_tokens = 2+i%5;
         seq->sp.temperature = sampled ? .75f : 0.f;
         seq->sp.seed = 781+i;
-        seq->sp.top_k = sampled ? 37 : 0;
-        seq->sp.top_p = sampled ? .95f : 0.f;
+        seq->sp.top_k = mixed && i%3 == 2 ? 200 : top_k;
+        seq->sp.top_p = mixed && i%3 == 0 ? 1.f : sampled ? .95f : 0.f;
         requests[i] = {seq,91+i};
         check(propose_batch(e,{requests.data()+i,1},1,e.last_step_id),"single draft");
-        require(seq->pending_draft_count == 1+i%5,"single draft depth");
-        expected[i].assign(seq->pending_drafts,seq->pending_drafts+seq->pending_draft_count);
+        const unsigned count = seq->pending_draft_count, limit = 1+i%5;
+        require(count && count <= limit && (e.dfly_min_confidence > 0 || count == limit),
+                "single draft depth");
+        expected[i].assign(seq->pending_drafts,seq->pending_drafts+count);
         probabilities[i] = seq->pending_q_probs;
-        require(probabilities[i].size() == (sampled ? expected[i].size()*kVocab : 0),
+        const bool distributed = spec_unfiltered(seq->sp);
+        require(seq->sharded_q_count() == (distributed ? count : 0),"sampler mode");
+        shards[i] = sharded(*seq,seq->sharded_q_count());
+        require(probabilities[i].size() == (sampled && !distributed ? count*kVocab : 0),
                 "single draft distribution length");
+        if (sampled) {
+            for (unsigned j = 0; j < count && j+1 < limit; ++j) {
+                require(expected[i][j] < kVocab,"sampled draft token");
+                const float p = float(distributed ? seq->pending_q_sharded_rows[j].q_d :
+                                      probabilities[i][j*kVocab+expected[i][j]]);
+                require((p < e.dfly_min_confidence) == (j+1 == count),"sampled draft stop");
+            }
+        }
+        if (e.dfly_min_confidence > 0) {
+            const auto threshold = e.dfly_min_confidence;
+            e.dfly_min_confidence = 0;
+            check(propose_batch(e,{requests.data()+i,1},1,e.last_step_id),"fixed draft");
+            e.dfly_min_confidence = threshold;
+            require(seq->pending_draft_count == limit &&
+                    std::equal(expected[i].begin(),expected[i].end(),seq->pending_drafts) &&
+                    seq->pending_q_probs.size() >= probabilities[i].size() &&
+                    std::equal(probabilities[i].begin(),probabilities[i].end(),seq->pending_q_probs.begin()),
+                    "early stop changed draft prefix");
+            if (distributed) shards[i].compare(sharded(*seq,count),"early sharded prefix");
+        }
     }
     for (unsigned b : {2u,4u,8u,16u}) {
         check(propose_batch(e,{requests.data(),b},b,e.last_step_id),"cohort draft");
@@ -265,7 +440,35 @@ void compare_drafts(hm_engine &e, bool sampled) {
                     std::equal(expected[i].begin(),expected[i].end(),s->pending_drafts),
                     "single vs batched DFly2 tokens");
             require(probabilities[i] == s->pending_q_probs,"single vs batched DFly2 probabilities");
+            shards[i].compare(sharded(*s,s->sharded_q_count()),"batched sharded draft");
         }
+    }
+    if (mixed && !e.dfly_min_confidence) {
+        // Put the less confident of two equally long drafts first. This
+        // forces an interior hole, even when a fixed threshold stops all.
+        auto first = [&](unsigned i) {
+            auto &s = *requests[i].seq;
+            return float(s.pending_q_sharded ? s.pending_q_sharded_rows[0].q_d :
+                         s.pending_q_probs[expected[i][0]]);
+        };
+        unsigned lo = 4, hi = 4;
+        for (unsigned i : {9u,14u}) {
+            if (first(i) < first(lo)) lo = i;
+            if (first(i) > first(hi)) hi = i;
+        }
+        require(first(lo) < first(hi),"distinct first draft confidences");
+        e.dfly_min_confidence = first(hi);
+        DraftRequest pair[] = {requests[lo],requests[hi]};
+        check(propose_batch(e,pair,2,e.last_step_id),"non-prefix draft stop");
+        require(pair[0].seq->pending_draft_count == 1 && pair[1].seq->pending_draft_count > 1,
+                "non-prefix lane compaction");
+        for (unsigned i : {lo,hi}) {
+            const auto &s = *requests[i].seq;
+            require(s.pending_draft_count <= expected[i].size() &&
+                    std::equal(s.pending_drafts,s.pending_drafts+s.pending_draft_count,expected[i].begin()),
+                    "compacted token prefix");
+        }
+        e.dfly_min_confidence = 0.f;
     }
     for (auto &r : requests) seq_reset(e,*r.seq);
     e.plan.prefix_pins = saved_pins;
@@ -273,6 +476,7 @@ void compare_drafts(hm_engine &e, bool sampled) {
     e.adaptive = saved_adaptive;
 }
 
+template<bool HeadOnly>
 hm_engine_status_t compare_rank(hm_engine_t *engine) {
     auto &e = *engine;
     try {
@@ -280,6 +484,12 @@ hm_engine_status_t compare_rank(hm_engine_t *engine) {
         std::unique_lock lock(e.fabric_mu);
         e.hb_stop = true;
         if (!e.cfg.rank) check(hm_engine_set_text_mode(&e,1),"token-ID mode");
+        if (e.dfly_head || HeadOnly) compare_balanced_head(e);
+        if constexpr (HeadOnly) {
+            compare_draft_filters(e);
+            lock.unlock();
+            return e.cfg.rank ? hm_engine_run_worker_loop(engine) : HM_ENGINE_OK;
+        }
         if (!e.cfg.rank && e.vision_scratch) {
             ops::set_ctx(e.stream,e.device_error);
             clear_device_error(e);
@@ -329,7 +539,18 @@ hm_engine_status_t compare_rank(hm_engine_t *engine) {
             }
             if (length == 257) {
                 if (graphs) compare_graphs(e,tokens,scope,id);
-                if (e.w.dfly) for (bool sampled : {false,true}) compare_drafts(e,sampled);
+                if (e.w.dfly) {
+                    compare_draft_filters(e);
+                    auto saved = e.dfly_min_confidence;
+                    for (float threshold : {0.f, saved > 0.f ? saved : .5f}) {
+                        e.dfly_min_confidence = threshold;
+                        compare_drafts(e,false);
+                        compare_drafts(e,true);
+                        compare_drafts(e,true,37);
+                        compare_drafts(e,true,0,true);
+                    }
+                    e.dfly_min_confidence = saved;
+                }
             }
             std::printf("rank %u: %u-token cold and prefix-hit parity passed (chunk %u)\n",
                         e.cfg.rank,length,chunk);
@@ -345,9 +566,9 @@ hm_engine_status_t compare_rank(hm_engine_t *engine) {
 }
 } // namespace
 
-int run_fabric_parity() {
+int run_fabric_parity(bool head_only) {
     hipDeviceProp_t device{};
     if (hipGetDeviceProperties(&device,0) != hipSuccess ||
         !std::string_view(device.gcnArchName).starts_with(HM_TEST_TARGET_ARCH)) return 2;
-    return run_configured_rank(compare_rank);
+    return run_configured_rank(head_only ? compare_rank<true> : compare_rank<false>);
 }

@@ -3516,7 +3516,22 @@ def _json_payload(manifest: dict) -> bytes:
     return json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode() + b"\n"
 
 
+def _check_dfly_scales(entries: Sequence[dict]) -> None:
+    # One routed-expert kernel covers a whole layer. It has one scale format.
+    modes = {}
+    for entry in entries:
+        name = entry["name"]
+        if entry["dtype"] != "F8_E8M0" or ".ffn.experts." not in name:
+            continue
+        layer = name.split(".ffn.experts.", 1)[0]
+        storage = entry["destination"].get("storage", "raw")
+        if modes.setdefault(layer, storage) != storage:
+            raise ShardError(f"{layer}: mixed raw and HMU2 routed scales in DFly2")
+
+
 def _write_rank_index(output_dir: Path, manifest: dict, suffix: str) -> dict:
+    if manifest["mode"] == "dfly2":
+        _check_dfly_scales(manifest["tensors"])
     rank = manifest["rank"]
     stem = f"rank{rank}{suffix}"
     filename = f"{stem}.manifest.json"
@@ -3959,6 +3974,8 @@ def verify_shards(spec: ModelSpec, ckpt: Checkpoint, output_dir: Path, verbose: 
             raise ShardError(f"rank {r} manifest header mismatch")
         if manifest.get("mode") != spec.mode or manifest.get("manifest_version") != MANIFEST_VERSION:
             raise ShardError(f"rank {r} manifest mode/version mismatch")
+        if spec.mode == "dfly2":
+            _check_dfly_scales(manifest["tensors"])
         rank_manifests.append(manifest)
         rank_manifest_hashes.append(raw_sha)
 

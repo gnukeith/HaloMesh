@@ -109,7 +109,8 @@ bool sync_producer(Engine &e, unsigned count) {
         const auto deadline = Clock::now()+std::chrono::milliseconds(20);
         do {
             for (unsigned i = 0; i < 64; ++i) {
-                if (__atomic_load_n(e.gpu_sync_flag,__ATOMIC_ACQUIRE) == seq) return true;
+                if (__atomic_load_n(e.gpu_sync_flag,__ATOMIC_ACQUIRE) == seq)
+                    return !e.fabric_fatal.load(std::memory_order_acquire);
 #if defined(__x86_64__)
                 _mm_pause();
 #endif
@@ -117,7 +118,10 @@ bool sync_producer(Engine &e, unsigned count) {
         } while (Clock::now() < deadline);
         ++e.gpu_sync_timeouts;
     }
-    return hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) == hipSuccess;
+    // A failed async gather unblocks the GPU with an error signal. Do not
+    // start the sampler's next collective on a failed fabric.
+    return hipStreamSynchronize(static_cast<hipStream_t>(e.stream)) == hipSuccess &&
+           !e.fabric_fatal.load(std::memory_order_acquire);
 }
 
 static hm_engine_status_t take_slot(Engine &e, uint32_t payload, uint32_t mode,
@@ -474,6 +478,99 @@ hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count)
     return HM_ENGINE_OK;
 }
 
+// Keep the full projection in place for local reads. Each sender publishes
+// one span, from the first remote score of lane zero to the last of the
+// final lane. Gaps between lanes stay in the span to avoid another round.
+bool DflyLayout::score_gather(RawGather &g, unsigned rank, unsigned rows) const {
+    if (rank >= 3 || rows > kDflySlots ||
+        !g.layout(ShardSplit::Rows,rank,rows,width(rank),begin[rank],begin[3],sizeof(float)))
+        return false;
+    for (unsigned r = 0; r < 3; ++r) {
+        const unsigned a = begin[r], b = begin[r+1];
+        const bool left = a < original[r], right = b > original[r+1];
+        if (!left && !right) {
+            g.bytes[r] = 0;
+            continue;
+        }
+        const unsigned first = left ? a : std::max(a,original[r+1]);
+        const unsigned last = right ? b : std::min(b,original[r]);
+        g.offsets[r] += (first-a)*sizeof(float);
+        g.bytes[r] -= (first-a+b-last)*sizeof(float);
+    }
+    return true;
+}
+
+// Only distributions (including greedy confidence) need the original
+// sharding. Signal the existing RDMA worker from the projection stream and
+// consume its result on that stream before the sampler's usual readback.
+hm_engine_status_t gather_draft_logits(Engine &e, unsigned rows) {
+    RawGather g{};
+    auto rank = e.cfg.rank;
+    auto &layout = e.dfly_layout;
+    auto &w = e.worker;
+    if (!e.fabric.connected || !e.fabric.rdma || !e.gather_buf || rank >= 3 ||
+        !w.thread.joinable() || w.state.load() != Worker::Idle || !e.signals ||
+        e.ticket >= HM_RDMA_SIGNAL_ERROR-1 || e.pipe || !layout.score_gather(g,rank,rows))
+        return HM_ENGINE_E_PROTOCOL;
+    g.buffer = e.gather_buf;
+    auto ticket = ++e.ticket;
+    if (!ops::signal_seq(e.stream,&e.signals->produced,ticket)) return HM_ENGINE_E_HIP;
+    w.job = {e.signals,ticket,g.bytes[rank],g};
+    w.state.store(Worker::Async);
+    w.state.notify_one();
+    if (!ops::wait_flag(e.stream,&e.signals->done,ticket,e.device_error)) {
+        e.fabric_fatal = true;
+        auto st = drain_pipe(e);
+        return st == HM_ENGINE_OK ? HM_ENGINE_E_HIP : st;
+    }
+    return HM_ENGINE_OK;
+}
+
+bool valid_draft_candidates(const DraftCandidates *shards, unsigned stride, float inv) {
+    if (!std::isfinite(inv) || inv <= 0.f) return false;
+    int sizes[3];
+    split32_extents(kVocab,sizes);
+    unsigned offset = 0;
+    for (unsigned r = 0; r < 3; ++r) {
+        const auto &s = shards[r*stride];
+        if (!std::isfinite(s.maximum) || !(s.mass >= 1.f && s.mass <= sizes[r])) return false;
+        std::bitset<kSpecQMaxHeadRows> seen;
+        bool maximum = false;
+        double partial = 0;
+        for (auto c : s.best) {
+            const unsigned id = c.token-offset;
+            if (id >= unsigned(sizes[r]) || seen[id] || !(c.logit <= s.maximum)) return false;
+            seen.set(id);
+            maximum |= c.logit == s.maximum;
+            partial += std::exp((c.logit-s.maximum)*inv);
+        }
+        // The full shard must contain at least the mass of its returned entries.
+        if (!maximum || partial > s.mass*(1.0+kDraftMassRoundoff)) return false;
+        offset += sizes[r];
+    }
+    return true;
+}
+
+hm_engine_status_t gather_draft_candidates(Engine &e, unsigned rows, DraftTemperatures temp) {
+    constexpr unsigned words = sizeof(DraftCandidates)/sizeof(float);
+    static_assert(words*sizeof(float) == sizeof(DraftCandidates));
+    RawGather g{};
+    if (!e.fabric.connected || !e.fabric.rdma || !e.gather_buf || rows > kDflySlots ||
+        e.w.head.rows < kDraftTop ||
+        !g.layout(ShardSplit::Rows,e.cfg.rank,rows,words,e.cfg.rank*words,3*words,sizeof(float)))
+        return HM_ENGINE_E_PROTOCOL;
+    g.buffer = e.gather_buf;
+    auto *local = reinterpret_cast<DraftCandidates *>(g.buffer+g.offsets[e.cfg.rank]);
+    ops::dfly_candidates(e.index_logits,e.w.head.rows,e.w.head.row_off,rows,temp,local);
+    if (hipGetLastError() != hipSuccess || !sync_producer(e,rows*words)) return HM_ENGINE_E_HIP;
+    auto st = gather_bytes(e,g);
+    if (st != HM_ENGINE_OK) return st;
+    auto *shards = reinterpret_cast<const DraftCandidates *>(g.buffer);
+    for (unsigned i = 0; i < rows; ++i)
+        if (!valid_draft_candidates(shards+i,rows,temp.inv[i])) return HM_ENGINE_E_PROTOCOL;
+    return HM_ENGINE_OK;
+}
+
 hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
                                       uint32_t col_off, float *host_full) {
     RawGather g{};
@@ -552,17 +649,22 @@ hm_engine_status_t agree_token(Engine &e, uint32_t token) {
     return HM_ENGINE_OK;
 }
 
-// GPU argmax produces FP32. Encode those exact bits and a shard-local
-// index. The incoming link identifies the shard, so a 16-way draft depth
-// fits in one 96-byte exchange even when peer links are in reverse order.
+// The incoming link identifies the shard. A 96-byte message holds 16
+// FP32 maxima with local IDs, or nine when each includes a softmax sum.
 hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint32_t *tokens,
-                                     uint32_t count, uint32_t *chosen) {
+                                     uint32_t count, uint32_t *chosen,
+                                     const float *sums, float *confidence, bool shortlist) {
     if (!count) return HM_ENGINE_OK;
+    if (bool(sums) != bool(confidence)) return HM_ENGINE_E_INVALID;
+    const unsigned stride = kPickBytes + (sums ? sizeof(float) : 0);
     if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
     const unsigned me = e.cfg.rank;
     if (me >= HM_RDMA_WORLD_SIZE) return HM_ENGINE_E_PROTOCOL;
     int sizes[3];
-    split32_extents(kVocab,sizes);
+    if (shortlist) {
+        if (sums || e.dfly_layout.begin[3] != e.dfly_ids.size()) return HM_ENGINE_E_PROTOCOL;
+        for (unsigned r = 0; r < 3; ++r) sizes[r] = e.dfly_layout.width(r);
+    } else split32_extents(kVocab,sizes);
     const unsigned offsets[] = {0u,unsigned(sizes[0]),unsigned(sizes[0]+sizes[1])};
     const auto *links = e.fabric.peer_link;
     int a = links[(me+1)%3], b = links[(me+2)%3];
@@ -570,37 +672,50 @@ hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint3
         return HM_ENGINE_E_PROTOCOL;
     hm_rdma_inline_exchange_t ex{};
     for (uint32_t off = 0; off < count;) {
-        const uint32_t n = std::min(kInlinePicks, count - off);
-        ex.length = n*kPickBytes;
+        const uint32_t n = std::min(HM_RDMA_INLINE_MAX_BYTES/stride, count - off);
+        ex.length = n*stride;
         for (unsigned i = 0; i < n; ++i) {
             unsigned local = tokens[off+i]-offsets[me];
             if (local >= unsigned(sizes[me]) || !std::isfinite(scores[off+i]))
                 return HM_ENGINE_E_PROTOCOL;
-            auto *dst = ex.local+i*kPickBytes;
+            auto *dst = ex.local+i*stride;
             std::memcpy(dst,scores+off+i,sizeof(float));
             dst[4] = local;
             dst[5] = local>>8;
+            if (sums) std::memcpy(dst+kPickBytes,sums+off+i,sizeof(float));
         }
         auto st = exchange_inline(e, ex, 0);
         if (st != HM_ENGINE_OK) return st;
         for (uint32_t i = 0; i < n; ++i) {
             float best = scores[off + i];
             uint32_t winner = tokens[off + i];
+            float maxima[3], mass[3];
             for (unsigned rank = 0; rank < HM_RDMA_WORLD_SIZE; ++rank) {
-                if (rank == me) continue;
-                auto *src = ex.peer[links[rank]]+i*kPickBytes;
+                if (rank == me && !sums) continue;
+                auto *src = (rank == me ? ex.local : ex.peer[links[rank]])+i*stride;
                 float score;
                 std::memcpy(&score,src,sizeof(float));
                 unsigned local = src[4] | unsigned(src[5])<<8;
                 if (local >= unsigned(sizes[rank]) || !std::isfinite(score))
                     return HM_ENGINE_E_PROTOCOL;
+                if (sums) {
+                    maxima[rank] = score;
+                    std::memcpy(mass+rank,src+kPickBytes,sizeof(float));
+                    if (!(mass[rank] >= 1.f && mass[rank] <= sizes[rank]))
+                        return HM_ENGINE_E_PROTOCOL;
+                }
                 unsigned token = offsets[rank]+local;
                 if (score > best || (score == best && token < winner)) {
                     best = score;
                     winner = token;
                 }
             }
-            chosen[off + i] = winner;
+            chosen[off + i] = shortlist ? e.dfly_ids[winner] : winner;
+            if (sums) {
+                ShardedSoftmaxGlobal stats;
+                if (!combine_sharded_softmax_stats(maxima,mass,stats)) return HM_ENGINE_E_PROTOCOL;
+                confidence[off+i] = float(1.0/stats.sum_v);
+            }
         }
         off += n;
     }

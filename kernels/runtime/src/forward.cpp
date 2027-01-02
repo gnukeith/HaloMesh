@@ -190,8 +190,9 @@ hm_engine_status_t apply_wo_a(Engine &e, const ModelWeights::LayerW &L, uint32_t
             } else {
                 group.ptr += offset * sizeof(hm_bf16);
             }
-            auto st = preserve_rows && cnt > 16 ? ops::dense_rows(group,gx,cnt,gy,HM_BF16) :
-                                                  linear_bf16_to_bf16(e,gx,group,nullptr,cnt,gy,tile.original);
+            auto st = preserve_rows && cnt > 16
+                ? ops::dense_rows(group,gx,cnt,gy,HM_BF16,ops::DenseOrder::Decode)
+                : linear_bf16_to_bf16(e,gx,group,nullptr,cnt,gy,tile.original);
             if (st != HM_ENGINE_OK) return st;
             ops::scatter_group_cols_bf16(gy, cnt, 1024, g * 1024, ng * 1024,
                                          y_bf16 + size_t(r0) * ng * 1024);
@@ -369,11 +370,11 @@ Rng filtered_rng(uint64_t seed, uint64_t step, uint32_t sequence, uint32_t posit
     return Rng(mix64(mix64(seed ^ step) ^ (uint64_t(sequence) << 32) ^ position));
 }
 
-hm_engine_status_t readback_args(Engine &e, uint32_t rows) {
+hm_engine_status_t readback_args(Engine &e, uint32_t rows, bool sums) {
     // The last kernel folds the stream's device error into the first token.
     auto stream = static_cast<hipStream_t>(e.stream);
     if (hipGetLastError() != hipSuccess ||
-        hipMemcpyAsync(e.arg_host_buf, e.tmp_u32, size_t(rows) * 8, hipMemcpyDeviceToHost,
+        hipMemcpyAsync(e.arg_host_buf, e.tmp_u32, size_t(rows) * (sums ? 12 : 8), hipMemcpyDeviceToHost,
                        stream) != hipSuccess ||
         !sync_producer(e,rows) || e.arg_host_buf[0] == kPickError)
         return HM_ENGINE_E_HIP;
@@ -488,7 +489,8 @@ static hm_engine_status_t project_runs(Engine &e, const TensorRef &w, const uint
         auto *dst = out+size_t(first)*w.rows;
         first += n;
         if (independent && n > 16)
-            return ops::dense_rows(w,src,n,dst,sizeof(T) == 2 ? HM_BF16 : HM_FP32);
+            return ops::dense_rows(w,src,n,dst,sizeof(T) == 2 ? HM_BF16 : HM_FP32,
+                                   ops::DenseOrder::Decode);
         if constexpr (sizeof(T) == 2) return linear_bf16_to_bf16(e,src,w,nullptr,n,dst,original);
         else return linear_bf16_to_f32(e,src,w,n,dst,original);
     };
@@ -1401,7 +1403,7 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
         const uint16_t *result = nullptr;
         auto **direct = &result;
         auto launch = [&](OutputReduction *reserved) -> hm_engine_status_t {
-            if (!ffn && !w.dfly && layer >= 37)
+            if (!ffn && w.has_mtp() && layer >= 37)
                 ops::hc_mean(cur,n,e.main_hidden+size_t(base)*kMtpLayers*kHidden,
                              unsigned(layer-37)*kHidden,kMtpLayers*kHidden);
             auto &fn = ffn ? L.hc_ffn_fn : L.hc_attn_fn;
@@ -1941,11 +1943,7 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
                 if (dq.slab_row >= kSpecQSlabRows || !(dq.q_d > 0.0 && dq.q_d <= 1.0) ||
                     !(dq.sum_q > 0.0))
                     return HM_ENGINE_E_PROTOCOL;
-                const double p_d =
-                    std::isfinite(ps.draft_logit)
-                        ? std::exp(double(ps.draft_logit) * double(qr.inv_t_p) - double(ps.max_v)) /
-                              ps.sum_v
-                        : 0.0;
+                const double p_d = sharded_probability(ps.draft_logit,qr.inv_t_p,ps.max_v,ps.sum_v);
                 const double u = vrng.uniform01();
                 if (u * dq.q_d < p_d) {
                     out.tokens[out.count++] = d;
@@ -2201,6 +2199,9 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     auto &plan = e.plan;
     uint32_t rows = uint32_t(plan.rows.size());
     if (rows > uint32_t(kMaxRows)) return HM_ENGINE_E_CAPACITY;
+    if (e.w.target_only && (plan.spec_verify || std::any_of(plan.slots.begin(),plan.slots.end(),
+            [](const auto &s) { return s.kind != 3 && (s.sp.flags & 1u); })))
+        return HM_ENGINE_E_PROTOCOL;
     const bool multi = plan.spec_verify && plan.slots.size() > 1;
     if (multi && !valid_spec_batch(plan)) return HM_ENGINE_E_PROTOCOL;
     if (plan.spec_verify && !multi) {
@@ -2211,6 +2212,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     if (plan.spec_verify && e.suffix_limit) {
         auto st = resolve_drafts(e, plan);
         if (st != HM_ENGINE_OK) return st;
+        rows = uint32_t(plan.rows.size());
     }
     /* Resolve active sequences and cancel slots in deterministic plan order. */
     for (const auto &sm : plan.slots) {
@@ -2392,11 +2394,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
     bool spec_any = false;
     for (const auto &sm : plan.slots)
         if (sm.kind != 3 && (sm.sp.flags & 1u)) spec_any = true;
-    if (!plan.spec_verify && (spec_any || cache_prefill) && rows > 0) {
+    if (e.w.has_mtp() && !plan.spec_verify && (spec_any || cache_prefill) && rows > 0) {
         for (auto span : yoco.seeds(rows)) {
             // An unaligned chunk can round a seed block into dead rows.
             // Preserve the original GEMM shape without reading stale taps.
-            if (yoco.active() && !e.w.dfly)
+            if (yoco.active())
                 for (auto gap : yoco.seed_padding(span)) {
                     constexpr unsigned stride = kMtpLayers*kHidden;
                     ops::fill_zero(e.main_hidden+size_t(gap.first)*stride,size_t(gap.count)*stride*2);
@@ -2405,7 +2407,7 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
             if (st != HM_ENGINE_OK) return st;
         }
     }
-    if (plan.spec_verify && !e.w.dfly && (spec_any || cache_prefill)) {
+    if (plan.spec_verify && e.w.has_mtp() && (spec_any || cache_prefill)) {
         for (const auto &run : runs) {
             if (plan.slots[run.slot_index].kind != 1) continue;
             st = mtp_seed(e, run.count, row_seqslot, run.row0);

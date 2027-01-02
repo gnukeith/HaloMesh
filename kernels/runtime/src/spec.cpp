@@ -167,11 +167,7 @@ static hm_engine_status_t draft_sample_sharded_depth(Engine &e, const float *loc
     if (st != HM_ENGINE_OK) return st;
 
     for (uint32_t k = 0; k < n_sh; ++k) {
-        double qd = std::isfinite(out_logits[k])
-                        ? std::exp(double(out_logits[k]) * double(inv_t[k]) -
-                                   double(globals[k].max_v)) /
-                              globals[k].sum_v
-                        : 0.0;
+        double qd = sharded_probability(out_logits[k],inv_t[k],globals[k].max_v,globals[k].sum_v);
         if (!(qd > 0.0 && qd <= 1.0)) return HM_ENGINE_E_PROTOCOL;
         auto &seq = *sh_seq[k];
         auto &dq = seq.pending_q_sharded_rows[draft_idx];
@@ -663,7 +659,8 @@ const float *fp(const TensorRef &t) { return reinterpret_cast<const float *>(t.p
 template<class T>
 hm_engine_status_t draft_linear(Engine &e, const uint16_t *x, const TensorRef &w,
                                  unsigned rows, T *out) {
-    if (rows > 16) return ops::dense_rows(w,x,rows,out,sizeof(T) == 2 ? HM_BF16 : HM_FP32);
+    if (rows > 16) return ops::dense_rows(w,x,rows,out,sizeof(T) == 2 ? HM_BF16 : HM_FP32,
+                                          ops::DenseOrder::Decode);
     if constexpr (sizeof(T) == 2) return linear_bf16_to_bf16(e,x,w,nullptr,rows,out);
     else return linear_bf16_to_f32(e,x,w,rows,out);
 }
@@ -738,7 +735,9 @@ hm_engine_status_t draft_moe(Engine &e, const ModelWeights::LayerW &l, unsigned 
                         e.gate_ids+first*kMtpTopK,e.gate_routes+first*kMtpTopK,
                         e.moe_dedup_scratch,e.moe_dedup_bytes,out+first*kHidden,
                         std::min(kDedupChunkRows,rows-first),kHidden,kMoeInter/3,kMtpExperts,kMtpTopK};
-        if (hm_moe_decode_dedup(sctx(e),md) != HM_OK) return HM_ENGINE_E_HIP;
+        auto rc = l.experts_u2_dev ? hm_moe_decode_dedup_u2(sctx(e),{md,l.experts_u2_dev}) :
+                                     hm_moe_decode_dedup(sctx(e),md);
+        if (rc != HM_OK) return HM_ENGINE_E_HIP;
     }
     return reduction.finish(e,out,e.ffn_out_x,result);
 }
@@ -797,24 +796,31 @@ hm_engine_status_t backbone(Engine &e, const DflyBatch &batch) {
 // Correction keys are depth-major. Retain the original sequence stride even
 // after shorter proposals finish. The third backbone context stays read-only.
 hm_engine_status_t correct_depth(Engine &e, const DflyBatch &batch, unsigned j,
-                                 unsigned live, const uint32_t *previous) {
+                                 unsigned live, const uint32_t *previous, DflyLanes lanes) {
     const auto &w = *e.w.dfly;
     const auto &l = w.correction;
     const auto *input = e.x_norm+batch.rows()*kHidden;
+    auto *positions = e.group_last_dev+batch.rows()+j*batch.size;
     if (j > 1) {
-        std::copy_n(previous,live,e.arg_host_buf);
-        if (hipMemcpyAsync(e.group_start_dev,e.arg_host_buf,live*4,hipMemcpyHostToDevice,
+        for (unsigned i = 0; i < live; ++i) {
+            unsigned id = e.dfly_embed ? e.draft_ordinal(previous[i]) : previous[i];
+            if (id >= kVocab) return HM_ENGINE_E_PROTOCOL;
+            e.arg_host_buf[i] = id;
+            e.arg_host_buf[live+i] = batch.slots[lanes.slot[i]].pos+j;
+        }
+        positions = e.group_start_dev+live;
+        if (hipMemcpyAsync(e.group_start_dev,e.arg_host_buf,live*8,hipMemcpyHostToDevice,
                            static_cast<hipStream_t>(e.stream)) != hipSuccess) return HM_ENGINE_E_HIP;
-        const uint16_t *embedding = nullptr;
-        auto st = embed(e,live,&embedding);
-        if (st != HM_ENGINE_OK) return st;
-        ops::dfly_norm(embedding,bf(w.embed_norm),e.ffn_out_x,live);
-        if (embedding != e.attn_out_x && (st = record_consumed(e)) != HM_ENGINE_OK) return st;
+        if (e.dfly_embed) {
+            ops::gather_rows_bf16(e.dfly_embed,kHidden,e.group_start_dev,live,e.ffn_out_x);
+        } else {
+            auto st = normalize_draft_embeddings(e,live,e.ffn_out_x);
+            if (st != HM_ENGINE_OK) return st;
+        }
         input = e.ffn_out_x;
     }
-    auto st = ops::dfly_project(e,input,int(j),live,batch.size);
+    auto st = ops::dfly_project(e,input,int(j),live,batch.size,{},lanes);
     if (st != HM_ENGINE_OK) return st;
-    auto *positions = e.group_last_dev+batch.rows()+j*batch.size;
     st = finish_kv(e,l,live,j*batch.size,positions);
     if (st != HM_ENGINE_OK || !j) return st;
     ops::vision_silu_mul(e.comp_in,e.comp_latent,live,w.gate_proj.rows);
@@ -826,7 +832,7 @@ hm_engine_status_t correct_depth(Engine &e, const DflyBatch &batch, unsigned j,
     if (st != HM_ENGINE_OK) return st;
     st = finish_query(e,l,live,positions);
     if (st != HM_ENGINE_OK) return st;
-    ops::dfly_correction(e,j,batch.slots[0].pos+j,e.comp_key,live,batch.size);
+    ops::dfly_correction(e,j,batch.slots[0].pos+j,e.comp_key,live,batch.size,lanes);
     auto *wo = reinterpret_cast<uint16_t *>(e.attn_packed);
     st = apply_wo_a(e,l,live,e.q_buf,wo,true);
     if (st != HM_ENGINE_OK) return st;
@@ -835,10 +841,163 @@ hm_engine_status_t correct_depth(Engine &e, const DflyBatch &batch, unsigned j,
     const uint16_t *result = nullptr;
     st = reduction.finish(e,local,e.ffn_out_x,&result);
     if (st != HM_ENGINE_OK) return st;
-    ops::dfly_combine(e,result,live,j);
+    ops::dfly_combine(e,result,live,j,lanes);
     return result == e.ffn_out_x ? HM_ENGINE_OK : record_consumed(e);
 }
 } // namespace
+
+hm_engine_status_t normalize_draft_embeddings(Engine &e, unsigned rows, uint16_t *out) {
+    const uint16_t *embedding = nullptr;
+    auto st = embed(e,rows,&embedding);
+    if (st != HM_ENGINE_OK) return st;
+    ops::dfly_norm(embedding,bf(e.w.dfly->embed_norm),out,rows);
+    return embedding == e.attn_out_x ? HM_ENGINE_OK : record_consumed(e);
+}
+
+// The global first K are contained in the union of the three local first K.
+// For top-p alone, the denominator still includes *all* proposal logits.
+// If the prefix is too short or FP32 mass could change the cutoff, leave
+// both RNG and q untouched so the caller can use the full distribution.
+bool sample_candidates(const DraftCandidates *shards, unsigned stride, const SampleParams &sp,
+                       Rng &rng, std::vector<double> &q, uint32_t &pick) {
+    if (sp.top_k > kDraftTop || spec_unfiltered(sp) || !(sp.temperature > 0.f)) return false;
+    DraftCandidates::Entry best[3*kDraftTop];
+    // gather_draft_candidates has validated every record before any draw.
+    for (unsigned r = 0; r < 3; ++r)
+        std::copy_n(shards[r*stride].best,kDraftTop,best+r*kDraftTop);
+    unsigned n = sp.top_k ? sp.top_k : kDraftTop;
+    std::partial_sort(best,best+n,std::end(best),[](auto a, auto b) {
+        return a.logit == b.logit ? a.token < b.token : a.logit > b.logit;
+    });
+    const double inv = 1.0/double(std::max(sp.temperature,1e-5f));
+    const double maxv = best[0].logit*inv;
+    if (!std::isfinite(maxv)) return false;
+    // Match build_distribution's division on the cold (full sort) path.
+    const bool cold_k = sp.top_k && best[n-1].logit*inv < maxv-18.0;
+    double w[kDraftTop], total = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        w[i] = std::exp(best[i].logit*inv-maxv);
+        if (sp.top_k) total += w[i];
+    }
+    if (!sp.top_k) {
+        for (unsigned r = 0; r < 3; ++r) {
+            auto &s = shards[r*stride];
+            total += s.mass*std::exp(s.maximum*inv-maxv);
+        }
+    }
+    double sum = 0;
+    if (sp.top_p > 0.f && sp.top_p < 1.f) {
+        double need = sp.top_p*total;
+        double margin = sp.top_k ? 0.0 : kDraftMassRoundoff*total;
+        unsigned keep = 0;
+        while (keep < n && sum < need) {
+            sum += w[keep++];
+            if (margin && std::abs(sum-need) <= margin) return false;
+        }
+        if (sum < need) return false;
+        n = keep;
+    } else sum = total;
+
+    // The verifier consumes dense q. Walk only its nonzero entries for the
+    // RNG draw, in the same token order as sample_distribution.
+    auto start = q.size();
+    q.resize(start+kVocab);
+    double *row = q.data()+start;
+    double scale = 1.0/sum;
+    bool cold = cold_k || best[n-1].logit*inv < maxv-18.0;
+    for (unsigned i = 0; i < n; ++i) row[best[i].token] = cold ? w[i]/sum : w[i]*scale;
+    std::sort(best,best+n,[](auto a, auto b) { return a.token < b.token; });
+    double mass = 0, acc = 0;
+    for (unsigned i = 0; i < n; ++i) mass += row[best[i].token];
+    double draw = rng.uniform01()*mass;
+    for (unsigned i = 0; i < n; ++i) {
+        auto id = best[i].token;
+        if (row[id] > 0) pick = id;
+        acc += row[id];
+        if (draw < acc) break;
+    }
+    return true;
+}
+
+static hm_engine_status_t dfly_sample_depth(Engine &e, SeqState **seqs, const uint8_t *sharded,
+                                            unsigned live, unsigned j, uint64_t step,
+                                            uint32_t *picks, float *confidence) {
+    const auto &head = e.w.head;
+    DraftTemperatures temp;
+    bool any_sharded = false, compact = false;
+    for (unsigned i = 0; i < live; ++i) {
+        const auto &sp = seqs[i]->sp;
+        temp.inv[i] = spec_inv_temp(sp.temperature);
+        any_sharded |= bool(sharded[i]);
+        compact |= !spec_unfiltered(sp) && sp.top_k <= kDraftTop;
+    }
+    if (any_sharded) {
+        auto st = draft_sample_sharded_depth(e,e.index_logits,head.rows,head.row_off,live,seqs,
+                                             sharded,j-1,j,step,picks);
+        if (st != HM_ENGINE_OK) return st;
+    }
+    if (compact) {
+        auto st = gather_draft_candidates(e,live,temp);
+        if (st != HM_ENGINE_OK) return st;
+    }
+    auto *shards = reinterpret_cast<const DraftCandidates *>(e.gather_buf);
+    static_assert(kMaxBatchLogitsRows >= kDflySlots);
+    bool gathered = false;
+    for (unsigned i = 0; i < live; ++i) {
+        auto &seq = *seqs[i];
+        if (sharded[i]) {
+            confidence[i] = float(seq.pending_q_sharded_rows[j-1].q_d);
+            continue;
+        }
+        auto &q = seq.pending_q_probs;
+        const auto &sp = seq.sp;
+        Rng rng(mix64(sp.seed ^ (step*0x9e3779b97f4a7c15ULL) ^
+                      (uint64_t(seq.seq_id)<<32) ^ (seq.emitted*131u+1000u+j)));
+        if (!compact || !sample_candidates(shards+i,live,sp,rng,q,picks[i])) {
+            auto &raw = e.p_raw_batch_buf;
+            if (!gathered) {
+                if (raw.size() < size_t(live)*kVocab) raw.resize(size_t(live)*kVocab);
+                auto st = gather_full_logits_batch(e,e.index_logits,live,head.rows,head.row_off,raw.data());
+                if (st != HM_ENGINE_OK) return st;
+                gathered = true;
+            }
+            auto &probs = e.p_probs_buf;
+            build_distribution(raw.data()+size_t(i)*kVocab,kVocab,sp.temperature,sp.top_k,sp.top_p,probs);
+            q.insert(q.end(),probs.begin(),probs.end());
+            picks[i] = sample_distribution(probs,rng);
+        }
+        confidence[i] = float(q[q.size()-kVocab+picks[i]]);
+    }
+    return HM_ENGINE_OK;
+}
+
+hm_engine_status_t project_draft_head(Engine &e, unsigned rows, bool restore, bool scatter) {
+    const unsigned rank = e.cfg.rank;
+    if (rank >= 3 || !rows || rows > kDflySlots || !e.dfly_head || !e.gather_buf ||
+        !e.dfly_vocab_dev || !e.dfly_layout.width(rank)) return HM_ENGINE_E_PROTOCOL;
+    TensorRef w{reinterpret_cast<const uint8_t *>(e.dfly_head),0,DType::BF16};
+    w.rows = e.dfly_layout.width(rank);
+    w.cols = kHidden;
+    // Use the same sequential four-chain FP32 dot as indexed static rows.
+    const unsigned begin = e.dfly_layout.begin[rank];
+    if (!restore) {
+        auto *values = reinterpret_cast<float *>(e.tmp_u32+rows);
+        if (e.tier1_fusions)
+            return ops::head_gemv_local_argmax(w,e.ffn_out_x,rows,begin,e.tmp_u32,values,e.hc_counters);
+        auto st = ops::dense_rows(w,e.ffn_out_x,rows,e.index_logits,HM_FP32);
+        if (st != HM_ENGINE_OK) return st;
+        ops::logits_local_argmax(e.index_logits,rows,w.rows,begin,e.tmp_u32,values);
+        return HM_ENGINE_OK;
+    }
+    auto *out = reinterpret_cast<float *>(e.gather_buf)+rows*begin;
+    auto st = ops::dense_rows(w,e.ffn_out_x,rows,out,HM_FP32);
+    if (st != HM_ENGINE_OK) return st;
+    st = gather_draft_logits(e,rows);
+    if (st != HM_ENGINE_OK) return st;
+    st = ops::restore_draft_logits(e,rows,scatter);
+    if (st != HM_ENGINE_OK) drain_pipe(e);
+    return st;
+}
 
 hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool greedy, uint64_t step) {
     if (!e.w.dfly || !batch.size || batch.size > kDflySlots) return HM_ENGINE_E_INVALID;
@@ -871,69 +1030,77 @@ hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool gree
             slot_sharded[i] = spec_q_reserve(e, seq, batch.slots[i].count, head.rows) ? 1u : 0u;
         }
     }
-    unsigned first = 0;
-    for (unsigned j = 0; j <= batch.slots[0].count; ++j) {
-        const unsigned live = batch.live(j);
-        st = correct_depth(e,batch,j,live,picks);
+    DflyLanes lanes;
+    unsigned first = 0, live = batch.size;
+    const bool shared = e.dfly_head != nullptr;
+    for (unsigned j = 0; live && j <= batch.slots[0].count; ++j) {
+        st = correct_depth(e,batch,j,live,picks,lanes);
         if (st != HM_ENGINE_OK) return st;
         if (!j) continue;
-        auto *ids = k ? e.cand_ids+first*k : nullptr;
-        st = ids ? ops::dense_rows(head,e.ffn_out_x,live,e.index_logits,HM_FP32,ids,k) :
-                   draft_linear(e,e.ffn_out_x,head,live,e.index_logits);
+        const bool measure = e.dfly_min_confidence > 0.f && j < batch.slots[0].count;
+        const bool direct = shared && greedy && !measure;
+        auto *ids = shared ? e.dfly_vocab_dev : k ? e.cand_ids+first*k : nullptr;
+        if (shared) st = project_draft_head(e,live,!direct,!greedy);
+        else if (k) st = ops::dense_rows(head,e.ffn_out_x,live,e.index_logits,HM_FP32,
+                                         ops::DenseOrder::Sequential,ids,k,lanes);
+        else st = draft_linear(e,e.ffn_out_x,head,live,e.index_logits);
         if (st != HM_ENGINE_OK) return st;
+        float confidence[kDflySlots]{};
         if (greedy) {
-            ops::logits_local_argmax(e.index_logits,live,k ? k : head.rows,head.row_off,
-                                     e.tmp_u32,reinterpret_cast<float *>(e.tmp_u32+live),ids);
-            st = readback_args(e,live);
+            if (!direct) {
+                auto *scores_dev = reinterpret_cast<float *>(e.tmp_u32+live);
+                const unsigned width = shared ? unsigned(e.dfly_vocab.size()) : k ? k : head.rows;
+                ops::logits_local_argmax(e.index_logits,live,width,head.row_off,e.tmp_u32,scores_dev,
+                                         ids,measure ? scores_dev+live : nullptr,lanes,shared);
+            }
+            st = readback_args(e,live,measure);
+            if (shared && measure) {
+                auto done = drain_pipe(e);
+                if (done != HM_ENGINE_OK) return done;
+            }
             if (st != HM_ENGINE_OK) return st;
-            float scores[kDflySlots];
-            std::memcpy(scores,e.arg_host_buf+live,live*sizeof(float));
-            st = inline_pick_batch(e,scores,e.arg_host_buf,live,picks);
+            float scores[2*kDflySlots];
+            std::memcpy(scores,e.arg_host_buf+live,live*(measure ? 2 : 1)*sizeof(float));
+            st = inline_pick_batch(e,scores,e.arg_host_buf,live,picks,measure ? scores+live : nullptr,
+                                   measure ? confidence : nullptr,direct);
             if (st != HM_ENGINE_OK) return st;
         } else {
             SeqState *seqs[kDflySlots];
-            bool any_sharded = false;
-            for (unsigned i = 0; i < live; ++i) {
-                seqs[i] = e.slot_seq[batch.slots[i].slot];
-                any_sharded |= (slot_sharded[i] != 0u);
+            for (unsigned i = 0; i < live; ++i)
+                seqs[i] = e.slot_seq[batch.slots[lanes.slot[i]].slot];
+            try {
+                st = dfly_sample_depth(e,seqs,slot_sharded,live,j,step,picks,confidence);
+            } catch (...) {
+                if (shared) drain_pipe(e);
+                throw;
             }
-            if (any_sharded) {
-                st = draft_sample_sharded_depth(e, e.index_logits, head.rows, head.row_off, live,
-                                                seqs, slot_sharded, j - 1u, j, step, picks);
-                if (st != HM_ENGINE_OK) return st;
+            if (shared) {
+                auto done = drain_pipe(e);
+                if (done != HM_ENGINE_OK) return done;
             }
+            if (st != HM_ENGINE_OK) return st;
         }
-        for (unsigned base = 0; base < live; base += kMaxBatchLogitsRows) {
-            const unsigned n = std::min<unsigned>(kMaxBatchLogitsRows,live-base);
-            bool need_gather = false;
-            for (unsigned i = base; i < base+n && !need_gather; ++i)
-                need_gather = !greedy && !slot_sharded[i];
-            float *raw = nullptr;
-            if (need_gather) {
-                auto &batch = e.p_raw_batch_buf;
-                if (batch.size() < size_t(n)*kVocab) batch.resize(size_t(n)*kVocab);
-                st = gather_full_logits_batch(e,e.index_logits+size_t(base)*head.rows,n,
-                                              head.rows,head.row_off,batch.data());
-                if (st != HM_ENGINE_OK) return st;
-                raw = batch.data();
-            }
-            for (unsigned i = base; i < base+n; ++i) {
-                auto &seq = *e.slot_seq[batch.slots[i].slot];
-                if (!greedy && !slot_sharded[i]) {
-                    auto &probs = e.p_probs_buf;
-                    build_distribution(raw+size_t(i-base)*kVocab,kVocab,seq.sp.temperature,
-                                       seq.sp.top_k,seq.sp.top_p,probs);
-                    seq.pending_q_probs.insert(seq.pending_q_probs.end(),probs.begin(),probs.end());
-                    Rng rng(mix64(seq.sp.seed ^ (step*0x9e3779b97f4a7c15ULL) ^
-                                  (uint64_t(seq.seq_id)<<32) ^ (seq.emitted*131u+1000u+j)));
-                    picks[i] = sample_distribution(probs,rng);
-                }
-                seq.pending_drafts[j-1] = picks[i];
-                seq.pending_draft_count = j;
-                seq.pending_q_deterministic = greedy;
-            }
+        for (unsigned i = 0; i < live; ++i) {
+            auto &seq = *e.slot_seq[batch.slots[lanes.slot[i]].slot];
+            seq.pending_drafts[j-1] = picks[i];
+            seq.pending_draft_count = j;
+            seq.pending_q_deterministic = greedy;
         }
-        first += live;
+        // Keep the draw that triggered a stop. Dropping a sampled token
+        // based on its own probability would bias rejection sampling.
+        first += batch.live(j);
+        if (j == batch.slots[0].count) break;
+        unsigned next = 0;
+        lanes.mask[j+1] = 0;
+        for (unsigned i = 0; i < live; ++i) {
+            unsigned src = lanes.slot[i];
+            if (batch.slots[src].count == j || confidence[i] < e.dfly_min_confidence) continue;
+            lanes.mask[j+1] |= 1u<<src;
+            lanes.slot[next] = src;
+            slot_sharded[next] = slot_sharded[i];
+            picks[next++] = picks[i];
+        }
+        live = next;
     }
     return HM_ENGINE_OK;
 }
@@ -1131,6 +1298,7 @@ hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> reques
 // Resolve the surviving offers on all ranks after the normal plan broadcast,
 // before any target row, KV snapshot or callback can see an empty token.
 hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
+    if (plan.slots.size() > kSpecSlots) return HM_ENGINE_E_PROTOCOL;
     struct Work { SeqState *seq; unsigned base; } pending[kSpecSlots];
     unsigned n = 0, base = 0;
     for (unsigned i = 0; i < plan.slots.size(); ++i) {
@@ -1158,6 +1326,7 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
     }
     if (base != plan.rows.size()) return HM_ENGINE_E_PROTOCOL;
     if (!n) return HM_ENGINE_OK;
+    if (base > kSpecBatchRows) return HM_ENGINE_E_PROTOCOL;
 
     // Delayed sequences keep their original proposal RNG step. Gather each
     // step once even when the new plan interleaves owners from several steps.
@@ -1167,6 +1336,8 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
     if (!std::is_sorted(pending, pending + n, before)) std::sort(pending, pending + n, before);
     DraftRequest requests[kSpecSlots];
     DraftQuota quotas[kSpecSlots];
+    unsigned trimmed[kSpecSlots]{};
+    unsigned removed = 0;
     auto meta = [&](Work w) -> SlotMeta & { return plan.slots[plan.rows[w.base].slot_index]; };
     for (unsigned begin = 0; begin < n;) {
         auto step = pending[begin].seq->offer.step;
@@ -1187,10 +1358,15 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
             auto w = pending[begin + i];
             auto &slot = meta(w);
             auto &s = *w.seq;
-            if (s.pending_draft_count != quotas[i].granted ||
-                spec_verify_mode(s.offer.sp, false, s.pending_q_probs.size(), slot.token_count,
+            if (!s.pending_draft_count || s.pending_draft_count > quotas[i].granted ||
+                (s.pending_draft_count < quotas[i].granted && (!e.w.dfly || !e.dfly_min_confidence)) ||
+                spec_verify_mode(s.offer.sp, false, s.pending_q_probs.size(), s.pending_draft_count+1,
                                  s.sharded_q_count()) == SpecVerifyMode::Missing)
                 return HM_ENGINE_E_PROTOCOL;
+            auto cut = quotas[i].granted-s.pending_draft_count;
+            trimmed[plan.rows[w.base].slot_index] = cut;
+            removed += cut;
+            slot.token_count -= cut;
             for (unsigned j = 1; j < slot.token_count; ++j) {
                 auto token = s.pending_drafts[j - 1];
                 if (token >= kVocab) return HM_ENGINE_E_PROTOCOL;
@@ -1200,6 +1376,22 @@ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
             s.offer = {};
         }
         begin += size;
+    }
+    // The broadcast reserved the maximum width. Compact in original plan
+    // order, including any interleaved suffix, prefill and cancel slots.
+    if (removed) {
+        unsigned src = 0, dst = 0;
+        for (unsigned i = 0; i < plan.slots.size(); ++i) {
+            const unsigned count = plan.slots[i].token_count;
+            if (src != dst && count) {
+                std::memmove(plan.rows.data()+dst,plan.rows.data()+src,count*sizeof(RowPlan));
+                std::memmove(plan.spec_drafts+dst,plan.spec_drafts+src,count*sizeof(uint32_t));
+            }
+            src += count+trimmed[i];
+            dst += count;
+        }
+        std::fill_n(plan.spec_drafts+dst,removed,0u);
+        plan.rows.resize(dst);
     }
     return HM_ENGINE_OK;
 }

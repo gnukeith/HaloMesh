@@ -1508,17 +1508,19 @@ __global__ void k_moe_scatter(const uint32_t *ids, uint32_t *counts, const uint3
     uint32_t e = ids[i];
     if (e < experts) jobs[offsets[e] + atomicAdd(counts + e, 1u)] = i;
 }
+template<bool Confidence>
 __global__ void k_logits_argmax(const float *logits, uint32_t n_local, uint32_t col_off,
                                 uint32_t *tokens, float *vals, const uint32_t *ids,
-                                const uint32_t *error) {
+                                const uint32_t *error, float *sums, DflyLanes lanes, bool shared) {
     __shared__ float sv[8];
     __shared__ uint32_t st[8];
     uint32_t r = blockIdx.x;
+    unsigned src = shared ? 0 : r < kDflySlots ? lanes.slot[r] : r;
     float bv = -INFINITY;
     uint32_t bt = UINT32_MAX;
     for (uint32_t c = threadIdx.x; c < n_local; c += blockDim.x) {
         float v = logits[size_t(r) * n_local + c];
-        uint32_t t = col_off + (ids ? ids[size_t(r)*n_local+c] : c);
+        uint32_t t = col_off + (ids ? ids[size_t(src)*n_local+c] : c);
         if (v > bv || (v == bv && t < bt)) {
             bv = v;
             bt = t;
@@ -1552,7 +1554,17 @@ __global__ void k_logits_argmax(const float *logits, uint32_t n_local, uint32_t 
         if (threadIdx.x == 0) {
             tokens[r] = !r && *error ? kPickError : bt;
             vals[r] = bv;
+            if constexpr (Confidence) sv[0] = bv;
         }
+    }
+    if constexpr (Confidence) {
+        __syncthreads();
+        float sum = 0.f;
+        for (unsigned c = threadIdx.x; c < n_local; c += blockDim.x)
+            sum += expf(logits[size_t(r)*n_local+c]-sv[0]);
+        __shared__ float mass[8];
+        sum = block_sum(sum,mass);
+        if (!threadIdx.x) sums[r] = sum;
     }
 }
 __global__ void k_logits_gumbel(const float *logits, uint32_t n_local, uint32_t col_off,
@@ -2993,17 +3005,23 @@ __global__ void k_bias_gelu(const float *x, const uint16_t *bias, uint16_t *y, u
 // DFly's single-sequence projections use four independent FMA chains per
 // lane. Keep that traversal across a batch, including indexed shortlist rows.
 // Native large-M WMMA has a different accumulation tree.
-template<unsigned Rows, bool Packed>
+template<unsigned Rows, bool Packed, bool Decode>
 __global__ void k_dense_rows(const hm::ZipStrip *x, const uint16_t *raw, hm_zip3 packed,
         const unsigned *ids, unsigned count, unsigned m, unsigned n, unsigned k, void *out,
-        hm_dtype_t type, unsigned *err) {
+        hm_dtype_t type, unsigned *err, DflyLanes lanes, bool shared, bool scatter) {
     unsigned lane = threadIdx.x%32, col = blockIdx.x*4+threadIdx.x/32;
     if (col >= count) return;
     unsigned first = blockIdx.y*Rows;
-    unsigned row = ids ? ids[first*count+col] : col;
+    unsigned src = shared ? 0 : first < kDflySlots ? lanes.slot[first] : first;
+    unsigned row = ids ? ids[src*count+col] : col;
     if (row >= n) return hm::reject(err,HM_INVALID_ARGUMENT);
+    // Match dense.hip's staggered K traversal when a DFly2 backbone or
+    // group projection grows past the 16-row decode dispatch limit.
+    const unsigned shift = Decode && k >= 2048 && !(k%1024) ? (row*8u)%(k/8) : 0u;
     float sums[Rows][4]{};
-    for (unsigned j = lane*8; j < k; j += 256) {
+    for (unsigned step = lane*8; step < k; step += 256) {
+        unsigned j = step+shift*8;
+        if constexpr (Decode) if (j >= k) j -= k;
         size_t w = size_t(row)*k+j;
         hm::ZipStrip v;
         if constexpr (Packed) v = hm::unzip8(packed,hm::zip_block(packed,w/32),w);
@@ -3017,7 +3035,8 @@ __global__ void k_dense_rows(const hm::ZipStrip *x, const uint16_t *raw, hm_zip3
     for (unsigned r = 0; r < Rows; ++r) {
         if (first+r >= m) break;
         float value = hm::sum_wave(hm::dense_sum(sums[r]));
-        if (!lane) hm::store(out,type,size_t(first+r)*count+col,value,err);
+        if (!lane) hm::store(out,type,scatter ? size_t(first+r)*n+row : size_t(first+r)*count+col,
+                             value,err);
     }
 }
 
@@ -3256,10 +3275,10 @@ __global__ void k_dfly_fuse(DflyBatch batch, uint16_t *x, const uint16_t *gate, 
 }
 
 __global__ void k_dfly_combine(const uint16_t *x, const uint16_t *result, uint16_t *out,
-                               unsigned slot) {
+                               unsigned slot, DflyLanes lanes) {
     unsigned b = blockIdx.y, i = blockIdx.x*256+threadIdx.x, dst = b*kHidden+i;
     auto delta = bf16(expand(result[dst])+expand(result[gridDim.y*kHidden+dst]));
-    out[dst] = bf16(expand(x[(b*kDflyRows+slot)*kHidden+i])+expand(delta));
+    out[dst] = bf16(expand(x[(lanes.slot[b]*kDflyRows+slot)*kHidden+i])+expand(delta));
 }
 
 constexpr unsigned context_rows = kIndexTopK + kWindow;
@@ -3348,7 +3367,8 @@ struct Correction {
 
 template<unsigned rows, bool Masked = false>
 __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *partial,
-                               unsigned slot, unsigned *err, CorrectionRows limits) {
+                               unsigned slot, unsigned *err, CorrectionRows limits,
+                               DflyLanes lanes = {}) {
     constexpr bool Hidden = rows > 1;
     unsigned out = blockIdx.x*4 + threadIdx.x/32, lane = threadIdx.x%32;
     unsigned row = out, b = blockIdx.y;
@@ -3358,7 +3378,7 @@ __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *par
     p.up.output += b*2*p.intermediate;
     p.block.output += b*(p.width-kKVDim-kQLora-2*p.intermediate);
     Projection w = p.select(row);
-    partial += b*kDflyRows*p.width*32;
+    partial += (Hidden ? b : lanes.slot[b])*kDflyRows*p.width*32;
     input += b*(Hidden ? kDflyRows : 1)*(kHidden/8);
     float acc[rows][4]{};
     if constexpr (!Hidden) {
@@ -3391,10 +3411,11 @@ __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *par
 template<bool Correct>
 __global__ void k_dfly_scores(const uint16_t *query, const uint16_t *context, const int32_t *idx,
                                const uint16_t *keys, const float *rel, unsigned slot, float *scores,
-                               unsigned sequences) {
+                               unsigned sequences, DflyLanes lanes = {}) {
     unsigned b = blockIdx.z, h = blockIdx.y, t = threadIdx.x, lane = t%32;
-    context += b*draft_width*kHeadDim;
-    idx += b*kDflyRows*draft_width;
+    unsigned src = Correct ? lanes.slot[b] : b;
+    context += src*draft_width*kHeadDim;
+    idx += src*kDflyRows*draft_width;
     query += b*gridDim.y*kHeadDim;
     scores += (b*gridDim.y+h)*draft_width;
     float q[kHeadDim/32];
@@ -3405,7 +3426,8 @@ __global__ void k_dfly_scores(const uint16_t *query, const uint16_t *context, co
         bool valid = block ? r - context_rows <= slot : idx[r] >= 0;
         float dot = 0;
         if (valid) {
-            auto *k = block ? keys + ((r-context_rows)*sequences+b)*kHeadDim : context + r*kHeadDim;
+            auto *k = block ? keys + ((r-context_rows)*sequences+lanes.key(r-context_rows,b))*kHeadDim
+                            : context + r*kHeadDim;
 #pragma unroll
             for (unsigned i = 0; i < kHeadDim/32; ++i) dot = fmaf(q[i], expand(k[lane+i*32]), dot);
             dot = hm::sum_wave(dot);
@@ -3466,11 +3488,12 @@ template<bool Correct>
 __global__ void k_dfly_correction(uint16_t *query, const uint16_t *context, const int32_t *idx,
                                   const uint16_t *keys, const uint16_t *gate, const float *scores,
                                   const float *bias, unsigned slot, unsigned pos, unsigned heads,
-                                  const unsigned *positions, unsigned sequences) {
+                                  const unsigned *positions, unsigned sequences, DflyLanes lanes = {}) {
     unsigned b = blockIdx.z, h = blockIdx.y, t = blockIdx.x*blockDim.x+threadIdx.x;
-    if (positions) pos = positions[b*kDflyRows]+slot;
-    context += b*draft_width*kHeadDim;
-    idx += b*kDflyRows*draft_width;
+    unsigned src = Correct ? lanes.slot[b] : b;
+    if (positions) pos = positions[src*kDflyRows]+slot;
+    context += src*draft_width*kHeadDim;
+    idx += src*kDflyRows*draft_width;
     uint16_t *row = query + (b*gridDim.y+h)*kHeadDim;
     scores += (b*gridDim.y+h)*draft_width;
     constexpr unsigned length = Correct ? context_rows : draft_width;
@@ -3487,7 +3510,7 @@ __global__ void k_dfly_correction(uint16_t *query, const uint16_t *context, cons
         float p0 = 0, p1 = 0;
         for (unsigned r = 0; r <= slot; ++r) {
             float a = scores[context_rows+r];
-            const auto *v = keys + (r*sequences+b)*kHeadDim + 2*t;
+            const auto *v = keys + (r*sequences+lanes.key(r,b))*kHeadDim + 2*t;
             p0 = fmaf(a, expand(v[0]), p0);
             p1 = fmaf(a, expand(v[1]), p1);
         }
@@ -3508,13 +3531,29 @@ __global__ void k_dfly_correction(uint16_t *query, const uint16_t *context, cons
     }
 }
 
-// Candidate order is immaterial. The final argmax compares actual token IDs.
-__global__ void k_shortlist(const float *logits, unsigned n, unsigned k, uint32_t *ids, unsigned *err) {
+// Candidate order is immaterial. Both consumers break ties by actual token ID.
+template<bool Sample>
+__global__ void k_shortlist(const float *logits, unsigned n, unsigned k, uint32_t *ids, unsigned *err,
+                            DraftCandidates *out, DraftTemperatures temp, unsigned offset) {
     __shared__ unsigned bins[256], remaining, written;
     __shared__ uint64_t threshold;
     unsigned t = threadIdx.x;
     logits += blockIdx.x * n;
-    ids += blockIdx.x * k;
+    if constexpr (Sample) {
+        out += blockIdx.x;
+        __shared__ float scratch[8];
+        float m = -INFINITY;
+        for (unsigned i = t; i < n; i += 256) m = fmaxf(m,logits[i]);
+        m = block_max(m,scratch);
+        float mass = 0.f;
+        for (unsigned i = t; i < n; i += 256)
+            mass += expf((logits[i]-m)*temp.inv[blockIdx.x]);
+        mass = block_sum(mass,scratch);
+        if (!t) {
+            out->maximum = m;
+            out->mass = mass;
+        }
+    } else ids += blockIdx.x * k;
     if (!t) { remaining = k; written = 0; threshold = 0; }
     for (int shift = 40; shift >= 0; shift -= 8) {
         bins[t] = 0;
@@ -3539,10 +3578,23 @@ __global__ void k_shortlist(const float *logits, unsigned n, unsigned k, uint32_
     for (unsigned i = t; i < n; i += 256) {
         if (shortlist_key(logits[i], i) < threshold) continue;
         unsigned dst = atomicAdd(&written, 1u);
-        if (dst < k) ids[dst] = i;
+        if (dst < k) {
+            if constexpr (Sample) out->best[dst] = {logits[i],offset+i};
+            else ids[dst] = i;
+        }
     }
     __syncthreads();
-    if (!t && written != k) hm::reject(err, HM_INVALID_ARGUMENT);
+    if (!t) {
+        if (written != k) hm::reject(err, HM_INVALID_ARGUMENT);
+        if constexpr (Sample) if (*err) out->mass = -1.f;
+    }
+}
+__global__ void k_restore_draft_logits(const float *wire, DflyLayout layout, unsigned rank,
+                                        const unsigned *ids, unsigned stride, float *out) {
+    const unsigned c = blockIdx.x*blockDim.x+threadIdx.x, lane = blockIdx.y;
+    const unsigned ordinal = layout.original[rank]+c;
+    if (ordinal < layout.original[rank+1])
+        out[lane*stride+(ids ? ids[c] : c)] = wire[layout.wire_index(ordinal,lane,gridDim.y)];
 }
 } // namespace
 
@@ -3568,17 +3620,39 @@ void dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t row
                CorrectionRows limits) {
     k_dfly_norm<<<rows, 256, 0, g_stream>>>(x, w, out, limits);
 }
+hm_engine_status_t restore_draft_logits(Engine &e, unsigned rows, bool scatter) {
+    const unsigned n = e.dfly_vocab.size();
+    if (scatter && hipMemsetD32Async(e.index_logits,__builtin_bit_cast(int,-INFINITY),
+                  size_t(rows)*e.w.head.rows,g_stream) != hipSuccess) return HM_ENGINE_E_HIP;
+    k_restore_draft_logits<<<dim3((n+255)/256,rows),256,0,g_stream>>>(
+        reinterpret_cast<const float *>(e.gather_buf),e.dfly_layout,e.cfg.rank,
+        scatter ? e.dfly_vocab_dev : nullptr,scatter ? e.w.head.rows : n,e.index_logits);
+    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+}
 hm_engine_status_t dense_rows(const TensorRef &w, const uint16_t *x, unsigned rows, void *out,
-                              hm_dtype_t dtype, const unsigned *ids, unsigned count) {
+                              hm_dtype_t dtype, DenseOrder order, const unsigned *ids, unsigned count,
+                              DflyLanes lanes, bool shared, bool scatter) {
     if (!rows || !w.rows || !w.cols || w.cols%32 || !w.ptr || !out || !x || (ids && !count))
         return HM_ENGINE_E_INVALID;
     if (!ids) count = w.rows;
-    auto launch = [&]<unsigned Rows, bool Packed>() {
+    // The sharded sampler and its rejection kernel address the original
+    // vocabulary. Tokens outside the static list have exactly zero mass.
+    if (scatter) {
+        if (!shared || !ids || dtype != HM_FP32) return HM_ENGINE_E_INVALID;
+        if (hipMemsetD32Async(out,__builtin_bit_cast(int,-INFINITY),size_t(rows)*w.rows,
+                              g_stream) != hipSuccess) return HM_ENGINE_E_HIP;
+    }
+    auto launch = [&]<unsigned Rows, bool Packed, bool Decode = false>() {
         dim3 grid((count+3)/4,(rows+Rows-1)/Rows);
-        k_dense_rows<Rows,Packed><<<grid,128,0,g_stream>>>(reinterpret_cast<const hm::ZipStrip *>(x),
-            reinterpret_cast<const uint16_t *>(w.ptr),w.zip3,ids,count,rows,w.rows,w.cols,out,dtype,g_err);
+        k_dense_rows<Rows,Packed,Decode><<<grid,128,0,g_stream>>>(reinterpret_cast<const hm::ZipStrip *>(x),
+            reinterpret_cast<const uint16_t *>(w.ptr),w.zip3,ids,count,rows,w.rows,w.cols,out,dtype,
+            g_err,lanes,shared,scatter);
     };
-    if (ids) {
+    if (order == DenseOrder::Decode) {
+        if (ids) return HM_ENGINE_E_INVALID;
+        if (w.is_zip3) launch.template operator()<8,true,true>();
+        else launch.template operator()<8,false,true>();
+    } else if ((ids && !shared) || rows == 1) {
         if (w.is_zip3) launch.template operator()<1,true>();
         else launch.template operator()<1,false>();
     } else {
@@ -3600,8 +3674,8 @@ void dfly_fuse(Engine &e, const DflyBatch &batch, const uint16_t *projection) {
     k_dfly_fuse<<<dim3(kHidden/256,batch.size),256,0,g_stream>>>(batch,e.x_norm,
         reinterpret_cast<const uint16_t *>(e.w.dfly->gate.ptr),projection);
 }
-void dfly_combine(Engine &e, const uint16_t *result, unsigned live, unsigned slot) {
-    k_dfly_combine<<<dim3(kHidden/256,live),256,0,g_stream>>>(e.x_norm,result,e.ffn_out_x,slot);
+void dfly_combine(Engine &e, const uint16_t *result, unsigned live, unsigned slot, DflyLanes lanes) {
+    k_dfly_combine<<<dim3(kHidden/256,live),256,0,g_stream>>>(e.x_norm,result,e.ffn_out_x,slot,lanes);
 }
 void dfly_pre_norm(const uint16_t *x, const float *pre, const uint16_t *weight, uint16_t *out,
                    unsigned rows) {
@@ -3625,7 +3699,7 @@ void dfly_context(Engine &e, const DflyBatch &batch, unsigned stage) {
         e.kv_full,e.attn_kv,e.attn_idx_batch,g_err);
 }
 hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot,
-                                unsigned live, unsigned sequences, CorrectionRows limits) {
+                                unsigned live, unsigned sequences, CorrectionRows limits, DflyLanes lanes) {
     const auto &w = *e.w.dfly;
     const auto &l = w.correction;
     auto matrix = [](const TensorRef &t, uint16_t *dest) {
@@ -3648,7 +3722,7 @@ hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot,
     // all-K=1 case needs only the anchor KV and one correction row.
     dim3 grid((slot == 0 ? kKVDim : width)/4,live);
     if (slot >= 0)
-        k_dfly_project<1><<<grid,128,0,g_stream>>>(p,x,partial,j,g_err,limits);
+        k_dfly_project<1><<<grid,128,0,g_stream>>>(p,x,partial,j,g_err,limits,lanes);
     else if (!limits.live)
         k_dfly_project<2><<<grid,128,0,g_stream>>>(p,x,partial,j,g_err,limits);
     else if (limits.live == UINT32_MAX)
@@ -3670,22 +3744,27 @@ void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos, unsi
         sequences > 1 ? e.group_last_dev : nullptr,sequences);
 }
 void dfly_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gate,
-                     unsigned live, unsigned sequences) {
+                     unsigned live, unsigned sequences, DflyLanes lanes) {
     const auto &w = *e.w.dfly;
     unsigned heads = w.correction.local_heads;
     auto *scores = e.comp_gate_f32;
     k_dfly_scores<true><<<dim3(16,heads,live),128,0,g_stream>>>(e.q_buf,e.attn_kv,e.attn_idx_batch,
-        e.kv_full,reinterpret_cast<const float *>(w.rel_bias.ptr),slot,scores,sequences);
+        e.kv_full,reinterpret_cast<const float *>(w.rel_bias.ptr),slot,scores,sequences,lanes);
     k_dfly_normalize<true><<<dim3(heads,live),256,0,g_stream>>>(scores,
         reinterpret_cast<const float *>(w.correction.sink.ptr),
         reinterpret_cast<const float *>(w.block_sink.ptr),slot,heads);
     k_dfly_correction<true><<<dim3(4,heads,live),64,0,g_stream>>>(
         e.q_buf,e.attn_kv,e.attn_idx_batch,e.kv_full,gate,scores,
         reinterpret_cast<const float *>(w.gate_bias.ptr),slot,pos,heads,
-        sequences > 1 ? e.group_last_dev : nullptr,sequences);
+        sequences > 1 ? e.group_last_dev : nullptr,sequences,lanes);
 }
 void dfly_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids, unsigned rows) {
-    k_shortlist<<<rows,256,0,g_stream>>>(logits,n,k,ids,g_err);
+    k_shortlist<false><<<rows,256,0,g_stream>>>(logits,n,k,ids,g_err,nullptr,{},0);
+}
+
+void dfly_candidates(const float *logits, unsigned n, unsigned offset, unsigned rows,
+                     DraftTemperatures temp, DraftCandidates *out) {
+    k_shortlist<true><<<rows,256,0,g_stream>>>(logits,n,kDraftTop,nullptr,g_err,out,temp,offset);
 }
 void embed_gather(const TensorRef &w, uint32_t rows, const uint32_t *tokens, uint16_t *out,
                   uint32_t out_cols, uint32_t token) {
@@ -4184,9 +4263,15 @@ bool moe_bucket_jobs(const uint32_t *ids, uint32_t *counts, uint32_t *offsets, u
     return hipGetLastError() == hipSuccess;
 }
 void logits_local_argmax(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
-                         uint32_t *tokens, float *vals, const uint32_t *ids) {
-    if (rows)
-        k_logits_argmax<<<rows, 256, 0, g_stream>>>(logits, n_local, col_off, tokens, vals, ids, g_err);
+                         uint32_t *tokens, float *vals, const uint32_t *ids, float *sums,
+                         DflyLanes lanes, bool shared) {
+    if (!rows) return;
+    if (sums)
+        k_logits_argmax<true><<<rows,256,0,g_stream>>>(logits,n_local,col_off,tokens,vals,ids,
+                                                       g_err,sums,lanes,shared);
+    else
+        k_logits_argmax<false><<<rows,256,0,g_stream>>>(logits,n_local,col_off,tokens,vals,ids,
+                                                        g_err,nullptr,lanes,shared);
 }
 void logits_local_gumbel(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
                          float inv_temp, uint64_t seed, uint64_t step, uint32_t rank,

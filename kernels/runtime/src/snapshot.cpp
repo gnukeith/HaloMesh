@@ -144,7 +144,7 @@ SnapshotFiles::SnapshotFiles(const char *path, const Engine &e, dev_t device) {
              base.flags,e.dfly_kv_page_cap,e.shortlist,unsigned(e.pair_qkv),1};
     if (e.engram_token_map) layout.token_map = digest(e.engram_token_map,kVocab*sizeof(uint32_t));
     base.index_config_sha256 = digest(&layout,sizeof(layout));
-    base.prefix_state_bytes = prefix_bytes(bool(e.w.dfly));
+    base.prefix_state_bytes = e.w.prefix_size();
     base.pages_offset = base.state_offset+base.prefix_state_bytes;
     root = open_root(path,device);
 }
@@ -465,6 +465,7 @@ struct SnapshotStore {
 hm_engine_status_t snapshot_start(Engine &e, const hm_runtime_fabric_config_t &cfg) {
     auto *path = std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR");
     if (!path) return HM_ENGINE_OK;
+    if (e.w.target_only) return HM_ENGINE_E_INVALID;
     struct stat index{}, drive{}, layer{};
     if (stat(e.cfg.index_path,&index)) return HM_ENGINE_E_LOAD;
     for (auto *engram : {cfg.engram_layer1_path,cfg.engram_layer14_path})

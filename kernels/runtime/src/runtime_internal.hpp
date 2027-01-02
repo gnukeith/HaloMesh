@@ -295,6 +295,32 @@ inline bool is_engram_layer(int layer) { return layer == 1 || layer == 14; }
 void split32_extents(int dim, int out[3]);
 int split32_offset(int dim, int rank);
 int split_rows_any_offset(int rows, int rank);
+
+// All offsets are ordinals in the same sorted token list. Projection splits
+// it evenly. Sampling keeps the target shards' original reduction order.
+struct DflyLayout {
+    unsigned original[4]{}, begin[4]{};
+    DflyLayout() = default;
+    explicit DflyLayout(std::span<const unsigned> ids) {
+        for (unsigned r = 1; r < 3; ++r) {
+            original[r] = std::lower_bound(ids.begin(),ids.end(),split32_offset(kVocab,r))-ids.begin();
+            begin[r] = split_rows_any_offset(ids.size(),r);
+        }
+        original[3] = begin[3] = ids.size();
+    }
+#if defined(__HIP__)
+    __attribute__((host, device))
+#endif
+    unsigned width(unsigned r) const { return begin[r+1]-begin[r]; }
+#if defined(__HIP__)
+    __attribute__((host, device))
+#endif
+    unsigned wire_index(unsigned i, unsigned lane, unsigned rows) const {
+        unsigned r = (i >= begin[1]) + (i >= begin[2]);
+        return begin[r]*rows+lane*width(r)+i-begin[r];
+    }
+    bool score_gather(RawGather &g, unsigned rank, unsigned rows) const;
+};
 void group_alloc(int layer_index, int rank, int *first_group, int *count);
 void flat_extents(uint64_t total, uint64_t out[3]);
 
@@ -334,6 +360,18 @@ struct SampleParams {
     uint32_t eos_token_id = kEosId;
     uint32_t flags = 0;
 };
+
+constexpr unsigned kDraftTop = 128;
+// 169 serial FP32 additions per thread at most, then an 8-level tree.
+constexpr double kDraftMassRoundoff = 2e-5;
+struct DraftCandidates {
+    float maximum, mass;
+    struct Entry { float logit; uint32_t token; } best[kDraftTop];
+};
+struct DraftTemperatures { float inv[kDflySlots]{}; };
+bool valid_draft_candidates(const DraftCandidates *shards, unsigned stride, float inv);
+bool sample_candidates(const DraftCandidates *shards, unsigned stride, const SampleParams &sp,
+                       Rng &rng, std::vector<double> &q, uint32_t &pick);
 
 struct Tok;
 
@@ -624,8 +662,8 @@ struct CorrectionRows {
     }
 };
 
-// Sort by decreasing depth once. The live sequences at every correction
-// depth form a prefix. Backbone rows remain six contiguous rows per slot.
+// Sort by decreasing depth limit. This gives each depth a contiguous
+// shortlist range before confidence stops remove individual sequences.
 struct DflyBatch {
     struct Slot {
         unsigned count, anchor, slot, pos;
@@ -667,6 +705,19 @@ struct DflyBatch {
     }
 };
 static_assert(sizeof(DflyBatch)+256 <= 4096);
+// Correction inputs stay in backbone order. Each previous depth wrote its
+// KV rows in the order of the sequences still active at that depth.
+struct DflyLanes {
+    static_assert(kDflySlots == 16 && kDflyRows == 6);
+    uint8_t slot[kDflySlots] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+    uint16_t mask[kDflyRows] = {65535,65535,65535,65535,65535,65535};
+#if defined(__HIP__)
+    __attribute__((host, device))
+#endif
+    unsigned key(unsigned depth, unsigned lane) const {
+        return __builtin_popcount(mask[depth] & ((1u<<slot[lane])-1));
+    }
+};
 constexpr size_t dfly_partial_bytes(unsigned sequences, unsigned width) {
     return size_t(sequences)*kDflyRows*width*32*4*sizeof(float);
 }
@@ -850,6 +901,9 @@ struct ModelWeights {
         TensorRef block_gate, block_sink, rel_bias, gate_bias;
     };
     std::unique_ptr<DflyW> dfly;
+    bool target_only = false;
+    bool has_mtp() const { return !dfly && !target_only; }
+    size_t prefix_size() const { return target_only ? kPrefixDraftOffset : prefix_bytes(bool(dfly)); }
     struct Arena {
         uint8_t *host = nullptr, *dev = nullptr;
         size_t bytes = 0;
@@ -1046,7 +1100,7 @@ struct Engine {
     unsigned baseline_next = 0;
     uint32_t divergence(uint64_t scope, std::span<const uint32_t> tokens);
     uint8_t *prefix_storage = nullptr;
-    uint8_t *prefix_data(uint32_t id) { return prefix_storage + id*prefix_bytes(bool(weights().dfly)); }
+    uint8_t *prefix_data(uint32_t id) { return prefix_storage + id*weights().prefix_size(); }
 
     /* sequence slots */
     std::unordered_map<uint32_t, SeqState *> seqs;
@@ -1188,6 +1242,16 @@ struct Engine {
     uint32_t dspark_k = kMtpBlock;
     uint32_t spec_max_active = 3, spec_multi_k = 2;
     uint32_t shortlist = 4096, grouped_min = 65;
+    float dfly_min_confidence = 0.f;
+    std::vector<uint32_t> dfly_vocab, dfly_ids;
+    DflyLayout dfly_layout;
+    uint16_t *dfly_head = nullptr, *dfly_embed = nullptr;
+    unsigned draft_ordinal(unsigned token) const {
+        auto it = std::lower_bound(dfly_ids.begin(),dfly_ids.end(),token);
+        return it != dfly_ids.end() && *it == token ? unsigned(it-dfly_ids.begin()) : UINT32_MAX;
+    }
+    std::array<uint8_t,32> dfly_vocab_signature{};
+    uint32_t *dfly_vocab_dev = nullptr;
     uint32_t pingpong_min = 256;
     bool yoco_skip = true, pair_qkv = true, cp_graph = false, tier1_fusions = false;
     bool pingpong = true, rdma_zero_copy = true;
@@ -1233,6 +1297,7 @@ using EngramSizes = std::array<uint64_t,2>;
 bool resolve_engram_files(ModelWeights &w, const EngramSizes &bytes);
 bool bind_engram_layout(ModelWeights &w, const IndexFile &idx, unsigned rank);
 bool routed_u2(const IndexTensor &t);
+bool dfly_storage(const IndexTensor &t);
 size_t tensor_side_bytes(const IndexTensor &t);
 struct TensorSide {
     uint8_t *host;
@@ -1266,6 +1331,10 @@ inline bool spec_unfiltered(const SampleParams &sp) {
 }
 inline float spec_inv_temp(float temperature) {
     return 1.f / std::max(temperature, 1e-5f);
+}
+inline double sharded_probability(float logit, float inv, float maximum, double mass) {
+    // Scale at the same precision as the device maximum before subtracting.
+    return std::isfinite(logit) ? std::exp(double(logit*inv)-double(maximum))/mass : 0.0;
 }
 void spec_q_release(Engine &e, SeqState &s);
 int spec_q_alloc_row(Engine &e);
@@ -1636,7 +1705,14 @@ constexpr uint32_t kInlinePicks = HM_RDMA_INLINE_MAX_BYTES/kPickBytes;
 static_assert(kInlinePicks >= kDflySlots && (kVocab/32+2)/3*32 <= UINT16_MAX);
 hm_engine_status_t agree_token(Engine &e, uint32_t token);
 hm_engine_status_t inline_pick_batch(Engine &e, const float *scores, const uint32_t *tokens,
-                                     uint32_t count, uint32_t *chosen);
+                                     uint32_t count, uint32_t *chosen,
+                                     const float *sums = nullptr, float *confidence = nullptr,
+                                     bool shortlist = false);
+hm_engine_status_t gather_draft_logits(Engine &e, unsigned rows);
+hm_engine_status_t normalize_draft_embeddings(Engine &e, unsigned rows, uint16_t *out);
+// Direct projections return local winners in tmp_u32. Restoring projections
+// fill index_logits and require drain_pipe after the sampler's first readback.
+hm_engine_status_t project_draft_head(Engine &e, unsigned rows, bool restore, bool scatter);
 struct ShardedSoftmaxGlobal {
     float max_v = 0.f;
     double sum_v = 0.0;
@@ -1668,7 +1744,7 @@ hm_engine_status_t greedy_verify_picks(Engine &e, const StepPlan &plan, uint32_t
                                        uint32_t eos);
 hm_engine_status_t mtp_seed(Engine &e, uint32_t rows, std::span<const int> row_seqslot,
                             uint32_t first = 0, bool committed_only = false);
-hm_engine_status_t readback_args(Engine &e, uint32_t rows);
+hm_engine_status_t readback_args(Engine &e, uint32_t rows, bool sums = false);
 bool apply_external_seed(Engine &e, SeqState &seq, unsigned limit);
 hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests,
                                unsigned active, DraftBatch &batch, uint64_t defer_step = 0);
@@ -1693,9 +1769,13 @@ void dfly_norm(const uint16_t *x, const uint16_t *w, uint16_t *out, uint32_t row
 void dfly_prepare(Engine &e, const DflyBatch &batch);
 void dfly_anchors(Engine &e, const DflyBatch &batch);
 void dfly_fuse(Engine &e, const DflyBatch &batch, const uint16_t *projection);
-void dfly_combine(Engine &e, const uint16_t *result, unsigned live, unsigned slot);
+void dfly_combine(Engine &e, const uint16_t *result, unsigned live, unsigned slot, DflyLanes lanes);
+hm_engine_status_t restore_draft_logits(Engine &e, unsigned rows, bool scatter);
+enum class DenseOrder { Sequential, Decode };
 hm_engine_status_t dense_rows(const TensorRef &w, const uint16_t *x, unsigned rows, void *out,
-                              hm_dtype_t dtype, const unsigned *ids = nullptr, unsigned count = 0);
+                              hm_dtype_t dtype, DenseOrder order = DenseOrder::Sequential,
+                              const unsigned *ids = nullptr, unsigned count = 0,
+                              DflyLanes lanes = {}, bool shared = false, bool scatter = false);
 template<class T>
 #if defined(__HIP__)
 __attribute__((host, device))
@@ -1721,11 +1801,13 @@ inline hm::ZipStrip correction_weights(const uint16_t *raw, hm_zip3 packed, unsi
 // A negative slot starts the live hidden projections. A nonnegative slot completes one embedding.
 hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot,
                                 unsigned live = 1, unsigned sequences = 1,
-                                CorrectionRows limits = {});
+                                CorrectionRows limits = {}, DflyLanes lanes = {});
 void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos, unsigned sequences = 1);
 void dfly_correction(Engine &e, uint32_t slot, uint32_t pos, const uint16_t *gate,
-                     unsigned live = 1, unsigned sequences = 1);
+                     unsigned live = 1, unsigned sequences = 1, DflyLanes lanes = {});
 void dfly_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids, unsigned rows = 5);
+void dfly_candidates(const float *logits, unsigned n, unsigned offset, unsigned rows,
+                     DraftTemperatures temp, DraftCandidates *out);
 void embed_gather(const TensorRef &weight, uint32_t rows, const uint32_t *tokens,
                   uint16_t *out, uint32_t out_cols, uint32_t token = 0);
 void pack_group_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t src_stride,
@@ -1954,7 +2036,8 @@ void moe_route(const float *logits, const float *bias, const float *bias_vl,
 bool moe_bucket_jobs(const uint32_t *ids, uint32_t *counts, uint32_t *offsets, uint32_t *jobs,
                      uint32_t rows, uint32_t topk, uint32_t experts);
 void logits_local_argmax(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
-                         uint32_t *tokens, float *vals, const uint32_t *ids = nullptr);
+                         uint32_t *tokens, float *vals, const uint32_t *ids = nullptr,
+                         float *sums = nullptr, DflyLanes lanes = {}, bool shared = false);
 void logits_local_gumbel(const float *logits, uint32_t rows, uint32_t n_local, uint32_t col_off,
                          float inv_temp, uint64_t seed, uint64_t step, uint32_t rank,
                          uint32_t *tokens, float *scores);
@@ -2062,6 +2145,7 @@ hm_engine_status_t allgather_rows_f32(Engine &e, const float *local, uint32_t lo
                                       float *full);
 hm_engine_status_t broadcast_words(Engine &e, uint32_t *words, uint32_t n_words, bool is_rank0);
 hm_engine_status_t broadcast_bf16(Engine &e, uint16_t *dev_vals, uint32_t count);
+hm_engine_status_t gather_draft_candidates(Engine &e, unsigned rows, DraftTemperatures temp);
 hm_engine_status_t gather_full_logits(Engine &e, const float *local_dev, uint32_t n_local,
                                       uint32_t col_off, float *host_full);
 /* Gather n_rows contiguous local rows in one D2H copy and one allgather, then

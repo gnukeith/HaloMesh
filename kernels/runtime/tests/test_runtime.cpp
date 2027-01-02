@@ -688,16 +688,27 @@ static void test_dfly_shards() {
         CHECK(data != MAP_FAILED);
         close(fd);
         ModelWeights w;
-        size_t packed = 0, correction = 0;
+        size_t packed = 0, correction = 0, scales = 0;
         for (size_t i = 0; i < binary.tensors.size(); ++i) {
             auto &a = binary.tensors[i], &b = json.tensors[i];
             CHECK(a.name == b.name && a.dtype == b.dtype && a.axis == b.axis);
             CHECK(a.local_rows == b.local_rows && a.local_cols == b.local_cols);
             CHECK(a.row_off == b.row_off && a.col_off == b.col_off && a.storage == b.storage);
+            CHECK(dfly_storage(a) && dfly_storage(b));
             CHECK(a.dest_off == b.dest_off && a.stored_len == b.stored_len &&
                   a.logical_len == b.logical_len && !std::memcmp(a.sha, b.sha, 32));
             TensorRef &ref = w.tensors[a.name];
             ref.ptr = data + a.dest_off;
+            if (a.storage == HM_HMIDX_STORAGE_UE8M0_2BIT) {
+                CHECK(routed_u2(a) && !tensor_side_bytes(a));
+                TensorSide side{};
+                std::vector<uint8_t> raw;
+                CHECK(side.bind(a,ref.ptr,ref.ptr,raw,ref));
+                CHECK(storage_unpack(a.storage,ref.ptr,a.stored_len,a.logical_len,raw));
+                for (size_t j = 0; j < raw.size(); ++j)
+                    CHECK(hm::scale2(ref.scales2,j) == raw[j]);
+                ++scales;
+            }
             if (a.storage == HM_HMIDX_STORAGE_ZIPSERV3B) {
                 CHECK(zip3_view(ref.ptr, ref.ptr, a.stored_len, a.logical_len, ref.zip3));
                 CHECK(ref.zip3.sign_mantissa == ref.ptr + 40);
@@ -722,7 +733,15 @@ static void test_dfly_shards() {
         CHECK(correction == 5);
         CHECK(packed == 36);
         CHECK(bind_dfly(w, rank));
-        for (auto &layer : w.dfly->layers) CHECK(layer.experts.size() == 128);
+        for (auto &layer : w.dfly->layers) {
+            CHECK(layer.experts.size() == kMtpExperts);
+            CHECK(layer.experts_u2.size() == (scales ? kMtpExperts : 0));
+        }
+        if (scales) {
+            CHECK(scales == 3*3*kMtpExperts);
+            w.tensors.at("model.layers.1.ffn.experts.17.w3.scale").scales2 = {};
+            CHECK(!bind_dfly(w,rank));
+        }
         w.tensors.erase("model.layers.2.ffn.experts.127.w2.scale");
         CHECK(!bind_dfly(w, rank));
         CHECK(munmap(data, bytes) == 0);
@@ -1138,7 +1157,8 @@ struct DeviceOracle {
             auto ref = device.download(full,3*count*mat.rows);
             std::vector<unsigned> indices(3*count*17);
             for (unsigned i = 0; i < indices.size(); ++i) indices[i] = (i*31+first_slot*17*3*31)%mat.rows;
-            CHECK(ops::dense_rows(mat,h,3*count,full,HM_FP32,device.upload(indices),17) == HM_ENGINE_OK);
+            CHECK(ops::dense_rows(mat,h,3*count,full,HM_FP32,ops::DenseOrder::Sequential,
+                                  device.upload(indices),17) == HM_ENGINE_OK);
             auto picked = device.download(full,indices.size());
             for (unsigned i = 0; i < indices.size(); ++i) {
                 CHECK(picked[i] == ref[i/17*mat.rows+indices[i]]);
@@ -1656,8 +1676,11 @@ static void test_resident_sizes(const IndexFile &idx, Engine &primary) {
     }
     primary.cfg.kv_pool_bytes = combined.cfg.kv_pool_bytes = 4ull<<30;
     auto original = workspace_layout(primary), swapped = workspace_layout(combined);
-    CHECK(original.experts-swapped.experts ==
-          kMtpLayers*(sizeof(hm_expert)+kMtpExperts*sizeof(hm_expert_u2)));
+    size_t packed = 0;
+    for (auto &t : draft.tensors) packed += routed_u2(t);
+    CHECK(packed%3 == 0);
+    CHECK(original.experts-swapped.experts == kMtpLayers*sizeof(hm_expert) +
+          (kMtpLayers*kMtpExperts-packed/3)*sizeof(hm_expert_u2));
     CHECK(!munmap(data,bytes));
     std::printf("model rank%u DSpark=%zu DFly2=%zu gathered_vision=%zu rdma=%zu control=%zu\n",
                 idx.rank,dspark,dfly,vision,pools,control);
@@ -1877,6 +1900,20 @@ static void test_model_table() {
         std::erase_if(target.w.tensors, [](auto &entry) { return entry.first.starts_with("mtp."); });
         CHECK(build_model_table(target) == HM_ENGINE_OK && target.w.layers.size() == kLayers);
         CHECK(!target.w.mtp_main_proj.ptr && !target.w.markov_head.ptr);
+        target.w.dfly.reset();
+        target.w.target_only = true;
+        CHECK(build_model_table(target) == HM_ENGINE_OK && target.w.layers.size() == kLayers);
+        CHECK(!target.w.has_mtp() && !target.w.mtp_main_proj.ptr && !target.w.markov_head.ptr);
+        CHECK(target.w.head.ptr == e.w.head.ptr && target.w.head_rows == e.w.head_rows);
+        CHECK(target.w.prefix_size() == kPrefixDraftOffset);
+        auto bytes = workspace_layout(target);
+        target.ws = static_cast<uint8_t *>(mmap(nullptr,bytes.arena,PROT_NONE,
+                                               MAP_PRIVATE|MAP_ANONYMOUS|MAP_NORESERVE,-1,0));
+        CHECK(target.ws != MAP_FAILED && workspace_layout(target).arena == bytes.arena);
+        CHECK(!target.main_hidden && !target.mtp_ring && !target.dfly_window);
+        CHECK(target.prefix_data(kPrefixSlots) <= target.ws+bytes.arena);
+        CHECK(munmap(target.ws,bytes.arena) == 0);
+        target.ws = nullptr;
         /* Wrong rank must fail closed on JSON manifest. */
         IndexFile bad;
         CHECK(parse_index_file(path.c_str(), (rank + 1) % 3, &bad) == HM_ENGINE_E_LOAD);
@@ -1892,6 +1929,18 @@ static void test_loader_fail_closed() {
     hm_load_shards_req_t req{};
     hm_load_shards_out_t out{};
     CHECK(load_shards(e, req, &out) == HM_ENGINE_E_INVALID);
+    e.cfg.index_path = "/nonexistent-target.hmidx";
+    constexpr auto name = "HALOMESH_TARGET_ONLY";
+    auto *old = std::getenv(name);
+    std::string saved = old ? old : "";
+    CHECK(setenv(name,"yes",1) == 0 && load_shards(e,req,&out) == HM_ENGINE_E_INVALID);
+    CHECK(setenv(name,"1",1) == 0);
+    req.mtp_path = "draft";
+    CHECK(load_shards(e,req,&out) == HM_ENGINE_E_INVALID);
+    req.mtp_path = nullptr;
+    req.expected_bytes[1] = 1;
+    CHECK(load_shards(e,req,&out) == HM_ENGINE_E_INVALID);
+    CHECK((old ? setenv(name,saved.c_str(),1) : unsetenv(name)) == 0);
 }
 
 static void test_image_asset() {
@@ -2525,6 +2574,158 @@ static void test_spec_verify_plan() {
     CHECK(spec_valid_rows(6, 6) == 6);
     CHECK(spec_valid_rows(6, 0) == 1);
     CHECK(spec_valid_rows(6, 9) == 6);
+}
+
+static void test_dfly_options() {
+    Engine e;
+    const char *threshold = "HALOMESH_DFLY_MIN_CONFIDENCE";
+    const char *name = "HALOMESH_DFLY_VOCAB";
+    const char *full = "HALOMESH_DFLY_FULL_HEAD";
+    auto saved = [](const char *key) -> std::optional<std::string> {
+        if (auto value = std::getenv(key)) return value;
+        return std::nullopt;
+    };
+    auto old = saved(threshold), prev = saved(name), head = saved(full);
+    CHECK(!unsetenv(name) && !unsetenv(full));
+    for (auto bad : {"nan","inf","-0.1","1.1","0.5f",""}) {
+        CHECK(!setenv(threshold,bad,1) && !runtime_options(e));
+    }
+    CHECK(!setenv(threshold,"0.5",1) && runtime_options(e));
+    CHECK(e.dfly_min_confidence == .5f);
+    hm_runtime_fabric_config_t cfg{};
+    cfg.abi_version = HM_RUNTIME_ABI_VERSION;
+    cfg.qps_per_peer = 1;
+    cfg.key_path = "unused";
+    for (auto &link : cfg.links) link.dev_name = link.local_ip = link.peer_ip = "unused";
+    e.load_done = true;
+    CHECK(engine_connect_fabric(e,cfg) == HM_ENGINE_E_INVALID && !e.fabric.connected);
+    CHECK(!setenv(threshold,"-0",1) && runtime_options(e));
+    CHECK(!std::signbit(e.dfly_min_confidence));
+    CHECK(!unsetenv(threshold));
+    char path[] = "/tmp/hm-dfly-vocab-XXXXXX";
+    int fd = mkstemp(path);
+    CHECK(fd >= 0 && !close(fd) && !setenv(name,path,1));
+    e.w.dfly = std::make_unique<ModelWeights::DflyW>();
+    e.w.head.rows = 43104;
+    e.w.head.row_off = 43104;
+    auto vocab = [&](std::initializer_list<unsigned> ids) {
+        std::ofstream file(path,std::ios::binary);
+        file.write(reinterpret_cast<const char *>(ids.begin()),ids.size()*4);
+        CHECK(file.good());
+    };
+    CHECK(!runtime_options(e));
+    vocab({0,1,2,47000,47000,92000});
+    CHECK(!runtime_options(e));
+    vocab({0,1,2,47000,129280});
+    CHECK(!runtime_options(e));
+    vocab({0,1,2,92000});
+    CHECK(!runtime_options(e));
+    vocab({0,1,2,43104,86207,86208});
+    CHECK(runtime_options(e));
+    CHECK(e.dfly_vocab == std::vector<unsigned>({0,43103}) && !e.shortlist);
+    CHECK(e.dfly_ids == std::vector<unsigned>({0,1,2,43104,86207,86208}));
+    for (unsigned i = 0; i < e.dfly_ids.size(); ++i)
+        CHECK(e.draft_ordinal(e.dfly_ids[i]) == i);
+    for (unsigned id : {3u,43103u,43105u,86209u,unsigned(kVocab),UINT32_MAX})
+        CHECK(e.draft_ordinal(id) == UINT32_MAX);
+    CHECK(e.dfly_layout.original[1] == 3 && e.dfly_layout.original[2] == 5);
+    CHECK(e.dfly_layout.begin[1] == 2 && e.dfly_layout.begin[2] == 4);
+    auto hash = e.dfly_vocab_signature;
+    e.w.head.row_off = 86208;
+    e.w.head.rows = kVocab-86208;
+    CHECK(runtime_options(e) && e.dfly_vocab == std::vector<unsigned>({0}));
+    CHECK(e.dfly_vocab_signature == hash);
+    CHECK(!setenv(full,"1",1) && !runtime_options(e) && !unsetenv(full));
+    CHECK(!unlink(path) && !runtime_options(e));
+    CHECK(!unsetenv(name));
+    if (old) CHECK(!setenv(threshold,old->c_str(),1));
+    if (prev) CHECK(!setenv(name,prev->c_str(),1));
+    if (head) CHECK(!setenv(full,head->c_str(),1));
+}
+
+static void test_dfly_layout() {
+    Engine invalid;
+    invalid.cfg.rank = HM_ENGINE_WORLD_SIZE;
+    CHECK(!workspace_layout(invalid).arena);
+    // Independent oracle: the first and last non-local scores bound the
+    // smallest single contiguous span. All three ranks must agree on it.
+    auto check_spans = [](const DflyLayout &layout) {
+        RawGather g;
+        CHECK(!layout.score_gather(g,3,1) && !layout.score_gather(g,0,0) &&
+              !layout.score_gather(g,1,kDflySlots+1));
+        for (unsigned rows = 1; rows <= kDflySlots; ++rows) {
+            size_t begin[3]{}, end[3]{};
+            for (unsigned r = 0; r < 3; ++r) {
+                for (unsigned i = layout.begin[r]; i < layout.begin[r+1]; ++i) {
+                    if (i >= layout.original[r] && i < layout.original[r+1]) continue;
+                    if (!end[r]) begin[r] = layout.wire_index(i,0,rows)*sizeof(float);
+                    end[r] = (layout.wire_index(i,rows-1,rows)+1)*sizeof(float);
+                }
+            }
+            for (unsigned rank = 0; rank < 3; ++rank) {
+                CHECK(layout.score_gather(g,rank,rows));
+                for (unsigned r = 0; r < 3; ++r) {
+                    CHECK(g.bytes[r] == end[r]-begin[r]);
+                    if (g.bytes[r]) CHECK(g.offsets[r] == begin[r]);
+                }
+            }
+        }
+    };
+    // All positive three-way partitions, including a middle rank that
+    // sends both ends of its interval or owns none of its projected rows.
+    for (unsigned n = 3; n <= 32; ++n) {
+        DflyLayout layout{std::vector<unsigned>(n)};
+        for (unsigned a = 1; a+1 < n; ++a) for (unsigned b = a+1; b < n; ++b) {
+            layout.original[1] = a;
+            layout.original[2] = b;
+            check_spans(layout);
+        }
+    }
+    for (unsigned n : {3u,4u,5u,256u,32768u,unsigned(kVocab)-1}) {
+        std::vector<unsigned> ids(n);
+        for (unsigned i = 0; i < n; ++i) ids[i] = uint64_t(i)*kVocab/n;
+        if (n == 32768) {
+            // The actual train list crosses both original rank boundaries.
+            for (unsigned i = 0; i < n; ++i)
+                ids[i] = i < 19156 ? i : i < 28013 ? 43104+i-19156 : 86208+i-28013;
+        }
+        DflyLayout layout(ids);
+        check_spans(layout);
+        for (unsigned rank = 0; rank < 3; ++rank) {
+            Engine e;
+            e.cfg.rank = rank;
+            auto base = workspace_layout(e);
+            e.dfly_ids = ids;
+            e.dfly_layout = layout;
+            CHECK(workspace_layout(e).arena == base.arena+
+                  size_t(n+layout.width(rank))*kHidden*sizeof(uint16_t));
+        }
+        if (n == 32768) {
+            CHECK(layout.original[1] == 19156 && layout.original[2] == 28013);
+            CHECK(layout.width(0) == 10923 && layout.width(1) == 10923 && layout.width(2) == 10922);
+            RawGather g;
+            CHECK(layout.score_gather(g,0,1));
+            CHECK(!g.bytes[0] && g.bytes[1] == 32932 && g.bytes[2] == 24668);
+        }
+        for (unsigned batch : {1u,2u,7u,16u}) {
+            std::vector<float> wire(batch*n);
+            for (unsigned r = 0; r < 3; ++r) {
+                unsigned width = layout.width(r);
+                CHECK(width == n/3+unsigned(r < n%3));
+                for (unsigned lane = 0; lane < batch; ++lane)
+                    for (unsigned j = 0; j < width; ++j)
+                        wire[batch*layout.begin[r]+lane*width+j] =
+                            float(lane*kVocab+ids[layout.begin[r]+j]);
+            }
+            for (unsigned r = 0; r < 3; ++r)
+                for (unsigned i = layout.original[r]; i < layout.original[r+1]; ++i) {
+                    CHECK(ids[i] >= unsigned(split32_offset(kVocab,r)));
+                    CHECK(ids[i] < (r == 2 ? unsigned(kVocab) : unsigned(split32_offset(kVocab,r+1))));
+                    for (unsigned lane = 0; lane < batch; ++lane)
+                        CHECK(wire[layout.wire_index(i,lane,batch)] == float(lane*kVocab+ids[i]));
+                }
+        }
+    }
 }
 
 static void test_dfly_pages() {
@@ -3238,7 +3439,8 @@ struct InlinePeers {
     uint32_t next = 0, calls = 0;
     uint32_t fail_at = 0;
     unsigned rank = 1;
-    bool reversed = false, corrupt = false;
+    bool reversed = false, corrupt = false, confidence = false;
+    unsigned subset = 0;
     uint64_t purge = 0;
     hm_transport_status_t (*custom)(void *, hm_rdma_inline_exchange_t *, uint64_t) = nullptr;
     void *custom_ctx = nullptr;
@@ -3295,26 +3497,136 @@ extern "C" hm_transport_status_t __wrap_hm_rdma_engine_exchange_inline(
         if (peers.corrupt) ++ex->peer[1][0];
         return HM_TRANSPORT_OK;
     }
-    CHECK(!timeout && ex->length && ex->length <= 96 && ex->length % 6 == 0);
+    unsigned stride = peers.confidence ? 10 : 6;
+    CHECK(!timeout && ex->length && ex->length <= 96 && ex->length % stride == 0);
     if (++peers.calls == peers.fail_at) return HM_TRANSPORT_E_TIMEOUT;
-    for (unsigned off = 0; off < ex->length; off += 6) {
+    for (unsigned off = 0; off < ex->length; off += stride) {
         unsigned i = peers.next++;
         for (unsigned r = 0; r < 3; ++r) {
             auto score = peers.score(r,i);
-            auto id = peers.token(r,i)-split32_offset(kVocab,r);
+            float mass = 1.f+r;
+            auto id = peers.subset ? peers.subset/3+unsigned(r < peers.subset%3)-1 :
+                      peers.token(r,i)-split32_offset(kVocab,r);
             if (r == peers.rank) {
                 auto *src = ex->local+off;
                 CHECK(!std::memcmp(src,&score,4));
+                if (peers.confidence && !peers.corrupt) CHECK(!std::memcmp(src+6,&mass,4));
                 CHECK(id == (unsigned(src[4]) | (unsigned(src[5])<<8)));
             } else {
                 auto *dst = ex->peer[peers.link(r)]+off;
                 std::memcpy(dst,&score,4);
+                if (peers.confidence) std::memcpy(dst+6,&mass,4);
                 dst[4] = id;
                 dst[5] = peers.corrupt ? 255 : id>>8;
             }
         }
     }
     return HM_TRANSPORT_OK;
+}
+
+static void test_dfly_candidates() {
+    const auto inv = spec_inv_temp(.7f);
+    CHECK(sharded_probability(10.5f,inv,10.5f*inv,1.0) == 1.0);
+    CHECK(sharded_probability(-INFINITY,inv,10.5f*inv,1.0) == 0.0);
+    DflyLanes lanes;
+    lanes.slot[0] = 2;
+    lanes.slot[1] = 15;
+    lanes.mask[2] = 0x800d;
+    lanes.mask[3] = 0x8004;
+    CHECK(lanes.key(1,1) == 15 && lanes.key(2,1) == 3 && lanes.key(3,1) == 1);
+    CHECK(lanes.key(1,0) == 2 && lanes.key(2,0) == 1 && lanes.key(3,0) == 0);
+
+    SampleParams sp{.temperature=.7f,.top_p=.95f};
+    DraftCandidates shards[6]{};
+    std::vector<float> logits(kVocab,-INFINITY);
+    auto prepare = [&](float slope) {
+        for (unsigned r = 0; r < 3; ++r) {
+            auto &s = shards[2*r];
+            s.maximum = slope*r;
+            s.mass = 0;
+            for (unsigned i = 0; i < kDraftTop; ++i) {
+                unsigned id = split32_offset(kVocab,r)+i;
+                logits[id] = slope*(r+int(i/2));
+                s.best[kDraftTop-1-i] = {logits[id],id};
+                s.mass += std::exp((logits[id]-s.maximum)/sp.temperature);
+            }
+        }
+    };
+    prepare(-.27f);
+    CHECK(valid_draft_candidates(shards,2,inv));
+    auto saved = shards[2];
+    CHECK(!valid_draft_candidates(shards,2,NAN));
+    CHECK(!valid_draft_candidates(shards,2,INFINITY));
+    CHECK(!valid_draft_candidates(shards,2,0.f));
+    shards[2].mass = 1.f;
+    CHECK(!valid_draft_candidates(shards,2,inv));
+    shards[2] = saved;
+    shards[2].best[1].token = shards[2].best[0].token;
+    CHECK(!valid_draft_candidates(shards,2,inv));
+    shards[2] = saved;
+    shards[2].best[0].token = split32_offset(kVocab,2);
+    CHECK(!valid_draft_candidates(shards,2,inv));
+    shards[2] = saved;
+    shards[2].mass = -1.f;
+    CHECK(!valid_draft_candidates(shards,2,inv));
+    shards[2] = saved;
+    shards[2].best[3].logit = NAN;
+    CHECK(!valid_draft_candidates(shards,2,inv));
+    shards[2] = saved;
+    std::vector<double> ref, q;
+    for (unsigned k : {0u,1u,7u,kDraftTop}) {
+        sp.top_k = k;
+        build_distribution(logits.data(),kVocab,sp.temperature,k,sp.top_p,ref);
+        Rng a(42), b(42);
+        uint32_t token = kVocab;
+        CHECK(sample_candidates(shards,2,sp,a,q,token));
+        CHECK(token == sample_distribution(ref,b));
+        CHECK(std::equal(ref.begin(),ref.end(),q.end()-kVocab));
+    }
+    prepare(-19.f);
+    sp = {.temperature=1.f,.top_p=.95f,.top_k=3};
+    shards[0].best[kDraftTop-1].logit = logits[0] = -.03125f;
+    build_distribution(logits.data(),kVocab,sp.temperature,sp.top_k,sp.top_p,ref);
+    Rng cold(124);
+    uint32_t cold_pick = kVocab;
+    CHECK(sample_candidates(shards,2,sp,cold,q,cold_pick));
+    CHECK(std::equal(ref.begin(),ref.end(),q.end()-kVocab));
+    prepare(0.f);
+    CHECK(valid_draft_candidates(shards,2,spec_inv_temp(sp.temperature)));
+    shards[2].mass = 1.f;
+    CHECK(!valid_draft_candidates(shards,2,spec_inv_temp(sp.temperature)));
+    shards[2].mass = float(kDraftTop);
+    sp.top_k = 0;
+    Rng rng(16);
+    uint32_t token = kVocab;
+    for (float p : {.95f,.25f}) {
+        sp.top_p = p; // too many candidates, then an ambiguous cutoff
+        CHECK(!sample_candidates(shards,2,sp,rng,q,token));
+        CHECK(q.size() == 5*kVocab && rng.state == 16 && token == kVocab);
+    }
+    // The first draw clears 95% of the candidate mass alone. The tail
+    // outside the three local lists makes the second token necessary.
+    std::fill(logits.begin(),logits.end(),-16.f);
+    logits[0] = 0.f;
+    logits[1] = -3.f;
+    sp.top_p = .95f;
+    int sizes[3];
+    split32_extents(kVocab,sizes);
+    for (unsigned r = 0; r < 3; ++r) {
+        auto &s = shards[2*r];
+        unsigned first = split32_offset(kVocab,r);
+        s.maximum = logits[first];
+        double mass = 0;
+        for (int j = 0; j < sizes[r]; ++j) mass += std::exp(double(logits[first+j]-s.maximum));
+        s.mass = float(mass);
+        for (unsigned i = 0; i < kDraftTop; ++i) s.best[i] = {logits[first+i],first+i};
+    }
+    sp.top_k = kDraftTop+1;
+    CHECK(!sample_candidates(shards,2,sp,rng,q,token) && rng.state == 16 && token == kVocab);
+    sp.top_k = 0;
+    build_distribution(logits.data(),kVocab,sp.temperature,sp.top_k,sp.top_p,ref);
+    CHECK(ref[1] > 0 && ref[2] == 0 && sample_candidates(shards,2,sp,rng,q,token));
+    CHECK(std::equal(ref.begin(),ref.end(),q.end()-kVocab));
 }
 
 static void test_inline_pick_batch() {
@@ -3347,6 +3659,31 @@ static void test_inline_pick_batch() {
             CHECK(chosen[n] == UINT32_MAX);
             CHECK(std::equal(chosen, chosen + n, expected));
         }
+        peers = {0,0,0,rank,reversed,false,true};
+        float sums[16], confidence[16];
+        std::fill_n(sums,16,1.f+rank);
+        CHECK(inline_pick_batch(e,scores,tokens,16,chosen,sums,confidence) == HM_ENGINE_OK);
+        CHECK(peers.calls == 2 && std::equal(chosen,chosen+16,expected));
+        for (auto p : confidence) CHECK(std::abs(p-1.f/6) < 1e-5f);
+        peers.next = 0;
+        peers.corrupt = true;
+        sums[0] = NAN;
+        CHECK(inline_pick_batch(e,scores,tokens,1,chosen,sums,confidence) == HM_ENGINE_E_PROTOCOL);
+        e.dfly_ids.resize(32768);
+        for (unsigned i = 0; i < e.dfly_ids.size(); ++i) e.dfly_ids[i] = i*3;
+        e.dfly_layout = DflyLayout(e.dfly_ids);
+        peers = {0,0,0,rank,reversed,false,false,32768};
+        unsigned ordinals[16];
+        std::fill_n(ordinals,16,e.dfly_layout.begin[rank+1]-1);
+        CHECK(inline_pick_batch(e,scores,ordinals,16,chosen,nullptr,nullptr,true) == HM_ENGINE_OK);
+        CHECK(peers.calls == 1);
+        for (unsigned i = 0; i < 16; ++i) {
+            constexpr unsigned winners[] = {1,0,2,0};
+            CHECK(chosen[i] == e.dfly_ids[e.dfly_layout.begin[winners[i%4]+1]-1]);
+        }
+        peers.next = 0;
+        peers.corrupt = true;
+        CHECK(inline_pick_batch(e,scores,ordinals,1,chosen,nullptr,nullptr,true) == HM_ENGINE_E_PROTOCOL);
     }
     peers = {};
     CHECK(agree_token(e,kVocab-1) == HM_ENGINE_OK);
@@ -4990,6 +5327,9 @@ static void test_spin_sync() {
     CHECK(!e.gpu_sync_timeouts);
     e.gpu_spin_sync = false;
     CHECK(sync_producer(e,1) && e.gpu_sync_seq == 32);
+    e.gpu_spin_sync = true;
+    e.fabric_fatal = true;
+    CHECK(!sync_producer(e,1) && !sync_producer(e,65537));
     CHECK(hipHostFree(e.arg_host_buf) == hipSuccess);
     CHECK(hipHostFree(e.gpu_sync_flag) == hipSuccess);
     CHECK(hipStreamDestroy(stream) == hipSuccess);
@@ -6223,7 +6563,7 @@ static void test_health_and_abort() {
     CHECK(ms < 1000);
 }
 
-int run_fabric_parity();
+int run_fabric_parity(bool head_only);
 
 static void test_late_seeds() {
     hm_engine e;
@@ -6273,6 +6613,19 @@ static void test_late_seeds() {
     CHECK(seq[1].available_drafts() == 5 && !seq[1].pending_draft_count);
     seq[1].ema_accept = .75f;
     hm_runtime_sample_params_t target{18,.9f,.95f,7,42,0,0,1};
+    auto invalid = target;
+    hm_engine control{};
+    control.w.target_only = true;
+    control.cfg.abi_version = HM_ENGINE_ABI_VERSION;
+    CHECK(hm_engine_set_seq_sampling(&control,&target) == HM_ENGINE_E_INVALID);
+    invalid.flags = 0;
+    CHECK(hm_engine_set_seq_sampling(&control,&invalid) == HM_ENGINE_OK);
+    invalid = target;
+    invalid.temperature = INFINITY;
+    CHECK(hm_engine_set_seq_sampling(&e,&invalid) == HM_ENGINE_E_INVALID);
+    invalid = target;
+    invalid.top_p = NAN;
+    CHECK(hm_engine_set_seq_sampling(&e,&invalid) == HM_ENGINE_E_INVALID);
     CHECK(hm_engine_set_seq_sampling(&e,&target) == HM_ENGINE_OK);
     e.last_step_id = 8;
     b.step_id = 9;
@@ -6322,6 +6675,27 @@ static void test_late_seeds() {
     CHECK(hm_engine_seed_drafts(&e,17,tool,3,HM_DRAFT_SOURCE_TEMPLATE) == HM_ENGINE_OK);
     CHECK(step_plan_build(e,b,p) == HM_ENGINE_OK && !p.spec_verify);
     CHECK(p.rows.size() == 1 && !p.slots[0].draft_source && !p.slots[0].deferred);
+
+    // A shortened learned offer moves the next slot's anchor AND its suffix.
+    e.dfly_min_confidence = .5f;
+    b.n_slots = b.n_inline_tokens = 2;
+    e.adaptive = false;
+    seq[0].sp.flags = 1;
+    CHECK(propose_batch(e,requests,2,8) == HM_ENGINE_OK);
+    CHECK(hm_engine_seed_drafts(&e,18,tool,3,HM_DRAFT_SOURCE_TEMPLATE) == HM_ENGINE_OK);
+    CHECK(step_plan_build(e,b,p) == HM_ENGINE_OK && p.rows.size() == 10 && p.slots[0].deferred);
+    auto short_draft = +[](Engine &engine, const DraftBatch &batch, uint64_t) {
+        CHECK(batch.size == 1 && batch.rows == 5);
+        auto &s = *engine.slot_seq[batch.slots[0].slot];
+        s.pending_drafts[0] = 123;
+        s.pending_draft_count = 1;
+        s.pending_q_deterministic = true;
+        return HM_ENGINE_OK;
+    };
+    CHECK(resolve_drafts(e,p,*short_draft) == HM_ENGINE_OK);
+    CHECK(valid_spec_batch(p) && p.rows.size() == 6 && p.slots[0].token_count == 2);
+    CHECK(p.rows[1].token_id == 123 && p.spec_drafts[0] == 123 && p.rows[2].token_id == 101);
+    CHECK(p.spec_drafts[2] == 21 && p.spec_drafts[4] == 23 && p.rows.back().token_id == 23);
 }
 
 static void test_dspark_head_rows() {
@@ -6853,13 +7227,14 @@ static void test_sharded_gpu_spec_sampling() {
 
 int main(int argc, char **argv) {
     if (argc != 1) {
-        if (argc != 2 || std::string_view(argv[1]) != "--fabric-parity" || !gpu_tests() ||
+        bool head_only = std::string_view(argv[1]) == "--dfly-head-parity";
+        if (argc != 2 || (!head_only && std::string_view(argv[1]) != "--fabric-parity") || !gpu_tests() ||
             !std::getenv("HALOMESH_RANK")) {
             std::fprintf(stderr,"--fabric-parity requires HALOMESH_TEST_GPU=1 and rank configuration\n");
             return 2;
         }
         real_fabric = true;
-        return run_fabric_parity();
+        return run_fabric_parity(head_only);
     }
     CHECK(kRdmaMaxPayload == 80u * 1024 * 1024);
     CHECK(bf16_mode(4096*kHidden, true) == HM_RDMA_MODE_PREFILL_RS_BF16_AG);
@@ -6976,6 +7351,8 @@ int main(int argc, char **argv) {
     test_prefix_cache();
     for (uint32_t rows : {49u, 128u, 129u, 257u, 513u}) test_verify_pages(rows);
     test_eng_hist_rollback();
+    test_dfly_options();
+    test_dfly_layout();
     test_dfly_pages();
     test_dfly_device_pages();
     test_device_predecessor();
@@ -6987,6 +7364,7 @@ int main(int argc, char **argv) {
     test_hc_projection_and_post();
     test_hc_pre_rmsnorm();
     test_shared_kv_indices();
+    test_dfly_candidates();
     test_inline_pick_batch();
     test_long_kv_batches();
     test_head_chunks();

@@ -63,7 +63,26 @@ Critical-rank active weight traffic at `b=1, ctx=4K` = **`6,674,338,752 B`** (`6
 ### Speculative Decoding: Benchmark Built-In DSpark First, Then DFly2-B6
 - **Built-in DSpark (`mtp.0..2`):** `~3.04 GB` global draft traffic (`~1.01 GB/rank` -> **`~4.1 ms`** at `243.6 GB/s`), runs full LM head **once** across 5 draft slots + tiny rank-256 Markov adjustments, trained natively for 1214.
 - **DFly2-B6 (`AngelSlim/DS-V4.1-Flash-DFly2-B6`):** `~11.35 GB` global draft traffic without vocab shortlisting (runs `hidden_correction` + full LM head 5x sequentially); draft-only 32K shortlist cuts the 5 LM-head passes from `6.62 GB` to `1.68 GB`.
-- Both share the exact same **6-row causal target verifier** with transactional KV/window/compressor rollback. A/B benchmark DSpark vs DFly2 vs no-speculation once the 3-node fabric is live.
+- Both use the same causal target verifier with transactional KV/window/compressor rollback. A learned DFly2 proposal uses one anchor and up to five drafts. Suffix matches have their own length limit.
+
+#### DFly2 draft settings
+
+Use the same build and settings on every rank. Point `HALOMESH_DFLY_INDEX` and `HALOMESH_DFLY_SHARD` at that rank's draft index and data. To use the faster routed expert kernel, repack an existing draft directory on the build machine and verify against the original checkpoint.
+
+```sh
+python3 ops/shard_model.py --repack-hmu2 --in-dir "$DRAFT" --out-dir "$PACKED"
+python3 ops/shard_model.py --dfly2 --model-dir "$CHECKPOINT" --output-dir "$PACKED" --verify
+python3 ops/dfly_vocab.py "$TRAIN" "$PACKED/fr32768.bin"
+```
+
+The vocabulary tool reads JSONL records with `split` set to `train` and integer `completion_token_ids`. For older records, pass `--tokenizer` with the matching tokenizer JSON and put the training project's `data.verify_tokenizer_parity` module on `PYTHONPATH`. Copy the resulting sorted little-endian uint32 IDs to every rank. Use the matching tokenizer and regenerate the list when the corpus changes.
+
+- `HALOMESH_DFLY_VOCAB` selects that file for every corrected proposal, including sampled proposals. It replaces the dynamic shortlist. Leave it unset with `HALOMESH_DFLY_FULL_HEAD=1` for the full-head reference. The target always sees the full vocabulary. Include at least one ID from each original shard.
+- Ranks check the list digest at startup and divide the sorted rows evenly. A 32,768-token list needs about 106.67 MiB per rank for a separate native BF16 copy. Greedy proposals compare scores in global token order. Sampling exchanges 131,072 bytes of FP32 logits per active sequence per depth across the three ranks to restore the original reduction order before filtering.
+- Leave `HALOMESH_DFLY_MIN_CONFIDENCE` unset or zero. Fabric startup rejects positive thresholds because a variable verification width changed greedy output. Only the parity tests exercise early stopping.
+- Filtered DFly2 sampling exchanges up to 128 candidates per shard with the shard's softmax mass. If that cannot establish the nucleus boundary, or top-k exceeds 128, the ordinary full distribution is used. RDMA errors still fail the step.
+
+Changing shortlist membership can change the proposals and seeded samples. Rebalancing the same list preserves membership. Use `runtime_tests --dfly-head-parity` on every rank with the same list, `HALOMESH_TEST_GPU=1` and `HALOMESH_PREFILL_PINGPONG=1` to check FP32 score bytes and greedy picks against the original indexed projections. See the [runtime performance ledger](kernels/runtime/PERF_LEDGER.md) for the three-rank measurements.
 
 ## 4. Known Physics Constraints Requiring Explicit Policy Decisions
 1. **CPU Tool Armor (`d1-2B`):** Measured Zen 5 CPU bandwidth (`106.6–118.1 GB/s`) + bidirectional non-causal `set` attention (`use_cache=False`) + `293 GFLOP` for a 100-token prompt make `<12 ms` physically impossible for `d1-2B` on CPU (realistic `~60–250 ms` depending on prompt length and Q8/BF16).

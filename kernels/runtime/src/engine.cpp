@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <charconv>
@@ -11,13 +12,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <openssl/sha.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <vector>
 
 namespace hmrt {
 
-static constexpr uint32_t kPlanMagic = 0x484D5035u;
+static constexpr uint32_t kPlanMagic = 0x484D5037u;
 static constexpr uint32_t kCmdReady = 0x484D5244u;
 static constexpr uint32_t kCmdHeartbeat = 0x484D4842u;
 static constexpr uint32_t kCmdStep = 0x484D5354u;
@@ -336,6 +338,12 @@ static void *coherent_alloc(size_t bytes, void *);
 static hm_engine_status_t init_lanes(Engine &e) {
     e.gather_buf = static_cast<uint8_t *>(coherent_alloc(kGatherBytes*(1+unsigned(e.pingpong)),nullptr));
     if (!e.gather_buf) return HM_ENGINE_E_HIP;
+    if (e.pingpong || !e.dfly_ids.empty()) {
+        static_assert(2*sizeof(PipeSignals) <= 4096);
+        e.signals = static_cast<PipeSignals *>(coherent_alloc(4096,nullptr));
+        if (!e.signals) return HM_ENGINE_E_HIP;
+        std::memset(e.signals,0,4096);
+    }
     if (!e.pingpong) return HM_ENGINE_OK;
     auto &b = *(e.lane_b = std::make_unique<Engine>());
     b.owner = &e;
@@ -360,10 +368,6 @@ static hm_engine_status_t init_lanes(Engine &e) {
     if (!create(e.split_start) || !create(e.split_done)) return HM_ENGINE_E_HIP;
     for (auto &event : e.cache_evt)
         if (!create(event)) return HM_ENGINE_E_HIP;
-    static_assert(2*sizeof(PipeSignals) <= 4096);
-    e.signals = static_cast<PipeSignals *>(coherent_alloc(4096,nullptr));
-    if (!e.signals) return HM_ENGINE_E_HIP;
-    std::memset(e.signals,0,4096);
     b.signals = e.signals+1;
     int device;
     if (hipGetDevice(&device) != hipSuccess) return HM_ENGINE_E_HIP;
@@ -424,19 +428,17 @@ hm_engine_status_t workspace_init(Engine &e) {
     }
     auto *u2 = e.experts_u2_dev;
     auto *expert = e.experts_dev;
-    for (auto &layer : e.w.layers) {
+    auto bind = [&](auto &layer) {
         if (!layer.experts_u2.empty()) {
             layer.experts_u2_dev = u2;
             u2 += layer.experts_u2.size();
         }
         layer.experts_dev = expert;
         expert += layer.experts.size();
-    }
+    };
+    for (auto &layer : e.w.layers) bind(layer);
     if (e.w.dfly)
-        for (auto &layer : e.w.dfly->layers) {
-            layer.experts_dev = expert;
-            expert += layer.experts.size();
-        }
+        for (auto &layer : e.w.dfly->layers) bind(layer);
     int dev_id = 0, cu_count = 0;
     if (hipGetDevice(&dev_id) == hipSuccess &&
         hipDeviceGetAttribute(&cu_count, hipDeviceAttributeMultiprocessorCount, dev_id) ==
@@ -456,6 +458,9 @@ hm_engine_status_t workspace_init(Engine &e) {
     if (hipMalloc(&e.ws,bytes.arena) != hipSuccess) return HM_ENGINE_E_HIP;
     e.ws_bytes = bytes.arena;
     workspace_layout(e);
+    if (e.dfly_vocab_dev &&
+        hipMemcpyAsync(e.dfly_vocab_dev,e.dfly_vocab.data(),e.dfly_vocab.size()*sizeof(uint32_t),
+                       hipMemcpyHostToDevice,stream) != hipSuccess) return HM_ENGINE_E_HIP;
     const size_t rows = kMaxRows;
     const size_t stage_elems = size_t(kMaxRows) * kTopK;
     if (hipHostMalloc(reinterpret_cast<void **>(&e.host_gate_ids), stage_elems * 4u,
@@ -680,6 +685,72 @@ static hm_engine_status_t setup_engram(Engine &e, const hm_runtime_fabric_config
     return HM_ENGINE_OK;
 }
 
+static bool draft_vocab(Engine &e, const char *path) {
+    if (!e.w.dfly || !e.w.head.rows) return false;
+    std::ifstream file(path,std::ios::binary | std::ios::ate);
+    auto bytes = file.tellg();
+    if (bytes <= 0 || bytes % 4 || bytes >= kVocab*4) return false;
+    std::vector<uint32_t> ids(size_t(bytes)/4);
+    if (!file.seekg(0).read(reinterpret_cast<char *>(ids.data()),bytes)) return false;
+    const auto &head = e.w.head;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        unsigned token = ids[i];
+        if (token >= kVocab || (i && token <= ids[i-1])) return false;
+        if (token >= head.row_off && token-head.row_off < head.rows)
+            e.dfly_vocab.push_back(token-head.row_off);
+    }
+    if (e.dfly_vocab.empty()) return false;
+    e.dfly_layout = DflyLayout(ids);
+    e.dfly_ids = std::move(ids);
+    return SHA256(reinterpret_cast<const uint8_t *>(e.dfly_ids.data()),bytes,
+                  e.dfly_vocab_signature.data()) != nullptr;
+}
+
+// Read each selected BF16 row once from the verified target shard. The
+// embedding gather expands ZIP3 losslessly. Only remote spans go over RDMA.
+static hm_engine_status_t place_draft_head(Engine &e) {
+    const auto &layout = e.dfly_layout;
+    unsigned rank = e.cfg.rank;
+    constexpr unsigned bytes = kHidden*sizeof(uint16_t);
+    constexpr unsigned chunk = kGatherBytes/bytes;
+    const auto &head = e.w.head;
+    if (rank >= 3 || head.cols != kHidden || head.col_off || head.dtype != DType::BF16 ||
+        head.row_off != unsigned(split32_offset(kVocab,rank)) ||
+        layout.original[rank+1]-layout.original[rank] != e.dfly_vocab.size() ||
+        !e.dfly_head || !e.dfly_embed || !e.dfly_vocab_dev || !e.gather_buf) return HM_ENGINE_E_LOAD;
+    auto stream = static_cast<hipStream_t>(e.stream);
+    auto *stage = reinterpret_cast<uint16_t *>(e.gather_buf);
+    for (unsigned src = 0; src < 3; ++src) for (unsigned dst = 0; dst < 3; ++dst) {
+        unsigned i = std::max(layout.original[src],layout.begin[dst]);
+        unsigned stop = std::min(layout.original[src+1],layout.begin[dst+1]);
+        for (; i < stop; i += chunk) {
+            unsigned n = std::min(chunk,stop-i);
+            auto *out = rank == dst ? e.dfly_head + size_t(i-layout.begin[dst])*kHidden : nullptr;
+            if (rank == src) {
+                auto *ids = e.dfly_vocab_dev + (i-layout.original[src]);
+                ops::embed_gather(head,n,ids,src == dst ? out : stage,kHidden);
+                if (hipGetLastError() != hipSuccess) return HM_ENGINE_E_HIP;
+            }
+            if (src == dst) continue;
+            if (hipStreamSynchronize(stream) != hipSuccess) return HM_ENGINE_E_HIP;
+            if (hm_rdma_broadcast_bytes(e.fabric.rdma,0,src,stage,n*bytes) != HM_TRANSPORT_OK)
+                return HM_ENGINE_E_RDMA;
+            if (out && hipMemcpyAsync(out,stage,n*bytes,hipMemcpyDeviceToDevice,stream) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+        }
+    }
+    // Corrections consume only earlier shortlist picks. Assemble their input
+    // columns once with the same BF16 reduction and per-row norm as decode.
+    for (size_t i = 0; i < e.dfly_ids.size(); i += kAttnBatchRows) {
+        unsigned n = std::min<size_t>(kAttnBatchRows,e.dfly_ids.size()-i);
+        if (hipMemcpyAsync(e.group_start_dev,e.dfly_ids.data()+i,n*sizeof(uint32_t),
+                           hipMemcpyHostToDevice,stream) != hipSuccess) return HM_ENGINE_E_HIP;
+        auto st = normalize_draft_embeddings(e,n,e.dfly_embed+i*kHidden);
+        if (st != HM_ENGINE_OK) return st;
+    }
+    return check_device_error(e);
+}
+
 bool runtime_options(Engine &e) {
     auto number = [](const char *name, auto &x, uint32_t lo, uint32_t hi) {
         const char *v = std::getenv(name);
@@ -736,6 +807,17 @@ bool runtime_options(Engine &e) {
     e.rdma_zero_copy = zero;
     e.pingpong = ping;
     if (full) e.shortlist = 0;
+    e.dfly_min_confidence = 0.f;
+    if (!number("HALOMESH_DFLY_MIN_CONFIDENCE",e.dfly_min_confidence,0,1)) return false;
+    if (e.dfly_min_confidence == 0.f) e.dfly_min_confidence = 0.f;
+    e.dfly_vocab.clear();
+    e.dfly_ids.clear();
+    e.dfly_layout = {};
+    e.dfly_vocab_signature = {};
+    if (auto *path = std::getenv("HALOMESH_DFLY_VOCAB")) {
+        if (full || !draft_vocab(e,path)) return false;
+        e.shortlist = 0;
+    }
     return true;
 }
 
@@ -770,6 +852,12 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     if (!e.load_done) return HM_ENGINE_E_LOAD;
     if (e.fabric_ready) return HM_ENGINE_E_INVALID;
     if (!runtime_options(e)) return HM_ENGINE_E_INVALID;
+    // Variable-width target verification has diverged on greedy prompts.
+    // Keep confidence compaction under the fabric parity runner until fixed.
+    if (e.dfly_min_confidence > 0.f) {
+        std::fprintf(stderr,"halomesh_runtime: variable DFly2 depth failed greedy parity\n");
+        return HM_ENGINE_E_INVALID;
+    }
     if (init_gpu_sync(e) != HM_ENGINE_OK) return HM_ENGINE_E_HIP;
     hm_rdma_config_t rc{};
     if (hm_rdma_config_default(&rc, cfg.node_id) != HM_TRANSPORT_OK) return HM_ENGINE_E_RDMA;
@@ -855,21 +943,24 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
     /* Startup readiness barrier: verify all 3 ranks completed setup with matching QPs and geometry. */
     {
         hm_rdma_inline_exchange_t ex{};
-        uint32_t signature = uint32_t(bool(e.w.dfly));
+        uint32_t signature = e.w.target_only ? 2u : uint32_t(bool(e.w.dfly));
         for (uint32_t opt : {kPlanMagic, kCmdPurge, kCmdVisionSlice, kCmdVisionCancel,
                              unsigned(std::getenv("HALOMESH_PREFIX_SNAPSHOT_DIR") != nullptr),
                              e.preload_files, uint32_t(e.preload_bytes), uint32_t(e.preload_bytes>>32),
                              e.kv_unpack_reuse, uint32_t(e.yoco_skip), uint32_t(e.pair_qkv),
                              uint32_t(e.cp_graph), uint32_t(e.tier1_fusions), kInlinePicks, e.suffix_limit, e.suffix_min, e.dspark_k, e.spec_max_active, e.spec_multi_k, e.shortlist,
-                             e.kv_page_slot_count, e.dfly_kv_page_cap, e.grouped_min, e.pingpong_min,
+                             std::bit_cast<uint32_t>(e.dfly_min_confidence),
+                             uint32_t(!e.dfly_vocab.empty()), e.kv_page_slot_count, e.dfly_kv_page_cap,
+                             e.grouped_min, e.pingpong_min,
                              kSpecSlots, kSpecBatchRows, uint32_t(e.hip_graphs), uint32_t(e.adaptive),
                              uint32_t(e.pingpong), uint32_t(e.rdma_zero_copy), uint32_t(e.gpu_spin_sync)})
             signature = (signature ^ opt) * 16777619u;
         uint32_t hdr[5] = {kCmdReady, cfg.qps_per_peer, signature};
         for (unsigned li = 0; li < 2; ++li)
             for (auto col : e.w.engram_cols[li]) hdr[3+li] |= 1u<<col;
-        ex.length = sizeof(hdr);
+        ex.length = sizeof(hdr)+e.dfly_vocab_signature.size();
         std::memcpy(ex.local, hdr, sizeof(hdr));
+        std::memcpy(ex.local+sizeof(hdr),e.dfly_vocab_signature.data(),e.dfly_vocab_signature.size());
         st = exchange_inline(e, ex, 30000000000ULL);
         if (st != HM_ENGINE_OK) {
             std::fprintf(stderr,
@@ -880,6 +971,8 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
         for (int p = 0; p < 2; ++p) {
             uint32_t ph[5] = {};
             std::memcpy(ph, ex.peer[p], sizeof(ph));
+            if (std::memcmp(ex.peer[p]+sizeof(ph),e.dfly_vocab_signature.data(),
+                            e.dfly_vocab_signature.size())) return HM_ENGINE_E_PROTOCOL;
             if (ph[0] != kCmdReady || ph[1] != cfg.qps_per_peer || ph[2] != signature) return HM_ENGINE_E_PROTOCOL;
             for (unsigned li = 3; li < 5; ++li) {
                 if (hdr[li] & ph[li]) return HM_ENGINE_E_PROTOCOL;
@@ -888,11 +981,15 @@ hm_engine_status_t engine_connect_fabric(Engine &e, const hm_runtime_fabric_conf
         }
         if (hdr[3] != (1u<<HM_ENGRAM_COLS)-1 || hdr[3] != hdr[4]) return HM_ENGINE_E_PROTOCOL;
     }
+    if (!e.dfly_ids.empty()) {
+        st = place_draft_head(e);
+        if (st != HM_ENGINE_OK) return st;
+    }
     st = snapshot_start(e,cfg);
     if (st != HM_ENGINE_OK) return st;
     st = e.prefetch.start(e);
     if (st != HM_ENGINE_OK) return st;
-    if (e.pingpong || e.cp_graph) start_prefill_worker(e);
+    if (e.pingpong || e.cp_graph || e.dfly_head) start_prefill_worker(e);
     e.fabric_ready = true;
     e.fabric_fatal = false;
     if (e.cfg.rank == 0) {
@@ -1879,7 +1976,9 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_images_scoped(
 extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_sampling(
     hm_engine_t *eng, const hm_runtime_sample_params_t *params) {
     try {
-        if (validate_engine(eng) != HM_ENGINE_OK || !params) return HM_ENGINE_E_INVALID;
+        if (validate_engine(eng) != HM_ENGINE_OK || !params ||
+            !std::isfinite(params->temperature) || !std::isfinite(params->top_p))
+            return HM_ENGINE_E_INVALID;
         SampleParams sp;
         sp.temperature = params->temperature;
         sp.top_p = params->top_p;
@@ -1889,6 +1988,7 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_set_seq_sampling(
         sp.eos_token_id = params->eos_token_id;
         sp.flags = params->flags;
         std::lock_guard<std::mutex> lk(eng->step_mu);
+        if (eng->w.target_only && (sp.flags & 1u)) return HM_ENGINE_E_INVALID;
         auto it = eng->seqs.find(params->seq_id);
         if (it != eng->seqs.end()) {
             it->second->sp = sp;
