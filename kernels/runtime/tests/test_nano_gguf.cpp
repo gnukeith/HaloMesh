@@ -275,6 +275,40 @@ void check_schema() {
     check(dtype_of("output.weight") == nemo::kGgufQ8_0, "output bind is Q8_0");
     check(dtype_of("blk.3.ffn_up_shexp.weight") == nemo::kGgufQ8_0, "shared expert up is Q8_0");
     check(dtype_of("blk.3.ffn_gate_inp.weight") == nemo::kGgufF32, "router gate stays F32");
+
+    size_t local = 0;
+    bool layout_ok = true;
+    for (const auto &b : binds) {
+        const bool column = b.name == "token_embd.weight" || b.name.ends_with(".ffn_down_shexp.weight");
+        const bool row = b.name == "output.weight" || b.name.ends_with(".ffn_up_shexp.weight");
+        if (!column && !row) {
+            nemo::TensorMeta t{};
+            t.nd = 2;
+            t.dtype = b.expected_dtype;
+            t.dims[0] = b.logical_cols;
+            t.dims[1] = b.logical_rows;
+            const auto bytes = nemo::row_bytes(t.dtype, b.logical_cols) * b.logical_rows;
+            uint32_t seen = 0;
+            for (uint32_t rank = 0; rank != 3; ++rank) {
+                const auto shard = nemo::plan_slice(t, rank, nemo::Split::Row32);
+                const auto solo = nemo::projection_rows(b.logical_rows, bytes, rank, 1);
+                layout_ok &= solo.count == b.logical_rows && solo.byte_offset == 0;
+                for (auto batch : {2u, 4u, 8u, 31u, 512u, 8192u}) {
+                    const auto view = nemo::projection_rows(b.logical_rows, bytes, rank, batch);
+                    layout_ok &= view.count == shard.rows && view.byte_offset == shard.src_off &&
+                                 view.byte_offset + shard.bytes <= bytes && seen == shard.row_off;
+                }
+                seen += shard.rows;
+            }
+            layout_ok &= seen == b.logical_rows;
+        }
+        local += b.split == nemo::Split::Full;
+        layout_ok &= b.split == (column ? nemo::Split::Col32 : row ? nemo::Split::Row32 : nemo::Split::Full);
+    }
+    constexpr size_t count = 2 + 5 * nemo::kRecLayers + 6 * nemo::kAttnLayers +
+                             5 * nemo::kMoeLayers + 2 * nemo::kDenseLayers;
+    check(layout_ok && binds.size() == count && local == count - 2 - 2 * nemo::kMoeLayers,
+          "local decode preserves the embedding, head and shared expert shards");
 }
 
 void check_slicing() {

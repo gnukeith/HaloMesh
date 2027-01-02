@@ -268,6 +268,28 @@ bool parse_gguf(const std::array<std::string, kParts> &paths,
                 bool require_sizes, bool load_tokenizer = true,
                 std::array<int, kParts> *keep_fds = nullptr);
 
+// Keep file slicing and rank-local views of a complete tensor identical.
+inline void split_blocks(uint32_t total, uint32_t rank, uint32_t &local, uint32_t &off) {
+    const uint32_t blocks = total / 32, base = blocks / 3, rem = blocks % 3;
+    local = (base + (rank < rem ? 1u : 0u)) * 32;
+    off = (rank * base + (rank < rem ? rank : rem)) * 32;
+}
+
+struct ProjectionRows {
+    uint64_t byte_offset;
+    uint32_t count;
+};
+
+// The loader has already checked the shape, byte span and rank. Alpha and
+// beta do not consist of whole 32-row groups and always run locally.
+inline ProjectionRows projection_rows(uint32_t outputs, uint64_t bytes, uint32_t rank,
+                                      uint32_t batch) {
+    if (!HM_NEMO_NANO || batch == 1 || outputs % 32 || !outputs) return {0, outputs};
+    uint32_t count, off;
+    split_blocks(outputs, rank, count, off);
+    return {uint64_t(off) * (bytes / outputs), count};
+}
+
 // Per-rank plan for one 2-D tensor slice.
 struct RankSlice {
     uint64_t src_off = 0;    // absolute file offset of first byte copied

@@ -37,9 +37,9 @@ struct NemoWorkspaceLayout {
 #endif
     uint64_t off_f32_full = 0, off_f32_temp = 0, off_f32_local = 0;
     uint64_t off_gate_full = 0, off_f32_gate = 0, off_alpha = 0, off_beta = 0;
-    uint64_t off_qbuf = 0, off_mixed = 0, off_gdp_out = 0;
+    uint64_t off_qbuf = 0, off_mixed = 0, off_gdp_out = 0, off_expert_dest = 0;
     uint64_t off_routed = 0, off_expert_in = 0, off_expert_mid = 0, off_expert_down = 0;
-    uint64_t off_idx_w = 0, off_idx_topk = 0;
+    uint64_t off_expert_rows = 0, off_expert_w = 0, off_idx_w = 0, off_idx_topk = 0;
     uint64_t off_idx_scores = 0, off_row_pos = 0, off_row_slot = 0, off_row_tok = 0;
     uint64_t off_runs = 0, off_head_x = 0, off_head_local = 0, off_head_full = 0;
     uint64_t total = 0;
@@ -71,17 +71,20 @@ NemoWorkspaceLayout nemo_workspace_layout() {
     static_assert(nemo::kConvCh >= (nemo::kTopK + 1) * nemo::kLatent &&
                   nemo::kConvCh >= nemo::kDenseF);
     out.off_f32_local = take(rows * local_cols * 4);
-    out.off_gate_full = take(rows * nemo::kExperts * sizeof(float));
+    out.off_gate_full = take(rows * 512 * 4);
     out.off_f32_gate = take(rows * nemo::kGdpH * nemo::kGdpV * 4);
     out.off_alpha = take(rows * nemo::kGdpH * 4);
     out.off_beta = take(rows * nemo::kGdpH * nemo::kGdpR * 4);
     out.off_qbuf = take(rows * nemo::kAttnDim * 4);
     out.off_mixed = take(rows * nemo::kConvCh * 4);
     out.off_gdp_out = take(rows * nemo::kGdpH * nemo::kGdpV * 4);
+    out.off_expert_dest = take(sz_row);
     out.off_routed = take(rows * nemo::kLatent * 4);
     out.off_expert_in = take(rows * nemo::kLatent * 4);
     out.off_expert_mid = take(rows * nemo::kMoeF * 4);
     out.off_expert_down = take(rows * nemo::kLatent * 4);
+    out.off_expert_rows = take(sz_row);
+    out.off_expert_w = take(sz_row);
     out.off_idx_w = take(rows * nemo::kIdxHeads * 4);
     out.off_idx_topk = take(rows * 2048 * 4);
     out.off_idx_scores = take(32ull << 20);
@@ -614,20 +617,6 @@ bool NemoHost::group_routes(uint32_t rows, uint32_t begin, uint32_t end) {
     return true;
 }
 
-hm_engine_status_t NemoScratch::upload_routes(uint32_t count, void *stream) {
-    if (!count) return HM_ENGINE_OK;
-    if (count > NemoHost::kRoutes) return HM_ENGINE_E_CAPACITY;
-    constexpr size_t start = offsetof(NemoHost, expert_rows);
-    constexpr size_t pitch = sizeof(NemoHost::expert_rows);
-    static_assert(offsetof(NemoHost, expert_dest) == start + pitch &&
-                  offsetof(NemoHost, expert_weights) == start + 2 * pitch);
-    static_assert(sizeof(float) == sizeof(uint32_t) && 3 * nemo::kTopK <= nemo::kExperts);
-    const auto *src = reinterpret_cast<const uint8_t *>(host) + start;
-    return hipMemcpy2DAsync(gate_full, pitch, src, pitch, count * sizeof(uint32_t),
-                            3, hipMemcpyHostToDevice, static_cast<hipStream_t>(stream)) == hipSuccess
-        ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
-}
-
 hm_engine_status_t nemo_workspace_init(Engine &e) {
     if (!e.w.nemo || e.w.nemo->scratch_owner || e.stream || e.hip_graphs)
         return HM_ENGINE_E_PROTOCOL;
@@ -684,8 +673,10 @@ hm_engine_status_t nemo_workspace_init(Engine &e) {
     NEMO_SET(gate_full, float); NEMO_SET(f32_gate, float); NEMO_SET(alpha, float);
     NEMO_SET(beta, float); NEMO_SET(qbuf, float);
     NEMO_SET(mixed, float); NEMO_SET(gdp_out, float);
+    NEMO_SET(expert_dest, uint32_t);
     NEMO_SET(routed, float); NEMO_SET(expert_in, float); NEMO_SET(expert_mid, float);
     NEMO_SET(expert_down, float);
+    NEMO_SET(expert_rows, uint32_t); NEMO_SET(expert_w, float);
     NEMO_SET(idx_w, float);
     NEMO_SET(idx_topk, int32_t); NEMO_SET(idx_scores, float);
     NEMO_SET(row_pos, uint32_t); NEMO_SET(row_slot, uint32_t); NEMO_SET(row_tok, uint32_t);
@@ -887,9 +878,15 @@ static hm_engine_status_t nemo_gather_qkvg(Engine &e, NemoScratch &ws, const Nem
                           {l.wg, ws.f32_gate, gate}};
     uint32_t col = 0;
     for (const auto &p : parts) {
-        ops::nemo_linear(ws.x, p.w.ptr, ws.mixed + col, rows, p.w.rows, p.w.cols, nemo::kConvCh);
-        col += p.w.rows;
+        const auto &w = p.w;
+        if (!w.replicated || w.rows % 96) return HM_ENGINE_E_PROTOCOL;
+        const auto view = nemo::projection_rows(w.rows, w.bytes, e.cfg.rank, rows);
+        const bool local = rows == 1;
+        ops::nemo_linear(ws.x, w.ptr + view.byte_offset, local ? p.dst : ws.mixed + col,
+                         rows, view.count, w.cols, local ? p.stride : nemo::kConvCh);
+        col += view.count;
     }
+    if (rows == 1) return HM_ENGINE_OK;
     auto stream = static_cast<hipStream_t>(e.stream);
     for (uint32_t start = 0; start < rows; start += chunk) {
         const uint32_t n = std::min(chunk, rows - start);
@@ -905,14 +902,14 @@ static hm_engine_status_t nemo_gather_qkvg(Engine &e, NemoScratch &ws, const Nem
         const auto *src = ws.ag_host;
         for (const auto &p : parts) {
             float *dst = p.dst + size_t(start) * p.stride;
-            const size_t width = p.w.rows * sizeof(float);
+            const size_t width = (p.w.rows / 3) * sizeof(float);
             // One row turns the three rank slices into a single pitched copy.
             if (n == 1) {
                 if (hipMemcpy2DAsync(dst, width, src, pitch, width, 3, hipMemcpyHostToDevice,
                                      stream) != hipSuccess) return HM_ENGINE_E_HIP;
             } else {
                 for (unsigned r = 0; r < 3; ++r)
-                    if (hipMemcpy2DAsync(dst + r * p.w.rows, p.stride * sizeof(float),
+                    if (hipMemcpy2DAsync(dst + r * (p.w.rows / 3), p.stride * sizeof(float),
                                          src + offsets[r], pitch, width, n, hipMemcpyHostToDevice,
                                          stream) != hipSuccess) return HM_ENGINE_E_HIP;
             }
@@ -996,24 +993,29 @@ static hm_engine_status_t nemo_ordered_route_reduce(Engine &e, NemoScratch &ws,
 static hm_engine_status_t lin_f32x(Engine &e, NemoScratch &ws, const TensorRef &w,
                                    const float *x, uint32_t rows, float *full,
                                    uint32_t dst_stride, uint32_t dst_col) {
-    const auto *wp = w.ptr;
-    if (w.replicated) {
+    if (HM_NEMO_NANO && !w.replicated) return HM_ENGINE_E_PROTOCOL;
+    const auto view = nemo::projection_rows(w.rows, w.bytes, e.cfg.rank, rows);
+    const auto *wp = w.ptr + view.byte_offset;
+    if (w.replicated && view.count == w.rows) {
         ops::nemo_linear(x, wp, full + dst_col, rows, w.rows, w.cols, dst_stride);
         return HM_ENGINE_OK;
     }
-    ops::nemo_linear(x, wp, ws.f32_local, rows, w.rows, w.cols, w.rows);
-    return nemo_gather(e, ws, ws.f32_local, w.rows, 0, rows, w.glob_rows, full + dst_col,
+    ops::nemo_linear(x, wp, ws.f32_local, rows, view.count, w.cols, view.count);
+    return nemo_gather(e, ws, ws.f32_local, view.count, 0, rows, w.glob_rows, full + dst_col,
                        dst_stride);
 }
 
 static hm_engine_status_t lin_f32w(Engine &e, NemoScratch &ws, const TensorRef &w,
                                    const float *x, uint32_t rows, float *full) {
-    if (w.replicated) {
-        ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), full, rows, w.rows, w.cols);
+    if (HM_NEMO_NANO && !w.replicated) return HM_ENGINE_E_PROTOCOL;
+    const auto view = nemo::projection_rows(w.rows, w.bytes, e.cfg.rank, rows);
+    const auto *wp = reinterpret_cast<const float *>(w.ptr + view.byte_offset);
+    if (w.replicated && view.count == w.rows) {
+        ops::f32w_mm(x, wp, full, rows, w.rows, w.cols);
         return HM_ENGINE_OK;
     }
-    ops::f32w_mm(x, reinterpret_cast<const float *>(w.ptr), ws.f32_local, rows, w.rows, w.cols);
-    return nemo_gather(e, ws, ws.f32_local, w.rows, 0, rows, w.glob_rows, full, w.glob_rows);
+    ops::f32w_mm(x, wp, ws.f32_local, rows, view.count, w.cols);
+    return nemo_gather(e, ws, ws.f32_local, view.count, 0, rows, w.glob_rows, full, w.glob_rows);
 }
 
 static hm_engine_status_t nemo_ensure_pages(Engine &e, SeqState &s, uint32_t p0, uint32_t cnt) {
@@ -1285,14 +1287,22 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
                 L.experts.size() != w.expert_end - w.expert_begin) return HM_ENGINE_E_PROTOCOL;
             st = lin_f32x(e, ws, L.latent_down, ws.shortcut, rows, ws.mixed, nemo::kLatent, 0);
             if (st != HM_ENGINE_OK) return st;
-            st = ws.upload_routes(host.offset[L.experts.size()], stream);
-            if (st != HM_ENGINE_OK) return st;
             float *local_slots = ws.mixed + size_t(rows) * nemo::kLatent;
             for (uint32_t ei = 0; ei < L.experts.size(); ++ei) {
                 const uint32_t off = host.offset[ei];
                 const uint32_t m = host.offset[ei + 1] - off;
                 if (!m) continue;
-                ops::gather_rows_f32(ws.mixed, nemo::kLatent, ws.expert_rows() + off, m, ws.expert_in);
+                const auto *ri = host.expert_rows + off;
+                const auto *rd = host.expert_dest + off;
+                const auto *rw = host.expert_weights + off;
+                if (hipMemcpyAsync(ws.expert_rows, ri, m * 4, hipMemcpyHostToDevice,
+                                   stream) != hipSuccess ||
+                    hipMemcpyAsync(ws.expert_dest, rd, m * 4, hipMemcpyHostToDevice,
+                                   stream) != hipSuccess ||
+                    hipMemcpyAsync(ws.expert_w, rw, m * 4, hipMemcpyHostToDevice,
+                                   stream) != hipSuccess)
+                    return HM_ENGINE_E_HIP;
+                ops::gather_rows_f32(ws.mixed, nemo::kLatent, ws.expert_rows, m, ws.expert_in);
                 const hm_weights upw = L.experts[ei].w1;
                 const hm_weights dnw = L.experts[ei].w2;
                 hm_status_t hs = m == 1
@@ -1308,7 +1318,7 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
                     : hm_mxfp4_gemm_wmma_f32(ctx, ws.expert_mid, dnw, ws.expert_down, HM_FP32,
                                              m, nemo::kLatent, nemo::kMoeF);
                 if (hs != HM_OK) return HM_ENGINE_E_HIP;
-                ops::store_weighted_slots(ws.expert_down, ws.expert_dest() + off, ws.expert_w() + off,
+                ops::store_weighted_slots(ws.expert_down, ws.expert_dest, ws.expert_w,
                                           local_slots, m, nemo::kLatent);
             }
             st = nemo_ordered_route_reduce(e, ws, host.ids, rows);
@@ -1343,9 +1353,9 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
     for (uint32_t e0 = 0; e0 < emitted; e0 += NemoHost::kHeadChunk) {
         const uint32_t cnt = std::min(NemoHost::kHeadChunk, emitted - e0);
         const auto *rid = host.emit + e0;
-        if (hipMemcpyAsync(ws.expert_rows(), rid, cnt * 4, hipMemcpyHostToDevice, stream) != hipSuccess)
+        if (hipMemcpyAsync(ws.expert_rows, rid, cnt * 4, hipMemcpyHostToDevice, stream) != hipSuccess)
             return HM_ENGINE_E_HIP;
-        ops::gather_rows_f32(ws.x, nemo::kD, ws.expert_rows(), cnt, ws.head_x);
+        ops::gather_rows_f32(ws.x, nemo::kD, ws.expert_rows, cnt, ws.head_x);
         ops::nemo_linear(ws.head_x, head_w.ptr,
                            ws.head_local, cnt, head_w.rows, head_w.cols, head_w.rows);
         st = nemo_gather(e, ws, ws.head_local, head_w.rows, 0, cnt, head_w.glob_rows, ws.head_full,
