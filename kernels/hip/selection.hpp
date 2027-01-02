@@ -1,5 +1,6 @@
 #pragma once
 #include "formats.hpp"
+#include "occupancy.hpp"
 #include "halomesh_kernels.h"
 
 namespace hm {
@@ -9,14 +10,17 @@ namespace hm {
 #define HM_SELECT inline
 #endif
 constexpr unsigned tile = 1024;
-// Split a long row between token and block rankings. Four 256-thread
-// workgroups per WGP require eight waves/SIMD. When the scores no longer
-// fit in registers, stream them through the same resident grid.
+// Split a long row between token and block rankings. Bound the resident
+// cooperative grid directly from gfx11 ceil24 VGPR + LDS occupancy rather
+// than a hardcoded constant or hipOccupancyMaxActiveBlocksPerMultiprocessor.
 struct SelectionGrid {
     unsigned tokens, blocks, items;
 };
-inline SelectionGrid selection_grid(unsigned m, unsigned n, unsigned wgps) {
-    unsigned budget = 4 * wgps / m;
+inline SelectionGrid selection_grid(unsigned m, unsigned n, unsigned wgps,
+                                    unsigned vgprs = kSelectLocalCoopVgpr,
+                                    unsigned lds_bytes = kSelectLocalCoopLds) {
+    unsigned per_wgp = wgs_per_wgp(vgprs, lds_bytes, 256u);
+    unsigned budget = m ? (per_wgp * wgps) / m : 0u;
     if (budget < 3) return {1, 1, 0};
     for (unsigned items = 16; items <= 64; items *= 4) {
         unsigned capacity = 256 * items;

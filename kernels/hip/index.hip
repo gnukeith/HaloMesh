@@ -668,8 +668,11 @@ static hm_status_t select_scores(hm_context c, hm_selection p, const unsigned *m
             else if (p.n <= 16384)
                 select_local<512, 32, false, true><<<rows, 512, 0, stream(c)>>>(s, c.device_error);
             else {
-                auto grid = selection_grid(p.m, p.n, HM_TARGET_WGPS);
-                if (grid.tokens > 1) {
+                auto grid = selection_grid(p.m, p.n, HM_TARGET_WGPS, kSelectLocalCoopVgpr,
+                                           kSelectLocalCoopLds);
+                const unsigned max_blocks = max_cooperative_blocks(
+                    kSelectLocalCoopVgpr, kSelectLocalCoopLds, 256u, HM_TARGET_WGPS);
+                if (grid.tokens > 1 && uint64_t(grid.tokens + grid.blocks) * p.m <= max_blocks) {
                     s.tiles = grid.tokens;
                     s.stride = row_words(p.n, false);
                     void *args[] = {&s, &c.device_error};

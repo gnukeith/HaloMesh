@@ -18,6 +18,7 @@ find_program(PYTHON3 python3 REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 find_library(AMD_HIP64 amdhip64 REQUIRED)
+find_library(HSA_RUNTIME64 hsa-runtime64 REQUIRED)
 find_library(IBVERBS ibverbs REQUIRED)
 set(HALOMESH_KERNEL_ARCHIVE "${CMAKE_CURRENT_SOURCE_DIR}/../build/libhalomesh_kernels.a"
     CACHE FILEPATH "Prebuilt HIP kernels for TARGET_GPU_ARCH")
@@ -68,7 +69,7 @@ add_custom_command(
 add_custom_target(runtime_ops DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o")
 
 set(SOURCES src/math.cpp src/tokenizer.cpp src/loader.cpp src/vision.cpp
-            src/collectives.cpp src/cp_graph.cpp src/workspace.cpp src/schedule.cpp src/forward.cpp src/spec.cpp src/prefix.cpp src/snapshot.cpp src/engine.cpp)
+            src/collectives.cpp src/aql_queue.cpp src/cp_graph.cpp src/workspace.cpp src/schedule.cpp src/forward.cpp src/spec.cpp src/prefix.cpp src/snapshot.cpp src/engine.cpp)
 set_source_files_properties(src/tokenizer.cpp PROPERTIES COMPILE_DEPENDS
     "${CMAKE_CURRENT_BINARY_DIR}/unicode_tables.inc")
 
@@ -86,7 +87,7 @@ target_link_options(halomesh_runtime PRIVATE -Wl,--exclude-libs,ALL
 target_link_libraries(halomesh_runtime PRIVATE
     "${HALOMESH_KERNEL_ARCHIVE}"
     halomesh_transport_pic
-    ${AMD_HIP64} ${IBVERBS} OpenSSL::Crypto Threads::Threads dl)
+    ${AMD_HIP64} ${HSA_RUNTIME64} ${IBVERBS} OpenSSL::Crypto Threads::Threads dl)
 
 add_executable(halomesh_worker src/worker.cpp)
 target_include_directories(halomesh_worker PRIVATE "${KERNEL_INC}")
@@ -110,7 +111,7 @@ target_link_options(test_runtime PRIVATE -Wl,--wrap=hm_rdma_engine_exchange_inli
     -Wl,--wrap=hm_rdma_allreduce_signal -Wl,--wrap=hm_rdma_allgather_bytes)
 target_link_libraries(test_runtime PRIVATE
     "${HALOMESH_KERNEL_ARCHIVE}" halomesh_transport_pic
-    ${AMD_HIP64} ${IBVERBS} OpenSSL::Crypto Threads::Threads dl)
+    ${AMD_HIP64} ${HSA_RUNTIME64} ${IBVERBS} OpenSSL::Crypto Threads::Threads dl)
 
 # Keep the original CMake target and local runner name. Deploy a regular
 # executable so copying just runtime_tests never leaves a dangling link.

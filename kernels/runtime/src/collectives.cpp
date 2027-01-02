@@ -54,12 +54,13 @@ static hm_engine_status_t gather_bytes(Engine &e, const RawGather &g) {
     return map_t_at(rc,"allgather",g.bytes[e.cfg.rank],0);
 }
 
-bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort) {
+bool wait_ready(const uint64_t *signal, uint64_t ticket, const std::atomic<bool> *abort,
+                uint32_t timeout_ms) {
     using Clock = std::chrono::steady_clock;
-    auto deadline = Clock::now()+std::chrono::seconds(30);
+    auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     do {
         for (unsigned spin = 0; spin < 256; ++spin) {
-            auto seen = __atomic_load_n(signal,__ATOMIC_ACQUIRE);
+            auto seen = __atomic_load_n(signal, __ATOMIC_ACQUIRE);
             if (seen >= ticket) return seen != HM_RDMA_SIGNAL_ERROR;
 #if defined(__x86_64__)
             _mm_pause();
@@ -265,7 +266,13 @@ hm_engine_status_t drain_reduction(Engine &e) {
 void stop_prefill_worker(Engine &e) {
     auto &w = e.worker;
     if (!w.thread.joinable()) return;
-    (void)drain_reduction(e);
+    if (e.cp) e.cp->abort();
+    const auto state = w.state.load();
+    if (state == Worker::Posted) {
+        (void)drain_reduction(e);
+    } else if (state == Worker::Acquire || state == Worker::Async || state == Worker::Graph) {
+        w.state.wait(state);
+    }
     w.state.store(Worker::Stop);
     w.state.notify_one();
     w.thread.join();

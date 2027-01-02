@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "occupancy.hpp"
 #include "packed.hpp"
 #include "grouped.hpp"
 #include "selection.hpp"
@@ -801,6 +802,26 @@ __global__ void moe_fast_quant(hm_moe p, unsigned *err) {
         quant_group(expand(p.x[i * 32 + threadIdx.x % 32]), static_cast<Group *>(p.groups)[i], err);
 }
 
+/* F5 (M<=8 persistent_fast): route_row and input quantization are data-independent.
+ * Block 0 computes exact top-6 routes; remaining blocks quantize p.x into p.groups. */
+template <unsigned MaxRows>
+__global__ void moe_fast_route_and_quant(hm_moe p, const float *logits, const float *bias,
+                                         unsigned *ids, float *routes, bool rounded,
+                                         unsigned *err) {
+    __shared__ float raw[MaxRows][512];
+    if (blockIdx.x == 0) {
+        unsigned r = threadIdx.x / 32;
+        if (r < p.m)
+            route_row<false>(logits, bias, ids, routes, nullptr, r, p.experts, raw[r], err,
+                             rounded);
+        return;
+    }
+    unsigned waves = blockDim.x / 32;
+    unsigned i = (blockIdx.x - 1) * waves + threadIdx.x / 32;
+    if (i < p.m * (p.k / 32))
+        quant_group(expand(p.x[i * 32 + threadIdx.x % 32]), static_cast<Group *>(p.groups)[i], err);
+}
+
 constexpr unsigned lds_groups = 32768 / sizeof(Group);
 constexpr unsigned moe_lds(unsigned groups) {
     return groups <= lds_groups ? groups * sizeof(Group) : 0;
@@ -1147,7 +1168,10 @@ hm_status_t hm_mxfp4_rows(hm_context c, const void *g, hm_weights w, hm_scales2 
     return launched();
 }
 template <bool Fast>
-static hm_status_t launch_moe(hm_context c, auto p, unsigned blocks) {
+static hm_status_t launch_moe(hm_context c, auto p, unsigned blocks,
+                              const float *logits = nullptr, const float *bias = nullptr,
+                              unsigned *ids = nullptr, float *routes = nullptr,
+                              bool rounded = false) {
     if (!valid(c) || !aligned(p.x, 2) || !aligned(p.expert, alignof(hm_expert)) ||
         !aligned(p.ids, 4) || !aligned(p.routes, 4) || !aligned(p.y, 4) || !aligned(p.groups) ||
         !p.m || p.m > 16 || p.experts < 6 || p.experts > 512 || !p.k || p.k % 32 || !p.hidden ||
@@ -1156,7 +1180,27 @@ static hm_status_t launch_moe(hm_context c, auto p, unsigned blocks) {
         return HM_INVALID_ARGUMENT;
     if constexpr (Fast) {
         unsigned k = p.k / 32, h = p.hidden / 32;
-        moe_fast_quant<<<(p.m * k + 3) / 4, 128, 0, stream(c)>>>(p, c.device_error);
+        if (logits) {
+            if (p.m == 1) {
+                moe_fast_route_and_quant<1>
+                    <<<1 + (k + 3) / 4, 128, 0, stream(c)>>>(p, logits, bias, ids, routes, rounded,
+                                                             c.device_error);
+            } else {
+                unsigned threads = p.m <= 4 ? 128 : 256;
+                unsigned waves = threads / 32;
+                unsigned quant_blocks = (p.m * k + waves - 1) / waves;
+                if (p.m <= 4)
+                    moe_fast_route_and_quant<4>
+                        <<<1 + quant_blocks, 128, 0, stream(c)>>>(p, logits, bias, ids, routes,
+                                                                  rounded, c.device_error);
+                else
+                    moe_fast_route_and_quant<8>
+                        <<<1 + quant_blocks, 256, 0, stream(c)>>>(p, logits, bias, ids, routes,
+                                                                  rounded, c.device_error);
+            }
+        } else {
+            moe_fast_quant<<<(p.m * k + 3) / 4, 128, 0, stream(c)>>>(p, c.device_error);
+        }
         if (launched() != HM_OK) return HM_HIP_ERROR;
         dim3 grid((p.k + 63) / 64, p.m);
         bool reuse_shared = p.m >= 2 && p.m <= 8;
@@ -1190,6 +1234,9 @@ static hm_status_t launch_moe(hm_context c, auto p, unsigned blocks) {
             return launched();
         });
     }
+    const unsigned max_coop =
+        max_cooperative_blocks(kMoePersistentVgpr, kMoePersistentLds, 128u, HM_TARGET_WGPS);
+    if (!max_coop || blocks > max_coop) return HM_INVALID_ARGUMENT;
     void *args[] = {&p, &c.device_error};
     return hipLaunchCooperativeKernel(reinterpret_cast<const void *>(persistent<false>), dim3(blocks),
                                       dim3(128), args, 0, stream(c)) == hipSuccess
@@ -1205,6 +1252,27 @@ hm_status_t hm_moe_persistent_fast(hm_context c, hm_moe p, unsigned blocks) {
 hm_status_t hm_moe_persistent_fast_u2(hm_context c, hm_moe_u2 p, unsigned blocks) {
     if (!aligned(p.routed, alignof(hm_expert_u2))) return HM_INVALID_ARGUMENT;
     return launch_moe<true>(c, U2<hm_moe>{p.base, p.routed}, blocks);
+}
+hm_status_t hm_moe_persistent_fast_route(hm_context c, const float *logits, const float *bias,
+                                         unsigned *ids, float *routes, hm_moe p, unsigned blocks,
+                                         int round_bf16) {
+    if (!p.m || p.m > 8 || !aligned(logits, 4) || !aligned(bias, 4) ||
+        (round_bf16 != 0 && round_bf16 != 1))
+        return HM_INVALID_ARGUMENT;
+    p.ids = ids;
+    p.routes = routes;
+    return launch_moe<true>(c, p, blocks, logits, bias, ids, routes, round_bf16 != 0);
+}
+hm_status_t hm_moe_persistent_fast_route_u2(hm_context c, const float *logits, const float *bias,
+                                            unsigned *ids, float *routes, hm_moe_u2 p,
+                                            unsigned blocks, int round_bf16) {
+    if (!p.base.m || p.base.m > 8 || !aligned(logits, 4) || !aligned(bias, 4) ||
+        !aligned(p.routed, alignof(hm_expert_u2)) || (round_bf16 != 0 && round_bf16 != 1))
+        return HM_INVALID_ARGUMENT;
+    p.base.ids = ids;
+    p.base.routes = routes;
+    return launch_moe<true>(c, U2<hm_moe>{p.base, p.routed}, blocks, logits, bias, ids, routes,
+                            round_bf16 != 0);
 }
 
 size_t hm_moe_grouped_scratch_bytes(unsigned m, unsigned k, unsigned h, unsigned experts) {
@@ -1635,35 +1703,47 @@ __device__ __forceinline__ void build_schedule(const auto &p, const unsigned *id
     }
 }
 
+/* F5 (dedup): schedule build and activation quantization are data-independent.
+ * Block 0 builds the validated schedule; remaining blocks quantize p.x into s.input. */
 template <unsigned Rows, bool Split>
-__global__ void dedup_schedule(auto p, unsigned *err) {
-    __shared__ unsigned ids[8 * Rows];
-    unsigned t = threadIdx.x;
-    if (t < p.m * p.topk) ids[t] = p.ids[t];
-    build_schedule<Rows, Split>(p, ids, p.routes, err);
-}
-
-__global__ void route_schedule(hm_moe_dedup p, const float *logits, const float *bias,
-                               unsigned *ids, float *routes, bool rounded, unsigned *err) {
-    unsigned t = threadIdx.x, r = t / 32;
-    __shared__ float raw[8][512], weights[8 * 6];
-    __shared__ unsigned selected[8 * 6];
-    if (r < p.m)
-        route_row<false>(logits, bias, selected, weights, nullptr, r, p.experts, raw[r], err, rounded);
-    // The schedule's first LDS barrier publishes all active waves' routes.
-    // Write the caller's outputs once, without reading them back here.
-    build_schedule<16, false>(p, selected, weights, err);
-    if (t < 6 * p.m) {
-        ids[t] = selected[t];
-        routes[t] = weights[t];
+__global__ void dedup_schedule_and_quant(auto p, unsigned *err) {
+    if (blockIdx.x == 0) {
+        __shared__ unsigned ids[8 * Rows];
+        unsigned t = threadIdx.x;
+        if (t < p.m * p.topk) ids[t] = p.ids[t];
+        build_schedule<Rows, Split>(p, ids, p.routes, err);
+        return;
     }
-}
-
-template <unsigned Rows>
-__global__ void dedup_quant(hm_moe_dedup p, unsigned *err) {
-    unsigned i = blockIdx.x * 4 + threadIdx.x / 32;
+    unsigned waves = blockDim.x / 32;
+    unsigned i = (blockIdx.x - 1) * waves + threadIdx.x / 32;
     if (i < p.m * (p.k / 32))
         quant_group(expand(p.x[i * 32 + threadIdx.x % 32]), DecodeScratch<Rows>(p).input[i], err);
+}
+
+/* F5 (route + schedule + quant, raw & U2): Block 0 routes top-6 and builds the
+ * schedule; remaining blocks quantize p.x into DecodeScratch<16>::input. */
+__global__ void route_schedule_and_quant(auto p, const float *logits, const float *bias,
+                                         unsigned *ids, float *routes, bool rounded,
+                                         unsigned *err) {
+    __shared__ float raw[8][512], weights[8 * 6];
+    __shared__ unsigned selected[8 * 6];
+    if (blockIdx.x == 0) {
+        unsigned t = threadIdx.x, r = t / 32;
+        if (r < p.m)
+            route_row<false>(logits, bias, selected, weights, nullptr, r, p.experts, raw[r], err,
+                             rounded);
+        // The schedule's first LDS barrier publishes all active waves' routes.
+        // Write the caller's outputs once, without reading them back here.
+        build_schedule<16, false>(p, selected, weights, err);
+        if (t < 6 * p.m) {
+            ids[t] = selected[t];
+            routes[t] = weights[t];
+        }
+        return;
+    }
+    unsigned i = (blockIdx.x - 1) * 8 + threadIdx.x / 32;
+    if (i < p.m * (p.k / 32))
+        quant_group(expand(p.x[i * 32 + threadIdx.x % 32]), DecodeScratch<16>(p).input[i], err);
 }
 
 // A short list can hold more consecutive K groups per job in the same
@@ -1950,13 +2030,15 @@ static hm_status_t launch_dedup(hm_context c, auto p, const float *logits = null
         return HM_INVALID_ARGUMENT;
     auto run = [&]<unsigned M, unsigned Size = 16>() {
         constexpr bool split = M == 3;
+        constexpr unsigned sched_threads = Size == 16 ? 256 : 512;
+        constexpr unsigned sched_waves = sched_threads / 32;
+        const unsigned quant_blocks = (p.m * (p.k / 32) + sched_waves - 1) / sched_waves;
         if (logits)
-            route_schedule<<<1, 256, 0, stream(c)>>>(p, logits, bias, ids, routes, rounded,
-                                                     c.device_error);
+            route_schedule_and_quant<<<1 + (p.m * (p.k / 32) + 7) / 8, 256, 0, stream(c)>>>(
+                p, logits, bias, ids, routes, rounded, c.device_error);
         else
-            dedup_schedule<Size, split><<<1, Size == 16 ? 256 : 512, 0, stream(c)>>>(p, c.device_error);
-        if (launched() != HM_OK) return HM_HIP_ERROR;
-        dedup_quant<Size><<<(p.m * (p.k / 32) + 3) / 4, 128, 0, stream(c)>>>(p, c.device_error);
+            dedup_schedule_and_quant<Size, split>
+                <<<1 + quant_blocks, sched_threads, 0, stream(c)>>>(p, c.device_error);
         if (launched() != HM_OK) return HM_HIP_ERROR;
         auto project = [&]<bool First>() {
             unsigned n = First ? p.hidden : p.k;
@@ -2019,6 +2101,19 @@ hm_status_t hm_topk6_dedup_schedule(hm_context c, const float *logits, const flo
     p.ids = ids;
     p.routes = routes;
     return launch_dedup<bench::Load::nt>(c, p, logits, bias, ids, routes, round_bf16);
+}
+
+hm_status_t hm_topk6_dedup_schedule_u2(hm_context c, const float *logits, const float *bias,
+                                      unsigned *ids, float *routes, hm_moe_dedup_u2 p,
+                                      int round_bf16) {
+    if (p.base.m < 2 || p.base.m > 8 || p.base.topk != 6 || !aligned(logits, 4) ||
+        !aligned(bias, 4) || !aligned(p.routed, alignof(hm_expert_u2)) ||
+        (round_bf16 != 0 && round_bf16 != 1))
+        return HM_INVALID_ARGUMENT;
+    p.base.ids = ids;
+    p.base.routes = routes;
+    return launch_dedup<bench::Load::nt>(c, U2<hm_moe_dedup>{p.base, p.routed}, logits, bias, ids,
+                                         routes, round_bf16);
 }
 
 hm_status_t hm::bench::dedup(hm_context c, hm_moe_dedup p, Load mode, bool split_k) {

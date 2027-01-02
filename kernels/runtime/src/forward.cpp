@@ -2,10 +2,15 @@
 
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <optional>
 #include <vector>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 namespace hmrt {
 
@@ -210,6 +215,24 @@ bool EngramPrefetch::Job::wait(unsigned layer, unsigned end) {
     }
 }
 
+bool EngramPrefetch::Job::wait_bounded(unsigned layer, unsigned end, uint32_t timeout_ms,
+                                       const std::atomic<bool> *abort) {
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        for (unsigned spin = 0; spin < 256u; ++spin) {
+            if (abort && abort->load(std::memory_order_acquire)) return false;
+            const int n = ready[layer].load(std::memory_order_acquire);
+            if (n < 0) return false;
+            if (unsigned(n) >= end) return true;
+#if defined(__x86_64__)
+            _mm_pause();
+#endif
+        }
+        if (Clock::now() >= deadline) return false;
+    }
+}
+
 hm_engine_status_t EngramPrefetch::start(Engine &e, Gather gather, std::span<uint8_t> test_landing) {
     if (worker.joinable() || !gather) return HM_ENGINE_E_PROTOCOL;
     uint8_t *host = test_landing.data(), *dev = nullptr;
@@ -321,7 +344,8 @@ hm_engine_status_t apply_engram(Engine &e, int layer_idx, const TensorRef &wkv,
             const uint64_t *guard = nullptr;
             auto status = e.cp->wait_engram(e,layer_idx,&guard);
             if (status != HM_ENGINE_OK) return status;
-            ops::dequant_engram_rows(nullptr,e.eng_embed,cnt,e.decode,layer_idx,guard);
+            status = e.cp->enqueue_dequant_engram(e,nullptr,e.eng_embed,cnt,e.decode,layer_idx,guard);
+            if (status != HM_ENGINE_OK) return status;
         } else {
             if (!prefetch.wait(layer_idx,base+r0+cnt)) return HM_ENGINE_E_LOAD;
             ops::dequant_engram_rows(all_payloads+size_t(r0)*8*HM_ENGRAM_ROW_SLOT_BYTES,e.eng_embed,cnt);
@@ -632,22 +656,11 @@ static hm_engine_status_t cache_boundary(Engine &e, unsigned layer) {
 
 static hm_engine_status_t pack_window(Engine &e, const ModelWeights::LayerW &L, int layer,
                                       unsigned base, unsigned rows) {
-    auto ctx = ctx_of(e);
-    if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.kv_full), bf_ptr(L.kv_norm),
-                        reinterpret_cast<hm_bf16 *>(e.kv_full), rows, kKVDim, 1e-20f) != HM_OK)
-        return HM_ENGINE_E_HIP;
-    ops::rope_apply(e.kv_full, (e.row_pos_dev + base), rows, kKVDim, kRopeDim, layer, 0);
-    // DFly reads the rotated BF16 latent, including its last 64 channels.
-    // Stage all candidate rows and publish only the committed span after verification.
-    if (e.weights().dfly && (layer == 28 || layer == 32 || layer == 36)) {
-        auto *dst = e.dfly_staged + (size_t((layer-28)/4)*kMaxRows+base)*kKVDim;
-        if (hipMemcpyAsync(dst, e.kv_full, size_t(rows)*kKVDim*2, hipMemcpyDeviceToDevice,
-                           static_cast<hipStream_t>(e.stream)) != hipSuccess) return HM_ENGINE_E_HIP;
-    }
-    if (hm_window_kv_quant_fp8(ctx, reinterpret_cast<hm_bf16 *>(e.kv_full), e.packed_qkv, rows) !=
-        HM_OK)
-        return HM_ENGINE_E_HIP;
-    return HM_ENGINE_OK;
+    uint16_t *dfly_dst = (e.weights().dfly && (layer == 28 || layer == 32 || layer == 36))
+        ? e.dfly_staged + (size_t((layer - 28) / 4) * kMaxRows + base) * kKVDim
+        : nullptr;
+    return ops::pack_window_fused(e.kv_full, bf_ptr(L.kv_norm), e.row_pos_dev + base, rows, layer,
+                                  e.packed_qkv, dfly_dst);
 }
 
 // These rows supply only window keys for the first live query. The previous
@@ -696,25 +709,32 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
             hm_bf16_gemm_pair_bf16(ctx,x_norm,bf_ptr(L.wq_a),bf_ptr(L.wkv),e.qr_full,e.kv_full,
                                    rows,kQLora,kKVDim,kHidden);
         if (rc != HM_OK) return HM_ENGINE_E_HIP;
+        uint16_t *dfly_dst = (e.weights().dfly && (layer == 28 || layer == 32 || layer == 36))
+            ? e.dfly_staged + (size_t((layer - 28) / 4) * kMaxRows + base) * kKVDim
+            : nullptr;
+        st = ops::qnorm_and_pack_window(e.qr_full, bf_ptr(L.q_norm), e.kv_full, bf_ptr(L.kv_norm),
+                                        e.row_pos_dev + base, rows, layer, e.packed_qkv, dfly_dst);
+        if (st != HM_ENGINE_OK) return st;
+        st = linear_bf16_to_bf16(e, e.qr_full, L.wq_b, L.wq_b_fp8 ? &L.wq_b_scale : nullptr, rows,
+                                 e.q_buf, slice.original);
+        if (st != HM_ENGINE_OK) return st;
     } else {
         st = gather_topk(e,L.wq_a,L.wq_a_fp8 ? &L.wq_a_scale : nullptr,x_norm,rows,e.qr_full,kQLora,
                          ShardSplit::Block32,slice.original);
         if (st != HM_ENGINE_OK) return st;
-    }
-    if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.qr_full), bf_ptr(L.q_norm),
-                        reinterpret_cast<hm_bf16 *>(e.qr_full), rows, kQLora, 1e-20f) != HM_OK)
-        return HM_ENGINE_E_HIP;
-    st = linear_bf16_to_bf16(e, e.qr_full, L.wq_b, L.wq_b_fp8 ? &L.wq_b_scale : nullptr, rows,
-                             e.q_buf,slice.original);
-    if (st != HM_ENGINE_OK) return st;
-    /* shared 512-d latent KV + window packed copy */
-    if (!paired) {
+        if (hm_rmsnorm_bf16(ctx, reinterpret_cast<hm_bf16 *>(e.qr_full), bf_ptr(L.q_norm),
+                            reinterpret_cast<hm_bf16 *>(e.qr_full), rows, kQLora, 1e-20f) != HM_OK)
+            return HM_ENGINE_E_HIP;
+        st = linear_bf16_to_bf16(e, e.qr_full, L.wq_b, L.wq_b_fp8 ? &L.wq_b_scale : nullptr, rows,
+                                 e.q_buf,slice.original);
+        if (st != HM_ENGINE_OK) return st;
+        /* shared 512-d latent KV + window packed copy */
         st = gather_topk(e,L.wkv,L.wkv_fp8 ? &L.wkv_scale : nullptr,x_norm,rows,
                          e.kv_full,kKVDim,ShardSplit::Kv,slice.original);
         if (st != HM_ENGINE_OK) return st;
+        st = pack_window(e,L,layer,base,rows);
+        if (st != HM_ENGINE_OK) return st;
     }
-    st = pack_window(e,L,layer,base,rows);
-    if (st != HM_ENGINE_OK) return st;
     /* indexer q/weights for source layers (only needed when any run exceeds kIndexTopK) */
     bool need_idx_q = false;
     if (idx_src && cr > 0) {
@@ -816,11 +836,22 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
         };
         uint32_t w_start = p0 >= uint32_t(kWindow - 1) ? p0 - uint32_t(kWindow - 1) : 0;
         uint32_t w_end = p0 + cnt - 1;
-        if (!graph) {
-            uint8_t *ring = e.window_ring +
-                            ((size_t(slot) * kLayers + size_t(layer)) * kWindow) * kWindowBytes;
-            auto *save = e.plan.spec_verify && !e.plan.slots[run.slot_index].kind && cnt > 1
-                ? e.spec_snap + (size_t(layer)*kSpecBatchRows + r0)*kWindowBytes : nullptr;
+        uint8_t *ring = e.window_ring +
+                        ((size_t(slot) * kLayers + size_t(layer)) * kWindow) * kWindowBytes;
+        auto *save = e.plan.spec_verify && !e.plan.slots[run.slot_index].kind && cnt > 1
+            ? e.spec_snap + (size_t(layer)*kSpecBatchRows + r0)*kWindowBytes : nullptr;
+        bool has_prefix_capture = false;
+        for (auto [end,id] : seq->captures) {
+            if (end > p0 && end <= p0+cnt) { has_prefix_capture = true; break; }
+        }
+        uint32_t n_run_est = cr > 0 ? (w_end + 1) / uint32_t(cr) : 0;
+        uint32_t win_span_est = w_end - w_start + 1;
+        uint32_t total_width_est = win_span_est + n_run_est;
+        const bool defer_window_m1 = !graph && !has_prefix_capture && cnt == 1u;
+        const bool defer_window_shared = !graph && !has_prefix_capture && cnt > 1u &&
+            cnt <= kAttnBatchRows && total_width_est <= kSoloKvWidth &&
+            (total_width_est <= 2 * kAttnBatchRows || (stable && n_run_est <= cnt * kIndexTopK));
+        if (!graph && !defer_window_m1 && !defer_window_shared) {
             ops::window_build_temp(e.window_tmp, ring, e.packed_qkv + size_t(r0) * kWindowBytes,
                                    w_start, p0, cnt, save);
             // At a page boundary the last 128 consecutive rows are in ring order.
@@ -960,15 +991,27 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
         uint32_t total_width = win_span + n_run;
         if (cnt > 1 && cnt <= kAttnBatchRows && total_width <= kSoloKvWidth &&
             (total_width <= 2*kAttnBatchRows || (stable && n_run <= cnt*kIndexTopK))) {
-            ops::attention_kv_build(e.window_tmp, win_span, e.kv_pages,
-                                    e.page_table_dev + size_t(slot) * kPageTableStride,
-                                    e.kv_page_slot_count, src_kind, nullptr, n_run,
-                                    bank, map,reuse);
             uint32_t stride = std::min<uint32_t>(w_end + 1, kWindow) +
                               std::min<uint32_t>(n_run, kIndexTopK);
             const auto *picks = n_run > kIndexTopK ? e.topk_pos + size_t(base+r0)*kIndexTopK : nullptr;
-            ops::shared_kv_indices(e.attn_idx_batch, e.row_pos_dev + base + r0, cnt, stride,
-                                   w_start, win_span, uint32_t(cr), picks, map);
+            if (defer_window_shared) {
+                ops::attention_kv_build_direct(ring, e.packed_qkv + size_t(r0) * kWindowBytes,
+                                               w_start, p0, cnt, save, e.kv_pages,
+                                               e.page_table_dev + size_t(slot) * kPageTableStride,
+                                               e.kv_page_slot_count, src_kind, n_run, bank, map,
+                                               reuse);
+                ops::ring_update_and_shared_indices(ring, e.packed_qkv + size_t(r0) * kWindowBytes,
+                                                    p0, cnt, e.attn_idx_batch,
+                                                    e.row_pos_dev + base + r0, stride, w_start,
+                                                    win_span, uint32_t(cr), picks, map);
+            } else {
+                ops::attention_kv_build(e.window_tmp, win_span, e.kv_pages,
+                                        e.page_table_dev + size_t(slot) * kPageTableStride,
+                                        e.kv_page_slot_count, src_kind, nullptr, n_run,
+                                        bank, map,reuse);
+                ops::shared_kv_indices(e.attn_idx_batch, e.row_pos_dev + base + r0, cnt, stride,
+                                       w_start, win_span, uint32_t(cr), picks, map);
+            }
             hm_attention pa{};
             pa.q = reinterpret_cast<const hm_bf16 *>(e.q_buf + size_t(r0) * local_heads * kHeadDim);
             pa.kv = reinterpret_cast<const hm_bf16 *>(bank);
@@ -1042,10 +1085,18 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
                 const int32_t *topk = topk_n
                     ? reinterpret_cast<const int32_t *>(e.topk_pos + size_t(base + r) * kIndexTopK)
                     : nullptr;
-                ops::attention_kv_build(wptr, win_count, e.kv_pages,
-                                        e.page_table_dev + size_t(slot) * kPageTableStride,
-                                        e.kv_page_slot_count, src_kind, topk, topk_n, bank,
-                                        map,reuse);
+                if (defer_window_m1) {
+                    ops::decode_kv_prep_m1(ring, e.packed_qkv + size_t(r) * kWindowBytes, win_start,
+                                           pos, e.kv_pages,
+                                           e.page_table_dev + size_t(slot) * kPageTableStride,
+                                           e.kv_page_slot_count, src_kind, topk, topk_n, bank, map,
+                                           reuse);
+                } else {
+                    ops::attention_kv_build(wptr, win_count, e.kv_pages,
+                                            e.page_table_dev + size_t(slot) * kPageTableStride,
+                                            e.kv_page_slot_count, src_kind, topk, topk_n, bank,
+                                            map,reuse);
+                }
                 hm_attention pa{};
                 pa.q = reinterpret_cast<const hm_bf16 *>(e.q_buf + size_t(r) * local_heads * kHeadDim);
                 pa.kv = reinterpret_cast<const hm_bf16 *>(bank);
@@ -1172,10 +1223,10 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
                 if (rc != HM_OK) return HM_ENGINE_E_HIP;
             }
         } else {
-            // The fused schedule takes raw routed weights and the text bias.
-            // Image rows keep their per-row bias, including on U2 shards.
-            bool fused = !L.experts_u2_dev && !e.plan.n_image_rows && rows >= 2 && slice.original <= 8;
-            if (!fused)
+            // F5: Fuse routing + schedule/quant on both raw and U2 shards when text-only.
+            const bool fused_dedup = !e.plan.n_image_rows && rows >= 2 && slice.original <= 8;
+            const bool fused_m1 = !e.plan.n_image_rows && rows == 1 && slice.original == 1;
+            if (!fused_dedup && !fused_m1)
                 ops::moe_route(logits,L.gate_bias_all,L.gate_bias_vl_all,e.row_kind_dev+base,rows,
                                experts,topk,e.gate_ids,e.gate_routes);
             for (uint32_t r0 = 0, cnt; r0 < rows; r0 += cnt) {
@@ -1186,10 +1237,15 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
                                     e.gate_ids + size_t(r0)*topk, e.gate_routes + size_t(r0)*topk,
                                     e.moe_dedup_scratch, e.moe_dedup_bytes, partial + size_t(r0)*kHidden,
                                     cnt, kHidden, kMoeInter/3, experts, topk};
-                    auto rc = fused ? hm_topk6_dedup_schedule(ctx,logits,L.gate_bias_all,
-                                                              e.gate_ids,e.gate_routes,md,0) :
-                              L.experts_u2_dev ? hm_moe_decode_dedup_u2(ctx,{md,L.experts_u2_dev}) :
-                                                 hm_moe_decode_dedup(ctx,md);
+                    auto rc = fused_dedup
+                        ? (L.experts_u2_dev
+                               ? hm_topk6_dedup_schedule_u2(ctx, logits, L.gate_bias_all,
+                                                            e.gate_ids, e.gate_routes,
+                                                            {md, L.experts_u2_dev}, 0)
+                               : hm_topk6_dedup_schedule(ctx, logits, L.gate_bias_all, e.gate_ids,
+                                                         e.gate_routes, md, 0))
+                        : (L.experts_u2_dev ? hm_moe_decode_dedup_u2(ctx, {md, L.experts_u2_dev})
+                                            : hm_moe_decode_dedup(ctx, md));
                     if (rc != HM_OK) return HM_ENGINE_E_HIP;
                     continue;
                 }
@@ -1205,9 +1261,17 @@ static hm_engine_status_t do_ffn(Engine &e, ModelWeights::LayerW &L, uint32_t ro
                 p.hidden = kMoeInter / 3;
                 p.experts = experts;
                 p.poll_limit = 10000000u;
-                hm_status_t mst = L.experts_u2_dev ?
-                    hm_moe_persistent_fast_u2(ctx,{p,L.experts_u2_dev},e.moe_coop_blocks) :
-                    hm_moe_persistent_fast(ctx,p,e.moe_coop_blocks);
+                hm_status_t mst = fused_m1
+                    ? (L.experts_u2_dev
+                           ? hm_moe_persistent_fast_route_u2(ctx, logits, L.gate_bias_all,
+                                                             e.gate_ids, e.gate_routes,
+                                                             {p, L.experts_u2_dev},
+                                                             e.moe_coop_blocks, 0)
+                           : hm_moe_persistent_fast_route(ctx, logits, L.gate_bias_all, e.gate_ids,
+                                                          e.gate_routes, p, e.moe_coop_blocks, 0))
+                    : (L.experts_u2_dev
+                           ? hm_moe_persistent_fast_u2(ctx, {p, L.experts_u2_dev}, e.moe_coop_blocks)
+                           : hm_moe_persistent_fast(ctx, p, e.moe_coop_blocks));
                 if (mst != HM_OK) return HM_ENGINE_E_HIP;
             }
         }
@@ -1322,11 +1386,24 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
                 ops::hc_mean(cur,n,e.main_hidden+size_t(base)*kMtpLayers*kHidden,
                              unsigned(layer-37)*kHidden,kMtpLayers*kHidden);
             auto &fn = ffn ? L.hc_ffn_fn : L.hc_attn_fn;
-            auto st = project_hc(e,cur,fn,n,source.original);
-            if (st != HM_ENGINE_OK) return st;
-            if (hm_mhc_sinkhorn_fp32(ctx,e.hc_mix,f32_ptr(ffn ? L.hc_ffn_scale : L.hc_attn_scale),
-                                     f32_ptr(ffn ? L.hc_ffn_base : L.hc_attn_base),mix,n) != HM_OK)
-                return HM_ENGINE_E_HIP;
+            const bool fuse_hc_sink = fn.replicated && fn.rows == 24u && n <= 8u &&
+                                      source.original <= 8u && !(n == 1u && source.original > 1u);
+            hm_engine_status_t st;
+            if (fuse_hc_sink) {
+                st = ops::hc_proj_sinkhorn(cur, f32_ptr(fn), n,
+                                           f32_ptr(ffn ? L.hc_ffn_scale : L.hc_attn_scale),
+                                           f32_ptr(ffn ? L.hc_ffn_base : L.hc_attn_base),
+                                           e.hc_mix, mix, e.hc_partial, e.hc_counters);
+                if (st != HM_ENGINE_OK) return st;
+            } else {
+                st = project_hc(e, cur, fn, n, source.original);
+                if (st != HM_ENGINE_OK) return st;
+                if (hm_mhc_sinkhorn_fp32(ctx, e.hc_mix,
+                                         f32_ptr(ffn ? L.hc_ffn_scale : L.hc_attn_scale),
+                                         f32_ptr(ffn ? L.hc_ffn_base : L.hc_attn_base), mix,
+                                         n) != HM_OK)
+                    return HM_ENGINE_E_HIP;
+            }
             st = normalize();
             if (st != HM_ENGINE_OK) return st;
             return ffn ? do_ffn(e,L,n,x,base,direct,reserved,source)
@@ -1369,7 +1446,9 @@ static hm_engine_status_t target_stage(Engine &e, TargetBatch &batch, const Yoco
         }
         if (st != HM_ENGINE_OK) return st;
         bool final = ffn && layer == kLayers-1;
-        bool fuse = n >= 64 && (!ffn || !is_engram_layer(layer+1));
+        /* F1a: hm_hc_post_collapse_rmsnorm_bf16 supports rows <= 32 via hc_post_short
+         * with identical BF16 rounding and wave-tree sum order. */
+        bool fuse = n >= 1 && (!ffn || !is_engram_layer(layer+1));
         if (fuse) {
             auto *weight = bf_ptr(!ffn ? L.ffn_norm : final ? w.norm : w.layers[layer+1].attn_norm);
             if (hm_hc_post_collapse_rmsnorm_bf16(ctx,result,cur,mix,weight,next,x,n,kHidden,1e-20f) != HM_OK)
@@ -1513,19 +1592,16 @@ static hm_engine_status_t target_layers(Engine &e, uint32_t rows, std::span<cons
     if (shape >= 0 && e.cp_graph) {
         if (!e.cp) return HM_ENGINE_E_PROTOCOL;
         auto &cp = *e.cp;
-        auto &graph = cp.graphs[shape];
-        if (!graph.exec) {
-            auto status = graph.begin(e.stream);
-            if (status != HM_ENGINE_OK) return status;
-            cp.rows = rows;
-            cp.cursor = 0;
-            cp.capturing = true;
-            status = embed_rows(e,rows);
-            if (status == HM_ENGINE_OK) status = execute();
-            cp.capturing = false;
-            if (status == HM_ENGINE_OK && cp.cursor != kCpOps) status = HM_ENGINE_E_PROTOCOL;
-            status = graph.end(e.stream,status);
-            if (status != HM_ENGINE_OK) return status;
+        if (!cp.ready(shape)) {
+            /* Direct HSA AQL batches replace HIP BatchMemOp graph capture (forbidden on
+             * stock ROCm 7.2). Replaying a full 40-layer step requires every compute
+             * kernel to be registered as an AQL dispatch packet in cp.batches[shape];
+             * never silently fall back to HIP StreamWaitValue or eager HIP streams. */
+            std::fprintf(stderr,
+                         "halomesh_runtime: HALOMESH_CP_GRAPH requires pre-assembled AQL batch "
+                         "for shape %d\n",
+                         shape);
+            return HM_ENGINE_E_PROTOCOL;
         }
         return cp.replay(e,shape,prefetch);
     }
@@ -1614,12 +1690,30 @@ struct HeadProjection {
                 return HM_ENGINE_E_HIP;
         }
         if (!head.greedy) return HM_ENGINE_OK;
-        for (unsigned i = 0; i < head.size; i += current.count) {
-            const float *logits;
-            auto st = load(i,logits);
+        const bool fuse_head_argmax =
+            head.all_greedy && head.size <= 16u && e.w.head_rows == e.w.head.rows &&
+            e.w.head.dtype == DType::BF16 && e.w.head.cols == kHidden &&
+            e.w.head_rows > 0u && e.w.head_rows <= 65535u &&
+            (e.w.head.is_zip3 || (uintptr_t(e.w.head.ptr) & 15u) == 0u);
+        if (fuse_head_argmax) {
+            const auto *src = head.source;
+            const uint16_t *input = e.x_norm + size_t(src[0]) * kHidden;
+            if (src[head.size - 1] - src[0] + 1 != head.size) {
+                ops::gather_rows_bf16(e.x_norm, kHidden, e.group_start_dev, head.size, e.tmp_bf16);
+                input = e.tmp_bf16;
+            }
+            auto st = ops::head_gemv_local_argmax(
+                e.w.head, input, head.size, e.w.head_off, e.tmp_u32,
+                reinterpret_cast<float *>(e.tmp_u32 + head.size), e.hc_counters);
             if (st != HM_ENGINE_OK) return st;
-            ops::logits_local_argmax(logits,current.count,e.w.head_rows,e.w.head_off,
-                                     e.tmp_u32+i,reinterpret_cast<float *>(e.tmp_u32+head.size+i));
+        } else {
+            for (unsigned i = 0; i < head.size; i += current.count) {
+                const float *logits;
+                auto st = load(i,logits);
+                if (st != HM_ENGINE_OK) return st;
+                ops::logits_local_argmax(logits,current.count,e.w.head_rows,e.w.head_off,
+                                         e.tmp_u32+i,reinterpret_cast<float *>(e.tmp_u32+head.size+i));
+            }
         }
         auto st = readback_args(e,head.size);
         if (st != HM_ENGINE_OK) return st;

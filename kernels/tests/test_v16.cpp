@@ -566,6 +566,60 @@ static void hc_fusion() {
     invalid(16, 1.e-20f, x, nullptr);
 }
 
+static void f5_route_quant_abi() {
+    alignas(16) hm_bf16 x[8 * 32]{};
+    alignas(16) hm_expert ex[7]{};
+    alignas(16) hm_expert_u2 u2[6]{};
+    alignas(16) float logits[8 * 6]{}, bias[6]{}, routes[8 * 6]{}, y[8 * 32]{};
+    alignas(16) uint32_t ids[8 * 6]{};
+    alignas(16) uint8_t scratch[65536]{};
+    alignas(4) uint32_t err = 0;
+    hm_context ctx{nullptr, &err};
+
+    hm_moe_dedup d{x, ex, nullptr, nullptr, nullptr, ids, routes, scratch, sizeof(scratch), y,
+                   2, 32, 32, 6, 6};
+    hm_moe_dedup_u2 du{d, u2};
+    /* Reject bad m, topk, round_bf16, null/misaligned routed U2 pointer, bad scratch. */
+    du.base.m = 1;
+    if (hm_topk6_dedup_schedule_u2(ctx, logits, bias, ids, routes, du, 0) != HM_INVALID_ARGUMENT)
+        fail("u2 schedule accepted m=1");
+    du.base.m = 9;
+    if (hm_topk6_dedup_schedule_u2(ctx, logits, bias, ids, routes, du, 0) != HM_INVALID_ARGUMENT)
+        fail("u2 schedule accepted m=9");
+    du.base.m = 2;
+    du.base.topk = 5;
+    if (hm_topk6_dedup_schedule_u2(ctx, logits, bias, ids, routes, du, 0) != HM_INVALID_ARGUMENT)
+        fail("u2 schedule accepted topk=5");
+    du.base.topk = 6;
+    if (hm_topk6_dedup_schedule_u2(ctx, logits, bias, ids, routes, du, 2) != HM_INVALID_ARGUMENT)
+        fail("u2 schedule accepted round_bf16=2");
+    du.routed = nullptr;
+    if (hm_topk6_dedup_schedule_u2(ctx, logits, bias, ids, routes, du, 0) != HM_INVALID_ARGUMENT)
+        fail("u2 schedule accepted null routed");
+    du.routed = u2;
+    du.base.scratch_bytes = 0;
+    if (hm_topk6_dedup_schedule_u2(ctx, logits, bias, ids, routes, du, 0) != HM_INVALID_ARGUMENT)
+        fail("u2 schedule accepted zero scratch");
+
+    /* M=1..8 fused persistent_fast_route & _u2 ABI guards. */
+    hm_moe m{x, ex, ids, routes, scratch, y, 1, 32, 32, 6, 1000};
+    if (hm_moe_persistent_fast_route(ctx, nullptr, bias, ids, routes, m, 160, 0) != HM_INVALID_ARGUMENT ||
+        hm_moe_persistent_fast_route(ctx, logits, nullptr, ids, routes, m, 160, 0) != HM_INVALID_ARGUMENT ||
+        hm_moe_persistent_fast_route(ctx, logits, bias, ids, routes, m, 160, 2) != HM_INVALID_ARGUMENT ||
+        hm_moe_persistent_fast_route(ctx, logits, bias, ids, routes, m, 0, 0) != HM_INVALID_ARGUMENT)
+        fail("persistent_fast_route failed to reject invalid args");
+    m.m = 9;
+    if (hm_moe_persistent_fast_route(ctx, logits, bias, ids, routes, m, 160, 0) != HM_INVALID_ARGUMENT)
+        fail("persistent_fast_route accepted m=9");
+    m.m = 1;
+    if (hm_moe_persistent_fast_route_u2(ctx, logits, bias, ids, routes, {m, nullptr}, 160, 0) !=
+            HM_INVALID_ARGUMENT ||
+        hm_moe_persistent_fast_route_u2(ctx, logits, bias, ids, routes, {m, u2}, 0, 0) !=
+            HM_INVALID_ARGUMENT)
+        fail("persistent_fast_route_u2 failed to reject invalid args");
+    if (err) fail("invalid F5 calls touched device_error");
+}
+
 int main() {
     wave_order();
     bank_map<2>();
@@ -585,4 +639,5 @@ int main() {
     fp8_layout<32, 2>();
     maxima();
     hc_fusion();
+    f5_route_quant_abi();
 }

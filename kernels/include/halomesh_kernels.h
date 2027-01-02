@@ -218,6 +218,12 @@ typedef struct {
     const hm_expert_u2 *routed;
 } hm_moe_grouped_u2;
 hm_status_t hm_moe_persistent_fast_u2(hm_context, hm_moe_u2, uint32_t cooperative_blocks);
+hm_status_t hm_moe_persistent_fast_route(hm_context, const float *logits, const float *bias,
+                                         uint32_t *ids, float *routes, hm_moe p,
+                                         uint32_t cooperative_blocks, int round_bf16);
+hm_status_t hm_moe_persistent_fast_route_u2(hm_context, const float *logits, const float *bias,
+                                            uint32_t *ids, float *routes, hm_moe_u2 p,
+                                            uint32_t cooperative_blocks, int round_bf16);
 hm_status_t hm_moe_decode_dedup_u2(hm_context, hm_moe_dedup_u2);
 hm_status_t hm_moe_grouped_prefill_u2(hm_context, hm_moe_grouped_u2);
 
@@ -348,6 +354,9 @@ hm_status_t hm_zip3_gemm_pair_bf16(hm_context, const hm_bf16 *x, hm_zip3 a, hm_z
 // round_bf16=1 route weights are rounded to BF16 and expanded to FP32.
 hm_status_t hm_topk6_dedup_schedule(hm_context, const float *logits, const float *bias,
                                    uint32_t *ids, float *routes, hm_moe_dedup p, int round_bf16);
+hm_status_t hm_topk6_dedup_schedule_u2(hm_context, const float *logits, const float *bias,
+                                      uint32_t *ids, float *routes, hm_moe_dedup_u2 p,
+                                      int round_bf16);
 
 // Dense scores only, from flat keys or any paged source. Each row has
 // its own length and page table. Supply a separate, 4-byte aligned
