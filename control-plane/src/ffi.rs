@@ -20,7 +20,9 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 use crate::keys::{AuthContext, KeyStore};
 use crate::prefix::{IMAGE_TOKEN_ID, MAX_IMAGE_ROWS, NEMO_PAGE_TOKENS, nemo_request_pages};
-use crate::scheduler::{AdmissionLease, BlockingSink, FabricGate, LeaseTeardown, MAX_SUFFIX_K};
+use crate::scheduler::{
+    AdmissionLease, BlockingSink, FabricGate, LeaseTeardown, MAX_SUFFIX_K, StepGuard,
+};
 use crate::session::{
     DEFAULT_MAX_PARKED_SESSIONS, SessionHasher, SessionKey, SessionRequest, session_state_hash,
     session_ttl,
@@ -1682,7 +1684,7 @@ impl JobQueue {
         F: FnMut(&Job) -> bool,
     {
         let mut state = self.lock();
-        if !state.controls.is_empty() {
+        if state.closed || !state.controls.is_empty() {
             return None;
         }
         let idx = state
@@ -2839,7 +2841,7 @@ impl EngineWorker {
         engine: &EngineHandle,
         engine_health: Option<HmEngineHealthFn>,
         batch: &HmStepBatch,
-        fabric_gate: &FabricGate,
+        _step_guard: StepGuard<'_>,
         broken: &AtomicBool,
         next_step_id: &mut u64,
         ema: &mut EmaState,
@@ -2847,7 +2849,6 @@ impl EngineWorker {
         cb: HmTokenCb,
         cb_ctx: *mut c_void,
     ) -> Result<(), c_int> {
-        let _step_guard = fabric_gate.begin_step();
         let started = Instant::now();
         // SAFETY: `FfiBackend::new` guarantees `ctx` validity and that
         // `step_batch` never unwinds; `batch` and `cb_ctx` are live for the
@@ -3209,7 +3210,7 @@ impl EngineWorker {
                 &self.engine,
                 self.engine_health,
                 &self.batch.batch,
-                &self.fabric_gate,
+                self.fabric_gate.begin_step(),
                 &self.broken,
                 &mut self.next_step_id,
                 &mut self.ema,
@@ -3396,7 +3397,6 @@ impl EngineWorker {
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
     ) {
-        self.expire_parked();
         // Stop backfilling while a Nano prompt waits for the current decodes.
         // A stream of short arrivals must not postpone that prompt forever.
         let draining = self.nano_ring()
@@ -3406,14 +3406,8 @@ impl EngineWorker {
             if self.broken.load(Ordering::Acquire) {
                 break;
             }
-            if !pending_cancels.is_empty() {
+            if !pending_cancels.is_empty() || !self.orphan_cancels.is_empty() {
                 break;
-            }
-            if !self.orphan_cancels.is_empty() {
-                self.flush_orphan_cancels();
-                if self.broken.load(Ordering::Acquire) {
-                    break;
-                }
             }
             let busy = draining || Self::has_active_yoco_prefill(active);
             let Some(mut job) = self
@@ -3483,25 +3477,17 @@ impl EngineWorker {
                 continue;
             }
             if cfg!(feature = "nemo-nano") && self.model_arch == ModelArch::NemoChonk && !resumed {
-                // Parked recurrent state still occupies its owner. A divergent
-                // turn cannot reuse that rank until the old cancel completes.
                 if !self.orphan_cancels.is_empty() {
-                    self.flush_orphan_cancels();
-                    if self.broken.load(Ordering::Acquire) {
-                        Self::complete(job, Err(BackendError::Unavailable));
-                        break;
-                    }
-                    // This job left the queue before the blocking native call.
-                    // Drop the queue lock before running any completion.
-                    let admission = self.queue.lock().check_admission(&job);
-                    if let Err(err) = admission {
+                    // A divergent turn must wait for the native owner. Keep
+                    // its page permit and retry through normal admission.
+                    let mut state = self.queue.lock();
+                    if let Err(err) = state.check_admission(&job) {
+                        drop(state);
                         Self::complete(job, Err(err));
-                        continue;
+                    } else {
+                        state.pending.push_front(job);
                     }
-                    if cancel.load(Ordering::Acquire) {
-                        Self::complete(job, Err(BackendError::Cancelled));
-                        continue;
-                    }
+                    break;
                 }
                 if active.len() + self.parked.len() >= usize::from(HM_ENGINE_WORLD_SIZE) {
                     Self::complete(job, Err(BackendError::Capacity));
@@ -3785,7 +3771,7 @@ impl EngineWorker {
                 &self.engine,
                 self.engine_health,
                 &self.batch.batch,
-                &self.fabric_gate,
+                self.fabric_gate.begin_step(),
                 &self.broken,
                 &mut self.next_step_id,
                 &mut self.ema,
@@ -3858,6 +3844,7 @@ impl EngineWorker {
 
     fn run_decode_batch(
         &mut self,
+        step_guard: StepGuard<'_>,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
     ) {
@@ -3917,7 +3904,7 @@ impl EngineWorker {
             &self.engine,
             self.engine_health,
             &self.batch.batch,
-            &self.fabric_gate,
+            step_guard,
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
@@ -3975,6 +3962,7 @@ impl EngineWorker {
     /// All slots share the ring. Nano can pack one full solo chunk per rank.
     fn run_ring_batch(
         &mut self,
+        step_guard: StepGuard<'_>,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
         cursor: &mut u32,
@@ -4030,7 +4018,7 @@ impl EngineWorker {
                 }
             }
             if count == 0 {
-                self.run_decode_batch(active, pending_cancels);
+                self.run_decode_batch(step_guard, active, pending_cancels);
                 return;
             }
         } else {
@@ -4131,7 +4119,7 @@ impl EngineWorker {
             &self.engine,
             self.engine_health,
             &self.batch.batch,
-            &self.fabric_gate,
+            step_guard,
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
@@ -4170,6 +4158,7 @@ impl EngineWorker {
 
     fn run_prefill_batch(
         &mut self,
+        step_guard: StepGuard<'_>,
         active: &mut Vec<ActiveSeq>,
         pending_cancels: &mut Vec<PendingCancel>,
         cursor: &mut u32,
@@ -4273,7 +4262,7 @@ impl EngineWorker {
             &self.engine,
             self.engine_health,
             &self.batch.batch,
-            &self.fabric_gate,
+            step_guard,
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
@@ -4397,6 +4386,7 @@ impl EngineWorker {
         // Nano cannot prove a live sequence belongs to a different scope.
         // Cancel the target immediately, then drain peers before native revoke.
         let mut waiting: VecDeque<(QueueControl, u64, usize)> = VecDeque::new();
+        let fabric = Arc::clone(&self.fabric_gate);
         let idle_width = if self.nano_ring() {
             self.max_batch_seqs
         } else {
@@ -4569,8 +4559,13 @@ impl EngineWorker {
                     }
                 }
             }
-            self.flush_orphan_cancels();
+            // A native cancel can block. Return to control processing before
+            // admitting any request or advancing an already active peer.
             self.expire_parked();
+            if !self.orphan_cancels.is_empty() && !self.broken.load(Ordering::Acquire) {
+                self.flush_orphan_cancels();
+                continue;
+            }
             if self.queue.is_closed() {
                 self.fail_everything(&mut active, &mut pending_cancels, BackendError::Unavailable);
                 fail_jobs(self.queue.take_all(), BackendError::Unavailable);
@@ -4598,15 +4593,14 @@ impl EngineWorker {
                     continue;
                 }
             }
+            if !self.orphan_cancels.is_empty() {
+                continue;
+            }
             if active.is_empty() {
                 if !pending_cancels.is_empty() {
                     if self.execute_cancels(&mut pending_cancels).is_some() {
                         self.broken.store(true, Ordering::Release);
                     }
-                    continue;
-                }
-                if !self.orphan_cancels.is_empty() {
-                    self.flush_orphan_cancels();
                     continue;
                 }
                 if !waiting.is_empty() {
@@ -4620,6 +4614,35 @@ impl EngineWorker {
                 let _ = self.queue.wait_until_work_or_closed(timeout, idle_width);
                 continue;
             }
+            // Acquire once, before staging. A burst can outlast a revocation,
+            // purge or shutdown. Never wait again between validation and step.
+            let step_guard = fabric.begin_step();
+            if self.broken.load(Ordering::Acquire) {
+                continue;
+            }
+            if step_guard.waited {
+                let state = self.queue.lock();
+                if state.closed || !state.controls.is_empty() {
+                    continue;
+                }
+            }
+            let mut rejected = false;
+            for seq in &mut active {
+                if seq.terminal.is_some() {
+                    continue;
+                }
+                if seq.cancel.load(Ordering::Acquire) {
+                    seq.terminal = Some(Err(BackendError::Cancelled));
+                } else if !seq.job.authorized() {
+                    seq.terminal = Some(Err(BackendError::KeyRevoked));
+                } else {
+                    continue;
+                }
+                rejected = true;
+            }
+            if rejected {
+                continue;
+            }
             let has_decode = active
                 .iter()
                 .any(|seq| seq.prefill_done && seq.terminal.is_none());
@@ -4631,19 +4654,34 @@ impl EngineWorker {
                     && self.mixed_batch_enabled
                     && self.ext.stage_prefill_tokens.is_some());
             if has_prefill && share_ring {
-                self.run_ring_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
+                self.run_ring_batch(
+                    step_guard,
+                    &mut active,
+                    &mut pending_cancels,
+                    &mut prefill_cursor,
+                );
             } else if has_decode && has_prefill {
                 if prefer_prefill {
-                    self.run_prefill_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
+                    self.run_prefill_batch(
+                        step_guard,
+                        &mut active,
+                        &mut pending_cancels,
+                        &mut prefill_cursor,
+                    );
                     prefer_prefill = false;
                 } else {
-                    self.run_decode_batch(&mut active, &mut pending_cancels);
+                    self.run_decode_batch(step_guard, &mut active, &mut pending_cancels);
                     prefer_prefill = true;
                 }
             } else if has_decode {
-                self.run_decode_batch(&mut active, &mut pending_cancels);
+                self.run_decode_batch(step_guard, &mut active, &mut pending_cancels);
             } else {
-                self.run_prefill_batch(&mut active, &mut pending_cancels, &mut prefill_cursor);
+                self.run_prefill_batch(
+                    step_guard,
+                    &mut active,
+                    &mut pending_cancels,
+                    &mut prefill_cursor,
+                );
             }
         }
     }
@@ -5047,6 +5085,15 @@ fn load_revoke_scope_symbol(lib: &DlLibrary) -> Result<HmRevokeScopeFn, String> 
     lib.required_symbol(HM_REVOKE_SCOPE_SYMBOL)
 }
 
+fn load_sampling_symbol(lib: &DlLibrary, gguf: bool) -> Result<Option<HmSetSeqSamplingFn>, String> {
+    let name = c"hm_engine_set_seq_sampling";
+    if cfg!(feature = "nemo-nano") && gguf {
+        lib.required_symbol(name).map(Some)
+    } else {
+        lib.optional_symbol(name)
+    }
+}
+
 fn validate_gguf_config(config: &LiveRuntimeConfig) -> Result<(), String> {
     if config.gguf_shards.is_empty() {
         return Ok(());
@@ -5103,10 +5150,11 @@ impl LiveRuntimeBackend {
         let step_batch: HmStepBatchFn = lib.required_symbol(c"hm_engine_step_batch")?;
         let connect_fabric: HmEngineConnectFabricFn =
             lib.required_symbol(c"hm_engine_connect_fabric")?;
+        let use_gguf = !config.gguf_shards.is_empty();
         let ext = FfiExtensions {
             stage_prefill_tokens: lib.optional_symbol(c"hm_engine_stage_prefill_tokens")?,
             set_seq_images: lib.optional_symbol(c"hm_engine_set_seq_images")?,
-            set_seq_sampling: lib.optional_symbol(c"hm_engine_set_seq_sampling")?,
+            set_seq_sampling: load_sampling_symbol(&lib, use_gguf)?,
             attach_prefix: lib.optional_symbol(c"hm_engine_attach_prefix")?,
             seed_drafts: lib.optional_symbol(c"hm_engine_seed_drafts")?,
             set_text_mode: lib.optional_symbol(c"hm_engine_set_text_mode")?,
@@ -5117,7 +5165,6 @@ impl LiveRuntimeBackend {
             lib.optional_symbol(c"hm_engine_set_seq_images_scoped")?;
         let revoke_scope = load_revoke_scope_symbol(&lib)?;
         let engine_health: Option<HmEngineHealthFn> = lib.optional_symbol(c"hm_engine_health")?;
-        let use_gguf = !config.gguf_shards.is_empty();
         if cfg!(feature = "nemo-nano") && use_gguf && ext.stage_prefill_tokens.is_none() {
             return Err("Nano requires hm_engine_stage_prefill_tokens".to_owned());
         }
@@ -8180,6 +8227,18 @@ mod tests {
         assert_eq!(state.steps, 1, "no cancel/send FFI step on broken state");
         assert_eq!(state.purges, 0, "no purge FFI on broken state");
     }
+    #[test]
+    fn missing_sampling_export_is_fatal_for_live_nano() {
+        let lib = DlLibrary::open("libc.so.6").expect("libc handle");
+        assert!(load_sampling_symbol(&lib, false).unwrap().is_none());
+        let result = load_sampling_symbol(&lib, true);
+        if cfg!(feature = "nemo-nano") {
+            assert!(result.unwrap_err().contains("hm_engine_set_seq_sampling"));
+        } else {
+            assert!(result.unwrap().is_none());
+        }
+    }
+
     #[test]
     fn missing_mandatory_revoke_scope_export_fails_closed() {
         let lib = DlLibrary::open("libc.so.6").expect("libc handle");

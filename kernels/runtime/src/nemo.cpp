@@ -39,13 +39,13 @@ constexpr uint64_t kNemoSequenceStateBytes =
 struct NemoWorkspaceLayout {
     uint64_t off_streams = 0, off_x = 0, off_shortcut = 0, off_cur = 0;
 #if !HM_NEMO_NANO
-    uint64_t off_embed_bf16 = 0;
+    uint64_t off_embed_bf16 = 0, off_expert_rows = 0;
 #endif
     uint64_t off_f32_full = 0, off_f32_temp = 0, off_f32_local = 0;
     uint64_t off_gate_full = 0, off_f32_gate = 0, off_alpha = 0, off_beta = 0;
     uint64_t off_qbuf = 0, off_mixed = 0, off_gdp_out = 0;
     uint64_t off_routed = 0, off_expert_in = 0, off_expert_mid = 0, off_expert_down = 0;
-    uint64_t off_expert_rows = 0, off_idx_w = 0, off_idx_topk = 0;
+    uint64_t off_idx_w = 0, off_idx_topk = 0;
     uint64_t off_idx_scores = 0, off_row_pos = 0, off_row_slot = 0, off_row_tok = 0;
     uint64_t off_runs = 0, off_head_x = 0, off_head_local = 0, off_head_full = 0;
     uint64_t total = 0;
@@ -88,7 +88,9 @@ NemoWorkspaceLayout nemo_workspace_layout() {
     out.off_expert_in = take(rows * nemo::kLatent * 4);
     out.off_expert_mid = take(rows * nemo::kMoeF * 4);
     out.off_expert_down = take(rows * nemo::kLatent * 4);
+#if !HM_NEMO_NANO
     out.off_expert_rows = take(sz_row);
+#endif
     out.off_idx_w = take(rows * nemo::kIdxHeads * 4);
     out.off_idx_topk = take(rows * 2048 * 4);
     out.off_idx_scores = take(32ull << 20);
@@ -696,6 +698,7 @@ hm_engine_status_t nemo_workspace_init(Engine &e) {
     NEMO_SET(cur, float);
 #if !HM_NEMO_NANO
     NEMO_SET(embed_bf16, uint16_t);
+    NEMO_SET(expert_rows, uint32_t);
 #endif
     NEMO_SET(f32_full, float); NEMO_SET(f32_temp, float); NEMO_SET(f32_local, float);
     NEMO_SET(gate_full, float); NEMO_SET(f32_gate, float); NEMO_SET(alpha, float);
@@ -703,7 +706,6 @@ hm_engine_status_t nemo_workspace_init(Engine &e) {
     NEMO_SET(mixed, float); NEMO_SET(gdp_out, float);
     NEMO_SET(routed, float); NEMO_SET(expert_in, float); NEMO_SET(expert_mid, float);
     NEMO_SET(expert_down, float);
-    NEMO_SET(expert_rows, uint32_t);
     NEMO_SET(idx_w, float);
     NEMO_SET(idx_topk, int32_t); NEMO_SET(idx_scores, float);
     NEMO_SET(row_pos, uint32_t); NEMO_SET(row_slot, uint32_t); NEMO_SET(row_tok, uint32_t);

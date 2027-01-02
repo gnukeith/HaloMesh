@@ -126,7 +126,9 @@ struct NemoScratch {
     float *expert_in = nullptr;          // [rows][kLatent] F32 MXFP4 routed input
     float *expert_mid = nullptr;         // [rows][kMoeF] F32 up output -> in-place activation
     float *expert_down = nullptr;        // [rows][kLatent]
+#if !HM_NEMO_NANO
     uint32_t *expert_rows = nullptr;     // [rows]
+#endif
     float *idx_w = nullptr;              // [rows][kIdxHeads] prescaled indexer weights
     int32_t *idx_topk = nullptr;         // [rows][2048] sorted ascending IDs
     float *idx_scores = nullptr;         // [32M] chunk scores
