@@ -343,6 +343,7 @@ uint32_t sample_logits(const float *logits, int n, float temperature, uint32_t t
 void build_distribution(const float *logits, int n, float temperature, uint32_t top_k,
                         float top_p, std::vector<double> &probs);
 uint32_t sample_distribution(const std::vector<double> &probs, Rng &rng);
+uint32_t select_cdf(std::span<const double> weights, double threshold);
 
 struct SampleParams {
     float temperature = 1.0f;
@@ -1166,7 +1167,7 @@ struct Engine {
     std::vector<float> p_raw_buf;
     std::vector<float> p_raw_batch_buf;
     std::vector<float> gather_stage_buf;
-    std::vector<double> p_probs_buf, residual_buf;
+    std::vector<double> p_probs_buf;
     /* Pre-allocated host scratch for zero-alloc DSpine2 Top-K & tail exchanges. */
     std::vector<uint8_t> dspine2_pkt_local, dspine2_pkt_all;
     std::vector<uint32_t> dspine2_rank_ids, dspine2_merged_ids, dspine2_step_ids;

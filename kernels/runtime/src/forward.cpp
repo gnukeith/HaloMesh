@@ -2119,24 +2119,12 @@ static hm_engine_status_t verify_sharded_unfiltered_batch(
                 double rv = e.p_probs_buf[size_t(t)] > q_probs[size_t(t)]
                                 ? e.p_probs_buf[size_t(t)] - q_probs[size_t(t)]
                                 : 0.0;
-                e.residual_buf[size_t(t)] = rv;
+                e.p_probs_buf[size_t(t)] = rv;
                 z += rv;
             }
             if (!(z > 0.0) || !std::isfinite(z)) return HM_ENGINE_E_PROTOCOL;
-            double u = rt.u_res * z, acc = 0.0;
-            uint32_t picked = 0, last = 0;
-            bool found = false;
-            for (int t = 0; t < kVocab; ++t) {
-                double rv = e.residual_buf[size_t(t)];
-                if (rv > 0.0) last = uint32_t(t);
-                acc += rv;
-                if (!found && u < acc) {
-                    picked = uint32_t(t);
-                    found = true;
-                }
-            }
             auto &out = results[rt.slot_index];
-            out.tokens[out.count++] = found ? picked : last;
+            out.tokens[out.count++] = select_cdf(e.p_probs_buf, rt.u_res * z);
         }
         r0 = r1;
     }
@@ -2546,8 +2534,9 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                                                   e.p_probs_buf.end());
                     }
                 }
+                // Each callback rebuilds P. After rejection it owns the row
+                // until the correction draw. Q lives in the sequence.
                 auto &p_probs = e.p_probs_buf;
-                auto &residual = e.residual_buf;
                 const uint32_t want = std::min<uint32_t>(count, remaining);
                 uint32_t r0 = 0;
                 bool stop = false;
@@ -2587,18 +2576,17 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                                     out_accepted = true;
                                     return HM_ENGINE_OK;
                                 }
-                                std::copy(p_probs.begin(), p_probs.end(), residual.begin());
                                 for (uint32_t ci = 0; ci < sq.count; ++ci) {
                                     uint32_t tid = sq.ids[ci];
                                     if (tid < uint32_t(kVocab)) {
-                                        double rv = residual[tid] - sq.probs[ci];
-                                        residual[tid] = rv > 0.0 ? rv : 0.0;
+                                        double rv = p_probs[tid] - sq.probs[ci];
+                                        p_probs[tid] = rv > 0.0 ? rv : 0.0;
                                     }
                                 }
                                 double z = 0.0;
-                                for (int t = 0; t < kVocab; ++t) z += residual[t];
+                                for (int t = 0; t < kVocab; ++t) z += p_probs[t];
                                 if (!(z > 0.0) || !std::isfinite(z)) return HM_ENGINE_E_PROTOCOL;
-                                out_tok = sample_distribution(residual, vrng);
+                                out_tok = select_cdf(p_probs, vrng.uniform01() * z);
                                 out_accepted = false;
                                 return HM_ENGINE_OK;
                             }
@@ -2617,11 +2605,11 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
                             for (int t = 0; t < kVocab; ++t) {
                                 double qv = qp[t];
                                 double rv = p_probs[t] > qv ? p_probs[t] - qv : 0.0;
-                                residual[t] = rv;
+                                p_probs[t] = rv;
                                 z += rv;
                             }
                             if (!(z > 0.0) || !std::isfinite(z)) return HM_ENGINE_E_PROTOCOL;
-                            out_tok = sample_distribution(residual, vrng);
+                            out_tok = select_cdf(p_probs, vrng.uniform01() * z);
                             out_accepted = false;
                             return HM_ENGINE_OK;
                         }

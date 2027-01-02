@@ -368,6 +368,26 @@ static void legacy_distribution(const float *logits, int n, float temperature, u
 }
 
 static void test_sampling() {
+    // Correction draws skip zero mass, including an exact cumulative boundary.
+    const double weights[] = {0., .25, 0., .75, 0.};
+    CHECK(select_cdf(weights, 0.) == 1);
+    CHECK(select_cdf(weights, std::nextafter(.25, 0.)) == 1);
+    CHECK(select_cdf(weights, .25) == 3);
+    CHECK(select_cdf(weights, 1.) == 3);
+    const double tiny[] = {0., std::numeric_limits<double>::denorm_min(), 0.};
+    CHECK(select_cdf(tiny, 0.) == 1);
+    CHECK(select_cdf(tiny, tiny[1]) == 1);
+    // Three half-ulp contributions round away in token order. Reversing the
+    // total moves this seeded draw from token 0 to token 4.
+    const std::vector<double> residual = {.125, 0x1p-56, 0x1p-56, 0x1p-56,
+                                           .125 - 0x1.e1e44cbff2ed7p-4};
+    Rng correction(0xef527a788fbf5c08ULL), expected = correction;
+    CHECK(sample_distribution({0., 0.}, correction) == 0);
+    CHECK(correction.state == expected.state);
+    CHECK(sample_distribution(residual, correction) == 0);
+    CHECK(select_cdf(residual, expected.uniform01() * 0x1.0f0dd9a006894p-3) == 0);
+    CHECK(correction.state == expected.state);
+
     float logits[4] = {1.f, 2.f, 2.f, 0.f};
     Rng rng(1);
     uint32_t tok = 0;

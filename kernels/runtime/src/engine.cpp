@@ -507,7 +507,6 @@ hm_engine_status_t workspace_init(Engine &e) {
     e.emitted_buf.reserve(kSpecMaxRows);
     e.p_raw_buf.resize(kVocab);
     e.p_probs_buf.reserve(kVocab);
-    e.residual_buf.resize(kVocab);
     // The initial selector is invariant. Reuse pinned route staging before the first forward.
     static_assert(kTopK >= 4);
     for (unsigned i = 0; i < rows*4; ++i) e.host_gate_routes[i] = i%4 == 0 ? 1.f : 0.f;

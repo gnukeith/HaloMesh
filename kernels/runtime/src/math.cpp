@@ -675,13 +675,17 @@ uint32_t sample_distribution(const std::vector<double> &probs, Rng &rng) {
     double total = 0.0;
     for (double p : probs) total += p;
     if (!(total > 0.0)) return 0;
-    double u = rng.uniform01() * total;
+    return select_cdf(probs, rng.uniform01() * total);
+}
+
+// Use the same token order as the total, including rounding at boundaries.
+uint32_t select_cdf(std::span<const double> weights, double threshold) {
     double acc = 0.0;
     uint32_t last = 0;
-    for (size_t i = 0; i < probs.size(); ++i) {
-        if (probs[i] > 0.0) last = uint32_t(i);
-        acc += probs[i];
-        if (u < acc) return uint32_t(i);
+    for (size_t i = 0; i < weights.size(); ++i) {
+        if (weights[i] > 0.0) last = uint32_t(i);
+        acc += weights[i];
+        if (threshold < acc) return uint32_t(i);
     }
     return last;
 }
