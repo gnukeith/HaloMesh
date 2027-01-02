@@ -3,10 +3,12 @@
 
 #include "halomesh_runtime.h"
 #include "halomesh_kernels.h"
+#include "halomesh_zip3v2.h"
 #include "halomesh_hmidx.h"
 #include "halomesh_transport.h"
 #include "pipeline.hpp"
 #include "../../hip/packed.hpp"
+#include "../../hip/zip3v2.hpp"
 
 #include <algorithm>
 #include <array>
@@ -233,6 +235,8 @@ struct TensorRef {
     bool scale = false;
     bool is_zip3 = false;
     hm_zip3 zip3{};
+    bool is_zip3_v2 = false;
+    hm_zip3_v2 zip3_v2{};
     hm_scales2 scales2{};
 };
 
@@ -296,6 +300,9 @@ uint32_t sample_logits(const float *logits, int n, float temperature, uint32_t t
 void build_distribution(const float *logits, int n, float temperature, uint32_t top_k,
                         float top_p, std::vector<double> &probs);
 uint32_t sample_distribution(const std::vector<double> &probs, Rng &rng);
+} // namespace hmrt
+#include "sharded_sampling.hpp"
+namespace hmrt {
 
 struct SampleParams {
     float temperature = 1.0f;
@@ -468,7 +475,8 @@ struct SeqState {
     uint32_t pending_draft_count = 0;
     uint32_t pending_drafts[kSpecCompMaxRows] = {};
     bool pending_q_deterministic = false;
-    std::vector<double> pending_q_probs; /* K * kVocab draft distributions */
+    std::vector<double> pending_q_probs; /* legacy fallback; empty on sharded path */
+    ShardedPendingQ pending_q_sharded;   /* compact exact per-rank draft Q distributions */
     std::string pending_utf8;
 };
 
@@ -1108,6 +1116,8 @@ struct TensorSide {
 bool scales2_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t logical,
                   hm_scales2 &view);
 bool zip3_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t logical, hm_zip3 &view);
+bool zip3_v2_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t logical,
+                  hm_zip3_v2 &view);
 bool bind_dfly(ModelWeights &w, uint32_t rank);
 uint8_t storage_unpack(uint32_t storage, const uint8_t *src, uint64_t stored, uint64_t logical,
                        std::vector<uint8_t> &out);
@@ -1128,6 +1138,34 @@ bool spec_greedy(const SampleParams &sp);
 enum class SpecVerifyMode { Greedy, OneHot, Lossless, Missing };
 SpecVerifyMode spec_verify_mode(const SampleParams &sp, bool pending_deterministic,
                                 size_t q_probs_size, uint32_t rows);
+SpecVerifyMode spec_verify_mode(const SampleParams &sp, bool pending_deterministic,
+                                size_t q_probs_size, size_t q_sharded_rows, uint32_t rows);
+hm_engine_status_t sharded_sample_row_host(Engine &e, const float *local_host, uint32_t n_local,
+                                           uint32_t col_off, const SampleParams &sp, Rng &rng,
+                                           uint32_t *token_out, ShardWireStats *stats = nullptr);
+hm_engine_status_t sharded_sample_row(Engine &e, const float *local_dev, uint32_t n_local,
+                                      uint32_t col_off, const SampleParams &sp, Rng &rng,
+                                      uint32_t *token_out);
+hm_engine_status_t sharded_draft_sample_host(Engine &e, const float *local_host, uint32_t n_local,
+                                             uint32_t col_off, const SampleParams &sp, Rng &rng,
+                                             ShardedPendingQ &pending_q, uint32_t *token_out,
+                                             ShardWireStats *stats = nullptr);
+hm_engine_status_t sharded_draft_sample(Engine &e, const float *local_dev, uint32_t n_local,
+                                        uint32_t col_off, const SampleParams &sp, Rng &rng,
+                                        ShardedPendingQ &pending_q, uint32_t *token_out);
+hm_engine_status_t sharded_spec_verify_host(Engine &e, const float *local_host, uint32_t n_local,
+                                            uint32_t col_off, const SampleParams &sp,
+                                            const ShardedPendingQ &pending_q, uint32_t draft_idx,
+                                            bool is_draft_row, uint32_t draft_token, Rng &vrng,
+                                            ShardedSpecOutcome &out,
+                                            SpecAcceptRule accept_rule = SpecAcceptRule::ExactRational,
+                                            ShardWireStats *stats = nullptr);
+hm_engine_status_t sharded_spec_verify(Engine &e, const float *local_dev, uint32_t n_local,
+                                       uint32_t col_off, const SampleParams &sp,
+                                       const ShardedPendingQ &pending_q, uint32_t draft_idx,
+                                       bool is_draft_row, uint32_t draft_token, Rng &vrng,
+                                       ShardedSpecOutcome &out,
+                                       SpecAcceptRule accept_rule = SpecAcceptRule::ExactRational);
 // A one-hot proposal d needs just one draw y from the target. It accepts
 // with probability p(d). Conditioned on rejection, y has law p with d removed.
 template<class Sample>
@@ -1458,6 +1496,20 @@ __attribute__((host, device))
 inline hm::ZipStrip correction_weights(const uint16_t *raw, hm_zip3 packed, unsigned row,
                                         unsigned col, bool embedding) {
     size_t i = size_t(row)*2*kHidden + (embedding ? kHidden : 0) + col;
+    if (packed.sign_mantissa) return hm::unzip8(packed, hm::zip_block(packed, i/32), i);
+    hm::ZipStrip v;
+    __builtin_memcpy(&v, raw+i, sizeof(v));
+    return v;
+}
+#if defined(__HIP__)
+__attribute__((host, device))
+#endif
+inline hm::ZipStrip correction_weights(const uint16_t *raw, hm_zip3 packed,
+                                        hm_zip3_v2 packed_v2, unsigned row,
+                                        unsigned col, bool embedding) {
+    size_t i = size_t(row)*2*kHidden + (embedding ? kHidden : 0) + col;
+    if (packed_v2.sign_mantissa)
+        return hm::unzip8(packed_v2, hm::zip_block(packed_v2, i/32), i);
     if (packed.sign_mantissa) return hm::unzip8(packed, hm::zip_block(packed, i/32), i);
     hm::ZipStrip v;
     __builtin_memcpy(&v, raw+i, sizeof(v));

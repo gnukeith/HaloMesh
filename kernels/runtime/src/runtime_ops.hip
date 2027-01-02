@@ -1792,22 +1792,23 @@ struct Projection {
 
 struct Correction {
     Projection kv, query, gate, up, block;
-    unsigned intermediate, width;
+    unsigned intermediate, width, v2_mask;
 
-    __device__ Projection select(unsigned &row) const {
-        if (row < kKVDim) return kv;
+    __device__ Projection select(unsigned &row, bool &is_v2) const {
+        if (row < kKVDim) { is_v2 = (v2_mask & 1u) != 0u; return kv; }
         row -= kKVDim;
-        if (row < kQLora) return query;
+        if (row < kQLora) { is_v2 = (v2_mask & 2u) != 0u; return query; }
         row -= kQLora;
-        if (row < intermediate) return gate;
+        if (row < intermediate) { is_v2 = (v2_mask & 4u) != 0u; return gate; }
         row -= intermediate;
-        if (row < intermediate) return up;
+        if (row < intermediate) { is_v2 = (v2_mask & 8u) != 0u; return up; }
         row -= intermediate;
+        is_v2 = (v2_mask & 16u) != 0u;
         return block;
     }
 };
 
-template<bool Hidden>
+template<bool Hidden, bool HasV2>
 __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *partial,
                                unsigned slot, unsigned *err) {
     unsigned out = blockIdx.x*4 + threadIdx.x/32, lane = threadIdx.x%32;
@@ -1817,7 +1818,8 @@ __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *par
     p.gate.output += b*2*p.intermediate;
     p.up.output += b*2*p.intermediate;
     p.block.output += b*(p.width-kKVDim-kQLora-2*p.intermediate);
-    Projection w = p.select(row);
+    bool is_v2 = false;
+    Projection w = p.select(row, is_v2);
     partial += b*kDflyRows*p.width*32;
     input += b*(Hidden ? kDflyRows : 1)*(kHidden/8);
     constexpr unsigned rows = Hidden ? kDflyRows : 1;
@@ -1827,7 +1829,17 @@ __global__ void k_dfly_project(Correction p, const hm::ZipStrip *input, Fl4 *par
         __builtin_memcpy(acc[0], &initial, sizeof(initial));
     }
     for (unsigned c = lane*8; c < kHidden; c += 256) {
-        auto v = correction_weights(w.raw, w.packed, row, c, !Hidden);
+        hm::ZipStrip v;
+        if constexpr (HasV2) {
+            hm_zip3 z1 = is_v2 ? hm_zip3{} : w.packed;
+            hm_zip3_v2 z2 = is_v2
+                ? hm_zip3_v2{w.packed.sign_mantissa, w.packed.planes, w.packed.prefix,
+                             w.packed.exponents, w.packed.first}
+                : hm_zip3_v2{};
+            v = correction_weights(w.raw, z1, z2, row, c, !Hidden);
+        } else {
+            v = correction_weights(w.raw, w.packed, row, c, !Hidden);
+        }
 #pragma unroll
         for (unsigned j = 0; j < rows; ++j) {
             if (Hidden && !j && out >= kKVDim) continue;
@@ -2033,6 +2045,11 @@ hm_engine_status_t dense_rows(const TensorRef &w, const uint16_t *x, unsigned ro
     if (!rows || !w.rows || !w.cols || w.cols%32 || !w.ptr || !out || !x || (ids && !count))
         return HM_ENGINE_E_INVALID;
     if (!ids) count = w.rows;
+    if (w.is_zip3_v2) {
+        hm_context ctx{g_stream, g_err};
+        return hm_zip3_v2_dense_rows(ctx, x, w.zip3_v2, ids, count, out, dtype, rows, w.rows, w.cols)
+                   == HM_OK ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+    }
     auto launch = [&]<unsigned Rows, bool Packed>() {
         dim3 grid((count+3)/4,(rows+Rows-1)/Rows);
         k_dense_rows<Rows,Packed><<<grid,128,0,g_stream>>>(reinterpret_cast<const hm::ZipStrip *>(x),
@@ -2089,8 +2106,15 @@ hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot,
     const auto &w = *e.w.dfly;
     const auto &l = w.correction;
     auto matrix = [](const TensorRef &t, uint16_t *dest) {
-        return Projection{reinterpret_cast<const uint16_t *>(t.ptr), t.zip3, dest};
+        hm_zip3 z = t.is_zip3_v2
+            ? hm_zip3{t.zip3_v2.sign_mantissa, t.zip3_v2.planes, t.zip3_v2.super_prefix,
+                      t.zip3_v2.exponents, t.zip3_v2.first}
+            : t.zip3;
+        return Projection{reinterpret_cast<const uint16_t *>(t.ptr), z, dest};
     };
+    unsigned v2_mask = (l.wkv.is_zip3_v2 ? 1u : 0u) | (l.wq_a.is_zip3_v2 ? 2u : 0u) |
+                       (w.gate_proj.is_zip3_v2 ? 4u : 0u) | (w.up_proj.is_zip3_v2 ? 8u : 0u) |
+                       (w.block_gate.is_zip3_v2 ? 16u : 0u);
     unsigned j = slot < 0 ? 0 : unsigned(slot);
     unsigned width = kKVDim + kQLora + 2*w.gate_proj.rows + l.local_heads;
     // Four accumulators per lane remain live across correction depths.
@@ -2101,13 +2125,16 @@ hm_engine_status_t dfly_project(Engine &e, const uint16_t *input, int slot,
         return HM_ENGINE_E_CAPACITY;
     Correction p{matrix(l.wkv, e.kv_full+j*sequences*kKVDim), matrix(l.wq_a, e.qr_full),
                  matrix(w.gate_proj, e.comp_in), matrix(w.up_proj, e.comp_in+w.gate_proj.rows),
-                 matrix(w.block_gate, e.comp_key), w.gate_proj.rows, width};
+                 matrix(w.block_gate, e.comp_key), w.gate_proj.rows, width, v2_mask};
     auto *x = reinterpret_cast<const hm::ZipStrip *>(input);
     auto *partial = reinterpret_cast<Fl4 *>(e.moe_grouped_scratch);
-    if (slot < 0)
-        k_dfly_project<true><<<dim3(width/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
-    else
-        k_dfly_project<false><<<dim3((j ? width : kKVDim)/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
+    if (slot < 0) {
+        if (v2_mask) k_dfly_project<true, true><<<dim3(width/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
+        else k_dfly_project<true, false><<<dim3(width/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
+    } else {
+        if (v2_mask) k_dfly_project<false, true><<<dim3((j ? width : kKVDim)/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
+        else k_dfly_project<false, false><<<dim3((j ? width : kKVDim)/4,live), 128, 0, g_stream>>>(p, x, partial, j, g_err);
+    }
     return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
 }
 void dfly_attention(Engine &e, const ModelWeights::LayerW &l, uint32_t pos, unsigned sequences) {
@@ -2142,9 +2169,15 @@ void dfly_shortlist(const float *logits, uint32_t n, uint32_t k, uint32_t *ids, 
 }
 void embed_gather(const TensorRef &w, uint32_t rows, const uint32_t *tokens, uint16_t *out,
                   uint32_t out_cols, uint32_t token) {
-    if (rows)
-        k_embed<<<rows, 256, 0, g_stream>>>(reinterpret_cast<const uint16_t *>(w.ptr), w.zip3,
-                                            w.cols, w.rows, tokens, out, w.col_off, out_cols, token);
+    if (!rows) return;
+    if (w.is_zip3_v2) {
+        hm_context ctx{g_stream, g_err};
+        (void)hm_zip3_v2_embed_gather(ctx, w.zip3_v2, w.cols, w.rows, tokens, rows, out,
+                                      w.col_off, out_cols, token);
+        return;
+    }
+    k_embed<<<rows, 256, 0, g_stream>>>(reinterpret_cast<const uint16_t *>(w.ptr), w.zip3,
+                                        w.cols, w.rows, tokens, out, w.col_off, out_cols, token);
 }
 void pack_group_cols_bf16(const uint16_t *src, uint32_t rows, uint32_t src_stride,
                           uint32_t col_off, uint32_t cols, uint16_t *dst) {

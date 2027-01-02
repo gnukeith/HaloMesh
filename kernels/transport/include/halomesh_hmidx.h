@@ -62,7 +62,8 @@ typedef enum hm_hmidx_storage {
     HM_HMIDX_STORAGE_RAW = 0,
     HM_HMIDX_STORAGE_UE8M0_2BIT = 1,
     HM_HMIDX_STORAGE_ZIPSERV3B = 2,
-    HM_HMIDX_STORAGE_MODE_A = 3
+    HM_HMIDX_STORAGE_MODE_A = 3,
+    HM_HMIDX_STORAGE_ZIPSERV3B_V2 = 4
 } hm_hmidx_storage_t;
 
 typedef struct __attribute__((packed)) hm_hmidx_header_t {

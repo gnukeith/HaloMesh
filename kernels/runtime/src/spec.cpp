@@ -24,13 +24,19 @@ bool spec_greedy(const SampleParams &sp) { return !(sp.temperature > 0.f); }
 
 SpecVerifyMode spec_verify_mode(const SampleParams &sp, bool pending_deterministic,
                                 size_t q_probs_size, uint32_t rows) {
+    return spec_verify_mode(sp, pending_deterministic, q_probs_size, 0, rows);
+}
+
+SpecVerifyMode spec_verify_mode(const SampleParams &sp, bool pending_deterministic,
+                                size_t q_probs_size, size_t q_sharded_rows, uint32_t rows) {
     if (spec_greedy(sp)) return SpecVerifyMode::Greedy;
     /* The last row (V - 1) samples a pure target bonus token; only the V - 1
      * draft rows consume proposal distributions. */
     if (rows <= 1) return SpecVerifyMode::Lossless;
     if (pending_deterministic) return SpecVerifyMode::OneHot;
-    if (q_probs_size < size_t(rows - 1) * kVocab) return SpecVerifyMode::Missing;
-    return SpecVerifyMode::Lossless;
+    if (q_sharded_rows >= size_t(rows - 1) || q_probs_size >= size_t(rows - 1) * kVocab)
+        return SpecVerifyMode::Lossless;
+    return SpecVerifyMode::Missing;
 }
 
 SpecVerifyPlan spec_verify_plan(uint32_t pending_draft_count, const uint32_t *pending_drafts,
@@ -303,15 +309,11 @@ static hm_engine_status_t dspark_draft_batch(Engine &e, const DsparkBatch &batch
             auto &seq = *seqs[i];
             const auto &dp = seq.sp;
             if (!spec_greedy(dp)) {
-                auto &raw = e.p_raw_buf;
-                auto &prob = e.p_probs_buf;
-                st = gather_full_logits(e,e.tmp_f32+i*e.w.head_rows,e.w.head_rows,e.w.head_off,raw.data());
-                if (st != HM_ENGINE_OK) return st;
-                build_distribution(raw.data(),kVocab,dp.temperature,dp.top_k,dp.top_p,prob);
-                seq.pending_q_probs.insert(seq.pending_q_probs.end(),prob.begin(),prob.end());
                 Rng rng(mix64(dp.seed ^ (step_id*0x9e3779b97f4a7c15ULL) ^
                               (uint64_t(seq.seq_id)<<32) ^ (seq.emitted*131u+1000u+depth)));
-                picks[i] = sample_distribution(prob,rng);
+                st = sharded_draft_sample(e, e.tmp_f32+i*e.w.head_rows, e.w.head_rows, e.w.head_off,
+                                          dp, rng, seq.pending_q_sharded, &picks[i]);
+                if (st != HM_ENGINE_OK) return st;
             }
             seq.pending_drafts[depth] = picks[i];
             seq.pending_draft_count = depth+1;
@@ -552,15 +554,11 @@ hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool gree
         for (unsigned i = 0; i < live; ++i) {
             auto &seq = *e.slot_seq[batch.slots[i].slot];
             if (!greedy) {
-                auto &raw = e.p_raw_buf;
-                auto &probs = e.p_probs_buf;
-                st = gather_full_logits(e,e.index_logits+i*head.rows,head.rows,head.row_off,raw.data());
-                if (st != HM_ENGINE_OK) return st;
-                build_distribution(raw.data(),kVocab,seq.sp.temperature,seq.sp.top_k,seq.sp.top_p,probs);
-                seq.pending_q_probs.insert(seq.pending_q_probs.end(),probs.begin(),probs.end());
                 Rng rng(mix64(seq.sp.seed ^ (step*0x9e3779b97f4a7c15ULL) ^
                               (uint64_t(seq.seq_id)<<32) ^ (seq.emitted*131u+1000u+j)));
-                picks[i] = sample_distribution(probs,rng);
+                st = sharded_draft_sample(e, e.index_logits+i*head.rows, head.rows, head.row_off,
+                                          seq.sp, rng, seq.pending_q_sharded, &picks[i]);
+                if (st != HM_ENGINE_OK) return st;
             }
             seq.pending_drafts[j-1] = picks[i];
             seq.pending_draft_count = j;
@@ -618,6 +616,7 @@ bool apply_external_seed(Engine &e, SeqState &s, unsigned limit) {
     s.pending_draft_count = std::min(limit,unsigned(seed.tokens.size()));
     std::copy_n(seed.tokens.data(),s.pending_draft_count,s.pending_drafts);
     s.pending_q_probs.clear();
+    s.pending_q_sharded.clear();
     s.pending_q_deterministic = s.suffix_hit = true;
     return true;
 }
@@ -663,6 +662,7 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
         auto *s = requests[i].seq;
         s->pending_draft_count = 0;
         s->pending_q_probs.clear();
+        s->pending_q_sharded.clear();
         s->pending_q_deterministic = s->suffix_hit = false;
         if (s->finished || !(s->sp.flags & 1u) || s->processed >= HM_CONTEXT_MAX-1) continue;
         unsigned remaining = HM_CONTEXT_MAX-s->processed-1;
@@ -697,7 +697,7 @@ hm_engine_status_t plan_drafts(Engine &e, std::span<const DraftRequest> requests
         auto [s,anchor] = requests[i];
         unsigned k = quotas[i].granted;
         if (!k || s->suffix_hit) continue;
-        if (!spec_greedy(s->sp)) s->pending_q_probs.reserve(size_t(k)*kVocab);
+        if (!spec_greedy(s->sp)) s->pending_q_sharded.dists.reserve(size_t(k));
         auto &slot = batch.slots[batch.size++];
         slot = {batch.rows,k,anchor,unsigned(s->slot),s->processed};
         batch.width = std::max(batch.width,slot.window()+k);

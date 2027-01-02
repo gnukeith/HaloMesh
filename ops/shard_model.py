@@ -2169,7 +2169,7 @@ HMIDX_DTYPE_CODES = {
 HMIDX_AXIS_CODES = {"full": 0, "row": 1, "col": 2, "flat": 3}
 HMIDX_SECTION_CODES = {"text": 0, "mtp": 1, "vision": 2, "dfly": 3}
 HMIDX_STORAGE_CODES = {
-    "raw": 0, "ue8m0_2bit": 1, "zipserv3b_bf16": 2, "mode_a_attn": 3
+    "raw": 0, "ue8m0_2bit": 1, "zipserv3b_bf16": 2, "mode_a_attn": 3, "zipserv3b_v2_bf16": 4
 }
 
 
@@ -3122,6 +3122,39 @@ def _zip3_eligible(name: str, dtype: str, shape: Sequence[int], section: str) ->
             and "norm" not in name and not name.startswith("vision."))
 
 
+def _load_hmz3v2_codec():
+    ops_dir = str(Path(__file__).resolve().parent)
+    if ops_dir not in sys.path:
+        sys.path.insert(0, ops_dir)
+    import hmz3v2_codec
+    return hmz3v2_codec
+
+
+def pack_zipserv3b_v2_bf16(data: bytes | bytearray) -> bytes:
+    """Pack BF16 into HMZ3-v2 (version 3, 256-weight superblock prefix)."""
+    try:
+        return _load_hmz3v2_codec().pack_zip3v2(data)
+    except ValueError as exc:
+        raise ShardError(str(exc)) from exc
+
+
+def unpack_zipserv3b_v2_bf16(packed: bytes) -> bytes:
+    """Unpack HMZ3-v2 (version 3, 256-weight superblock prefix) into raw BF16."""
+    try:
+        return _load_hmz3v2_codec().unpack_zip3v2(packed)
+    except ValueError as exc:
+        raise ShardError(str(exc)) from exc
+
+
+def _verified_zip3_v2(name: str, raw: bytes | bytearray, digest: str):
+    packed = pack_zipserv3b_v2_bf16(raw)
+    if len(packed) >= len(raw):
+        return "raw", raw
+    if hashlib.sha256(unpack_zipserv3b_v2_bf16(packed)).hexdigest() != digest:
+        raise ShardError(f"{name}: ZipServ-v2 round-trip SHA-256 mismatch")
+    return "zipserv3b_v2_bf16", packed
+
+
 def _verified_zip3(name: str, raw: bytes | bytearray, digest: str):
     packed = pack_zipserv3b_bf16(raw)
     if len(packed) >= len(raw):
@@ -3164,15 +3197,16 @@ def _capture_tensor(reader: FileReader, meta: TensorMeta, tp: TensorPlan):
     return hashes, buffers
 
 
-def _pack_checkpoint_tensor(model_dir: Path, meta: TensorMeta, tp: TensorPlan):
+def _pack_checkpoint_tensor(model_dir: Path, meta: TensorMeta, tp: TensorPlan, zip3_v2: bool = False):
     with FileReader(model_dir) as reader:
         hashes, buffers = _capture_tensor(reader, meta, tp)
     _, local_shas, _ = hashes
+    zip_fn = _verified_zip3_v2 if zip3_v2 else _verified_zip3
     stored = [
         _verified_hmu2(meta.name, raw, local_shas[r])
         if tp.dtype == "F8_E8M0"
         else (
-            _verified_zip3(meta.name, raw, local_shas[r])
+            zip_fn(meta.name, raw, local_shas[r])
             if _zip3_eligible(meta.name, tp.dtype, tp.local_shapes[r], tp.section)
             else ("raw", raw)
         )
@@ -3537,8 +3571,9 @@ def shard_checkpoint(
     pack_zip3: bool = False,
     pack_hmu2: bool = False,
     jobs: int = 1,
+    pack_zip3_v2: bool = False,
 ) -> dict:
-    if jobs < 1 or (pack_bitexact and (pack_zip3 or pack_hmu2)):
+    if jobs < 1 or (pack_bitexact and (pack_zip3 or pack_zip3_v2 or pack_hmu2)) or (pack_zip3 and pack_zip3_v2):
         raise ShardError("choose one packing mode and a positive job count")
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -3560,7 +3595,7 @@ def shard_checkpoint(
     engram_written: dict[tuple[int, int], EngramRankWritten] = {}
     lora = load_lora_adapter(ckpt.model_dir) if pack_bitexact else None
 
-    pool = ProcessPoolExecutor(jobs) if (pack_zip3 or pack_hmu2) and jobs > 1 else None
+    pool = ProcessPoolExecutor(jobs) if (pack_zip3 or pack_zip3_v2 or pack_hmu2) and jobs > 1 else None
     try:
         reader = FileReader(ckpt.model_dir)
         try:
@@ -3569,7 +3604,7 @@ def shard_checkpoint(
                     [n for n, tp in plan.tensors.items() if tp.section == section]
                 )
                 candidates = set()
-                if pack_zip3:
+                if pack_zip3 or pack_zip3_v2:
                     candidates = {
                         n for n in names
                         if any(_zip3_eligible(n, plan.tensors[n].dtype, shape, section)
@@ -3581,7 +3616,7 @@ def shard_checkpoint(
                         if plan.tensors[n].dtype == "F8_E8M0"
                         and any(length > 0 for length in plan.tensors[n].local_lengths)
                     }
-                tasks = ((ckpt.model_dir, ckpt.tensors[n], plan.tensors[n])
+                tasks = ((ckpt.model_dir, ckpt.tensors[n], plan.tensors[n], pack_zip3_v2)
                          for n in names if n in candidates)
                 packed = _ordered_jobs(pool, jobs, _pack_checkpoint_tensor, tasks)
                 for idx, name in enumerate(names):
@@ -3851,6 +3886,8 @@ def _decode_packed_shard(mode: str, packed: bytes) -> bytes:
         return unpack_ue8m0_2bit(packed)
     if mode == "zipserv3b_bf16":
         return unpack_zipserv3b_bf16(packed)
+    if mode == "zipserv3b_v2_bf16":
+        return unpack_zipserv3b_v2_bf16(packed)
     if mode == "mode_a_attn":
         return unpack_mode_a_attn(packed)
     raise ShardError(f"unknown packed storage mode: {mode}")
@@ -4094,7 +4131,7 @@ def verify_shards(spec: ModelSpec, ckpt: Checkpoint, output_dir: Path, verbose: 
                 if int(dest.get("length", -1)) != tp.local_lengths[r]:
                     raise ShardError(f"{name}: rank {r} destination length mismatch")
                 storage = dest.get("storage", "raw")
-                if storage not in ("raw", "ue8m0_2bit", "zipserv3b_bf16", "mode_a_attn"):
+                if storage not in ("raw", "ue8m0_2bit", "zipserv3b_bf16", "zipserv3b_v2_bf16", "mode_a_attn"):
                     raise ShardError(f"{name}: rank {r} unknown storage mode {storage}")
                 stored_len = int(dest.get("stored_length", dest.get("length", -1)))
                 if stored_len <= 0:
@@ -4420,6 +4457,10 @@ def _read_stored(reader: FileReader, filename: str, entry: dict) -> bytes:
         raw = unpack_zipserv3b_bf16(data)
         if len(raw) != int(dest["length"]) or hashlib.sha256(raw).hexdigest() != dest["sha256"]:
             raise ShardError(f"{entry['name']}: ZipServ SHA-256 mismatch")
+    elif dest["storage"] == "zipserv3b_v2_bf16":
+        raw = unpack_zipserv3b_v2_bf16(data)
+        if len(raw) != int(dest["length"]) or hashlib.sha256(raw).hexdigest() != dest["sha256"]:
+            raise ShardError(f"{entry['name']}: ZipServ-v2 SHA-256 mismatch")
     elif dest["storage"] == "ue8m0_2bit":
         raw = unpack_ue8m0_2bit(data)
         if len(raw) != int(dest["length"]) or hashlib.sha256(raw).hexdigest() != dest["sha256"]:
@@ -4442,9 +4483,19 @@ def _repack_hmu2_tensor(path: Path, entry: dict):
     return _verified_hmu2(entry["name"], raw, digest)
 
 
+def _repack_tensor_v2(path: Path, entry: dict):
+    with FileReader(path.parent) as reader:
+        data = _read_stored(reader, path.name, entry)
+    mode = entry["destination"]["storage"]
+    raw = unpack_zipserv3b_bf16(data) if mode == "zipserv3b_bf16" else data
+    return _verified_zip3_v2(entry["name"], raw, entry["destination"]["sha256"])
+
+
 def _repack_packed_tensor(path: Path, entry: dict, kind: str):
     if kind == "zip3":
         return _repack_tensor(path, entry)
+    if kind == "zip3_v2":
+        return _repack_tensor_v2(path, entry)
     return _repack_hmu2_tensor(path, entry)
 
 
@@ -4457,6 +4508,7 @@ def _repack_section(
     jobs: int,
     pack_zip3: bool = True,
     pack_hmu2: bool = False,
+    pack_zip3_v2: bool = False,
 ):
     info = manifest["sections"][section]
     filename = f"rank{manifest['rank']}.{section}.bin"
@@ -4488,13 +4540,18 @@ def _repack_section(
         if mode == "raw":
             if pack_hmu2 and entry["dtype"] == "F8_E8M0":
                 candidates.add(name)
-            elif pack_zip3 and _zip3_eligible(
+            elif (pack_zip3 or pack_zip3_v2) and _zip3_eligible(
                 name, entry["dtype"], entry["local_shape"], section
             ):
                 candidates.add(name)
+        elif mode == "zipserv3b_bf16" and pack_zip3_v2 and _zip3_eligible(
+            name, entry["dtype"], entry["local_shape"], section
+        ):
+            candidates.add(name)
 
+    zip_kind = "zip3_v2" if pack_zip3_v2 else "zip3"
     tasks = (
-        (path, e, "hmu2" if e["dtype"] == "F8_E8M0" else "zip3")
+        (path, e, "hmu2" if e["dtype"] == "F8_E8M0" else zip_kind)
         for e in entries if e["name"] in candidates
     )
     packed = _ordered_jobs(pool, jobs, _repack_packed_tensor, tasks)
@@ -4549,10 +4606,13 @@ def _repack(
     jobs: int,
     pack_zip3: bool,
     pack_hmu2: bool,
+    pack_zip3_v2: bool = False,
 ) -> list[dict]:
     if jobs < 1:
         raise ShardError("--jobs must be positive")
-    if not pack_zip3 and not pack_hmu2:
+    if pack_zip3 and pack_zip3_v2:
+        raise ShardError("--repack-zip3 and --repack-zip3-v2 cannot be combined")
+    if not pack_zip3 and not pack_zip3_v2 and not pack_hmu2:
         raise ShardError("select at least one repack codec")
     if source.resolve() == output.resolve():
         raise ShardError("--out-dir must differ from --in-dir")
@@ -4592,6 +4652,7 @@ def _repack(
                         _repack_section(
                             source, stage, manifest, section, pool, jobs,
                             pack_zip3=pack_zip3, pack_hmu2=pack_hmu2,
+                            pack_zip3_v2=pack_zip3_v2,
                         )
                     for layer in manifest.get("engram_layers", []):
                         _copy_engram(source, stage, rank, layer)
@@ -4627,8 +4688,10 @@ def repack_packed(
     jobs: int,
     pack_zip3: bool,
     pack_hmu2: bool,
+    pack_zip3_v2: bool = False,
 ) -> list[dict]:
-    return _repack(source, output, ranks, jobs, pack_zip3=pack_zip3, pack_hmu2=pack_hmu2)
+    return _repack(source, output, ranks, jobs, pack_zip3=pack_zip3, pack_hmu2=pack_hmu2,
+                   pack_zip3_v2=pack_zip3_v2)
 
 
 def _cli(argv: list[str] | None = None) -> int:
@@ -4636,6 +4699,7 @@ def _cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-dir", help="downloaded HF model directory")
     parser.add_argument("--output-dir", help="destination directory for shards and manifests")
     parser.add_argument("--repack-zip3", action="store_true", help="repack existing rank manifests and sections")
+    parser.add_argument("--repack-zip3-v2", action="store_true", help="repack BF16 linear weights with lossless HMZ3-v2 (v3)")
     parser.add_argument("--repack-hmu2", action="store_true", help="repack F8_E8M0 scales with lossless HMU2")
     parser.add_argument("--in-dir", type=Path, help="existing shards for --repack-zip3/--repack-hmu2")
     parser.add_argument("--out-dir", type=Path, help="new directory for repacked shards")
@@ -4651,32 +4715,37 @@ def _cli(argv: list[str] | None = None) -> int:
         help="enable bit-exact lossless packing (UE8M0 2-bit, ZipServ-3b, Mode A attention)",
     )
     parser.add_argument("--pack-zip3", action="store_true", help="pack only BF16 linear weights with lossless HMZ3")
+    parser.add_argument("--pack-zip3-v2", action="store_true", help="pack only BF16 linear weights with lossless HMZ3-v2 (v3)")
     parser.add_argument("--pack-hmu2", action="store_true", help="pack only F8_E8M0 scale tensors with lossless HMU2")
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
 
     if args.jobs < 1:
         parser.error("--jobs must be positive")
-    if args.pack_bitexact and (args.pack_zip3 or args.pack_hmu2):
-        parser.error("--pack-bitexact cannot be combined with --pack-zip3 or --pack-hmu2")
+    if args.pack_bitexact and (args.pack_zip3 or args.pack_zip3_v2 or args.pack_hmu2):
+        parser.error("--pack-bitexact cannot be combined with --pack-zip3/--pack-zip3-v2 or --pack-hmu2")
+    if (args.pack_zip3 or args.repack_zip3) and (args.pack_zip3_v2 or args.repack_zip3_v2):
+        parser.error("--pack-zip3/--repack-zip3 cannot be combined with --pack-zip3-v2/--repack-zip3-v2")
     try:
-        if args.repack_zip3 or args.repack_hmu2:
+        if args.repack_zip3 or args.repack_zip3_v2 or args.repack_hmu2:
             if not args.in_dir or not args.out_dir:
-                parser.error("--repack-zip3/--repack-hmu2 requires --in-dir and --out-dir")
+                parser.error("--repack-zip3/--repack-zip3-v2/--repack-hmu2 requires --in-dir and --out-dir")
             if any((args.verify, args.dry_run, args.model_dir, args.output_dir,
                     args.dfly2, args.pack_bitexact)):
-                parser.error("--repack-zip3/--repack-hmu2 cannot be combined with checkpoint options")
+                parser.error("--repack-* cannot be combined with checkpoint options")
             ranks = sorted(int(r) for r in (args.ranks or "0,1,2").split(","))
             zip3 = args.repack_zip3 or args.pack_zip3
+            zip3_v2 = args.repack_zip3_v2 or args.pack_zip3_v2
             hmu2 = args.repack_hmu2 or args.pack_hmu2
             print(json.dumps(
-                repack_packed(args.in_dir, args.out_dir, ranks, args.jobs, zip3, hmu2),
+                repack_packed(args.in_dir, args.out_dir, ranks, args.jobs, zip3, hmu2,
+                              pack_zip3_v2=zip3_v2),
                 indent=2,
             ))
             return 0
         if not args.model_dir or args.ranks or args.in_dir or args.out_dir:
             parser.error(
-                "use --model-dir for sharding, or --repack-zip3/--repack-hmu2 for existing shards"
+                "use --model-dir for sharding, or --repack-zip3/--repack-zip3-v2/--repack-hmu2 for existing shards"
             )
         spec = real_dfly2_spec() if args.dfly2 else real_target_spec()
         ckpt = Checkpoint(Path(args.model_dir))
@@ -4695,7 +4764,7 @@ def _cli(argv: list[str] | None = None) -> int:
         shard_checkpoint(
             spec, ckpt, plan, output_dir, verbose=not args.quiet,
             pack_bitexact=args.pack_bitexact, pack_zip3=args.pack_zip3,
-            pack_hmu2=args.pack_hmu2, jobs=args.jobs)
+            pack_hmu2=args.pack_hmu2, jobs=args.jobs, pack_zip3_v2=args.pack_zip3_v2)
         print(json.dumps(summarize_plan(plan), indent=2, sort_keys=True))
         return 0
     except (ShardError, OSError, ValueError, KeyError, TypeError, struct.error) as exc:

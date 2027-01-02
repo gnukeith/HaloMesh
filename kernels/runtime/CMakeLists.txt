@@ -68,7 +68,7 @@ add_custom_command(
 add_custom_target(runtime_ops DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/runtime_ops.o")
 
 set(SOURCES src/math.cpp src/tokenizer.cpp src/loader.cpp src/vision.cpp
-            src/collectives.cpp src/cp_graph.cpp src/workspace.cpp src/schedule.cpp src/forward.cpp src/spec.cpp src/prefix.cpp src/snapshot.cpp src/engine.cpp)
+            src/collectives.cpp src/cp_graph.cpp src/workspace.cpp src/schedule.cpp src/forward.cpp src/spec.cpp src/sharded_sampling_rdma.cpp src/prefix.cpp src/snapshot.cpp src/engine.cpp)
 set_source_files_properties(src/tokenizer.cpp PROPERTIES COMPILE_DEPENDS
     "${CMAKE_CURRENT_BINARY_DIR}/unicode_tables.inc")
 

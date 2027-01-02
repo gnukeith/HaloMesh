@@ -662,6 +662,7 @@ static hm_engine_status_t parse_manifest(const std::string &text, uint32_t rank,
             t.logical_len = uint64_t(logical);
             t.stored_len = uint64_t(stored);
             if (storage == "zipserv3b_bf16") t.storage = HM_HMIDX_STORAGE_ZIPSERV3B;
+            else if (storage == "zipserv3b_v2_bf16") t.storage = HM_HMIDX_STORAGE_ZIPSERV3B_V2;
             else if (storage == "ue8m0_2bit") t.storage = HM_HMIDX_STORAGE_UE8M0_2BIT;
             else if (storage == "mode_a_attn") t.storage = HM_HMIDX_STORAGE_MODE_A;
             else if (storage != "raw") return HM_ENGINE_E_LOAD;
@@ -852,7 +853,7 @@ hm_engine_status_t parse_index_file(const char *path, uint32_t rank, IndexFile *
             it.storage = t.storage;
             it.layer = t.layer == UINT32_MAX ? -1 : int(t.layer);
             it.expert = t.expert == UINT32_MAX ? -1 : int(t.expert);
-            if (t.axis > 3 || t.storage > HM_HMIDX_STORAGE_MODE_A) return HM_ENGINE_E_LOAD;
+            if (t.axis > 3 || t.storage > HM_HMIDX_STORAGE_ZIPSERV3B_V2) return HM_ENGINE_E_LOAD;
             it.axis = int(t.axis);
             if (it.section == HM_HMIDX_SECTION_DFLY) {
                 if (!resolve_dfly(rank, it, true) || t.flags > 3 ||
@@ -1033,6 +1034,16 @@ bool zip3_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t log
             reinterpret_cast<const uint32_t *>(dev + 40 + n + blocks*12),
             dev + 40 + n + blocks*16, host[16]};
     return true;
+}
+
+bool zip3_v2_view(const uint8_t *host, const uint8_t *dev, size_t len, uint64_t logical,
+                  hm_zip3_v2 &view) {
+    return hm::zip3v2_view(host, dev, len, logical, view);
+}
+
+static bool unpack_z3_v2(const uint8_t *src, size_t len, uint64_t logical,
+                         std::vector<uint8_t> &out) {
+    return hm::zip3v2_decode_bytes(src, len, logical, out);
 }
 
 static bool unpack_z3(const uint8_t *src, size_t len, uint64_t logical, std::vector<uint8_t> &out) {
@@ -1432,6 +1443,8 @@ uint8_t storage_unpack(uint32_t storage, const uint8_t *src, uint64_t stored,
         return unpack_u2(src, size_t(stored), logical, out) ? 1 : 0;
     case HM_HMIDX_STORAGE_ZIPSERV3B:
         return unpack_z3(src, size_t(stored), logical, out) ? 1 : 0;
+    case HM_HMIDX_STORAGE_ZIPSERV3B_V2:
+        return unpack_z3_v2(src, size_t(stored), logical, out) ? 1 : 0;
     case HM_HMIDX_STORAGE_MODE_A:
         return unpack_mda2(src, size_t(stored), logical, out) ? 1 : 0;
     default: return 0;
@@ -1444,8 +1457,15 @@ static bool native_zip3(const IndexTensor &t) {
            !(t.section == HM_HMIDX_SECTION_DFLY && t.name.find(".shared_experts.") != std::string::npos);
 }
 
+static bool native_zip3_v2(const IndexTensor &t) {
+    return t.storage == HM_HMIDX_STORAGE_ZIPSERV3B_V2 && t.dtype == DType::BF16 &&
+           t.local_rows && t.local_cols && !(t.local_cols%32) &&
+           !(t.section == HM_HMIDX_SECTION_DFLY && t.name.find(".shared_experts.") != std::string::npos);
+}
+
 size_t tensor_side_bytes(const IndexTensor &t) {
-    if (t.storage == HM_HMIDX_STORAGE_RAW || native_zip3(t) || routed_u2(t)) return 0;
+    if (t.storage == HM_HMIDX_STORAGE_RAW || native_zip3(t) || native_zip3_v2(t) || routed_u2(t))
+        return 0;
     return (t.logical_len+255)&~size_t(255);
 }
 
@@ -1469,6 +1489,10 @@ bool TensorSide::bind(const IndexTensor &t, const uint8_t *src, const uint8_t *d
     if (native_zip3(t)) {
         tr.is_zip3 = zip3_view(src,dev,t.stored_len,t.logical_len,tr.zip3);
         return tr.is_zip3;
+    }
+    if (native_zip3_v2(t)) {
+        tr.is_zip3_v2 = zip3_v2_view(src,dev,t.stored_len,t.logical_len,tr.zip3_v2);
+        return tr.is_zip3_v2;
     }
     const auto advance = tensor_side_bytes(t);
     if (!host || !device || advance > remaining ||
@@ -1816,7 +1840,9 @@ hm_engine_status_t load_shards(Engine &e, const hm_load_shards_req_t &req, hm_lo
             if (t.section != section || t.dest_off < prev || !t.stored_len ||
                 t.stored_len > t.logical_len || !t.has_sha ||
                 (t.storage != HM_HMIDX_STORAGE_RAW &&
-                 !(t.storage == HM_HMIDX_STORAGE_ZIPSERV3B && t.dtype == DType::BF16)))
+                 !((t.storage == HM_HMIDX_STORAGE_ZIPSERV3B ||
+                    t.storage == HM_HMIDX_STORAGE_ZIPSERV3B_V2) &&
+                   t.dtype == DType::BF16)))
                 return load_fail(e, out, HM_ENGINE_E_LOAD, 1, section, 0);
             prev = t.dest_off + t.stored_len;
             idx.tensors.push_back(std::move(t));
