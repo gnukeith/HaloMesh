@@ -1,186 +1,126 @@
-#!/usr/bin/env python3
-"""MLIR-AIE / IRON design generator for Pure Native BF16 mac_elem_64 Cohere STT tiles.
+"""Layout v1. One persistent AIE2p graph per (mode, column count)."""
 
-Designed to execute inside the pinned FastFlowLM v1.0.17 build image:
-  ghcr.io/rocm/fastflowlm/aie-build@sha256:1a97324957a81178be1882570e40228aba1934e07fad8cfc2b12220a6908fc4c
-  (mlir-aie@4143812c93bf205250a9b762fb09147410e87558, Peano 22.0.0.2026090201+a36c62b9, XRT 2.25.0)
+from aie.dialects import arith
+from aie.dialects.aie import (
+    AIEDevice, ObjectFifoPort, buffer, core, device, external_func,
+    npu_write_rtp, object_fifo, object_fifo_link, tile,
+)
+from aie.dialects.aiex import dma_wait, npu_dma_memcpy_nd, runtime_sequence
+from aie.extras.context import mlir_mod_ctx
+from aie.helpers.dialects.ext.scf import _for as range_
+from aie.ir import BF16Type, F32Type, IntegerType, MemRefType
 
-Emits MLIR for AIE2p (npu2, 4x8 compute array, 8 columns, 512 KiB MemTile/col) routing
-pure BF16 tiles (zero BFP16 block packing) into hm_aie2p_gemm_bf16_16x16_mac_elem_64.
-Supports the 6 encoder duration buckets (1/2/4/8/16/35s) and the 4-column dec_one spatial split.
-"""
-
-from __future__ import annotations
-
-import argparse
-import sys
-
-BUCKETS_S = (1, 2, 4, 8, 16, 35)
-TILE_M = 16
-TILE_N = 16
-K_CHUNK = 64  # 2 KiB A + 2 KiB B + 512 B C -> 9 KiB double-buffered << 64 KiB AIE2p L1
-K_ENC = 768
-K_DEC = 1024
+CONSUME = ObjectFifoPort.Consume
+PRODUCE = ObjectFifoPort.Produce
 
 
-def subsample_enc_frames(mel_frames: int) -> int:
-    out = mel_frames
-    for _ in range(3):
-        out = (out - 1) // 2 + 1
-    return out
+def bf(count):
+    return MemRefType.get((count,), BF16Type.get())
 
 
-def align_up(v: int, m: int) -> int:
-    return ((v + m - 1) // m) * m
+def input_stream(name, shim, mem, groups, size):
+    source = object_fifo(name, shim, mem, 2, bf(size * len(groups)))
+    parts = [object_fifo(f"{name}_{i}", mem, group, 2, bf(size))
+             for i, group in enumerate(groups)]
+    offsets = [i * size for i in range(len(groups))] if len(groups) > 1 else []
+    object_fifo_link(source, parts, [], offsets)
+    return parts
 
 
-def emit_iron_mlir(mode: str, bucket_s: int, cols: int, k_dim: int, kernel_obj: str) -> str:
-    # Imported lazily so --describe-only and py_compile work outside the aie-build container.
-    import aie.dialects.aie as aie_dialect
-    from aie.dialects import arith
-    from aie.dialects.aie import AIEDevice, ObjectFifoPort, device, external_func, object_fifo, tile
-    from aie.dialects.aiex import runtime_sequence
-    from aie.extras.context import mlir_mod_ctx
-    from aie.helpers.dialects.ext.scf import _for as range_
-    from aie.ir import IntegerType, MemRefType, bf16
+def worker(site, a, b, c, acc, finalize, obj, shape_words=2):
+    i32 = IntegerType.get_signless(32)
+    shape = buffer(site, MemRefType.get((shape_words,), i32), name=f"shape_{c.sym_name.value}")
+    partial = buffer(site, MemRefType.get((256,), F32Type.get()))
 
-    if mode == "encoder":
-        mel_cap = bucket_s * 100 + 1
-        enc_frames = subsample_enc_frames(mel_cap)
-        m_padded = align_up(enc_frames, TILE_M * 4)
-        n_tiles_per_col = max(1, (K_ENC // TILE_N) // cols)
-        dev_kind = AIEDevice.npu2
-    else:
-        # dec_one spatial split: columns 0..3 run pure BF16 GEMM (K=8 CTC-Spec / B=1..16 rows).
-        m_padded = TILE_M
-        n_tiles_per_col = max(1, (K_DEC // TILE_N) // cols)
-        dev_kind = AIEDevice.npu2_4col if cols == 4 else AIEDevice.npu2
+    def step(index):
+        left = a.acquire(CONSUME, 1)
+        right = b.acquire(CONSUME, 1)
+        count = acc(left, right, partial, shape, index)
+        a.release(CONSUME, 1)
+        b.release(CONSUME, 1)
+        return count
 
-    if k_dim % K_CHUNK != 0:
-        raise ValueError(f"k_dim ({k_dim}) must be a multiple of K_CHUNK ({K_CHUNK})")
-    k_tiles = k_dim // K_CHUNK
-    a_tile_elems = K_CHUNK * TILE_M
-    b_tile_elems = K_CHUNK * TILE_N
-    c_tile_elems = TILE_M * TILE_N
+    @core(site, obj, dynamic_objfifo_lowering=True)
+    def compute():
+        for _ in range_(0x7fffffff):
+            count = step(arith.constant(i32, 0))
+            for k in range_(1, count):
+                step(arith.index_cast(i32, k))
+            dst = c.acquire(PRODUCE, 1)
+            finalize(partial, dst)
+            c.release(PRODUCE, 1)
+
+
+def transfers(dec, cols, m, k, n):
+    if cols not in ((1, 2, 4) if dec else (1, 2, 8)) or min(m, k, n) <= 0:
+        raise ValueError("invalid GEMM partition or dimensions")
+    mg = 2 if cols == 8 else 1
+    ng = cols // mg
+    rows, width = (8, 128) if dec else (16, 64)
+    if m % (mg * rows) or n % (ng * width):
+        raise ValueError("unaligned BO layout")
+    mi, ni = m // (mg * rows), n // (ng * width)
+    kt = (k + 63) // 64
+    a_len, b_len = rows * kt * 64, width * kt * 64
+
+    params = [f"shape_c{c}_{r}" for c in range(cols) for r in range(4)]
+    streams = [(f"a{c}", f"b{c}", f"c{c}") for c in range(cols)]
+
+    @runtime_sequence(bf(m * kt * 64), bf(n * kt * 64), bf(m * n))
+    def sequence(A, B, C):
+        for shape in params:
+            npu_write_rtp(shape, 0, kt)
+            npu_write_rtp(shape, 1, k - (kt - 1) * 64)
+        for i in range(mi):
+            # Replay the A panel for successive N panels. Bound each replay
+            # count and drain the joined C streams before reusing BD IDs.
+            for j in range(0, ni, 60):
+                count = min(60, ni - j)
+                for col, (a, b, c) in enumerate(streams):
+                    ai = (col // ng * mi + i) * a_len
+                    bi = (col % ng * ni + j) * b_len
+                    ci = ((col * mi + i) * ni + j) * 1024
+                    npu_dma_memcpy_nd(c, 0, C, offsets=[0, 0, 0, ci],
+                                      sizes=[1, 1, 1, count * 1024], issue_token=True)
+                    npu_dma_memcpy_nd(a, 1, A, offsets=[0, 0, 0, ai],
+                                      sizes=[count, 1, 1, a_len])
+                    npu_dma_memcpy_nd(b, 2, B, offsets=[0, 0, 0, bi],
+                                      sizes=[1, 1, 1, count * b_len])
+                dma_wait(*(s[2] for s in streams))
+
+
+def emit(dec, cols, m, k, n, obj):
+    dev = AIEDevice.npu2 if cols == 8 else AIEDevice[f"npu2_{cols}col"]
 
     with mlir_mod_ctx() as ctx:
+        @device(dev)
+        def graph():
+            i32 = IntegerType.get_signless(32)
+            part = MemRefType.get((256,), F32Type.get())
+            acc = external_func("hm_aie2p_gemm_bf16_4x64_acc",
+                                [bf(256), bf(4096), part, MemRefType.get((2,), i32), i32], [i32])
+            finalize = external_func("hm_aie2p_gemm_bf16_4x64_finalize", [part, bf(256)])
+            workers = []
+            for col in range(cols):
+                shim, mem = tile(col, 0), tile(col, 1)
+                sites = [tile(col, r) for r in range(2, 6)]
+                a_groups = [sites[:2], sites[2:]] if dec else [[s] for s in sites]
+                b_groups = [sites[::2], sites[1::2]] if dec else [sites]
+                left = input_stream(f"a{col}", shim, mem, a_groups, 256)
+                right = input_stream(f"b{col}", shim, mem, b_groups, 4096)
+                results = [object_fifo(f"c{col}_{r}", s, mem, 2, bf(256))
+                           for r, s in enumerate(sites)]
+                c = object_fifo(f"c{col}", mem, shim, 2, bf(1024))
+                object_fifo_link(results, c, [0, 256, 512, 768], [])
+                for r, site in enumerate(sites):
+                    a = left[r // 2 if dec else r]
+                    b = right[r % 2 if dec else 0]
+                    workers.append((site, a, b, results[r], acc, finalize, obj))
 
-        @device(dev_kind)
-        def device_body():
-            bf16_ty = bf16()
-            i32_ty = IntegerType.get_signless(32)
-            a_tile_ty = MemRefType.get((a_tile_elems,), bf16_ty)
-            b_tile_ty = MemRefType.get((b_tile_elems,), bf16_ty)
-            c_tile_ty = MemRefType.get((c_tile_elems,), bf16_ty)
+            # Lock definitions must precede every core in the lowered module.
+            for args in workers:
+                worker(*args)
+            transfers(dec, cols, m, k, n)
 
-            gemm_fn = external_func(
-                "hm_aie2p_gemm_bf16_16x16_mac_elem_64",
-                inputs=[a_tile_ty, b_tile_ty, c_tile_ty, i32_ty],
-            )
-
-            shim_tiles = [tile(c, 0) for c in range(cols)]
-            mem_tiles = [tile(c, 1) for c in range(cols)]
-            core_tiles = [[tile(c, r) for r in range(2, 6)] for c in range(cols)]
-
-            m_iters = max(1, m_padded // (TILE_M * 4))
-
-            for c in range(cols):
-                of_a_in = object_fifo(
-                    f"of_a_in_c{c}", shim_tiles[c], mem_tiles[c], 2, a_tile_ty
-                )
-                of_b_in = object_fifo(
-                    f"of_b_in_c{c}", shim_tiles[c], mem_tiles[c], 2, b_tile_ty
-                )
-                of_a_core = object_fifo(
-                    f"of_a_core_c{c}", mem_tiles[c], core_tiles[c], 2, a_tile_ty
-                )
-                aie_dialect.object_fifo_link([of_a_in], [of_a_core])
-
-                of_b_cores = []
-                for r_idx in range(4):
-                    of_b_core = object_fifo(
-                        f"of_b_core_c{c}_r{r_idx}",
-                        mem_tiles[c],
-                        core_tiles[c][r_idx],
-                        2,
-                        b_tile_ty,
-                    )
-                    of_b_cores.append(of_b_core)
-                aie_dialect.object_fifo_link([of_b_in], of_b_cores)
-
-                for r_idx in range(4):
-                    of_c_out = object_fifo(
-                        f"of_c_out_c{c}_r{r_idx}",
-                        core_tiles[c][r_idx],
-                        shim_tiles[c],
-                        2,
-                        c_tile_ty,
-                    )
-
-                    @aie_dialect.core(core_tiles[c][r_idx], kernel_obj)
-                    def core_body(
-                        _of_a=of_a_core,
-                        _of_b=of_b_cores[r_idx],
-                        _of_c=of_c_out,
-                        _m_iters=m_iters,
-                        _n_tiles=n_tiles_per_col,
-                        _k_tiles=k_tiles,
-                    ):
-                        k_const = arith.constant(K_CHUNK, i32_ty)
-                        for _ in range_(_m_iters * _n_tiles * _k_tiles):
-                            elem_a = _of_a.acquire(ObjectFifoPort.Consume, 1)
-                            elem_b = _of_b.acquire(ObjectFifoPort.Consume, 1)
-                            elem_c = _of_c.acquire(ObjectFifoPort.Produce, 1)
-                            gemm_fn(elem_a, elem_b, elem_c, k_const)
-                            _of_a.release(ObjectFifoPort.Consume, 1)
-                            _of_b.release(ObjectFifoPort.Consume, 1)
-                            _of_c.release(ObjectFifoPort.Produce, 1)
-
-            @runtime_sequence(
-                MemRefType.get((m_padded * k_dim,), bf16_ty),
-                MemRefType.get((cols * n_tiles_per_col * TILE_N * k_dim,), bf16_ty),
-                MemRefType.get((m_padded * cols * n_tiles_per_col * TILE_N,), bf16_ty),
-            )
-            def sequence(_a_buf, _b_buf, _c_buf):
-                # DMA BD runtime sequence populated during container AOT graph lowering.
-                pass
-
-    return str(ctx.module)
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Emit AIE2p Pure BF16 IRON MLIR for Cohere STT")
-    ap.add_argument("--mode", choices=("encoder", "dec_one"), required=True)
-    ap.add_argument("--bucket-s", type=int, default=4, choices=BUCKETS_S)
-    ap.add_argument("--cols", type=int, default=8, choices=(1, 2, 4, 8))
-    ap.add_argument("--k-dim", type=int, default=0)
-    ap.add_argument("--kernel-obj", default="gemm_bf16_mac_elem_64.o")
-    ap.add_argument("--output", default="-")
-    ap.add_argument("--describe-only", action="store_true")
-    args = ap.parse_args()
-
-    k_dim = args.k_dim if args.k_dim > 0 else (K_ENC if args.mode == "encoder" else K_DEC)
-    if args.describe_only:
-        mel_cap = args.bucket_s * 100 + 1
-        enc_frames = subsample_enc_frames(mel_cap)
-        k_tiles = k_dim // K_CHUNK
-        l1_bytes = 2 * (K_CHUNK * TILE_M + K_CHUNK * TILE_N + TILE_M * TILE_N) * 2
-        print(
-            f"mode={args.mode} bucket_s={args.bucket_s} mel_cap={mel_cap} "
-            f"enc_frames={enc_frames} cols={args.cols} k_dim={k_dim} "
-            f"k_chunk={K_CHUNK} k_tiles={k_tiles} l1_bytes={l1_bytes} "
-            f"tile={TILE_M}x{TILE_N} precision=bf16_mac_elem_64"
-        )
-        return 0
-
-    mlir_text = emit_iron_mlir(args.mode, args.bucket_s, args.cols, k_dim, args.kernel_obj)
-    if args.output == "-":
-        sys.stdout.write(mlir_text)
-    else:
-        with open(args.output, "w", encoding="utf-8") as f:
-            f.write(mlir_text)
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+        ctx.module.operation.verify()
+        return str(ctx.module)
