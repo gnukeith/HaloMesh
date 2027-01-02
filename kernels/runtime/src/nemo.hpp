@@ -64,7 +64,7 @@ struct NemoHost {
     NemoRun runs[HM_STEP_MAX_SLOTS];
     float gate[size_t(kMaxRows) * nemo::kExperts], head[size_t(kHeadChunk) * nemo::kV];
     uint32_t ids[kRoutes], route_map[kRoutes], expert_rows[kRoutes], expert_dest[kRoutes];
-    float expert_weights[kRoutes], weights[kRoutes];
+    float weights[kRoutes], expert_weights[kRoutes];
     uint32_t emit[kMaxRows], offset[nemo::kExperts + 1];
 
     bool group_routes(uint32_t rows, uint32_t begin, uint32_t end);
@@ -91,10 +91,13 @@ struct NemoScratch {
     float *qbuf = nullptr;               // [rows][kAttnDim] F32 attn q / [rows][kIdxProjDim] idx q
     float *mixed = nullptr;              // [rows][kConvCh] F32 conv/attention/dense/latent scratch
     float *gdp_out = nullptr;            // [rows][kGdpH * kGdpV] F32 normed recurrent output -> wo
+    uint32_t *expert_dest = nullptr;     // [rows]
     float *routed = nullptr;             // [rows][kLatent] F32 expert partial + allreduce
     float *expert_in = nullptr;          // [rows][kLatent] F32 MXFP4 routed input
     float *expert_mid = nullptr;         // [rows][kMoeF] F32 up output -> in-place activation
     float *expert_down = nullptr;        // [rows][kLatent]
+    uint32_t *expert_rows = nullptr;     // [rows]
+    float *expert_w = nullptr;           // [rows]
     float *idx_w = nullptr;              // [rows][kIdxHeads] prescaled indexer weights
     int32_t *idx_topk = nullptr;         // [rows][2048] sorted ascending IDs
     float *idx_scores = nullptr;         // [32M] chunk scores
@@ -111,12 +114,6 @@ struct NemoScratch {
     size_t ag_bytes = 0;
     NemoHost *host = nullptr;
     hm_engine_status_t allocate_host();
-
-    // After the gate readback fence, reuse the logits for three route planes.
-    uint32_t *expert_rows() const { return reinterpret_cast<uint32_t *>(gate_full); }
-    uint32_t *expert_dest() const { return reinterpret_cast<uint32_t *>(gate_full + NemoHost::kRoutes); }
-    float *expert_w() const { return gate_full + 2 * NemoHost::kRoutes; }
-    hm_engine_status_t upload_routes(uint32_t count, void *stream);
 };
 
 // loader (nemo.cpp)
