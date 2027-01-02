@@ -49,10 +49,27 @@ struct NemoSeq {
     NemoSeq &operator=(const NemoSeq &) = delete;
 };
 
+// Private one-sequence qualification. Target picks alone define the stream.
+// A mismatch commits the correction, never a subsequent draft position.
+struct NemoTrial {
+    static constexpr uint32_t limit = 700, width = 16;
+    static constexpr size_t stride = (nemo::kNemoStateBytes + nemo::kNemoConvBytes) / 4;
+    float *features = nullptr;
+    float *journal = nullptr;
+    uint32_t taps = 0;
+    uint32_t kept = 0, picks[width]{};
+    bool take(uint32_t r, uint32_t token, uint32_t draft, uint32_t rows, uint32_t eos) {
+        picks[r] = token;
+        kept = r + 1;
+        return kept < rows && token != eos && token == draft;
+    }
+};
+
 struct NemoRun {
     uint32_t row0 = 0, count = 0;
     float *conv = nullptr;      // base of all recurrent layers
     float *state = nullptr;     // base state all layers
+    float *journal = nullptr;   // optional, one solo verification block
 };
 
 // One pinned allocation. The stream owns each input slice until the next
@@ -122,7 +139,8 @@ hm_engine_status_t nemo_workspace_init(Engine &e);
 hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &plan, hm_token_cb_t cb,
                                         void *ctx);
 #if HM_NEMO_NANO
-hm_engine_status_t nemo_solo_step(Engine &e, const StepPlan &plan, hm_token_cb_t cb, void *ctx);
+hm_engine_status_t nemo_solo_step(Engine &e, const StepPlan &plan, hm_token_cb_t cb, void *ctx,
+                                  NemoTrial *trial = nullptr);
 #endif
 hm_engine_status_t nemo_seq_init(Engine &e, SeqState &s);
 hm_engine_status_t nemo_seq_free(Engine &e, SeqState &s);
@@ -169,7 +187,7 @@ void index_scores(const float *idx_q, const float *idx_w, const uint8_t *pages,
                   uint32_t page_bytes);
 void select_top2048(const float *scores, uint32_t nkeys, int32_t *out, uint32_t rows,
                     unsigned *err);
-void mqa_attention(const float *q, const uint8_t *pages, const uint32_t *tables,
+[[nodiscard]] bool mqa_attention(const float *q, const uint8_t *pages, const uint32_t *tables,
                    const uint32_t *pos, const uint32_t *slot, const int32_t *topk,
                    float *out, uint32_t rows, uint32_t layer, uint32_t page_bytes);
 void store_weighted_slots(const float *down, const uint32_t *dest, const float *w, float *dst,

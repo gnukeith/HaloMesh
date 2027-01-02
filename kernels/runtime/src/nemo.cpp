@@ -1045,7 +1045,7 @@ static hm_engine_status_t nemo_ensure_pages(Engine &e, SeqState &s, uint32_t p0,
 // ------------------------------ forward ---------------------------------
 template<bool Solo>
 static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_token_cb_t cb,
-                                       void *cb_ctx) {
+                                       void *cb_ctx, NemoTrial *trial = nullptr) {
     if (!e.w.nemo || !e.w.nemo->scratch_owner) return HM_ENGINE_E_LOAD;
     auto &w = *e.w.nemo;
     auto &ws = *w.scratch_owner;
@@ -1062,8 +1062,32 @@ static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_toke
     if (plan.rows.size() > ws.rows || plan.rows.size() > kMaxRows ||
         plan.slots.size() > HM_STEP_MAX_SLOTS) return HM_ENGINE_E_CAPACITY;
     const uint32_t rows = uint32_t(plan.rows.size());
+    const bool verify = Solo && trial && plan.slots[0].kind == 0;
+    if (trial) {
+        if (!Solo || !trial->features || !trial->journal || (trial->taps != 1 && trial->taps != 5) ||
+            !rows || plan.slots.size() != 1 || plan.slots[0].kind > 1 ||
+            plan.slots[0].pos > NemoTrial::limit || rows > NemoTrial::limit - plan.slots[0].pos ||
+            (verify && rows > NemoTrial::width)) return HM_ENGINE_E_PROTOCOL;
+        trial->kept = 0;
+        if (verify) {
+            auto *s = seq_lookup(e, plan.slots[0].seq_id, false);
+            if (!s || !s->nemo || s->finished || s->processed != plan.slots[0].pos ||
+                !s->emitted || s->emitted >= s->sp.max_tokens || rows > s->sp.max_tokens - s->emitted ||
+                s->history.end != s->processed + 1 || plan.rows[0].token_id != s->history.at(s->processed))
+                return HM_ENGINE_E_PROTOCOL;
+        }
+        for (uint32_t r = 0; r < rows; ++r)
+            if (plan.rows[r].slot_index != 0 || plan.rows[r].abs_pos != plan.slots[0].pos + r ||
+                (verify && !(plan.rows[r].flags & 2u))) return HM_ENGINE_E_PROTOCOL;
+    }
     ops::set_ctx(e.stream, e.device_error);
     auto stream = static_cast<hipStream_t>(e.stream);
+    auto capture = [&](unsigned tap) {
+        const size_t pitch = size_t(nemo::kD) * sizeof(float);
+        auto *dst = trial->features + (size_t(plan.slots[0].pos) * trial->taps + tap) * nemo::kD;
+        return hipMemcpy2DAsync(dst, pitch * trial->taps, ws.x, pitch, pitch, rows,
+                                hipMemcpyDeviceToDevice, stream) == hipSuccess;
+    };
     // Resolve slots and runs.
     for (const auto &sm : plan.slots) {
         if (sm.kind == 3) {
@@ -1145,6 +1169,7 @@ static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_toke
         run_d[i].count = runh[i].count;
         run_d[i].conv = s->nemo->conv;
         run_d[i].state = s->nemo->state;
+        run_d[i].journal = verify ? trial->journal : nullptr;
     }
     if (hipMemcpyAsync(ws.row_pos, pos_h, rows * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
         hipMemcpyAsync(ws.row_slot, slot_h, rows * 4, hipMemcpyHostToDevice, stream) != hipSuccess ||
@@ -1186,6 +1211,12 @@ static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_toke
         const auto &sh = nemo::layer_shapes()[li];
         ops::hc_read_norm(ws.streams, pf(L.hc_attn_read), pf(L.attn_norm), ws.x, rows, nemo::kD,
                            nemo::kRmsEps);
+        // Logical mixer inputs 5,21,39,57 in the published 72-site pattern.
+        if (trial && trial->taps == 5) {
+            constexpr int mixers[] = {3, 12, 22, 32};
+            for (unsigned tap = 0; tap < 4; ++tap)
+                if (li == mixers[tap] && !capture(tap)) return HM_ENGINE_E_HIP;
+        }
         if (sh.moe)
             ops::hc_read_norm(ws.streams, pf(L.hc_moe_read), pf(L.pre_exp_norm), ws.shortcut,
                                rows, nemo::kD, nemo::kRmsEps);
@@ -1265,9 +1296,9 @@ static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_toke
             }
             st = lin_f32x(e, ws, L.aq, ws.x, rows, ws.qbuf, nemo::kAttnDim, 0);
             if (st != HM_ENGINE_OK) return st;
-            ops::mqa_attention(ws.qbuf, e.kv_pages, e.page_table_dev, ws.row_pos,
+            if (!ops::mqa_attention(ws.qbuf, e.kv_pages, e.page_table_dev, ws.row_pos,
                                ws.row_slot, sparse ? ws.idx_topk : nullptr, ws.mixed, rows,
-                               uint32_t(L.attn_index), nemo::kPageBytes);
+                               uint32_t(L.attn_index), nemo::kPageBytes)) return HM_ENGINE_E_HIP;
             st = lin_f32x(e, ws, L.ao, ws.mixed, rows, ws.f32_full, nemo::kD, 0);
             if (st != HM_ENGINE_OK) return st;
         }
@@ -1306,26 +1337,31 @@ static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_toke
             st = lin_f32x(e, ws, L.latent_down, ws.shortcut, rows, ws.mixed, nemo::kLatent, 0);
             if (st != HM_ENGINE_OK) return st;
 #if HM_NEMO_NANO
-            if (Solo && rows == 1) {
+            if (Solo && (rows == 1 || verify)) {
                 // group_routes checked all IDs and duplicates. The solo rank owns every
                 // expert. Project in top-k order directly, without gathers or scatter.
                 static_assert(kMaxRows >= nemo::kTopK);
                 if (ws.rows < nemo::kTopK || L.experts.size() != nemo::kExperts)
                     return HM_ENGINE_E_CAPACITY;
-                hm_weights up[nemo::kTopK], down[nemo::kTopK];
-                for (int slot = 0; slot < nemo::kTopK; ++slot) {
-                    const auto &expert = L.experts[host.ids[slot]];
-                    up[slot] = expert.w1;
-                    down[slot] = expert.w2;
+                // Verification must use the serial GEMV rounding even when
+                // several positions select the same expert.
+                for (unsigned row = 0; row < rows; ++row) {
+                    hm_weights up[nemo::kTopK], down[nemo::kTopK];
+                    for (int slot = 0; slot < nemo::kTopK; ++slot) {
+                        const auto &expert = L.experts[host.ids[row * nemo::kTopK + slot]];
+                        up[slot] = expert.w1;
+                        down[slot] = expert.w2;
+                    }
+                    if (hm_mxfp4_routed_gemv_f32(ctx, ws.mixed + row * nemo::kLatent, up, ws.expert_mid, nemo::kTopK,
+                                                  nemo::kMoeF, nemo::kLatent, 0) != HM_OK)
+                        return HM_ENGINE_E_HIP;
+                    ops::relu2_f32_inplace(ws.expert_mid, size_t(nemo::kTopK) * nemo::kMoeF);
+                    if (hm_mxfp4_routed_gemv_f32(ctx, ws.expert_mid, down, ws.expert_down,
+                                                  nemo::kTopK, nemo::kLatent, nemo::kMoeF,
+                                                  nemo::kMoeF) != HM_OK) return HM_ENGINE_E_HIP;
+                    ops::weighted_row(ws.expert_down, host.weights + row * nemo::kTopK,
+                                      ws.routed + row * nemo::kLatent);
                 }
-                if (hm_mxfp4_routed_gemv_f32(ctx, ws.mixed, up, ws.expert_mid, nemo::kTopK,
-                                              nemo::kMoeF, nemo::kLatent, 0) != HM_OK)
-                    return HM_ENGINE_E_HIP;
-                ops::relu2_f32_inplace(ws.expert_mid, size_t(nemo::kTopK) * nemo::kMoeF);
-                if (hm_mxfp4_routed_gemv_f32(ctx, ws.expert_mid, down, ws.expert_down,
-                                              nemo::kTopK, nemo::kLatent, nemo::kMoeF,
-                                              nemo::kMoeF) != HM_OK) return HM_ENGINE_E_HIP;
-                ops::weighted_row(ws.expert_down, host.weights, ws.routed);
             } else
 #endif
             {
@@ -1420,6 +1456,7 @@ static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_toke
     }
     ops::hc_read_norm(ws.streams, pf(w.hc_head), pf(w.out_norm), ws.x, rows, nemo::kD,
                        nemo::kRmsEps);
+    if (trial && !capture(trial->taps - 1)) return HM_ENGINE_E_HIP;
     st = check_device_error(e);
     if (st != HM_ENGINE_OK) return st;
     // Emitting rows + head + host sampling.
@@ -1428,7 +1465,8 @@ static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_toke
     for (uint32_t r = 0; r < rows; ++r)
         if (plan.rows[r].flags & 2u) host.emit[emitted++] = r;
     const auto &head_w = w.head;
-    for (uint32_t e0 = 0; e0 < emitted; e0 += NemoHost::kHeadChunk) {
+    bool done = false;
+    for (uint32_t e0 = 0; !done && e0 < emitted; e0 += NemoHost::kHeadChunk) {
         const uint32_t cnt = std::min(NemoHost::kHeadChunk, emitted - e0);
         const auto *rid = host.emit + e0;
         if (hipMemcpyAsync(ws.expert_rows, rid, cnt * 4, hipMemcpyHostToDevice, stream) != hipSuccess)
@@ -1447,6 +1485,10 @@ static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_toke
                            hipMemcpyDeviceToHost, stream) != hipSuccess)
             return HM_ENGINE_E_HIP;
         if (!sync_producer(e, cnt)) return HM_ENGINE_E_HIP;
+        if constexpr (Solo) {
+            if (hipGetLastError() != hipSuccess || check_device_error(e) != HM_ENGINE_OK)
+                return HM_ENGINE_E_HIP;
+        }
         for (uint32_t i = 0; i < cnt; ++i) {
             uint32_t r = rid[i];
             SeqState *s = seq_lookup(e, plan.rows[r].seq_id, false);
@@ -1457,13 +1499,52 @@ static hm_engine_status_t execute_nemo(Engine &e, const StepPlan &input, hm_toke
                 token = sample_logits(head_h + size_t(i) * nemo::kV, nemo::kV, 0.f, 0, 1.f,
                                       s->rng);
             } else {
-                Rng rng = filtered_rng(sp.seed, plan.step_id, s->seq_id, s->emitted);
+                const uint32_t offset = verify ? r : 0;
+                Rng rng = filtered_rng(sp.seed, plan.step_id + offset, s->seq_id, s->emitted + offset);
                 token = sample_logits(head_h + size_t(i) * nemo::kV, nemo::kV,
                                       sp.temperature, sp.top_k, sp.top_p, rng);
             }
             if (token >= uint32_t(nemo::kV)) return HM_ENGINE_E_PROTOCOL;
-            sink.emit(*s, plan.rows[r].slot_index, token);
+            if (verify) {
+                const uint32_t next = r + 1 < rows ? plan.rows[r + 1].token_id : UINT32_MAX;
+                done = !trial->take(r, token, next, rows, sp.eos_token_id);
+                if (done) break;
+            } else {
+                sink.emit(*s, plan.rows[r].slot_index, token);
+            }
         }
+    }
+    if (verify) {
+        if (!trial->kept || trial->kept > rows) return HM_ENGINE_E_PROTOCOL;
+        auto &s = *runh[0].s;
+        if (trial->kept < rows) {
+            const auto *snap = trial->journal + (trial->kept - 1) * NemoTrial::stride;
+            const uint32_t live = s.processed + trial->kept;
+            if (hipMemcpyAsync(s.nemo->state, snap, kNemoStateBytes, hipMemcpyDeviceToDevice, stream) != hipSuccess ||
+                hipMemcpyAsync(s.nemo->conv, snap + kNemoStateBytes / 4, kNemoConvBytes,
+                               hipMemcpyDeviceToDevice, stream) != hipSuccess ||
+                hipMemsetAsync(trial->features + size_t(live) * trial->taps * nemo::kD, 0,
+                               size_t(rows - trial->kept) * trial->taps * nemo::kD * 4, stream) != hipSuccess)
+                return HM_ENGINE_E_HIP;
+            // Wipe rejected rows, including any new page. Pages remain private
+            // to this sequence and are wiped a second time on reset.
+            for (unsigned page = live / nemo::kPageTokens;
+                 page <= (s.processed + rows - 1) / nemo::kPageTokens; ++page) {
+                const uint32_t id = s.pages[page];
+                if (id >= e.kv_page_slot_count || id >= e.kv_page_refcount.size() ||
+                    e.kv_page_refcount[id] != 1) return HM_ENGINE_E_PROTOCOL;
+                const unsigned start = page == live / nemo::kPageTokens ? live % nemo::kPageTokens : 0;
+                bool ok = true;
+                nemo::scrub_page_tail(e.kv_pages + size_t(id) * nemo::kPageBytes, start,
+                    [&](uint8_t *p, size_t n) { if (hipMemsetAsync(p, 0, n, stream) != hipSuccess) ok = false; });
+                if (!ok) return HM_ENGINE_E_HIP;
+            }
+        }
+        if (hipGetLastError() != hipSuccess || check_device_error(e) != HM_ENGINE_OK)
+            return HM_ENGINE_E_HIP;
+        s.processed += trial->kept;
+        for (unsigned i = 0; i < trial->kept; ++i) sink.emit(s, 0, trial->picks[i]);
+        return sink.status;
     }
     for (uint32_t i = 0; i < nruns; ++i) runh[i].s->processed += runh[i].count;
     st = check_device_error(e);
@@ -1480,15 +1561,16 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
 
 #if HM_NEMO_NANO
 // Explicit single-device qualification only. A failed cluster cannot enter here.
-hm_engine_status_t nemo_solo_step(Engine &e, const StepPlan &plan, hm_token_cb_t cb, void *ctx) {
+hm_engine_status_t nemo_solo_step(Engine &e, const StepPlan &plan, hm_token_cb_t cb, void *ctx, NemoTrial *trial) {
     if (!e.load_done || !e.w.nemo || !e.w.nemo->scratch_owner || !e.stream ||
         e.cfg.world_size != 1 || e.cfg.rank || e.fabric_ready || e.fabric_fatal ||
         e.fabric.connected || e.fabric.rdma || e.w.nemo->expert_begin ||
         e.w.nemo->expert_end != nemo::kExperts || !e.w.nemo->embed.replicated ||
         !e.w.nemo->head.replicated || plan.slots.size() != 1 || plan.rows.empty() ||
         !plan.step_id || plan.step_id != e.last_step_id + 1) return HM_ENGINE_E_PROTOCOL;
-    auto status = execute_nemo<true>(e, plan, cb, ctx);
-    if (status == HM_ENGINE_OK) e.last_step_id = plan.step_id;
+    auto status = execute_nemo<true>(e, plan, cb, ctx, trial);
+    if (status == HM_ENGINE_OK)
+        e.last_step_id = plan.step_id + (trial && trial->kept ? trial->kept - 1 : 0);
     else e.fabric_fatal = true;
     return status;
 }
