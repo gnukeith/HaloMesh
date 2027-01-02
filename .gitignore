@@ -24,3 +24,4 @@ metrics/
 *.env
 .env.*
 !.env.example
+machines.txt
