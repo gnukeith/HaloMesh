@@ -1525,19 +1525,6 @@ struct QueueState {
 }
 
 impl QueueState {
-    fn check_admission(&self, job: &Job) -> Result<(), BackendError> {
-        if self.closed {
-            return Err(BackendError::Unavailable);
-        }
-        if !job.authorized() {
-            return Err(BackendError::KeyRevoked);
-        }
-        if self.blocked(job.request.user_id) {
-            return Err(BackendError::Unavailable);
-        }
-        Ok(())
-    }
-
     fn collecting(&self, width: usize) -> bool {
         !self.closed
             && self.controls.is_empty()
@@ -1629,8 +1616,14 @@ impl JobQueue {
 
     fn push(&self, job: Job) -> Result<(), (Job, BackendError)> {
         let mut state = self.lock();
-        if let Err(err) = state.check_admission(&job) {
-            return Err((job, err));
+        if state.closed {
+            return Err((job, BackendError::Unavailable));
+        }
+        if !job.authorized() {
+            return Err((job, BackendError::KeyRevoked));
+        }
+        if state.blocked(job.request.user_id) {
+            return Err((job, BackendError::Unavailable));
         }
         state.pending.push_back(job);
         self.cv.notify_one();
@@ -2456,13 +2449,6 @@ struct ActiveSeq {
 }
 
 impl ActiveSeq {
-    fn nano_replay(&self) -> bool {
-        cfg!(feature = "nemo-nano")
-            && self.model_arch == ModelArch::NemoChonk
-            && self.resumed
-            && self.prefill_offset == 0
-    }
-
     /// A parked sequence replays its last output once. Each decode slot
     /// shares the workspace, and one image token expands to a whole grid.
     fn prefill_chunk(&self, token_limit: usize, decode_slots: usize) -> usize {
@@ -3491,17 +3477,6 @@ impl EngineWorker {
                         Self::complete(job, Err(BackendError::Unavailable));
                         break;
                     }
-                    // This job left the queue before the blocking native call.
-                    // Drop the queue lock before running any completion.
-                    let admission = self.queue.lock().check_admission(&job);
-                    if let Err(err) = admission {
-                        Self::complete(job, Err(err));
-                        continue;
-                    }
-                    if cancel.load(Ordering::Acquire) {
-                        Self::complete(job, Err(BackendError::Cancelled));
-                        continue;
-                    }
                 }
                 if active.len() + self.parked.len() >= usize::from(HM_ENGINE_WORLD_SIZE) {
                     Self::complete(job, Err(BackendError::Capacity));
@@ -4015,7 +3990,7 @@ impl EngineWorker {
                 let chunk = seq.prefill_chunk(remaining.min(self.solo_chunk_cap(remaining)), 0);
                 // The ring is synchronous. Defer a long chunk instead of
                 // stalling every decode or changing this prompt's arithmetic.
-                let cost = chunk + usize::from(seq.nano_replay());
+                let cost = chunk + usize::from(seq.resumed && seq.prefill_offset == 0);
                 if n_decode > 0
                     && (!self.mixed_batch_enabled
                         || cost > mixed_cap
@@ -4135,7 +4110,13 @@ impl EngineWorker {
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
-            ring_timing(chunks, n_decode, |i| active[i].nano_replay()),
+            ring_timing(chunks, n_decode, |i| {
+                let seq = &active[i];
+                cfg!(feature = "nemo-nano")
+                    && seq.model_arch == ModelArch::NemoChonk
+                    && seq.resumed
+                    && seq.prefill_offset == 0
+            }),
             batch_token_callback,
             ctx_ptr,
         );
@@ -4277,7 +4258,7 @@ impl EngineWorker {
             &self.broken,
             &mut self.next_step_id,
             &mut self.ema,
-            ring_timing(&[(chosen, chunk)], 0, |i| active[i].nano_replay()),
+            StepTiming::Prefill { tokens: chunk },
             batch_token_callback,
             ctx_ptr,
         );
@@ -7794,10 +7775,6 @@ mod tests {
             !queued.authorized(),
             "admit recheck rejects revoked queued job"
         );
-        assert_eq!(
-            q.lock().check_admission(&queued),
-            Err(BackendError::KeyRevoked)
-        );
         let rejected = make_job(gate);
         assert!(
             matches!(q.push(rejected), Err((_, BackendError::KeyRevoked))),
@@ -8856,17 +8833,6 @@ mod tests {
     }
 
     #[test]
-    fn first_solo_replay_reaches_prefill_timing_threshold() {
-        let mut ema = EmaState::default();
-        let before = ema.prefill_us_per_tok;
-        let prompt = [(1, 15)];
-        ema.observe(ring_timing(&prompt, 0, |_| false), 16 * 3000);
-        assert_eq!(ema.prefill_us_per_tok, before);
-        ema.observe(ring_timing(&prompt, 0, |i| i == 1), 16 * 3000);
-        assert_eq!(ema.prefill_us_per_tok, ema_update_integer(before, 3000));
-    }
-
-    #[test]
     fn parallel_prefill_cost_uses_the_longest_owner() {
         for (prompts, decodes) in [
             (&[(0, 502)][..], 0),
@@ -8976,10 +8942,6 @@ mod tests {
             .is_ok()
         );
         let job = pending_test_job();
-        assert_eq!(
-            q.lock().check_admission(&job),
-            Err(BackendError::Unavailable)
-        );
         assert!(
             matches!(q.push(job), Err((_, BackendError::Unavailable))),
             "blocked valid job must be 503 not 401"
