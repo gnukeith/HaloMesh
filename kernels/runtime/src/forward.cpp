@@ -297,16 +297,16 @@ hm_engine_status_t EngramPrefetch::start(Engine &e, Gather gather, std::span<uin
                 auto publish = [](unsigned n, void *ptr) {
                     auto &p = *static_cast<Progress *>(ptr);
                     if (__atomic_load_n(p.cancel_flag, __ATOMIC_ACQUIRE) != 0) return 1;
-                    // Do not expose the last chunk until the transport reports success.
-                    if (n < p.total) {
-                        int cur = p.ready.load(std::memory_order_acquire);
-                        while (cur >= 0) {
-                            if (p.ready.compare_exchange_weak(cur, int(n),
-                                                              std::memory_order_acq_rel,
-                                                              std::memory_order_acquire)) {
-                                p.ready.notify_all();
-                                break;
-                            }
+                    // Publish every chunk, including the last, as soon as its reads
+                    // complete; Tier-1 insertion runs afterwards and never changes
+                    // the payload bytes.
+                    int cur = p.ready.load(std::memory_order_acquire);
+                    while (cur >= 0) {
+                        if (p.ready.compare_exchange_weak(cur, int(n),
+                                                          std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+                            p.ready.notify_all();
+                            break;
                         }
                     }
                     return 0;
@@ -773,6 +773,15 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
                         L.wq_a.dtype == DType::BF16 && L.wkv.dtype == DType::BF16 &&
                         L.wq_a.is_zip3 == L.wkv.is_zip3;
     hm_engine_status_t st = HM_ENGINE_OK;
+    // Lane A may publish its shared cache writes as soon as they are complete,
+    // before its attention kernels run, so lane B can start its own cache,
+    // index and attention work while A's attention executes.
+    bool cache_published = false;
+    auto publish_cache = [&]() -> hm_engine_status_t {
+        if (!e.pipe || e.owner || !e.last_span || cache_published) return HM_ENGINE_OK;
+        cache_published = true;
+        return cache_boundary(e,layer);
+    };
     if (paired && e.tier1_fusions) {
         if (L.wq_a.rows != kQLora || L.wkv.rows != kKVDim ||
             L.wq_a.cols != kHidden || L.wkv.cols != kHidden) return HM_ENGINE_E_LOAD;
@@ -1102,6 +1111,8 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
                 ops::shared_kv_indices(e.attn_idx_batch, e.row_pos_dev + base + r0, cnt, stride,
                                        w_start, win_span, uint32_t(cr), picks, map);
             }
+            st = publish_cache();
+            if (st != HM_ENGINE_OK) return st;
             hm_attention pa{};
             pa.q = reinterpret_cast<const hm_bf16 *>(e.q_buf + size_t(r0) * local_heads * kHeadDim);
             pa.kv = reinterpret_cast<const hm_bf16 *>(bank);
@@ -1132,6 +1143,8 @@ hm_engine_status_t do_attention_layer(Engine &e, ModelWeights::LayerW &L, int la
                 pa.positions = e.row_pos_dev+base+r0+off;
             }
         } else if (cnt > 1) {
+            st = publish_cache();
+            if (st != HM_ENGINE_OK) return st;
             // With a short query at long context, cache only selected rows.
             // Per-batch window spans are bounded by rows+127, even for a tail.
             const bool selected = stable && cnt*(kWindow+kIndexTopK) <= kSoloKvWidth;
@@ -2431,18 +2444,23 @@ hm_engine_status_t forward_execute(Engine &e, const StepPlan &input, hm_token_cb
         EngCols ec[2];
         if (!engram_local_cols(e, 0, ec[0]) || !engram_local_cols(e, 1, ec[1]))
             return HM_ENGINE_E_LOAD;
+        uint32_t local_cols[2][8];
+        uint64_t local_off[2][8];
+        for (int li = 0; li < 2; ++li)
+            for (int j = 0; j < 8; ++j) {
+                local_cols[li][j] = uint32_t(ec[li].col[j]);
+                local_off[li][j] = hm_engram_bucket_offset(uint32_t(li), local_cols[li][j]);
+            }
         int64_t pad_comp = int64_t(e.engram_token_map[kPadId]);
         for (uint32_t r = 0; r < rows; ++r) {
             SeqState *s = e.slot_seq[row_seqslot[r]];
             int64_t comp = engram_comp_id(tok[r], valid[r] != 0, e.engram_token_map);
             int64_t tokens[4] = {comp, s->eng_hist[0], s->eng_hist[1], s->eng_hist[2]};
             for (int li = 0; li < 2; ++li) {
-                uint32_t hr[24];
-                engram_hash_row(li, tokens, hr, pad_comp);
+                uint32_t hr[8];
+                engram_hash_cols(li, tokens, local_cols[li], hr, pad_comp);
                 for (int j = 0; j < 8; ++j) {
-                    int col = ec[li].col[j];
-                    uint64_t off = hm_engram_bucket_offset(uint32_t(li), uint32_t(col));
-                    uint64_t rem = hr[col] - off;
+                    uint64_t rem = hr[j] - local_off[li][j];
                     eng_prefetch.ids[li][size_t(r) * 8 + j] = ec[li].start[j] + rem;
                 }
             }

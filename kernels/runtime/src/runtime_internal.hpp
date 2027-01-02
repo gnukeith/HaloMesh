@@ -334,6 +334,8 @@ int plan_image_grid(int width, int height, int *n_llm_h, int *n_llm_w, int *n_vi
 void engram_primes_offsets(int layer_idx, uint64_t primes[24], uint64_t offsets[24]);
 void engram_hash_row(int layer_idx, const int64_t tokens[4], uint32_t rows_out[24],
                      int64_t pad_id = 2);
+void engram_hash_cols(int layer_idx, const int64_t tokens[4], const uint32_t cols[8],
+                      uint32_t rows_out[8], int64_t pad_id = 2);
 
 /* Deterministic PRNG + sampler used by host tests and distributed collection. */
 struct Rng {

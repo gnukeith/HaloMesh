@@ -1671,6 +1671,11 @@ hm_transport_status_t gather_8col_progressive_impl(
             static_cast<uint64_t>(HM_ENGRAM_COLS_PER_RANK) * run_chunk;
         if (r != nullptr) {
             r->prog_reqs.clear();
+            if (r->prog_reqs.capacity() < total) {
+                r->prog_reqs.reserve(total);
+                r->prog_blocks.reserve(total / HM_ENGRAM_ROWS_PER_BLOCK + 16u);
+                r->prog_block_chunks.reserve(total);
+            }
         }
         for (uint32_t idx = 0; idx < total; ++idx) {
             uint64_t row = local_rows[idx];

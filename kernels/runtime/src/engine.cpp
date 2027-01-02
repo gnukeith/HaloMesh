@@ -945,19 +945,30 @@ EngramPolicy engram_policy(const ModelWeights &w, unsigned rank, uint64_t budget
     EngramPolicy policy;
     if (budget <= kEngramReserve) return policy;
     budget -= kEngramReserve;
-    // Pin a complete, contiguous Layer-1 family, in preference order. Partial
-    // prefixes disproportionately serve a single column and displace Tier-1.
+    // Pin whole contiguous Layer-1 columns of the first fitting family, in
+    // preference order. Cap the pin at half the hot budget so Tier-1 always
+    // keeps enough capacity to hold the repeated-row working set; a full
+    // 2-column family costs ~8.7 GB and starves Tier-1 on 8.5-9 GiB budgets.
+    const uint64_t pin_cap = budget / 2;
     for (unsigned family : {1u,2u,0u}) {
         uint64_t first = 0, rows = 0;
-        bool contiguous = true;
+        unsigned cols = 0;
         for (unsigned i = 0; i < 8; ++i) {
-            unsigned col = w.engram_cols[0][i];
+            const unsigned col = w.engram_cols[0][i];
             if (col/HM_ENGRAM_N_HEADS != family) continue;
-            if (!rows) first = w.engram_col_starts[0][i];
-            if (first+rows != w.engram_col_starts[0][i]) contiguous = false;
-            rows += hm_engram_bucket_prime(0,col);
+            const uint64_t start = w.engram_col_starts[0][i];
+            const uint64_t prime = hm_engram_bucket_prime(0,col);
+            if (!cols) {
+                first = start;
+                rows = prime;
+                cols = 1;
+                continue;
+            }
+            if (first+rows != start || (rows+prime)*HM_ENGRAM_ROW_SLOT_BYTES > pin_cap) break;
+            rows += prime;
+            ++cols;
         }
-        if (!rows || !contiguous || rows > budget/HM_ENGRAM_ROW_SLOT_BYTES) continue;
+        if (!cols || rows*HM_ENGRAM_ROW_SLOT_BYTES > pin_cap) continue;
         policy.pin = {0,rank,family,first,rows};
         budget -= rows*HM_ENGRAM_ROW_SLOT_BYTES;
         break;

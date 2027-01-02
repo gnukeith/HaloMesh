@@ -226,6 +226,20 @@ static void test_math() {
     uint32_t rows_pad[24] = {};
     engram_hash_row(0, pad, rows_pad);
     for (int col = 0; col < 24; ++col) CHECK(rows_dead[col] == rows_pad[col]);
+    /* Local 8-column hashing matches the full 24-column result for both layers. */
+    for (int layer_idx = 0; layer_idx < 2; ++layer_idx) {
+        uint32_t cols[8];
+        for (int j = 0; j < 8; ++j) cols[j] = uint32_t((j * 3 + layer_idx) % 24);
+        for (int t = 0; t < 4; ++t) {
+            int64_t in[4] = {int64_t(1 + t), int64_t(2 + t), int64_t(3 + t), int64_t(4 + t)};
+            if (t == 3) in[1] = -1;
+            uint32_t full[24] = {};
+            uint32_t local[8] = {};
+            engram_hash_row(layer_idx, in, full);
+            engram_hash_cols(layer_idx, in, cols, local);
+            for (int j = 0; j < 8; ++j) CHECK(local[j] == full[cols[j]]);
+        }
+    }
     /* Vision grid sizing from image_processor.py. */
     int lh = 0, lw = 0, vh = 0, vw = 0;
     CHECK(plan_image_grid(1920, 1080, &lh, &lw, &vh, &vw) == 968);
@@ -1871,12 +1885,15 @@ static void test_model_table() {
         CHECK(cache.pin.ngram_idx == 1 && cache.pin.layer_idx == 0);
         uint64_t rows = 0;
         for (auto col : kExpectedCols[rank])
-            if (col/8 == 1) rows += hm_engram_bucket_prime(0,col);
+            if (col/8 == 1) { rows = hm_engram_bucket_prime(0,col); break; }
         CHECK(cache.pin.row_count == rows);
         std::printf("cache rank%u tier0=%zu tier1_rows_per_layer=%u tier1=%zu reserve=%zu\n",
                     rank,size_t(rows)*HM_ENGRAM_ROW_SLOT_BYTES,cache.tier1_rows,
                     2*kTier1BytesPerRow*cache.tier1_rows,kEngramReserve);
-        CHECK(cache.tier1_rows == (budget-(256u<<20)-rows*HM_ENGRAM_ROW_SLOT_BYTES)/2/384);
+        CHECK(rows*HM_ENGRAM_ROW_SLOT_BYTES <= (budget-(256u<<20))/2);
+        CHECK(cache.tier1_rows ==
+              std::min<uint64_t>((budget-(256u<<20)-rows*HM_ENGRAM_ROW_SLOT_BYTES)/2/384,
+                                 10000000));
         auto small = engram_policy(e.w,rank,4ull<<30);
         CHECK(!small.pin.row_count && small.tier1_rows == ((4ull<<30)-(256u<<20))/2/384);
         CHECK(!engram_policy(e.w,rank,1u<<20).tier1_rows);
@@ -8313,6 +8330,45 @@ static void test_dspine2_early_stop_and_resolve_compact() {
     }
 }
 
+static void test_engram_policy_budget() {
+    /* Live rotation: every rank owns 2 columns in one family and 3 in each other. */
+    static const uint32_t kCols[2][8] = {
+        {0, 3, 6, 8, 11, 14, 17, 20},
+        {0, 3, 8, 11, 14, 17, 20, 23},
+    };
+    const uint64_t gi = 1ull << 30;
+    for (int t = 0; t < 2; ++t) {
+        ModelWeights w;
+        uint64_t next_start[3] = {0, 0, 0};
+        uint64_t family1_first = 0;
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t col = kCols[t][i];
+            const uint32_t family = col / 8;
+            w.engram_cols[0][i] = col;
+            w.engram_col_starts[0][i] = next_start[family];
+            if (family == 1 && !next_start[1]) family1_first = next_start[1];
+            next_start[family] += hm_engram_bucket_prime(0, col);
+        }
+        const uint64_t budget = t == 0 ? uint64_t(8.5 * gi) : 13 * gi;
+        uint32_t first_family1_col = 0;
+        for (int i = 0; i < 8; ++i)
+            if (kCols[t][i] / 8 == 1) { first_family1_col = kCols[t][i]; break; }
+        const uint64_t pin_rows = hm_engram_bucket_prime(0, first_family1_col);
+        auto pol = engram_policy(w, 0, budget);
+        CHECK(pol.pin.ngram_idx == 1 && pol.pin.layer_idx == 0);
+        CHECK(pol.pin.local_row_start == family1_first);
+        CHECK(pol.pin.row_count == pin_rows);
+        CHECK(pin_rows * HM_ENGRAM_ROW_SLOT_BYTES <= (budget - (256u << 20)) / 2);
+        const uint64_t left = budget - (256u << 20) - pin_rows * HM_ENGRAM_ROW_SLOT_BYTES;
+        const uint64_t tier1 = std::min<uint64_t>(left / 2 / kTier1BytesPerRow, 10000000);
+        CHECK(pol.tier1_rows == tier1);
+        CHECK(pol.tier1_rows >= 1000000);
+        auto none = engram_policy(w, 0, 4 * gi);
+        CHECK(!none.pin.row_count);
+        CHECK(none.tier1_rows == ((4 * gi) - (256u << 20)) / 2 / kTier1BytesPerRow);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 1) {
         if (argc != 2 || std::string_view(argv[1]) != "--fabric-parity" || !gpu_tests() ||
@@ -8456,6 +8512,7 @@ int main(int argc, char **argv) {
     test_inline_pick_batch();
     test_long_kv_batches();
     test_head_chunks();
+    test_engram_policy_budget();
     test_workspace_layout();
     test_workspace_bounds();
     test_tier1_fusions();
