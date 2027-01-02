@@ -47,12 +47,20 @@ inline constexpr uint32_t kMinTail = 6u;
 inline constexpr uint32_t kMaxSeqLen = 32768u;
 inline constexpr uint32_t kMaxTeacherK = 512u;
 inline constexpr uint32_t kMinRealTeacherK = 32u;
+inline constexpr uint32_t kMinProductionTeacherK = 64u; // A1 real capture / training minimum
 inline constexpr size_t kMaxTraceBytes = size_t(1024) * 1024u * 1024u;
+inline constexpr uint32_t kMaxBatchSequences = 1024u;
+inline constexpr uint32_t kMaxBoundaryOrdinal = 0x3fffffffu;
 
 inline constexpr const char *kDefaultTargetIdHex =
     "b6a7c0e6f72a9aa6748ab428b44f7bb2944496508309ec10cd6df4c23d85a11b";
 inline constexpr const char *kDefaultTokenizerIdHex =
     "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b";
+
+// Real capture prompt identity v1: SHA-256 over
+//   ASCII "HALOMESH-DF2TRC2-PROMPT-V1\n" || tokenizer_id[32] ||
+//   uint32_le(token_count) || token_count * int32_le(token_id).
+inline constexpr char kPromptHashDomain[] = "HALOMESH-DF2TRC2-PROMPT-V1\n";
 
 // Exact 136-byte little-endian DF2TRC2 binary header.
 struct Header {
@@ -143,6 +151,76 @@ struct TraceBuffer {
 // residual tail log-probability at index teacher_k. Fails closed on any non-finite logit.
 bool extract_teacher_topk_row(const float *logits, uint32_t vocab, uint32_t teacher_k,
                               int32_t *ids_out, float *logp_out, std::string *err = nullptr);
+
+bool prompt_sha256_v1(const uint32_t *tokens, size_t count,
+                      const std::array<uint8_t, 32> &tokenizer_id, uint8_t out_sha256[32]);
+
+// Validated real train-only tokenized capture input.
+// The manifest is strict JSON with exactly these keys:
+//   schema="halomesh-df2trc2-capture-v1", test_fixture, source_split="train",
+//   owner_scope, target_id, tokenizer_sha256, approval_digest,
+//   heldout_overlap_count=0, prompt={token_ids, prompt_sha256}.
+// expected_manifest_sha256, expected_approval_digest, expected_owner_scope and
+// the tokenizer file digest are supplied separately by the caller (never self-attested).
+struct RealCaptureInput {
+    bool test_fixture = false;
+    std::string owner_scope;
+    std::string approval_digest;
+    std::string tokenizer_sha256;
+    std::vector<uint32_t> prompt_tokens;
+    std::array<uint8_t, 32> prompt_sha256{};
+};
+
+bool validate_real_capture_input(const std::string &manifest_path,
+                                 const std::string &expected_manifest_sha256,
+                                 const std::string &expected_approval_digest,
+                                 const std::string &expected_owner_scope,
+                                 const std::string &tokenizer_path,
+                                 const std::string &expected_tokenizer_sha256,
+                                 bool allow_test_fixture, RealCaptureInput &out,
+                                 std::string *err = nullptr);
+
+// Ordered real train-only batch list. Strict JSON with exactly:
+//   schema="halomesh-df2trc2-real-batch-v1", test_fixture, sequences=[...]
+// Each sequence item has exactly manifest_path, manifest_sha256, out_path.
+// Every item manifest is validated independently with the externally supplied
+// approval digest, owner scope, tokenizer file/digest and batch SHA-256.
+struct RealBatchItem {
+    uint32_t seq_ordinal = 0;
+    uint32_t seq_id = 0;
+    std::string manifest_path;
+    std::string manifest_sha256;
+    std::string out_path;
+    RealCaptureInput input;
+};
+
+struct RealBatchInput {
+    bool test_fixture = false;
+    std::string owner_scope;
+    std::string approval_digest;
+    std::string tokenizer_sha256;
+    std::vector<RealBatchItem> items;
+};
+
+bool validate_real_batch_input(const std::string &batch_path,
+                               const std::string &expected_batch_sha256,
+                               const std::string &expected_approval_digest,
+                               const std::string &expected_owner_scope,
+                               const std::string &tokenizer_path,
+                               const std::string &expected_tokenizer_sha256,
+                               uint32_t base_seq_id, bool allow_test_fixture,
+                               RealBatchInput &out, std::string *err = nullptr);
+
+// One isolated sequence boundary agreement state per rank. Keys are strictly
+// ordered: pre(ordinal=1), post(1), pre(2), post(2), ...; pre/post must bind
+// the same nonzero seq_id and no sequence may overlap another.
+struct SequenceBoundaryState {
+    uint32_t next_key = 2u;
+    uint32_t active_seq_id = 0u;
+
+    bool accept(uint32_t seq_ordinal, uint32_t seq_phase, uint32_t seq_id,
+                std::string *err = nullptr);
+};
 
 // Commit-gated per-sequence feature + optional teacher top-k accumulator.
 // Never accepts rejected speculative rows or missing features.
@@ -238,6 +316,9 @@ struct SimConfig {
     uint32_t prompt_len = 8u;
     uint32_t gen_len = 12u;
     uint32_t session_flags = HM_DF2_SESSION_SYNTHETIC;
+    float sample_temp = 0.0f;
+    float sample_top_p = 0.0f;
+    int32_t sample_top_k = 0;
     std::vector<uint32_t> prompt_tokens; // optional explicit authorized synthetic prompt IDs
     std::string out_path;
 };

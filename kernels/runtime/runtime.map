@@ -9,6 +9,7 @@
         hm_engine_df2_abort_session;
         hm_engine_df2_begin_session;
         hm_engine_df2_flush_session;
+        hm_engine_df2_sequence_boundary;
         hm_engine_free;
         hm_engine_load_shards;
         hm_engine_purge_scope;

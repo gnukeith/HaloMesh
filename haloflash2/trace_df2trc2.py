@@ -74,7 +74,8 @@ SUFFIX_TEACHER_ENABLED = ".teacher.df2trc2"
 MAX_TRACE_BYTES = 1024 * 1024 * 1024  # 1 GiB safety cap per trace (supports up to 32K seqs)
 MAX_SEQ_LEN = 32768
 MAX_TEACHER_K = 512
-MIN_REAL_TEACHER_K = 32
+MIN_REAL_TEACHER_K = 64  # matches C++ real teacher-enabled admission + A1 top-64 contract
+MIN_TINY_ORACLE_TEACHER_K = 32  # tiny-dim oracle tests only; never accepted for real target files
 DEFAULT_SEED = 20260410
 
 FORBIDDEN = frozenset(
@@ -335,9 +336,16 @@ class Trace2Data:
                     )
 
         require((self.teacher_ids is None) == (self.teacher_logp is None), "incomplete teacher capture")
-        if not self.synthetic and not allow_feature_only and self.teacher_k < MIN_REAL_TEACHER_K:
+        # Production real target traces require top-64 matching C++. The tiny-dim oracle
+        # tests intentionally exercise normalization/short-truncation with teacher_k=32.
+        min_real_k = MIN_TINY_ORACLE_TEACHER_K if allow_tiny_dims else MIN_REAL_TEACHER_K
+        if (
+            not self.synthetic
+            and not (allow_feature_only and self.teacher_k == 0)
+            and self.teacher_k < min_real_k
+        ):
             raise MissingRealFeaturesError(
-                f"real teacher-enabled DF2TRC2 requires teacher_k >= {MIN_REAL_TEACHER_K}, got {self.teacher_k}"
+                f"real teacher-enabled DF2TRC2 requires teacher_k >= {min_real_k}, got {self.teacher_k}"
             )
 
         if self.teacher_ids is not None and self.teacher_logp is not None:

@@ -23,6 +23,7 @@ static constexpr uint32_t kCmdHeartbeat = 0x484D4842u;
 static constexpr uint32_t kCmdStep = 0x484D5354u;
 static constexpr uint32_t kCmdPurge = 0x484D5055u;
 static constexpr uint32_t kCmdShutdown = 0x484D5344u;
+static constexpr uint32_t kCmdDf2Boundary = 0x484D4442u;
 static constexpr uint64_t kCmdTimeoutNs = 5000000000ULL; /* 5 s liveness timeout */
 
 static hm_engine_status_t exchange_cmd(Engine &e, uint32_t cmd, uint32_t arg1, uint32_t arg2,
@@ -1354,6 +1355,33 @@ static hm_engine_status_t purge_rank(Engine &e, uint64_t scope) {
     return ok ? HM_ENGINE_OK : HM_ENGINE_E_LOAD;
 }
 
+#if HM_ENABLE_DF2_CAPTURE
+static hm_engine_status_t df2_reset_sequence_state(Engine &e) {
+    if (!e.seqs.empty() || !e.pending_prefix.empty() || !e.pending_images.empty() ||
+        !e.pending_sp.empty() || !e.seeds.empty())
+        return HM_ENGINE_E_PROTOCOL;
+    if (e.df2_session && e.df2_session->active) return HM_ENGINE_E_PROTOCOL;
+    if (e.df2_session) e.df2_session->reset_all();
+    e.df2_step = {};
+    e.plan.clear();
+    for (auto &ring : e.token_ring) ring.clear();
+    return HM_ENGINE_OK;
+}
+
+static hm_engine_status_t df2_boundary_agree(Engine &e, uint32_t key, uint32_t seq_id, bool ok) {
+    hm_rdma_inline_exchange_t ex{};
+    uint32_t msg[4] = {0x44463242u, key, seq_id, ok ? 1u : 0u};
+    ex.length = sizeof(msg);
+    std::memcpy(ex.local, msg, sizeof(msg));
+    hm_engine_status_t st = exchange_inline(e, ex, kCmdTimeoutNs);
+    if (st != HM_ENGINE_OK) return st;
+    for (unsigned li = 0; li < HM_RDMA_LINKS; ++li)
+        if (std::memcmp(ex.peer[li], ex.local, sizeof(msg)) != 0)
+            return HM_ENGINE_E_PROTOCOL;
+    return HM_ENGINE_OK;
+}
+#endif
+
 hm_engine_status_t run_worker(Engine &e) {
     if (!e.fabric_ready) return HM_ENGINE_E_RDMA;
     for (;;) {
@@ -1369,6 +1397,26 @@ hm_engine_status_t run_worker(Engine &e) {
             st = purge_rank(e,scope);
             if (st != HM_ENGINE_OK) return st;
             continue;
+        }
+        if (cmd == kCmdDf2Boundary) {
+#if HM_ENABLE_DF2_CAPTURE
+            if (!e.df2_capture_active()) return HM_ENGINE_E_PROTOCOL;
+            const uint32_t key = word_count;
+            const uint32_t seq_id = step_lo;
+            const uint32_t ordinal = key >> 1;
+            const uint32_t phase = key & 1u;
+            df2::SequenceBoundaryState next = e.df2_boundary;
+            std::string berr;
+            if (!next.accept(ordinal, phase, seq_id, &berr)) return HM_ENGINE_E_PROTOCOL;
+            hm_engine_status_t rst = df2_reset_sequence_state(e);
+            hm_engine_status_t ast = df2_boundary_agree(e, key, seq_id, rst == HM_ENGINE_OK);
+            if (ast != HM_ENGINE_OK) return ast;
+            if (rst != HM_ENGINE_OK) return rst;
+            e.df2_boundary = next;
+            continue;
+#else
+            return HM_ENGINE_E_INVALID;
+#endif
         }
         if (cmd != kCmdStep || word_count < kPlanHeaderWords || word_count > kMaxPlanWords)
             return HM_ENGINE_E_PROTOCOL;
@@ -1783,6 +1831,53 @@ extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_df2_abort_session(
     }
 #else
     (void)eng;
+    (void)seq_id;
+    return HM_ENGINE_E_INVALID;
+#endif
+}
+
+extern "C" HM_RUNTIME_API hm_engine_status_t hm_engine_df2_sequence_boundary(
+    hm_engine_t *eng, uint32_t seq_ordinal, uint32_t seq_phase, uint32_t seq_id) {
+#if HM_ENABLE_DF2_CAPTURE
+    try {
+        if (!eng || eng->cfg.rank != 0) return HM_ENGINE_E_INVALID;
+        std::lock_guard<std::mutex> step_lk(eng->step_mu);
+        std::lock_guard<std::mutex> fabric_lk(eng->fabric_mu);
+        if (!eng->df2_capture_active() || !eng->fabric_ready || eng->fabric_fatal ||
+            !eng->fabric.connected || !eng->fabric.rdma)
+            return HM_ENGINE_E_RDMA;
+        df2::SequenceBoundaryState next = eng->df2_boundary;
+        std::string err;
+        if (!next.accept(seq_ordinal, seq_phase, seq_id, &err)) {
+            std::fprintf(stderr, "halomesh_runtime: df2 boundary rejected: %s\n", err.c_str());
+            return HM_ENGINE_E_PROTOCOL;
+        }
+        hm_engine_status_t rst = df2_reset_sequence_state(*eng);
+        if (rst != HM_ENGINE_OK) {
+            std::fprintf(stderr, "halomesh_runtime: df2 boundary reset failed: %d\n", int(rst));
+            return rst;
+        }
+        const uint32_t key = uint32_t((uint64_t(seq_ordinal) << 1) | uint64_t(seq_phase));
+        hm_engine_status_t st =
+            exchange_cmd(*eng, kCmdDf2Boundary, key, seq_id, nullptr, nullptr, nullptr);
+        if (st != HM_ENGINE_OK) {
+            eng->fabric_fatal = true;
+            return st;
+        }
+        st = df2_boundary_agree(*eng, key, seq_id, true);
+        if (st != HM_ENGINE_OK) {
+            eng->fabric_fatal = true;
+            return st;
+        }
+        eng->df2_boundary = next;
+        return HM_ENGINE_OK;
+    } catch (...) {
+        return HM_ENGINE_E_CAPACITY;
+    }
+#else
+    (void)eng;
+    (void)seq_ordinal;
+    (void)seq_phase;
     (void)seq_id;
     return HM_ENGINE_E_INVALID;
 #endif

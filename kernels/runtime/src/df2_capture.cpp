@@ -13,9 +13,13 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <memory>
 #include <numeric>
+#include <set>
+#include <stdexcept>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <utility>
 
 namespace hmrt::df2 {
 
@@ -96,6 +100,278 @@ bool check_picks_row(const int32_t *picks, uint32_t abs_pos, std::string *err) {
     return true;
 }
 
+// Strict, bounded JSON reader for the capture authorization manifest.
+// Rejects duplicate object keys, non-integer numbers, malformed strings,
+// deep nesting, and trailing data.
+struct JsonValue {
+    enum Kind { Null, Bool, Int, String, Array, Object } kind = Null;
+    bool boolean = false;
+    int64_t integer = 0;
+    std::string text;
+    std::vector<JsonValue> array;
+    struct Member {
+        std::string key;
+        std::unique_ptr<JsonValue> value;
+    };
+    std::vector<Member> object;
+
+    const JsonValue *find(const std::string &key) const {
+        if (kind != Object) return nullptr;
+        for (const auto &m : object)
+            if (m.key == key) return m.value.get();
+        return nullptr;
+    }
+};
+
+struct JsonParser {
+    const std::string &s;
+    size_t p = 0;
+    std::string *err;
+    JsonParser(const std::string &text, std::string *error) : s(text), err(error) {}
+
+    [[noreturn]] void fail(const char *msg) {
+        std::string detail = std::string("manifest JSON error at byte ") + std::to_string(p) +
+                             ": " + msg;
+        throw std::runtime_error(detail);
+    }
+    void skip() {
+        while (p < s.size() && (s[p] == ' ' || s[p] == '\n' || s[p] == '\r' || s[p] == '\t'))
+            ++p;
+    }
+    bool consume(char c) {
+        if (p < s.size() && s[p] == c) {
+            ++p;
+            return true;
+        }
+        return false;
+    }
+    void expect(char c) {
+        if (!consume(c)) fail("unexpected character");
+    }
+    static void put_utf8(std::string &out, uint32_t cp) {
+        if (cp <= 0x7f) out.push_back(char(cp));
+        else if (cp <= 0x7ff) {
+            out.push_back(char(0xc0 | (cp >> 6)));
+            out.push_back(char(0x80 | (cp & 0x3f)));
+        } else if (cp <= 0xffff) {
+            out.push_back(char(0xe0 | (cp >> 12)));
+            out.push_back(char(0x80 | ((cp >> 6) & 0x3f)));
+            out.push_back(char(0x80 | (cp & 0x3f)));
+        } else {
+            out.push_back(char(0xf0 | (cp >> 18)));
+            out.push_back(char(0x80 | ((cp >> 12) & 0x3f)));
+            out.push_back(char(0x80 | ((cp >> 6) & 0x3f)));
+            out.push_back(char(0x80 | (cp & 0x3f)));
+        }
+    }
+    uint32_t hex4() {
+        if (p + 4 > s.size()) fail("truncated unicode escape");
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            char c = s[p++];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= uint32_t(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= uint32_t(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= uint32_t(c - 'A' + 10);
+            else fail("bad unicode escape");
+        }
+        return v;
+    }
+    std::string string_literal() {
+        expect('"');
+        std::string out;
+        while (p < s.size()) {
+            unsigned char c = static_cast<unsigned char>(s[p++]);
+            if (c == '"') return out;
+            if (c < 0x20) fail("unescaped control character in string");
+            if (c != '\\') {
+                out.push_back(char(c));
+                continue;
+            }
+            if (p >= s.size()) fail("truncated string escape");
+            char e = s[p++];
+            switch (e) {
+            case '"': out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/': out.push_back('/'); break;
+            case 'b': out.push_back('\b'); break;
+            case 'f': out.push_back('\f'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            case 'u': {
+                uint32_t cp = hex4();
+                if (cp >= 0xd800 && cp <= 0xdbff) {
+                    if (p + 2 > s.size() || s[p] != '\\' || s[p + 1] != 'u')
+                        fail("bad surrogate pair");
+                    p += 2;
+                    uint32_t lo = hex4();
+                    if (lo < 0xdc00 || lo > 0xdfff) fail("bad surrogate pair");
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                } else if (cp >= 0xdc00 && cp <= 0xdfff) {
+                    fail("unpaired low surrogate");
+                }
+                put_utf8(out, cp);
+                break;
+            }
+            default: fail("bad string escape");
+            }
+        }
+        fail("unterminated string");
+    }
+    JsonValue value(int depth) {
+        if (depth > 32) fail("nesting too deep");
+        skip();
+        if (p >= s.size()) fail("unexpected end");
+        char c = s[p];
+        JsonValue v;
+        if (c == '{') {
+            ++p;
+            v.kind = JsonValue::Object;
+            skip();
+            if (consume('}')) return v;
+            for (;;) {
+                skip();
+                std::string key = string_literal();
+                if (v.find(key)) fail("duplicate object key");
+                skip();
+                expect(':');
+                JsonValue member = value(depth + 1);
+                JsonValue::Member entry;
+                entry.key = std::move(key);
+                entry.value = std::make_unique<JsonValue>(std::move(member));
+                v.object.push_back(std::move(entry));
+                skip();
+                if (consume('}')) return v;
+                expect(',');
+            }
+        }
+        if (c == '[') {
+            ++p;
+            v.kind = JsonValue::Array;
+            skip();
+            if (consume(']')) return v;
+            for (;;) {
+                v.array.push_back(value(depth + 1));
+                skip();
+                if (consume(']')) return v;
+                expect(',');
+            }
+        }
+        if (c == '"') {
+            v.kind = JsonValue::String;
+            v.text = string_literal();
+            return v;
+        }
+        if (c == 't') {
+            if (s.compare(p, 4, "true") != 0) fail("bad literal");
+            p += 4;
+            v.kind = JsonValue::Bool;
+            v.boolean = true;
+            return v;
+        }
+        if (c == 'f') {
+            if (s.compare(p, 5, "false") != 0) fail("bad literal");
+            p += 5;
+            v.kind = JsonValue::Bool;
+            v.boolean = false;
+            return v;
+        }
+        if (c == 'n') {
+            if (s.compare(p, 4, "null") != 0) fail("bad literal");
+            p += 4;
+            v.kind = JsonValue::Null;
+            return v;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            const size_t start = p;
+            bool neg = consume('-');
+            if (p >= s.size() || s[p] < '0' || s[p] > '9') fail("bad integer");
+            if (s[p] == '0') {
+                ++p;
+                if (p < s.size() && s[p] >= '0' && s[p] <= '9') fail("leading zero integer");
+            } else {
+                while (p < s.size() && s[p] >= '0' && s[p] <= '9') ++p;
+            }
+            if (p < s.size() && (s[p] == '.' || s[p] == 'e' || s[p] == 'E'))
+                fail("non-integer number");
+            std::string lex = s.substr(start, p - start);
+            if (neg && lex == "-0") fail("ambiguous negative zero");
+            size_t used = 0;
+            long long parsed = 0;
+            try {
+                parsed = std::stoll(lex, &used, 10);
+            } catch (...) {
+                fail("integer out of range");
+            }
+            if (used != lex.size()) fail("bad integer");
+            v.kind = JsonValue::Int;
+            v.integer = int64_t(parsed);
+            return v;
+        }
+        fail("unexpected value");
+    }
+    bool parse(JsonValue &out) {
+        try {
+            skip();
+            out = value(0);
+            skip();
+            if (p != s.size()) fail("trailing data");
+            return true;
+        } catch (const std::exception &e) {
+            if (err) *err = e.what();
+            return false;
+        }
+    }
+};
+
+bool json_exact_keys(const JsonValue &obj, const char *const *keys, size_t count,
+                     std::string *err, const char *what) {
+    if (obj.kind != JsonValue::Object) return set_err(err, std::string(what) + " must be an object");
+    if (obj.object.size() != count)
+        return set_err(err, std::string(what) + " has missing or unexpected fields");
+    for (size_t i = 0; i < count; ++i) {
+        if (!obj.find(keys[i]))
+            return set_err(err, std::string(what) + " missing field: " + keys[i]);
+    }
+    return true;
+}
+
+bool json_string_field(const JsonValue &obj, const char *key, std::string &out,
+                       std::string *err, const char *what) {
+    const JsonValue *v = obj.find(key);
+    if (!v || v->kind != JsonValue::String)
+        return set_err(err, std::string(what) + "." + key + " must be a string");
+    out = v->text;
+    return true;
+}
+
+bool json_int_field(const JsonValue &obj, const char *key, int64_t &out, std::string *err,
+                    const char *what) {
+    const JsonValue *v = obj.find(key);
+    if (!v || v->kind != JsonValue::Int)
+        return set_err(err, std::string(what) + "." + key + " must be an integer");
+    out = v->integer;
+    return true;
+}
+
+bool json_bool_field(const JsonValue &obj, const char *key, bool &out, std::string *err,
+                     const char *what) {
+    const JsonValue *v = obj.find(key);
+    if (!v || v->kind != JsonValue::Bool)
+        return set_err(err, std::string(what) + "." + key + " must be a boolean");
+    out = v->boolean;
+    return true;
+}
+
+bool is_hex64_lower(const std::string &s);
+bool any_nonzero(const std::array<uint8_t, 32> &v);
+
+bool strict_hex32(const std::string &s, std::array<uint8_t, 32> &out) {
+    if (!is_hex64_lower(s)) return false;
+    return parse_hex32(s.c_str(), out);
+}
+
 bool check_teacher_row(const int32_t *ids, const float *lp, uint32_t tk, std::string *err) {
     std::vector<int32_t> sorted_ids(tk);
     double sum_p = 0.0;
@@ -140,6 +416,91 @@ bool sha256_bytes_raw(const uint8_t *data, size_t len, uint8_t out[32]) {
               EVP_DigestFinal_ex(ctx, out, &out_len) == 1 && out_len == 32u;
     EVP_MD_CTX_free(ctx);
     return ok;
+}
+
+bool is_hex64_lower(const std::string &s) {
+    if (s.size() != 64) return false;
+    for (char c : s)
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    return true;
+}
+
+bool any_nonzero(const std::array<uint8_t, 32> &v) {
+    for (uint8_t b : v)
+        if (b) return true;
+    return false;
+}
+
+bool read_file_nofollow(const std::string &path, size_t max_bytes, std::string &out,
+                        std::string *err) {
+    if (path.empty()) return set_err(err, "empty input path");
+    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return set_err(err, "cannot open input file (or symlink refused): " + path);
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        uint64_t(st.st_size) > uint64_t(max_bytes)) {
+        ::close(fd);
+        return set_err(err, "invalid input file type or size: " + path);
+    }
+    out.assign(size_t(st.st_size), '\0');
+    size_t off = 0;
+    while (off < out.size()) {
+        ssize_t r = ::read(fd, out.data() + off, out.size() - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return set_err(err, "read error on input file: " + path);
+        }
+        if (r == 0) {
+            ::close(fd);
+            return set_err(err, "unexpected EOF on input file: " + path);
+        }
+        off += size_t(r);
+    }
+    ::close(fd);
+    return true;
+}
+
+bool sha256_file_nofollow(const std::string &path, size_t max_bytes, uint8_t out[32],
+                          std::string *err) {
+    if (path.empty()) return set_err(err, "empty tokenizer path");
+    int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return set_err(err, "cannot open tokenizer file (or symlink refused): " + path);
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        uint64_t(st.st_size) > uint64_t(max_bytes)) {
+        ::close(fd);
+        return set_err(err, "invalid tokenizer file type or size");
+    }
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) {
+        ::close(fd);
+        return set_err(err, "OpenSSL SHA-256 init failed");
+    }
+    std::vector<uint8_t> buf(64 * 1024);
+    uint64_t total = 0;
+    bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1;
+    while (ok) {
+        ssize_t r = ::read(fd, buf.data(), buf.size());
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        if (r == 0) break;
+        total += uint64_t(r);
+        if (total > uint64_t(max_bytes) ||
+            EVP_DigestUpdate(ctx, buf.data(), size_t(r)) != 1) {
+            ok = false;
+            break;
+        }
+    }
+    unsigned int out_len = 0;
+    ok = ok && total > 0 && EVP_DigestFinal_ex(ctx, out, &out_len) == 1 && out_len == 32u;
+    EVP_MD_CTX_free(ctx);
+    ::close(fd);
+    if (!ok) return set_err(err, "failed hashing tokenizer file: " + path);
+    return true;
 }
 
 bool write_all(int fd, const uint8_t *buf, size_t n) {
@@ -332,6 +693,303 @@ bool compute_header_payload_sha256(const Header &hdr, const uint8_t *payload, si
     return ok;
 }
 
+bool prompt_sha256_v1(const uint32_t *tokens, size_t count,
+                      const std::array<uint8_t, 32> &tokenizer_id, uint8_t out_sha256[32]) {
+    if (!tokens || !count || count > size_t(HM_STEP_PREFILL_RING_TOKENS) ||
+        count > size_t(UINT32_MAX) || !out_sha256)
+        return false;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) return false;
+    uint8_t count_le[4];
+    wr_u32_le(count_le, uint32_t(count));
+    bool ok = EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) == 1 &&
+              EVP_DigestUpdate(ctx, kPromptHashDomain, std::strlen(kPromptHashDomain)) == 1 &&
+              EVP_DigestUpdate(ctx, tokenizer_id.data(), tokenizer_id.size()) == 1 &&
+              EVP_DigestUpdate(ctx, count_le, sizeof(count_le)) == 1;
+    uint8_t tok_le[4];
+    for (size_t i = 0; ok && i < count; ++i) {
+        wr_u32_le(tok_le, tokens[i]);
+        ok = EVP_DigestUpdate(ctx, tok_le, sizeof(tok_le)) == 1;
+    }
+    unsigned int out_len = 0;
+    ok = ok && EVP_DigestFinal_ex(ctx, out_sha256, &out_len) == 1 && out_len == 32u;
+    EVP_MD_CTX_free(ctx);
+    return ok;
+}
+
+bool validate_real_capture_input(const std::string &manifest_path,
+                                 const std::string &expected_manifest_sha256,
+                                 const std::string &expected_approval_digest,
+                                 const std::string &expected_owner_scope,
+                                 const std::string &tokenizer_path,
+                                 const std::string &expected_tokenizer_sha256,
+                                 bool allow_test_fixture, RealCaptureInput &out,
+                                 std::string *err) {
+    out = RealCaptureInput{};
+    if (!is_hex64_lower(expected_manifest_sha256))
+        return set_err(err, "manifest sha256 must be 64 lowercase hex");
+    if (!is_hex64_lower(expected_approval_digest))
+        return set_err(err, "expected approval digest must be 64 lowercase hex");
+    std::array<uint8_t, 32> expected_approval{};
+    if (!parse_hex32(expected_approval_digest.c_str(), expected_approval))
+        return set_err(err, "invalid expected approval digest");
+    if (!any_nonzero(expected_approval))
+        return set_err(err, "expected approval digest must be nonzero");
+    std::array<uint8_t, 32> expected_owner{};
+    if (!is_hex64_lower(expected_owner_scope) ||
+        !parse_hex32(expected_owner_scope.c_str(), expected_owner) || !any_nonzero(expected_owner))
+        return set_err(err, "expected owner_scope must be 64 lowercase nonzero hex");
+    if (!is_hex64_lower(expected_tokenizer_sha256))
+        return set_err(err, "tokenizer sha256 must be 64 lowercase hex");
+
+    std::string raw;
+    if (!read_file_nofollow(manifest_path, 4u * 1024u * 1024u, raw, err)) return false;
+    uint8_t got_manifest[32]{};
+    if (!sha256_bytes_raw(reinterpret_cast<const uint8_t *>(raw.data()), raw.size(),
+                          got_manifest))
+        return set_err(err, "OpenSSL SHA-256 failed for manifest");
+    std::array<uint8_t, 32> want_manifest{};
+    if (!parse_hex32(expected_manifest_sha256.c_str(), want_manifest))
+        return set_err(err, "invalid expected manifest sha256");
+    if (std::memcmp(got_manifest, want_manifest.data(), 32) != 0)
+        return set_err(err, "manifest digest mismatch");
+
+    JsonValue root;
+    JsonParser parser(raw, err);
+    if (!parser.parse(root)) return false;
+
+    static const char *const kRootKeys[] = {
+        "schema", "test_fixture", "source_split", "owner_scope", "target_id",
+        "tokenizer_sha256", "approval_digest", "heldout_overlap_count", "prompt"};
+    if (!json_exact_keys(root, kRootKeys, std::size(kRootKeys), err, "manifest"))
+        return false;
+
+    std::string schema, source_split, owner_scope, target_id, manifest_tok_sha,
+        manifest_approval;
+    bool test_fixture = false;
+    if (!json_string_field(root, "schema", schema, err, "manifest") ||
+        !json_bool_field(root, "test_fixture", test_fixture, err, "manifest") ||
+        !json_string_field(root, "source_split", source_split, err, "manifest") ||
+        !json_string_field(root, "owner_scope", owner_scope, err, "manifest") ||
+        !json_string_field(root, "target_id", target_id, err, "manifest") ||
+        !json_string_field(root, "tokenizer_sha256", manifest_tok_sha, err, "manifest") ||
+        !json_string_field(root, "approval_digest", manifest_approval, err, "manifest"))
+        return false;
+    if (schema != "halomesh-df2trc2-capture-v1")
+        return set_err(err, "unsupported capture manifest schema");
+    if (test_fixture && !allow_test_fixture)
+        return set_err(err, "test fixture input forbidden for real training/capture");
+    if (source_split != "train")
+        return set_err(err, "real capture accepts train-only sources (rejected split: " +
+                                source_split + ")");
+
+    std::array<uint8_t, 32> owner_bytes{};
+    if (!is_hex64_lower(owner_scope) || !parse_hex32(owner_scope.c_str(), owner_bytes) ||
+        !any_nonzero(owner_bytes))
+        return set_err(err, "invalid owner_scope");
+    if (owner_scope != expected_owner_scope)
+        return set_err(err, "owner_scope mismatch");
+    if (target_id != kDefaultTargetIdHex)
+        return set_err(err, "target_id does not match pinned target");
+    if (!is_hex64_lower(manifest_tok_sha) ||
+        manifest_tok_sha != expected_tokenizer_sha256)
+        return set_err(err, "tokenizer sha256 mismatch");
+    if (!test_fixture && manifest_tok_sha != kDefaultTokenizerIdHex)
+        return set_err(err, "real capture tokenizer must match pinned tokenizer id");
+    if (!is_hex64_lower(manifest_approval) ||
+        manifest_approval != expected_approval_digest)
+        return set_err(err, "approval digest mismatch");
+
+    int64_t overlap = -1;
+    if (!json_int_field(root, "heldout_overlap_count", overlap, err, "manifest"))
+        return false;
+    if (overlap != 0) return set_err(err, "heldout overlap must be zero");
+
+    const JsonValue *prompt = root.find("prompt");
+    static const char *const kPromptKeys[] = {"token_ids", "prompt_sha256"};
+    if (!prompt || !json_exact_keys(*prompt, kPromptKeys, std::size(kPromptKeys), err, "prompt"))
+        return false;
+    const JsonValue *ids_v = prompt->find("token_ids");
+    if (!ids_v || ids_v->kind != JsonValue::Array)
+        return set_err(err, "prompt.token_ids must be an array");
+    if (ids_v->array.empty() || ids_v->array.size() > size_t(HM_STEP_PREFILL_RING_TOKENS))
+        return set_err(err, "prompt.token_ids length out of range");
+    std::vector<uint32_t> tokens;
+    tokens.reserve(ids_v->array.size());
+    for (const JsonValue &item : ids_v->array) {
+        if (item.kind != JsonValue::Int)
+            return set_err(err, "prompt.token_ids entries must be integers");
+        if (item.integer < 0 || item.integer >= int64_t(kVocab))
+            return set_err(err, "prompt token id out of range");
+        const uint32_t tok = uint32_t(item.integer);
+        if (tok < 3u || tok == uint32_t(kImageToken) || tok == uint32_t(kEosId))
+            return set_err(err, "prompt token id is disallowed");
+        tokens.push_back(tok);
+    }
+    std::string prompt_sha_hex;
+    if (!json_string_field(*prompt, "prompt_sha256", prompt_sha_hex, err, "prompt"))
+        return false;
+    std::array<uint8_t, 32> tok_id_bytes{}, prompt_sha{};
+    if (!strict_hex32(manifest_tok_sha, tok_id_bytes))
+        return set_err(err, "invalid tokenizer sha256");
+    if (!prompt_sha256_v1(tokens.data(), tokens.size(), tok_id_bytes, prompt_sha.data()))
+        return set_err(err, "failed computing prompt sha256");
+    if (!strict_hex32(prompt_sha_hex, tok_id_bytes) ||
+        std::memcmp(tok_id_bytes.data(), prompt_sha.data(), 32) != 0)
+        return set_err(err, "prompt sha256 mismatch");
+
+    uint8_t tokenizer_file_sha[32]{};
+    if (!sha256_file_nofollow(tokenizer_path, 64u * 1024u * 1024u, tokenizer_file_sha, err))
+        return false;
+    std::array<uint8_t, 32> expected_tok{};
+    if (!parse_hex32(expected_tokenizer_sha256.c_str(), expected_tok) ||
+        std::memcmp(tokenizer_file_sha, expected_tok.data(), 32) != 0)
+        return set_err(err, "tokenizer file digest mismatch");
+
+    out.test_fixture = test_fixture;
+    out.owner_scope = owner_scope;
+    out.approval_digest = manifest_approval;
+    out.tokenizer_sha256 = manifest_tok_sha;
+    out.prompt_tokens = std::move(tokens);
+    out.prompt_sha256 = prompt_sha;
+    return true;
+}
+
+bool validate_real_batch_input(const std::string &batch_path,
+                               const std::string &expected_batch_sha256,
+                               const std::string &expected_approval_digest,
+                               const std::string &expected_owner_scope,
+                               const std::string &tokenizer_path,
+                               const std::string &expected_tokenizer_sha256,
+                               uint32_t base_seq_id, bool allow_test_fixture,
+                               RealBatchInput &out, std::string *err) {
+    out = RealBatchInput{};
+    if (base_seq_id == 0) return set_err(err, "real batch requires nonzero base seq_id");
+    if (!is_hex64_lower(expected_batch_sha256))
+        return set_err(err, "batch sha256 must be 64 lowercase hex");
+    std::array<uint8_t, 32> expected_batch{};
+    if (!parse_hex32(expected_batch_sha256.c_str(), expected_batch))
+        return set_err(err, "invalid batch sha256");
+    std::array<uint8_t, 32> expected_approval{};
+    if (!is_hex64_lower(expected_approval_digest) ||
+        !parse_hex32(expected_approval_digest.c_str(), expected_approval) ||
+        !any_nonzero(expected_approval))
+        return set_err(err, "expected approval digest must be 64 lowercase nonzero hex");
+    std::array<uint8_t, 32> expected_owner{};
+    if (!is_hex64_lower(expected_owner_scope) ||
+        !parse_hex32(expected_owner_scope.c_str(), expected_owner) || !any_nonzero(expected_owner))
+        return set_err(err, "expected owner_scope must be 64 lowercase nonzero hex");
+    if (!is_hex64_lower(expected_tokenizer_sha256))
+        return set_err(err, "tokenizer sha256 must be 64 lowercase hex");
+
+    std::string raw;
+    if (!read_file_nofollow(batch_path, 4u * 1024u * 1024u, raw, err)) return false;
+    uint8_t got_batch[32]{};
+    if (!sha256_bytes_raw(reinterpret_cast<const uint8_t *>(raw.data()), raw.size(), got_batch))
+        return set_err(err, "OpenSSL SHA-256 failed for batch file");
+    if (std::memcmp(got_batch, expected_batch.data(), 32) != 0)
+        return set_err(err, "batch digest mismatch");
+
+    JsonValue root;
+    JsonParser parser(raw, err);
+    if (!parser.parse(root)) return false;
+    static const char *const kRootKeys[] = {"schema", "test_fixture", "sequences"};
+    if (!json_exact_keys(root, kRootKeys, std::size(kRootKeys), err, "batch")) return false;
+    std::string schema;
+    bool test_fixture = false;
+    if (!json_string_field(root, "schema", schema, err, "batch") ||
+        !json_bool_field(root, "test_fixture", test_fixture, err, "batch"))
+        return false;
+    if (schema != "halomesh-df2trc2-real-batch-v1")
+        return set_err(err, "unsupported capture batch schema");
+    if (test_fixture && !allow_test_fixture)
+        return set_err(err, "test fixture batch forbidden for real training/capture");
+    const JsonValue *seqs = root.find("sequences");
+    if (!seqs || seqs->kind != JsonValue::Array)
+        return set_err(err, "batch.sequences must be an array");
+    if (seqs->array.empty() || seqs->array.size() > size_t(kMaxBatchSequences))
+        return set_err(err, "batch.sequences length out of range");
+
+    std::set<std::string> seen_manifest_paths, seen_manifest_shas, seen_out_paths;
+    std::set<std::array<uint8_t, 32>> seen_prompt_shas;
+    auto valid_path = [](const std::string &p) {
+        return !p.empty() && p.size() <= 4096u &&
+               p.find('\0') == std::string::npos;
+    };
+    for (size_t i = 0; i < seqs->array.size(); ++i) {
+        const JsonValue &item = seqs->array[i];
+        static const char *const kItemKeys[] = {"manifest_path", "manifest_sha256", "out_path"};
+        std::string what = "sequences[" + std::to_string(i) + "]";
+        if (!json_exact_keys(item, kItemKeys, std::size(kItemKeys), err, what.c_str()))
+            return false;
+        RealBatchItem bi;
+        if (!json_string_field(item, "manifest_path", bi.manifest_path, err, what.c_str()) ||
+            !json_string_field(item, "manifest_sha256", bi.manifest_sha256, err, what.c_str()) ||
+            !json_string_field(item, "out_path", bi.out_path, err, what.c_str()))
+            return false;
+        if (!valid_path(bi.manifest_path) || !valid_path(bi.out_path) ||
+            !valid_path(tokenizer_path) || !valid_path(batch_path))
+            return set_err(err, what + ": invalid or too-long path");
+        if (!is_hex64_lower(bi.manifest_sha256))
+            return set_err(err, what + ": manifest_sha256 must be 64 lowercase hex");
+        if (bi.out_path == bi.manifest_path || bi.out_path == batch_path ||
+            bi.out_path == tokenizer_path)
+            return set_err(err, what + ": out_path collides with an input path");
+        if (!valid_trace_filename_for_mode(bi.out_path, HM_DF2_MODE_TEACHER))
+            return set_err(err, what + ": out_path must end in .teacher.df2trc2");
+        if (!seen_manifest_paths.insert(bi.manifest_path).second)
+            return set_err(err, what + ": duplicate manifest_path");
+        if (!seen_manifest_shas.insert(bi.manifest_sha256).second)
+            return set_err(err, what + ": duplicate manifest_sha256");
+        if (!seen_out_paths.insert(bi.out_path).second)
+            return set_err(err, what + ": duplicate out_path");
+
+        const uint64_t sid64 = uint64_t(base_seq_id) + uint64_t(i);
+        if (sid64 > uint64_t(UINT32_MAX))
+            return set_err(err, "batch seq_id overflow");
+        std::string item_err;
+        if (!validate_real_capture_input(bi.manifest_path, bi.manifest_sha256,
+                                         expected_approval_digest, expected_owner_scope,
+                                         tokenizer_path, expected_tokenizer_sha256,
+                                         allow_test_fixture, bi.input, &item_err))
+            return set_err(err, what + ": " + item_err);
+        if (bi.input.test_fixture != test_fixture)
+            return set_err(err, what + ": test_fixture metadata mismatch");
+        if (!seen_prompt_shas.insert(bi.input.prompt_sha256).second)
+            return set_err(err, what + ": duplicate prompt_sha256");
+        bi.seq_ordinal = uint32_t(i + 1u);
+        bi.seq_id = uint32_t(sid64);
+        out.items.push_back(std::move(bi));
+    }
+    out.test_fixture = test_fixture;
+    out.owner_scope = expected_owner_scope;
+    out.approval_digest = expected_approval_digest;
+    out.tokenizer_sha256 = expected_tokenizer_sha256;
+    return true;
+}
+
+bool SequenceBoundaryState::accept(uint32_t seq_ordinal, uint32_t seq_phase, uint32_t seq_id,
+                                   std::string *err) {
+    if (seq_ordinal == 0 || seq_ordinal > kMaxBoundaryOrdinal)
+        return set_err(err, "sequence boundary ordinal out of range");
+    if (seq_phase > 1u) return set_err(err, "sequence boundary phase must be 0 or 1");
+    if (seq_id == 0) return set_err(err, "sequence boundary seq_id must be nonzero");
+    const uint64_t key64 = (uint64_t(seq_ordinal) << 1) | uint64_t(seq_phase);
+    if (key64 != uint64_t(next_key))
+        return set_err(err, "sequence boundary order mismatch");
+    if (seq_phase == 0u) {
+        if (active_seq_id != 0)
+            return set_err(err, "previous sequence boundary was not closed");
+        active_seq_id = seq_id;
+    } else {
+        if (active_seq_id != seq_id)
+            return set_err(err, "post boundary does not match active pre boundary seq_id");
+        active_seq_id = 0;
+    }
+    next_key = uint32_t(key64 + 1u);
+    return true;
+}
+
 bool extract_teacher_topk_row(const float *logits, uint32_t vocab, uint32_t teacher_k,
                               int32_t *ids_out, float *logp_out, std::string *err) {
     if (!logits || !ids_out || !logp_out || vocab == 0 || teacher_k == 0 ||
@@ -446,6 +1104,9 @@ bool SeqCapture::commit_host_span(const StepMasks &masks, uint32_t p0, uint32_t 
                                   std::string *err) {
     if (!masks.complete()) {
         return set_err(err, "incomplete DF2TRC2 step staging masks (refusing to synthesize)");
+    }
+    if (!masks.rows || valid_rows > masks.rows) {
+        return set_err(err, "commit span exceeds staged step rows");
     }
     if (valid_rows == 0 || !step_tokens || !step_kv) {
         return set_err(err, "empty commit span or null buffer");
@@ -611,6 +1272,9 @@ bool CaptureSession::begin(const hm_df2_session_cfg_t &cfg, uint32_t engine_teac
     } else if (cfg.mode == HM_DF2_MODE_TEACHER) {
         if (cfg.teacher_k < kMinRealTeacherK || cfg.teacher_k > kMaxTeacherK)
             return set_err(err, "teacher-enabled session requires teacher_k in [32, 512]");
+        if (!(cfg.flags & HM_DF2_SESSION_SYNTHETIC) &&
+            cfg.teacher_k < kMinProductionTeacherK)
+            return set_err(err, "real teacher-enabled session requires teacher_k >= 64");
         if (cfg.teacher_k != engine_teacher_k)
             return set_err(err, "session teacher_k must match engine HALOMESH_DF2TRC2_TEACHER_K");
     } else {
@@ -699,6 +1363,8 @@ bool CaptureSession::flush(const hm_df2_flush_req_t &req, hm_df2_flush_out_t *ou
     // Independent read-back verification before declaring atomic flush complete.
     TraceBuffer verified;
     if (!read_trace_verified(out_path, verified, allow_synth, err)) {
+        (void)::unlink(out_path.c_str());
+        (void)fsync_parent_dir(out_path);
         return false;
     }
 
@@ -738,6 +1404,15 @@ bool validate_trace(const TraceBuffer &buf, bool allow_synthetic, std::string *e
     const bool flag_feat_only = (buf.flags & kFlagFeatureOnly) != 0;
     const bool flag_teacher = (buf.flags & kFlagTeacherEnabled) != 0;
 
+    {
+        std::array<uint8_t, 32> expected_target{}, expected_tokenizer{};
+        if (!parse_hex32(kDefaultTargetIdHex, expected_target) ||
+            !parse_hex32(kDefaultTokenizerIdHex, expected_tokenizer) ||
+            buf.target_id != expected_target || buf.tokenizer_id != expected_tokenizer)
+            return set_err(err, "wrong DF2TRC2 target/tokenizer id");
+    }
+    if (!flag_feat_only && !flag_teacher)
+        return set_err(err, "missing DF2TRC2 feature-only/teacher-enabled flag");
     if (flag_feat_only && flag_teacher)
         return set_err(err, "conflicting DF2TRC2 flags: feature-only and teacher-enabled both set");
     if (flag_feat_only && buf.teacher_k != 0)
@@ -812,8 +1487,8 @@ bool validate_trace(const TraceBuffer &buf, bool allow_synthetic, std::string *e
             if (!any_u16_nonzero(buf.windows.data() + size_t(s) * win_plane, win_plane))
                 return set_err(err, "real DF2TRC2 stage window is identically zero");
         }
-        if (!flag_feat_only && tk < kMinRealTeacherK)
-            return set_err(err, "real teacher-enabled DF2TRC2 requires teacher_k >= 32");
+        if (!flag_feat_only && tk < kMinProductionTeacherK)
+            return set_err(err, "real teacher-enabled DF2TRC2 requires teacher_k >= 64");
     }
 
     if (tk > 0) {
@@ -843,6 +1518,8 @@ bool validate_trace(const TraceBuffer &buf, bool allow_synthetic, std::string *e
             return set_err(err, "invalid sample_top_p");
         if (buf.sample_top_k < 0 || buf.sample_top_k > kVocab)
             return set_err(err, "invalid sample_top_k");
+    } else if (buf.sample_temp != 0.0f || buf.sample_top_p != 0.0f || buf.sample_top_k != 0) {
+        return set_err(err, "unexpected sample metadata without sampled flag");
     }
     return true;
 }
@@ -1102,6 +1779,9 @@ bool simulate_offline_capture(const SimConfig &cfg, SimResult &res, std::string 
     scfg.mode = cfg.mode;
     scfg.teacher_k = tk;
     scfg.flags = cfg.session_flags;
+    scfg.sample_temp = cfg.sample_temp;
+    scfg.sample_top_p = cfg.sample_top_p;
+    scfg.sample_top_k = cfg.sample_top_k;
 
     CaptureSession sess;
     if (!sess.begin(scfg, tk, err)) return false;
@@ -1234,8 +1914,10 @@ hm_engine_status_t commit_device_span(Engine &e, const SeqState &s, uint32_t row
                                       bool prefill) {
     if (!e.df2_capture_active()) return HM_ENGINE_OK;
     if (!e.df2_step.complete()) return HM_ENGINE_E_PROTOCOL;
-    if (!valid_rows || row0 + valid_rows > e.df2_capture_rows || !e.df2_tap_staged ||
-        !e.df2_kv_staged || !e.df2_win_staged || !e.df2_picks_staged) {
+    if (!e.df2_step.rows || !valid_rows ||
+        uint64_t(row0) + uint64_t(valid_rows) > uint64_t(e.df2_step.rows) ||
+        uint64_t(row0) + uint64_t(valid_rows) > uint64_t(e.df2_capture_rows) ||
+        !e.df2_tap_staged || !e.df2_kv_staged || !e.df2_win_staged || !e.df2_picks_staged) {
         return HM_ENGINE_E_CAPACITY;
     }
     if (e.cfg.rank == 0) {
@@ -1256,24 +1938,26 @@ hm_engine_status_t commit_device_span(Engine &e, const SeqState &s, uint32_t row
             host_teacher_ids.resize(size_t(valid_rows) * tk);
             host_teacher_logp.resize(size_t(valid_rows) * (tk + 1u));
         }
-        const uint32_t chunk_cap =
-            std::max<uint32_t>(1u, uint32_t(e.index_logits_bytes / (size_t(e.w.head_rows) * 4u)));
         const uint16_t *tap3_base =
             e.df2_tap_staged + (size_t(3) * e.df2_capture_rows + row0) * size_t(kHidden);
-        for (uint32_t off = 0; off < valid_rows; off += chunk_cap) {
-            const uint32_t cnt = std::min(chunk_cap, valid_rows - off);
-            hm_engine_status_t lst =
-                linear_bf16_to_f32(e, tap3_base + size_t(off) * size_t(kHidden), e.w.head, cnt,
-                                   e.index_logits);
+        // Use the exact serving head chunk policy (head_chunk/cap/balance in half-open row
+        // order) so teacher logits match HeadProjection::load rather than an ad-hoc row tile.
+        for (uint32_t done = 0; done < valid_rows;) {
+            HeadChunk chunk = head_chunk(done, valid_rows, e.w.head_rows);
+            if (!chunk.count || chunk.first != done || chunk.count > valid_rows - done)
+                return HM_ENGINE_E_CAPACITY;
+            hm_engine_status_t lst = linear_bf16_to_f32(
+                e, tap3_base + size_t(chunk.first) * size_t(kHidden), e.w.head, chunk.count,
+                e.index_logits);
             if (lst != HM_ENGINE_OK) return lst;
-            for (uint32_t i = 0; i < cnt; ++i) {
+            for (uint32_t i = 0; i < chunk.count; ++i) {
                 hm_engine_status_t gst = gather_full_logits(
                     e, e.index_logits + size_t(i) * e.w.head_rows, e.w.head_rows, e.w.head_off,
                     e.p_raw_buf.data());
                 if (gst != HM_ENGINE_OK) return gst;
                 if (e.cfg.rank == 0) {
                     std::string terr;
-                    const uint32_t r = off + i;
+                    const uint32_t r = chunk.first + i;
                     if (!extract_teacher_topk_row(e.p_raw_buf.data(), uint32_t(kVocab), tk,
                                                   host_teacher_ids.data() + size_t(r) * tk,
                                                   host_teacher_logp.data() + size_t(r) * (tk + 1u),
@@ -1284,6 +1968,7 @@ hm_engine_status_t commit_device_span(Engine &e, const SeqState &s, uint32_t row
                     }
                 }
             }
+            done += chunk.count;
         }
     }
 

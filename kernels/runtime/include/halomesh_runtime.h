@@ -166,6 +166,12 @@ HM_RUNTIME_API hm_engine_status_t hm_engine_df2_flush_session(
     hm_engine_t *eng, const hm_df2_flush_req_t *req, hm_df2_flush_out_t *out);
 HM_RUNTIME_API hm_engine_status_t hm_engine_df2_abort_session(
     hm_engine_t *eng, uint32_t seq_id);
+/* Rank-agreed offline DF2TRC2 batch boundary (rank 0 only). phase 0 = before an
+ * isolated sequence, phase 1 = after its cancel/reset. Requires every rank to
+ * have empty sequence/pending capture state, enforces strictly ordered
+ * pre/post boundaries with matching seq_id, and fails closed on disagreement. */
+HM_RUNTIME_API hm_engine_status_t hm_engine_df2_sequence_boundary(
+    hm_engine_t *eng, uint32_t seq_ordinal, uint32_t seq_phase, uint32_t seq_id);
 
 #ifdef __cplusplus
 }

@@ -1039,6 +1039,7 @@ struct Engine {
     uint16_t *df2_win_staged = nullptr;   /* [4][df2_capture_rows][kKVDim] bf16 (layers 24,28,32,36) */
     int32_t *df2_picks_staged = nullptr;  /* [4][df2_capture_rows][kIndexTopK] int32 */
     df2::StepMasks df2_step{};
+    df2::SequenceBoundaryState df2_boundary{};
     std::unique_ptr<df2::CaptureSession> df2_session;
     bool df2_capture_active() const { return df2_capture_rows != 0; }
 #else

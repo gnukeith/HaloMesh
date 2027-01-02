@@ -115,6 +115,16 @@ if(HALOMESH_ENABLE_DF2_CAPTURE)
     target_compile_features(halomesh_df2_capture PRIVATE cxx_std_20)
     target_link_libraries(halomesh_df2_capture PRIVATE halomesh_runtime halomesh_transport_pic
         OpenSSL::Crypto Threads::Threads)
+
+    add_executable(test_df2_capture tests/test_df2_capture.cpp src/df2_capture.cpp)
+    target_include_directories(test_df2_capture PRIVATE "${ROOT}/include" "${ROOT}/src"
+        "${KERNEL_INC}" "${TRANSPORT_INC}")
+    target_compile_definitions(test_df2_capture PRIVATE __HIP_PLATFORM_AMD__ HM_ENABLE_DF2_CAPTURE=1)
+    target_compile_options(test_df2_capture PRIVATE -Wall -Wextra -Werror
+        -fno-fast-math -ffp-contract=off)
+    target_compile_features(test_df2_capture PRIVATE cxx_std_20)
+    target_link_libraries(test_df2_capture PRIVATE ${AMD_HIP64} OpenSSL::Crypto Threads::Threads dl)
+    add_test(NAME df2_capture_host COMMAND test_df2_capture)
 endif()
 
 add_executable(test_runtime tests/test_runtime.cpp tests/fabric_parity.cpp ${SOURCES}
