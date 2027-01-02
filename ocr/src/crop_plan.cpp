@@ -4,6 +4,7 @@
 #include "vision.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <numeric>
 #include <unordered_set>
@@ -44,6 +45,28 @@ struct AdmittedRank {
 // without exceeding rank.dynamic_cap_bytes (preserving > min_headroom_bytes).
 bool crop_fits_rank(const AdmittedRank &rank, uint64_t crop_bytes) {
     return crop_bytes <= rank.dynamic_cap_bytes;
+}
+
+// Worst-case merged visual-token count for an un-decoded encoded image.
+// compute_smart_resize can round both resized sides up to the next multiple of
+// patch*merge on the min_pixels upscale path, so the result can exceed
+// max_px / (patch*merge)^2 when min_pixels is close to max_px. With the clamped
+// aspect ratio below 200, ceil(a)*ceil(b) <= R + 14.25*sqrt(R) + 2 for a*b = R.
+uint64_t encoded_visual_tokens_bound(const CropModelShape &shape, uint32_t max_px) {
+    const uint64_t tile =
+        static_cast<uint64_t>(shape.patch_size) * static_cast<uint64_t>(shape.spatial_merge_size);
+    if (tile == 0u || max_px == 0u) return 0u;
+    const uint64_t tile_area = tile * tile;
+    uint64_t bound = max_px / tile_area;
+    const uint64_t upscale_px = std::min<uint64_t>(shape.min_pixels, max_px);
+    const double r = static_cast<double>(upscale_px) / static_cast<double>(tile_area);
+    if (r > 0.0) {
+        const double uported = std::ceil(r + 14.25 * std::sqrt(r) + 2.0);
+        if (uported > static_cast<double>(bound)) bound = static_cast<uint64_t>(uported);
+    }
+    if (bound < 1u) bound = 1u;
+    if (bound > kCropPlanMaxVisualTokens) bound = kCropPlanMaxVisualTokens;
+    return bound;
 }
 
 } // namespace
@@ -189,8 +212,12 @@ hm_ocr_status_t build_crop_specs_from_inputs(const hm_ocr_crop_input_t *crops, s
                     ? in.max_pixels_override
                     : (in.task == HM_OCR_TASK_SPOTTING ? HM_OCR_SPOTTING_MAX_PIXELS
                                                        : shape.max_pixels);
-            const uint32_t tile = shape.patch_size * shape.spatial_merge_size;
-            spec.visual_tokens = std::max(1u, std::min(kCropPlanMaxVisualTokens, max_px / (tile * tile)));
+            const uint64_t bound = encoded_visual_tokens_bound(shape, max_px);
+            if (bound == 0u) {
+                err = "invalid model patch or merge size";
+                return HM_OCR_ERR_INVALID;
+            }
+            spec.visual_tokens = static_cast<uint32_t>(bound);
             spec.visual_tokens_upper_bound = true;
         }
         out_specs.push_back(spec);

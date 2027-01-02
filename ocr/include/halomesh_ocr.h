@@ -70,6 +70,7 @@ typedef enum {
 #define HM_OCR_FLAG_ENABLE_SPECULATIVE (1u << 0) /* lossless suffix/structural proposal + exact verify */
 #define HM_OCR_FLAG_PACK_N32 (1u << 1)           /* build bit-exact N32_K2 views alongside mmap */
 #define HM_OCR_FLAG_MLOCK_WEIGHTS (1u << 2)      /* mlock resident weight buffers */
+#define HM_OCR_FLAG_BATCH_DECODE (1u << 3)       /* opt-in shared-weight multi-crop greedy decode */
 
 /* Per-crop flags (hm_ocr_crop_input_t.flags). */
 #define HM_OCR_CROP_FLAG_NONE 0u

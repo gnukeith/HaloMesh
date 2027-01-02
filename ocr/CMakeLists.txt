@@ -44,6 +44,8 @@ set(OCR_SOURCES
     src/llm.cpp
     src/tokenizer.cpp
     src/speculative.cpp
+    src/crop_plan.cpp
+    src/crop_batch.cpp
     src/ocr_api.cpp)
 
 add_library(halomesh_ocr_objects OBJECT ${OCR_SOURCES})
@@ -97,3 +99,5 @@ hm_ocr_add_test(test_ocr_llm tests/test_llm.cpp)
 hm_ocr_add_test(test_ocr_tokenizer tests/test_tokenizer.cpp)
 hm_ocr_add_test(test_ocr_speculative tests/test_speculative.cpp)
 hm_ocr_add_test(test_ocr_engine_e2e tests/test_engine_e2e.cpp)
+hm_ocr_add_test(test_ocr_crop_plan tests/test_crop_plan.cpp)
+hm_ocr_add_test(test_ocr_crop_batch tests/test_crop_batch.cpp)

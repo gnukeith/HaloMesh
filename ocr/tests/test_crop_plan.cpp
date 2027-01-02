@@ -1,12 +1,24 @@
 #include "crop_plan.hpp"
 #include "test_common.hpp"
+#include "halomesh_ocr.h"
+#include "kernels.hpp"
+#include "vision.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
 #include <numeric>
+#include <sstream>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -486,6 +498,892 @@ void test_build_crop_specs_from_c_inputs() {
     std::printf("[PASS] test_build_crop_specs_from_c_inputs\n");
 }
 
+void test_encoded_visual_token_bound_is_conservative() {
+    const CropModelShape shape{};
+    const std::vector<uint32_t> overrides = {0u,      4096u,   16384u, 50000u,  100000u,
+                                             112896u, 200000u, 1003520u, 1605632u};
+    const std::vector<std::pair<uint32_t, uint32_t>> dims = {
+        {1u, 1u},     {2u, 2u},     {5u, 5u},     {10u, 10u}, {28u, 28u},
+        {300u, 300u}, {10u, 1000u}, {5u, 950u},   {100u, 10u}, {700u, 50u},
+        {600u, 300u}};
+    uint32_t checked = 0u;
+    for (hm_ocr_task_t task : {HM_OCR_TASK_OCR, HM_OCR_TASK_SPOTTING}) {
+        for (uint32_t ov : overrides) {
+            uint8_t dummy[4]{};
+            hm_ocr_crop_input_t in{};
+            in.struct_size = sizeof(in);
+            in.task = task;
+            in.format = HM_OCR_PIXFMT_ENCODED;
+            in.data = dummy;
+            in.data_len = sizeof(dummy);
+            in.max_new_tokens = 16u;
+            in.max_pixels_override = ov;
+            std::vector<CropSpec> specs;
+            std::string err;
+            HM_CHECK(build_crop_specs_from_inputs(&in, 1u, nullptr, shape, specs, err) ==
+                     HM_OCR_OK);
+            HM_CHECK(specs.size() == 1u && specs[0].visual_tokens_upper_bound);
+            const uint32_t max_px =
+                ov ? ov
+                   : (task == HM_OCR_TASK_SPOTTING ? HM_OCR_SPOTTING_MAX_PIXELS : shape.max_pixels);
+            const uint32_t min_px = std::min(shape.min_pixels, max_px);
+            for (const auto &d : dims) {
+                SmartResizeResult geom{};
+                std::string resize_err;
+                if (compute_smart_resize(d.second, d.first, shape.patch_size,
+                                         shape.spatial_merge_size, min_px, max_px, geom,
+                                         resize_err) != HM_OCR_OK) {
+                    continue;
+                }
+                if (geom.num_visual_tokens == 0u ||
+                    geom.num_visual_tokens > kCropPlanMaxVisualTokens) {
+                    continue;
+                }
+                HM_CHECK(geom.num_visual_tokens <= specs[0].visual_tokens);
+                ++checked;
+            }
+            // Concrete regression: override 100000 on a 300x300 encoded image resizes to
+            // 336x336 -> 144 merged tokens, above the naive floor(100000/784)=127 bound.
+            if (ov == 100000u) {
+                SmartResizeResult geom{};
+                std::string resize_err;
+                HM_CHECK(compute_smart_resize(300u, 300u, shape.patch_size,
+                                              shape.spatial_merge_size, min_px, max_px, geom,
+                                              resize_err) == HM_OCR_OK);
+                HM_CHECK(geom.num_visual_tokens == 144u);
+                HM_CHECK(specs[0].visual_tokens >= 144u);
+                const auto ranks = make_3node_ranks(false);
+                CropPlanPolicy policy{};
+                policy.coordinator_rank_id = 0u;
+                policy.allow_remote_ranks = false;
+                CropPlan plan{};
+                HM_CHECK(build_crop_plan(19u, specs, ranks, policy, shape, nullptr, plan, err) ==
+                         HM_OCR_OK);
+                auto outcomes = simulate_outcomes(plan, false);
+                outcomes[0].visual_tokens = geom.num_visual_tokens;
+                std::vector<CropOutcome> ordered;
+                HM_CHECK(assemble_crop_outcomes(plan, outcomes, nullptr, ordered, err) ==
+                         HM_OCR_OK);
+            }
+        }
+    }
+    HM_CHECK(checked > 50u);
+    std::printf("[PASS] test_encoded_visual_token_bound_is_conservative\n");
+}
+
+void test_batches_partition_and_respect_bounds() {
+    const CropModelShape shape{};
+    std::vector<CropSpec> specs;
+    struct SpecRow {
+        uint32_t ro;
+        hm_ocr_task_t task;
+        uint32_t vis;
+        uint32_t out;
+    };
+    const SpecRow rows[] = {
+        {0u, HM_OCR_TASK_OCR, 1280u, 48u},   {1u, HM_OCR_TASK_OCR, 144u, 16u},
+        {2u, HM_OCR_TASK_TABLE, 256u, 32u},  {3u, HM_OCR_TASK_OCR, 1280u, 48u},
+        {4u, HM_OCR_TASK_OCR, 144u, 16u},    {5u, HM_OCR_TASK_FORMULA, 512u, 64u},
+        {6u, HM_OCR_TASK_OCR, 1280u, 48u},   {7u, HM_OCR_TASK_OCR, 144u, 16u},
+        {8u, HM_OCR_TASK_TABLE, 256u, 32u},  {9u, HM_OCR_TASK_OCR, 144u, 16u},
+    };
+    for (const auto &row : rows) {
+        CropSpec s{};
+        s.reading_order = row.ro;
+        s.task = row.task;
+        s.visual_tokens = row.vis;
+        s.max_new_tokens = row.out;
+        specs.push_back(s);
+    }
+    auto ranks = make_3node_ranks(true, 2048ull, 1024ull);
+    ranks[0].max_concurrent_crops = 3u;
+    ranks[1].max_concurrent_crops = 2u;
+    ranks[2].max_concurrent_crops = 1u;
+    ranks[0].max_kv_and_scratch_bytes = 300ull * kMiB;
+    ranks[1].max_kv_and_scratch_bytes = 260ull * kMiB;
+    ranks[2].max_kv_and_scratch_bytes = 1024ull * kMiB;
+    CropPlanPolicy policy{};
+    policy.coordinator_rank_id = 0u;
+    policy.allow_remote_ranks = true;
+    policy.max_batch_crops = 2u;
+
+    CropPlan plan{};
+    std::string err;
+    HM_CHECK(build_crop_plan(55u, specs, ranks, policy, shape, nullptr, plan, err) == HM_OCR_OK);
+    HM_CHECK(plan.ranks.size() == 3u);
+    HM_CHECK(plan.crops.size() == specs.size());
+    std::vector<int> seen(specs.size(), 0);
+    uint64_t plan_macs = 0u;
+    uint64_t plan_makespan = 0u;
+    bool any_remote = false;
+    for (const auto &ra : plan.ranks) {
+        const CpuRankDescriptor *desc = nullptr;
+        for (const auto &r : ranks) {
+            if (r.rank_id == ra.rank_id) desc = &r;
+        }
+        HM_CHECK(desc != nullptr);
+        const uint64_t slack = desc->available_mem_bytes - desc->reserved_static_bytes -
+                               policy.min_headroom_bytes - 1u;
+        const uint64_t cap = desc->max_kv_and_scratch_bytes < slack
+                                 ? desc->max_kv_and_scratch_bytes
+                                 : slack;
+        uint64_t rank_macs = 0u;
+        uint64_t peak = 0u;
+        HM_CHECK(!ra.batches.empty());
+        for (const auto &b : ra.batches) {
+            HM_CHECK(!b.canonical_indices.empty());
+            HM_CHECK(b.canonical_indices.size() <= policy.max_batch_crops);
+            HM_CHECK(b.canonical_indices.size() <= desc->max_concurrent_crops);
+            uint64_t batch_macs = 0u;
+            uint64_t batch_dyn = 0u;
+            for (uint32_t idx : b.canonical_indices) {
+                HM_CHECK(idx < specs.size());
+                seen[idx]++;
+                const auto &pc = plan.crops[idx];
+                HM_CHECK(pc.rank_id == ra.rank_id && pc.batch_id == b.batch_id);
+                HM_CHECK(pc.task == b.task && pc.visual_tokens == b.visual_tokens);
+                batch_macs += pc.estimated_macs;
+                batch_dyn += pc.kv_bytes + pc.scratch_bytes;
+            }
+            HM_CHECK(batch_dyn <= cap);
+            HM_CHECK(batch_macs == b.total_macs);
+            HM_CHECK(batch_dyn <= ra.peak_dynamic_bytes);
+            if (batch_dyn > peak) peak = batch_dyn;
+            rank_macs += batch_macs;
+        }
+        HM_CHECK(peak == ra.peak_dynamic_bytes);
+        HM_CHECK(rank_macs == ra.total_macs);
+        HM_CHECK(ra.remaining_mem_bytes ==
+                 desc->available_mem_bytes - desc->reserved_static_bytes - ra.peak_dynamic_bytes);
+        HM_CHECK(ra.remaining_mem_bytes > policy.min_headroom_bytes);
+        if (ra.rank_id != policy.coordinator_rank_id) any_remote = true;
+        plan_macs += rank_macs;
+        plan_makespan = std::max(plan_makespan, rank_macs);
+    }
+    for (int count : seen) HM_CHECK(count == 1);
+    HM_CHECK(plan.total_macs == plan_macs && plan.makespan_macs == plan_makespan);
+    HM_CHECK(plan.makespan_macs < plan.total_macs);
+    HM_CHECK(any_remote && plan.uses_remote_ranks);
+
+    CropPlan plan2{};
+    HM_CHECK(build_crop_plan(55u, specs, ranks, policy, shape, nullptr, plan2, err) == HM_OCR_OK);
+    HM_CHECK(plan2.total_macs == plan.total_macs && plan2.makespan_macs == plan.makespan_macs);
+    for (size_t i = 0; i < plan.crops.size(); ++i) {
+        HM_CHECK(plan2.crops[i].rank_id == plan.crops[i].rank_id);
+        HM_CHECK(plan2.crops[i].batch_id == plan.crops[i].batch_id);
+    }
+    std::printf("[PASS] test_batches_partition_and_respect_bounds\n");
+}
+
+void test_local_binding_and_exec_order_equivalence() {
+    const CropModelShape shape{};
+    const uint32_t vis[] = {144u, 1280u, 256u, 512u, 144u, 1280u, 384u};
+    const hm_ocr_task_t tasks[] = {HM_OCR_TASK_OCR, HM_OCR_TASK_OCR,     HM_OCR_TASK_TABLE,
+                                   HM_OCR_TASK_FORMULA, HM_OCR_TASK_OCR, HM_OCR_TASK_SPOTTING,
+                                   HM_OCR_TASK_SEAL};
+    std::vector<CropSpec> specs;
+    for (uint32_t i = 0; i < 7u; ++i) {
+        CropSpec s{};
+        s.reading_order = i;
+        s.task = tasks[i];
+        s.visual_tokens = vis[i];
+        s.max_new_tokens = 16u + i;
+        specs.push_back(s);
+    }
+    // Mirror the ocr_api.cpp local-only descriptor for job.slots == 3.
+    CpuRankDescriptor local{};
+    local.rank_id = 0u;
+    local.available = true;
+    local.explicitly_admitted = true;
+    local.max_concurrent_crops = 3u;
+    local.reserved_static_bytes = 2350ull * kMiB;
+    local.max_kv_and_scratch_bytes = 2ull * kCropPlanGiB;
+    local.available_mem_bytes = local.reserved_static_bytes + kCropPlanMinHeadroomBytes +
+                                local.max_kv_and_scratch_bytes + 1ull;
+    CropPlanPolicy policy{};
+    policy.coordinator_rank_id = 0u;
+    policy.allow_remote_ranks = false;
+    policy.max_batch_crops = 3u;
+    CropPlan plan{};
+    std::string err;
+    HM_CHECK(build_crop_plan(88u, specs, {local}, policy, shape, nullptr, plan, err) ==
+             HM_OCR_OK);
+    HM_CHECK(plan.ranks.size() == 1u && plan.ranks[0].rank_id == 0u && !plan.uses_remote_ranks);
+    HM_CHECK(plan.ranks[0].remaining_mem_bytes > kCropPlanMinHeadroomBytes);
+    HM_CHECK(plan.makespan_macs == plan.total_macs);
+    std::vector<uint32_t> order;
+    for (const auto &b : plan.ranks[0].batches) {
+        HM_CHECK(!b.canonical_indices.empty());
+        HM_CHECK(b.canonical_indices.size() <= 3u);
+        HM_CHECK(b.canonical_indices.size() <= local.max_concurrent_crops);
+        for (uint32_t idx : b.canonical_indices) order.push_back(idx);
+    }
+    HM_CHECK(order.size() == specs.size());
+    {
+        std::vector<int> seen(specs.size(), 0);
+        for (uint32_t idx : order) {
+            HM_CHECK(idx < specs.size());
+            seen[idx]++;
+        }
+        for (int count : seen) HM_CHECK(count == 1);
+    }
+    auto run_workers = [&](size_t workers) {
+        std::vector<int> runs(specs.size(), 0);
+        std::vector<uint32_t> tags(specs.size(), 0u);
+        std::atomic<size_t> next{0};
+        std::mutex mu;
+        auto body = [&]() {
+            for (;;) {
+                const size_t pos = next.fetch_add(1, std::memory_order_relaxed);
+                if (pos >= order.size()) break;
+                const uint32_t idx = order[pos];
+                {
+                    std::lock_guard<std::mutex> lock(mu);
+                    runs[idx]++;
+                    tags[idx] = 1000u + idx;
+                }
+                if (workers == 3u) std::this_thread::yield();
+            }
+        };
+        std::vector<std::thread> pool;
+        pool.reserve(workers - 1u);
+        for (size_t t = 1u; t < workers; ++t) pool.emplace_back(body);
+        body();
+        for (auto &th : pool) th.join();
+        for (int count : runs) HM_CHECK(count == 1);
+        std::vector<CropOutcome> outcomes(specs.size());
+        for (size_t i = 0; i < specs.size(); ++i) {
+            const auto &pc = plan.crops[i];
+            auto &o = outcomes[i];
+            o.owner_id = plan.owner_id;
+            o.canonical_index = static_cast<uint32_t>(i);
+            o.reading_order = pc.reading_order;
+            o.rank_id = pc.rank_id;
+            o.status = HM_OCR_OK;
+            o.visual_tokens = pc.visual_tokens;
+            o.generated_tokens = std::min(pc.max_new_tokens, 8u);
+            o.payload_tag = tags[i];
+        }
+        std::reverse(outcomes.begin(), outcomes.end());
+        std::vector<CropOutcome> ordered;
+        HM_CHECK(assemble_crop_outcomes(plan, outcomes, nullptr, ordered, err) == HM_OCR_OK);
+        std::vector<uint32_t> result;
+        for (const auto &o : ordered) result.push_back(o.payload_tag);
+        return result;
+    };
+    const auto serial = run_workers(1u);
+    const auto parallel = run_workers(3u);
+    HM_CHECK(serial.size() == specs.size() && serial == parallel);
+    for (uint32_t i = 0; i < specs.size(); ++i) HM_CHECK(serial[i] == 1000u + i);
+    std::printf("[PASS] test_local_binding_and_exec_order_equivalence\n");
+}
+
+// ---- Synthetic tiny checkpoint + mock layout provider for integration tests ----
+struct ResultSnapshot {
+    std::string text;
+    std::vector<int32_t> tokens;
+    hm_ocr_crop_stats_t stats{};
+};
+
+ResultSnapshot snapshot_result(const hm_ocr_result_t *res, size_t index) {
+    ResultSnapshot s;
+    const char *txt = nullptr;
+    size_t len = 0;
+    HM_CHECK(hm_ocr_result_text(res, index, &txt, &len) == HM_OCR_OK);
+    s.text.assign(txt, len);
+    const int32_t *ids = nullptr;
+    size_t count = 0;
+    HM_CHECK(hm_ocr_result_tokens(res, index, &ids, &count) == HM_OCR_OK);
+    if (count) s.tokens.assign(ids, ids + count);
+    HM_CHECK(hm_ocr_result_stats(res, index, &s.stats) == HM_OCR_OK);
+    s.stats.vision_ms = 0.0;
+    s.stats.prefill_ms = 0.0;
+    s.stats.decode_ms = 0.0;
+    return s;
+}
+
+void check_snapshot_equal(const ResultSnapshot &a, const ResultSnapshot &b, bool compare_spec) {
+    HM_CHECK(a.text == b.text);
+    HM_CHECK(a.tokens == b.tokens);
+    HM_CHECK(a.stats.status == b.stats.status);
+    HM_CHECK(a.stats.generated_tokens == b.stats.generated_tokens);
+    HM_CHECK(a.stats.prompt_tokens == b.stats.prompt_tokens);
+    HM_CHECK(a.stats.visual_tokens == b.stats.visual_tokens);
+    HM_CHECK(a.stats.resized_width == b.stats.resized_width);
+    HM_CHECK(a.stats.resized_height == b.stats.resized_height);
+    HM_CHECK(a.stats.grid_h == b.stats.grid_h);
+    HM_CHECK(a.stats.grid_w == b.stats.grid_w);
+    HM_CHECK(a.stats.hit_eos == b.stats.hit_eos);
+    HM_CHECK(a.stats.hit_max_tokens == b.stats.hit_max_tokens);
+    HM_CHECK(a.stats.hit_repetition_guard == b.stats.hit_repetition_guard);
+    if (compare_spec) {
+        HM_CHECK(a.stats.spec_proposed == b.stats.spec_proposed);
+        HM_CHECK(a.stats.spec_accepted == b.stats.spec_accepted);
+        HM_CHECK(a.stats.spec_verify_steps == b.stats.spec_verify_steps);
+    }
+}
+
+void write_synth_file(const std::filesystem::path &p, const std::string &s) {
+    std::ofstream out(p, std::ios::binary);
+    HM_CHECK(out.good());
+    out.write(s.data(), static_cast<std::streamsize>(s.size()));
+}
+
+std::filesystem::path create_synth_checkpoint() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "hm_ocr_test_crop_plan_synth";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    write_synth_file(dir / "config.json", R"({
+        "model_type": "paddleocr_vl",
+        "torch_dtype": "bfloat16",
+        "tie_word_embeddings": false,
+        "use_bias": false,
+        "use_cache": false,
+        "hidden_act": "silu",
+        "use_3d_rope": true,
+        "rope_is_neox_style": true,
+        "hidden_size": 8,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 8,
+        "vocab_size": 32,
+        "max_position_embeddings": 1024,
+        "rms_norm_eps": 1e-05,
+        "rope_theta": 500000,
+        "rope_scaling": { "mrope_section": [1, 1, 2], "type": "default" },
+        "pad_token_id": 0,
+        "image_token_id": 10,
+        "vision_start_token_id": 11,
+        "vision_end_token_id": 12,
+        "video_token_id": 13,
+        "vision_config": {
+            "torch_dtype": "bfloat16",
+            "hidden_act": "gelu_pytorch_tanh",
+            "hidden_size": 8,
+            "intermediate_size": 16,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+            "num_channels": 3,
+            "image_size": 4,
+            "patch_size": 2,
+            "spatial_merge_size": 2,
+            "layer_norm_eps": 1e-06
+        }
+    })");
+    write_synth_file(dir / "preprocessor_config.json", R"({
+        "min_pixels": 16,
+        "max_pixels": 256,
+        "patch_size": 2,
+        "merge_size": 2,
+        "temporal_patch_size": 1,
+        "rescale_factor": 0.00392156862745098,
+        "image_mean": [0.5, 0.5, 0.5],
+        "image_std": [0.5, 0.5, 0.5]
+    })");
+    write_synth_file(dir / "tokenizer.json", R"({
+        "added_tokens": [
+            {"id": 0, "content": "<unk>", "special": true},
+            {"id": 2, "content": "</s>", "special": true},
+            {"id": 9, "content": "<|begin_of_sentence|>", "special": true},
+            {"id": 10, "content": "<|IMAGE_PLACEHOLDER|>", "special": true},
+            {"id": 11, "content": "<|IMAGE_START|>", "special": true},
+            {"id": 12, "content": "<|IMAGE_END|>", "special": true},
+            {"id": 14, "content": "<|end_of_sentence|>", "special": true}
+        ],
+        "model": {
+            "type": "BPE",
+            "vocab": {
+                "<unk>": 0, "</s>": 2, "U": 3, "s": 4, "e": 5, "r": 6, ":": 7,
+                "▁": 8, "O": 15, "C": 16, "R": 17, "\n": 18, "A": 19, "i": 20, "t": 21, "a": 22, "n": 23
+            },
+            "merges": []
+        }
+    })");
+
+    struct SynthTensor {
+        std::string name;
+        std::vector<uint64_t> shape;
+        std::vector<uint16_t> vals;
+    };
+    std::vector<SynthTensor> ts;
+    auto add = [&](const std::string &name, std::vector<uint64_t> shape, float val) {
+        uint64_t n = 1;
+        for (uint64_t d : shape) n *= d;
+        SynthTensor t{name, std::move(shape), std::vector<uint16_t>(static_cast<size_t>(n))};
+        for (uint64_t i = 0; i < n; ++i) {
+            const float v = val + 0.001f * static_cast<float>(static_cast<int>(i % 7) - 3);
+            t.vals[static_cast<size_t>(i)] = hm::ocr::kernels::f32_to_bf16(v);
+        }
+        ts.push_back(std::move(t));
+    };
+    add("visual.vision_model.embeddings.patch_embedding.weight", {8, 3, 2, 2}, 0.05f);
+    add("visual.vision_model.embeddings.patch_embedding.bias", {8}, 0.0f);
+    add("visual.vision_model.embeddings.position_embedding.weight", {4, 8}, 0.01f);
+    add("visual.vision_model.embeddings.packing_position_embedding.weight", {16, 8}, 0.0f);
+    add("visual.vision_model.encoder.layers.0.layer_norm1.weight", {8}, 1.0f);
+    add("visual.vision_model.encoder.layers.0.layer_norm1.bias", {8}, 0.0f);
+    add("visual.vision_model.encoder.layers.0.layer_norm2.weight", {8}, 1.0f);
+    add("visual.vision_model.encoder.layers.0.layer_norm2.bias", {8}, 0.0f);
+    add("visual.vision_model.encoder.layers.0.self_attn.q_proj.weight", {8, 8}, 0.05f);
+    add("visual.vision_model.encoder.layers.0.self_attn.q_proj.bias", {8}, 0.0f);
+    add("visual.vision_model.encoder.layers.0.self_attn.k_proj.weight", {8, 8}, 0.05f);
+    add("visual.vision_model.encoder.layers.0.self_attn.k_proj.bias", {8}, 0.0f);
+    add("visual.vision_model.encoder.layers.0.self_attn.v_proj.weight", {8, 8}, 0.05f);
+    add("visual.vision_model.encoder.layers.0.self_attn.v_proj.bias", {8}, 0.0f);
+    add("visual.vision_model.encoder.layers.0.self_attn.out_proj.weight", {8, 8}, 0.05f);
+    add("visual.vision_model.encoder.layers.0.self_attn.out_proj.bias", {8}, 0.0f);
+    add("visual.vision_model.encoder.layers.0.mlp.fc1.weight", {16, 8}, 0.05f);
+    add("visual.vision_model.encoder.layers.0.mlp.fc1.bias", {16}, 0.0f);
+    add("visual.vision_model.encoder.layers.0.mlp.fc2.weight", {8, 16}, 0.05f);
+    add("visual.vision_model.encoder.layers.0.mlp.fc2.bias", {8}, 0.0f);
+    add("visual.vision_model.post_layernorm.weight", {8}, 1.0f);
+    add("visual.vision_model.post_layernorm.bias", {8}, 0.0f);
+    add("visual.vision_model.head.probe", {1, 1, 8}, 0.0f);
+    add("visual.vision_model.head.layernorm.weight", {8}, 1.0f);
+    add("visual.vision_model.head.layernorm.bias", {8}, 0.0f);
+    add("visual.vision_model.head.attention.in_proj_weight", {24, 8}, 0.01f);
+    add("visual.vision_model.head.attention.in_proj_bias", {24}, 0.0f);
+    add("visual.vision_model.head.attention.out_proj.weight", {8, 8}, 0.01f);
+    add("visual.vision_model.head.attention.out_proj.bias", {8}, 0.0f);
+    add("visual.vision_model.head.mlp.fc1.weight", {16, 8}, 0.01f);
+    add("visual.vision_model.head.mlp.fc1.bias", {16}, 0.0f);
+    add("visual.vision_model.head.mlp.fc2.weight", {8, 16}, 0.01f);
+    add("visual.vision_model.head.mlp.fc2.bias", {8}, 0.0f);
+    add("mlp_AR.pre_norm.weight", {8}, 1.0f);
+    add("mlp_AR.pre_norm.bias", {8}, 0.0f);
+    add("mlp_AR.linear_1.weight", {32, 32}, 0.02f);
+    add("mlp_AR.linear_1.bias", {32}, 0.0f);
+    add("mlp_AR.linear_2.weight", {8, 32}, 0.02f);
+    add("mlp_AR.linear_2.bias", {8}, 0.0f);
+    add("model.embed_tokens.weight", {32, 8}, 0.1f);
+    add("lm_head.weight", {32, 8}, 0.01f);
+    for (int j = 0; j < 8; ++j) {
+        ts.back().vals[15u * 8u + static_cast<size_t>(j)] = hm::ocr::kernels::f32_to_bf16(0.5f);
+    }
+    add("model.norm.weight", {8}, 1.0f);
+    add("model.layers.0.input_layernorm.weight", {8}, 1.0f);
+    add("model.layers.0.post_attention_layernorm.weight", {8}, 1.0f);
+    add("model.layers.0.self_attn.q_proj.weight", {16, 8}, 0.05f);
+    add("model.layers.0.self_attn.k_proj.weight", {8, 8}, 0.05f);
+    add("model.layers.0.self_attn.v_proj.weight", {8, 8}, 0.05f);
+    add("model.layers.0.self_attn.o_proj.weight", {8, 16}, 0.05f);
+    add("model.layers.0.mlp.gate_proj.weight", {16, 8}, 0.05f);
+    add("model.layers.0.mlp.up_proj.weight", {16, 8}, 0.05f);
+    add("model.layers.0.mlp.down_proj.weight", {8, 16}, 0.05f);
+
+    std::ostringstream hdr;
+    hdr << "{\"__metadata__\":{\"format\":\"pt\"}";
+    uint64_t off = 0;
+    for (const auto &t : ts) {
+        const uint64_t nb = static_cast<uint64_t>(t.vals.size()) * 2u;
+        hdr << ",\"" << t.name << "\":{\"dtype\":\"BF16\",\"shape\":[";
+        for (size_t d = 0; d < t.shape.size(); ++d) {
+            if (d) hdr << ",";
+            hdr << t.shape[d];
+        }
+        hdr << "],\"data_offsets\":[" << off << "," << (off + nb) << "]}";
+        off += nb;
+    }
+    hdr << "}";
+    std::string hstr = hdr.str();
+    while ((hstr.size() % 8) != 0) hstr.push_back(' ');
+    std::ofstream out(dir / "model.safetensors", std::ios::binary);
+    HM_CHECK(out.good());
+    const uint64_t hlen = hstr.size();
+    uint8_t lb[8];
+    for (int i = 0; i < 8; ++i) lb[i] = static_cast<uint8_t>((hlen >> (8 * i)) & 0xffu);
+    out.write(reinterpret_cast<const char *>(lb), 8);
+    out.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+    for (const auto &t : ts) {
+        out.write(reinterpret_cast<const char *>(t.vals.data()),
+                  static_cast<std::streamsize>(t.vals.size() * 2u));
+    }
+    HM_CHECK(out.good());
+    return dir;
+}
+
+hm_ocr_engine_t *open_synth_engine(const std::filesystem::path &dir, uint32_t dp_workers,
+                                   uint32_t flags, uint32_t max_new_tokens,
+                                   const hm_ocr_layout_vtable_t *layout = nullptr) {
+    hm_ocr_config_t cfg{};
+    cfg.abi_version = HM_OCR_ABI_VERSION;
+    cfg.struct_size = sizeof(cfg);
+    cfg.recognition_model_dir = dir.c_str();
+    cfg.dp_workers = dp_workers;
+    cfg.threads_per_worker = 1u;
+    cfg.max_new_tokens = max_new_tokens;
+    cfg.flags = flags;
+    cfg.speculative_draft_k = 3u;
+    cfg.layout = layout;
+    char err[256]{};
+    hm_ocr_engine_t *eng = nullptr;
+    const auto st = hm_ocr_open(&cfg, &eng, err, sizeof(err));
+    if (st != HM_OCR_OK) std::fprintf(stderr, "hm_ocr_open failed: %s\n", err);
+    HM_CHECK(st == HM_OCR_OK && eng);
+    return eng;
+}
+
+struct CropBatch {
+    std::vector<std::vector<uint8_t>> pixels;
+    std::vector<hm_ocr_crop_input_t> crops;
+};
+
+CropBatch make_rgb_crops(const std::vector<std::pair<uint32_t, uint32_t>> &dims,
+                         const std::vector<uint32_t> &max_new) {
+    CropBatch b;
+    b.pixels.resize(dims.size());
+    b.crops.resize(dims.size());
+    for (size_t i = 0; i < dims.size(); ++i) {
+        const uint32_t w = dims[i].first;
+        const uint32_t h = dims[i].second;
+        b.pixels[i].assign(static_cast<size_t>(w) * h * 3u,
+                           static_cast<uint8_t>(32u + (i * 17u) % 200u));
+        auto &c = b.crops[i];
+        c.struct_size = sizeof(hm_ocr_crop_input_t);
+        c.task = (i % 3u == 2u) ? HM_OCR_TASK_TABLE : HM_OCR_TASK_OCR;
+        c.format = HM_OCR_PIXFMT_RGB8;
+        c.data = b.pixels[i].data();
+        c.data_len = b.pixels[i].size();
+        c.width = w;
+        c.height = h;
+        c.max_new_tokens = max_new[i];
+    }
+    return b;
+}
+
+std::vector<ResultSnapshot> run_synth_batch(hm_ocr_engine_t *eng, uint64_t owner,
+                                            const hm_ocr_crop_input_t *crops, size_t n) {
+    hm_ocr_result_t *res = nullptr;
+    char err[256]{};
+    const auto st = hm_ocr_recognize_crops(eng, owner, crops, n, 20000u, &res, err, sizeof(err));
+    if (st != HM_OCR_OK) std::fprintf(stderr, "recognize_crops failed: %s\n", err);
+    HM_CHECK(st == HM_OCR_OK && res);
+    HM_CHECK(hm_ocr_result_count(res) == n);
+    std::vector<ResultSnapshot> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = snapshot_result(res, i);
+    hm_ocr_result_free(res);
+    HM_CHECK(hm_ocr_purge_owner(eng, owner, err, sizeof(err)) == HM_OCR_OK);
+    return out;
+}
+
+uint32_t synth_visual_tokens(uint32_t w, uint32_t h) {
+    SmartResizeResult geom{};
+    std::string err;
+    HM_CHECK(compute_smart_resize(h, w, 2u, 2u, 16u, 256u, geom, err) == HM_OCR_OK);
+    return geom.num_visual_tokens;
+}
+
+void test_integration_serial_vs_worker_equivalence() {
+    namespace fs = std::filesystem;
+    const fs::path dir = create_synth_checkpoint();
+    const std::vector<std::pair<uint32_t, uint32_t>> dims = {
+        {4u, 8u}, {4u, 12u}, {8u, 8u}, {8u, 16u}, {12u, 12u}, {16u, 16u}};
+    const std::vector<uint32_t> max_new = {2u, 3u, 4u, 5u, 6u, 7u};
+    const CropBatch batch = make_rgb_crops(dims, max_new);
+    const size_t n = batch.crops.size();
+
+    hm_ocr_engine_t *eng1 = open_synth_engine(dir, 1u, HM_OCR_FLAG_PACK_N32, 6u);
+    std::vector<ResultSnapshot> serial(n);
+    for (size_t i = 0; i < n; ++i) {
+        hm_ocr_result_t *res = nullptr;
+        char err[256]{};
+        const auto st =
+            hm_ocr_recognize_crops(eng1, 111u, &batch.crops[i], 1u, 20000u, &res, err,
+                                   sizeof(err));
+        if (st != HM_OCR_OK) std::fprintf(stderr, "serial crop %zu: %s\n", i, err);
+        HM_CHECK(st == HM_OCR_OK && res);
+        serial[i] = snapshot_result(res, 0);
+        hm_ocr_result_free(res);
+        HM_CHECK(hm_ocr_purge_owner(eng1, 111u, err, sizeof(err)) == HM_OCR_OK);
+        HM_CHECK(serial[i].stats.visual_tokens ==
+                 synth_visual_tokens(dims[i].first, dims[i].second));
+        HM_CHECK(serial[i].stats.generated_tokens == max_new[i]);
+    }
+    const auto one_worker = run_synth_batch(eng1, 112u, batch.crops.data(), n);
+    for (size_t i = 0; i < n; ++i) check_snapshot_equal(serial[i], one_worker[i], true);
+    hm_ocr_close(eng1);
+
+    hm_ocr_engine_t *eng3 = open_synth_engine(dir, 3u, HM_OCR_FLAG_PACK_N32, 6u);
+    const auto three_workers = run_synth_batch(eng3, 113u, batch.crops.data(), n);
+    for (size_t i = 0; i < n; ++i) check_snapshot_equal(serial[i], three_workers[i], true);
+    hm_ocr_close(eng3);
+
+    hm_ocr_engine_t *spec1 =
+        open_synth_engine(dir, 1u, HM_OCR_FLAG_PACK_N32 | HM_OCR_FLAG_ENABLE_SPECULATIVE, 6u);
+    const auto spec_one = run_synth_batch(spec1, 114u, batch.crops.data(), n);
+    hm_ocr_close(spec1);
+    hm_ocr_engine_t *spec3 =
+        open_synth_engine(dir, 3u, HM_OCR_FLAG_PACK_N32 | HM_OCR_FLAG_ENABLE_SPECULATIVE, 6u);
+    const auto spec_three = run_synth_batch(spec3, 115u, batch.crops.data(), n);
+    hm_ocr_close(spec3);
+    for (size_t i = 0; i < n; ++i) {
+        HM_CHECK(spec_one[i].text == serial[i].text);
+        HM_CHECK(spec_one[i].tokens == serial[i].tokens);
+        HM_CHECK(spec_three[i].text == serial[i].text);
+        HM_CHECK(spec_three[i].tokens == serial[i].tokens);
+        HM_CHECK(spec_three[i].stats.visual_tokens == serial[i].stats.visual_tokens);
+        HM_CHECK(spec_three[i].stats.generated_tokens == serial[i].stats.generated_tokens);
+    }
+    fs::remove_all(dir);
+    std::printf("[PASS] test_integration_serial_vs_worker_equivalence\n");
+}
+
+void test_integration_failure_and_cancel_semantics() {
+    namespace fs = std::filesystem;
+    const fs::path dir = create_synth_checkpoint();
+    hm_ocr_engine_t *eng = open_synth_engine(dir, 3u, HM_OCR_FLAG_PACK_N32, 6u);
+    std::vector<uint8_t> img8(8u * 8u * 3u, 90u);
+    std::vector<uint8_t> img12(12u * 12u * 3u, 140u);
+    auto fill_rgb = [](hm_ocr_crop_input_t &c, std::vector<uint8_t> &buf, uint32_t w,
+                       uint32_t h, uint32_t max_new) {
+        c = hm_ocr_crop_input_t{};
+        c.struct_size = sizeof(hm_ocr_crop_input_t);
+        c.task = HM_OCR_TASK_OCR;
+        c.format = HM_OCR_PIXFMT_RGB8;
+        c.data = buf.data();
+        c.data_len = buf.size();
+        c.width = w;
+        c.height = h;
+        c.max_new_tokens = max_new;
+    };
+    hm_ocr_crop_input_t crops[3]{};
+    fill_rgb(crops[0], img8, 8u, 8u, 4u);
+    const uint8_t bad[16] = {'B', 'A', 'D', 'M', 'A', 'G', 'I', 'C', 1, 2, 3, 4, 5, 6, 7, 8};
+    crops[1].struct_size = sizeof(hm_ocr_crop_input_t);
+    crops[1].task = HM_OCR_TASK_OCR;
+    crops[1].format = HM_OCR_PIXFMT_ENCODED;
+    crops[1].data = bad;
+    crops[1].data_len = sizeof(bad);
+    crops[1].max_new_tokens = 4u;
+    fill_rgb(crops[2], img12, 12u, 12u, 4u);
+
+    hm_ocr_result_t *res = nullptr;
+    char err[256]{};
+    const auto st = hm_ocr_recognize_crops(eng, 501u, crops, 3u, 20000u, &res, err, sizeof(err));
+    HM_CHECK(st == HM_OCR_ERR_INVALID);
+    HM_CHECK(res == nullptr && err[0] != '\0');
+    HM_CHECK(hm_ocr_recognize_crops(eng, 501u, &crops[0], 1u, 20000u, &res, err, sizeof(err)) ==
+             HM_OCR_OK && res);
+    hm_ocr_result_free(res);
+    HM_CHECK(hm_ocr_purge_owner(eng, 501u, err, sizeof(err)) == HM_OCR_OK);
+
+    hm_ocr_crop_input_t too_long = crops[0];
+    too_long.max_new_tokens = 2000u; // exceeds tiny model max_position_embeddings = 1024
+    HM_CHECK(hm_ocr_recognize_crops(eng, 501u, &too_long, 1u, 20000u, &res, err, sizeof(err)) ==
+             HM_OCR_ERR_INVALID);
+    HM_CHECK(res == nullptr && err[0] != '\0');
+    HM_CHECK(hm_ocr_recognize_crops(eng, 501u, &crops[0], 1u, 20000u, &res, err, sizeof(err)) ==
+             HM_OCR_OK && res);
+    hm_ocr_result_free(res);
+    HM_CHECK(hm_ocr_purge_owner(eng, 501u, err, sizeof(err)) == HM_OCR_OK);
+
+    std::vector<uint8_t> slow_img(8u * 8u * 3u, 200u);
+    hm_ocr_crop_input_t slow_crops[4]{};
+    for (auto &c : slow_crops) fill_rgb(c, slow_img, 8u, 8u, 300u);
+    HM_CHECK(hm_ocr_set_pacing(eng, 0.00005f, 0u) == HM_OCR_OK);
+    std::atomic<bool> started{false};
+    std::atomic<hm_ocr_status_t> async_st{HM_OCR_OK};
+    std::thread worker([&]() {
+        hm_ocr_result_t *local_res = nullptr;
+        char lerr[256]{};
+        started.store(true, std::memory_order_release);
+        const auto s =
+            hm_ocr_recognize_crops(eng, 502u, slow_crops, 4u, 20000u, &local_res, lerr,
+                                   sizeof(lerr));
+        if (local_res) hm_ocr_result_free(local_res);
+        async_st.store(s, std::memory_order_release);
+    });
+    while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    HM_CHECK(hm_ocr_purge_owner(eng, 502u, err, sizeof(err)) == HM_OCR_OK);
+    worker.join();
+    HM_CHECK(async_st.load(std::memory_order_acquire) == HM_OCR_ERR_CANCELLED);
+    HM_CHECK(hm_ocr_set_pacing(eng, 0.0f, 0u) == HM_OCR_OK);
+    HM_CHECK(hm_ocr_recognize_crops(eng, 502u, &crops[0], 1u, 20000u, &res, err, sizeof(err)) ==
+             HM_OCR_OK && res);
+    hm_ocr_result_free(res);
+    HM_CHECK(hm_ocr_purge_owner(eng, 502u, err, sizeof(err)) == HM_OCR_OK);
+    hm_ocr_close(eng);
+    fs::remove_all(dir);
+    std::printf("[PASS] test_integration_failure_and_cancel_semantics\n");
+}
+
+struct OrderLayoutCtx {
+    int detect_calls = 0;
+    int release_calls = 0;
+    uint64_t last_purged_owner = 0u;
+};
+
+struct OrderLayoutToken {
+    std::vector<hm_ocr_layout_region_t> regions;
+    std::vector<uint8_t> rectified;
+};
+
+hm_ocr_layout_region_t order_region(uint32_t ro, float x0, float y0, float x1, float y1) {
+    hm_ocr_layout_region_t r{};
+    r.reading_order = ro;
+    r.class_id = 22u;
+    r.suggested_task = HM_OCR_TASK_OCR;
+    r.score = 0.9f;
+    r.bbox_xyxy[0] = x0;
+    r.bbox_xyxy[1] = y0;
+    r.bbox_xyxy[2] = x1;
+    r.bbox_xyxy[3] = y1;
+    return r;
+}
+
+hm_ocr_status_t order_detect_page(void *ctx, uint64_t owner_id, const uint8_t *rgb,
+                                  uint32_t width, uint32_t height, uint32_t stride_bytes,
+                                  uint32_t timeout_ms, const hm_ocr_layout_region_t **out_regions,
+                                  size_t *out_count, void **out_token, char *err, size_t err_len) {
+    (void)rgb;
+    (void)width;
+    (void)height;
+    (void)stride_bytes;
+    (void)timeout_ms;
+    (void)err;
+    (void)err_len;
+    HM_CHECK(owner_id != 0u);
+    auto *c = static_cast<OrderLayoutCtx *>(ctx);
+    c->detect_calls++;
+    auto *tok = new OrderLayoutToken();
+    tok->rectified.assign(16u * 16u * 3u, 100u);
+    auto r0 = order_region(0u, 0.0f, 0.0f, 12.0f, 12.0f);
+    auto r1 = order_region(1u, 20.0f, 0.0f, 28.0f, 12.0f);
+    auto r2 = order_region(2u, 40.0f, 0.0f, 56.0f, 16.0f);
+    r2.is_rectified = 1u;
+    r2.rectified_rgb = tok->rectified.data();
+    r2.rectified_width = 16u;
+    r2.rectified_height = 16u;
+    r2.rectified_stride = 48u;
+    auto r3 = order_region(3u, 60.0f, 0.0f, 68.0f, 4.0f);
+    // Deliberately scrambled provider order.
+    tok->regions.push_back(r3);
+    tok->regions.push_back(r1);
+    tok->regions.push_back(r0);
+    tok->regions.push_back(r2);
+    *out_regions = tok->regions.data();
+    *out_count = tok->regions.size();
+    *out_token = tok;
+    return HM_OCR_OK;
+}
+
+void order_release_regions(void *ctx, void *token) {
+    auto *c = static_cast<OrderLayoutCtx *>(ctx);
+    c->release_calls++;
+    delete static_cast<OrderLayoutToken *>(token);
+}
+
+hm_ocr_status_t order_purge_owner(void *ctx, uint64_t owner_id, char *err, size_t err_len) {
+    (void)err;
+    (void)err_len;
+    static_cast<OrderLayoutCtx *>(ctx)->last_purged_owner = owner_id;
+    return HM_OCR_OK;
+}
+
+void test_integration_page_ordering_and_layout() {
+    namespace fs = std::filesystem;
+    const fs::path dir = create_synth_checkpoint();
+    OrderLayoutCtx lctx;
+    hm_ocr_layout_vtable_t vtable{};
+    vtable.abi_version = HM_OCR_ABI_VERSION;
+    vtable.struct_size = sizeof(vtable);
+    vtable.ctx = &lctx;
+    vtable.detect_page = order_detect_page;
+    vtable.release_regions = order_release_regions;
+    vtable.purge_owner = order_purge_owner;
+
+    hm_ocr_engine_t *eng =
+        open_synth_engine(dir, 3u, HM_OCR_FLAG_PACK_N32, 6u, &vtable);
+    constexpr uint32_t page_w = 80u;
+    constexpr uint32_t page_h = 20u;
+    constexpr uint32_t page_stride = page_w * 3u;
+    std::vector<uint8_t> page(static_cast<size_t>(page_w) * page_h * 3u, 128u);
+    hm_ocr_crop_input_t page_in{};
+    page_in.struct_size = sizeof(page_in);
+    page_in.task = HM_OCR_TASK_OCR;
+    page_in.format = HM_OCR_PIXFMT_RGB8;
+    page_in.data = page.data();
+    page_in.data_len = page.size();
+    page_in.width = page_w;
+    page_in.height = page_h;
+    page_in.max_new_tokens = 5u;
+
+    hm_ocr_result_t *res = nullptr;
+    char err[256]{};
+    HM_CHECK(hm_ocr_parse_page(eng, 301u, &page_in, 20000u, &res, err, sizeof(err)) ==
+             HM_OCR_OK);
+    HM_CHECK(res != nullptr && hm_ocr_result_count(res) == 4u);
+    HM_CHECK(lctx.detect_calls == 1 && lctx.release_calls == 1);
+
+    struct RefCrop {
+        uint32_t w;
+        uint32_t h;
+    };
+    const RefCrop refs[4] = {{12u, 12u}, {8u, 12u}, {16u, 16u}, {8u, 4u}};
+    for (size_t i = 0; i < 4u; ++i) {
+        hm_ocr_layout_region_t region{};
+        HM_CHECK(hm_ocr_result_region(res, i, &region) == HM_OCR_OK);
+        HM_CHECK(region.reading_order == i);
+        HM_CHECK(region.bbox_xyxy[2] - region.bbox_xyxy[0] ==
+                 static_cast<float>(refs[i].w));
+        HM_CHECK(region.bbox_xyxy[3] - region.bbox_xyxy[1] ==
+                 static_cast<float>(refs[i].h));
+        HM_CHECK(region.rectified_rgb == nullptr);
+        auto snap = snapshot_result(res, i);
+        HM_CHECK(snap.stats.visual_tokens == synth_visual_tokens(refs[i].w, refs[i].h));
+        HM_CHECK(snap.stats.generated_tokens == 5u);
+    }
+
+    // Serial reference: recognize each region's crop individually in reading order.
+    std::vector<std::vector<uint8_t>> ref_bufs(4u);
+    for (size_t i = 0; i < 4u; ++i) {
+        if (i == 2u) {
+            ref_bufs[i].assign(16u * 16u * 3u, 100u);
+        } else {
+            uint32_t x = 0u;
+            if (i == 1u) x = 20u;
+            if (i == 3u) x = 60u;
+            const uint32_t w = refs[i].w;
+            const uint32_t h = refs[i].h;
+            ref_bufs[i].resize(static_cast<size_t>(w) * h * 3u);
+            for (uint32_t row = 0; row < h; ++row) {
+                std::memcpy(&ref_bufs[i][static_cast<size_t>(row) * w * 3u],
+                            &page[(static_cast<size_t>(row) * page_stride) + x * 3u],
+                            static_cast<size_t>(w) * 3u);
+            }
+        }
+        hm_ocr_crop_input_t ci{};
+        ci.struct_size = sizeof(ci);
+        ci.task = HM_OCR_TASK_OCR;
+        ci.format = HM_OCR_PIXFMT_RGB8;
+        ci.data = ref_bufs[i].data();
+        ci.data_len = ref_bufs[i].size();
+        ci.width = refs[i].w;
+        ci.height = refs[i].h;
+        ci.max_new_tokens = 5u;
+        hm_ocr_result_t *sref = nullptr;
+        const auto st =
+            hm_ocr_recognize_crops(eng, 302u, &ci, 1u, 20000u, &sref, err, sizeof(err));
+        if (st != HM_OCR_OK) std::fprintf(stderr, "page ref crop %zu: %s\n", i, err);
+        HM_CHECK(st == HM_OCR_OK && sref);
+        const auto ref_snap = snapshot_result(sref, 0);
+        hm_ocr_result_free(sref);
+        HM_CHECK(hm_ocr_purge_owner(eng, 302u, err, sizeof(err)) == HM_OCR_OK);
+        const auto page_snap = snapshot_result(res, i);
+        check_snapshot_equal(ref_snap, page_snap, true);
+    }
+    hm_ocr_result_free(res);
+    HM_CHECK(hm_ocr_purge_owner(eng, 301u, err, sizeof(err)) == HM_OCR_OK);
+    HM_CHECK(lctx.last_purged_owner == 301u);
+    hm_ocr_close(eng);
+    fs::remove_all(dir);
+    std::printf("[PASS] test_integration_page_ordering_and_layout\n");
+}
+
 } // namespace
 
 int main() {
@@ -495,6 +1393,12 @@ int main() {
     test_rank_admission_remote_gate_and_headroom_floor();
     test_owner_separation_cancellation_and_malformed_outcomes();
     test_build_crop_specs_from_c_inputs();
+    test_encoded_visual_token_bound_is_conservative();
+    test_batches_partition_and_respect_bounds();
+    test_local_binding_and_exec_order_equivalence();
+    test_integration_serial_vs_worker_equivalence();
+    test_integration_failure_and_cancel_semantics();
+    test_integration_page_ordering_and_layout();
     std::printf("ALL crop_plan tests passed.\n");
     return 0;
 }

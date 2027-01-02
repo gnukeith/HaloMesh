@@ -1,6 +1,8 @@
 #include "halomesh_ocr.h"
 #include "halomesh_ocr_layout.h"
 #include "../layout/src/cancellation.hpp"
+#include "crop_plan.hpp"
+#include "crop_batch.hpp"
 #include "kernels.hpp"
 #include "llm.hpp"
 #include "model.hpp"
@@ -467,8 +469,141 @@ hm_ocr_status_t execute_crops_dp(Job &job, const hm_ocr_crop_input_t *crops, siz
         }
     }
     job.claim_workers(n_crops);
+
+    const auto &mc = job.engine->model.config();
+    hm::ocr::CropModelShape shape{};
+    shape.patch_size = mc.vis_patch_size;
+    shape.spatial_merge_size = mc.vis_spatial_merge_size;
+    shape.vis_layers = mc.vis_num_hidden_layers;
+    shape.vis_hidden = mc.vis_hidden_size;
+    shape.vis_intermediate = mc.vis_intermediate_size;
+    shape.llm_layers = mc.num_hidden_layers;
+    shape.llm_hidden = mc.hidden_size;
+    shape.llm_intermediate = mc.intermediate_size;
+    shape.llm_heads = mc.num_attention_heads;
+    shape.llm_kv_heads = mc.num_key_value_heads;
+    shape.llm_head_dim = mc.head_dim;
+    shape.vocab_size = mc.vocab_size;
+    shape.max_context_tokens = mc.max_position_embeddings;
+    shape.min_pixels = job.engine->min_pixels;
+    shape.max_pixels = job.engine->max_pixels;
+    shape.default_max_new_tokens = job.engine->max_new_tokens;
+
+    std::vector<hm::ocr::CropSpec> specs;
+    std::string perr;
+    hm_ocr_status_t pst =
+        hm::ocr::build_crop_specs_from_inputs(crops, n_crops, regions_opt, shape, specs, perr);
+    if (pst != HM_OCR_OK) {
+        write_err(err, err_len, perr);
+        return pst;
+    }
+
+    hm::ocr::CpuRankDescriptor local_rank{};
+    local_rank.rank_id = 0u;
+    local_rank.available = true;
+    local_rank.explicitly_admitted = true;
+    local_rank.max_concurrent_crops = job.slots;
+    local_rank.reserved_static_bytes = job.engine->model.info().payload_bytes;
+    local_rank.max_kv_and_scratch_bytes = 2ull * hm::ocr::kCropPlanGiB;
+    local_rank.available_mem_bytes =
+        local_rank.reserved_static_bytes + hm::ocr::kCropPlanMinHeadroomBytes +
+        local_rank.max_kv_and_scratch_bytes + 1ull;
+    hm::ocr::CropPlanPolicy policy{};
+    policy.coordinator_rank_id = 0u;
+    policy.allow_remote_ranks = false;
+    policy.max_batch_crops = job.slots;
+
+    hm::ocr::CropPlan plan{};
+    pst = hm::ocr::build_crop_plan(job.owner, specs, {local_rank}, policy, shape, &job.cancelled,
+                                   plan, perr);
+    if (pst != HM_OCR_OK) {
+        write_err(err, err_len, perr);
+        return pst;
+    }
+
+    if (plan.ranks.size() != 1u || plan.ranks[0].rank_id != local_rank.rank_id ||
+        plan.uses_remote_ranks) {
+        write_err(err, err_len, "crop plan is not local-only coordinator placement");
+        return HM_OCR_ERR_MODEL;
+    }
+    std::vector<uint32_t> exec_order;
+    exec_order.reserve(n_crops);
+    std::vector<uint8_t> planned(n_crops, 0u);
+    for (const auto &batch : plan.ranks[0].batches) {
+        for (uint32_t idx : batch.canonical_indices) {
+            if (idx >= n_crops || planned[idx] != 0u) {
+                write_err(err, err_len, "crop plan has duplicate or out-of-range crop index");
+                return HM_OCR_ERR_MODEL;
+            }
+            planned[idx] = 1u;
+            exec_order.push_back(idx);
+        }
+    }
+    if (exec_order.size() != n_crops) {
+        write_err(err, err_len, "crop plan does not cover every crop exactly once");
+        return HM_OCR_ERR_MODEL;
+    }
+
+    if ((job.engine->flags & HM_OCR_FLAG_BATCH_DECODE) != 0u) {
+        std::vector<std::vector<uint32_t>> groups;
+        groups.reserve(plan.ranks[0].batches.size());
+        for (const auto &batch : plan.ranks[0].batches) {
+            groups.push_back(batch.canonical_indices);
+        }
+        hm::ocr::CropBatchEngineView view{};
+        view.model = &job.engine->model;
+        view.tokenizer = &job.engine->tokenizer;
+        view.packed_vision =
+            job.engine->packed_vision.enabled ? &job.engine->packed_vision : nullptr;
+        view.packed_llm = job.engine->packed_llm.enabled ? &job.engine->packed_llm : nullptr;
+        view.min_pixels = job.engine->min_pixels;
+        view.max_pixels = job.engine->max_pixels;
+        view.max_new_tokens = job.engine->max_new_tokens;
+        view.worker_slots = job.slots;
+        view.threads_per_worker = job.engine->threads_per_worker;
+        view.dram_cap_gbps = job.engine->dram_cap_gbps.load(std::memory_order_relaxed);
+        std::vector<hm::ocr::CropBatchResultItem> batch_items;
+        std::string berr;
+        const auto bst = hm::ocr::run_crop_batch_greedy(
+            view, job.owner, crops, n_crops, regions_opt, groups, job.deadline, &job.cancelled,
+            batch_items, berr);
+        if (bst != HM_OCR_OK) {
+            write_err(err, err_len, berr);
+            return bst;
+        }
+        auto result = std::make_unique<hm_ocr_result>();
+        result->items.resize(n_crops);
+        std::vector<hm::ocr::CropOutcome> outcomes(n_crops);
+        for (size_t i = 0; i < n_crops; ++i) {
+            auto &dst = result->items[i];
+            dst.text = std::move(batch_items[i].text);
+            dst.tokens = std::move(batch_items[i].tokens);
+            dst.stats = batch_items[i].stats;
+            dst.has_region = batch_items[i].has_region;
+            dst.region = batch_items[i].region;
+            dst.region.rectified_rgb = nullptr;
+            auto &oc = outcomes[i];
+            oc.owner_id = job.owner;
+            oc.canonical_index = static_cast<uint32_t>(i);
+            oc.reading_order = plan.crops[i].reading_order;
+            oc.rank_id = plan.crops[i].rank_id;
+            oc.status = HM_OCR_OK;
+            oc.visual_tokens = dst.stats.visual_tokens;
+            oc.generated_tokens = dst.stats.generated_tokens;
+        }
+        std::vector<hm::ocr::CropOutcome> ordered_outcomes;
+        pst = hm::ocr::assemble_crop_outcomes(plan, outcomes, &job.cancelled, ordered_outcomes,
+                                              perr);
+        if (pst != HM_OCR_OK) {
+            write_err(err, err_len, perr);
+            return pst;
+        }
+        return job.publish(std::move(result), out_result, err, err_len);
+    }
+
     auto result = std::make_unique<hm_ocr_result>();
     result->items.resize(n_crops);
+    std::vector<hm::ocr::CropOutcome> outcomes(n_crops);
 
     std::atomic<size_t> next_idx{0};
     std::mutex err_mu;
@@ -484,8 +619,9 @@ hm_ocr_status_t execute_crops_dp(Job &job, const hm_ocr_crop_input_t *crops, siz
     auto worker = [&]() {
         try {
             while (!job.cancelled.load()) {
-                const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= n_crops) break;
+                const size_t pos = next_idx.fetch_add(1, std::memory_order_relaxed);
+                if (pos >= exec_order.size()) break;
+                const size_t idx = exec_order[pos];
                 auto &item = result->items[idx];
                 std::string message;
                 const auto st = run_single_crop(job.engine, crops[idx], job.history, job.deadline,
@@ -496,6 +632,14 @@ hm_ocr_status_t execute_crops_dp(Job &job, const hm_ocr_crop_input_t *crops, siz
                     item.region = regions_opt[idx];
                     item.region.rectified_rgb = nullptr;
                 }
+                auto &oc = outcomes[idx];
+                oc.owner_id = job.owner;
+                oc.canonical_index = static_cast<uint32_t>(idx);
+                oc.reading_order = plan.crops[idx].reading_order;
+                oc.rank_id = plan.crops[idx].rank_id;
+                oc.status = HM_OCR_OK;
+                oc.visual_tokens = item.stats.visual_tokens;
+                oc.generated_tokens = item.stats.generated_tokens;
             }
         } catch (const std::bad_alloc &) {
             fail(HM_OCR_ERR_OOM, "out of memory in crop worker");
@@ -510,6 +654,12 @@ hm_ocr_status_t execute_crops_dp(Job &job, const hm_ocr_crop_input_t *crops, siz
         worker();
     }
     if (first_err != HM_OCR_OK) return first_err;
+    std::vector<hm::ocr::CropOutcome> ordered_outcomes;
+    pst = hm::ocr::assemble_crop_outcomes(plan, outcomes, &job.cancelled, ordered_outcomes, perr);
+    if (pst != HM_OCR_OK) {
+        write_err(err, err_len, perr);
+        return pst;
+    }
     return job.publish(std::move(result), out_result, err, err_len);
 }
 
@@ -587,8 +737,15 @@ HM_OCR_API hm_ocr_status_t hm_ocr_open(const hm_ocr_config_t *cfg,
         write_err(err, err_len, "speculative_draft_k exceeds maximum");
         return HM_OCR_ERR_INVALID;
     }
-    if (cfg->flags & ~(HM_OCR_FLAG_ENABLE_SPECULATIVE | HM_OCR_FLAG_PACK_N32 | HM_OCR_FLAG_MLOCK_WEIGHTS)) {
+    if (cfg->flags & ~(HM_OCR_FLAG_ENABLE_SPECULATIVE | HM_OCR_FLAG_PACK_N32 |
+                       HM_OCR_FLAG_MLOCK_WEIGHTS | HM_OCR_FLAG_BATCH_DECODE)) {
         write_err(err, err_len, "unsupported OCR flags");
+        return HM_OCR_ERR_UNSUPPORTED;
+    }
+    if ((cfg->flags & HM_OCR_FLAG_BATCH_DECODE) != 0u &&
+        (cfg->flags & HM_OCR_FLAG_ENABLE_SPECULATIVE) != 0u) {
+        write_err(err, err_len,
+                  "batch decode fast path is greedy-only; disable speculative decoding");
         return HM_OCR_ERR_UNSUPPORTED;
     }
     if (cfg->threads_per_worker > INT32_MAX || cfg->dp_workers > UINT32_MAX / 4) {
