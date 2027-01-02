@@ -1500,7 +1500,6 @@ enum QueueControl {
         user_id: u32,
         canonical_scope: u64,
         strict: bool,
-        drain_until: Instant,
         token: u64,
         ack: std::sync::mpsc::Sender<Result<usize, (usize, BackendError)>>,
     },
@@ -1663,9 +1662,6 @@ impl JobQueue {
         F: FnMut(&Job) -> bool,
     {
         let mut state = self.lock();
-        if !state.controls.is_empty() {
-            return None;
-        }
         let idx = state
             .pending
             .iter()
@@ -4265,30 +4261,13 @@ impl EngineWorker {
         };
         let mut prefill_cursor: u32 = 1;
         let mut prefer_prefill = false;
-        // Nano cannot prove a live sequence belongs to a different scope.
-        // Cancel the target immediately, then drain peers before native revoke.
-        let mut waiting: VecDeque<(QueueControl, u64, usize)> = VecDeque::new();
         loop {
-            loop {
-                let resume = waiting.front().is_some_and(|(control, _, _)| {
-                    let QueueControl::PurgeUser { drain_until, .. } = control;
-                    active.is_empty()
-                        || Instant::now() >= *drain_until
-                        || self.broken.load(Ordering::Acquire)
-                });
-                let (control, control_seq, prior) = if resume {
-                    waiting.pop_front().expect("pending purge")
-                } else if let Some((control, seq)) = self.queue.pop_control() {
-                    (control, seq, 0)
-                } else {
-                    break;
-                };
+            while let Some((control, control_seq)) = self.queue.pop_control() {
                 match control {
                     QueueControl::PurgeUser {
                         user_id,
                         canonical_scope,
                         strict,
-                        drain_until,
                         token,
                         ack,
                     } => {
@@ -4298,10 +4277,8 @@ impl EngineWorker {
                         }
                         let mut purge_error: Option<BackendError> = None;
                         let mut fail_closed = false;
-                        let was_broken =
-                            self.broken.load(Ordering::Acquire) || self.queue.is_closed();
-                        let mut removed =
-                            prior + self.purge_parked_user_scopes(user_id, &mut scopes);
+                        let was_broken = self.broken.load(Ordering::Acquire);
+                        let mut removed = self.purge_parked_user_scopes(user_id, &mut scopes);
                         removed += self.drain_queued_user(user_id, &mut scopes);
                         removed += self.cancel_active_user(
                             &mut active,
@@ -4317,21 +4294,6 @@ impl EngineWorker {
                                 purge_error = Some(err);
                             }
                             fail_closed = true;
-                        }
-                        let drain_nemo = self.model_arch == ModelArch::NemoChonk
-                            && self.purge_scope.is_some()
-                            && !scopes.is_empty();
-                        if drain_nemo {
-                            for seq in &mut active {
-                                seq.park_on_finish = false;
-                            }
-                            for (_, entry) in self.parked.drain() {
-                                self.orphan_cancels.push(OrphanCancel {
-                                    seq_id: entry.seq_id,
-                                    pos: entry.last_pos,
-                                    lease: entry.lease,
-                                });
-                            }
                         }
                         let mut cancels = std::mem::take(&mut self.orphan_cancels);
                         if !cancels.is_empty()
@@ -4356,26 +4318,6 @@ impl EngineWorker {
                                 purge_error = Some(BackendError::Unavailable);
                             }
                             fail_closed = true;
-                        } else if cancel_ok && drain_nemo && !active.is_empty() {
-                            if Instant::now() < drain_until {
-                                self.user_scopes.insert(user_id, scopes);
-                                waiting.push_back((
-                                    QueueControl::PurgeUser {
-                                        user_id,
-                                        canonical_scope,
-                                        strict,
-                                        drain_until,
-                                        token,
-                                        ack,
-                                    },
-                                    control_seq,
-                                    removed,
-                                ));
-                                continue;
-                            }
-                            // Keep this user's scopes fenced for a strict retry.
-                            // No native revoke has been attempted or acknowledged.
-                            purge_error = Some(BackendError::Capacity);
                         } else if cancel_ok && has_scopes {
                             if let Some(purge_scope) = self.purge_scope {
                                 let mut failed_status = None;
@@ -4452,10 +4394,7 @@ impl EngineWorker {
                 }
             }
             self.drain_terminals(&mut active, &mut pending_cancels);
-            if waiting.is_empty()
-                && active.len() < self.max_batch_seqs
-                && pending_cancels.is_empty()
-            {
+            if active.len() < self.max_batch_seqs && pending_cancels.is_empty() {
                 self.admit_pending(&mut active, &mut pending_cancels);
                 if self.broken.load(Ordering::Acquire) {
                     continue;
@@ -4470,9 +4409,6 @@ impl EngineWorker {
                 }
                 if !self.orphan_cancels.is_empty() {
                     self.flush_orphan_cancels();
-                    continue;
-                }
-                if !waiting.is_empty() {
                     continue;
                 }
                 let timeout = if self.parked.is_empty() {
@@ -4542,7 +4478,6 @@ impl FfiBackend {
                 user_id,
                 canonical_scope,
                 strict,
-                drain_until: Instant::now() + self.purge_timeout / 2,
                 token,
                 ack,
             })
@@ -6918,187 +6853,6 @@ mod tests {
     }
 
     #[test]
-    fn nemo_revoke_waits_for_peer_cleanup_before_all_rank_revoke() {
-        use std::sync::mpsc::{Receiver, Sender, channel};
-        struct State {
-            seen: Sender<u32>,
-            resume: Receiver<()>,
-            live: [HashSet<u32>; 3],
-            events: Vec<String>,
-            indices: HashMap<u32, u32>,
-        }
-        unsafe extern "C" fn step(
-            ctx: *mut c_void,
-            batch: *const HmStepBatch,
-            cb: HmTokenCb,
-            data: *mut c_void,
-        ) -> c_int {
-            let state = unsafe { &mut *ctx.cast::<State>() };
-            let batch = unsafe { &*batch };
-            for (slot_index, slot) in batch.slots[..batch.n_slots as usize].iter().enumerate() {
-                let id = slot.seq_id;
-                if slot.kind == HM_STEP_KIND_CANCEL {
-                    for rank in &mut state.live {
-                        rank.remove(&id);
-                    }
-                    state.events.push(format!("cancel:{id}"));
-                    continue;
-                }
-                for rank in &mut state.live {
-                    rank.insert(id);
-                }
-                let index = state.indices.entry(id).or_default();
-                if *index == 0
-                    && id <= 2
-                    && (state.seen.send(id).is_err()
-                        || state.resume.recv_timeout(Duration::from_secs(5)).is_err())
-                {
-                    return -1;
-                }
-                let flags = if id > 1 && *index > 0 {
-                    state.events.push(format!("final:{id}"));
-                    HM_TOKEN_FLAG_FINAL
-                } else {
-                    0
-                };
-                let event = HmTokenEvent {
-                    seq_id: id,
-                    token_id: 7,
-                    index: *index,
-                    flags,
-                    step_id: batch.step_id,
-                    text: std::ptr::null(),
-                    text_len: 0,
-                    slot_index: slot_index as u32,
-                };
-                *index += 1;
-                let _ = unsafe { cb(data, &event) };
-            }
-            0
-        }
-        unsafe extern "C" fn revoke(ctx: *mut c_void, scope: u64) -> c_int {
-            let state = unsafe { &mut *ctx.cast::<State>() };
-            state.events.push(format!("revoke:{scope}"));
-            if state.live.iter().any(|rank| !rank.is_empty()) {
-                -1
-            } else {
-                0
-            }
-        }
-        for expired in [false, true] {
-            let (seen, entered) = channel();
-            let (release, resume) = channel();
-            let mut state = Box::new(State {
-                seen,
-                resume,
-                live: Default::default(),
-                events: Vec::new(),
-                indices: HashMap::new(),
-            });
-            let backend = Arc::new(
-                unsafe { FfiBackend::new((&mut *state as *mut State).cast(), step) }
-                    .with_model_arch(ModelArch::NemoChonk)
-                    .with_max_batch_seqs(2)
-                    .with_revoke_scope(revoke),
-            );
-            let submit = |user_id| {
-                let request = BatchRequest {
-                    user_id,
-                    scope_hash: u64::from(user_id),
-                    model: "nemo".into(),
-                    model_id: 1,
-                    tokenizer_hash: [0; 32],
-                    input_tokens: vec![10, 20, 30],
-                    max_tokens: 16,
-                    sampling: SamplingParams::default(),
-                    armor_enabled: false,
-                    prefix: None,
-                    seed: None,
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    prefill_chunk: 64,
-                    images: Vec::new(),
-                    session: None,
-                    template: None,
-                    prefix_boundaries: Vec::new(),
-                    system_tools_page: None,
-                };
-                let (tx, rx) = channel();
-                backend
-                    .clone()
-                    .submit_async(
-                        DispatchTicket {
-                            _private: (),
-                            gate: None,
-                        },
-                        Arc::new(request),
-                        Arc::new(StringSink::default()),
-                        None,
-                        Box::new(move |out| {
-                            let _ = tx.send(out.result);
-                        }),
-                    )
-                    .expect("submit");
-                rx
-            };
-            let limit = Duration::from_secs(5);
-            let a = submit(70);
-            assert_eq!(entered.recv_timeout(limit).unwrap(), 1);
-            let b = submit(71);
-            release.send(()).unwrap();
-            assert_eq!(entered.recv_timeout(limit).unwrap(), 2);
-            let (ack, answer) = channel();
-            assert!(
-                backend
-                    .queue
-                    .push_control(QueueControl::PurgeUser {
-                        user_id: 70,
-                        canonical_scope: 70,
-                        strict: true,
-                        drain_until: if expired {
-                            Instant::now()
-                        } else {
-                            Instant::now() + limit
-                        },
-                        token: 1,
-                        ack,
-                    })
-                    .is_ok()
-            );
-            release.send(()).unwrap();
-            assert!(matches!(
-                a.recv_timeout(limit).unwrap(),
-                Err(BackendError::Cancelled)
-            ));
-            let result = answer.recv_timeout(limit).unwrap();
-            assert!(b.recv_timeout(limit).unwrap().is_ok());
-            if expired {
-                assert_eq!(result, Err((1, BackendError::Capacity)));
-                assert!(backend.queue.is_blocked(70));
-                assert!(backend.is_available());
-                assert_eq!(backend.try_purge_sessions_for(70, 70, 2), Ok(0));
-            } else {
-                assert_eq!(result, Ok(1));
-            }
-            assert!(!backend.queue.is_blocked(70));
-            assert!(backend.is_available());
-            assert!(submit(71).recv_timeout(limit).unwrap().is_ok());
-            drop(backend);
-            assert!(state.live.iter().all(HashSet::is_empty));
-            assert_eq!(
-                state.events,
-                [
-                    "cancel:1",
-                    "final:2",
-                    "cancel:2",
-                    "revoke:70",
-                    "final:3",
-                    "cancel:3"
-                ]
-            );
-        }
-    }
-
-    #[test]
     fn purge_cancels_active_and_queued_before_native_scope() {
         struct Gate {
             entered: Mutex<bool>,
@@ -7477,7 +7231,6 @@ mod tests {
             user_id: 70,
             canonical_scope: 1,
             strict: true,
-            drain_until: Instant::now() + Duration::from_secs(5),
             token,
             ack: tx,
         };
@@ -7520,7 +7273,6 @@ mod tests {
                 user_id: 71,
                 canonical_scope: 1,
                 strict: true,
-                drain_until: Instant::now() + Duration::from_secs(5),
                 token,
                 ack: tx,
             }
@@ -8643,7 +8395,6 @@ mod tests {
                 user_id: 70,
                 canonical_scope: 1,
                 strict: true,
-                drain_until: Instant::now() + Duration::from_secs(5),
                 token: 0,
                 ack: tx,
             })
@@ -8674,7 +8425,6 @@ mod tests {
                 user_id: 72,
                 canonical_scope: 1,
                 strict: true,
-                drain_until: Instant::now() + Duration::from_secs(5),
                 token,
                 ack: tx,
             }
@@ -8710,7 +8460,6 @@ mod tests {
                 user_id: 86,
                 canonical_scope: 1,
                 strict: true,
-                drain_until: Instant::now() + Duration::from_secs(5),
                 token: 1,
                 ack: tx,
             })

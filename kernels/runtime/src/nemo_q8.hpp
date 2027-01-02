@@ -15,9 +15,16 @@ static_assert(sizeof(Q8Block) == 34 && offsetof(Q8Block, q) == 2);
 #ifdef __HIPCC__
 __host__ __device__
 #endif
+inline float q8_block_value(const Q8Block &block, uint32_t lane) {
+    return float(__builtin_bit_cast(_Float16, block.scale)) * float(block.q[lane]);
+}
+
+#ifdef __HIPCC__
+__host__ __device__
+#endif
 inline float q8_value(const Q8Block *blocks, uint32_t i) {
     const Q8Block &b = blocks[i / 32];
-    return float(__builtin_bit_cast(_Float16, b.scale)) * float(b.q[i % 32]);
+    return q8_block_value(b, i % 32);
 }
 
 } // namespace nemo

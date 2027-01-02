@@ -1177,8 +1177,8 @@ static uint32_t fabric_preflight_mode(const Engine &e) {
     return uint32_t(bool(e.w.dfly)) | (uint32_t(bool(e.w.dspine2)) << 1) |
            (uint32_t(e.w.tensors.count("vision.patch_embed.proj.weight") != 0) << 2) |
            (uint32_t(bool(e.w.nemo)) << 3) |
-           // Reject peers with a different Nano expert layout.
-           ((HM_NEMO_NANO && e.w.nemo ? 10u : 8u) << 16);
+           // Reject peers with a different Nano expert layout or collective schedule.
+           ((HM_NEMO_NANO && e.w.nemo ? 11u : 8u) << 16);
 }
 
 static uint32_t fabric_readiness_signature(const Engine &e) {

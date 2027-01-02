@@ -859,6 +859,61 @@ static hm_engine_status_t nemo_gather(Engine &e, NemoScratch &ws, const T *src,
     return HM_ENGINE_OK;
 }
 
+#if HM_NEMO_NANO
+static hm_engine_status_t nemo_gather_qkvg(Engine &e, NemoScratch &ws, const NemoLayerW &l,
+                                           uint32_t rows) {
+    if (!e.fabric.connected || !e.fabric.rdma) return HM_ENGINE_E_RDMA;
+    // Nano's Row32 shards are equal. Each mixed row can hold its own packed
+    // shard until the D2H completes, without clobbering later chunks.
+    constexpr uint32_t q = nemo::kGdpH * nemo::kGdpD, gate = nemo::kGdpH * nemo::kGdpV;
+    constexpr uint32_t packed = (nemo::kConvCh + gate) / 3;
+    static_assert(q % 96 == 0 && gate % 96 == 0 && packed <= nemo::kConvCh);
+    constexpr size_t pitch = packed * sizeof(float);
+    constexpr uint32_t chunk = std::min(kNemoAgBytes, kRdmaMaxPayload) / (3 * pitch);
+    static_assert(chunk > 0);
+    struct Part { const TensorRef &w; float *dst; uint32_t stride; };
+    const Part parts[] = {{l.wq, ws.mixed, nemo::kConvCh},
+                          {l.wk, ws.mixed + q, nemo::kConvCh},
+                          {l.wv, ws.mixed + q * (1 + nemo::kGdpR), nemo::kConvCh},
+                          {l.wg, ws.f32_gate, gate}};
+    uint32_t col = 0;
+    for (const auto &p : parts) {
+        ops::nemo_linear(ws.x, p.w.ptr, ws.mixed + col, rows, p.w.rows, p.w.cols, nemo::kConvCh);
+        col += p.w.rows;
+    }
+    auto stream = static_cast<hipStream_t>(e.stream);
+    for (uint32_t start = 0; start < rows; start += chunk) {
+        const uint32_t n = std::min(chunk, rows - start);
+        const size_t bytes = n * pitch;
+        if (3 * bytes > ws.ag_bytes) return HM_ENGINE_E_CAPACITY;
+        const size_t offsets[] = {0, bytes, 2 * bytes}, sizes[] = {bytes, bytes, bytes};
+        auto *local = ws.ag_host + offsets[e.cfg.rank];
+        if (hipMemcpy2DAsync(local, pitch, ws.mixed + size_t(start) * nemo::kConvCh,
+                             nemo::kConvCh * sizeof(float), pitch, n, hipMemcpyDeviceToHost,
+                             stream) != hipSuccess || !sync_producer(e, n)) return HM_ENGINE_E_HIP;
+        if (hm_rdma_allgather_bytes(e.fabric.rdma, 0, offsets, sizes, local, ws.ag_host) !=
+            HM_TRANSPORT_OK) return HM_ENGINE_E_RDMA;
+        const auto *src = ws.ag_host;
+        for (const auto &p : parts) {
+            float *dst = p.dst + size_t(start) * p.stride;
+            const size_t width = p.w.rows * sizeof(float);
+            // One row turns the three rank slices into a single pitched copy.
+            if (n == 1) {
+                if (hipMemcpy2DAsync(dst, width, src, pitch, width, 3, hipMemcpyHostToDevice,
+                                     stream) != hipSuccess) return HM_ENGINE_E_HIP;
+            } else {
+                for (unsigned r = 0; r < 3; ++r)
+                    if (hipMemcpy2DAsync(dst + r * p.w.rows, p.stride * sizeof(float),
+                                         src + offsets[r], pitch, width, n, hipMemcpyHostToDevice,
+                                         stream) != hipSuccess) return HM_ENGINE_E_HIP;
+            }
+            src += width;
+        }
+    }
+    return HM_ENGINE_OK;
+}
+#endif
+
 // Exact top-k ordered routed-expert sum. Each rank packs only its owned slot
 // products; one existing allgather per row chunk moves them to every rank, then
 // the kernel folds slots 0..9 left-to-right without zero-initializing the first
@@ -1111,6 +1166,10 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
         if (sh.recurrent) {
             if (sh.rec_index < 0 || sh.rec_index >= nemo::kRecLayers)
                 return HM_ENGINE_E_PROTOCOL;
+#if HM_NEMO_NANO
+            st = nemo_gather_qkvg(e, ws, L, rows);
+            if (st != HM_ENGINE_OK) return st;
+#else
             constexpr uint32_t kQN = nemo::kGdpH * nemo::kGdpD;
             constexpr uint32_t kKN = nemo::kGdpR * kQN;
             st = lin_f32x(e, ws, L.wq, ws.x, rows, ws.mixed, nemo::kConvCh, 0);
@@ -1121,6 +1180,7 @@ hm_engine_status_t nemo_forward_execute(Engine &e, const StepPlan &input, hm_tok
             if (st != HM_ENGINE_OK) return st;
             st = lin_f32x(e, ws, L.wg, ws.x, rows, ws.f32_gate, nemo::kGdpH * nemo::kGdpV, 0);
             if (st != HM_ENGINE_OK) return st;
+#endif
             st = lin_f32x(e, ws, L.alpha, ws.x, rows, ws.alpha, nemo::kGdpH, 0);
             if (st != HM_ENGINE_OK) return st;
             st = lin_f32x(e, ws, L.beta, ws.x, rows, ws.beta, nemo::kGdpH * nemo::kGdpR, 0);

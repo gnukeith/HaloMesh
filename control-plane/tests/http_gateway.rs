@@ -563,27 +563,6 @@ async fn nemochonk_http_page_admission_returns_429_before_dispatch() {
         ("X-HaloMesh-Armor-Opt-Out", "true"),
     ];
 
-    #[cfg(feature = "nemo-nano")]
-    for stream in [false, true] {
-        let mut session_chat: serde_json::Value = serde_json::from_str(&chat(fit_max)).unwrap();
-        session_chat["stream"] = stream.into();
-        let (status, _, body) = request(
-            addr,
-            "POST",
-            "/v1/chat/completions",
-            &[
-                opt_out[0],
-                opt_out[1],
-                (SESSION_HEADER, "0123456789abcdef0123456789abcdef"),
-            ],
-            &session_chat.to_string(),
-        )
-        .await;
-        assert_eq!(status, 400, "{body}");
-        assert!(body.contains("session resumption"), "{body}");
-        assert_eq!(mock.call_count(), 0);
-    }
-
     let (status, _, body) = request(
         addr,
         "POST",

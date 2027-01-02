@@ -1102,16 +1102,6 @@ async fn chat_completions_inner(
     let headers = req.headers().clone();
     // Security: authenticate before reading or parsing any body bytes.
     let auth = authenticate(&headers, &state)?;
-    // A parked lease can lose its backing pages before streaming starts.
-    // Keep Nano requests stateless until resumption can be admitted atomically.
-    #[cfg(feature = "nemo-nano")]
-    if state.tokenizer.arch() == crate::tokenizer::ModelArch::NemoChonk
-        && headers.contains_key(SESSION_HEADER)
-    {
-        return Err(ApiError::bad_request(
-            "Nano does not support session resumption. Send the full message history.",
-        ));
-    }
     let opt_out = parse_armor_opt_out(&headers)?;
     let body = read_body(req, state.config.max_body_bytes).await?;
     let request: ChatRequest = serde_json::from_slice(&body)
