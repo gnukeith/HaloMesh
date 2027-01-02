@@ -1525,18 +1525,6 @@ struct QueueState {
 }
 
 impl QueueState {
-    fn collecting(&self, width: usize) -> bool {
-        !self.closed
-            && self.controls.is_empty()
-            && !self.pending.is_empty()
-            && self.pending.len() < width
-            && self.pending.iter().all(|job| {
-                job.request.session.is_none()
-                    && !job.request.cancel.load(Ordering::Acquire)
-                    && job.authorized()
-            })
-    }
-
     fn blocked(&self, user_id: u32) -> bool {
         self.blocked_users.get(&user_id).copied().unwrap_or(0) > 0
             || self.fail_gen.get(&user_id).copied().unwrap_or(0)
@@ -1757,7 +1745,7 @@ impl JobQueue {
 
     /// Block until work/control arrives, the queue closes, or `timeout` elapses.
     /// Returns `true` when the queue is closed.
-    fn wait_until_work_or_closed(&self, timeout: Option<Duration>, width: usize) -> bool {
+    fn wait_until_work_or_closed(&self, timeout: Option<Duration>) -> bool {
         let mut state = self.lock();
         let deadline = timeout.map(|duration| Instant::now() + duration);
         loop {
@@ -1765,19 +1753,6 @@ impl JobQueue {
                 return true;
             }
             if !state.pending.is_empty() || !state.controls.is_empty() {
-                // A second prefill behind the first would stall every active
-                // decode. Group close arrivals only at an idle Nano worker.
-                if width > 1 && state.collecting(width) {
-                    let window = Duration::from_micros(450);
-                    let left = deadline.map_or(window, |end| {
-                        end.saturating_duration_since(Instant::now()).min(window)
-                    });
-                    let (ready, _) = self
-                        .cv
-                        .wait_timeout_while(state, left, |s| s.collecting(width))
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    return ready.closed;
-                }
                 return false;
             }
             match deadline {
@@ -3933,15 +3908,6 @@ impl EngineWorker {
         let mut count = 0;
         if self.nano_ring() {
             let mut rows = HM_STEP_PREFILL_RING_TOKENS - n_decode;
-            // Each owner runs its whole chunk. Apply hard caps from the first
-            // emission and the measured step budget once a stream is decoding.
-            let mut mixed_cap = self
-                .latency_budget
-                .max_chunk
-                .min(HM_MIXED_PREFILL_CHUNK_MAX);
-            if self.decode_indices.iter().any(|&i| active[i].count > 1) {
-                mixed_cap = self.budget_chunk(mixed_cap).min(mixed_cap);
-            }
             for (index, seq) in active.iter().enumerate() {
                 if seq.prefill_done || seq.terminal.is_some() {
                     continue;
@@ -3950,14 +3916,11 @@ impl EngineWorker {
                 let chunk = seq.prefill_chunk(remaining.min(self.solo_chunk_cap(remaining)), 0);
                 // The ring is synchronous. Defer a long chunk instead of
                 // stalling every decode or changing this prompt's arithmetic.
-                let cost = chunk + usize::from(seq.resumed && seq.prefill_offset == 0);
-                if n_decode > 0
-                    && (!self.mixed_batch_enabled
-                        || cost > mixed_cap
-                        || chunk > seq.job.request.prefill_chunk as usize)
+                if n_decode > 0 && (!self.mixed_batch_enabled || chunk > HM_MIXED_PREFILL_CHUNK_MAX)
                 {
                     continue;
                 }
+                let cost = chunk + usize::from(seq.resumed && seq.prefill_offset == 0);
                 if cost <= rows {
                     chunks[count] = (index, chunk);
                     count += 1;
@@ -4340,14 +4303,6 @@ impl EngineWorker {
         // Nano cannot prove a live sequence belongs to a different scope.
         // Cancel the target immediately, then drain peers before native revoke.
         let mut waiting: VecDeque<(QueueControl, u64, usize)> = VecDeque::new();
-        let idle_width = if self.nano_ring() {
-            self.max_batch_seqs
-        } else {
-            1
-        };
-        if idle_width > 1 {
-            self.queue.wait_until_work_or_closed(None, idle_width);
-        }
         loop {
             loop {
                 let resume = waiting.front().is_some_and(|(control, _, _)| {
@@ -4523,7 +4478,7 @@ impl EngineWorker {
             if self.broken.load(Ordering::Acquire) {
                 self.fail_everything(&mut active, &mut pending_cancels, BackendError::Unavailable);
                 fail_jobs(self.queue.take_all(), BackendError::Unavailable);
-                let _ = self.queue.wait_until_work_or_closed(None, 1);
+                let _ = self.queue.wait_until_work_or_closed(None);
                 continue;
             }
             for seq in active.iter_mut() {
@@ -4560,7 +4515,7 @@ impl EngineWorker {
                 } else {
                     Some(self.session_ttl.min(Duration::from_secs(1)))
                 };
-                let _ = self.queue.wait_until_work_or_closed(timeout, idle_width);
+                let _ = self.queue.wait_until_work_or_closed(timeout);
                 continue;
             }
             let has_decode = active
@@ -7729,9 +7684,7 @@ mod tests {
         let job = make_job(gate.clone());
         assert!(job.authorized());
         assert!(q.push(job).is_ok(), "valid key queued");
-        assert!(q.lock().collecting(3));
         keys.revoke(key.info.id).expect("revoke");
-        assert!(!q.lock().collecting(3));
         let queued = q.pop_matching(|_| true).expect("queued job");
         assert!(
             !queued.authorized(),
@@ -8794,14 +8747,28 @@ mod tests {
         assert!(!q.lock().next_gen.contains_key(&72));
     }
 
-    fn pending_test_job() -> Job {
+    #[test]
+    fn queue_blocked_valid_job_maps_to_unavailable() {
         struct NoopSink;
         impl TokenSink for NoopSink {
             fn emit(&self, _id: u32, _text: &str, _index: u32, _flags: u32) -> bool {
                 true
             }
         }
-        Job {
+        let q = JobQueue::new();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        assert!(
+            q.push_control(QueueControl::PurgeUser {
+                user_id: 86,
+                canonical_scope: 1,
+                strict: true,
+                drain_until: Instant::now() + Duration::from_secs(5),
+                token: 1,
+                ack: tx,
+            })
+            .is_ok()
+        );
+        let job = Job {
             request: Arc::new(BatchRequest {
                 user_id: 86,
                 scope_hash: 1,
@@ -8828,61 +8795,7 @@ mod tests {
             total: 3,
             gate: None,
             completion: None,
-        }
-    }
-
-    #[test]
-    fn idle_batch_requires_capacity_and_ordinary_pending_work() {
-        let q = JobQueue::new();
-        assert!(!q.lock().collecting(3));
-        let job = pending_test_job();
-        let cancel = job.request.cancel.clone();
-        assert!(q.push(job).is_ok());
-        assert!(!q.lock().collecting(1));
-        assert!(q.lock().collecting(3));
-        assert!(q.push(pending_test_job()).is_ok());
-        assert!(!q.lock().collecting(2));
-        assert!(q.lock().collecting(3));
-        cancel.store(true, Ordering::Release);
-        assert!(!q.lock().collecting(3));
-        drop(q.pop_matching(|_| false).expect("cancel first"));
-        assert!(q.lock().collecting(3));
-        let (tx, _rx) = std::sync::mpsc::channel();
-        assert!(
-            q.push_control(QueueControl::PurgeUser {
-                user_id: 86,
-                canonical_scope: 1,
-                strict: true,
-                drain_until: Instant::now() + Duration::from_secs(5),
-                token: 1,
-                ack: tx,
-            })
-            .is_ok()
-        );
-        assert!(!q.lock().collecting(3));
-        q.pop_control().unwrap();
-        q.finish_purge(86, 1, true);
-        assert!(q.lock().collecting(3));
-        q.shutdown();
-        assert!(!q.lock().collecting(3));
-    }
-
-    #[test]
-    fn queue_blocked_valid_job_maps_to_unavailable() {
-        let q = JobQueue::new();
-        let (tx, _rx) = std::sync::mpsc::channel();
-        assert!(
-            q.push_control(QueueControl::PurgeUser {
-                user_id: 86,
-                canonical_scope: 1,
-                strict: true,
-                drain_until: Instant::now() + Duration::from_secs(5),
-                token: 1,
-                ack: tx,
-            })
-            .is_ok()
-        );
-        let job = pending_test_job();
+        };
         assert!(
             matches!(q.push(job), Err((_, BackendError::Unavailable))),
             "blocked valid job must be 503 not 401"

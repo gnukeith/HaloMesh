@@ -1289,7 +1289,7 @@ static hm_engine_status_t nemo_body(Engine &e, std::span<const RunH> runs) {
     uint32_t *tok_h = host.row_tok;
     NemoRun *run_d = host.runs;
     const auto first = runs.front().row0;
-    auto rows = runs.back().row0 + runs.back().count - first;
+    const auto rows = runs.back().row0 + runs.back().count - first;
     const auto nruns = uint32_t(runs.size());
     for (uint32_t i = 0; i < nruns; ++i) {
         const auto &run = runs[i];
@@ -1325,8 +1325,6 @@ static hm_engine_status_t nemo_body(Engine &e, std::span<const RunH> runs) {
     ops::cast_bf16_f32(ws.embed_bf16, ws.x, size_t(rows) * nemo::kD);
 #endif
     ops::expand_streams(ws.x, ws.streams, rows);
-    size_t tail = 0;
-    auto active_streams = [&] { return ws.streams + tail * nemo::kHc * nemo::kD; };
     hm_context ctx = hm_context{e.stream, e.device_error};
     float *gate_h = host.gate;
     const auto pf = [](const TensorRef &r) { return reinterpret_cast<const float *>(r.ptr); };
@@ -1380,21 +1378,7 @@ static hm_engine_status_t nemo_body(Engine &e, std::span<const RunH> runs) {
             if (!ops::gdp(ws.mixed, ws.alpha, ws.beta, ws.f32_gate, pf(L.ssm_a), pf(L.ssm_dt),
                       pf(L.ssm_norm), ws.gdp_out, ws.runs, nruns, rec_layer, w.meta.decay_min,
                       nemo::kRmsEps)) return HM_ENGINE_E_HIP;
-#if HM_NEMO_NANO
-            // NanoPlacement validates one local run with at most a final emission.
-            // GDP has updated every row's state. Only row-local work remains.
-            if (li + 1 == nemo::kLayers) {
-                if (nruns != 1 || !sh.dense || sh.moe || !L.has_ffn)
-                    return HM_ENGINE_E_PROTOCOL;
-                if (!L.wo.replicated || !L.dense_up.replicated || !L.dense_down.replicated)
-                    return HM_ENGINE_E_LOAD;
-                tail = rows - 1;
-                if (!(e.plan.rows[first + tail].flags & 2u)) return HM_ENGINE_OK;
-                rows = 1;
-            }
-#endif
-            st = lin_f32x(e, ws, L.wo, ws.gdp_out + tail * nemo::kGdpH * nemo::kGdpV,
-                          rows, ws.f32_full, nemo::kD, 0);
+            st = lin_f32x(e, ws, L.wo, ws.gdp_out, rows, ws.f32_full, nemo::kD, 0);
             if (st != HM_ENGINE_OK) return st;
         } else {
             // Native attention projections: F32 outputs. K/V/index K occupy
@@ -1447,10 +1431,10 @@ static hm_engine_status_t nemo_body(Engine &e, std::span<const RunH> runs) {
             st = lin_f32x(e, ws, L.ao, ws.mixed, rows, ws.f32_full, nemo::kD, 0);
             if (st != HM_ENGINE_OK) return st;
         }
-        ops::hc_write(active_streams(), L.hc_attn_mix.ptr, pf(L.hc_attn_write), ws.f32_full, rows,
+        ops::hc_write(ws.streams, L.hc_attn_mix.ptr, pf(L.hc_attn_write), ws.f32_full, rows,
                        nemo::kD);
         if (!L.has_ffn) continue;
-        ops::hc_read_norm(active_streams(), pf(L.hc_ffn_read), pf(L.ffn_norm), ws.cur, rows, nemo::kD,
+        ops::hc_read_norm(ws.streams, pf(L.hc_ffn_read), pf(L.ffn_norm), ws.cur, rows, nemo::kD,
                            nemo::kRmsEps);
         if (!sh.moe) {
             st = lin_f32x(e, ws, L.dense_up, ws.cur, rows, ws.mixed, nemo::kDenseF, 0);
@@ -1596,11 +1580,11 @@ static hm_engine_status_t nemo_body(Engine &e, std::span<const RunH> runs) {
 #endif
             ops::add_f32_inplace(ws.f32_full, ws.f32_temp, size_t(rows) * nemo::kD);
         }
-        ops::hc_write(active_streams(), L.hc_ffn_mix.ptr, pf(L.hc_ffn_write), ws.f32_full, rows,
+        ops::hc_write(ws.streams, L.hc_ffn_mix.ptr, pf(L.hc_ffn_write), ws.f32_full, rows,
                        nemo::kD);
     }
-    ops::hc_read_norm(active_streams(), pf(w.hc_head), pf(w.out_norm),
-                       ws.x + tail * nemo::kD, rows, nemo::kD, nemo::kRmsEps);
+    ops::hc_read_norm(ws.streams, pf(w.hc_head), pf(w.out_norm), ws.x, rows, nemo::kD,
+                       nemo::kRmsEps);
     return HM_ENGINE_OK;
 }
 
