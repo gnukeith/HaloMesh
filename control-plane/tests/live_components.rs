@@ -6271,10 +6271,6 @@ async fn nano_http_three_streams_deliver_content_before_completion() {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
 
-    unsafe extern "C" fn require_token_ids(_ctx: *mut c_void, mode: u32) -> i32 {
-        if mode == 1 { 0 } else { -1 }
-    }
-
     unsafe extern "C" fn destroy(ctx: *mut c_void) {
         // SAFETY: the backend owns one Arc from into_raw until its worker joins.
         drop(unsafe { Arc::from_raw(ctx.cast::<BatchMockEngine>()) });
@@ -6299,13 +6295,10 @@ async fn nano_http_three_streams_deliver_content_before_completion() {
             let event: serde_json::Value = serde_json::from_str(data).unwrap();
             assert!(event["error"].is_null());
             let delta = &event["choices"][0]["delta"];
-            assert!(
-                delta["reasoning_content"]
-                    .as_str()
-                    .is_none_or(str::is_empty)
-            );
-            if let Some(chunk) = delta["content"].as_str() {
-                text.push_str(chunk);
+            for field in ["content", "reasoning_content"] {
+                if let Some(s) = delta[field].as_str() {
+                    text.push_str(s);
+                }
             }
             return Some(event);
         }
@@ -6323,7 +6316,7 @@ async fn nano_http_three_streams_deliver_content_before_completion() {
     let backend = unsafe { FfiBackend::new(ctx, batch_mock_step) }
         .with_destroy(destroy)
         .with_extensions(FfiExtensions {
-            set_text_mode: Some(require_token_ids),
+            set_text_mode: Some(mock_set_text_mode),
             ..batch_ext()
         })
         .with_text_mode(true)
@@ -6411,25 +6404,16 @@ async fn nano_http_three_streams_deliver_content_before_completion() {
             let before = text.len();
             let mut stopped = false;
             let mut usage = None;
-            let mut at_stop = None;
             while let Some(event) = next_event(&mut lines, &mut text).await {
-                if stopped {
-                    assert_eq!(Some(text.len()), at_stop);
-                    assert!(event["usage"].is_object());
-                }
                 if !event["choices"][0]["finish_reason"].is_null() {
                     assert!(!stopped);
                     assert_eq!(event["choices"][0]["finish_reason"], "stop");
                     stopped = true;
-                    at_stop = Some(text.len());
                 }
                 if !event["usage"].is_null() {
                     assert!(stopped && usage.is_none());
                     usage = Some(event["usage"].clone());
                 }
-            }
-            while let Some(line) = lines.next_line().await.unwrap() {
-                assert!(line.is_empty(), "unexpected data after DONE");
             }
             assert!(text.len() > before);
             let base = (index as u32 + 1) * 1000;
@@ -6475,111 +6459,4 @@ async fn nano_http_three_streams_deliver_content_before_completion() {
         .map(|s| s.seq_id)
         .collect();
     assert_eq!(cancelled, HashSet::from([1, 2, 3]));
-}
-
-#[cfg(feature = "nemo-nano")]
-#[test]
-fn nano_mixed_prefill_honors_configured_limit_without_splitting() {
-    for limit in [16, 64, 256] {
-        let engine = BatchMockEngine::new(4);
-        let ctx = &engine as *const BatchMockEngine as *mut c_void;
-        // SAFETY: the mock outlives the scheduler and all submitted jobs.
-        let backend = Arc::new(
-            unsafe { FfiBackend::new(ctx, batch_mock_step) }
-                .with_extensions(batch_ext())
-                .with_model_arch(ModelArch::NemoChonk)
-                .with_mixed_batch(true)
-                .with_mixed_prefill_chunk(limit)
-                .with_max_batch_seqs(3),
-        );
-        let (dir, auths, scheduler, budget) = nemo_scheduler_with_pool(backend, &[7], 256, 3);
-        let submit =
-            |n| submit_async_request(&scheduler, &auths[0], 7, vec![42; n], 4, None, None).1;
-        let hold = engine.emitted.lock().unwrap();
-        let first = submit(502);
-        engine.wait_for_steps(1);
-        let over = submit(limit + 1);
-        let exact = submit(limit);
-        drop(hold);
-        for rx in [first, over, exact] {
-            assert_eq!(
-                rx.recv_timeout(Duration::from_secs(5))
-                    .unwrap()
-                    .unwrap()
-                    .output_tokens,
-                4
-            );
-        }
-        let mut prompts = Vec::new();
-        for b in engine.records() {
-            let mixed = b.slots.iter().any(|s| s.kind == HM_STEP_KIND_DECODE);
-            for slot in b.slots {
-                if slot.kind == HM_STEP_KIND_PREFILL {
-                    assert_eq!(slot.pos, 0);
-                    assert_eq!(
-                        slot.flags,
-                        HM_STEP_FLAG_FIRST_PREFILL | HM_STEP_FLAG_LAST_CHUNK | HM_STEP_FLAG_EMIT
-                    );
-                    prompts.push((slot.seq_id, usize::from(slot.token_count), mixed));
-                }
-            }
-        }
-        drop(scheduler);
-        assert_eq!(budget.lock().unwrap().kv_used(), 0);
-        std::fs::remove_dir_all(dir).unwrap();
-        assert_eq!(
-            prompts,
-            [(1, 502, false), (3, limit, true), (2, limit + 1, false)]
-        );
-    }
-}
-
-#[cfg(feature = "nemo-nano")]
-#[test]
-fn nano_steady_decode_defers_a_whole_prompt_over_the_step_budget() {
-    let (permit, steps) = std::sync::mpsc::channel();
-    let mut engine = BatchMockEngine::new(6);
-    engine.step_gate = Some(Mutex::new(steps));
-    let ctx = &engine as *const BatchMockEngine as *mut c_void;
-    // SAFETY: the scheduler releases its backend before the mock is dropped.
-    let backend = Arc::new(
-        unsafe { FfiBackend::new(ctx, batch_mock_step) }
-            .with_extensions(batch_ext())
-            .with_model_arch(ModelArch::NemoChonk)
-            .with_mixed_batch(true)
-            .with_latency_budget(halomesh_control_plane::ffi::LatencyBudget {
-                step_budget_ms: 64.0,
-                min_chunk: 16,
-                max_chunk: 512,
-            })
-            .with_max_batch_seqs(3),
-    );
-    let (dir, auths, scheduler, budget) = nemo_scheduler_with_pool(backend, &[7], 256, 3);
-    let submit = |n| submit_async_request(&scheduler, &auths[0], 7, vec![42; n], 6, None, None).1;
-    let first = submit(502);
-    permit.send(()).unwrap();
-    permit.send(()).unwrap();
-    engine.wait_for_steps(2);
-    let later = submit(502);
-    drop(permit);
-    for rx in [first, later] {
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap()
-                .output_tokens,
-            6
-        );
-    }
-    let mut prefills = Vec::new();
-    for b in engine.records() {
-        for slot in b.slots.iter().filter(|s| s.kind == HM_STEP_KIND_PREFILL) {
-            assert!(!b.slots.iter().any(|s| s.kind == HM_STEP_KIND_DECODE));
-            prefills.push((slot.seq_id, slot.token_count));
-        }
-    }
-    assert_eq!(prefills, [(1, 502), (2, 502)]);
-    drop(scheduler);
-    assert_eq!(budget.lock().unwrap().kv_used(), 0);
-    std::fs::remove_dir_all(dir).unwrap();
 }

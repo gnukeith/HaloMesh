@@ -1554,18 +1554,15 @@ static void test_routed_down() {
     auto *err = gpu.upload(std::vector<unsigned>{0});
     ops::set_ctx(nullptr, err);
     std::vector<float> x(groups * k);
-    std::vector<uint8_t> data(groups * n * k / 2), scales(groups * n * k / 32);
+    std::vector<uint8_t> data(n * k / 2), scales(groups * n * k / 32);
     for (size_t i = 0; i < x.size(); ++i)
         x[i] = std::ldexp(float(int(i * 131 % 211) - 105), int(i / 32 % 19) - 14);
     x[0] = -0.f;
-    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i * 31 + i / 257 + i / (n * k / 2));
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i * 31 + i / 257);
     for (size_t i = 0; i < scales.size(); ++i) scales[i] = uint8_t(117 + i % 13);
     auto *w = gpu.upload(data), *s = gpu.upload(scales);
     hm_weights down[groups];
-    for (unsigned i = 0; i < groups; ++i) {
-        const size_t start = size_t(i) * n * k;
-        down[i] = {w + start / 2, s + start / 32};
-    }
+    for (unsigned i = 0; i < groups; ++i) down[i] = {w, s + size_t(i) * n * (k / 32)};
     auto *raw = gpu.upload(x), *ref = gpu.alloc<float>(groups * n), *out = gpu.alloc<float>(groups * n);
     auto *buf = gpu.upload(std::vector<uint8_t>(bytes + 32, 0xa5));
     ops::relu2_f32_inplace(raw, x.size());

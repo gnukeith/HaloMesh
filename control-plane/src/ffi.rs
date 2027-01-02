@@ -3933,15 +3933,6 @@ impl EngineWorker {
         let mut count = 0;
         if self.nano_ring() {
             let mut rows = HM_STEP_PREFILL_RING_TOKENS - n_decode;
-            // Each owner runs its whole chunk. Apply hard caps from the first
-            // emission and the measured step budget once a stream is decoding.
-            let mut mixed_cap = self
-                .latency_budget
-                .max_chunk
-                .min(HM_MIXED_PREFILL_CHUNK_MAX);
-            if self.decode_indices.iter().any(|&i| active[i].count > 1) {
-                mixed_cap = self.budget_chunk(mixed_cap).min(mixed_cap);
-            }
             for (index, seq) in active.iter().enumerate() {
                 if seq.prefill_done || seq.terminal.is_some() {
                     continue;
@@ -3950,14 +3941,11 @@ impl EngineWorker {
                 let chunk = seq.prefill_chunk(remaining.min(self.solo_chunk_cap(remaining)), 0);
                 // The ring is synchronous. Defer a long chunk instead of
                 // stalling every decode or changing this prompt's arithmetic.
-                let cost = chunk + usize::from(seq.resumed && seq.prefill_offset == 0);
-                if n_decode > 0
-                    && (!self.mixed_batch_enabled
-                        || cost > mixed_cap
-                        || chunk > seq.job.request.prefill_chunk as usize)
+                if n_decode > 0 && (!self.mixed_batch_enabled || chunk > HM_MIXED_PREFILL_CHUNK_MAX)
                 {
                     continue;
                 }
+                let cost = chunk + usize::from(seq.resumed && seq.prefill_offset == 0);
                 if cost <= rows {
                     chunks[count] = (index, chunk);
                     count += 1;
