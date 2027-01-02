@@ -36,6 +36,8 @@ struct Endpoint {
     ibv_cq cq{};
     ibv_qp qp[HM_RDMA_MAX_LANES]{};
     ibv_mr tx{}, dummy{}, out[slots]{}, rx[slots]{};
+    ibv_mr credit_src{}, credit_dst{};
+    uint64_t credit_out = 0, credit_in = 0;
     uint64_t last_gather[HM_RDMA_MAX_LANES][slots]{};
     Endpoint *remote = nullptr;
     hm_rdma_engine_t *engine = nullptr;
@@ -44,6 +46,8 @@ struct Endpoint {
     uint32_t early_seq16 = 0xffffffffu;
     int link_index = 0;
     int first_gather_chunk = -1;
+    std::deque<ibv_wc> delayed;
+    bool delay_ready = false;
 
     void push(ibv_wc wc) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -54,6 +58,11 @@ struct Endpoint {
         auto &ep = *static_cast<Endpoint *>(cq->cq_context);
         std::lock_guard<std::mutex> lock(ep.mutex);
         int count = 0;
+        if (n && !ep.delayed.empty() && ep.delayed.front().wr_id + slots <= ep.engine->next_seq + 1) {
+            wc[0] = ep.delayed.front();
+            ep.delayed.pop_front();
+            return 1;
+        }
         if (g_reverse_polls) {
             if (n > 0 && !ep.completions.empty()) {
                 wc[0] = ep.completions.back();
@@ -83,12 +92,22 @@ struct Endpoint {
             if (gather && ep.link_index == 0 && ep.first_gather_chunk < 0) {
                 ep.first_gather_chunk = chunk;
             }
-            auto &dst = gather ? peer.out[slot] : peer.rx[slot];
+            const bool ready = !gather && chunk == hm_transport::kReadyChunk &&
+                               wr->wr.rdma.rkey == peer.credit_dst.rkey;
+            auto &dst = ready ? peer.credit_dst : gather ? peer.out[slot] : peer.rx[slot];
             const auto &src = *wr->sg_list;
             REQUIRE(wr->wr.rdma.rkey == dst.rkey);
-            REQUIRE(src.lkey == (gather ? ep.out[slot].lkey : ep.tx.lkey));
             uint64_t off = wr->wr.rdma.remote_addr - reinterpret_cast<uint64_t>(dst.addr);
-            REQUIRE(off < max_payload && src.length <= max_payload - off);
+            if (ready) {
+                REQUIRE(qp->qp_num == 1 && off == 0 && src.length == sizeof(peer.credit_in));
+                const auto &link = ep.engine->links[ep.link_index];
+                REQUIRE(bool(wr->send_flags & IBV_SEND_INLINE) == (link.actual_inline >= src.length));
+                REQUIRE(src.lkey == ep.credit_src.lkey);
+                REQUIRE(src.addr == reinterpret_cast<uint64_t>(&ep.credit_out));
+            } else {
+                REQUIRE(src.lkey == (gather ? ep.out[slot].lkey : ep.tx.lkey));
+                REQUIRE(off < max_payload && src.length <= max_payload - off);
+            }
             if (gather) {
                 ep.last_gather[qp->qp_num - 1][slot] = wr->wr_id;
                 REQUIRE(src.addr == reinterpret_cast<uint64_t>(ep.out[slot].addr) + off);
@@ -143,7 +162,9 @@ struct Endpoint {
                     g_hold_root_broadcast &&
                     static_cast<int>(ep.engine->cfg.node_id) == g_hold_root &&
                     seq == static_cast<uint16_t>(held);
-                if (hold_tx) {
+                if (ready && ep.delay_ready) {
+                    ep.delayed.push_back(wc);
+                } else if (hold_tx) {
                     std::lock_guard<std::mutex> lock(ep.mutex);
                     if (ep.early_seq16 ==
                         static_cast<uint16_t>(held + 1)) {
@@ -195,6 +216,11 @@ struct Rank {
             link.cq = &ep.cq;
             link.rx_pool = ep.input.data();
             link.mr_tx = &ep.tx;
+            ep.credit_src.lkey = 4000 + id * 10 + i;
+            ep.credit_dst.rkey = 5000 + id * 10 + i;
+            ep.credit_dst.addr = &ep.credit_in;
+            link.credit_src = &ep.credit_out;
+            link.mr_credit_src = &ep.credit_src;
             link.mr_dummy = &ep.dummy;
             link.qps = lanes;
             hm_rdma_rx_init(&link.rx, slots);
@@ -223,6 +249,8 @@ struct Rank {
             auto &peer = engine.links[i].peer;
             auto &other = *endpoints[i].remote;
             peer.slot_stride = stride;
+            peer.credit_base = reinterpret_cast<uint64_t>(&other.credit_in);
+            peer.rkey_credit = other.credit_dst.rkey;
             peer.rx_base = reinterpret_cast<uint64_t>(other.input.data());
             peer.output.out_base = reinterpret_cast<uint64_t>(other.out[0].addr);
             for (unsigned s = 0; s < slots; ++s) {
@@ -337,6 +365,8 @@ void test_broadcast_validation() {
             HM_TRANSPORT_E_CAPACITY);
     REQUIRE(hm_rdma_broadcast_bytes(nullptr, 0, 0, &byte, 1) == HM_TRANSPORT_E_INVALID);
     REQUIRE(hm_rdma_broadcast_bytes(&engine, 1, 0, nullptr, 0) == HM_TRANSPORT_OK);
+    engine.slot_stride = 1;
+    REQUIRE(hm_rdma_broadcast_bytes(&engine, 0, 0, &byte, 2) == HM_TRANSPORT_E_CAPACITY);
 }
 
 void run_broadcast_case(uint32_t root, size_t nbytes) {
@@ -615,6 +645,59 @@ void test_allgather_validation() {
     for (uint8_t byte : canary) REQUIRE(byte == 0xcd);
 }
 
+void test_ready_retirement() {
+    // More than a send queue's worth of rounds. The provider delays local
+    // completions on receivers, so every reused slot must still track its WR.
+    auto ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) ranks[r].init(r, 1, ranks.get());
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        ranks[r].connect();
+        for (auto &ep : ranks[r].endpoints) ep.delay_ready = true;
+        for (auto &link : ranks[r].engine.links) link.actual_inline = r == 1 ? 96 : 0;
+    }
+    std::thread workers[HM_RDMA_WORLD_SIZE];
+    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+        workers[r] = std::thread([&, r] {
+            auto &engine = ranks[r].engine;
+            const size_t offsets[] = {0, 1, 1}, lengths[] = {1, 0, 0};
+            for (unsigned i = 0; i < 600; ++i) {
+                uint8_t byte = r ? 0 : static_cast<uint8_t>(i);
+                const auto status = i % 2
+                    ? hm_rdma_broadcast_bytes(&engine, 0, 0, &byte, 1)
+                    : hm_rdma_allgather_bytes(&engine, 0, offsets, lengths, r ? nullptr : &byte, &byte);
+                REQUIRE(status == HM_TRANSPORT_OK && byte == static_cast<uint8_t>(i));
+                for (const auto &link : engine.links) {
+                    const auto &lane = link.lanes[0];
+                    REQUIRE(lane.tx_last_wr[i % slots] == lane.posted_wr_total);
+                    REQUIRE(lane.posted_wr_total - lane.completed_wr_total <= slots);
+                }
+            }
+        });
+    }
+    for (auto &w : workers) w.join();
+}
+
+void test_missing_receiver() {
+    // A local write completion says nothing about a peer entering this round.
+    for (bool broadcast : {false, true}) {
+        auto ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
+        for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
+            ranks[r].init(r, 1, ranks.get());
+        }
+        ranks[0].connect();
+        auto &engine = ranks[0].engine;
+        engine.cfg.collective_timeout_ns = HM_RDMA_DEFAULT_TIMEOUT_NS;
+        uint8_t byte = 0x42;
+        const size_t offsets[] = {0, 1, 1};
+        const size_t lengths[] = {1, 0, 0};
+        const auto status = broadcast
+            ? hm_rdma_broadcast_bytes(&engine, 0, 0, &byte, 1)
+            : hm_rdma_allgather_bytes(&engine, 0, offsets, lengths, &byte, &byte);
+        REQUIRE(status == HM_TRANSPORT_E_RDMA_TIMEOUT);
+        REQUIRE(hm_rdma_engine_health(&engine) == status);
+    }
+}
+
 void test_allgather_bytes() {
     test_allgather_validation();
     AllgatherCase tiny{{0, 1280, 1792}, {1280, 512, 384}};
@@ -755,6 +838,8 @@ void test_bootstrap() {
         hm_rdma_hello_t legacy{};
         REQUIRE(hm_rdma_hello_decode(frame.data(), HM_RDMA_HELLO_BYTES, &legacy) == HM_TRANSPORT_E_INVALID);
         auto bad = frame;
+        bad[4] = 2; // V2.2 senders can overrun a silent receiver.
+        REQUIRE(!got.decode(bad));
         bad[4] = HM_RDMA_HELLO_VERSION & 255;
         REQUIRE(!got.decode(bad));
         bad = frame;
@@ -801,6 +886,8 @@ void test_bootstrap() {
 
 int main() {
     test_bootstrap();
+    test_ready_retirement();
+    test_missing_receiver();
     for (unsigned lanes : {1u, 2u, 4u}) {
         auto ranks = std::make_unique<Rank[]>(HM_RDMA_WORLD_SIZE);
         for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) ranks[r].init(r, lanes, ranks.get());

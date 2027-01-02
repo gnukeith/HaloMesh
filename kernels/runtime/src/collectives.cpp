@@ -88,6 +88,7 @@ static hm_engine_status_t run_pipe(Engine &e, PipeJob job, hm_rdma_collective_t 
             st = gather_bytes(e,job.gather);
         }
     }
+    if (st != HM_ENGINE_OK) e.fabric_fatal.store(true,std::memory_order_release);
     __atomic_store_n(&f.done,st == HM_ENGINE_OK ? job.ticket : HM_RDMA_SIGNAL_ERROR,__ATOMIC_RELEASE);
     return st;
 }
@@ -209,12 +210,19 @@ static hm_engine_status_t post_transfer(Engine &lane, const void *src, void *dst
     auto &w = e.worker;
     auto stream = static_cast<hipStream_t>(lane.stream);
     return pipe.turns.submit(lane.owner != nullptr,[&] {
+        // A failed transfer can leave an outstanding reader on its slot.
+        auto fail = [&](hm_engine_status_t status) {
+            e.fabric_fatal.store(true,std::memory_order_release);
+            return status;
+        };
         auto st = drain_pipe(e);
-        if (st != HM_ENGINE_OK) return st;
-        if (!e.fabric_slots || !w.thread.joinable() || lane.ticket >= HM_RDMA_SIGNAL_ERROR-1)
-            return HM_ENGINE_E_PROTOCOL;
+        if (st != HM_ENGINE_OK) return fail(st);
+        if (e.fabric_fatal.load(std::memory_order_acquire)) return HM_ENGINE_E_RDMA;
+        if (!e.fabric_slots || e.fabric_slots > std::size(pipe.reads) ||
+            !w.thread.joinable() || lane.ticket >= HM_RDMA_SIGNAL_ERROR-1)
+            return fail(HM_ENGINE_E_PROTOCOL);
         auto &old = pipe.reads[pipe.cursor++ % e.fabric_slots];
-        if (old.consumed && !wait_ready(old.consumed,old.ticket)) return HM_ENGINE_E_HIP;
+        if (old.consumed && !wait_ready(old.consumed,old.ticket)) return fail(HM_ENGINE_E_HIP);
         auto &c = w.collective;
         const void *result = nullptr;
         void *tx = nullptr;
@@ -222,27 +230,27 @@ static hm_engine_status_t post_transfer(Engine &lane, const void *src, void *dst
             tx = g.buffer+g.offsets[e.cfg.rank];
         } else {
             st = take_slot(e,payload,mode,c);
-            if (st != HM_ENGINE_OK) return st;
+            if (st != HM_ENGINE_OK) return fail(st);
             tx = c.tx;
             result = hm_rdma_collective_result_storage(e.fabric.rdma,&c);
             if (!tx || !result || input > c.input_bytes || output > c.output_bytes)
-                return HM_ENGINE_E_PROTOCOL;
+                return fail(HM_ENGINE_E_PROTOCOL);
         }
         const auto ticket = ++lane.ticket;
         auto &f = *lane.signals;
         auto copy = g.buffer || e.rdma_zero_copy ? hipMemcpyDeviceToDevice : hipMemcpyDeviceToHost;
         if (hipMemcpyAsync(tx,src,input,copy,stream) != hipSuccess ||
-            !ops::signal_seq(lane.stream,&f.produced,ticket)) return HM_ENGINE_E_HIP;
+            !ops::signal_seq(lane.stream,&f.produced,ticket)) return fail(HM_ENGINE_E_HIP);
         // Publish first so every enqueued wait has an owner, even on a HIP error.
         w.job = {&f,ticket,input,g};
         w.state.store(Worker::Async);
         w.state.notify_one();
-        if (!ops::wait_flag(lane.stream,&f.done,ticket,e.device_error)) return HM_ENGINE_E_HIP;
+        if (!ops::wait_flag(lane.stream,&f.done,ticket,e.device_error)) return fail(HM_ENGINE_E_HIP);
         old = {};
         if (result) {
             copy = e.rdma_zero_copy ? hipMemcpyDeviceToDevice : hipMemcpyHostToDevice;
             if (hipMemcpyAsync(dst,result,output,copy,stream) != hipSuccess ||
-                !ops::signal_seq(lane.stream,&f.consumed,ticket)) return HM_ENGINE_E_HIP;
+                !ops::signal_seq(lane.stream,&f.consumed,ticket)) return fail(HM_ENGINE_E_HIP);
             old = {&f.consumed,ticket};
         }
         return HM_ENGINE_OK;

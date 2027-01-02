@@ -129,6 +129,12 @@ hm_status_t hm_bf16_gemv_bf16(hm_context, const hm_bf16 *x, const hm_bf16 *w, hm
 hm_status_t hm_bf16_gemm_bf16(hm_context, const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y,
                               uint32_t m, uint32_t n, uint32_t k);
 
+// Opt-in raw BF16 projection with the exact GEMV reduction order and one
+// BF16 rounding. x[M,K] and w[N,K] are 16-byte aligned, y[M,N] is BF16.
+// M=17..512, 1<=N<=INT32_MAX/32, K a positive multiple of 32.
+hm_status_t hm_bf16_gemm_ordered_bf16(hm_context, const hm_bf16 *x, const hm_bf16 *w, hm_bf16 *y,
+                                       uint32_t m, uint32_t n, uint32_t k);
+
 // Routed experts [experts] in ID order use MXFP4. Entry [experts] is shared FP8.
 // Each w1,w3 is [hidden,K], w2 is [K,hidden]. IDs and route weights [M,6].
 // Scratch holds M*(K+7*hidden)/32 groups then 7*M uint32_t completion counters.
