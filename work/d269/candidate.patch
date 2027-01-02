@@ -1,0 +1,525 @@
+--- a/runtime/src/dspine2.cpp
++++ b/runtime/src/dspine2.cpp
+@@ -489,11 +489,12 @@
+                                       : std::max<uint32_t>(6u, e.suffix_min);
+ 
+     struct HybridAgree {
++        uint32_t magic;
+         uint32_t status;
+         uint8_t ext_lens[kDspine2Slots];
+-        uint64_t digest;
++        uint32_t toks[kDspine2HybridMaxDrafts];
+     };
+-    static_assert(sizeof(HybridAgree) <= HM_RDMA_INLINE_MAX_BYTES);
++    static_assert(sizeof(HybridAgree) == 84u && sizeof(HybridAgree) <= HM_RDMA_INLINE_MAX_BYTES);
+     static_assert(kDspine2Block <= kDspine2HybridMaxDrafts);
+ 
+     uint32_t ext_toks[kDspine2Slots][kDspine2HybridMaxDrafts]{};
+@@ -505,12 +506,9 @@
+ 
+     HybridAgree local{};
+     std::memset(&local, 0, sizeof(local));
++    local.magic = 0x484d4831u; /* "HMH1" exact lane record */
+     local.status = uint32_t(HM_ENGINE_OK);
+-    local.digest = 14695981039346656037ULL;
+-    auto fnv_u32 = [&](uint32_t v) {
+-        local.digest ^= uint64_t(v);
+-        local.digest *= 1099511628211ULL;
+-    };
++    uint32_t tok_n = 0;
+     for (uint32_t b = 0; b < bs; ++b) {
+         const auto &seq = *e.slot_seq[batch.slots[b].slot];
+         const uint32_t k_ds = seq.pending_draft_count;
+@@ -541,9 +539,11 @@
+             shared_room -= k_ext;
+         }
+         local.ext_lens[b] = uint8_t(k_ext);
+-        fnv_u32(b);
+-        fnv_u32(k_ext);
+-        for (uint32_t m = 0; m < k_ext; ++m) fnv_u32(ext_toks[b][m]);
++        if (tok_n + k_ext > kDspine2HybridMaxDrafts) {
++            local.status = uint32_t(HM_ENGINE_E_PROTOCOL);
++            break;
++        }
++        for (uint32_t m = 0; m < k_ext; ++m) local.toks[tok_n++] = ext_toks[b][m];
+     }
+ 
+     if (e.fabric.connected) {
+@@ -559,8 +559,7 @@
+             std::memcpy(&peer, ex.peer[p], sizeof(peer));
+             codes[p + 1] = peer.status;
+             if (local.status == uint32_t(HM_ENGINE_OK) && peer.status == uint32_t(HM_ENGINE_OK) &&
+-                (std::memcmp(peer.ext_lens, local.ext_lens, sizeof(local.ext_lens)) != 0 ||
+-                 peer.digest != local.digest))
++                std::memcmp(&peer, &local, sizeof(local)) != 0)
+                 mismatch = true;
+         }
+         std::sort(codes, codes + 3);
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -2058,8 +2058,10 @@
+ };
+ using DraftRunner = hm_engine_status_t(Engine &, const DraftBatch &, uint64_t);
+ DraftRunner run_drafts;
++struct Dspine2GroupGate;
+ hm_engine_status_t run_drafts_budgeted(Engine &e, const DraftBatch &batch, uint64_t step,
+-                                       Dspine2DraftBudget &budget);
++                                       Dspine2DraftBudget &budget,
++                                       Dspine2GroupGate *gate = nullptr);
+ DsparkBatch dspark_backbone(const Engine &e, const DsparkBatch &head, unsigned *indices);
+ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run = run_drafts);
+ hm_engine_status_t dfly_draft_batch(Engine &e, const DflyBatch &batch, bool greedy, uint64_t step);
+--- a/runtime/src/spec.cpp
++++ b/runtime/src/spec.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime_internal.hpp"
++#include "dspine2_group_gate.hpp"
+ 
+ #include <hip/hip_runtime.h>
+ #include <algorithm>
+@@ -1202,15 +1203,21 @@
+ 
+ hm_engine_status_t propose_batch(Engine &e, std::span<const DraftRequest> requests,
+                                  unsigned active, uint64_t step) {
+-    if (requests.size() > kSpecSlots || active > kSpecSlots) return HM_ENGINE_E_CAPACITY;
++    /* One scope per proposal. A rank with no batch still publishes its terminal
++     * record, so its peers decline instead of entering a group alone. */
++    Dspine2GroupGate gate;
++    gate.step = step;
++    gate.phase = 0;
++    if (requests.size() > kSpecSlots || active > kSpecSlots)
++        return dspine2_group_close(e, gate, HM_ENGINE_E_CAPACITY);
+     for (const auto &request : requests) {
+         auto *s = request.seq;
+         if (!s || unsigned(s->slot) >= e.slot_seq.size() || e.slot_seq[s->slot] != s)
+-            return HM_ENGINE_E_PROTOCOL;
++            return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
+     }
+     DraftBatch batch;
+     auto st = plan_drafts(e, requests, active, batch, e.suffix_limit ? step : 0);
+-    if (st != HM_ENGINE_OK || !batch.size) return st;
++    if (st != HM_ENGINE_OK || !batch.size) return dspine2_group_close(e, gate, st);
+     if (e.w.dspine2) {
+         Dspine2DraftBudget local_budget{};
+         local_budget.active_streams = active ? active : batch.size;
+@@ -1218,7 +1225,8 @@
+         for (unsigned i = 0; i < batch.size; ++i) total_rows += 1u + batch.slots[i].count;
+         local_budget.global_room = total_rows < kSpecBatchRows ? kSpecBatchRows - total_rows : 0u;
+         local_budget.hybrid_reserved = total_rows;
+-        return run_drafts_budgeted(e, batch, step, local_budget);
++        st = run_drafts_budgeted(e, batch, step, local_budget, &gate);
++        return st != HM_ENGINE_OK ? st : dspine2_group_close(e, gate, HM_ENGINE_OK);
+     }
+     return run_drafts(e, batch, step);
+ }
+@@ -1226,7 +1234,15 @@
+ // Resolve the surviving offers on all ranks after the normal plan broadcast,
+ // before any target row, KV snapshot or callback can see an empty token.
+ hm_engine_status_t resolve_drafts(Engine &e, StepPlan &plan, DraftRunner &run) {
+-    if (plan.slots.size() > HM_STEP_MAX_SLOTS) return HM_ENGINE_E_PROTOCOL;
++    /* One scope for the whole resolution: every exit below publishes exactly one
++     * record at the current ordinal, so a rank that validates differently, has
++     * no offer or has an extra offer step cannot leave its peers inside a group.
++     * A custom DraftRunner is not a dspine2 group and contributes no per-group
++     * record; the production call site uses the default runner. */
++    Dspine2GroupGate gate;
++    gate.step = plan.step_id;
++    gate.phase = 1;
++    if (plan.slots.size() > HM_STEP_MAX_SLOTS) return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
+     struct Work { SeqState *seq; unsigned base; } pending[kSpecSlots];
+     uint32_t slot_new_count[HM_STEP_MAX_SLOTS] = {};
+     unsigned n = 0, base = 0;
+@@ -1236,11 +1252,11 @@
+         slot_new_count[i] = slot.token_count;
+         if (!slot.kind) ++active_decodes;
+         unsigned first = base;
+-        if (slot.token_count > plan.rows.size() - base) return HM_ENGINE_E_PROTOCOL;
++        if (slot.token_count > plan.rows.size() - base) return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
+         base += slot.token_count;
+         // With seeds enabled every learned verification needs its offer.
+         bool learned = !slot.kind && !slot.draft_source && slot.token_count > 1;
+-        if (slot.deferred != (learned && e.suffix_limit)) return HM_ENGINE_E_PROTOCOL;
++        if (slot.deferred != (learned && e.suffix_limit)) return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
+         if (!slot.deferred) continue;
+         auto *s = seq_lookup(e, slot.seq_id, false);
+         if (!plan.spec_verify || plan.spec_replay ||
+@@ -1252,14 +1268,14 @@
+             s->offer.step >= plan.step_id || s->offer.count > kMaxDraftBlock ||
+             slot.token_count - 1 > s->offer.count || n >= kSpecSlots ||
+             base > kSpecBatchRows || plan.rows[first].slot_index != i ||
+-            plan.rows[first].token_id != s->offer.anchor) return HM_ENGINE_E_PROTOCOL;
++            plan.rows[first].token_id != s->offer.anchor) return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
+         for (unsigned j = 1; j < slot.token_count; ++j)
+-            if (plan.spec_drafts[first + j - 1] || plan.rows[first + j].token_id) return HM_ENGINE_E_PROTOCOL;
++            if (plan.spec_drafts[first + j - 1] || plan.rows[first + j].token_id) return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
+         pending[n++] = {s, first};
+     }
+-    if (base != plan.rows.size()) return HM_ENGINE_E_PROTOCOL;
+-    if (!n) return HM_ENGINE_OK;
+-    if (base > kSpecBatchRows) return HM_ENGINE_E_PROTOCOL;
++    if (base != plan.rows.size()) return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
++    if (!n) return dspine2_group_close(e, gate, HM_ENGINE_OK);
++    if (base > kSpecBatchRows) return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
+ 
+     // Delayed sequences keep their original proposal RNG step. Gather each
+     // step once even when the new plan interleaves owners from several steps.
+@@ -1315,10 +1331,10 @@
+         }
+         DraftBatch batch;
+         pack_drafts({requests, size}, quotas, batch, bool(e.w.dspine2));
+-        auto st = (&run == &run_drafts) ? run_drafts_budgeted(e, batch, step, budget)
++        auto st = (&run == &run_drafts) ? run_drafts_budgeted(e, batch, step, budget, &gate)
+                                         : run(e, batch, step);
+         for (auto w : std::span(pending + begin, size)) w.seq->sp = meta(w).sp;
+-        if (st != HM_ENGINE_OK) return st;
++        if (st != HM_ENGINE_OK) return dspine2_group_close(e, gate, st);
+         for (unsigned i = 0; i < size; ++i) {
+             auto w = pending[begin + i];
+             const uint32_t slot_idx = plan.rows[w.base].slot_index;
+@@ -1335,9 +1351,9 @@
+                 spec_verify_mode(s.offer.sp, false, s.pending_q_probs.size(), actual_tokens,
+                                  s.sharded_q_count(), uint32_t(s.pending_q_sparse.size())) ==
+                     SpecVerifyMode::Missing)
+-                return HM_ENGINE_E_PROTOCOL;
++                return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
+             for (unsigned j = 1; j < actual_tokens; ++j)
+-                if (s.pending_drafts[j - 1] >= kVocab) return HM_ENGINE_E_PROTOCOL;
++                if (s.pending_drafts[j - 1] >= kVocab) return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
+             const uint32_t in_place_tokens = std::min<uint32_t>(actual_tokens, slot.token_count);
+             for (unsigned j = 1; j < in_place_tokens; ++j)
+                 plan.spec_drafts[w.base + j - 1] = plan.rows[w.base + j].token_id =
+@@ -1356,12 +1372,12 @@
+         static_assert(kSpecMaxRows <= kSpecBatchRows);
+         uint32_t new_total = 0;
+         for (unsigned i = 0; i < plan.slots.size(); ++i) {
+-            if (slot_new_count[i] > kSpecBatchRows - new_total) return HM_ENGINE_E_PROTOCOL;
++            if (slot_new_count[i] > kSpecBatchRows - new_total) return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
+             new_total += slot_new_count[i];
+         }
+         if (plan.rows.size() > kSpecBatchRows ||
+             (plan.slots.size() == 1u && new_total > kSpecMaxRows))
+-            return HM_ENGINE_E_PROTOCOL;
++            return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
+         uint32_t new_drafts[kSpecCompMaxRows] = {};
+         if (!any_grown) {
+             uint32_t old_base = 0, new_base = 0;
+@@ -1405,10 +1421,10 @@
+                 if (new_count > old_count) {
+                     auto *s = seq_lookup(e, slot.seq_id, false);
+                     if (!s || slot.kind || s->pending_draft_count != new_count - 1u)
+-                        return HM_ENGINE_E_PROTOCOL;
++                        return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
+                     for (uint32_t j = old_count; j < new_count; ++j) {
+                         const uint32_t tok = s->pending_drafts[j - 1u];
+-                        if (tok >= uint32_t(kVocab)) return HM_ENGINE_E_PROTOCOL;
++                        if (tok >= uint32_t(kVocab)) return dspine2_group_close(e, gate, HM_ENGINE_E_PROTOCOL);
+                         new_rows[new_base + j] = {slot.seq_id, slot.pos + j, tok, 0u, i,
+                                                   UINT32_MAX, 3u};
+                         new_drafts[new_base + j - 1u] = tok;
+@@ -1420,49 +1436,66 @@
+             }
+             plan.rows.assign(new_rows.data(), new_rows.data() + new_base);
+             std::copy_n(new_drafts, kSpecCompMaxRows, plan.spec_drafts);
+-            return HM_ENGINE_OK;
++            return dspine2_group_close(e, gate, HM_ENGINE_OK);
+         }
+         std::copy_n(new_drafts, kSpecCompMaxRows, plan.spec_drafts);
+         explicit_bzero(new_drafts, sizeof(new_drafts));
+     }
+-    return HM_ENGINE_OK;
++    return dspine2_group_close(e, gate, HM_ENGINE_OK);
+ }
+ 
+ hm_engine_status_t run_drafts_budgeted(Engine &e, const DraftBatch &batch, uint64_t step,
+-                                       Dspine2DraftBudget &budget) {
++                                       Dspine2DraftBudget &budget, Dspine2GroupGate *gate) {
+     if (e.w.dspine2) {
+         const uint32_t active = budget.active_streams ? budget.active_streams : batch.size;
++        /* Every exit publishes exactly one record at the current ordinal: a
++         * group record before a group runs, a terminal record otherwise. A
++         * local validation failure is published, never returned alone. */
++        auto decline = [&](hm_engine_status_t st) {
++            return gate ? dspine2_group_close(e, *gate, st) : st;
++        };
++        auto flush = [&](Dspine2Batch &group, uint32_t group_rows, bool greedy) {
++            hm_engine_status_t local_st =
++                budget.hybrid_reserved < group_rows ? HM_ENGINE_E_PROTOCOL : HM_ENGINE_OK;
++            if (gate) {
++                Dspine2GateSlot slots[kDspine2Slots];
++                const uint32_t bs = dspine2_gate_slots(slots, e, group, &budget);
++                auto st = dspine2_group_admit(e, *gate, {slots, bs}, group.rows(), greedy, active,
++                                              &budget, false, local_st);
++                if (st != HM_ENGINE_OK) return st;
++                local_st = HM_ENGINE_OK;
++            } else if (local_st != HM_ENGINE_OK) {
++                return local_st;
++            }
++            budget.hybrid_reserved -= group_rows;
++            auto st = dspine2_draft_batch(e, group, greedy, step, active, &budget);
++            return st != HM_ENGINE_OK ? decline(st) : st;
++        };
+         for (bool greedy : {true, false}) {
+             Dspine2Batch group;
+             uint32_t group_rows = 0;
+             for (unsigned i = 0; i < batch.size; ++i) {
+                 const auto &s = batch.slots[i];
+                 if (s.slot >= e.slot_seq.size() || !e.slot_seq[s.slot])
+-                    return HM_ENGINE_E_PROTOCOL;
++                    return decline(HM_ENGINE_E_PROTOCOL);
+                 auto &seq = *e.slot_seq[s.slot];
+                 if (spec_greedy(seq.sp) != greedy) continue;
+                 bool prev = s.pos && seq.dfly_prev_valid;
+                 if (prev && (seq.dfly_prev_pos != s.pos - 1 || !seq.dfly_prev_x_norm || !seq.dfly_prev_topk))
+-                    return HM_ENGINE_E_PROTOCOL;
++                    return decline(HM_ENGINE_E_PROTOCOL);
+                 if (!group.add(s, prev ? seq.dfly_prev_x_norm : nullptr,
+                                prev ? seq.dfly_prev_topk : nullptr))
+-                    return HM_ENGINE_E_PROTOCOL;
++                    return decline(HM_ENGINE_E_PROTOCOL);
+                 group_rows += 1u + s.count;
+                 if (group.size == kDspine2Slots) {
+-                    if (budget.hybrid_reserved < group_rows) return HM_ENGINE_E_PROTOCOL;
+-                    budget.hybrid_reserved -= group_rows;
+-                    hm_engine_status_t st =
+-                        dspine2_draft_batch(e, group, greedy, step, active, &budget);
++                    auto st = flush(group, group_rows, greedy);
+                     if (st != HM_ENGINE_OK) return st;
+                     group = {};
+                     group_rows = 0;
+                 }
+             }
+             if (group.size) {
+-                if (budget.hybrid_reserved < group_rows) return HM_ENGINE_E_PROTOCOL;
+-                budget.hybrid_reserved -= group_rows;
+-                hm_engine_status_t st =
+-                    dspine2_draft_batch(e, group, greedy, step, active, &budget);
++                auto st = flush(group, group_rows, greedy);
+                 if (st != HM_ENGINE_OK) return st;
+             }
+         }
+--- /dev/null
++++ b/runtime/src/dspine2_group_gate.hpp
+@@ -0,0 +1,223 @@
++// One-phase exact admission for one dspine2 draft group.
++//
++// Every publish (group or terminal) is one fixed-size canonical record sent on
++// one equal-byte allgather. All ranks compare all three records word for word
++// (memcmp), never a digest; length never varies with the local group shape.
++// Group record = 24-word header + 16 fixed 17-word slot lanes (zero padded).
++#ifndef HM_DSPINE2_GROUP_GATE_HPP
++#define HM_DSPINE2_GROUP_GATE_HPP
++
++#include "runtime_internal.hpp"
++
++#include <bit>
++
++namespace hmrt {
++
++inline constexpr uint32_t kDspine2GateMagic = 0x484d4732u; /* "HMG2" */
++inline constexpr uint32_t kDspine2GateHeaderWords = 24u;
++inline constexpr uint32_t kDspine2GateSlotWords = 17u;
++inline constexpr uint32_t kDspine2GateKindGroup = 1u;
++inline constexpr uint32_t kDspine2GateKindTerminal = 2u;
++inline constexpr uint32_t kDspine2GateWords =
++    kDspine2GateHeaderWords + kDspine2Slots * kDspine2GateSlotWords;
++inline constexpr size_t kDspine2GateBytes = size_t(kDspine2GateWords) * sizeof(uint32_t);
++static_assert(kDspine2GateMagic == 0x484d4732u);
++
++struct Dspine2GroupGate {
++    uint64_t step = 0;
++    uint32_t phase = 0;        /* 0 eager propose, 1 deferred resolve */
++    uint32_t ordinal = 0;      /* next publish index inside this scope */
++    uint32_t rounds = 0;
++    uint32_t framed_bytes = 0;
++    bool sealed = false;
++    hm_engine_status_t sealed_status = HM_ENGINE_OK;
++};
++
++struct Dspine2GateSlot {
++    const SeqState *seq;
++    uint32_t count, anchor, slot, pos;
++    bool previous, picks;
++    uint32_t slot_max_drafts;
++};
++
++inline bool dspine2_group_gate_active(const Engine &e) {
++    return e.w.dspine2 && e.fabric.connected && e.fabric.rdma;
++}
++
++inline void dspine2_group_seal(Dspine2GroupGate &gate, hm_engine_status_t st) {
++    gate.sealed = true;
++    gate.sealed_status = st;
++}
++
++/* Live state only; fixed layout, zero tail canonical. */
++inline void dspine2_gate_record(uint32_t *w, const Engine &e, const Dspine2GroupGate &gate,
++                                uint32_t kind, hm_engine_status_t status,
++                                const Dspine2GateSlot *slots, uint32_t bs, uint32_t rows,
++                                bool greedy, uint32_t active, const Dspine2DraftBudget *budget,
++                                bool custom_runner) {
++    std::memset(w, 0, kDspine2GateBytes);
++    w[0] = kDspine2GateMagic;
++    w[1] = uint32_t(status);
++    w[2] = gate.ordinal;
++    w[3] = uint32_t(gate.step);
++    w[4] = uint32_t(gate.step >> 32);
++    w[5] = gate.phase | (uint32_t(custom_runner) << 8) | (HM_RDMA_WORLD_SIZE << 16);
++    w[21] = kind;
++    if (kind != kDspine2GateKindGroup || status != HM_ENGINE_OK || !bs) return;
++    uint32_t max_count = 0;
++    for (uint32_t i = 0; i < bs; ++i) max_count = std::max(max_count, slots[i].count);
++    w[6] = bs;
++    w[7] = rows;
++    w[8] = uint32_t(greedy) | (max_count << 8);
++    w[9] = active;
++    if (budget) {
++        w[10] = budget->global_room;
++        w[11] = budget->hybrid_used;
++        w[12] = budget->hybrid_reserved;
++        w[13] = uint32_t(budget->has_slot_limits);
++    }
++    w[14] = e.suffix_limit;
++    w[15] = e.suffix_min;
++    w[16] = std::bit_cast<uint32_t>(e.dspine2_min_cum_prob);
++    w[17] = uint32_t(e.adaptive) | (uint32_t(e.rdma_zero_copy) << 1) |
++            (uint32_t(e.pipe != nullptr) << 2) | (uint32_t(e.tier1_fusions) << 3) |
++            (uint32_t(e.fabric.connected) << 4) | (uint32_t(e.w.dspine2) << 5) |
++            (uint32_t(e.dspine2_k) << 8) | (uint32_t(e.spec_multi_k) << 16) |
++            (uint32_t(e.spec_max_active) << 24);
++    w[18] = uint32_t(e.w.head_rows <= 65536u) |
++            (uint32_t(e.w.head_off <= uint32_t(kVocab)) << 1) |
++            (uint32_t(e.w.head_off <= uint32_t(kVocab) &&
++                      e.w.head_rows <= uint32_t(kVocab) - e.w.head_off)
++             << 2);
++    w[20] = bs * kDspine2GateSlotWords;
++    for (uint32_t i = 0; i < bs; ++i) {
++        uint32_t *o = w + kDspine2GateHeaderWords + size_t(i) * kDspine2GateSlotWords;
++        const auto &x = slots[i];
++        if (!x.seq) continue;
++        const auto &s = *x.seq;
++        o[0] = s.seq_id;
++        o[1] = (x.slot & 0xffu) | ((x.count & 0xffu) << 8) | (uint32_t(x.previous) << 16) |
++               (uint32_t(x.picks) << 17) | ((x.slot_max_drafts & 0x3ffu) << 18);
++        o[2] = x.pos;
++        o[3] = x.anchor;
++        o[4] = std::bit_cast<uint32_t>(s.sp.temperature);
++        o[5] = std::bit_cast<uint32_t>(s.sp.top_p);
++        o[6] = s.sp.top_k;
++        o[7] = uint32_t(s.sp.seed);
++        o[8] = uint32_t(s.sp.seed >> 32);
++        o[9] = s.sp.max_tokens;
++        o[10] = s.sp.eos_token_id;
++        o[11] = s.sp.flags;
++        o[12] = s.pending_draft_count;
++        o[13] = s.processed;
++        o[14] = s.emitted;
++        o[15] = uint32_t(s.suffix_hit) | (uint32_t(s.backed_off()) << 1) |
++                (uint32_t(s.finished) << 2) | (uint32_t(s.active) << 3) |
++                (uint32_t(s.dfly_prev_valid) << 4);
++        o[16] = s.dfly_prev_pos;
++    }
++}
++
++inline uint32_t dspine2_gate_slots(Dspine2GateSlot *out, const Engine &e, const Dspine2Batch &group,
++                                   const Dspine2DraftBudget *budget) {
++    for (uint32_t i = 0; i < group.size; ++i) {
++        const auto &x = group.slots[i];
++        out[i] = {x.slot < e.slot_seq.size() ? e.slot_seq[x.slot] : nullptr,
++                  x.count,
++                  x.anchor,
++                  x.slot,
++                  x.pos,
++                  x.previous != nullptr,
++                  x.picks != nullptr,
++                  (budget && budget->has_slot_limits && x.slot < kMaxSeqSlots)
++                      ? budget->slot_max_drafts[x.slot]
++                      : 0u};
++    }
++    return group.size;
++}
++
++inline uint32_t dspine2_gate_slots(Dspine2GateSlot *out, const Engine &e, const DraftBatch &batch,
++                                   const Dspine2DraftBudget *budget) {
++    for (uint32_t i = 0; i < batch.size; ++i) {
++        const auto &x = batch.slots[i];
++        out[i] = {x.slot < e.slot_seq.size() ? e.slot_seq[x.slot] : nullptr,
++                  x.count,
++                  x.anchor,
++                  x.slot,
++                  x.pos,
++                  false,
++                  false,
++                  (budget && budget->has_slot_limits && x.slot < kMaxSeqSlots)
++                      ? budget->slot_max_drafts[x.slot]
++                      : 0u};
++    }
++    return batch.size;
++}
++
++/* Publish one fixed record on one allgather; compare all 3 records exactly. */
++inline hm_engine_status_t dspine2_group_publish(Engine &e, Dspine2GroupGate &gate,
++                                                const Dspine2GateSlot *slots, uint32_t bs,
++                                                uint32_t rows, bool greedy, uint32_t active,
++                                                const Dspine2DraftBudget *budget,
++                                                bool custom_runner, uint32_t kind,
++                                                hm_engine_status_t local_st) {
++    if (gate.sealed) return gate.sealed_status;
++    if (!dspine2_group_gate_active(e)) return local_st;
++    if (kind == kDspine2GateKindGroup && local_st == HM_ENGINE_OK) {
++        if (!bs) local_st = HM_ENGINE_E_PROTOCOL;
++        for (uint32_t i = 0; i < bs && local_st == HM_ENGINE_OK; ++i)
++            if (!slots[i].seq) local_st = HM_ENGINE_E_PROTOCOL;
++    }
++    uint32_t local[kDspine2GateWords];
++    dspine2_gate_record(local, e, gate, kind, local_st, slots, bs, rows, greedy, active, budget,
++                        custom_runner);
++    uint8_t all[3u * kDspine2GateBytes];
++    auto st = allgather_equal_bytes(e, local, kDspine2GateBytes, all);
++    if (st != HM_ENGINE_OK) {
++        dspine2_group_seal(gate, st);
++        return st;
++    }
++    gate.rounds += 1;
++    gate.framed_bytes += uint32_t(kDspine2GateBytes);
++    uint32_t codes[3] = {local[1], 0u, 0u};
++    bool same = true;
++    for (unsigned r = 0; r < HM_RDMA_WORLD_SIZE; ++r) {
++        const uint8_t *peer = all + size_t(r) * kDspine2GateBytes;
++        const uint32_t *pw = reinterpret_cast<const uint32_t *>(peer);
++        codes[r] = pw[1];
++        if (r != unsigned(e.cfg.rank) &&
++            std::memcmp(peer, local, kDspine2GateBytes) != 0)
++            same = false;
++    }
++    std::sort(codes, codes + 3);
++    for (uint32_t c : codes) {
++        if (c == uint32_t(HM_ENGINE_OK)) continue;
++        dspine2_group_seal(gate, hm_engine_status_t(c));
++        return gate.sealed_status;
++    }
++    if (!same) {
++        dspine2_group_seal(gate, HM_ENGINE_E_PROTOCOL);
++        return gate.sealed_status;
++    }
++    ++gate.ordinal;
++    return HM_ENGINE_OK;
++}
++
++inline hm_engine_status_t dspine2_group_admit(Engine &e, Dspine2GroupGate &gate,
++                                              std::span<const Dspine2GateSlot> slots, uint32_t rows,
++                                              bool greedy, uint32_t active,
++                                              const Dspine2DraftBudget *budget, bool custom_runner,
++                                              hm_engine_status_t local_st) {
++    return dspine2_group_publish(e, gate, slots.data(), uint32_t(slots.size()), rows, greedy,
++                                 active, budget, custom_runner, kDspine2GateKindGroup, local_st);
++}
++
++inline hm_engine_status_t dspine2_group_close(Engine &e, Dspine2GroupGate &gate,
++                                              hm_engine_status_t local_st) {
++    return dspine2_group_publish(e, gate, nullptr, 0, 0, false, 0, nullptr, false,
++                                 kDspine2GateKindTerminal, local_st);
++}
++
++} // namespace hmrt
++
++#endif // HM_DSPINE2_GROUP_GATE_HPP

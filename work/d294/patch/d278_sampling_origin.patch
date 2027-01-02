@@ -1,0 +1,414 @@
+--- a/runtime/src/decision_capture.hpp
++++ b/runtime/src/decision_capture.hpp
+@@ -12,6 +12,7 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstring>
++#include <cmath>
+ 
+ namespace hmrt::dec_cap {
+ 
+@@ -21,8 +22,8 @@
+ inline constexpr uint32_t kPickBytes = 6u; // float score + uint16 local over wire
+ inline constexpr uint32_t kTierABytes = 0u; // extra wire bytes, see record
+ // Upper bound for one complete record JSON, excluding the NUL terminator
+-// (all-fields-max width measured 1060 B by controls/max_one).
+-inline constexpr size_t kMaxDecisionJsonBytes = 1088u;
++// (all-fields-max width incl D278 smp group measured by controls/max_one).
++inline constexpr size_t kMaxDecisionJsonBytes = 1280u;
+ 
+ inline uint64_t mix64(uint64_t x) {
+     x += 0x9e3779b97f4a7c15ULL;
+@@ -49,6 +50,145 @@
+     return u;
+ }
+ 
++// D278 sampling-origin evidence, kept separate from PickTrace (diagnostic
++// argmax). No raw sampler state or seed is stored: draw_id is the exact first
++// 64-bit draw/tag under the unchanged forward.cpp/math.cpp/kernel formulas.
++enum : uint8_t { kOriginUnknown = 0, kOriginGreedy = 1, kOriginSample = 2 };
++enum : uint8_t {
++    kPathUnknown = 0,
++    kPathGreedyPick = 1,      // plain/prefill greedy pick
++    kPathGreedyAccept = 2,    // spec draft matched greedy target
++    kPathGreedyCorrect = 3,   // spec mismatch correction token
++    kPathGreedyBonus = 4,     // last spec verify row (bonus)
++    kPathSampleDirect = 5,    // sample_row filtered path
++    kPathSampleGumbel = 6,    // sample_row unfiltered gumbel path
++    kPathSampleAccept = 7,    // sampled draft accepted
++    kPathSampleCorrect = 8,   // one-hot verify rejection/correction draw
++    kPathSampleResidual = 9,  // lossless residual correction (second draw)
++    kPathSampleBonus = 10,    // pure target bonus sample
++    kPathSampleSharded = 11,  // sharded kernel sample (draw not host-visible)
++};
++enum : uint8_t {
++    kRelUnknown = 0,
++    kRelEqual = 1,     // complete pick, result == diagnostic winner
++    kRelUnequal = 2,   // complete pick, result != diagnostic winner
++    kRelNoPick = 3,    // no diagnostic pick at all (all-sampled)
++    kRelPartial = 4,   // incomplete/ambiguous pick: never claim equality
++};
++enum : uint16_t {
++    kSmpExplicit = 1u << 0, // origin/path set by call site (not default)
++    kSmpPrefill = 1u << 1,
++    kSmpForced = 1u << 2,   // synthetic test override only
++    kSmpRejected = 1u << 3, // a draft/proposal was rejected before result
++};
++
++struct SampleTrace {
++    uint64_t draw_id = 0;          // 0 = no draw/unknown; else exact first draw tag
++    uint32_t chosen_row = UINT32_MAX;
++    uint32_t sampled = UINT32_MAX; // actual emitted result token
++    uint8_t origin = 0;            // kOrigin*
++    uint8_t path = 0;              // kPath*
++    uint8_t relation = 0;          // kRel*
++    uint8_t draws = 0;             // 0 greedy/sharded, 1 first, 2 residual correction
++    uint16_t accepted_before = 0;  // drafts accepted before this outcome
++    uint16_t flags = 0;            // kSmp*
++};
++static_assert(sizeof(SampleTrace) == 24u);
++
++inline uint64_t rng_next_tag(uint64_t state) {
++    // Exact Rng::next(): state is the already-initialized seed (0 mapped below).
++    uint64_t z = state + 0x9e3779b97f4a7c15ULL;
++    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
++    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
++    return z ^ (z >> 31);
++}
++inline uint64_t rng_init_tag(uint64_t seed) {
++    return seed ? seed : 0x9e3779b97f4a7c15ULL;
++}
++inline uint64_t draw_tag_filtered(uint64_t seed, uint64_t step, uint32_t seq, uint32_t pos) {
++    // filtered_rng(): Rng(mix64(mix64(seed ^ step) ^ (seq<<32) ^ pos)).
++    const uint64_t s = mix64(mix64(seed ^ step) ^ (uint64_t(seq) << 32) ^ pos);
++    return rng_next_tag(rng_init_tag(s));
++}
++inline uint64_t draw_tag_spec_vrng(uint64_t seed, uint64_t step, uint32_t seq,
++                                   uint32_t emit) {
++    // forward.cpp verify_one_row vrng(): Rng(mix64(seed ^ step*gamma ^ seq<<32 ^ emit
++    // ^ 0xD1B54A32D192ED03)); first uniform01 consumes one next().
++    const uint64_t s = mix64(seed ^ (step * 0x9e3779b97f4a7c15ULL) ^
++                             (uint64_t(seq) << 32) ^ uint64_t(emit) ^ 0xD1B54A32D192ED03ULL);
++    return rng_next_tag(rng_init_tag(s));
++}
++inline uint64_t draw_tag_sample_row(uint64_t seed, uint64_t step, uint32_t seq,
++                                    uint32_t emit, uint32_t rank, uint32_t result,
++                                    bool filtered) {
++    if (filtered) return draw_tag_filtered(seed, step, seq, emit);
++    // sample_row(): local seed -> counter; k_logits_gumbel h for result at r=0.
++    const uint64_t s = mix64(seed ^ (step * 0x9e3779b97f4a7c15ULL) ^
++                             (uint64_t(seq) << 32) ^ uint64_t(emit));
++    const uint64_t counter = s ^ (uint64_t(emit) * 0x517cc1b727220a95ULL);
++    return mix64(seed ^ (counter * 0x9e3779b97f4a7c15ULL) ^
++                 (uint64_t(rank) << 48) ^ uint64_t(result));
++}
++inline SampleTrace trace_greedy(uint32_t row, uint32_t result, uint8_t path,
++                                uint16_t extra_flags = 0, uint16_t accepted_before = 0) {
++    SampleTrace t;
++    t.chosen_row = row;
++    t.sampled = result;
++    t.origin = kOriginGreedy;
++    t.path = path;
++    t.draws = 0;
++    t.accepted_before = accepted_before;
++    t.flags = uint16_t(kSmpExplicit | extra_flags);
++    return t;
++}
++inline SampleTrace trace_sample_row(uint32_t row, uint32_t result, uint64_t seed,
++                                    uint32_t top_k, float top_p, uint64_t step,
++                                    uint32_t seq, uint32_t emit, uint32_t rank,
++                                    uint8_t forced_path = 0, uint16_t extra_flags = 0,
++                                    uint16_t accepted_before = 0) {
++    const bool filtered = top_k > 0u || (top_p > 0.f && top_p < 1.f);
++    SampleTrace t;
++    t.chosen_row = row;
++    t.sampled = result;
++    t.origin = kOriginSample;
++    t.path = forced_path ? forced_path
++                         : uint8_t(filtered ? kPathSampleDirect : kPathSampleGumbel);
++    t.draws = 1;
++    t.draw_id = draw_tag_sample_row(seed, step, seq, emit, rank, result, filtered);
++    t.accepted_before = accepted_before;
++    t.flags = uint16_t(kSmpExplicit | extra_flags);
++    return t;
++}
++inline SampleTrace trace_spec_draw(uint32_t row, uint32_t result, uint64_t seed,
++                                   uint64_t step, uint32_t seq, uint32_t emit,
++                                   uint8_t path, uint8_t draws, uint16_t extra_flags = 0,
++                                   uint16_t accepted_before = 0) {
++    SampleTrace t;
++    t.chosen_row = row;
++    t.sampled = result;
++    t.origin = kOriginSample;
++    t.path = path;
++    t.draws = draws;
++    t.draw_id = draw_tag_spec_vrng(seed, step, seq, emit);
++    t.accepted_before = accepted_before;
++    t.flags = uint16_t(kSmpExplicit | extra_flags);
++    return t;
++}
++inline SampleTrace trace_sample_sharded(uint32_t row, uint32_t result,
++                                        uint16_t extra_flags = 0,
++                                        uint16_t accepted_before = 0) {
++    SampleTrace t;
++    t.chosen_row = row;
++    t.sampled = result;
++    t.origin = kOriginSample;
++    t.path = kPathSampleSharded;
++    t.draws = 0;
++    t.draw_id = 0;
++    t.accepted_before = accepted_before;
++    t.flags = uint16_t(kSmpExplicit | extra_flags);
++    return t;
++}
++
+ // Exact exchange-inline merge rule from collectives.cpp inline_pick_batch.
+ struct PickTrace {
+     uint32_t tok[kRanks]{};
+@@ -89,6 +229,32 @@
+     (void)me;
+ }
+ 
++inline uint8_t pick_relation(const PickTrace &p, uint32_t result) {
++    bool any_tok = false;
++    for (uint32_t r = 0; r < kRanks; ++r) any_tok |= p.tok[r] != UINT32_MAX;
++    if (!p.ranks_present && !any_tok && p.winner == UINT32_MAX) return kRelNoPick;
++    bool complete = p.ranks_present == uint8_t((1u << kRanks) - 1u);
++    if (complete) {
++        bool have = false;
++        float best = 0.f;
++        uint32_t winner = UINT32_MAX;
++        uint8_t wrank = 0xffu;
++        for (uint32_t r = 0; r < kRanks; ++r) {
++            if (p.tok[r] == UINT32_MAX) { complete = false; break; }
++            float s;
++            std::memcpy(&s, &p.score_bits[r], sizeof(s));
++            if (!std::isfinite(s)) { complete = false; break; }
++            if (!have || s > best || (s == best && p.tok[r] < winner)) {
++                best = s; winner = p.tok[r]; wrank = uint8_t(r); have = true;
++            }
++        }
++        if (!complete || !have || p.winner != winner || p.winner_rank != wrank)
++            complete = false;
++    }
++    if (complete) return result == p.winner ? kRelEqual : kRelUnequal;
++    return kRelPartial;
++}
++
+ struct DecisionRecord {
+     // order / identity
+     uint64_t run = 0;
+@@ -126,10 +292,19 @@
+     uint32_t event_flags = 0;
+     uint32_t eos_hit = 0;
+     uint32_t pad1 = 0;
++    // D278 sampling origin / outcome evidence (separate from diagnostic pick).
++    SampleTrace smp{};
+ };
+ 
+ static_assert(sizeof(DecisionRecord) <= 384u);
+ 
++// Legacy records constructed without D278 evidence keep D263 byte width/JSON.
++inline bool has_smp(const SampleTrace &s) {
++    return s.draw_id != 0u || s.chosen_row != UINT32_MAX || s.sampled != UINT32_MAX ||
++           s.origin != 0u || s.path != 0u || s.relation != 0u || s.draws != 0u ||
++           s.accepted_before != 0u || s.flags != 0u;
++}
++
+ // Compact single-line JSON: ~1 field group per line is avoided; keys are 1-4 chars.
+ // out == nullptr returns the required byte count. Otherwise returns 0 and leaves
+ // out untouched if cap cannot hold the complete object plus its terminator.
+@@ -179,9 +354,15 @@
+         for (uint32_t r = 0; r < kRanks; ++r)
+             put("%s[%u,%u,%u]", r ? "," : "", d.pick.tok[r], d.pick.score_bits[r],
+                 d.pick.shard_chk[r]);
+-        put("],\"win\":[%u,%u,%u],\"prs\":%u,\"out\":%u,\"ev\":%u,\"t\":%u}",
++        put("],\"win\":[%u,%u,%u],\"prs\":%u,\"out\":%u,\"ev\":%u,\"t\":%u",
+             d.pick.winner, d.pick.winner_rank, d.pick.ranks_present, d.pick.ranks_present,
+             d.out_token, d.event_flags, d.tier);
++        if (has_smp(d.smp))
++            put(",\"smp\":[%u,%u,%u,%u,\"%016llx\",%u,%u,%u,%u]",
++                d.smp.origin, d.smp.path, d.smp.chosen_row, d.smp.sampled,
++                (unsigned long long)d.smp.draw_id, d.smp.draws, d.smp.relation,
++                d.smp.accepted_before, d.smp.flags);
++        put("}");
+         return failed ? 0u : n;
+     };
+     const size_t need = format(nullptr, 0u);
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -2920,7 +2920,8 @@
+ 
+ static dec_cap::DecisionRecord build_decision(Engine &e, SeqState &s, const StepPlan &plan,
+                                               const SlotMeta &sm, unsigned plan_slot, uint32_t row,
+-                                              uint32_t token, uint8_t in_run) {
++                                              uint32_t token, uint8_t in_run,
++                                              const dec_cap::SampleTrace *smp = nullptr) {
+     dec_cap::DecisionRecord d{};
+     const RowPlan &rp = plan.rows[row];
+     const uint32_t prefill = sm.kind == 1 ? 1u : 0u;
+@@ -2974,12 +2975,20 @@
+     d.draft_source = sm.draft_source;
+     d.external_source = s.external_source;
+     if (row < e.dec_picks.size()) d.pick = e.dec_picks[row];
+-    else dec_cap::merge_pick(d.pick, e.cfg.rank);
++    else {
++        // Missing pick is explicit absence, not invented rank-0 evidence.
++        for (auto &t : d.pick.tok) t = UINT32_MAX;
++        d.pick.winner = UINT32_MAX;
++    }
+     d.out_token = token;
+     d.event_flags = (s.emitted ? 0u : 1u) | ((s.sp.eos_token_id && token == s.sp.eos_token_id) ? 2u : 0u) |
+                     (prefill ? 8u : 0u);
+     d.eos_hit = (s.sp.eos_token_id && token == s.sp.eos_token_id) ? 1u : 0u;
+     d.tier = 1u;
++    if (smp) d.smp = *smp;
++    d.smp.chosen_row = row;
++    d.smp.sampled = token;
++    d.smp.relation = dec_cap::pick_relation(d.pick, token);
+     return d;
+ }
+ 
+@@ -3410,10 +3419,10 @@
+     TokenSink sink{e,cb,cb_ctx};
+     cb_time.sink = &sink;
+     auto note_decision = [&](SeqState &s, unsigned slot_i, uint32_t row, uint32_t tok,
+-                             uint8_t in_run) {
++                             uint8_t in_run, const dec_cap::SampleTrace *smp = nullptr) {
+         if (!dec_capture_on || row >= plan.rows.size() || slot_i >= plan.slots.size()) return;
+         e.spec_telemetry.note_decision(
+-            build_decision(e, s, plan, plan.slots[slot_i], slot_i, row, tok, in_run));
++            build_decision(e, s, plan, plan.slots[slot_i], slot_i, row, tok, in_run, smp));
+     };
+     StreamObservation observed{e, sink};
+     DraftRequest requests[kSpecSlots];
+@@ -3476,14 +3485,17 @@
+             uint32_t remaining = UINT32_MAX;
+             auto &emitted_tokens = e.emitted_buf;
+             emitted_tokens.clear();
++            SpecVerifyMode vmode = SpecVerifyMode::Missing;
++            bool greedy = false;
++            bool dec_sharded = false;
+             {
+             step_profile::StageScope samp_prof(step_prof(e), step_profile::Stage::Sampling,
+                                                e.stream);
+-            SpecVerifyMode vmode = spec_verify_mode(
++            vmode = spec_verify_mode(
+                 sp, s->pending_q_deterministic, s->pending_q_probs.size(), prefill ? 1 : count,
+                 s->sharded_q_count(), uint32_t(s->pending_q_sparse.size()));
+             if (vmode == SpecVerifyMode::Missing) return HM_ENGINE_E_PROTOCOL;
+-            bool greedy = vmode == SpecVerifyMode::Greedy;
++            greedy = vmode == SpecVerifyMode::Greedy;
+             if (sp.max_tokens != 0) {
+                 if (s->emitted >= sp.max_tokens) return HM_ENGINE_E_PROTOCOL;
+                 remaining = sp.max_tokens - s->emitted;
+@@ -3523,6 +3535,7 @@
+                         drafts, count > 1u ? count - 1u : 0u, emitted_tokens.data(),
+                         uint32_t(emitted_tokens.size()));
+             } else if (sharded_results[run.slot_index].handled) {
++                dec_sharded = true;
+                 const auto &sr = sharded_results[run.slot_index];
+                 emitted_tokens.assign(sr.tokens, sr.tokens + sr.count);
+                 if (spec_telem_on) {
+@@ -3736,6 +3749,52 @@
+             }
+             if (!prefill) s->observe(count,valid_rows);
+             s->processed += valid_rows;
++            auto dec_trace = [&](uint32_t row, uint32_t tok, uint32_t i) {
++                const uint16_t acc = uint16_t(prefill ? 0u
++                    : std::min<uint32_t>(i, count > 0u ? count - 1u : 0u));
++                uint16_t fl = uint16_t(dec_cap::kSmpExplicit |
++                                       (prefill ? uint16_t(dec_cap::kSmpPrefill) : 0u));
++                const bool draft_row = !prefill && count > 1u && i + 1u < count;
++                const bool draft_match = draft_row && tok == drafts[i];
++                if (prefill) {
++                    if (greedy)
++                        return dec_cap::trace_greedy(row, tok, dec_cap::kPathGreedyPick, fl, acc);
++                    return dec_cap::trace_sample_row(row, tok, sp.seed, sp.top_k, sp.top_p,
++                                                     plan.step_id, s->seq_id, s->emitted,
++                                                     e.cfg.rank, 0u, fl, acc);
++                }
++                if (greedy) {
++                    const uint8_t path = count == 1u
++                        ? dec_cap::kPathGreedyPick
++                        : (i + 1u >= count ? dec_cap::kPathGreedyBonus
++                                           : (draft_match ? dec_cap::kPathGreedyAccept
++                                                          : dec_cap::kPathGreedyCorrect));
++                    if (draft_row && !draft_match) fl |= dec_cap::kSmpRejected;
++                    return dec_cap::trace_greedy(row, tok, path, fl, acc);
++                }
++                if (dec_sharded) return dec_cap::trace_sample_sharded(row, tok, fl, acc);
++                if (count == 1u)
++                    return dec_cap::trace_sample_row(row, tok, sp.seed, sp.top_k, sp.top_p,
++                                                     plan.step_id, s->seq_id, s->emitted,
++                                                     e.cfg.rank, 0u, fl, acc);
++                if (vmode == SpecVerifyMode::OneHot) {
++                    const uint8_t path = i + 1u >= count ? dec_cap::kPathSampleBonus
++                                         : (draft_match ? dec_cap::kPathSampleAccept
++                                                        : dec_cap::kPathSampleCorrect);
++                    if (draft_row && !draft_match) fl |= dec_cap::kSmpRejected;
++                    return dec_cap::trace_sample_row(row, tok, sp.seed, sp.top_k, sp.top_p,
++                                                     plan.step_id, s->seq_id, s->emitted,
++                                                     e.cfg.rank, path, fl, acc);
++                }
++                const bool bonus = i + 1u >= count;
++                const uint8_t path = bonus ? dec_cap::kPathSampleBonus
++                                    : (draft_match ? dec_cap::kPathSampleAccept
++                                                   : dec_cap::kPathSampleResidual);
++                const uint8_t draws = path == dec_cap::kPathSampleResidual ? 2u : 1u;
++                if (draft_row && !draft_match) fl |= dec_cap::kSmpRejected;
++                return dec_cap::trace_spec_draw(row, tok, sp.seed, plan.step_id, s->seq_id,
++                                                s->emitted, path, draws, fl, acc);
++            };
+             {
+                 step_profile::StageScope emit_prof(step_prof(e), step_profile::Stage::Sampling,
+                                                    e.stream);
+@@ -3755,7 +3814,11 @@
+                     for (uint32_t tok_id : emitted_tokens) {
+                         const uint32_t row = prefill ? run.row0 + count - 1u
+                                                      : run.row0 + std::min(committed, count - 1u);
+-                        note_decision(*s, run.slot_index, row, tok_id, uint8_t(committed));
++                        const dec_cap::SampleTrace tr =
++                            dec_capture_on ? dec_trace(row, tok_id, committed)
++                                           : dec_cap::SampleTrace{};
++                        note_decision(*s, run.slot_index, row, tok_id, uint8_t(committed),
++                                      dec_capture_on ? &tr : nullptr);
+                         sink.emit(*s, run.slot_index, tok_id);
+                         ++committed;
+                         if (s->finished) break;
+@@ -3781,7 +3844,11 @@
+                     for (uint32_t tok_id : emitted_tokens) {
+                         const uint32_t row = prefill ? run.row0 + count - 1u
+                                                      : run.row0 + std::min(emitted_i, count - 1u);
+-                        note_decision(*s, run.slot_index, row, tok_id, uint8_t(emitted_i));
++                        const dec_cap::SampleTrace tr =
++                            dec_capture_on ? dec_trace(row, tok_id, emitted_i)
++                                           : dec_cap::SampleTrace{};
++                        note_decision(*s, run.slot_index, row, tok_id, uint8_t(emitted_i),
++                                      dec_capture_on ? &tr : nullptr);
+                         sink.emit(*s,run.slot_index,tok_id);
+                         ++emitted_i;
+                         if (s->finished) break;
+@@ -3863,7 +3930,21 @@
+         const uint32_t ref0 = track ? sink.delivered_refused : 0u;
+         const uint32_t sup0 = track ? sink.delivered_suppressed : 0u;
+         const uint32_t una0 = track ? sink.delivered_unattempted : 0u;
+-        if (spec_telem_on) note_decision(*s, plan.rows[r].slot_index, r, token, 0u);
++        if (spec_telem_on) {
++            dec_cap::SampleTrace tr;
++            if (dec_capture_on) {
++                uint16_t fl = uint16_t(dec_cap::kSmpExplicit |
++                                       (meta.kind == 1 ? uint16_t(dec_cap::kSmpPrefill) : 0u));
++                if (spec_greedy(sp))
++                    tr = dec_cap::trace_greedy(r, token, dec_cap::kPathGreedyPick, fl);
++                else
++                    tr = dec_cap::trace_sample_row(r, token, sp.seed, sp.top_k, sp.top_p,
++                                                   plan.step_id, s->seq_id, s->emitted,
++                                                   e.cfg.rank, 0u, fl);
++            }
++            note_decision(*s, plan.rows[r].slot_index, r, token, 0u,
++                          dec_capture_on ? &tr : nullptr);
++        }
+         sink.emit(*s,plan.rows[r].slot_index,token);
+         if (track) {
+             spec_telem::TokenDelivery delivery;

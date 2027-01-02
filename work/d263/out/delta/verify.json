@@ -1,0 +1,68 @@
+{
+ "checks": 10192,
+ "failed": 0,
+ "failures": [],
+ "blockers": [
+  "sampled_placeholder[0]: placeholder pick ranks_present=0 tok=[4294967295, 4294967295, 4294967295] out_token=123",
+  "mixed_sampling[1]: pick.winner=88 != out_token=99 (argmax pick for sampled row)",
+  "restored_tail_collision: share_prefix resets history chain and rebuilds from only the <=32768-token tail; two different full histories with the same tail produce identical prior_lo/hi",
+  "inline_pick_zero_peer: zeroed peer accepted as ranks_present=7 with tok1=43104 tok2=86208 (missing rank not rejected by actual inline_pick_batch)",
+  "non_top_logit_change: actual f20 capture has shard_chk=0 for every rank and no full vector; a non-top change at ordinal 37 is invisible (actual frames NO_DIVERGENCE)",
+  "sampled_rows: all-sampled rows emit placeholder pick (ranks_present=0, tok=UINT32_MAX); mixed greedy+sampled rows emit argmax winner (88) while out_token is the sampled token (99)"
+ ],
+ "notes": [
+  "baseline_repro: pure_prefill frame=null; rendered row omits run/emitted_in_run",
+  "plain_decode: expected=1 actual=1",
+  "plain_mixed: expected=2 actual=2",
+  "spec_bonus: expected=4 actual=4",
+  "spec_correction: expected=2 actual=2",
+  "spec_prefill_mixed: expected=5 actual=5",
+  "pure_prefill: expected=1 actual=1",
+  "sampled_placeholder: expected=1 actual=1",
+  "mixed_sampling: expected=2 actual=2",
+  "cached_prefill_mixed: expected=2 actual=2",
+  "cached_decode_stale: expected=1 actual=1",
+  "cold_base: expected=167 actual=167",
+  "cold_cand: expected=167 actual=167",
+  "cached_base: expected=122 actual=122",
+  "cached_cand: expected=122 actual=122",
+  "nontop_base: expected=40 actual=40",
+  "nontop_actual: expected=40 actual=40",
+  "render_json_bounds sizeof_record=336 need=1051 cap640_returned=0 kMaxDecisionJsonBytes=1088 run_key=YES eir_key=YES",
+  "cold_mismatch={'status': 'FIRST_MISMATCH', 'ordinal': 165, 'field': 'pick_tok0'}",
+  "cached_mismatch={'status': 'FIRST_MISMATCH', 'ordinal': 120, 'field': 'pick_tok0'}",
+  "nontop_actual={'status': 'NO_DIVERGENCE', 'ordinal': -1}",
+  "nontop_diag={'status': 'FIRST_MISMATCH', 'ordinal': 37, 'field': 'pick_chk2'}",
+  "missing_rank_diag=missing_rank_diag: MISSING_RANK prs=5",
+  "cross_owner=cross_owner_inject: CROSS_OWNER seq=8 expected 7",
+  "stale_decode=cached_decode_stale: STALE_PREFIX_FIELDS id=kNoPrefix scope=43981 start=256 end=0 digest=4746454443424140:4f4e4d4c4b4a4948",
+  "prefix_id for no-prefix rows remains kNoPrefix=128"
+ ],
+ "mismatch_controls": {
+  "cold": {
+   "status": "FIRST_MISMATCH",
+   "ordinal": 165,
+   "field": "pick_tok0"
+  },
+  "cached": {
+   "status": "FIRST_MISMATCH",
+   "ordinal": 120,
+   "field": "pick_tok0"
+  },
+  "nontop_actual": {
+   "status": "NO_DIVERGENCE",
+   "ordinal": -1
+  },
+  "nontop_diag": {
+   "status": "FIRST_MISMATCH",
+   "ordinal": 37,
+   "field": "pick_chk2"
+  }
+ },
+ "rejections": {
+  "missing_rank": "missing_rank_diag: MISSING_RANK prs=5",
+  "cross_owner": "cross_owner_inject: CROSS_OWNER seq=8 expected 7",
+  "stale_decode": "cached_decode_stale: STALE_PREFIX_FIELDS id=kNoPrefix scope=43981 start=256 end=0 digest=4746454443424140:4f4e4d4c4b4a4948",
+  "sampled_placeholder": "sampled_placeholder: PLACEHOLDER_PICK"
+ }
+}

@@ -1,0 +1,26 @@
+{
+  "patched_checks": 146,
+  "base_checks": 124,
+  "sizeof_base": {
+    "TokenHistory": 104,
+    "PrefixCheckpoint": 128,
+    "PrefixKey": 40,
+    "SeqState": 296
+  },
+  "sizeof_patched": {
+    "TokenHistory": 128,
+    "PrefixCheckpoint": 168,
+    "PrefixKey": 48,
+    "SeqState": 328
+  },
+  "sizeof_delta": {
+    "TokenHistory": 24,
+    "PrefixCheckpoint": 40,
+    "PrefixKey": 8,
+    "SeqState": 32
+  },
+  "engine_worst_case_delta_bytes": 13312,
+  "ordinary_append_ns_patched": 17.023438,
+  "ordinary_append_ns_base": 18.238281,
+  "errors": []
+}

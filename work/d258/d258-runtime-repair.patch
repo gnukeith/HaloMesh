@@ -1,0 +1,12 @@
+--- a/src/ffi.rs
++++ b/src/ffi.rs
+@@ -4696,6 +4696,9 @@
+                     }
+                     continue;
+                 }
++                if !self.orphan_cancels.is_empty() {
++                    continue;
++                }
+                 let timeout = if self.parked.is_empty() {
+                     None
+                 } else {

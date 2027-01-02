@@ -1,0 +1,148 @@
+{
+  "mutations": {
+    "no_gate": {
+      "legit_zero_score:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "legit_zero_id:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "legit_neg_zero:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "missing_overwrite_fresh:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "stale_exchange:16": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "duplicate_ranks:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "truncated_bytes:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "incorrect_count_partial_rows:1": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "missing_overwrite_one_link:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      }
+    },
+    "no_seq": {
+      "legit_zero_score:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "legit_zero_id:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "legit_neg_zero:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "missing_overwrite_fresh:0": {
+        "inline_status": 0,
+        "adapter_status": 9,
+        "ranks_present": 0
+      },
+      "stale_exchange:16": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "duplicate_ranks:0": {
+        "inline_status": 0,
+        "adapter_status": 9,
+        "ranks_present": 0
+      },
+      "truncated_bytes:0": {
+        "inline_status": 0,
+        "adapter_status": 9,
+        "ranks_present": 0
+      },
+      "incorrect_count_partial_rows:1": {
+        "inline_status": 0,
+        "adapter_status": 9,
+        "ranks_present": 0
+      },
+      "missing_overwrite_one_link:0": {
+        "inline_status": 0,
+        "adapter_status": 9,
+        "ranks_present": 0
+      }
+    },
+    "no_bytes": {
+      "legit_zero_score:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "legit_zero_id:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "legit_neg_zero:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "missing_overwrite_fresh:0": {
+        "inline_status": 0,
+        "adapter_status": 9,
+        "ranks_present": 0
+      },
+      "stale_exchange:16": {
+        "inline_status": 0,
+        "adapter_status": 9,
+        "ranks_present": 0
+      },
+      "duplicate_ranks:0": {
+        "inline_status": 0,
+        "adapter_status": 9,
+        "ranks_present": 0
+      },
+      "truncated_bytes:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "incorrect_count_partial_rows:1": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      },
+      "missing_overwrite_one_link:0": {
+        "inline_status": 0,
+        "adapter_status": 0,
+        "ranks_present": 7
+      }
+    }
+  },
+  "failures": [],
+  "checks": 20,
+  "failure_count": 0
+}

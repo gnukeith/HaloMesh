@@ -1,0 +1,14 @@
+{
+  "checks_passed": 345,
+  "failures": 0,
+  "cases": 36,
+  "benchmark_rows": [
+    1,
+    2,
+    8,
+    128
+  ],
+  "peak_rss_kb": 4492,
+  "fixed_comparator_bytes": 8216,
+  "bounded_workspace": true
+}

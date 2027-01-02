@@ -1,0 +1,12 @@
+{
+  "bytes_read": 12708,
+  "eligible": true,
+  "incremental_peak_kib": 520,
+  "ledger_max_record_bytes": 880,
+  "ledger_records": 2,
+  "observer_record_limit_bytes": 1024,
+  "peak_rss_kib": 23372,
+  "reasons": [],
+  "rss_after_import_kib": 22852,
+  "wall_ns": 1382916
+}

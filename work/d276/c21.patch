@@ -1,0 +1,711 @@
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -2593,11 +2593,12 @@
+     if (all_greedy && rows <= 16u) c.f6 = 1u;
+     return c;
+ }
+-void attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
+-                              const uint8_t *pages, const uint32_t *table, uint32_t page_count,
+-                              uint32_t source, const int32_t *topk_pos, uint16_t *kv_out,
+-                              int32_t *idx_out, bool reuse = false, bool roll = false,
+-                              bool roll_first = false);
++hm_engine_status_t attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
++                                            const uint8_t *pages, const uint32_t *table,
++                                            uint32_t page_count, uint32_t source,
++                                            const int32_t *topk_pos, uint16_t *kv_out,
++                                            int32_t *idx_out, bool reuse = false,
++                                            bool roll = false, bool roll_first = false);
+ void moe_route(const float *logits, const float *bias, const float *bias_vl,
+                const uint8_t *image_mask, uint32_t rows, uint32_t experts, uint32_t topk,
+                uint32_t *ids, float *weights, bool round_bf16 = false);
+--- a/runtime/src/runtime_ops.hip
++++ b/runtime/src/runtime_ops.hip
+@@ -5465,14 +5465,17 @@
+                                             topk_u32);
+ }
+ 
+-void attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
+-                              const uint8_t *pages, const uint32_t *table, uint32_t page_count,
+-                              uint32_t source, const int32_t *topk_pos, uint16_t *kv_out,
+-                              int32_t *idx_out, bool reuse, bool roll, bool roll_first) {
++hm_engine_status_t attention_kv_build_batch(const uint8_t *window_packed, LongKvBatch batch,
++                                            const uint8_t *pages, const uint32_t *table,
++                                            uint32_t page_count, uint32_t source,
++                                            const int32_t *topk_pos, uint16_t *kv_out,
++                                            int32_t *idx_out, bool reuse, bool roll,
++                                            bool roll_first) {
+     uint32_t windows = roll && !roll_first ? 1u : (batch.span + batch.rows - 1) / batch.rows;
+     k_attn_kv_build_batch<<<dim3((reuse ? 0 : batch.max_picks) + windows, batch.rows), 256, 0, g_stream>>>(
+         window_packed, batch, pages, table, page_count, source, topk_pos, kv_out, idx_out, reuse,
+         roll, roll_first, g_err);
++    return hipGetLastError() == hipSuccess ? HM_ENGINE_OK : HM_ENGINE_E_HIP;
+ }
+ hm_engine_status_t attention_kv_build_split(const uint8_t *window_packed, uint32_t win_span,
+                                             const uint8_t *pages, const uint32_t *table,
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -1435,12 +1435,13 @@
+                 auto *kv_batch = selected ? bank+size_t(used)*kHeadDim : e.tmp_bf16;
+                 auto *indices = selected ? map+off*(kWindow+kIndexTopK) : e.attn_idx_batch;
+                 const bool roll = !selected;
+-                ops::attention_kv_build_batch(
++                st = ops::attention_kv_build_batch(
+                     e.window_tmp + size_t(batch.window_start - w_start) * kWindowBytes, batch,
+                     e.kv_pages, e.page_table_dev + size_t(slot) * kPageTableStride,
+                     e.kv_page_slot_count, src_kind,
+                     reinterpret_cast<const int32_t *>(e.topk_pos + size_t(base + r0 + off) * kIndexTopK),
+                     kv_batch, indices,selected && reuse, roll, off == 0);
++                if (st != HM_ENGINE_OK) return st;
+                 used += batch.slots();
+                 hm_attention pa{};
+                 pa.q = reinterpret_cast<const hm_bf16 *>(
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -150,8 +150,8 @@
+     add_test(NAME ${name} COMMAND ${name})
+ endforeach()
+ 
+-# Test split prefill without linking a GPU runtime.
+-foreach(name IN ITEMS test_split_kv test_split_kv_faults)
++# Test split prefill and batch launch propagation without linking a GPU runtime.
++foreach(name IN ITEMS test_split_kv test_split_kv_faults test_attn_batch_launch)
+     add_executable(${name} tests/${name}.cpp)
+     target_include_directories(${name} PRIVATE "${ROOT}/include" "${ROOT}/src"
+         "${KERNEL_INC}" "${TRANSPORT_INC}" "${CMAKE_CURRENT_BINARY_DIR}")
+@@ -165,6 +165,11 @@
+     DEPENDS tests/extract_split_kv.py src/forward.cpp src/runtime_internal.hpp src/runtime_ops.hip
+     VERBATIM)
+ target_sources(test_split_kv PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/split_host.inc")
++add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/attn_batch_launch_host.inc"
++    COMMAND "${PYTHON3}" "${ROOT}/tests/extract_attn_batch_launch.py" "${CMAKE_CURRENT_BINARY_DIR}/attn_batch_launch_host.inc"
++    DEPENDS tests/extract_attn_batch_launch.py src/forward.cpp src/runtime_internal.hpp src/runtime_ops.hip
++    VERBATIM)
++target_sources(test_attn_batch_launch PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/attn_batch_launch_host.inc")
+ 
+ add_library(vision_test_runtime OBJECT ${SOURCES})
+ add_dependencies(vision_test_runtime unicode_tables runtime_ops)
+--- /dev/null
++++ b/runtime/tests/extract_attn_batch_launch.py
+@@ -0,0 +1,107 @@
++"""Compile the batch key producer and its do_attention_layer caller for CPU tests.
++
++The kernel body runs on a scalar grid simulator; the host wrapper and the
++caller loop are extracted verbatim from the production sources so a missing
++launch status return or caller guard is caught by the test.
++"""
++from pathlib import Path
++import sys
++
++src = Path(__file__).resolve().parents[1] / "src"
++hip = (src / "runtime_ops.hip").read_text()
++forward = (src / "forward.cpp").read_text()
++
++
++def definition(text, signature):
++    start = text.index(signature)
++    line_start = text.rfind("\n", 0, start) + 1
++    brace = text.index("{", start)
++    end = text.index("\n}\n", brace)
++    return text[line_start:end + 2]
++
++
++def hostify(code):
++    return (code.replace("__device__ __forceinline__ ", "inline ")
++                .replace("__global__ ", ""))
++
++
++helpers = [
++    definition(hip, "uint32_t bits(float x)"),
++    definition(hip, "float real(uint32_t u)"),
++    definition(hip, "float expand(uint16_t b)"),
++    definition(hip, "uint16_t bf16(float f)"),
++    definition(hip, "float e8m0(uint8_t s)"),
++    definition(hip, "float fp8(unsigned u)"),
++    definition(hip, "float fp4(unsigned u)"),
++    definition(hip, "void unpack_window_row("),
++    definition(hip, "void unpack_latent_row("),
++    definition(hip, "void zero_kv_row("),
++    definition(hip, "void k_attn_kv_build_batch("),
++]
++
++wrapper = definition(hip, "attention_kv_build_batch(const uint8_t *window_packed")
++launch = ("k_attn_kv_build_batch<<<dim3((reuse ? 0 : batch.max_picks) + windows, "
++          "batch.rows), 256, 0, g_stream>>>(")
++if wrapper.count(launch) != 1 or wrapper.count("g_err);") != 1:
++    raise ValueError("unexpected attention_kv_build_batch launch shape")
++replacement = (
++    "if (++launch_attempts == launch_fail_at) {\n"
++    "        failed_launch = true;\n"
++    "        sim_last_error = hipErrorLaunchFailure;\n"
++    "    } else {\n"
++    "        sim_last_error = hipSuccess;\n"
++    "        grid((reuse ? 0 : batch.max_picks) + windows, batch.rows, 256, [&] {\n"
++    "            cpu::k_attn_kv_build_batch("
++)
++wrapper = wrapper.replace(launch, replacement)
++wrapper = wrapper.replace("g_err);", "&launch_errors);\n        });\n    }")
++
++anchor = "} else for (uint32_t off = 0; off < cnt;) {"
++if forward.count(anchor) != 1:
++    raise ValueError("expected one batch caller loop in do_attention_layer")
++brace = forward.index(anchor) + len(anchor) - 1
++depth = 0
++for pos in range(brace, len(forward)):
++    if forward[pos] == "{":
++        depth += 1
++    elif forward[pos] == "}":
++        depth -= 1
++        if depth == 0:
++            break
++else:
++    raise ValueError("unterminated batch caller loop")
++loop_body = forward[brace + 1:pos]
++
++kernel_text = "\n".join(hostify(h) for h in helpers)
++Path(sys.argv[1]).write_text(f"""
++namespace batch_test {{
++namespace cpu {{
++using namespace hmrt;
++using namespace hmrt::ops;
++using namespace hm;
++using std::isfinite;
++{kernel_text}
++}}
++namespace ops {{
++using namespace hmrt;
++{wrapper}
++}}
++using namespace hmrt;
++using namespace hmrt::ops;
++hm_engine_status_t run_batch(Inputs &e, unsigned p0, unsigned cnt, bool stable, bool reuse,
++                             unsigned cr, unsigned src_kind, unsigned layer) {{
++    const unsigned w_start = p0 >= uint32_t(kWindow - 1) ? p0 - uint32_t(kWindow - 1) : 0;
++    const unsigned slot = 0, base = 0, r0 = 0, local_heads = 1;
++    hm_context ctx{{nullptr, &launch_errors}};
++    auto *bank = e.tmp_bf16;
++    auto *map = e.attn_idx_batch;
++    struct {{ struct {{ float *ptr; }} sink; }} L{{{{&e.sink}}}};
++    const bool selected = stable && cnt * uint32_t(kWindow + kIndexTopK) <= kSoloKvWidth;
++    unsigned used = 0;
++    hm_engine_status_t st = HM_ENGINE_OK;
++    for (uint32_t off = 0; off < cnt;) {{{loop_body}
++    }}
++    return st;
++}}
++}}
++""")
+--- /dev/null
++++ b/runtime/tests/test_attn_batch_launch.cpp
+@@ -0,0 +1,512 @@
++// Host CPU checks for C21 batch key producer launch-status propagation.
++// Extracts the real attention_kv_build_batch wrapper, the real
++// k_attn_kv_build_batch kernel and the real do_attention_layer batch caller
++// from the production sources; no GPU runtime is linked.
++#include "runtime_internal.hpp"
++#include "../../hip/pages.hpp"
++#include "../../tests/reference.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++using namespace hmrt;
++using std::size_t;
++using std::vector;
++
++static bool g_fail_fast = false;
++static int g_checks = 0;
++static int g_fails = 0;
++
++#define CHECK(expr)                                                              \
++    do {                                                                         \
++        ++g_checks;                                                              \
++        if (!(expr)) {                                                           \
++            ++g_fails;                                                           \
++            std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
++            if (g_fail_fast) std::exit(1);                                       \
++        }                                                                        \
++    } while (0)
++
++static constexpr unsigned kTestP0 = 409600;
++static constexpr unsigned kTestCnt = 192;
++static constexpr unsigned kTestChunks = 3;
++static constexpr unsigned kTestRows = 64;
++static constexpr unsigned kWindowCols = 128;
++static constexpr unsigned kPickCols = 512;
++static constexpr unsigned kStride = kWindowCols + kPickCols;
++static constexpr unsigned kWindowBytesLocal = 528;
++static constexpr unsigned kHeadDimLocal = 512;
++static constexpr unsigned kPageCount = 8;
++static constexpr unsigned kMaxPicksLocal = 512;
++
++// Scalar grid simulator for the extracted kernel body.
++struct Id {
++    unsigned x = 0, y = 0;
++};
++static Id blockIdx, threadIdx, blockDim{256, 1};
++static unsigned launch_attempts = 0, launch_fail_at = 0;
++static bool failed_launch = false;
++static unsigned launch_errors = 0;
++static unsigned long long grid_calls = 0, grid_blocks = 0;
++static unsigned grid_x_log[4]{}, grid_y_log[4]{}, grid_log_n = 0;
++
++using hipError_t = int;
++using hipStream_t = void *;
++using hipEvent_t = void *;
++static constexpr hipError_t hipSuccess = 0;
++static constexpr hipError_t hipErrorLaunchFailure = 1;
++static hipError_t sim_last_error = hipSuccess;
++static unsigned hip_get_last_error_calls = 0, sync_calls = 0;
++
++inline hipError_t hipGetLastError() {
++    ++hip_get_last_error_calls;
++    hipError_t e = sim_last_error;
++    sim_last_error = hipSuccess;
++    return e;
++}
++inline hipError_t hipDeviceSynchronize() { ++sync_calls; return hipSuccess; }
++inline hipError_t hipStreamSynchronize(hipStream_t) { ++sync_calls; return hipSuccess; }
++inline hipError_t hipEventSynchronize(hipEvent_t) { ++sync_calls; return hipSuccess; }
++
++template <class Fn> void grid(unsigned x, unsigned y, unsigned lanes, Fn fn) {
++    ++grid_calls;
++    grid_blocks += uint64_t(x) * y;
++    if (grid_log_n < 4) {
++        grid_x_log[grid_log_n] = x;
++        grid_y_log[grid_log_n] = y;
++    }
++    ++grid_log_n;
++    blockDim = {lanes, 1};
++    for (blockIdx.y = 0; blockIdx.y < y; ++blockIdx.y) {
++        for (blockIdx.x = 0; blockIdx.x < x; ++blockIdx.x) {
++            for (threadIdx.x = 0; threadIdx.x < lanes; ++threadIdx.x) fn();
++        }
++    }
++}
++
++namespace hm {
++inline void reject(uint32_t *err, hm_status_t code = HM_NONFINITE) {
++    if (!err) std::abort();
++    if (!*err) *err = uint32_t(code);
++}
++} // namespace hm
++
++struct Inputs {
++    uint16_t *tmp_bf16 = nullptr;
++    int32_t *attn_idx_batch = nullptr;
++    uint8_t *window_tmp = nullptr, *kv_pages = nullptr;
++    uint32_t *page_table_dev = nullptr;
++    uint32_t kv_page_slot_count = 0;
++    uint32_t *topk_pos = nullptr;
++    uint16_t *q_buf = nullptr;
++    uint32_t *row_pos_dev = nullptr;
++    uint8_t *attn_packed = nullptr;
++    float sink = 0;
++};
++
++// Consumer/stub fixture state shared with hm_sparse_mla below.
++static unsigned g_p0 = 0, g_cnt = 0, g_cr = 0, g_layer = 0;
++static bool g_roll = false, g_sticky_consumer = false;
++static vector<uint16_t> g_window_truth;
++static vector<uint16_t> g_pick_truth;
++static vector<uint32_t> g_topk_fixture;
++static const float *g_sink_ptr = nullptr;
++static unsigned g_consumer_calls = 0, g_post_failure_consumers = 0;
++static unsigned long long g_bad_window = 0, g_bad_pick = 0, g_bad_pos = 0;
++static unsigned long long g_checked_window = 0, g_checked_pick = 0;
++
++#include "attn_batch_launch_host.inc"
++
++hm_status_t hm_sparse_mla(hm_context ctx, hm_attention pa) {
++    if (ctx.device_error != &launch_errors) {
++        ++g_bad_pos;
++        return HM_INVALID_ARGUMENT;
++    }
++    if (failed_launch) ++g_post_failure_consumers;
++    const unsigned call = g_consumer_calls++;
++    if (g_sticky_consumer && failed_launch) return HM_HIP_ERROR;
++    if (call >= kTestChunks || pa.m != kTestRows || pa.width != kStride || pa.heads != 1u ||
++        pa.layer != g_layer || pa.tree != nullptr || pa.tree_start != 0 ||
++        pa.positions == nullptr || pa.kv == nullptr || pa.indices == nullptr ||
++        pa.sink != g_sink_ptr) {
++        ++g_bad_pos;
++        return HM_HIP_ERROR;
++    }
++    const unsigned off = call * kTestRows;
++    const LongKvBatch batch(g_p0 + off, g_cnt - off, g_cr);
++    if (batch.rows != kTestRows ||
++        pa.n != (g_roll ? roll_kv_slots(batch) : batch.slots())) {
++        ++g_bad_pos;
++        return HM_HIP_ERROR;
++    }
++    for (unsigned i = 0; i < pa.m; ++i) {
++        if (pa.positions[i] != g_p0 + off + i) {
++            ++g_bad_pos;
++            continue;
++        }
++        for (unsigned j = 0; j < kWindowCols; ++j) {
++            const int k = hm::attention_index(pa, i, j);
++            const size_t ti = size_t(off + i) + j;
++            if (k < 0 || k >= int(pa.n) ||
++                std::memcmp(pa.kv + size_t(k) * kHeadDimLocal,
++                            g_window_truth.data() + ti * kHeadDimLocal,
++                            kHeadDimLocal * sizeof(uint16_t)) != 0)
++                ++g_bad_window;
++            else
++                ++g_checked_window;
++        }
++        const auto row = batch.row(i);
++        for (unsigned t = 0; t < kPickCols; ++t) {
++            if (t >= row.picks || row.picks != kPickCols) {
++                ++g_bad_pick;
++                continue;
++            }
++            const unsigned slot =
++                (g_roll ? kRollKvRows : batch.span) + i * batch.max_picks + t;
++            const int k = hm::attention_index(pa, i, kWindowCols + t);
++            const unsigned g = g_topk_fixture[size_t(off + i) * kIndexTopK + t];
++            if (k < 0 || unsigned(k) != slot || g >= kPickCols ||
++                std::memcmp(pa.kv + size_t(k) * kHeadDimLocal,
++                            g_pick_truth.data() + size_t(g) * kHeadDimLocal,
++                            kHeadDimLocal * sizeof(uint16_t)) != 0)
++                ++g_bad_pick;
++            else
++                ++g_checked_pick;
++        }
++    }
++    return HM_OK;
++}
++
++static void make_window(uint8_t *v, unsigned p) {
++    for (unsigned k = 0; k < kHeadDimLocal; ++k)
++        v[k] = uint8_t((p * 37u + k * 13u) % 100u);
++    for (unsigned j = 0; j < 4; ++j) v[j] = uint8_t((p >> (j * 5)) & 31u);
++    std::fill_n(v + kHeadDimLocal, 16, uint8_t(123));
++}
++
++static void expected_window(const uint8_t *v, uint16_t *row) {
++    for (unsigned k = 0; k < kHeadDimLocal; ++k)
++        row[k] = ref::bf(ref::e4(v[k]) * ref::power(v[512 + k / 32]));
++}
++
++struct Fixture {
++    unsigned cr = 0, source = 0, layer = 0;
++    vector<uint8_t> window_tmp, pages, packed;
++    vector<uint16_t> window_truth, pick_truth, q, tmp;
++    vector<uint32_t> table, row_pos, topk;
++    vector<int32_t> idx;
++    Inputs e{};
++};
++
++static void init_fixture(Fixture &f, unsigned cr, unsigned layer, unsigned source) {
++    f.cr = cr;
++    f.layer = layer;
++    f.source = source;
++    const unsigned span = uint32_t(kWindow - 1) + kTestCnt;
++    f.window_tmp.resize(size_t(span) * kWindowBytesLocal);
++    f.window_truth.resize(size_t(span) * kHeadDimLocal);
++    for (unsigned j = 0; j < span; ++j) {
++        const unsigned pos = kTestP0 - uint32_t(kWindow - 1) + j;
++        make_window(f.window_tmp.data() + size_t(j) * kWindowBytesLocal, pos);
++        expected_window(f.window_tmp.data() + size_t(j) * kWindowBytesLocal,
++                        f.window_truth.data() + size_t(j) * kHeadDimLocal);
++    }
++    f.pages.assign(size_t(kPageCount) * HM_KV_PAGE_BYTES, 0);
++    for (unsigned page = 0; page < kPageCount; ++page) {
++        for (unsigned row = 0; row < HM_PAGE_ROWS; ++row) {
++            uint8_t *lat = f.pages.data() + size_t(page) * HM_KV_PAGE_BYTES +
++                           size_t(row) * HM_LATENT_BYTES;
++            for (unsigned k = 0; k < 256; ++k)
++                lat[k] = uint8_t((page * 131u + row * 17u + k * 7u) & 0xffu);
++            for (unsigned k = 256; k < 288; ++k)
++                lat[k] = uint8_t(1u + (page * 13u + row * 5u + k) % 120u);
++        }
++    }
++    f.table.assign(kPageTableStride, UINT32_MAX);
++    for (unsigned p = 0; p < kPageCount; ++p) f.table[p] = p;
++    f.pick_truth.resize(size_t(kMaxPicksLocal) * kHeadDimLocal);
++    const unsigned ratio = source == HM_SOURCE_20 ? 1u : 2u;
++    const unsigned rows_per_page = uint32_t(kWindow) / ratio;
++    for (unsigned g = 0; g < kMaxPicksLocal; ++g) {
++        const unsigned logical = g / rows_per_page;
++        const uint32_t page = f.table[logical];
++        const unsigned rp = 64u * source + g % rows_per_page;
++        const uint8_t *lat = f.pages.data() + size_t(page) * HM_KV_PAGE_BYTES +
++                             size_t(rp) * HM_LATENT_BYTES;
++        uint16_t *out = f.pick_truth.data() + size_t(g) * kHeadDimLocal;
++        for (unsigned d = 0; d < kHeadDimLocal; ++d)
++            out[d] = ref::bf(ref::e2(lat[d / 2] >> (4 * (d % 2))) *
++                             ref::e4(lat[256 + d / 16]));
++    }
++    f.row_pos.resize(kTestCnt);
++    for (unsigned i = 0; i < kTestCnt; ++i) f.row_pos[i] = kTestP0 + i;
++    f.topk.resize(size_t(kTestCnt) * kIndexTopK);
++    for (unsigned r = 0; r < kTestCnt; ++r)
++        for (unsigned t = 0; t < kIndexTopK; ++t)
++            f.topk[size_t(r) * kIndexTopK + t] = t;
++    f.q.assign(size_t(kTestCnt) * kHeadDimLocal, uint16_t(0));
++    f.packed.assign(size_t(kTestCnt) * kWindowBytesLocal, uint8_t(0));
++    const size_t max_tmp_rows =
++        size_t(kTestChunks) * (size_t(kRollKvRows) + size_t(kTestRows) * kIndexTopK);
++    f.tmp.assign(max_tmp_rows * kHeadDimLocal, uint16_t(0x7fc0));
++    f.idx.assign(size_t(kTestCnt) * kStride, int32_t(-999));
++    for (unsigned off = 0; off < kTestCnt; off += kTestRows) {
++        const LongKvBatch batch(kTestP0 + off, kTestCnt - off, cr);
++        CHECK(batch.rows == kTestRows);
++        CHECK(batch.span == kRollKvRows);
++        CHECK(batch.max_picks == kMaxPicksLocal);
++        CHECK(batch.stride == kStride);
++        CHECK(batch.row(0).windows == kWindowCols);
++        CHECK(batch.row(0).picks == kPickCols);
++        CHECK(batch.slots() == roll_kv_slots(batch));
++        CHECK(batch.slots() == kRollKvRows + kTestRows * kMaxPicksLocal);
++    }
++    CHECK(size_t(kRollKvRows) + size_t(kTestRows) * kMaxPicksLocal == 32959u);
++    f.e.tmp_bf16 = f.tmp.data();
++    f.e.attn_idx_batch = f.idx.data();
++    f.e.window_tmp = f.window_tmp.data();
++    f.e.kv_pages = f.pages.data();
++    f.e.page_table_dev = f.table.data();
++    f.e.kv_page_slot_count = kPageCount;
++    f.e.topk_pos = f.topk.data();
++    f.e.q_buf = f.q.data();
++    f.e.row_pos_dev = f.row_pos.data();
++    f.e.attn_packed = f.packed.data();
++    f.e.sink = 0.f;
++    g_window_truth = f.window_truth;
++    g_pick_truth = f.pick_truth;
++    g_topk_fixture = f.topk;
++    g_p0 = kTestP0;
++    g_cnt = kTestCnt;
++    g_cr = cr;
++    g_layer = layer;
++    g_sink_ptr = &f.e.sink;
++}
++
++static void poison(Fixture &f) {
++    std::fill(f.tmp.begin(), f.tmp.end(), uint16_t(0x7fc0));
++    std::fill(f.idx.begin(), f.idx.end(), int32_t(-999));
++}
++
++struct Stats {
++    unsigned attempts = 0, consumers = 0, post_failure = 0;
++    unsigned long long grid_calls = 0, grid_blocks = 0;
++    unsigned long long bad_window = 0, bad_pick = 0, bad_pos = 0;
++    unsigned long long checked_window = 0, checked_pick = 0;
++    unsigned sync = 0, get_calls = 0, device_errors = 0;
++    bool failed_launch = false, error_cleared = false;
++    unsigned grid_n = 0;
++    unsigned grid_x[4]{}, grid_y[4]{};
++};
++
++static void reset_stats(unsigned fail_at, bool sticky) {
++    launch_attempts = 0;
++    launch_fail_at = fail_at;
++    failed_launch = false;
++    launch_errors = 0;
++    grid_calls = 0;
++    grid_blocks = 0;
++    grid_log_n = 0;
++    for (unsigned i = 0; i < 4; ++i) {
++        grid_x_log[i] = 0;
++        grid_y_log[i] = 0;
++    }
++    hip_get_last_error_calls = 0;
++    sync_calls = 0;
++    sim_last_error = hipSuccess;
++    g_consumer_calls = 0;
++    g_post_failure_consumers = 0;
++    g_bad_window = 0;
++    g_bad_pick = 0;
++    g_bad_pos = 0;
++    g_checked_window = 0;
++    g_checked_pick = 0;
++    g_sticky_consumer = sticky;
++}
++
++static Stats snapshot() {
++    Stats s;
++    s.attempts = launch_attempts;
++    s.consumers = g_consumer_calls;
++    s.post_failure = g_post_failure_consumers;
++    s.grid_calls = grid_calls;
++    s.grid_blocks = grid_blocks;
++    s.grid_n = grid_log_n;
++    for (unsigned i = 0; i < 4; ++i) {
++        s.grid_x[i] = grid_x_log[i];
++        s.grid_y[i] = grid_y_log[i];
++    }
++    s.bad_window = g_bad_window;
++    s.bad_pick = g_bad_pick;
++    s.bad_pos = g_bad_pos;
++    s.checked_window = g_checked_window;
++    s.checked_pick = g_checked_pick;
++    s.sync = sync_calls;
++    s.get_calls = hip_get_last_error_calls;
++    s.device_errors = launch_errors;
++    s.failed_launch = failed_launch;
++    s.error_cleared = sim_last_error == hipSuccess;
++    return s;
++}
++
++struct Mode {
++    const char *name;
++    bool stable;
++    bool reuse;
++    bool selected;
++    bool roll;
++};
++
++static void expected_grid(const Fixture &f, bool selected, bool reuse_arg, unsigned chunk,
++                          unsigned &x, unsigned &y) {
++    const unsigned off = chunk * kTestRows;
++    const LongKvBatch batch(kTestP0 + off, kTestCnt - off, f.cr);
++    const bool roll = !selected;
++    const uint32_t windows =
++        roll && chunk != 0 ? 1u : (batch.span + batch.rows - 1) / batch.rows;
++    x = (reuse_arg ? 0u : batch.max_picks) + windows;
++    y = batch.rows;
++}
++
++static unsigned long long expected_blocks(const Fixture &f, bool selected, bool reuse_arg,
++                                          unsigned chunks) {
++    unsigned long long total = 0;
++    for (unsigned c = 0; c < chunks; ++c) {
++        unsigned x = 0, y = 0;
++        expected_grid(f, selected, reuse_arg, c, x, y);
++        total += uint64_t(x) * y;
++    }
++    return total;
++}
++
++static void check_grid_dims(const Fixture &f, const Mode &m, const Stats &s, unsigned chunks) {
++    CHECK(s.grid_n == chunks);
++    for (unsigned c = 0; c < chunks; ++c) {
++        unsigned x = 0, y = 0;
++        expected_grid(f, m.selected, m.selected && m.reuse, c, x, y);
++        CHECK(s.grid_x[c] == x);
++        CHECK(s.grid_y[c] == y);
++    }
++}
++
++static void check_success(const Fixture &f, const Mode &m, const Stats &s, const char *tag) {
++    std::printf("%s cr=%u %s attempts=%u grid_calls=%llu blocks=%llu consumers=%u "
++                "checked_window=%llu checked_pick=%llu sync=%u\n",
++                tag, f.cr, m.name, s.attempts, s.grid_calls, s.grid_blocks, s.consumers,
++                s.checked_window, s.checked_pick, s.sync);
++    CHECK(s.attempts == kTestChunks);
++    CHECK(s.grid_calls == kTestChunks);
++    CHECK(s.grid_blocks == expected_blocks(f, m.selected, m.selected && m.reuse, kTestChunks));
++    check_grid_dims(f, m, s, kTestChunks);
++    CHECK(s.consumers == kTestChunks);
++    CHECK(s.post_failure == 0);
++    CHECK(s.bad_window == 0 && s.bad_pick == 0 && s.bad_pos == 0);
++    CHECK(s.checked_window == uint64_t(kTestChunks) * kTestRows * kWindowCols);
++    CHECK(s.checked_pick == uint64_t(kTestChunks) * kTestRows * kPickCols);
++    CHECK(s.sync == 0);
++    CHECK(s.get_calls == kTestChunks);
++    CHECK(s.device_errors == 0);
++    CHECK(!s.failed_launch);
++    CHECK(s.error_cleared);
++}
++
++static void check_failure(const Fixture &f, const Mode &m, const Stats &s, unsigned fail_at,
++                          const char *tag) {
++    std::printf("%s cr=%u %s fail_at=%u attempts=%u grid_calls=%llu blocks=%llu "
++                "consumers=%u post=%u checked_window=%llu checked_pick=%llu sync=%u\n",
++                tag, f.cr, m.name, fail_at, s.attempts, s.grid_calls, s.grid_blocks,
++                s.consumers, s.post_failure, s.checked_window, s.checked_pick, s.sync);
++    CHECK(s.attempts == fail_at);
++    CHECK(s.grid_calls == fail_at - 1);
++    CHECK(s.grid_blocks == expected_blocks(f, m.selected, m.selected && m.reuse, fail_at - 1));
++    check_grid_dims(f, m, s, fail_at - 1);
++    CHECK(s.consumers == fail_at - 1);
++    CHECK(s.post_failure == 0);
++    CHECK(s.bad_window == 0 && s.bad_pick == 0 && s.bad_pos == 0);
++    CHECK(s.checked_window == uint64_t(fail_at - 1) * kTestRows * kWindowCols);
++    CHECK(s.checked_pick == uint64_t(fail_at - 1) * kTestRows * kPickCols);
++    CHECK(s.sync == 0);
++    CHECK(s.get_calls == fail_at);
++    CHECK(s.device_errors == 0);
++    CHECK(s.failed_launch);
++    CHECK(s.error_cleared);
++}
++
++static hm_engine_status_t invoke(Fixture &f, const Mode &m) {
++    return batch_test::run_batch(f.e, kTestP0, kTestCnt, m.stable, m.reuse, f.cr, f.source,
++                                 f.layer);
++}
++
++static void run_ratio(unsigned cr, unsigned layer, unsigned source) {
++    Fixture f;
++    init_fixture(f, cr, layer, source);
++    const Mode modes[] = {
++        {"rolling", false, false, false, true},
++        {"selected", true, false, true, false},
++        {"reuse", true, true, true, false},
++    };
++
++    // 1. Unchanged success: rolling, selected fresh, selected reuse.
++    for (const Mode &m : modes) {
++        if (m.reuse) continue; // reuse runs after the fresh selected prep below
++        reset_stats(0, false);
++        poison(f);
++        const auto rc = invoke(f, m);
++        CHECK(rc == HM_ENGINE_OK);
++        check_success(f, m, snapshot(), "success");
++    }
++    {
++        const Mode &m = modes[2];
++        // Reuse relies on the pick rows/indices prepared by the fresh selected run.
++        reset_stats(0, false);
++        const auto rc = invoke(f, m);
++        CHECK(rc == HM_ENGINE_OK);
++        check_success(f, m, snapshot(), "success");
++    }
++
++    // 2. Reuse: first/middle/last launch failure and retry (primed buffers kept).
++    for (unsigned fail_at = 1; fail_at <= kTestChunks; ++fail_at) {
++        for (bool sticky : {false, true}) {
++            const Mode &m = modes[2];
++            reset_stats(fail_at, sticky);
++            auto rc = invoke(f, m);
++            CHECK(rc == HM_ENGINE_E_HIP);
++            check_failure(f, m, snapshot(), fail_at, "failure");
++            reset_stats(0, false);
++            rc = invoke(f, m);
++            CHECK(rc == HM_ENGINE_OK);
++            check_success(f, m, snapshot(), "retry");
++        }
++    }
++
++    // 3. Rolling and selected-fresh: first/middle/last failure and retry.
++    for (const Mode &m : {modes[0], modes[1]}) {
++        for (unsigned fail_at = 1; fail_at <= kTestChunks; ++fail_at) {
++            for (bool sticky : {false, true}) {
++                reset_stats(fail_at, sticky);
++                poison(f);
++                auto rc = invoke(f, m);
++                CHECK(rc == HM_ENGINE_E_HIP);
++                check_failure(f, m, snapshot(), fail_at, "failure");
++                reset_stats(0, false);
++                rc = invoke(f, m);
++                CHECK(rc == HM_ENGINE_OK);
++                check_success(f, m, snapshot(), "retry");
++            }
++        }
++    }
++}
++
++int main(int argc, char **argv) {
++    if (argc > 1 && std::strcmp(argv[1], "--fail-fast") == 0) g_fail_fast = true;
++    run_ratio(2, 14, HM_SOURCE_14);
++    run_ratio(1, 20, HM_SOURCE_20);
++    std::printf("test_attn_batch_launch: checks=%d fails=%d %s\n", g_checks, g_fails,
++                g_fails ? "FAIL" : "PASS");
++    return g_fails ? 1 : 0;
++}

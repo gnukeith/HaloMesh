@@ -1,0 +1,20 @@
+--- a/combined/src/engram_io.cpp
++++ b/combined/src/engram_io.cpp
+@@ -1874,6 +1874,17 @@
+         const uint64_t block_div =
+             static_cast<uint64_t>(HM_ENGRAM_COLS_PER_RANK) * run_chunk;
+ 
++        /* Up-front validation: check every row id before any read, callback,
++         * sink write or cache lookup. Matches original BAD_LAYOUT
++         * zero-read/zero-callback behavior at the cost of one contiguous pass. */
++        if (r != nullptr) {
++            for (uint32_t idx = 0; idx < total; ++idx) {
++                if (local_rows[idx] >= r->row_limit()) {
++                    return HM_TRANSPORT_E_BAD_LAYOUT;
++                }
++            }
++        }
++
+         if (r == nullptr) {
+             /* No reader: every row must be served from Tier-0 or Tier-1. */
+             for (uint32_t idx = 0; idx < total; ++idx) {

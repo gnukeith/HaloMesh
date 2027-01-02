@@ -1,0 +1,92 @@
+--- a/runtime/src/dspine2.cpp
++++ b/runtime/src/dspine2.cpp
+@@ -777,6 +777,76 @@
+     return rows;
+ }
+ 
++// Fixed-width ordered spine merge: 3 ranks x 16 entries -> sorted top 16.
++// Returns the first live row that needs the generic path, or rows.
++[[gnu::noinline]] static uint32_t dspine2_merge_topk_ordered16_fast(
++    const uint32_t *rank_ids, const float *rank_vals, uint32_t rows, uint32_t *out_ids,
++    float *out_vals, uint32_t depth) {
++    if (!rows) return rows;
++    const uint32_t block = uint32_t(kDspine2Block);
++    constexpr uint32_t kWidth = 16u;
++    constexpr uint32_t kOut = 16u;
++    constexpr uint32_t kInputs = 3u * kWidth;
++    const size_t stride = size_t(rows) * kWidth;
++
++    // Bounded call-scoped selection scratch; wiped on every exit including early fallback.
++    uint64_t keys[kInputs];
++    struct WipeGuard {
++        uint64_t *keys;
++        size_t bytes;
++        ~WipeGuard() { explicit_bzero(keys, bytes); }
++    } wipe{keys, sizeof(keys)};
++
++    auto pack_key = [](uint32_t raw, uint32_t id) -> uint64_t {
++        const uint32_t neg_zero = (raw == 0x80000000u) ? 1u : 0u;
++        const uint32_t desc =
++            (raw ^ (0x7fffffffu & (0u - ((raw >> 31) ^ 1u)))) ^ (0u - neg_zero);
++        return (uint64_t(desc) << 32) | (uint64_t(id) << 1) | uint64_t(neg_zero);
++    };
++    auto unpack_key = [](uint64_t key, uint32_t &id, float &val) {
++        id = uint32_t((key >> 1) & 0x7fffffffu);
++        const uint32_t desc = uint32_t(key >> 32);
++        const uint32_t asc = ~desc;
++        const uint32_t cmp = (asc & 0x80000000u) ? (asc ^ 0x80000000u) : ~asc;
++        const uint32_t raw = (key & 1u) ? 0x80000000u : cmp;
++        std::memcpy(&val, &raw, sizeof(val));
++    };
++
++    for (uint32_t r0 = 0; r0 < rows; r0 += block) {
++        const uint32_t r_stop = r0 + std::min<uint32_t>(depth, rows - r0);
++        for (uint32_t r = r0; r < r_stop; ++r) {
++            uint32_t exceptional = 0u;
++            for (unsigned rank = 0; rank < 3u; ++rank) {
++                const uint32_t *ids = rank_ids + size_t(rank) * stride + size_t(r) * kWidth;
++                const float *vals = rank_vals + size_t(rank) * stride + size_t(r) * kWidth;
++                for (uint32_t i = 0; i < kWidth; ++i) {
++                    uint32_t raw = 0;
++                    std::memcpy(&raw, &vals[i], sizeof(raw));
++                    const uint32_t id = ids[i];
++                    const uint32_t exp = raw & 0x7f800000u;
++                    const uint32_t mant = raw & 0x007fffffu;
++                    exceptional |= (id >> 31) | uint32_t(exp == 0x7f800000u) |
++                                   (uint32_t(exp == 0u) & uint32_t(mant != 0u));
++                    keys[rank * kWidth + i] = pack_key(raw, id);
++                }
++            }
++            // Sentinels, high IDs, nonfinite and subnormal values use the generic path.
++            if (exceptional) return r;
++
++            std::nth_element(keys, keys + kOut, keys + kInputs);
++            std::sort(keys, keys + kOut);
++            for (uint32_t i = 0; i < kOut; ++i) {
++                uint32_t id = 0;
++                float v = 0.f;
++                unpack_key(keys[i], id, v);
++                out_ids[size_t(r) * kOut + i] = id;
++                out_vals[size_t(r) * kOut + i] = v;
++            }
++        }
++    }
++    return rows;
++}
++
+ void dspine2_merge_topk(const uint32_t *rank_ids, const float *rank_vals, uint32_t rows,
+                         uint32_t k_per_rank, uint32_t k_out, uint32_t *out_ids, float *out_vals,
+                         bool ordered, uint32_t max_depth) {
+@@ -796,7 +866,11 @@
+         return dspine2_merge_topk_unordered_fast(rank_ids, rank_vals, rows, k_per_rank, k_out,
+                                                   out_ids, out_vals, start, max_depth);
+     };
+-    const uint32_t first = merge_run(0);
++    const uint32_t first =
++        ordered && k_per_rank == 16u && k_out == 16u
++            ? dspine2_merge_topk_ordered16_fast(rank_ids, rank_vals, rows, out_ids, out_vals,
++                                                depth)
++            : merge_run(0);
+     if (first == rows) return;
+     const size_t stride = size_t(rows) * k_per_rank;
+     auto pack_key = [](float val, uint32_t id) -> uint64_t {

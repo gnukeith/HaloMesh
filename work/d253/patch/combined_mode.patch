@@ -1,0 +1,37 @@
+--- /tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/d165/host.cpp	2026-12-30 13:10:06.119105334 +0000
++++ src/host_combined.cpp	2026-12-30 14:28:22.073938687 +0000
+@@ -114,6 +114,18 @@
+              bool cancel_emit=false, fill256=false; };
+ static Cfg cfg_for(unsigned step) {
+     Cfg c; std::string_view m=g_mode;
++    if (m=="d253_combined") {
++        if (step==1) { c.decode=2; c.prefill=1; c.per_run=4; c.spec=true; }
++        else if (step==2) { c.decode=2; c.prefill=0; c.per_run=4; c.spec=true; }
++        else if (step==3) { c.decode=2; c.cancel=1; c.per_run=4; c.spec=true; }
++        else { c.decode=2; c.prefill=0; c.per_run=4; c.spec=true; }
++        return c;
++    }
++    if (m=="d253_healthy") {
++        if (step==1) { c.decode=2; c.prefill=1; c.per_run=4; c.spec=true; }
++        else { c.decode=2; c.per_run=4; c.spec=true; }
++        return c;
++    }
+     if (m=="spec1") c.decode=1;
+     else if (m=="spec4"||m=="throw_mid") c.decode=4;
+     else if (m=="split_mixed") { c.decode=24; c.prefill=1; }
+@@ -358,6 +370,7 @@
+     std::string mode(g_mode);
+     unsigned steps=1;
+     if (mode.rfind("reentry",0)==0) steps=2;
++    if (mode=="d253_combined" || mode=="d253_healthy") steps=4;
+     if (mode=="manygens") steps=257;
+     if (mode=="manygens_prefill") steps=258;
+     if (const char *v=std::getenv("STEPS"); v && *v) steps=unsigned(std::atoi(v));
+@@ -374,6 +387,7 @@
+         int c0=g_calls,a0=g_ack,r0=g_refused,p0=g_prefill_calls;
+         hm_step_batch_t batch{i};
+         int status=hm_engine_step_batch(&e,&batch,cb,nullptr);
++        if ((mode=="d253_combined" || mode=="d253_healthy") && status!=0) e.fabric_fatal.store(false); // supervisor retry in same synthetic run
+         unsigned committed=0, pref_hist=0;
+         std::string per="[";
+         for (unsigned j=0;j<HM_STEP_MAX_SLOTS;++j) {

@@ -1,0 +1,11 @@
+--- a/work/d285/cand_dspine2.cpp
++++ b/work/d285/cand_dspine2.cpp
+@@ -834,7 +834,7 @@
+             if (exceptional) return r;
+ 
+             std::nth_element(keys, keys + kOut, keys + kInputs);
+-            std::sort(keys, keys + kOut);
++            std::sort(keys, keys + kOut, [](uint64_t a, uint64_t b) { return a > b; });
+             for (uint32_t i = 0; i < kOut; ++i) {
+                 uint32_t id = 0;
+                 float v = 0.f;

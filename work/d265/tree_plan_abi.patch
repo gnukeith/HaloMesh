@@ -1,0 +1,197 @@
+--- a/runtime/src/runtime_internal.hpp
++++ b/runtime/src/runtime_internal.hpp
+@@ -122,6 +122,7 @@
+               size_t(kMaxRows) * 2u * sizeof(uint32_t));
+ constexpr uint32_t kSpecMaxDrafts = 512;
+ constexpr uint32_t kSpecMaxRows = kSpecMaxDrafts + 1;
++constexpr uint32_t kTreePlanMaxRows = 16;
+ /* Adaptive multi-sequence drafting throttles on accepted drafts, not emitted
+  * tokens (ema_accept includes the always-emitted bonus token). */
+ constexpr float kDraftBackoffEma = 1.25f;
+@@ -263,9 +264,10 @@
+                   size_t(kAttnBatchWidth),
+               "attention batch index width");
+ constexpr uint32_t kPrefillRing = 2u;
+-constexpr uint32_t kPlanHeaderWords = 18;
++constexpr uint32_t kPlanHeaderWords = 19;
+ constexpr uint32_t kPlanSlotWords = 27;
+-constexpr uint32_t kMaxPlanWords = kPlanHeaderWords + kPlanSlotWords*HM_STEP_MAX_SLOTS + 7*kMaxRows;
++constexpr uint32_t kMaxPlanWords =
++    kPlanHeaderWords + kPlanSlotWords*HM_STEP_MAX_SLOTS + 7*kMaxRows + 2*kTreePlanMaxRows;
+ constexpr unsigned kHeadChunkRows = 256;
+ constexpr size_t kIndexLogitsBytes = 128u << 20;
+ static_assert(size_t(kDsparkSlots)*kMtpBlock*43104*4 <= kIndexLogitsBytes);
+@@ -842,6 +844,12 @@
+     uint32_t total_prompt_tokens = 0, late_flags = 0, draft_source = 0, prefix_start = 0;
+     bool deferred = false;
+ };
++struct TreeRowMeta {
++    uint16_t parent = UINT16_MAX; /* row index; UINT16_MAX is the single root */
++    uint16_t depth = 0;
++    uint16_t rank = 0;            /* verifier owner rank 0..2 */
++    uint16_t mask = 0;            /* bit j = tree row j is self or an ancestor */
++};
+ struct StepPlan {
+     uint64_t step_id = 0;
+     uint64_t kv_generation = 0;
+@@ -853,6 +861,10 @@
+     uint32_t n_image_rows = 0;
+     uint32_t spec_verify = 0;
+     uint32_t spec_replay = 0;
++    /* Explicit tree-row ABI for one slot. Row i carries parent/depth/rank/mask;
++     * the existing linear rows and tree_lo/tree_hi remain the unchanged path. */
++    uint32_t tree_plan = 0;
++    std::vector<TreeRowMeta> tree_rows;
+     // Each slot owns token_count - 1 drafts at its first row offset. The bonus row is unused.
+     uint32_t spec_drafts[kSpecCompMaxRows] = {};
+     std::vector<SlotMeta> slots;
+@@ -860,9 +872,10 @@
+     void clear() {
+         rows.clear();
+         slots.clear();
++        tree_rows.clear();
+         prefix_pins = {};
+         step_id = kv_generation = flags = tree_lo = tree_hi = 0;
+-        n_image_rows = spec_verify = spec_replay = 0;
++        n_image_rows = spec_verify = spec_replay = tree_plan = 0;
+         std::fill_n(spec_drafts,kSpecCompMaxRows,0);
+     }
+ };
+@@ -1972,6 +1985,7 @@
+ hm_engine_status_t workspace_init(Engine &e);
+ bool workspace_free(Engine &e);
+ bool valid_spec_batch(const StepPlan &plan);
++bool valid_tree_spec_batch(const StepPlan &plan);
+ hm_engine_status_t step_plan_build(Engine &e, const hm_step_batch_t &batch, StepPlan &plan);
+ hm_engine_status_t step_plan_broadcast(Engine &e, StepPlan &plan, bool is_rank0);
+ hm_engine_status_t plan_build_words(const StepPlan &plan, std::vector<uint32_t> &words);
+--- a/runtime/src/engine.cpp
++++ b/runtime/src/engine.cpp
+@@ -1503,6 +1503,9 @@
+     words.clear();
+     if (plan.rows.size() > kMaxRows || plan.slots.size() > HM_STEP_MAX_SLOTS ||
+         (plan.spec_verify && plan.rows.size() > kSpecBatchRows)) return HM_ENGINE_E_CAPACITY;
++    if (plan.tree_plan > 1u ||
++        (plan.tree_plan && plan.tree_rows.size() != plan.rows.size()))
++        return HM_ENGINE_E_INVALID;
+     push32(words, kPlanMagic);
+     push32(words, 0); /* total words, patched below */
+     push32(words, uint32_t(plan.step_id));
+@@ -1517,6 +1520,7 @@
+     push32(words, plan.n_image_rows);
+     push32(words, plan.spec_verify);
+     push32(words, plan.spec_replay);
++    push32(words, plan.tree_plan);
+     for (auto pins : plan.prefix_pins) {
+         push32(words,uint32_t(pins));
+         push32(words,uint32_t(pins >> 32));
+@@ -1561,6 +1565,12 @@
+         push32(words, r.image_embed_row);
+         push32(words, r.flags);
+     }
++    if (plan.tree_plan) {
++        for (const auto &tr : plan.tree_rows) {
++            push32(words, uint32_t(tr.parent) | (uint32_t(tr.depth) << 16));
++            push32(words, uint32_t(tr.rank) | (uint32_t(tr.mask) << 16));
++        }
++    }
+     words[1] = uint32_t(words.size());
+     return HM_ENGINE_OK;
+ }
+@@ -1595,6 +1605,43 @@
+     return decodes && base == plan.rows.size();
+ }
+ 
++/* First tree ABI gate: one active slot, <=16 rows, explicit parent/depth/rank/mask,
++ * duplicate sibling positions allowed only when equal to slot.pos+depth. Execution
++ * remains guarded in forward_execute until the tree bank/verifier is wired. */
++bool valid_tree_spec_batch(const StepPlan &plan) {
++    const size_t n = plan.rows.size();
++    if (plan.slots.size() != 1 || !n || n > kTreePlanMaxRows ||
++        plan.tree_rows.size() != n || plan.n_image_rows || !plan.spec_verify) return false;
++    const auto &slot = plan.slots[0];
++    if (slot.kind || slot.token_count != n || slot.pos >= HM_CONTEXT_MAX ||
++        n > HM_CONTEXT_MAX - slot.pos) return false;
++    uint32_t roots = 0;
++    for (unsigned i = 0; i < n; ++i) {
++        const auto &row = plan.rows[i];
++        const auto &tr = plan.tree_rows[i];
++        if (row.seq_id != slot.seq_id || row.slot_index != 0u || row.kind ||
++            row.token_id >= uint32_t(kVocab) || tr.rank >= 3u ||
++            tr.depth >= kTreePlanMaxRows || row.abs_pos != slot.pos + tr.depth)
++            return false;
++        if (tr.parent == UINT16_MAX) {
++            if (i != 0u || tr.depth != 0u || roots++) return false;
++        } else {
++            if (tr.parent >= i || tr.parent >= n ||
++                tr.depth != uint32_t(plan.tree_rows[tr.parent].depth) + 1u)
++                return false;
++        }
++        uint16_t anc = uint16_t(1u << i);
++        uint16_t p = tr.parent;
++        for (unsigned steps = 0; p != UINT16_MAX; ++steps) {
++            if (steps >= n || p >= i || p >= n) return false;
++            anc = uint16_t(anc | uint16_t(1u << p));
++            p = plan.tree_rows[p].parent;
++        }
++        if (tr.mask != anc) return false;
++    }
++    return roots == 1u;
++}
++
+ void plan_parse_words(const std::vector<uint32_t> &words, StepPlan &plan) {
+     plan.clear();
+     size_t i = 0;
+@@ -1613,13 +1660,17 @@
+     plan.n_image_rows = rd32(words, i);
+     plan.spec_verify = rd32(words, i);
+     plan.spec_replay = rd32(words, i);
++    plan.tree_plan = rd32(words, i);
+     for (auto &pins : plan.prefix_pins) {
+         pins = rd32(words,i);
+         pins |= uint64_t(rd32(words,i)) << 32;
+     }
+     if (nslots > HM_STEP_MAX_SLOTS || nrows > kMaxRows || plan.spec_verify > 1 ||
+-        total != kPlanHeaderWords + nslots*kPlanSlotWords + nrows*(7+plan.spec_verify) ||
+-        (plan.spec_verify && (!nrows || nrows > (nslots == 1 ? kSpecMaxRows : kSpecBatchRows) || !nslots))) {
++        plan.tree_plan > 1 ||
++        total != kPlanHeaderWords + nslots*kPlanSlotWords + nrows*(7+plan.spec_verify) +
++                     (plan.tree_plan ? nrows*2 : 0) ||
++        (plan.spec_verify && (!nrows || nrows > (nslots == 1 ? kSpecMaxRows : kSpecBatchRows) || !nslots)) ||
++        (plan.tree_plan && (!nrows || nrows > kTreePlanMaxRows))) {
+         plan.clear();
+         return;
+     }
+@@ -1680,7 +1731,19 @@
+         rp.image_embed_row = rd32(words, i);
+         rp.flags = rd32(words, i);
+     }
+-    if (plan.spec_verify && nslots > 1 && !valid_spec_batch(plan)) plan.clear();
++    if (plan.tree_plan) {
++        plan.tree_rows.resize(nrows);
++        for (uint32_t r = 0; r < nrows; ++r) {
++            uint32_t a = rd32(words, i), b = rd32(words, i);
++            plan.tree_rows[r].parent = uint16_t(a & 0xffffu);
++            plan.tree_rows[r].depth = uint16_t(a >> 16);
++            plan.tree_rows[r].rank = uint16_t(b & 0xffffu);
++            plan.tree_rows[r].mask = uint16_t(b >> 16);
++        }
++        if (!valid_tree_spec_batch(plan)) plan.clear();
++    } else if (plan.spec_verify && nslots > 1 && !valid_spec_batch(plan)) {
++        plan.clear();
++    }
+ }
+ 
+ // Rebalance at verification time because the scheduler can admit new slots,
+--- a/runtime/src/forward.cpp
++++ b/runtime/src/forward.cpp
+@@ -2761,6 +2761,9 @@
+     auto &plan = e.plan;
+     uint32_t rows = uint32_t(plan.rows.size());
+     if (rows > uint32_t(kMaxRows)) return HM_ENGINE_E_CAPACITY;
++    /* Tree-plan ABI is representable and validated; fail fast until the tree
++     * bank builder, commit walk and journal wiring are integrated. */
++    if (plan.tree_plan) return HM_ENGINE_E_PROTOCOL;
+     const bool multi = plan.spec_verify && plan.slots.size() > 1;
+     if (multi && !valid_spec_batch(plan)) return HM_ENGINE_E_PROTOCOL;
+     if (plan.spec_verify && !multi) {

@@ -1,0 +1,7478 @@
+{
+ "inputs": {
+  "host_mode": "d253_healthy",
+  "frames_bytes": 16599
+ },
+ "v5": {
+  "returncode": 0,
+  "verdict": "clean",
+  "capture_validity": "valid",
+  "validation_errors": 0,
+  "loss_findings": 0,
+  "unknown_findings": 0,
+  "performance_eligible": true,
+  "block_codes": [],
+  "accounting": {
+   "000000000000002a": {
+    "schema": "v2",
+    "step_frames": 4,
+    "scope": "all_recorded_steps",
+    "accounting_complete": true,
+    "committed_tokens": 32,
+    "completed_committed": 32,
+    "interrupted_committed": 0,
+    "prefill_committed": 1,
+    "total_committed": 33,
+    "committed_tokens_run_total": 33,
+    "interrupted_census": {
+     "streams": 0,
+     "committed": 0,
+     "accepted": 0,
+     "refused": 0,
+     "suppressed": 0,
+     "unattempted": 0,
+     "unknown": 0,
+     "accepted_uncommitted": 0
+    },
+    "prefill_census": {
+     "streams": 1,
+     "committed": 1,
+     "accepted": 1,
+     "refused": 0,
+     "suppressed": 0,
+     "unattempted": 0,
+     "unknown": 0,
+     "accepted_uncommitted": 0
+    },
+    "accepted_uncommitted": 0,
+    "unknown_callbacks": 0,
+    "callbacks_invoked": 33,
+    "emitted_tokens_delivery_accepted": 32,
+    "delivery_accepted_total": 33,
+    "refused_tokens": 0,
+    "delivery_refused_total": 0,
+    "suppressed_tokens": 0,
+    "delivery_suppressed_total": 0,
+    "unattempted_tokens": 0,
+    "delivery_unattempted_total": 0,
+    "unattributed_commits_recorded": 0,
+    "unattributed_commits_unknown": 0,
+    "unknown_records": 0,
+    "failed_without_observed": 0,
+    "cancelled_records": 0,
+    "unknown_record_outcomes": {
+     "failed": 0,
+     "cancelled": 0
+    },
+    "unknown_fields": [],
+    "steps_without_telemetry_record": false,
+    "prefill_only_steps": false,
+    "engine_step_counter_last_record": 4,
+    "engine_step_counter_terminal": 4,
+    "callback_ms": 3.3,
+    "callback_ms_source": "terminal_frame"
+   }
+  }
+ },
+ "per_step": [
+  {
+   "step": 1,
+   "return_status": 0,
+   "host": {
+    "committed": 9,
+    "accepted_uncommitted": 0,
+    "calls": 9,
+    "accepted": 9,
+    "refused": 0,
+    "unknown": 0,
+    "prefill_committed": 1
+   },
+   "frames": {
+    "committed_total": 9,
+    "completed_committed": 8,
+    "interrupted_committed": 0,
+    "prefill_committed": 1,
+    "accepted_uncommitted": 0,
+    "failed_observed_au": 0,
+    "calls": 9,
+    "accepted": 9,
+    "refused": 0,
+    "unknown": 0
+   },
+   "match": {
+    "committed": true,
+    "accepted_uncommitted": true,
+    "failed_observed_au": true,
+    "prefill_committed": true,
+    "calls": true,
+    "accepted": true,
+    "refused": true,
+    "unknown": true
+   },
+   "ok": true
+  },
+  {
+   "step": 2,
+   "return_status": 0,
+   "host": {
+    "committed": 8,
+    "accepted_uncommitted": 0,
+    "calls": 8,
+    "accepted": 8,
+    "refused": 0,
+    "unknown": 0,
+    "prefill_committed": 0
+   },
+   "frames": {
+    "committed_total": 8,
+    "completed_committed": 8,
+    "interrupted_committed": 0,
+    "prefill_committed": 0,
+    "accepted_uncommitted": 0,
+    "failed_observed_au": 0,
+    "calls": 8,
+    "accepted": 8,
+    "refused": 0,
+    "unknown": 0
+   },
+   "match": {
+    "committed": true,
+    "accepted_uncommitted": true,
+    "failed_observed_au": true,
+    "prefill_committed": true,
+    "calls": true,
+    "accepted": true,
+    "refused": true,
+    "unknown": true
+   },
+   "ok": true
+  },
+  {
+   "step": 3,
+   "return_status": 0,
+   "host": {
+    "committed": 8,
+    "accepted_uncommitted": 0,
+    "calls": 8,
+    "accepted": 8,
+    "refused": 0,
+    "unknown": 0,
+    "prefill_committed": 0
+   },
+   "frames": {
+    "committed_total": 8,
+    "completed_committed": 8,
+    "interrupted_committed": 0,
+    "prefill_committed": 0,
+    "accepted_uncommitted": 0,
+    "failed_observed_au": 0,
+    "calls": 8,
+    "accepted": 8,
+    "refused": 0,
+    "unknown": 0
+   },
+   "match": {
+    "committed": true,
+    "accepted_uncommitted": true,
+    "failed_observed_au": true,
+    "prefill_committed": true,
+    "calls": true,
+    "accepted": true,
+    "refused": true,
+    "unknown": true
+   },
+   "ok": true
+  },
+  {
+   "step": 4,
+   "return_status": 0,
+   "host": {
+    "committed": 8,
+    "accepted_uncommitted": 0,
+    "calls": 8,
+    "accepted": 8,
+    "refused": 0,
+    "unknown": 0,
+    "prefill_committed": 0
+   },
+   "frames": {
+    "committed_total": 8,
+    "completed_committed": 8,
+    "interrupted_committed": 0,
+    "prefill_committed": 0,
+    "accepted_uncommitted": 0,
+    "failed_observed_au": 0,
+    "calls": 8,
+    "accepted": 8,
+    "refused": 0,
+    "unknown": 0
+   },
+   "match": {
+    "committed": true,
+    "accepted_uncommitted": true,
+    "failed_observed_au": true,
+    "prefill_committed": true,
+    "calls": true,
+    "accepted": true,
+    "refused": true,
+    "unknown": true
+   },
+   "ok": true
+  }
+ ],
+ "totals": {
+  "host_committed": 33,
+  "frame_committed": 33,
+  "host_accepted_uncommitted": 0,
+  "frame_accepted_uncommitted": 0,
+  "host_failed_observed_au": 0,
+  "frame_failed_observed_au": 0,
+  "host_prefill_committed": 1,
+  "frame_prefill_committed": 1,
+  "host_calls": 33,
+  "frame_calls": 33,
+  "host_accepted": 33,
+  "frame_accepted": 33,
+  "host_refused": 0,
+  "frame_refused": 0,
+  "host_unknown": 0,
+  "frame_unknown": 0,
+  "drain_committed": 33,
+  "drain_au": 0,
+  "drain_calls": 33,
+  "drain_unknown": 0
+ },
+ "tape_rows": [
+  {
+   "step": 1,
+   "want": {
+    "engine_callback": 9,
+    "accepted_callbacks": 9,
+    "unknown_callbacks": 0,
+    "target_commit": 9,
+    "append_failure": 0,
+    "stream_cancelled": 0
+   },
+   "got": {
+    "engine_callback": 9,
+    "accepted_callbacks": 9,
+    "unknown_callbacks": 0,
+    "target_commit": 9,
+    "append_failure": 0,
+    "stream_cancelled": 0
+   },
+   "ok": true
+  },
+  {
+   "step": 2,
+   "want": {
+    "engine_callback": 8,
+    "accepted_callbacks": 8,
+    "unknown_callbacks": 0,
+    "target_commit": 8,
+    "append_failure": 0,
+    "stream_cancelled": 0
+   },
+   "got": {
+    "engine_callback": 8,
+    "accepted_callbacks": 8,
+    "unknown_callbacks": 0,
+    "target_commit": 8,
+    "append_failure": 0,
+    "stream_cancelled": 0
+   },
+   "ok": true
+  },
+  {
+   "step": 3,
+   "want": {
+    "engine_callback": 8,
+    "accepted_callbacks": 8,
+    "unknown_callbacks": 0,
+    "target_commit": 8,
+    "append_failure": 0,
+    "stream_cancelled": 0
+   },
+   "got": {
+    "engine_callback": 8,
+    "accepted_callbacks": 8,
+    "unknown_callbacks": 0,
+    "target_commit": 8,
+    "append_failure": 0,
+    "stream_cancelled": 0
+   },
+   "ok": true
+  },
+  {
+   "step": 4,
+   "want": {
+    "engine_callback": 8,
+    "accepted_callbacks": 8,
+    "unknown_callbacks": 0,
+    "target_commit": 8,
+    "append_failure": 0,
+    "stream_cancelled": 0
+   },
+   "got": {
+    "engine_callback": 8,
+    "accepted_callbacks": 8,
+    "unknown_callbacks": 0,
+    "target_commit": 8,
+    "append_failure": 0,
+    "stream_cancelled": 0
+   },
+   "ok": true
+  }
+ ],
+ "events": {
+  "allow_request": "req-syn-allow",
+  "deny_request": "req-syn-deny",
+  "first": {
+   "engine_callback": {
+    "step": 1,
+    "ordinal": 0,
+    "time_ns": 1000100000
+   },
+   "first_reasoning": {
+    "step": 1,
+    "ordinal": 1,
+    "time_ns": 1000200000
+   },
+   "first_visible_response": {
+    "step": 1,
+    "ordinal": 10,
+    "time_ns": 1001100000
+   },
+   "tool_request": {
+    "step": 1,
+    "ordinal": 20,
+    "time_ns": 1002100000
+   },
+   "guard_decision": {
+    "step": 1,
+    "ordinal": 21,
+    "time_ns": 1002200000
+   },
+   "guarded_tool_receipt": {
+    "step": 1,
+    "ordinal": 22,
+    "time_ns": 1002300000
+   },
+   "tool_execution": {
+    "step": 1,
+    "ordinal": 23,
+    "time_ns": 1002400000
+   },
+   "tool_result_receipt": {
+    "step": 1,
+    "ordinal": 24,
+    "time_ns": 1002500000
+   },
+   "ingestion": {
+    "step": 1,
+    "ordinal": 25,
+    "time_ns": 1002600000
+   },
+   "resumed_engine_generation": {
+    "step": 4,
+    "ordinal": 58,
+    "time_ns": 1005900000
+   },
+   "resumed_visible_answer": {
+    "step": 4,
+    "ordinal": 75,
+    "time_ns": 1007600000
+   },
+   "completion": {
+    "step": 4,
+    "ordinal": 76,
+    "time_ns": 1007700000
+   }
+  },
+  "deny": {},
+  "missing_allow": [],
+  "missing_deny": [],
+  "checks": [
+   {
+    "name": "order.engine_callback",
+    "ok": true,
+    "detail": "0 <= -1"
+   },
+   {
+    "name": "order.first_reasoning",
+    "ok": true,
+    "detail": "1 <= 0"
+   },
+   {
+    "name": "order.first_visible_response",
+    "ok": true,
+    "detail": "10 <= 1"
+   },
+   {
+    "name": "order.tool_request",
+    "ok": true,
+    "detail": "20 <= 10"
+   },
+   {
+    "name": "order.guard_decision",
+    "ok": true,
+    "detail": "21 <= 20"
+   },
+   {
+    "name": "order.guarded_tool_receipt",
+    "ok": true,
+    "detail": "22 <= 21"
+   },
+   {
+    "name": "order.tool_execution",
+    "ok": true,
+    "detail": "23 <= 22"
+   },
+   {
+    "name": "order.tool_result_receipt",
+    "ok": true,
+    "detail": "24 <= 23"
+   },
+   {
+    "name": "order.ingestion",
+    "ok": true,
+    "detail": "25 <= 24"
+   },
+   {
+    "name": "order.resumed_engine_generation",
+    "ok": true,
+    "detail": "58 <= 25"
+   },
+   {
+    "name": "order.resumed_visible_answer",
+    "ok": true,
+    "detail": "75 <= 58"
+   },
+   {
+    "name": "order.completion",
+    "ok": true,
+    "detail": "76 <= 75"
+   },
+   {
+    "name": "order.reason_before_visible",
+    "ok": true,
+    "detail": "{'step': 1, 'ordinal': 1, 'time_ns': 1000200000} {'step': 1, 'ordinal': 10, 'time_ns': 1001100000}"
+   },
+   {
+    "name": "order.first_reasoning_step",
+    "ok": true,
+    "detail": "{'step': 1, 'ordinal': 1, 'time_ns': 1000200000}"
+   },
+   {
+    "name": "order.first_visible_step",
+    "ok": true,
+    "detail": "{'step': 1, 'ordinal': 10, 'time_ns': 1001100000}"
+   },
+   {
+    "name": "allow.guard_final",
+    "ok": true,
+    "detail": "{'arm': 'd253', 'repeat': 0, 'request': 'req-syn-allow', 'stream': 0, 'step': 1, 'slot': None, 'rank': 0, 'domain': 'caller', 'time_ns': 1002200000, 'kind': 'guard_decision', 'ordinal': 21, 'count': 1, 'decision': 1, 'allowed': True, 'has_calls': True, 'armor_decision': 2, 'verdict': 0, 'failure': 0, 'timeout_ms': 2000, 'gate_kind': 'allow', 'status': 200}"
+   },
+   {
+    "name": "allow.execution_once",
+    "ok": true,
+    "detail": "{'arm': 'd253', 'repeat': 0, 'request': 'req-syn-allow', 'stream': 0, 'step': 1, 'slot': None, 'rank': 0, 'domain': 'caller', 'time_ns': 1002400000, 'kind': 'tool_execution', 'ordinal': 23, 'count': 1, 'call_id': 'call-syn-1', 'executions': 1}"
+   },
+   {
+    "name": "allow.ingestion_excludes_tool",
+    "ok": true,
+    "detail": "{'arm': 'd253', 'repeat': 0, 'request': 'req-syn-allow', 'stream': 0, 'step': 1, 'slot': None, 'rank': 0, 'domain': 'caller', 'time_ns': 1002600000, 'kind': 'ingestion', 'ordinal': 25, 'count': 1, 'input_count': 96, 'tool_result_excluded_from_armor': True}"
+   },
+   {
+    "name": "deny.no_guarded_tool_receipt",
+    "ok": true,
+    "detail": "None"
+   },
+   {
+    "name": "deny.no_tool_execution",
+    "ok": true,
+    "detail": "None"
+   },
+   {
+    "name": "deny.no_tool_result_receipt",
+    "ok": true,
+    "detail": "None"
+   },
+   {
+    "name": "deny.no_ingestion",
+    "ok": true,
+    "detail": "None"
+   },
+   {
+    "name": "deny.no_resumed_engine_generation",
+    "ok": true,
+    "detail": "None"
+   },
+   {
+    "name": "deny.no_resumed_visible_answer",
+    "ok": true,
+    "detail": "None"
+   },
+   {
+    "name": "deny.no_completion",
+    "ok": true,
+    "detail": "None"
+   },
+   {
+    "name": "deny.order",
+    "ok": true,
+    "detail": "4 5 6"
+   },
+   {
+    "name": "deny.guard",
+    "ok": true,
+    "detail": "{'arm': 'd253', 'repeat': 0, 'request': 'req-syn-deny', 'stream': 0, 'step': 1, 'slot': None, 'rank': 0, 'domain': 'caller', 'time_ns': 1008300000, 'kind': 'guard_decision', 'ordinal': 5, 'count': 1, 'decision': 0, 'allowed': False, 'has_calls': True, 'armor_decision': 2, 'verdict': 1, 'failure': 0, 'timeout_ms': 2000, 'gate_kind': 'armor_denied', 'status': 403}"
+   },
+   {
+    "name": "deny.failure",
+    "ok": true,
+    "detail": "{'arm': 'd253', 'repeat': 0, 'request': 'req-syn-deny', 'stream': 0, 'step': 1, 'slot': None, 'rank': 0, 'domain': 'caller', 'time_ns': 1008400000, 'kind': 'failure', 'ordinal': 6, 'count': 1, 'gate_kind': 'armor_denied', 'status': 403}"
+   },
+   {
+    "name": "tape.has_allow_req",
+    "ok": true,
+    "detail": ""
+   },
+   {
+    "name": "tape.has_deny_req",
+    "ok": true,
+    "detail": ""
+   }
+  ]
+ },
+ "armor": {
+  "ok": true,
+  "checks": 97,
+  "failures": [],
+  "anchors": {
+   "core/src/tenancy.rs": "ec67e77ec94704aa8193148f1b3e09770a87e09ae18f374528f05febd8a014cb",
+   "src/wire.rs": "6f5e14bd85e1d1b4ade843b7b69cb062f13dca45a99cd350d54400ec758d37f9",
+   "src/http.rs": "b9468ac03306d43c3669cbf1acee2e4ec00942b0ff9321dcce17e9f05b6330f2"
+  },
+  "cases": {
+   "allow": {
+    "final": 1,
+    "allowed": true,
+    "status": 200,
+    "kind": "allow",
+    "decision": 2,
+    "has_calls": true,
+    "failure": 0,
+    "timeout_ms": 2000
+   },
+   "deny": {
+    "final": 0,
+    "allowed": false,
+    "status": 403,
+    "kind": "armor_denied",
+    "decision": 2,
+    "has_calls": true,
+    "failure": 0,
+    "timeout_ms": 2000
+   },
+   "failure": {
+    "final": 2,
+    "allowed": false,
+    "status": 503,
+    "kind": "service_unavailable",
+    "decision": 2,
+    "has_calls": true,
+    "failure": 1,
+    "timeout_ms": 2000
+   },
+   "opt_out": {
+    "final": 1,
+    "allowed": true,
+    "status": 200,
+    "kind": "allow",
+    "decision": 1,
+    "has_calls": true,
+    "failure": 0,
+    "timeout_ms": 2000
+   },
+   "mismatch": {
+    "final": 0,
+    "allowed": false,
+    "status": 403,
+    "kind": "armor_denied",
+    "decision": 0,
+    "has_calls": true,
+    "failure": 0,
+    "timeout_ms": 2000
+   },
+   "no_calls": {
+    "final": 1,
+    "allowed": true,
+    "status": 200,
+    "kind": "allow",
+    "decision": 2,
+    "has_calls": false,
+    "failure": 0,
+    "timeout_ms": 2000
+   }
+  },
+  "authority_excludes_tool": true,
+  "timeout_ms": 2000
+ },
+ "source_anchors": {
+  "H": {
+   "core/src/tenancy.rs": "ec67e77ec94704aa8193148f1b3e09770a87e09ae18f374528f05febd8a014cb",
+   "src/wire.rs": "6f5e14bd85e1d1b4ade843b7b69cb062f13dca45a99cd350d54400ec758d37f9",
+   "src/http.rs": "b9468ac03306d43c3669cbf1acee2e4ec00942b0ff9321dcce17e9f05b6330f2"
+  },
+  "V": {
+   "runtime/src/forward.cpp": "49c99a732e3fc027f06b29b3f3ef09ea1f3099652b137bc9bc00fff9d03dd718",
+   "runtime/src/engine.cpp": "eb9c89ef5e40ffde99cbb50b4823812b1f2629c07af6baf882927bf2a618c5b8",
+   "runtime/src/prefix.cpp": "7aa43b574444fb197730e91385fd9926b56a5c554547f31b1cef5d27394e3d70",
+   "include/halomesh_engine.h": "f61cebe3238d0278088a02f2f2a447d4f9800680626f0d67111c9f9693704c7f"
+  }
+ },
+ "format_gaps": [
+  {
+   "code": "au_no_token_identity",
+   "claim": "accepted_uncommitted tells which token/position/stream was accepted but not committed",
+   "cannot_encode": "only a count in failed observed or prefill/interrupted census; no token_id/abs_pos/stream key; null-identity failed record loses key",
+   "fields": [
+    "accepted_uncommitted",
+    "observed"
+   ]
+  },
+  {
+   "code": "callback_vs_receipt",
+   "claim": "delivery.accepted is client receipt",
+   "cannot_encode": "delivery.accepted means callback returned 0; no client receipt time/id/content",
+   "fields": [
+    "delivery.accepted"
+   ]
+  },
+  {
+   "code": "first_event_order_timing",
+   "claim": "frames order first engine token < first reasoning < first visible < completion and tool guard/tool result/ingestion/resume",
+   "cannot_encode": "no per-token ordinals/timestamps or parser/guard/tool events; callback_ms is one step scalar; needs external event tape (mf1 link schema)",
+   "fields": [
+    "first_reasoning",
+    "first_visible_response",
+    "guard_decision",
+    "guarded_tool_receipt",
+    "tool_execution",
+    "tool_result_receipt",
+    "ingestion",
+    "resumed_engine_generation",
+    "resumed_visible_answer",
+    "completion"
+   ]
+  },
+  {
+   "code": "cancel_planned_unknown",
+   "claim": "cancelled record planned work was zero",
+   "cannot_encode": "planned_proposed/planned_verify_rows null + cancelled_unknown count; cannot distinguish no plan from unattributed plan; cancelled counts stay unknown",
+   "fields": [
+    "unverified.cancelled_unknown"
+   ]
+  },
+  {
+   "code": "null_identity_attribution",
+   "claim": "observed facts tie to a specific slot/generation",
+   "cannot_encode": "duplicate/malformed record publishes slot/alloc_gen null; aggregate internal key only within null count",
+   "fields": [
+    "slot",
+    "alloc_gen"
+   ]
+  },
+  {
+   "code": "task_success_finish",
+   "claim": "clean frames establish task success / stop vs length / reasoning-only",
+   "cannot_encode": "no finish_reason, content, usage or task completion in frames; task_success always null",
+   "fields": [
+    "task_success",
+    "finish_reason"
+   ]
+  },
+  {
+   "code": "state_identity_rng",
+   "claim": "paired differential state/RNG/sampling identity",
+   "cannot_encode": "frames carry run/rank/step only; mf1 requires cache_key_digest, prior_digest, state_in, rng/logits presence",
+   "fields": [
+    "state_in",
+    "prior_digest",
+    "logits_present"
+   ]
+  },
+  {
+   "code": "unsynced_clock_domain",
+   "claim": "cross-clock latency subtraction",
+   "cannot_encode": "one wall_ms/callback_ms per step; unsynced rank clocks are causal edges only",
+   "fields": [
+    "domain",
+    "time_ns"
+   ]
+  }
+ ],
+ "checks": [
+  {
+   "name": "step1.committed",
+   "ok": true,
+   "detail": "host=9 frames=9"
+  },
+  {
+   "name": "step1.accepted_uncommitted",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step1.failed_observed_au",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step1.prefill_committed",
+   "ok": true,
+   "detail": "host=1 frames=1"
+  },
+  {
+   "name": "step1.calls",
+   "ok": true,
+   "detail": "host=9 frames=9"
+  },
+  {
+   "name": "step1.accepted",
+   "ok": true,
+   "detail": "host=9 frames=9"
+  },
+  {
+   "name": "step1.refused",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step1.unknown",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step2.committed",
+   "ok": true,
+   "detail": "host=8 frames=8"
+  },
+  {
+   "name": "step2.accepted_uncommitted",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step2.failed_observed_au",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step2.prefill_committed",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step2.calls",
+   "ok": true,
+   "detail": "host=8 frames=8"
+  },
+  {
+   "name": "step2.accepted",
+   "ok": true,
+   "detail": "host=8 frames=8"
+  },
+  {
+   "name": "step2.refused",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step2.unknown",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step3.committed",
+   "ok": true,
+   "detail": "host=8 frames=8"
+  },
+  {
+   "name": "step3.accepted_uncommitted",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step3.failed_observed_au",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step3.prefill_committed",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step3.calls",
+   "ok": true,
+   "detail": "host=8 frames=8"
+  },
+  {
+   "name": "step3.accepted",
+   "ok": true,
+   "detail": "host=8 frames=8"
+  },
+  {
+   "name": "step3.refused",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step3.unknown",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step4.committed",
+   "ok": true,
+   "detail": "host=8 frames=8"
+  },
+  {
+   "name": "step4.accepted_uncommitted",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step4.failed_observed_au",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step4.prefill_committed",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step4.calls",
+   "ok": true,
+   "detail": "host=8 frames=8"
+  },
+  {
+   "name": "step4.accepted",
+   "ok": true,
+   "detail": "host=8 frames=8"
+  },
+  {
+   "name": "step4.refused",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "step4.unknown",
+   "ok": true,
+   "detail": "host=0 frames=0"
+  },
+  {
+   "name": "drain.committed",
+   "ok": true,
+   "detail": "33 vs 33"
+  },
+  {
+   "name": "drain.accepted_uncommitted",
+   "ok": true,
+   "detail": "0 vs 0"
+  },
+  {
+   "name": "drain.calls",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "drain.unknown",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "total.commits",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "tape.step1.engine_callback",
+   "ok": true,
+   "detail": "want=9 got=9"
+  },
+  {
+   "name": "tape.step1.accepted_callbacks",
+   "ok": true,
+   "detail": "want=9 got=9"
+  },
+  {
+   "name": "tape.step1.unknown_callbacks",
+   "ok": true,
+   "detail": "want=0 got=0"
+  },
+  {
+   "name": "tape.step1.target_commit",
+   "ok": true,
+   "detail": "want=9 got=9"
+  },
+  {
+   "name": "tape.step1.append_failure",
+   "ok": true,
+   "detail": "want=0 got=0"
+  },
+  {
+   "name": "tape.step1.stream_cancelled",
+   "ok": true,
+   "detail": "want=0 got=0"
+  },
+  {
+   "name": "tape.step2.engine_callback",
+   "ok": true,
+   "detail": "want=8 got=8"
+  },
+  {
+   "name": "tape.step2.accepted_callbacks",
+   "ok": true,
+   "detail": "want=8 got=8"
+  },
+  {
+   "name": "tape.step2.unknown_callbacks",
+   "ok": true,
+   "detail": "want=0 got=0"
+  },
+  {
+   "name": "tape.step2.target_commit",
+   "ok": true,
+   "detail": "want=8 got=8"
+  },
+  {
+   "name": "tape.step2.append_failure",
+   "ok": true,
+   "detail": "want=0 got=0"
+  },
+  {
+   "name": "tape.step2.stream_cancelled",
+   "ok": true,
+   "detail": "want=0 got=0"
+  },
+  {
+   "name": "tape.step3.engine_callback",
+   "ok": true,
+   "detail": "want=8 got=8"
+  },
+  {
+   "name": "tape.step3.accepted_callbacks",
+   "ok": true,
+   "detail": "want=8 got=8"
+  },
+  {
+   "name": "tape.step3.unknown_callbacks",
+   "ok": true,
+   "detail": "want=0 got=0"
+  },
+  {
+   "name": "tape.step3.target_commit",
+   "ok": true,
+   "detail": "want=8 got=8"
+  },
+  {
+   "name": "tape.step3.append_failure",
+   "ok": true,
+   "detail": "want=0 got=0"
+  },
+  {
+   "name": "tape.step3.stream_cancelled",
+   "ok": true,
+   "detail": "want=0 got=0"
+  },
+  {
+   "name": "tape.step4.engine_callback",
+   "ok": true,
+   "detail": "want=8 got=8"
+  },
+  {
+   "name": "tape.step4.accepted_callbacks",
+   "ok": true,
+   "detail": "want=8 got=8"
+  },
+  {
+   "name": "tape.step4.unknown_callbacks",
+   "ok": true,
+   "detail": "want=0 got=0"
+  },
+  {
+   "name": "tape.step4.target_commit",
+   "ok": true,
+   "detail": "want=8 got=8"
+  },
+  {
+   "name": "tape.step4.append_failure",
+   "ok": true,
+   "detail": "want=0 got=0"
+  },
+  {
+   "name": "tape.step4.stream_cancelled",
+   "ok": true,
+   "detail": "want=0 got=0"
+  },
+  {
+   "name": "tape.link.0.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.0.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.0.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.0.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.0.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.0.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.0.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.0.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.0.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.0.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.0.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.0.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.0",
+   "ok": true,
+   "detail": "1000100000 <= -1"
+  },
+  {
+   "name": "tape.link.1.arm",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.1.repeat",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.1.request",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.1.stream",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.1.step",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.1.slot",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.1.rank",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.1.domain",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.1.time_ns",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.1.kind",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.1.ordinal",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.1.count",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.mono.1",
+   "ok": true,
+   "detail": "1000200000 <= 1000100000"
+  },
+  {
+   "name": "tape.link.2.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.2.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.2.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.2.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.2.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.2.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.2.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.2.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.2.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.2.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.2.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.2.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.2",
+   "ok": true,
+   "detail": "1000300000 <= 1000200000"
+  },
+  {
+   "name": "tape.link.3.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.3.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.3.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.3.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.3.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.3.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.3.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.3.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.3.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.3.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.3.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.3.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.3",
+   "ok": true,
+   "detail": "1000400000 <= 1000300000"
+  },
+  {
+   "name": "tape.link.4.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.4.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.4.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.4.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.4.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.4.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.4.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.4.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.4.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.4.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.4.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.4.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.4",
+   "ok": true,
+   "detail": "1000500000 <= 1000400000"
+  },
+  {
+   "name": "tape.link.5.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.5.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.5.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.5.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.5.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.5.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.5.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.5.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.5.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.5.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.5.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.5.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.5",
+   "ok": true,
+   "detail": "1000600000 <= 1000500000"
+  },
+  {
+   "name": "tape.link.6.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.6.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.6.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.6.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.6.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.6.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.6.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.6.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.6.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.6.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.6.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.6.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.6",
+   "ok": true,
+   "detail": "1000700000 <= 1000600000"
+  },
+  {
+   "name": "tape.link.7.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.7.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.7.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.7.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.7.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.7.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.7.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.7.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.7.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.7.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.7.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.7.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.7",
+   "ok": true,
+   "detail": "1000800000 <= 1000700000"
+  },
+  {
+   "name": "tape.link.8.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.8.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.8.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.8.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.8.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.8.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.8.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.8.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.8.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.8.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.8.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.8.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.8",
+   "ok": true,
+   "detail": "1000900000 <= 1000800000"
+  },
+  {
+   "name": "tape.link.9.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.9.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.9.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.9.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.9.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.9.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.9.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.9.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.9.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.9.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.9.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.9.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.9",
+   "ok": true,
+   "detail": "1001000000 <= 1000900000"
+  },
+  {
+   "name": "tape.link.10.arm",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.10.repeat",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.10.request",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.10.stream",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.10.step",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.10.slot",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.10.rank",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.10.domain",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.10.time_ns",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.10.kind",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.10.ordinal",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.10.count",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.mono.10",
+   "ok": true,
+   "detail": "1001100000 <= 1001000000"
+  },
+  {
+   "name": "tape.link.11.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.11.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.11.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.11.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.11.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.11.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.11.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.11.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.11.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.11.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.11.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.11.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.11",
+   "ok": true,
+   "detail": "1001200000 <= 1001100000"
+  },
+  {
+   "name": "tape.link.12.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.12.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.12.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.12.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.12.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.12.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.12.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.12.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.12.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.12.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.12.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.12.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.12",
+   "ok": true,
+   "detail": "1001300000 <= 1001200000"
+  },
+  {
+   "name": "tape.link.13.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.13.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.13.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.13.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.13.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.13.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.13.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.13.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.13.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.13.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.13.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.13.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.13",
+   "ok": true,
+   "detail": "1001400000 <= 1001300000"
+  },
+  {
+   "name": "tape.link.14.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.14.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.14.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.14.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.14.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.14.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.14.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.14.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.14.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.14.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.14.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.14.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.14",
+   "ok": true,
+   "detail": "1001500000 <= 1001400000"
+  },
+  {
+   "name": "tape.link.15.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.15.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.15.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.15.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.15.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.15.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.15.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.15.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.15.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.15.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.15.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.15.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.15",
+   "ok": true,
+   "detail": "1001600000 <= 1001500000"
+  },
+  {
+   "name": "tape.link.16.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.16.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.16.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.16.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.16.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.16.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.16.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.16.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.16.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.16.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.16.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.16.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.16",
+   "ok": true,
+   "detail": "1001700000 <= 1001600000"
+  },
+  {
+   "name": "tape.link.17.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.17.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.17.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.17.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.17.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.17.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.17.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.17.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.17.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.17.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.17.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.17.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.17",
+   "ok": true,
+   "detail": "1001800000 <= 1001700000"
+  },
+  {
+   "name": "tape.link.18.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.18.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.18.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.18.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.18.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.18.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.18.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.18.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.18.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.18.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.18.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.18.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.18",
+   "ok": true,
+   "detail": "1001900000 <= 1001800000"
+  },
+  {
+   "name": "tape.link.19.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.19.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.19.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.19.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.19.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.19.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.19.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.19.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.19.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.19.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.19.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.19.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.19",
+   "ok": true,
+   "detail": "1002000000 <= 1001900000"
+  },
+  {
+   "name": "tape.link.20.arm",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.20.repeat",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.20.request",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.20.stream",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.20.step",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.20.slot",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.20.rank",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.20.domain",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.20.time_ns",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.20.kind",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.20.ordinal",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.20.count",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.mono.20",
+   "ok": true,
+   "detail": "1002100000 <= 1002000000"
+  },
+  {
+   "name": "tape.link.21.arm",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.21.repeat",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.21.request",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.21.stream",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.21.step",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.21.slot",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.21.rank",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.21.domain",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.21.time_ns",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.21.kind",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.21.ordinal",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.21.count",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.mono.21",
+   "ok": true,
+   "detail": "1002200000 <= 1002100000"
+  },
+  {
+   "name": "tape.link.22.arm",
+   "ok": true,
+   "detail": "guarded_tool_receipt"
+  },
+  {
+   "name": "tape.link.22.repeat",
+   "ok": true,
+   "detail": "guarded_tool_receipt"
+  },
+  {
+   "name": "tape.link.22.request",
+   "ok": true,
+   "detail": "guarded_tool_receipt"
+  },
+  {
+   "name": "tape.link.22.stream",
+   "ok": true,
+   "detail": "guarded_tool_receipt"
+  },
+  {
+   "name": "tape.link.22.step",
+   "ok": true,
+   "detail": "guarded_tool_receipt"
+  },
+  {
+   "name": "tape.link.22.slot",
+   "ok": true,
+   "detail": "guarded_tool_receipt"
+  },
+  {
+   "name": "tape.link.22.rank",
+   "ok": true,
+   "detail": "guarded_tool_receipt"
+  },
+  {
+   "name": "tape.link.22.domain",
+   "ok": true,
+   "detail": "guarded_tool_receipt"
+  },
+  {
+   "name": "tape.link.22.time_ns",
+   "ok": true,
+   "detail": "guarded_tool_receipt"
+  },
+  {
+   "name": "tape.link.22.kind",
+   "ok": true,
+   "detail": "guarded_tool_receipt"
+  },
+  {
+   "name": "tape.link.22.ordinal",
+   "ok": true,
+   "detail": "guarded_tool_receipt"
+  },
+  {
+   "name": "tape.link.22.count",
+   "ok": true,
+   "detail": "guarded_tool_receipt"
+  },
+  {
+   "name": "tape.mono.22",
+   "ok": true,
+   "detail": "1002300000 <= 1002200000"
+  },
+  {
+   "name": "tape.link.23.arm",
+   "ok": true,
+   "detail": "tool_execution"
+  },
+  {
+   "name": "tape.link.23.repeat",
+   "ok": true,
+   "detail": "tool_execution"
+  },
+  {
+   "name": "tape.link.23.request",
+   "ok": true,
+   "detail": "tool_execution"
+  },
+  {
+   "name": "tape.link.23.stream",
+   "ok": true,
+   "detail": "tool_execution"
+  },
+  {
+   "name": "tape.link.23.step",
+   "ok": true,
+   "detail": "tool_execution"
+  },
+  {
+   "name": "tape.link.23.slot",
+   "ok": true,
+   "detail": "tool_execution"
+  },
+  {
+   "name": "tape.link.23.rank",
+   "ok": true,
+   "detail": "tool_execution"
+  },
+  {
+   "name": "tape.link.23.domain",
+   "ok": true,
+   "detail": "tool_execution"
+  },
+  {
+   "name": "tape.link.23.time_ns",
+   "ok": true,
+   "detail": "tool_execution"
+  },
+  {
+   "name": "tape.link.23.kind",
+   "ok": true,
+   "detail": "tool_execution"
+  },
+  {
+   "name": "tape.link.23.ordinal",
+   "ok": true,
+   "detail": "tool_execution"
+  },
+  {
+   "name": "tape.link.23.count",
+   "ok": true,
+   "detail": "tool_execution"
+  },
+  {
+   "name": "tape.mono.23",
+   "ok": true,
+   "detail": "1002400000 <= 1002300000"
+  },
+  {
+   "name": "tape.link.24.arm",
+   "ok": true,
+   "detail": "tool_result_receipt"
+  },
+  {
+   "name": "tape.link.24.repeat",
+   "ok": true,
+   "detail": "tool_result_receipt"
+  },
+  {
+   "name": "tape.link.24.request",
+   "ok": true,
+   "detail": "tool_result_receipt"
+  },
+  {
+   "name": "tape.link.24.stream",
+   "ok": true,
+   "detail": "tool_result_receipt"
+  },
+  {
+   "name": "tape.link.24.step",
+   "ok": true,
+   "detail": "tool_result_receipt"
+  },
+  {
+   "name": "tape.link.24.slot",
+   "ok": true,
+   "detail": "tool_result_receipt"
+  },
+  {
+   "name": "tape.link.24.rank",
+   "ok": true,
+   "detail": "tool_result_receipt"
+  },
+  {
+   "name": "tape.link.24.domain",
+   "ok": true,
+   "detail": "tool_result_receipt"
+  },
+  {
+   "name": "tape.link.24.time_ns",
+   "ok": true,
+   "detail": "tool_result_receipt"
+  },
+  {
+   "name": "tape.link.24.kind",
+   "ok": true,
+   "detail": "tool_result_receipt"
+  },
+  {
+   "name": "tape.link.24.ordinal",
+   "ok": true,
+   "detail": "tool_result_receipt"
+  },
+  {
+   "name": "tape.link.24.count",
+   "ok": true,
+   "detail": "tool_result_receipt"
+  },
+  {
+   "name": "tape.mono.24",
+   "ok": true,
+   "detail": "1002500000 <= 1002400000"
+  },
+  {
+   "name": "tape.link.25.arm",
+   "ok": true,
+   "detail": "ingestion"
+  },
+  {
+   "name": "tape.link.25.repeat",
+   "ok": true,
+   "detail": "ingestion"
+  },
+  {
+   "name": "tape.link.25.request",
+   "ok": true,
+   "detail": "ingestion"
+  },
+  {
+   "name": "tape.link.25.stream",
+   "ok": true,
+   "detail": "ingestion"
+  },
+  {
+   "name": "tape.link.25.step",
+   "ok": true,
+   "detail": "ingestion"
+  },
+  {
+   "name": "tape.link.25.slot",
+   "ok": true,
+   "detail": "ingestion"
+  },
+  {
+   "name": "tape.link.25.rank",
+   "ok": true,
+   "detail": "ingestion"
+  },
+  {
+   "name": "tape.link.25.domain",
+   "ok": true,
+   "detail": "ingestion"
+  },
+  {
+   "name": "tape.link.25.time_ns",
+   "ok": true,
+   "detail": "ingestion"
+  },
+  {
+   "name": "tape.link.25.kind",
+   "ok": true,
+   "detail": "ingestion"
+  },
+  {
+   "name": "tape.link.25.ordinal",
+   "ok": true,
+   "detail": "ingestion"
+  },
+  {
+   "name": "tape.link.25.count",
+   "ok": true,
+   "detail": "ingestion"
+  },
+  {
+   "name": "tape.mono.25",
+   "ok": true,
+   "detail": "1002600000 <= 1002500000"
+  },
+  {
+   "name": "tape.link.26.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.26.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.26.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.26.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.26.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.26.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.26.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.26.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.26.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.26.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.26.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.26.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.26",
+   "ok": true,
+   "detail": "1002700000 <= 1002600000"
+  },
+  {
+   "name": "tape.link.27.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.27.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.27.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.27.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.27.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.27.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.27.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.27.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.27.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.27.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.27.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.27.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.27",
+   "ok": true,
+   "detail": "1002800000 <= 1002700000"
+  },
+  {
+   "name": "tape.link.28.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.28.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.28.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.28.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.28.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.28.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.28.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.28.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.28.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.28.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.28.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.28.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.28",
+   "ok": true,
+   "detail": "1002900000 <= 1002800000"
+  },
+  {
+   "name": "tape.link.29.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.29.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.29.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.29.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.29.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.29.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.29.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.29.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.29.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.29.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.29.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.29.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.29",
+   "ok": true,
+   "detail": "1003000000 <= 1002900000"
+  },
+  {
+   "name": "tape.link.30.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.30.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.30.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.30.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.30.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.30.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.30.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.30.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.30.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.30.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.30.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.30.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.30",
+   "ok": true,
+   "detail": "1003100000 <= 1003000000"
+  },
+  {
+   "name": "tape.link.31.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.31.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.31.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.31.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.31.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.31.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.31.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.31.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.31.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.31.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.31.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.31.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.31",
+   "ok": true,
+   "detail": "1003200000 <= 1003100000"
+  },
+  {
+   "name": "tape.link.32.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.32.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.32.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.32.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.32.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.32.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.32.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.32.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.32.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.32.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.32.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.32.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.32",
+   "ok": true,
+   "detail": "1003300000 <= 1003200000"
+  },
+  {
+   "name": "tape.link.33.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.33.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.33.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.33.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.33.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.33.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.33.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.33.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.33.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.33.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.33.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.33.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.33",
+   "ok": true,
+   "detail": "1003400000 <= 1003300000"
+  },
+  {
+   "name": "tape.link.34.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.34.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.34.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.34.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.34.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.34.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.34.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.34.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.34.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.34.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.34.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.34.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.34",
+   "ok": true,
+   "detail": "1003500000 <= 1003400000"
+  },
+  {
+   "name": "tape.link.35.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.35.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.35.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.35.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.35.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.35.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.35.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.35.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.35.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.35.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.35.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.35.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.35",
+   "ok": true,
+   "detail": "1003600000 <= 1003500000"
+  },
+  {
+   "name": "tape.link.36.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.36.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.36.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.36.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.36.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.36.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.36.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.36.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.36.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.36.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.36.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.36.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.36",
+   "ok": true,
+   "detail": "1003700000 <= 1003600000"
+  },
+  {
+   "name": "tape.link.37.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.37.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.37.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.37.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.37.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.37.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.37.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.37.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.37.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.37.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.37.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.37.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.37",
+   "ok": true,
+   "detail": "1003800000 <= 1003700000"
+  },
+  {
+   "name": "tape.link.38.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.38.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.38.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.38.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.38.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.38.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.38.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.38.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.38.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.38.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.38.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.38.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.38",
+   "ok": true,
+   "detail": "1003900000 <= 1003800000"
+  },
+  {
+   "name": "tape.link.39.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.39.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.39.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.39.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.39.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.39.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.39.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.39.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.39.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.39.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.39.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.39.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.39",
+   "ok": true,
+   "detail": "1004000000 <= 1003900000"
+  },
+  {
+   "name": "tape.link.40.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.40.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.40.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.40.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.40.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.40.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.40.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.40.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.40.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.40.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.40.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.40.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.40",
+   "ok": true,
+   "detail": "1004100000 <= 1004000000"
+  },
+  {
+   "name": "tape.link.41.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.41.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.41.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.41.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.41.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.41.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.41.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.41.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.41.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.41.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.41.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.41.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.41",
+   "ok": true,
+   "detail": "1004200000 <= 1004100000"
+  },
+  {
+   "name": "tape.link.42.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.42.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.42.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.42.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.42.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.42.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.42.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.42.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.42.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.42.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.42.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.42.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.42",
+   "ok": true,
+   "detail": "1004300000 <= 1004200000"
+  },
+  {
+   "name": "tape.link.43.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.43.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.43.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.43.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.43.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.43.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.43.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.43.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.43.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.43.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.43.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.43.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.43",
+   "ok": true,
+   "detail": "1004400000 <= 1004300000"
+  },
+  {
+   "name": "tape.link.44.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.44.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.44.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.44.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.44.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.44.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.44.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.44.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.44.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.44.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.44.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.44.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.44",
+   "ok": true,
+   "detail": "1004500000 <= 1004400000"
+  },
+  {
+   "name": "tape.link.45.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.45.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.45.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.45.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.45.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.45.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.45.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.45.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.45.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.45.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.45.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.45.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.45",
+   "ok": true,
+   "detail": "1004600000 <= 1004500000"
+  },
+  {
+   "name": "tape.link.46.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.46.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.46.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.46.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.46.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.46.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.46.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.46.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.46.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.46.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.46.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.46.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.46",
+   "ok": true,
+   "detail": "1004700000 <= 1004600000"
+  },
+  {
+   "name": "tape.link.47.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.47.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.47.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.47.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.47.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.47.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.47.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.47.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.47.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.47.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.47.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.47.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.47",
+   "ok": true,
+   "detail": "1004800000 <= 1004700000"
+  },
+  {
+   "name": "tape.link.48.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.48.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.48.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.48.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.48.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.48.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.48.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.48.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.48.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.48.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.48.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.48.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.48",
+   "ok": true,
+   "detail": "1004900000 <= 1004800000"
+  },
+  {
+   "name": "tape.link.49.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.49.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.49.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.49.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.49.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.49.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.49.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.49.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.49.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.49.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.49.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.49.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.49",
+   "ok": true,
+   "detail": "1005000000 <= 1004900000"
+  },
+  {
+   "name": "tape.link.50.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.50.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.50.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.50.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.50.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.50.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.50.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.50.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.50.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.50.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.50.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.50.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.50",
+   "ok": true,
+   "detail": "1005100000 <= 1005000000"
+  },
+  {
+   "name": "tape.link.51.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.51.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.51.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.51.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.51.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.51.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.51.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.51.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.51.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.51.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.51.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.51.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.51",
+   "ok": true,
+   "detail": "1005200000 <= 1005100000"
+  },
+  {
+   "name": "tape.link.52.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.52.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.52.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.52.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.52.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.52.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.52.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.52.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.52.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.52.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.52.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.52.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.52",
+   "ok": true,
+   "detail": "1005300000 <= 1005200000"
+  },
+  {
+   "name": "tape.link.53.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.53.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.53.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.53.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.53.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.53.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.53.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.53.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.53.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.53.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.53.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.53.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.53",
+   "ok": true,
+   "detail": "1005400000 <= 1005300000"
+  },
+  {
+   "name": "tape.link.54.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.54.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.54.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.54.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.54.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.54.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.54.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.54.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.54.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.54.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.54.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.54.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.54",
+   "ok": true,
+   "detail": "1005500000 <= 1005400000"
+  },
+  {
+   "name": "tape.link.55.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.55.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.55.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.55.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.55.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.55.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.55.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.55.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.55.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.55.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.55.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.55.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.55",
+   "ok": true,
+   "detail": "1005600000 <= 1005500000"
+  },
+  {
+   "name": "tape.link.56.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.56.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.56.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.56.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.56.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.56.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.56.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.56.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.56.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.56.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.56.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.56.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.56",
+   "ok": true,
+   "detail": "1005700000 <= 1005600000"
+  },
+  {
+   "name": "tape.link.57.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.57.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.57.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.57.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.57.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.57.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.57.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.57.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.57.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.57.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.57.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.57.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.57",
+   "ok": true,
+   "detail": "1005800000 <= 1005700000"
+  },
+  {
+   "name": "tape.link.58.arm",
+   "ok": true,
+   "detail": "resumed_engine_generation"
+  },
+  {
+   "name": "tape.link.58.repeat",
+   "ok": true,
+   "detail": "resumed_engine_generation"
+  },
+  {
+   "name": "tape.link.58.request",
+   "ok": true,
+   "detail": "resumed_engine_generation"
+  },
+  {
+   "name": "tape.link.58.stream",
+   "ok": true,
+   "detail": "resumed_engine_generation"
+  },
+  {
+   "name": "tape.link.58.step",
+   "ok": true,
+   "detail": "resumed_engine_generation"
+  },
+  {
+   "name": "tape.link.58.slot",
+   "ok": true,
+   "detail": "resumed_engine_generation"
+  },
+  {
+   "name": "tape.link.58.rank",
+   "ok": true,
+   "detail": "resumed_engine_generation"
+  },
+  {
+   "name": "tape.link.58.domain",
+   "ok": true,
+   "detail": "resumed_engine_generation"
+  },
+  {
+   "name": "tape.link.58.time_ns",
+   "ok": true,
+   "detail": "resumed_engine_generation"
+  },
+  {
+   "name": "tape.link.58.kind",
+   "ok": true,
+   "detail": "resumed_engine_generation"
+  },
+  {
+   "name": "tape.link.58.ordinal",
+   "ok": true,
+   "detail": "resumed_engine_generation"
+  },
+  {
+   "name": "tape.link.58.count",
+   "ok": true,
+   "detail": "resumed_engine_generation"
+  },
+  {
+   "name": "tape.mono.58",
+   "ok": true,
+   "detail": "1005900000 <= 1005800000"
+  },
+  {
+   "name": "tape.link.59.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.59.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.59.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.59.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.59.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.59.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.59.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.59.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.59.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.59.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.59.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.59.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.59",
+   "ok": true,
+   "detail": "1006000000 <= 1005900000"
+  },
+  {
+   "name": "tape.link.60.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.60.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.60.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.60.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.60.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.60.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.60.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.60.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.60.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.60.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.60.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.60.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.60",
+   "ok": true,
+   "detail": "1006100000 <= 1006000000"
+  },
+  {
+   "name": "tape.link.61.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.61.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.61.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.61.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.61.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.61.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.61.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.61.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.61.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.61.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.61.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.61.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.61",
+   "ok": true,
+   "detail": "1006200000 <= 1006100000"
+  },
+  {
+   "name": "tape.link.62.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.62.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.62.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.62.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.62.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.62.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.62.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.62.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.62.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.62.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.62.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.62.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.62",
+   "ok": true,
+   "detail": "1006300000 <= 1006200000"
+  },
+  {
+   "name": "tape.link.63.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.63.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.63.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.63.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.63.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.63.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.63.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.63.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.63.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.63.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.63.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.63.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.63",
+   "ok": true,
+   "detail": "1006400000 <= 1006300000"
+  },
+  {
+   "name": "tape.link.64.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.64.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.64.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.64.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.64.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.64.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.64.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.64.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.64.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.64.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.64.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.64.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.64",
+   "ok": true,
+   "detail": "1006500000 <= 1006400000"
+  },
+  {
+   "name": "tape.link.65.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.65.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.65.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.65.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.65.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.65.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.65.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.65.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.65.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.65.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.65.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.65.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.65",
+   "ok": true,
+   "detail": "1006600000 <= 1006500000"
+  },
+  {
+   "name": "tape.link.66.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.66.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.66.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.66.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.66.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.66.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.66.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.66.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.66.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.66.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.66.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.66.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.66",
+   "ok": true,
+   "detail": "1006700000 <= 1006600000"
+  },
+  {
+   "name": "tape.link.67.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.67.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.67.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.67.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.67.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.67.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.67.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.67.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.67.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.67.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.67.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.67.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.67",
+   "ok": true,
+   "detail": "1006800000 <= 1006700000"
+  },
+  {
+   "name": "tape.link.68.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.68.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.68.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.68.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.68.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.68.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.68.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.68.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.68.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.68.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.68.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.68.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.68",
+   "ok": true,
+   "detail": "1006900000 <= 1006800000"
+  },
+  {
+   "name": "tape.link.69.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.69.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.69.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.69.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.69.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.69.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.69.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.69.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.69.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.69.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.69.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.69.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.69",
+   "ok": true,
+   "detail": "1007000000 <= 1006900000"
+  },
+  {
+   "name": "tape.link.70.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.70.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.70.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.70.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.70.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.70.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.70.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.70.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.70.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.70.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.70.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.70.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.70",
+   "ok": true,
+   "detail": "1007100000 <= 1007000000"
+  },
+  {
+   "name": "tape.link.71.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.71.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.71.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.71.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.71.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.71.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.71.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.71.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.71.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.71.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.71.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.71.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.71",
+   "ok": true,
+   "detail": "1007200000 <= 1007100000"
+  },
+  {
+   "name": "tape.link.72.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.72.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.72.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.72.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.72.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.72.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.72.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.72.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.72.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.72.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.72.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.72.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.72",
+   "ok": true,
+   "detail": "1007300000 <= 1007200000"
+  },
+  {
+   "name": "tape.link.73.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.73.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.73.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.73.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.73.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.73.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.73.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.73.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.73.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.73.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.73.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.73.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.73",
+   "ok": true,
+   "detail": "1007400000 <= 1007300000"
+  },
+  {
+   "name": "tape.link.74.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.74.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.74.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.74.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.74.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.74.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.74.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.74.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.74.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.74.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.74.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.74.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.74",
+   "ok": true,
+   "detail": "1007500000 <= 1007400000"
+  },
+  {
+   "name": "tape.link.75.arm",
+   "ok": true,
+   "detail": "resumed_visible_answer"
+  },
+  {
+   "name": "tape.link.75.repeat",
+   "ok": true,
+   "detail": "resumed_visible_answer"
+  },
+  {
+   "name": "tape.link.75.request",
+   "ok": true,
+   "detail": "resumed_visible_answer"
+  },
+  {
+   "name": "tape.link.75.stream",
+   "ok": true,
+   "detail": "resumed_visible_answer"
+  },
+  {
+   "name": "tape.link.75.step",
+   "ok": true,
+   "detail": "resumed_visible_answer"
+  },
+  {
+   "name": "tape.link.75.slot",
+   "ok": true,
+   "detail": "resumed_visible_answer"
+  },
+  {
+   "name": "tape.link.75.rank",
+   "ok": true,
+   "detail": "resumed_visible_answer"
+  },
+  {
+   "name": "tape.link.75.domain",
+   "ok": true,
+   "detail": "resumed_visible_answer"
+  },
+  {
+   "name": "tape.link.75.time_ns",
+   "ok": true,
+   "detail": "resumed_visible_answer"
+  },
+  {
+   "name": "tape.link.75.kind",
+   "ok": true,
+   "detail": "resumed_visible_answer"
+  },
+  {
+   "name": "tape.link.75.ordinal",
+   "ok": true,
+   "detail": "resumed_visible_answer"
+  },
+  {
+   "name": "tape.link.75.count",
+   "ok": true,
+   "detail": "resumed_visible_answer"
+  },
+  {
+   "name": "tape.mono.75",
+   "ok": true,
+   "detail": "1007600000 <= 1007500000"
+  },
+  {
+   "name": "tape.link.76.arm",
+   "ok": true,
+   "detail": "completion"
+  },
+  {
+   "name": "tape.link.76.repeat",
+   "ok": true,
+   "detail": "completion"
+  },
+  {
+   "name": "tape.link.76.request",
+   "ok": true,
+   "detail": "completion"
+  },
+  {
+   "name": "tape.link.76.stream",
+   "ok": true,
+   "detail": "completion"
+  },
+  {
+   "name": "tape.link.76.step",
+   "ok": true,
+   "detail": "completion"
+  },
+  {
+   "name": "tape.link.76.slot",
+   "ok": true,
+   "detail": "completion"
+  },
+  {
+   "name": "tape.link.76.rank",
+   "ok": true,
+   "detail": "completion"
+  },
+  {
+   "name": "tape.link.76.domain",
+   "ok": true,
+   "detail": "completion"
+  },
+  {
+   "name": "tape.link.76.time_ns",
+   "ok": true,
+   "detail": "completion"
+  },
+  {
+   "name": "tape.link.76.kind",
+   "ok": true,
+   "detail": "completion"
+  },
+  {
+   "name": "tape.link.76.ordinal",
+   "ok": true,
+   "detail": "completion"
+  },
+  {
+   "name": "tape.link.76.count",
+   "ok": true,
+   "detail": "completion"
+  },
+  {
+   "name": "tape.mono.76",
+   "ok": true,
+   "detail": "1007700000 <= 1007600000"
+  },
+  {
+   "name": "tape.link.77.arm",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.77.repeat",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.77.request",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.77.stream",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.77.step",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.77.slot",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.77.rank",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.77.domain",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.77.time_ns",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.77.kind",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.77.ordinal",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.link.77.count",
+   "ok": true,
+   "detail": "engine_callback"
+  },
+  {
+   "name": "tape.mono.77",
+   "ok": true,
+   "detail": "1007800000 <= 1007700000"
+  },
+  {
+   "name": "tape.link.78.arm",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.78.repeat",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.78.request",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.78.stream",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.78.step",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.78.slot",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.78.rank",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.78.domain",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.78.time_ns",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.78.kind",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.78.ordinal",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.link.78.count",
+   "ok": true,
+   "detail": "target_commit"
+  },
+  {
+   "name": "tape.mono.78",
+   "ok": true,
+   "detail": "1007900000 <= 1007800000"
+  },
+  {
+   "name": "tape.link.79.arm",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.79.repeat",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.79.request",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.79.stream",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.79.step",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.79.slot",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.79.rank",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.79.domain",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.79.time_ns",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.79.kind",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.79.ordinal",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.link.79.count",
+   "ok": true,
+   "detail": "first_reasoning"
+  },
+  {
+   "name": "tape.mono.79",
+   "ok": true,
+   "detail": "1008000000 <= 1007900000"
+  },
+  {
+   "name": "tape.link.80.arm",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.80.repeat",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.80.request",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.80.stream",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.80.step",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.80.slot",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.80.rank",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.80.domain",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.80.time_ns",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.80.kind",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.80.ordinal",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.link.80.count",
+   "ok": true,
+   "detail": "first_visible_response"
+  },
+  {
+   "name": "tape.mono.80",
+   "ok": true,
+   "detail": "1008100000 <= 1008000000"
+  },
+  {
+   "name": "tape.link.81.arm",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.81.repeat",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.81.request",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.81.stream",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.81.step",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.81.slot",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.81.rank",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.81.domain",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.81.time_ns",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.81.kind",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.81.ordinal",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.link.81.count",
+   "ok": true,
+   "detail": "tool_request"
+  },
+  {
+   "name": "tape.mono.81",
+   "ok": true,
+   "detail": "1008200000 <= 1008100000"
+  },
+  {
+   "name": "tape.link.82.arm",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.82.repeat",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.82.request",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.82.stream",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.82.step",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.82.slot",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.82.rank",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.82.domain",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.82.time_ns",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.82.kind",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.82.ordinal",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.link.82.count",
+   "ok": true,
+   "detail": "guard_decision"
+  },
+  {
+   "name": "tape.mono.82",
+   "ok": true,
+   "detail": "1008300000 <= 1008200000"
+  },
+  {
+   "name": "tape.link.83.arm",
+   "ok": true,
+   "detail": "failure"
+  },
+  {
+   "name": "tape.link.83.repeat",
+   "ok": true,
+   "detail": "failure"
+  },
+  {
+   "name": "tape.link.83.request",
+   "ok": true,
+   "detail": "failure"
+  },
+  {
+   "name": "tape.link.83.stream",
+   "ok": true,
+   "detail": "failure"
+  },
+  {
+   "name": "tape.link.83.step",
+   "ok": true,
+   "detail": "failure"
+  },
+  {
+   "name": "tape.link.83.slot",
+   "ok": true,
+   "detail": "failure"
+  },
+  {
+   "name": "tape.link.83.rank",
+   "ok": true,
+   "detail": "failure"
+  },
+  {
+   "name": "tape.link.83.domain",
+   "ok": true,
+   "detail": "failure"
+  },
+  {
+   "name": "tape.link.83.time_ns",
+   "ok": true,
+   "detail": "failure"
+  },
+  {
+   "name": "tape.link.83.kind",
+   "ok": true,
+   "detail": "failure"
+  },
+  {
+   "name": "tape.link.83.ordinal",
+   "ok": true,
+   "detail": "failure"
+  },
+  {
+   "name": "tape.link.83.count",
+   "ok": true,
+   "detail": "failure"
+  },
+  {
+   "name": "tape.mono.83",
+   "ok": true,
+   "detail": "1008400000 <= 1008300000"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.0",
+   "ok": true,
+   "detail": "0 != 0"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.1",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.2",
+   "ok": true,
+   "detail": "2 != 2"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.3",
+   "ok": true,
+   "detail": "3 != 3"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.4",
+   "ok": true,
+   "detail": "4 != 4"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.5",
+   "ok": true,
+   "detail": "5 != 5"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.6",
+   "ok": true,
+   "detail": "6 != 6"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.7",
+   "ok": true,
+   "detail": "7 != 7"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.8",
+   "ok": true,
+   "detail": "8 != 8"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.9",
+   "ok": true,
+   "detail": "9 != 9"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.10",
+   "ok": true,
+   "detail": "10 != 10"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.11",
+   "ok": true,
+   "detail": "11 != 11"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.12",
+   "ok": true,
+   "detail": "12 != 12"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.13",
+   "ok": true,
+   "detail": "13 != 13"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.14",
+   "ok": true,
+   "detail": "14 != 14"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.15",
+   "ok": true,
+   "detail": "15 != 15"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.16",
+   "ok": true,
+   "detail": "16 != 16"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.17",
+   "ok": true,
+   "detail": "17 != 17"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.18",
+   "ok": true,
+   "detail": "18 != 18"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.19",
+   "ok": true,
+   "detail": "19 != 19"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.20",
+   "ok": true,
+   "detail": "20 != 20"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.21",
+   "ok": true,
+   "detail": "21 != 21"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.22",
+   "ok": true,
+   "detail": "22 != 22"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.23",
+   "ok": true,
+   "detail": "23 != 23"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.24",
+   "ok": true,
+   "detail": "24 != 24"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.25",
+   "ok": true,
+   "detail": "25 != 25"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.26",
+   "ok": true,
+   "detail": "26 != 26"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.27",
+   "ok": true,
+   "detail": "27 != 27"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.28",
+   "ok": true,
+   "detail": "28 != 28"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.29",
+   "ok": true,
+   "detail": "29 != 29"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.30",
+   "ok": true,
+   "detail": "30 != 30"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.31",
+   "ok": true,
+   "detail": "31 != 31"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.32",
+   "ok": true,
+   "detail": "32 != 32"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.33",
+   "ok": true,
+   "detail": "33 != 33"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.34",
+   "ok": true,
+   "detail": "34 != 34"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.35",
+   "ok": true,
+   "detail": "35 != 35"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.36",
+   "ok": true,
+   "detail": "36 != 36"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.37",
+   "ok": true,
+   "detail": "37 != 37"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.38",
+   "ok": true,
+   "detail": "38 != 38"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.39",
+   "ok": true,
+   "detail": "39 != 39"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.40",
+   "ok": true,
+   "detail": "40 != 40"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.41",
+   "ok": true,
+   "detail": "41 != 41"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.42",
+   "ok": true,
+   "detail": "42 != 42"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.43",
+   "ok": true,
+   "detail": "43 != 43"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.44",
+   "ok": true,
+   "detail": "44 != 44"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.45",
+   "ok": true,
+   "detail": "45 != 45"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.46",
+   "ok": true,
+   "detail": "46 != 46"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.47",
+   "ok": true,
+   "detail": "47 != 47"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.48",
+   "ok": true,
+   "detail": "48 != 48"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.49",
+   "ok": true,
+   "detail": "49 != 49"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.50",
+   "ok": true,
+   "detail": "50 != 50"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.51",
+   "ok": true,
+   "detail": "51 != 51"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.52",
+   "ok": true,
+   "detail": "52 != 52"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.53",
+   "ok": true,
+   "detail": "53 != 53"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.54",
+   "ok": true,
+   "detail": "54 != 54"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.55",
+   "ok": true,
+   "detail": "55 != 55"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.56",
+   "ok": true,
+   "detail": "56 != 56"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.57",
+   "ok": true,
+   "detail": "57 != 57"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.58",
+   "ok": true,
+   "detail": "58 != 58"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.59",
+   "ok": true,
+   "detail": "59 != 59"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.60",
+   "ok": true,
+   "detail": "60 != 60"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.61",
+   "ok": true,
+   "detail": "61 != 61"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.62",
+   "ok": true,
+   "detail": "62 != 62"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.63",
+   "ok": true,
+   "detail": "63 != 63"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.64",
+   "ok": true,
+   "detail": "64 != 64"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.65",
+   "ok": true,
+   "detail": "65 != 65"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.66",
+   "ok": true,
+   "detail": "66 != 66"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.67",
+   "ok": true,
+   "detail": "67 != 67"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.68",
+   "ok": true,
+   "detail": "68 != 68"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.69",
+   "ok": true,
+   "detail": "69 != 69"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.70",
+   "ok": true,
+   "detail": "70 != 70"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.71",
+   "ok": true,
+   "detail": "71 != 71"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.72",
+   "ok": true,
+   "detail": "72 != 72"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.73",
+   "ok": true,
+   "detail": "73 != 73"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.74",
+   "ok": true,
+   "detail": "74 != 74"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.75",
+   "ok": true,
+   "detail": "75 != 75"
+  },
+  {
+   "name": "tape.req-syn-allow.ordinal.76",
+   "ok": true,
+   "detail": "76 != 76"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.0",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-allow.count.first_reasoning.1",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.2",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.3",
+   "ok": true,
+   "detail": "2 != 2"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.4",
+   "ok": true,
+   "detail": "2 != 2"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.5",
+   "ok": true,
+   "detail": "3 != 3"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.6",
+   "ok": true,
+   "detail": "3 != 3"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.7",
+   "ok": true,
+   "detail": "4 != 4"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.8",
+   "ok": true,
+   "detail": "4 != 4"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.9",
+   "ok": true,
+   "detail": "5 != 5"
+  },
+  {
+   "name": "tape.req-syn-allow.count.first_visible_response.10",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.11",
+   "ok": true,
+   "detail": "5 != 5"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.12",
+   "ok": true,
+   "detail": "6 != 6"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.13",
+   "ok": true,
+   "detail": "6 != 6"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.14",
+   "ok": true,
+   "detail": "7 != 7"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.15",
+   "ok": true,
+   "detail": "7 != 7"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.16",
+   "ok": true,
+   "detail": "8 != 8"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.17",
+   "ok": true,
+   "detail": "8 != 8"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.18",
+   "ok": true,
+   "detail": "9 != 9"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.19",
+   "ok": true,
+   "detail": "9 != 9"
+  },
+  {
+   "name": "tape.req-syn-allow.count.tool_request.20",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-allow.count.guard_decision.21",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-allow.count.guarded_tool_receipt.22",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-allow.count.tool_execution.23",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-allow.count.tool_result_receipt.24",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-allow.count.ingestion.25",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.26",
+   "ok": true,
+   "detail": "10 != 10"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.27",
+   "ok": true,
+   "detail": "10 != 10"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.28",
+   "ok": true,
+   "detail": "11 != 11"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.29",
+   "ok": true,
+   "detail": "11 != 11"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.30",
+   "ok": true,
+   "detail": "12 != 12"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.31",
+   "ok": true,
+   "detail": "12 != 12"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.32",
+   "ok": true,
+   "detail": "13 != 13"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.33",
+   "ok": true,
+   "detail": "13 != 13"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.34",
+   "ok": true,
+   "detail": "14 != 14"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.35",
+   "ok": true,
+   "detail": "14 != 14"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.36",
+   "ok": true,
+   "detail": "15 != 15"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.37",
+   "ok": true,
+   "detail": "15 != 15"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.38",
+   "ok": true,
+   "detail": "16 != 16"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.39",
+   "ok": true,
+   "detail": "16 != 16"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.40",
+   "ok": true,
+   "detail": "17 != 17"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.41",
+   "ok": true,
+   "detail": "17 != 17"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.42",
+   "ok": true,
+   "detail": "18 != 18"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.43",
+   "ok": true,
+   "detail": "18 != 18"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.44",
+   "ok": true,
+   "detail": "19 != 19"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.45",
+   "ok": true,
+   "detail": "19 != 19"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.46",
+   "ok": true,
+   "detail": "20 != 20"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.47",
+   "ok": true,
+   "detail": "20 != 20"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.48",
+   "ok": true,
+   "detail": "21 != 21"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.49",
+   "ok": true,
+   "detail": "21 != 21"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.50",
+   "ok": true,
+   "detail": "22 != 22"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.51",
+   "ok": true,
+   "detail": "22 != 22"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.52",
+   "ok": true,
+   "detail": "23 != 23"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.53",
+   "ok": true,
+   "detail": "23 != 23"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.54",
+   "ok": true,
+   "detail": "24 != 24"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.55",
+   "ok": true,
+   "detail": "24 != 24"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.56",
+   "ok": true,
+   "detail": "25 != 25"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.57",
+   "ok": true,
+   "detail": "25 != 25"
+  },
+  {
+   "name": "tape.req-syn-allow.count.resumed_engine_generation.58",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.59",
+   "ok": true,
+   "detail": "26 != 26"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.60",
+   "ok": true,
+   "detail": "26 != 26"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.61",
+   "ok": true,
+   "detail": "27 != 27"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.62",
+   "ok": true,
+   "detail": "27 != 27"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.63",
+   "ok": true,
+   "detail": "28 != 28"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.64",
+   "ok": true,
+   "detail": "28 != 28"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.65",
+   "ok": true,
+   "detail": "29 != 29"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.66",
+   "ok": true,
+   "detail": "29 != 29"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.67",
+   "ok": true,
+   "detail": "30 != 30"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.68",
+   "ok": true,
+   "detail": "30 != 30"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.69",
+   "ok": true,
+   "detail": "31 != 31"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.70",
+   "ok": true,
+   "detail": "31 != 31"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.71",
+   "ok": true,
+   "detail": "32 != 32"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.72",
+   "ok": true,
+   "detail": "32 != 32"
+  },
+  {
+   "name": "tape.req-syn-allow.count.engine_callback.73",
+   "ok": true,
+   "detail": "33 != 33"
+  },
+  {
+   "name": "tape.req-syn-allow.count.target_commit.74",
+   "ok": true,
+   "detail": "33 != 33"
+  },
+  {
+   "name": "tape.req-syn-allow.count.resumed_visible_answer.75",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-allow.count.completion.76",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-deny.ordinal.0",
+   "ok": true,
+   "detail": "0 != 0"
+  },
+  {
+   "name": "tape.req-syn-deny.ordinal.1",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-deny.ordinal.2",
+   "ok": true,
+   "detail": "2 != 2"
+  },
+  {
+   "name": "tape.req-syn-deny.ordinal.3",
+   "ok": true,
+   "detail": "3 != 3"
+  },
+  {
+   "name": "tape.req-syn-deny.ordinal.4",
+   "ok": true,
+   "detail": "4 != 4"
+  },
+  {
+   "name": "tape.req-syn-deny.ordinal.5",
+   "ok": true,
+   "detail": "5 != 5"
+  },
+  {
+   "name": "tape.req-syn-deny.ordinal.6",
+   "ok": true,
+   "detail": "6 != 6"
+  },
+  {
+   "name": "tape.req-syn-deny.count.engine_callback.0",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-deny.count.target_commit.1",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-deny.count.first_reasoning.2",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-deny.count.first_visible_response.3",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-deny.count.tool_request.4",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-deny.count.guard_decision.5",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "tape.req-syn-deny.count.failure.6",
+   "ok": true,
+   "detail": "1 != 1"
+  },
+  {
+   "name": "order.engine_callback",
+   "ok": true,
+   "detail": "0 <= -1"
+  },
+  {
+   "name": "order.first_reasoning",
+   "ok": true,
+   "detail": "1 <= 0"
+  },
+  {
+   "name": "order.first_visible_response",
+   "ok": true,
+   "detail": "10 <= 1"
+  },
+  {
+   "name": "order.tool_request",
+   "ok": true,
+   "detail": "20 <= 10"
+  },
+  {
+   "name": "order.guard_decision",
+   "ok": true,
+   "detail": "21 <= 20"
+  },
+  {
+   "name": "order.guarded_tool_receipt",
+   "ok": true,
+   "detail": "22 <= 21"
+  },
+  {
+   "name": "order.tool_execution",
+   "ok": true,
+   "detail": "23 <= 22"
+  },
+  {
+   "name": "order.tool_result_receipt",
+   "ok": true,
+   "detail": "24 <= 23"
+  },
+  {
+   "name": "order.ingestion",
+   "ok": true,
+   "detail": "25 <= 24"
+  },
+  {
+   "name": "order.resumed_engine_generation",
+   "ok": true,
+   "detail": "58 <= 25"
+  },
+  {
+   "name": "order.resumed_visible_answer",
+   "ok": true,
+   "detail": "75 <= 58"
+  },
+  {
+   "name": "order.completion",
+   "ok": true,
+   "detail": "76 <= 75"
+  },
+  {
+   "name": "order.reason_before_visible",
+   "ok": true,
+   "detail": "{'step': 1, 'ordinal': 1, 'time_ns': 1000200000} {'step': 1, 'ordinal': 10, 'time_ns': 1001100000}"
+  },
+  {
+   "name": "order.first_reasoning_step",
+   "ok": true,
+   "detail": "{'step': 1, 'ordinal': 1, 'time_ns': 1000200000}"
+  },
+  {
+   "name": "order.first_visible_step",
+   "ok": true,
+   "detail": "{'step': 1, 'ordinal': 10, 'time_ns': 1001100000}"
+  },
+  {
+   "name": "allow.guard_final",
+   "ok": true,
+   "detail": "{'arm': 'd253', 'repeat': 0, 'request': 'req-syn-allow', 'stream': 0, 'step': 1, 'slot': None, 'rank': 0, 'domain': 'caller', 'time_ns': 1002200000, 'kind': 'guard_decision', 'ordinal': 21, 'count': 1, 'decision': 1, 'allowed': True, 'has_calls': True, 'armor_decision': 2, 'verdict': 0, 'failure': 0, 'timeout_ms': 2000, 'gate_kind': 'allow', 'status': 200}"
+  },
+  {
+   "name": "allow.execution_once",
+   "ok": true,
+   "detail": "{'arm': 'd253', 'repeat': 0, 'request': 'req-syn-allow', 'stream': 0, 'step': 1, 'slot': None, 'rank': 0, 'domain': 'caller', 'time_ns': 1002400000, 'kind': 'tool_execution', 'ordinal': 23, 'count': 1, 'call_id': 'call-syn-1', 'executions': 1}"
+  },
+  {
+   "name": "allow.ingestion_excludes_tool",
+   "ok": true,
+   "detail": "{'arm': 'd253', 'repeat': 0, 'request': 'req-syn-allow', 'stream': 0, 'step': 1, 'slot': None, 'rank': 0, 'domain': 'caller', 'time_ns': 1002600000, 'kind': 'ingestion', 'ordinal': 25, 'count': 1, 'input_count': 96, 'tool_result_excluded_from_armor': True}"
+  },
+  {
+   "name": "deny.no_guarded_tool_receipt",
+   "ok": true,
+   "detail": "None"
+  },
+  {
+   "name": "deny.no_tool_execution",
+   "ok": true,
+   "detail": "None"
+  },
+  {
+   "name": "deny.no_tool_result_receipt",
+   "ok": true,
+   "detail": "None"
+  },
+  {
+   "name": "deny.no_ingestion",
+   "ok": true,
+   "detail": "None"
+  },
+  {
+   "name": "deny.no_resumed_engine_generation",
+   "ok": true,
+   "detail": "None"
+  },
+  {
+   "name": "deny.no_resumed_visible_answer",
+   "ok": true,
+   "detail": "None"
+  },
+  {
+   "name": "deny.no_completion",
+   "ok": true,
+   "detail": "None"
+  },
+  {
+   "name": "deny.order",
+   "ok": true,
+   "detail": "4 5 6"
+  },
+  {
+   "name": "deny.guard",
+   "ok": true,
+   "detail": "{'arm': 'd253', 'repeat': 0, 'request': 'req-syn-deny', 'stream': 0, 'step': 1, 'slot': None, 'rank': 0, 'domain': 'caller', 'time_ns': 1008300000, 'kind': 'guard_decision', 'ordinal': 5, 'count': 1, 'decision': 0, 'allowed': False, 'has_calls': True, 'armor_decision': 2, 'verdict': 1, 'failure': 0, 'timeout_ms': 2000, 'gate_kind': 'armor_denied', 'status': 403}"
+  },
+  {
+   "name": "deny.failure",
+   "ok": true,
+   "detail": "{'arm': 'd253', 'repeat': 0, 'request': 'req-syn-deny', 'stream': 0, 'step': 1, 'slot': None, 'rank': 0, 'domain': 'caller', 'time_ns': 1008400000, 'kind': 'failure', 'ordinal': 6, 'count': 1, 'gate_kind': 'armor_denied', 'status': 403}"
+  },
+  {
+   "name": "tape.has_allow_req",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "name": "tape.has_deny_req",
+   "ok": true,
+   "detail": ""
+  }
+ ],
+ "checks_ok": true,
+ "eligibility": {
+  "performance_eligible": true,
+  "blocks": []
+ }
+}

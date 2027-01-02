@@ -1,0 +1,253 @@
+{
+  "f20_manifest": "5f8cee64b24b73c9f060687bcae5654b7c0ec7f1829aaf4935f25af0672e235a",
+  "base": {
+    "src": "base",
+    "sources": {
+      "types": "0d24eb29fd3e6ec8400948045004b401b634855cc6b7a3d3632c67fdf654b85b",
+      "prefix": "1e619650fdfba97a8ebb2d5fe7e1b4330aba96ac4533248a2ad6cb82a6b378b5",
+      "spec": "e46580d9a46694c23c3d37c00710fd75921817d8026b801f24065bb332d5fd9f"
+    },
+    "types": [
+      {
+        "path": "runtime/src/runtime_internal.hpp",
+        "anchor": "struct TokenHistory {",
+        "start_line": 472,
+        "end_line": 490,
+        "sha256_file": "0d24eb29fd3e6ec8400948045004b401b634855cc6b7a3d3632c67fdf654b85b",
+        "sha256_slice": "6dcac28ec4b37de4d5a89be90e54eb6b31961cc3daca2bc2871913cfd4cd59ed",
+        "text": "struct TokenHistory {\n    static constexpr uint32_t capacity = 65536;\n    std::vector<uint32_t> tokens, previous, latest;\n    uint32_t end = 0, begin = 0;\n    uint32_t at(uint32_t pos) const { return tokens[pos % capacity]; }\n    void append(uint32_t token, bool index = true, bool capture_chain = false);\n    uint64_t chain_lo = 0, chain_hi = 0; // D222 rolling prompt+commit identity\n    void scrub() {\n        scrub_host_vec(tokens, false);\n        scrub_host_vec(previous, false);\n        scrub_host_vec(latest, false);\n        end = begin = 0;\n        chain_lo = chain_hi = 0;\n        explicit_bzero(&key, sizeof(key));\n    }\nprivate:\n    uint64_t key = 0;\n    void grow(uint32_t slot, bool index);\n};"
+      },
+      {
+        "path": "runtime/src/runtime_internal.hpp",
+        "anchor": "struct PrefixKey {",
+        "start_line": 561,
+        "end_line": 565,
+        "sha256_file": "0d24eb29fd3e6ec8400948045004b401b634855cc6b7a3d3632c67fdf654b85b",
+        "sha256_slice": "a9303bb50e5bc5ac8f33106358aadd0b0e8ae9b6ea397f48d49cc616b8accece",
+        "text": "struct PrefixKey {\n    uint64_t scope = 0;\n    PrefixDigest digest{};\n    bool operator==(const PrefixKey &) const = default;\n};"
+      },
+      {
+        "path": "runtime/src/runtime_internal.hpp",
+        "anchor": "struct PrefixCheckpoint {",
+        "start_line": 566,
+        "end_line": 573,
+        "sha256_file": "0d24eb29fd3e6ec8400948045004b401b634855cc6b7a3d3632c67fdf654b85b",
+        "sha256_slice": "c326df30c100ad86f08a135ca2ecb158bfa42273c171ae2e92bb13e532ec2aaa",
+        "text": "struct PrefixCheckpoint {\n    PrefixKey key;\n    uint64_t used = 0;\n    std::vector<uint32_t> pages;\n    int64_t eng_hist[3] = {-1, -1, -1};\n    uint32_t token_end = 0;\n    std::vector<uint32_t> tail;\n};"
+      }
+    ],
+    "funcs": [
+      {
+        "path": "runtime/src/spec.cpp",
+        "anchor": "static inline uint64_t mix64(uint64_t x)",
+        "start_line": 12,
+        "end_line": 19,
+        "sha256_file": "e46580d9a46694c23c3d37c00710fd75921817d8026b801f24065bb332d5fd9f",
+        "sha256_slice": "98b438ba549c3c86de67a776b56d761c0c2eebd522928cb49623107c1d0a26cc",
+        "text": "static inline uint64_t mix64(uint64_t x) {\n    x ^= x >> 30;\n    x *= 0xbf58476d1ce4e5b9ULL;\n    x ^= x >> 27;\n    x *= 0x94d049bb133111ebULL;\n    x ^= x >> 31;\n    return x;\n}"
+      },
+      {
+        "path": "runtime/src/prefix.cpp",
+        "anchor": "bool PrefixRequest::valid() const",
+        "start_line": 10,
+        "end_line": 19,
+        "sha256_file": "1e619650fdfba97a8ebb2d5fe7e1b4330aba96ac4533248a2ad6cb82a6b378b5",
+        "sha256_slice": "c7d179da9af2bd1c7554ba7e12e049538774cbe7c3f3f6ccae378b6057106438",
+        "text": "bool PrefixRequest::valid() const {\n    if (id > kNoPrefix || target > HM_CONTEXT_MAX || target%kWindow) return false;\n    unsigned prev = 0;\n    for (auto cut : cuts) {\n        if (!cut) { prev = target; continue; }\n        if (cut%kWindow || cut <= prev || cut >= target) return false;\n        prev = cut;\n    }\n    return true;\n}"
+      },
+      {
+        "path": "runtime/src/prefix.cpp",
+        "anchor": "bool chain_page(PrefixDigest &digest",
+        "start_line": 697,
+        "end_line": 702,
+        "sha256_file": "1e619650fdfba97a8ebb2d5fe7e1b4330aba96ac4533248a2ad6cb82a6b378b5",
+        "sha256_slice": "c0a4dc125d63be76a0c1a313021b7d8d2a7d1ac487cade077f8d7e2292ea0c3f",
+        "text": "bool chain_page(PrefixDigest &digest, const uint32_t *tokens) {\n    std::array<uint8_t, SHA256_DIGEST_LENGTH + kWindow*sizeof(uint32_t)> block;\n    std::memcpy(block.data(), digest.data(), digest.size());\n    std::memcpy(block.data()+digest.size(), tokens, kWindow*sizeof(uint32_t));\n    return SHA256(block.data(), block.size(), digest.data()) != nullptr;\n}"
+      },
+      {
+        "path": "runtime/src/prefix.cpp",
+        "anchor": "uint32_t reserve_prefix(Engine &e, const SeqState &s)",
+        "start_line": 722,
+        "end_line": 745,
+        "sha256_file": "1e619650fdfba97a8ebb2d5fe7e1b4330aba96ac4533248a2ad6cb82a6b378b5",
+        "sha256_slice": "f83606d222daac1e82caf0028e80cd17f31847cbbab99cc61d09ab6deca21c74",
+        "text": "uint32_t reserve_prefix(Engine &e, const SeqState &s) {\n    for (auto &cp : e.prefixes) {\n        if (!cp.pages.empty() && cp.key == s.prefix && cp.token_end == s.history.end) {\n            cp.used = ++e.prefix_clock;\n            return kNoPrefix;\n        }\n    }\n    auto id = reclaim(e, true);\n    if (id < kNoPrefix) {\n        const uint32_t token_end = s.history.end;\n        uint32_t first = std::max(s.history.begin, token_end - std::min(32768u, token_end));\n        std::vector<uint32_t> tail;\n        tail.reserve(token_end - first);\n        for (; first < token_end; ++first) tail.push_back(s.history.at(first));\n        auto &cp = e.prefixes[id];\n        scrub_host_vec(cp.tail, false);\n        cp.tail = std::move(tail);\n        cp.key = s.prefix;\n        cp.token_end = token_end;\n        std::copy_n(s.eng_hist, 3, cp.eng_hist);\n        e.plan.pin(id);\n    }\n    return id;\n}"
+      },
+      {
+        "path": "runtime/src/prefix.cpp",
+        "anchor": "void pin_prefix(Engine &e, const SeqState &s, uint32_t id)",
+        "start_line": 747,
+        "end_line": 752,
+        "sha256_file": "1e619650fdfba97a8ebb2d5fe7e1b4330aba96ac4533248a2ad6cb82a6b378b5",
+        "sha256_slice": "f9a3f9b03b127ee573f9e024ca55caa1bf50a55fa2655406420941908a9caaa6",
+        "text": "void pin_prefix(Engine &e, const SeqState &s, uint32_t id) {\n    auto &cp = e.prefixes[id];\n    cp.pages.assign(s.pages.begin(), s.pages.begin()+cp.token_end/kWindow);\n    for (auto page : cp.pages) ++e.kv_page_refcount.at(page);\n    cp.used = ++e.prefix_clock;\n}"
+      },
+      {
+        "path": "runtime/src/prefix.cpp",
+        "anchor": "void share_prefix(Engine &e, SeqState &s, uint32_t id)",
+        "start_line": 754,
+        "end_line": 767,
+        "sha256_file": "1e619650fdfba97a8ebb2d5fe7e1b4330aba96ac4533248a2ad6cb82a6b378b5",
+        "sha256_slice": "cd794d6bce75480c7decbc4632556634cd1d387d356ecb004299dc751168e92d",
+        "text": "void share_prefix(Engine &e, SeqState &s, uint32_t id) {\n    auto &cp = e.prefixes[id];\n    s.history = {};\n    s.history.begin = s.history.end = cp.token_end-uint32_t(cp.tail.size());\n    for (auto token : cp.tail)\n        s.history.append(token, e.suffix_limit != 0,\n                         e.spec_telemetry.synthetic_decisions_enabled());\n    s.processed = cp.token_end;\n    s.prefix = cp.key;\n    std::copy_n(cp.eng_hist, 3, s.eng_hist);\n    std::copy(cp.pages.begin(), cp.pages.end(), s.pages.begin());\n    for (auto page : cp.pages) ++e.kv_page_refcount.at(page);\n    cp.used = ++e.prefix_clock;\n}"
+      },
+      {
+        "path": "runtime/src/prefix.cpp",
+        "anchor": "hm_engine_status_t restore_prefix(Engine &e, SeqState &s, const SlotMeta &slot)",
+        "start_line": 769,
+        "end_line": 804,
+        "sha256_file": "1e619650fdfba97a8ebb2d5fe7e1b4330aba96ac4533248a2ad6cb82a6b378b5",
+        "sha256_slice": "2e0c964491ed908a94079c50f97892fd44274c951c6e4328e464fd1ff92f67a7",
+        "text": "hm_engine_status_t restore_prefix(Engine &e, SeqState &s, const SlotMeta &slot) {\n    const auto &request = slot.prefix;\n    s.prefix.scope = request.scope;\n    s.cuts = request.cuts;\n    s.prefix_end = request.target > slot.pos ? request.target : 0;\n    const auto id = request.id;\n    s.prefix_start = id != kNoPrefix ? slot.pos : 0;\n    if (id == kNoPrefix) return slot.pos == 0 ? HM_ENGINE_OK : HM_ENGINE_E_PROTOCOL;\n    if (id >= kPrefixSlots || !(e.plan.pinned(id)) || s.processed ||\n        !slot.pos || slot.pos > request.target) return HM_ENGINE_E_PROTOCOL;\n    const auto &cp = e.prefixes[id];\n    if (cp.key.scope != request.scope || cp.pages.size()*kWindow != slot.pos ||\n        cp.token_end != slot.pos) return HM_ENGINE_E_PROTOCOL;\n    share_prefix(e, s, id);\n    const auto *src = e.prefix_data(id);\n    auto stream = static_cast<hipStream_t>(e.stream);\n    auto copy = [&](void *dst, size_t offset, size_t bytes) {\n        return hipMemcpyAsync(dst, src+offset, bytes, hipMemcpyDeviceToDevice, stream) == hipSuccess;\n    };\n    if (hipMemcpyAsync(e.page_table_dev + size_t(s.slot)*kPageTableStride, s.pages.data(),\n                       cp.pages.size()*4, hipMemcpyHostToDevice, stream) != hipSuccess ||\n        !copy(e.window_ring + size_t(s.slot)*kSpecSnapWinBytes, 0, kSpecSnapWinBytes) ||\n        !copy(e.comp_state + size_t(s.slot)*3*4*kKVDim, kSpecSnapWinBytes, kSpecSnapCompBytes))\n        return HM_ENGINE_E_HIP;\n    if (e.w.has_ext_draft()) {\n        if (!copy(s.dfly_prev_x_norm, kPrefixDraftOffset, kHidden*2) ||\n            !copy(s.dfly_prev_topk, kPrefixDraftOffset+kHidden*2, 3*kIndexTopK*4) ||\n            !copy(e.dfly_window + size_t(s.slot)*3*kWindow*kKVDim, kPrefixDflyWindow, kDflyWindowBytes))\n            return HM_ENGINE_E_HIP;\n        s.dfly_prev_pos = s.processed-1;\n        s.dfly_prev_valid = true;\n    } else if (!copy(e.mtp_ring + size_t(s.slot)*kPrefixMtpBytes, kPrefixDraftOffset, kPrefixMtpBytes)) {\n        return HM_ENGINE_E_HIP;\n    }\n    return HM_ENGINE_OK;\n}"
+      },
+      {
+        "path": "runtime/src/spec.cpp",
+        "anchor": "void TokenHistory::grow(uint32_t slot, bool index)",
+        "start_line": 944,
+        "end_line": 958,
+        "sha256_file": "e46580d9a46694c23c3d37c00710fd75921817d8026b801f24065bb332d5fd9f",
+        "sha256_slice": "5bad9546611fd04bcf36ae3fe127dae5cea2ce84ebcbe32c27167bca8e7612ed",
+        "text": "void TokenHistory::grow(uint32_t slot, bool index) {\n    // Reserve once and double the initialized pages when full. The hash\n    // table needs all buckets immediately. Prefix pages stay contiguous.\n    static_assert(std::has_single_bit(capacity) && capacity % kWindow == 0);\n    if (tokens.empty()) {\n        tokens.reserve(capacity);\n        if (index) {\n            previous.reserve(capacity);\n            latest.resize(capacity);\n        }\n    }\n    const auto size = std::bit_ceil(std::max<unsigned>(kWindow, slot + 1));\n    tokens.resize(size);\n    if (!latest.empty()) previous.resize(size);\n}"
+      },
+      {
+        "path": "runtime/src/spec.cpp",
+        "anchor": "void TokenHistory::append(uint32_t token, bool index, bool capture_chain)",
+        "start_line": 960,
+        "end_line": 975,
+        "sha256_file": "e46580d9a46694c23c3d37c00710fd75921817d8026b801f24065bb332d5fd9f",
+        "sha256_slice": "0a7e767f6124a307ac044f185e45cb8abb3cddf3bfecd97ccfe7682b3b9bc3e9",
+        "text": "void TokenHistory::append(uint32_t token, bool index, bool capture_chain) {\n    const uint32_t pos = end, slot = pos % capacity;\n    if (slot >= tokens.size()) grow(slot, index);\n    tokens[slot] = token;\n    if (capture_chain) dec_cap::chain_step(chain_lo, chain_hi, token, pos);\n    ++end;\n    if (previous.empty()) return;\n    // Roll the four-token polynomial modulo 2^64, dropping the oldest term.\n    constexpr uint64_t p = 131071;\n    key = key * p + token;\n    if (pos - begin >= 4) key -= at(pos - 4) * (p * p * p * p);\n    if (pos - begin < 3) return;\n    uint32_t &head = latest[mix64(key) % capacity];\n    previous[slot] = head;\n    head = end;\n}"
+      }
+    ]
+  },
+  "patched": {
+    "src": "patched",
+    "sources": {
+      "types": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+      "prefix": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+      "spec": "93b5530658002a08074d298bfe2a766c5fc70bc5245f87ebf9598e416ed16021"
+    },
+    "types": [
+      {
+        "path": "runtime/src/runtime_internal.hpp",
+        "anchor": "struct TokenHistory {",
+        "start_line": 473,
+        "end_line": 508,
+        "sha256_file": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+        "sha256_slice": "2599cab73cfedf958cbbfa6d3f61ed6ebce15375c3fd5df346691650629bbe60",
+        "text": "struct TokenHistory {\n    static constexpr uint32_t capacity = 65536;\n    std::vector<uint32_t> tokens, previous, latest;\n    uint32_t end = 0, begin = 0;\n    uint32_t at(uint32_t pos) const { return tokens[pos % capacity]; }\n    void append(uint32_t token, bool index = true, bool capture_chain = false);\n    // D266: full ordered [0,end) identity. chain_state: 0 unstarted/off,\n    // 1 exact from pos 0, 2 origin unknown (late opt-in/partial ring).\n    uint64_t chain_lo = 0, chain_hi = 0;\n    uint64_t chain_owner = 0;\n    uint8_t chain_state = 0;\n    SeqState *view_owner = nullptr; // request view expires on committed append\n    void reset_ring() {\n        tokens.clear();\n        previous.clear();\n        latest.clear();\n        end = begin = 0;\n        key = 0;\n        chain_lo = chain_hi = chain_owner = 0;\n        chain_state = 0;\n        view_owner = nullptr;\n    }\n    void scrub() {\n        scrub_host_vec(tokens, false);\n        scrub_host_vec(previous, false);\n        scrub_host_vec(latest, false);\n        end = begin = 0;\n        chain_lo = chain_hi = chain_owner = 0;\n        chain_state = 0;\n        view_owner = nullptr;\n        explicit_bzero(&key, sizeof(key));\n    }\nprivate:\n    uint64_t key = 0;\n    void grow(uint32_t slot, bool index);\n};"
+      },
+      {
+        "path": "runtime/src/runtime_internal.hpp",
+        "anchor": "struct PrefixScope {",
+        "start_line": 582,
+        "end_line": 594,
+        "sha256_file": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+        "sha256_slice": "0262010ee94b9b2e87cb1a79d4f3ee12de29bea31514ebeb8a7bf796c8f4f162",
+        "text": "struct PrefixScope {\n    uint64_t owner = 0;\n    bool *open = nullptr;\n    PrefixScope() = default;\n    explicit PrefixScope(uint64_t v) : owner(v) {}\n    PrefixScope &operator=(uint64_t v) { owner = v; return *this; }\n    void bind(uint64_t v) { owner = v; }\n    void reopen() { if (open) *open = true; }\n    void close() { if (open) *open = false; }\n    uint64_t persistent() const { return owner; }\n    operator uint64_t() const { return owner; }\n    operator uint64_t() { return (open && !*open) ? 0 : owner; }\n};"
+      },
+      {
+        "path": "runtime/src/runtime_internal.hpp",
+        "anchor": "struct PrefixKey {",
+        "start_line": 595,
+        "end_line": 604,
+        "sha256_file": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+        "sha256_slice": "b85321aa3804a9a7fb6676f11e38d01c5e75a2696c8c4a6720c6008aa69c8bf8",
+        "text": "struct PrefixKey {\n    PrefixScope scope;\n    PrefixDigest digest{};\n    PrefixKey() = default;\n    explicit PrefixKey(uint64_t s) : scope(s) {}\n    PrefixKey(uint64_t s, const PrefixDigest &d) : scope(s), digest(d) {}\n    bool operator==(const PrefixKey &o) const {\n        return scope.persistent() == o.scope.persistent() && digest == o.digest;\n    }\n};"
+      },
+      {
+        "path": "runtime/src/runtime_internal.hpp",
+        "anchor": "struct PrefixCheckpoint {",
+        "start_line": 605,
+        "end_line": 617,
+        "sha256_file": "68b1b983665cdb605d46920a4b769c6e37f74e2a0b2ea28826f443756f8d0bac",
+        "sha256_slice": "b7db7f15cc6eb59fdd440a8e2d0c62dbc42e2c47b21103bdbd77694ff1665d49",
+        "text": "struct PrefixCheckpoint {\n    PrefixKey key;\n    uint64_t used = 0;\n    std::vector<uint32_t> pages;\n    int64_t eng_hist[3] = {-1, -1, -1};\n    uint32_t token_end = 0;\n    std::vector<uint32_t> tail;\n    // D266 opt-in full-history identity; zero unless synthetic capture is on\n    // and the source history started from known pos 0 under the same owner.\n    uint64_t hist_lo = 0, hist_hi = 0, hist_owner = 0;\n    uint32_t hist_end = 0;\n    uint8_t hist_valid = 0;\n};"
+      }
+    ],
+    "funcs": [
+      {
+        "path": "runtime/src/spec.cpp",
+        "anchor": "static inline uint64_t mix64(uint64_t x)",
+        "start_line": 12,
+        "end_line": 19,
+        "sha256_file": "93b5530658002a08074d298bfe2a766c5fc70bc5245f87ebf9598e416ed16021",
+        "sha256_slice": "98b438ba549c3c86de67a776b56d761c0c2eebd522928cb49623107c1d0a26cc",
+        "text": "static inline uint64_t mix64(uint64_t x) {\n    x ^= x >> 30;\n    x *= 0xbf58476d1ce4e5b9ULL;\n    x ^= x >> 27;\n    x *= 0x94d049bb133111ebULL;\n    x ^= x >> 31;\n    return x;\n}"
+      },
+      {
+        "path": "runtime/src/prefix.cpp",
+        "anchor": "bool PrefixRequest::valid() const",
+        "start_line": 10,
+        "end_line": 19,
+        "sha256_file": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+        "sha256_slice": "c7d179da9af2bd1c7554ba7e12e049538774cbe7c3f3f6ccae378b6057106438",
+        "text": "bool PrefixRequest::valid() const {\n    if (id > kNoPrefix || target > HM_CONTEXT_MAX || target%kWindow) return false;\n    unsigned prev = 0;\n    for (auto cut : cuts) {\n        if (!cut) { prev = target; continue; }\n        if (cut%kWindow || cut <= prev || cut >= target) return false;\n        prev = cut;\n    }\n    return true;\n}"
+      },
+      {
+        "path": "runtime/src/prefix.cpp",
+        "anchor": "bool chain_page(PrefixDigest &digest",
+        "start_line": 696,
+        "end_line": 701,
+        "sha256_file": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+        "sha256_slice": "c0a4dc125d63be76a0c1a313021b7d8d2a7d1ac487cade077f8d7e2292ea0c3f",
+        "text": "bool chain_page(PrefixDigest &digest, const uint32_t *tokens) {\n    std::array<uint8_t, SHA256_DIGEST_LENGTH + kWindow*sizeof(uint32_t)> block;\n    std::memcpy(block.data(), digest.data(), digest.size());\n    std::memcpy(block.data()+digest.size(), tokens, kWindow*sizeof(uint32_t));\n    return SHA256(block.data(), block.size(), digest.data()) != nullptr;\n}"
+      },
+      {
+        "path": "runtime/src/prefix.cpp",
+        "anchor": "uint32_t reserve_prefix(Engine &e, const SeqState &s)",
+        "start_line": 721,
+        "end_line": 757,
+        "sha256_file": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+        "sha256_slice": "7ae9a064dcd4ffb69c84f516f2c7de6af0886107f74f49983f1b6614e4516037",
+        "text": "uint32_t reserve_prefix(Engine &e, const SeqState &s) {\n    for (auto &cp : e.prefixes) {\n        if (!cp.pages.empty() && cp.key == s.prefix && cp.token_end == s.history.end) {\n            cp.used = ++e.prefix_clock;\n            return kNoPrefix;\n        }\n    }\n    auto id = reclaim(e, true);\n    if (id < kNoPrefix) {\n        const uint32_t token_end = s.history.end;\n        uint32_t first = std::max(s.history.begin, token_end - std::min(32768u, token_end));\n        std::vector<uint32_t> tail;\n        tail.reserve(token_end - first);\n        for (; first < token_end; ++first) tail.push_back(s.history.at(first));\n        auto &cp = e.prefixes[id];\n        scrub_host_vec(cp.tail, false);\n        cp.tail = std::move(tail);\n        cp.key = s.prefix;\n        cp.key.scope.open = nullptr;\n        cp.token_end = token_end;\n        cp.hist_lo = cp.hist_hi = cp.hist_owner = 0;\n        cp.hist_end = 0;\n        cp.hist_valid = 0;\n        if (e.spec_telemetry.synthetic_decisions_enabled() &&\n            s.history.chain_state == 1 && s.history.end == token_end &&\n            s.history.chain_owner == s.prefix.scope.persistent()) {\n            cp.hist_lo = s.history.chain_lo;\n            cp.hist_hi = s.history.chain_hi;\n            cp.hist_owner = s.history.chain_owner;\n            cp.hist_end = token_end;\n            cp.hist_valid = 1;\n        }\n        std::copy_n(s.eng_hist, 3, cp.eng_hist);\n        e.plan.pin(id);\n    }\n    return id;\n}"
+      },
+      {
+        "path": "runtime/src/prefix.cpp",
+        "anchor": "void pin_prefix(Engine &e, const SeqState &s, uint32_t id)",
+        "start_line": 759,
+        "end_line": 764,
+        "sha256_file": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+        "sha256_slice": "f9a3f9b03b127ee573f9e024ca55caa1bf50a55fa2655406420941908a9caaa6",
+        "text": "void pin_prefix(Engine &e, const SeqState &s, uint32_t id) {\n    auto &cp = e.prefixes[id];\n    cp.pages.assign(s.pages.begin(), s.pages.begin()+cp.token_end/kWindow);\n    for (auto page : cp.pages) ++e.kv_page_refcount.at(page);\n    cp.used = ++e.prefix_clock;\n}"
+      },
+      {
+        "path": "runtime/src/prefix.cpp",
+        "anchor": "void share_prefix(Engine &e, SeqState &s, uint32_t id)",
+        "start_line": 766,
+        "end_line": 784,
+        "sha256_file": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+        "sha256_slice": "de0bddc6e6cf1e86119a292d14795bb85457ca329e24e3c18573f2dcefc5fe97",
+        "text": "void share_prefix(Engine &e, SeqState &s, uint32_t id) {\n    auto &cp = e.prefixes[id];\n    s.history.reset_ring();\n    s.history.begin = s.history.end = cp.token_end-uint32_t(cp.tail.size());\n    for (auto token : cp.tail) s.history.append(token, e.suffix_limit != 0, false);\n    if (e.spec_telemetry.synthetic_decisions_enabled()) {\n        s.history.chain_lo = cp.hist_lo;\n        s.history.chain_hi = cp.hist_hi;\n        s.history.chain_owner = cp.hist_owner;\n        s.history.chain_state = cp.hist_valid ? 1 : 2;\n    }\n    s.processed = cp.token_end;\n    s.prefix = cp.key;\n    s.prefix.scope.close();\n    std::copy_n(cp.eng_hist, 3, s.eng_hist);\n    std::copy(cp.pages.begin(), cp.pages.end(), s.pages.begin());\n    for (auto page : cp.pages) ++e.kv_page_refcount.at(page);\n    cp.used = ++e.prefix_clock;\n}"
+      },
+      {
+        "path": "runtime/src/prefix.cpp",
+        "anchor": "hm_engine_status_t restore_prefix(Engine &e, SeqState &s, const SlotMeta &slot)",
+        "start_line": 786,
+        "end_line": 838,
+        "sha256_file": "d00991f4d705c665215e3ec88a24225e8859bf83094c29cf8ffd23d7da5a4c82",
+        "sha256_slice": "8f9d4b6d3d883e9f875ebc037cf5ba83d032178c8bd3522ee1a4c80b96d492cf",
+        "text": "hm_engine_status_t restore_prefix(Engine &e, SeqState &s, const SlotMeta &slot) {\n    const auto &request = slot.prefix;\n    const bool synthetic = e.spec_telemetry.synthetic_decisions_enabled();\n    s.consume_prefix_view();\n    s.prefix.scope.bind(request.scope);\n    s.prefix.digest.fill(0);\n    s.cuts = request.cuts;\n    s.prefix_end = request.target > slot.pos ? request.target : 0;\n    const auto id = request.id;\n    s.prefix_start = id != kNoPrefix ? slot.pos : 0;\n    if (id == kNoPrefix) {\n        if (slot.pos != 0) return HM_ENGINE_E_PROTOCOL;\n        if (synthetic) {\n            s.history.chain_lo = s.history.chain_hi = 0;\n            s.history.chain_owner = request.scope;\n            s.history.chain_state = (s.history.end || s.history.begin) ? 2u : 0u;\n        }\n        s.open_prefix_view(slot.pos, slot.token_count, request.target);\n        return HM_ENGINE_OK;\n    }\n    if (id >= kPrefixSlots || !(e.plan.pinned(id)) || s.processed ||\n        !slot.pos || slot.pos > request.target) return HM_ENGINE_E_PROTOCOL;\n    if (synthetic && (s.history.end || s.history.begin)) return HM_ENGINE_E_PROTOCOL;\n    const auto &cp = e.prefixes[id];\n    if (cp.key.scope.persistent() != request.scope || cp.pages.size()*kWindow != slot.pos ||\n        cp.token_end != slot.pos) return HM_ENGINE_E_PROTOCOL;\n    if (synthetic &&\n        (!cp.hist_valid || cp.hist_owner != request.scope || cp.hist_end != cp.token_end))\n        return HM_ENGINE_E_PROTOCOL;\n    share_prefix(e, s, id);\n    s.open_prefix_view(slot.pos, slot.token_count, request.target);\n    const auto *src = e.prefix_data(id);\n    auto stream = static_cast<hipStream_t>(e.stream);\n    auto copy = [&](void *dst, size_t offset, size_t bytes) {\n        return hipMemcpyAsync(dst, src+offset, bytes, hipMemcpyDeviceToDevice, stream) == hipSuccess;\n    };\n    if (hipMemcpyAsync(e.page_table_dev + size_t(s.slot)*kPageTableStride, s.pages.data(),\n                       cp.pages.size()*4, hipMemcpyHostToDevice, stream) != hipSuccess ||\n        !copy(e.window_ring + size_t(s.slot)*kSpecSnapWinBytes, 0, kSpecSnapWinBytes) ||\n        !copy(e.comp_state + size_t(s.slot)*3*4*kKVDim, kSpecSnapWinBytes, kSpecSnapCompBytes))\n        return HM_ENGINE_E_HIP;\n    if (e.w.has_ext_draft()) {\n        if (!copy(s.dfly_prev_x_norm, kPrefixDraftOffset, kHidden*2) ||\n            !copy(s.dfly_prev_topk, kPrefixDraftOffset+kHidden*2, 3*kIndexTopK*4) ||\n            !copy(e.dfly_window + size_t(s.slot)*3*kWindow*kKVDim, kPrefixDflyWindow, kDflyWindowBytes))\n            return HM_ENGINE_E_HIP;\n        s.dfly_prev_pos = s.processed-1;\n        s.dfly_prev_valid = true;\n    } else if (!copy(e.mtp_ring + size_t(s.slot)*kPrefixMtpBytes, kPrefixDraftOffset, kPrefixMtpBytes)) {\n        return HM_ENGINE_E_HIP;\n    }\n    return HM_ENGINE_OK;\n}"
+      },
+      {
+        "path": "runtime/src/spec.cpp",
+        "anchor": "void TokenHistory::grow(uint32_t slot, bool index)",
+        "start_line": 944,
+        "end_line": 958,
+        "sha256_file": "93b5530658002a08074d298bfe2a766c5fc70bc5245f87ebf9598e416ed16021",
+        "sha256_slice": "5bad9546611fd04bcf36ae3fe127dae5cea2ce84ebcbe32c27167bca8e7612ed",
+        "text": "void TokenHistory::grow(uint32_t slot, bool index) {\n    // Reserve once and double the initialized pages when full. The hash\n    // table needs all buckets immediately. Prefix pages stay contiguous.\n    static_assert(std::has_single_bit(capacity) && capacity % kWindow == 0);\n    if (tokens.empty()) {\n        tokens.reserve(capacity);\n        if (index) {\n            previous.reserve(capacity);\n            latest.resize(capacity);\n        }\n    }\n    const auto size = std::bit_ceil(std::max<unsigned>(kWindow, slot + 1));\n    tokens.resize(size);\n    if (!latest.empty()) previous.resize(size);\n}"
+      },
+      {
+        "path": "runtime/src/spec.cpp",
+        "anchor": "void TokenHistory::append(uint32_t token, bool index, bool capture_chain)",
+        "start_line": 960,
+        "end_line": 990,
+        "sha256_file": "93b5530658002a08074d298bfe2a766c5fc70bc5245f87ebf9598e416ed16021",
+        "sha256_slice": "1c14a2d257b6782767dcab4a3df1ef4a930a79525de74c784a9596c0e96e7ec7",
+        "text": "void TokenHistory::append(uint32_t token, bool index, bool capture_chain) {\n    const uint32_t pos = end, slot = pos % capacity;\n    if (slot >= tokens.size()) grow(slot, index);\n    tokens[slot] = token;\n    if (capture_chain) {\n        if (chain_state == 1) {\n            dec_cap::chain_step(chain_lo, chain_hi, token, pos);\n        } else if (chain_state == 0 && pos == 0 && begin == 0) {\n            chain_lo = chain_hi = 0;\n            dec_cap::chain_step(chain_lo, chain_hi, token, pos);\n            chain_state = 1;\n        } else {\n            // Never hash only the visible tail as if it were the whole history.\n            chain_lo = chain_hi = 0;\n            chain_state = 2;\n        }\n    }\n    ++end;\n    if (view_owner && view_owner->prefix_view_active &&\n        end > view_owner->prefix_view_until)\n        view_owner->consume_prefix_view();\n    if (previous.empty()) return;\n    // Roll the four-token polynomial modulo 2^64, dropping the oldest term.\n    constexpr uint64_t p = 131071;\n    key = key * p + token;\n    if (pos - begin >= 4) key -= at(pos - 4) * (p * p * p * p);\n    if (pos - begin < 3) return;\n    uint32_t &head = latest[mix64(key) % capacity];\n    previous[slot] = head;\n    head = end;\n}"
+      }
+    ]
+  },
+  "view_methods_sha": "2268246ff6ad290f238fe27c09f6e14dcb8c77d0de2713121f6a9c7da5c1929b"
+}

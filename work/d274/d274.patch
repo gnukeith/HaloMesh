@@ -1,0 +1,387 @@
+--- a/transport/src/engram_io.cpp
++++ b/transport/src/engram_io.cpp
+@@ -1707,6 +1707,180 @@
+     return true;
+ }
+ 
++constexpr uint32_t kProgRetireMaxPages = 1024u;
++
++/* Validate a page's trailing suffix before any retained/staged page is
++ * reused. A malformed suffix fails before scattering rows or callbacks. */
++bool prog_page_suffix_ok(const uint8_t *page) {
++    const uint8_t *trail =
++        page + HM_ENGRAM_ROWS_PER_BLOCK * HM_ENGRAM_ROW_SLOT_BYTES;
++    for (uint32_t p = 0; p < HM_ENGRAM_TRAILING_PAD_BYTES; ++p) {
++        if (trail[p] != 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/* Bounded retirement index: one entry per completed block, each with at most
++ * one sink reference per local row (never one per duplicate occurrence). */
++bool prog_retire_reset(hm_engram_reader_t *r, uint32_t entry_cap) {
++    r->prog_retire_count = 0;
++    r->prog_retire_cap = entry_cap;
++    r->prog_retire_rows.clear();
++    r->prog_retire_stage.clear();
++    r->prog_retire_page.clear();
++    if (entry_cap == 0) {
++        r->prog_retire_keys.clear();
++        r->prog_retire_vals.clear();
++        r->prog_retire_mask = 0;
++        return true;
++    }
++    uint64_t table = 16;
++    while (table < 2u * static_cast<uint64_t>(entry_cap)) table <<= 1;
++    if (table > (1ULL << 32)) {
++        return false;
++    }
++    r->prog_retire_keys.assign(static_cast<size_t>(table), UINT64_MAX);
++    r->prog_retire_vals.assign(static_cast<size_t>(table), 0u);
++    r->prog_retire_mask = table - 1u;
++    r->prog_retire_rows.reserve(
++        static_cast<size_t>(entry_cap) * HM_ENGRAM_ROWS_PER_BLOCK);
++    r->prog_retire_stage.reserve(entry_cap);
++    r->prog_retire_page.reserve(entry_cap);
++    return true;
++}
++
++uint32_t prog_retire_find(const hm_engram_reader_t *r, uint64_t block) {
++    if (r->prog_retire_keys.empty()) {
++        return UINT32_MAX;
++    }
++    uint64_t i = mix64(block) & r->prog_retire_mask;
++    for (;;) {
++        const uint64_t key = r->prog_retire_keys[static_cast<size_t>(i)];
++        if (key == UINT64_MAX) {
++            return UINT32_MAX;
++        }
++        if (key == block) {
++            return r->prog_retire_vals[static_cast<size_t>(i)];
++        }
++        i = (i + 1u) & r->prog_retire_mask;
++    }
++}
++
++uint32_t prog_retire_insert(hm_engram_reader_t *r, uint64_t block) {
++    if (r->prog_retire_keys.empty() ||
++        r->prog_retire_count >= r->prog_retire_cap) {
++        return UINT32_MAX;
++    }
++    uint64_t i = mix64(block) & r->prog_retire_mask;
++    for (;;) {
++        uint64_t &key = r->prog_retire_keys[static_cast<size_t>(i)];
++        if (key == UINT64_MAX) {
++            key = block;
++            const uint32_t entry = r->prog_retire_count++;
++            r->prog_retire_vals[static_cast<size_t>(i)] = entry;
++            r->prog_retire_stage.push_back(UINT32_MAX);
++            r->prog_retire_page.push_back(UINT32_MAX);
++            r->prog_retire_rows.resize(
++                static_cast<size_t>(entry + 1u) * HM_ENGRAM_ROWS_PER_BLOCK,
++                UINT32_MAX);
++            return entry;
++        }
++        if (key == block) {
++            return r->prog_retire_vals[static_cast<size_t>(i)];
++        }
++        i = (i + 1u) & r->prog_retire_mask;
++    }
++}
++
++void prog_retire_record_range(
++    hm_engram_reader_t *r,
++    uint32_t entry,
++    uint32_t req_begin,
++    uint32_t req_end) {
++    const size_t base =
++        static_cast<size_t>(entry) * HM_ENGRAM_ROWS_PER_BLOCK;
++    for (uint32_t ri = req_begin; ri < req_end; ++ri) {
++        const hm_engram_reader_t::ProgRequest &req = r->prog_reqs[ri];
++        const size_t off = base + (req.row % HM_ENGRAM_ROWS_PER_BLOCK);
++        if (r->prog_retire_rows[off] == UINT32_MAX) {
++            r->prog_retire_rows[off] = req.index;
++        }
++    }
++}
++
++void prog_retire_record_block(
++    hm_engram_reader_t *r,
++    uint32_t entry,
++    const hm_engram_reader_t::ProgBlock &b) {
++    prog_retire_record_range(r, entry, b.req_begin, b.req_end);
++    for (uint32_t ref = b.late_head; ref != UINT32_MAX;
++         ref = r->prog_late_refs[ref].next) {
++        const hm_engram_reader_t::ProgLateRef &lr = r->prog_late_refs[ref];
++        prog_retire_record_range(r, entry, lr.req_begin, lr.req_end);
++    }
++}
++
++void prog_page_put(
++    hm_engram_reader_t *r,
++    uint32_t entry,
++    const uint8_t *page) {
++    if (r->prog_page_cap == 0) {
++        return;
++    }
++    uint32_t slot;
++    if (r->prog_page_owner.size() < r->prog_page_cap) {
++        const size_t need =
++            static_cast<size_t>(r->prog_page_cap) * HM_ENGRAM_BLOCK_BYTES;
++        if (r->prog_page_bytes.capacity() < need) {
++            r->prog_page_bytes.reserve(need);
++        }
++        slot = static_cast<uint32_t>(r->prog_page_owner.size());
++        r->prog_page_owner.push_back(entry);
++        r->prog_page_bytes.insert(
++            r->prog_page_bytes.end(), page, page + HM_ENGRAM_BLOCK_BYTES);
++    } else {
++        slot = r->prog_page_next;
++        r->prog_page_next = (r->prog_page_next + 1u) % r->prog_page_cap;
++        const uint32_t old = r->prog_page_owner[slot];
++        if (old != UINT32_MAX && old < r->prog_retire_page.size()) {
++            r->prog_retire_page[old] = UINT32_MAX;
++        }
++        r->prog_page_owner[slot] = entry;
++        std::memcpy(
++            r->prog_page_bytes.data() +
++                static_cast<size_t>(slot) * HM_ENGRAM_BLOCK_BYTES,
++            page, HM_ENGRAM_BLOCK_BYTES);
++    }
++    r->prog_retire_page[entry] = slot;
++}
++
++bool prog_scatter_retired_group(
++    hm_engram_reader_t *r,
++    uint32_t entry,
++    uint32_t req_begin,
++    uint32_t req_end,
++    const uint8_t *page,
++    const ProgressiveRowSink &sink) {
++    if (!prog_page_suffix_ok(page)) {
++        return false;
++    }
++    const size_t base =
++        static_cast<size_t>(entry) * HM_ENGRAM_ROWS_PER_BLOCK;
++    for (uint32_t ri = req_begin; ri < req_end; ++ri) {
++        if (!prog_scatter_one(r, ri, page, sink)) {
++            return false;
++        }
++        const hm_engram_reader_t::ProgRequest &req = r->prog_reqs[ri];
++        const size_t off = base + (req.row % HM_ENGRAM_ROWS_PER_BLOCK);
++        if (r->prog_retire_rows[off] == UINT32_MAX) {
++            r->prog_retire_rows[off] = req.index;
++        }
++    }
++    return true;
++}
++
+ hm_transport_status_t gather_8col_progressive_impl(
+     hm_engram_reader_t *reader,
+     const hm_engram_tier0_t *tier0,
+@@ -1901,22 +2075,85 @@
+                 }
+                 const uint32_t group_end = static_cast<uint32_t>(pos);
+                 uint32_t existing = 0;
+-                if (prog_map_find(r, block, &existing) &&
+-                    r->prog_block_done[existing] == 0) {
+-                    /* The first read of this block is still outstanding, so its
+-                     * page will still be in its staging slot when it lands. */
+-                    hm_engram_reader_t::ProgLateRef lr{};
+-                    lr.chunk = c;
+-                    lr.req_begin = group_begin;
+-                    lr.req_end = group_end;
+-                    lr.next = r->prog_blocks[existing].late_head;
+-                    r->prog_late_refs.push_back(lr);
+-                    r->prog_blocks[existing].late_head =
+-                        static_cast<uint32_t>(r->prog_late_refs.size() - 1u);
+-                    if (r->prog_chunk_pending[c] != UINT32_MAX) {
+-                        ++r->prog_chunk_pending[c];
++                bool topup = false;
++                if (prog_map_find(r, block, &existing)) {
++                    if (r->prog_block_done[existing] == 0) {
++                        /* The first read of this block is still outstanding, so its
++                         * page will still be in its staging slot when it lands. */
++                        hm_engram_reader_t::ProgLateRef lr{};
++                        lr.chunk = c;
++                        lr.req_begin = group_begin;
++                        lr.req_end = group_end;
++                        lr.next = r->prog_blocks[existing].late_head;
++                        r->prog_late_refs.push_back(lr);
++                        r->prog_blocks[existing].late_head =
++                            static_cast<uint32_t>(r->prog_late_refs.size() - 1u);
++                        if (r->prog_chunk_pending[c] != UINT32_MAX) {
++                            ++r->prog_chunk_pending[c];
++                        }
++                        continue;
+                     }
+-                    continue;
++                    const uint32_t entry = prog_retire_find(r, block);
++                    if (entry != UINT32_MAX) {
++                        const uint32_t stage = r->prog_retire_stage[entry];
++                        if (stage != UINT32_MAX &&
++                            stage < r->prog_stage_owner.size()) {
++                            const uint8_t *page =
++                                r->staging + static_cast<size_t>(stage) *
++                                                 HM_ENGRAM_BLOCK_BYTES;
++                            if (!prog_scatter_retired_group(
++                                    r, entry, group_begin, group_end, page,
++                                    sink)) {
++                                r->failed = true;
++                                return HM_TRANSPORT_E_BAD_LAYOUT;
++                            }
++                            continue;
++                        }
++                        const uint32_t pslot = r->prog_retire_page[entry];
++                        if (pslot != UINT32_MAX &&
++                            static_cast<size_t>(pslot + 1u) *
++                                    HM_ENGRAM_BLOCK_BYTES <=
++                                r->prog_page_bytes.size()) {
++                            const uint8_t *page =
++                                r->prog_page_bytes.data() +
++                                static_cast<size_t>(pslot) *
++                                    HM_ENGRAM_BLOCK_BYTES;
++                            if (!prog_scatter_retired_group(
++                                    r, entry, group_begin, group_end, page,
++                                    sink)) {
++                                r->failed = true;
++                                return HM_TRANSPORT_E_BAD_LAYOUT;
++                            }
++                            continue;
++                        }
++                        const size_t base = static_cast<size_t>(entry) *
++                                            HM_ENGRAM_ROWS_PER_BLOCK;
++                        bool all_reps = true;
++                        for (uint32_t ri = group_begin; ri < group_end; ++ri) {
++                            const size_t off =
++                                base + (r->prog_reqs[ri].row %
++                                        HM_ENGRAM_ROWS_PER_BLOCK);
++                            if (r->prog_retire_rows[off] == UINT32_MAX) {
++                                all_reps = false;
++                                break;
++                            }
++                        }
++                        if (all_reps) {
++                            for (uint32_t ri = group_begin; ri < group_end; ++ri) {
++                                const hm_engram_reader_t::ProgRequest &req =
++                                    r->prog_reqs[ri];
++                                const size_t off =
++                                    base + (req.row % HM_ENGRAM_ROWS_PER_BLOCK);
++                                sink.set_row(req.index, req.row);
++                                std::memcpy(
++                                    sink.payload(req.index),
++                                    sink.payload(r->prog_retire_rows[off]),
++                                    HM_ENGRAM_ROW_SLOT_BYTES);
++                            }
++                            continue;
++                        }
++                    }
++                    topup = true;
+                 }
+                 /* Either the block is new to this step, or its earlier read has
+                  * already completed and the staging slot has been recycled. A
+@@ -1934,13 +2171,16 @@
+                 desc.req_end = group_end;
+                 desc.chunk_begin = chunk_begin;
+                 desc.chunk_end = chunk_begin + 1u;
+-                desc.earliest_chunk = c;
++                desc.earliest_chunk = topup ? 1u : 0u;
+                 desc.late_head = UINT32_MAX;
+                 prog_map_insert(r, block,
+                                 static_cast<uint32_t>(r->prog_blocks.size()));
+                 r->prog_blocks.push_back(desc);
+                 r->prog_block_done.push_back(0);
+             }
++            if (r->prog_chunk_pending[c] == 0) {
++                r->prog_chunk_done[c] = 1;
++            }
+             return HM_TRANSPORT_OK;
+         };
+ 
+@@ -1953,6 +2193,26 @@
+             return HM_TRANSPORT_E_IO;
+         }
+         r->prog_slot_block.assign(qd, UINT32_MAX);
++        const uint64_t retire_entries =
++            static_cast<uint64_t>(qd) * static_cast<uint64_t>(num_chunks);
++        const uint32_t retire_cap =
++            retire_entries > UINT32_MAX ? UINT32_MAX
++                                        : static_cast<uint32_t>(retire_entries);
++        if (!prog_retire_reset(r, retire_cap)) {
++            r->failed = true;
++            return HM_TRANSPORT_E_CAPACITY;
++        }
++        uint64_t page_slots =
++            static_cast<uint64_t>(qd) *
++            (num_chunks > 1u ? static_cast<uint64_t>(num_chunks - 1u) : 0u);
++        if (page_slots > kProgRetireMaxPages) {
++            page_slots = kProgRetireMaxPages;
++        }
++        r->prog_page_cap = static_cast<uint32_t>(page_slots);
++        r->prog_page_next = 0;
++        r->prog_page_owner.clear();
++        r->prog_page_bytes.clear();
++        r->prog_stage_owner.assign(qd, UINT32_MAX);
+         const uint64_t start = now_ns();
+         const uint64_t timeout = timeout_ns == 0 ? 5000000000ULL : timeout_ns;
+         const uint64_t deadline = start + std::min(timeout, UINT64_MAX - start);
+@@ -2021,6 +2281,20 @@
+                     r->failed = true;
+                     continue;
+                 }
++                if (next_chunk < num_chunks && r->prog_retire_cap != 0) {
++                    uint32_t entry = prog_retire_find(r, b.block);
++                    if (entry == UINT32_MAX) {
++                        entry = prog_retire_insert(r, b.block);
++                    }
++                    if (entry != UINT32_MAX) {
++                        prog_retire_record_block(r, entry, b);
++                        r->prog_retire_stage[entry] = slot;
++                        r->prog_stage_owner[slot] = entry;
++                        if (b.earliest_chunk != 0 && r->prog_page_cap != 0) {
++                            prog_page_put(r, entry, page);
++                        }
++                    }
++                }
+                 for (uint32_t ci = b.chunk_begin; ci < b.chunk_end; ++ci) {
+                     const uint32_t chunk = r->prog_block_chunks[ci];
+                     if (r->prog_chunk_pending[chunk] > 0) {
+@@ -2092,6 +2366,14 @@
+                          submitted < sq_capacity;
+                          ++slot) {
+                         if (r->prog_slot_block[slot] != UINT32_MAX) continue;
++                        const uint32_t old_owner = r->prog_stage_owner[slot];
++                        if (old_owner != UINT32_MAX) {
++                            if (old_owner < r->prog_retire_stage.size() &&
++                                r->prog_retire_stage[old_owner] == slot) {
++                                r->prog_retire_stage[old_owner] = UINT32_MAX;
++                            }
++                            r->prog_stage_owner[slot] = UINT32_MAX;
++                        }
+                         const unsigned idx = sq_tail & *r->ring.sq_mask;
+                         struct io_uring_sqe *sqe = &r->ring.sqes[idx];
+                         std::memset(sqe, 0, sizeof(*sqe));
+--- a/transport/src/engram_reader.hpp
++++ b/transport/src/engram_reader.hpp
+@@ -86,6 +86,19 @@
+     std::vector<uint64_t> prog_block_keys;
+     std::vector<uint32_t> prog_block_vals;
+     uint64_t prog_block_mask = 0;
++    std::vector<uint64_t> prog_retire_keys;
++    std::vector<uint32_t> prog_retire_vals;
++    uint64_t prog_retire_mask = 0;
++    uint32_t prog_retire_count = 0;
++    uint32_t prog_retire_cap = 0;
++    std::vector<uint32_t> prog_retire_rows;
++    std::vector<uint32_t> prog_retire_stage;
++    std::vector<uint32_t> prog_retire_page;
++    std::vector<uint32_t> prog_stage_owner;
++    std::vector<uint32_t> prog_page_owner;
++    std::vector<uint8_t> prog_page_bytes;
++    uint32_t prog_page_next = 0;
++    uint32_t prog_page_cap = 0;
+ 
+     uint64_t row_limit() const {
+         return (file_size / HM_ENGRAM_BLOCK_BYTES) * HM_ENGRAM_ROWS_PER_BLOCK;

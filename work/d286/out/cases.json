@@ -1,0 +1,1211 @@
+{
+  "assignment": "D286",
+  "checks": [
+    {
+      "detail": "[]",
+      "name": "pins_agree",
+      "ok": true
+    },
+    {
+      "detail": "improvement",
+      "name": "e1_replay_improvement",
+      "ok": true
+    },
+    {
+      "detail": "[]",
+      "name": "e1_sealed_ok",
+      "ok": true
+    },
+    {
+      "detail": "",
+      "name": "e1_sealed_arm_epoch",
+      "ok": true
+    },
+    {
+      "detail": "['AB', 'BA', 'AB', 'BA', 'AB', 'BA', 'AB', 'BA', 'AB', 'BA']",
+      "name": "e1_pair_order_schedule",
+      "ok": true
+    },
+    {
+      "detail": "('BA', {'AB': 5, 'BA': 5})",
+      "name": "e1_pair_order_BA_matches_decision",
+      "ok": true
+    },
+    {
+      "detail": "",
+      "name": "e1_profile_recipe_agree",
+      "ok": true
+    },
+    {
+      "detail": "[]",
+      "name": "e1_joined_eligible",
+      "ok": true
+    },
+    {
+      "detail": "",
+      "name": "e1_legacy_evaluate_receipt_still_eligible",
+      "ok": true
+    },
+    {
+      "detail": "",
+      "name": "e1_receipt_digests_recomputed",
+      "ok": true
+    },
+    {
+      "detail": "[]",
+      "name": "m11_legacy_reproduces_red",
+      "ok": true
+    },
+    {
+      "detail": "",
+      "name": "m11_joined_refused",
+      "ok": true
+    },
+    {
+      "detail": "{'eligible': False, 'first_mismatch': 'arm', 'detail': \"receipt arm 'c13' != sealed 'y12'\", 'mismatch_fields': ['arm', 'd239'], 'reasons': [\"joined_identity: arm: receipt arm 'c13' != sealed 'y12'\", 'joined_identity: d239: local: arm is not the expected arm'], 'compared': {'controller_id': {'sealed'",
+      "name": "m11_first_mismatch_is_arm",
+      "ok": true
+    },
+    {
+      "detail": "[\"joined_identity: arm: receipt arm 'c13' != sealed 'y12'\", 'joined_identity: d239: local: arm is not the expected arm']",
+      "name": "m11_reason_names_arm",
+      "ok": true
+    },
+    {
+      "detail": "{'rejected': True, 'gates': ['recipe_binding'], 'detail': \"recipe_binding: the sealed arm 'y12' is not the requested arm 'c13'\"}",
+      "name": "m11_md4_replay_recipe_binding",
+      "ok": true
+    },
+    {
+      "detail": "",
+      "name": "same_arm_diff_attempt_public_fields_equal",
+      "ok": true
+    },
+    {
+      "detail": "",
+      "name": "same_arm_diff_attempt_ids_differ",
+      "ok": true
+    },
+    {
+      "detail": "({'eligible': False, 'first_mismatch': 'controller_id', 'detail': \"receipt controller_id 'md7c-cbe541946fa422a21f175fa16dea507f' != sealed 'md7c-2f433eb28a701c88b54bfa0a0af5a842'\", 'mismatch_fields': ['controller_id', 'attempt_id', 'd239'], 'reasons': [\"joined_identity: controller_id: receipt contro",
+      "name": "same_arm_diff_attempt_refused_both_ways",
+      "ok": true
+    },
+    {
+      "detail": "",
+      "name": "c13_replay_ok",
+      "ok": true
+    },
+    {
+      "detail": "[]",
+      "name": "c13_valid_observer_close_eligible",
+      "ok": true
+    },
+    {
+      "detail": "{'eligible': False, 'first_mismatch': 'arm', 'detail': \"receipt arm 'y12' != sealed 'c13'\", 'mismatch_fields': ['arm', 'd239'], 'reasons': [\"joined_identity: arm: receipt arm 'y12' != sealed 'c13'\", 'joined_identity: d239: local: arm is not the expected arm'], 'compared': {'controller_id': {'sealed'",
+      "name": "swapped_roles_y12_receipt_for_c13_refused",
+      "ok": true
+    },
+    {
+      "detail": "{'rejected': True, 'gates': ['recipe_binding']}",
+      "name": "swapped_roles_md4_replay_recipe_binding",
+      "ok": true
+    },
+    {
+      "detail": "",
+      "name": "c13_public_identity_same_except_arm_and_digests",
+      "ok": true
+    },
+    {
+      "detail": "{'field': 'ledger', 'detail': 'observer ledger record 2 has a non-consecutive sequence'}",
+      "name": "replayed_close_duplicate_ledger_refused",
+      "ok": true
+    },
+    {
+      "detail": "{'refused': True, 'detail': 'controller identity was reused at record 2; attempt identity was reused at record 2'}",
+      "name": "replayed_identity_open_refused",
+      "ok": true
+    },
+    {
+      "detail": "{'field': 'receipt.artifact_digest', 'detail': \"close artifact_digest '39f42b91b6727c4026f31eba548e328f3f52ceadcda8715e1e6faaf05165e552' != recomputed receipt dir digest '951ee7ea5b6e1632a263c2dd2c49861bf9fdb2c8f826b2fab2fab71fd77d8d2a'\"}",
+      "name": "replayed_close_over_reformatted_receipt_refused",
+      "ok": true
+    },
+    {
+      "detail": "([], 'no_change')",
+      "name": "default_profile_sealed_ok",
+      "ok": true
+    },
+    {
+      "detail": "[]",
+      "name": "default_profile_valid_receipt_eligible",
+      "ok": true
+    },
+    {
+      "detail": "{'eligible': False, 'first_mismatch': 'controller_id', 'detail': \"receipt controller_id 'md7c-2f433eb28a701c88b54bfa0a0af5a842' != sealed 'md7c-15e59f03a0d968f41f20212b0a1a62a9'\", 'mismatch_fields': ['controller_id', 'attempt_id', 'd239'], 'reasons': [\"joined_identity: controller_id: receipt control",
+      "name": "stale_profile_refused_by_identity_binding",
+      "ok": true
+    },
+    {
+      "detail": "[['pair_order', 'recipe entry 0 is not pair 0'], ['pair_order', 'recipe entry 1 is not pair 1']]",
+      "name": "stale_pair_order_sealed_flags_pair_order",
+      "ok": true
+    },
+    {
+      "detail": "{'field': 'pair_order', 'detail': 'recipe entry 0 is not pair 0'}",
+      "name": "stale_pair_order_joined_refused",
+      "ok": true
+    },
+    {
+      "detail": "",
+      "name": "stale_pair_order_md4_recipe_binding_false",
+      "ok": true
+    },
+    {
+      "detail": "{'field': 'pins', 'detail': 'receipt pins are not the exact original pins'}",
+      "name": "stale_pins_refused",
+      "ok": true
+    },
+    {
+      "detail": "",
+      "name": "e2_interrupted_denied",
+      "ok": true
+    },
+    {
+      "detail": "{'field': 'sealed_evidence', 'detail': 'evidence.json is missing'}",
+      "name": "e2_joined_refused_missing_evidence",
+      "ok": true
+    },
+    {
+      "detail": "",
+      "name": "e3_interrupted_denied",
+      "ok": true
+    },
+    {
+      "detail": "{'field': 'ledger.close', 'detail': 'expected 1 terminal close, got 0 close/1 terminal'}",
+      "name": "e3_joined_refused_no_close",
+      "ok": true
+    },
+    {
+      "detail": "{'rejected': True, 'gates': ['chain'], 'detail': 'chain: a closed attempt holds an interruption marker'}",
+      "name": "e3_replay_refused",
+      "ok": true
+    },
+    {
+      "detail": "[]",
+      "name": "e4_fresh_recovery_sealed_ok",
+      "ok": true
+    },
+    {
+      "detail": "[]",
+      "name": "e4_fresh_recovery_joined_eligible",
+      "ok": true
+    },
+    {
+      "detail": "{'eligible': False, 'first_mismatch': 'epoch', 'detail': 'receipt epoch 1 != sealed 2', 'mismatch_fields': ['epoch', 'd239'], 'reasons': ['joined_identity: epoch: receipt epoch 1 != sealed 2', 'joined_identity: d239: local: epoch is not the expected epoch'], 'compared': {'controller_id': {'sealed': ",
+      "name": "stale_epoch_refused",
+      "ok": true
+    },
+    {
+      "detail": "{'field': 'ledger.open.previous_cut', 'detail': 'ledger open previous_cut differs from receipt evidence'}",
+      "name": "stale_previous_cut_refused",
+      "ok": true
+    }
+  ],
+  "failures": [],
+  "passed": 42,
+  "results": {
+    "e1_valid": {
+      "close_digest": "146d20c030aba85f915ae48d4a7a65c626c031982fca09e8639a4ec91a1ac75b",
+      "joined": {
+        "compared": {
+          "arm": {
+            "receipt": "y12",
+            "sealed": "y12"
+          },
+          "attempt_id": {
+            "receipt": "md7a-1e30142fe29c790bde39b4c92376cb6e",
+            "sealed": "md7a-1e30142fe29c790bde39b4c92376cb6e"
+          },
+          "controller_id": {
+            "receipt": "md7c-2f433eb28a701c88b54bfa0a0af5a842",
+            "sealed": "md7c-2f433eb28a701c88b54bfa0a0af5a842"
+          },
+          "epoch": {
+            "receipt": 1,
+            "sealed": 1
+          },
+          "pair_order": {
+            "bound_by_identity": true,
+            "missing_receipt_field": "pair_order/pair_order_digest",
+            "note": "observer schema carries only the 32-hex evidence-bound IDs; pair order is hashed inside evidence_digest + attempt_dir_digest",
+            "pair_order_digest": "31d841089904e3735cbb800f3b918590537a8cdb1b1235d11839a053043d7e49",
+            "receipt_field_present": false,
+            "sealed_order_balance": {
+              "AB": 5,
+              "BA": 5
+            },
+            "sealed_pair_order": [
+              {
+                "order": "AB",
+                "pair": 0
+              },
+              {
+                "order": "BA",
+                "pair": 1
+              },
+              {
+                "order": "AB",
+                "pair": 2
+              },
+              {
+                "order": "BA",
+                "pair": 3
+              },
+              {
+                "order": "AB",
+                "pair": 4
+              },
+              {
+                "order": "BA",
+                "pair": 5
+              },
+              {
+                "order": "AB",
+                "pair": 6
+              },
+              {
+                "order": "BA",
+                "pair": 7
+              },
+              {
+                "order": "AB",
+                "pair": 8
+              },
+              {
+                "order": "BA",
+                "pair": 9
+              }
+            ]
+          },
+          "pairs": null,
+          "pins": {
+            "matched": true,
+            "missing_sealed_pin_field": "vendor",
+            "sealed_core": {
+              "events": "98144eaef0ad50ebc344cadb815d2447e078c10e89709aa81e5d62c6a692f03d",
+              "manifest": "2f07c1410d6db603d6e3354d0fad0a1a25e02b93c3fbf2229ae8e9cebd29689f",
+              "rules": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8",
+              "y12": "50422c5448f029e3f25bc9b2fed4052a5daf6935cd968c91401e0501092a824e"
+            }
+          },
+          "profile": {
+            "bound_by_identity": true,
+            "missing_receipt_field": "profile/profile_digest",
+            "note": "profile is hashed inside evidence_digest + attempt_dir_digest",
+            "profile_digest": "23439f5c927e5398b1d0ea45b8f2fffcd3777d5384e470cc66ed478040dfad59",
+            "receipt_field_present": false,
+            "recipe_digest": "0fdc4c9f7062c3aa3e389d2c53c54122071c0648879e581e14c7e6b34a93b5e5",
+            "sealed_profile": {
+              "base_period_ns": 18000000
+            }
+          },
+          "receipt": {
+            "artifact_digest": "39f42b91b6727c4026f31eba548e328f3f52ceadcda8715e1e6faaf05165e552",
+            "evidence_digest": "d1178a73b7abc2eebbfda055efde68f0b5e91a0368b14de7e810f4c22aac8e3c",
+            "ledger_close_seq": 1,
+            "ledger_open_seq": 0,
+            "observer_close_digest": "146d20c030aba85f915ae48d4a7a65c626c031982fca09e8639a4ec91a1ac75b"
+          }
+        },
+        "detail": null,
+        "eligible": true,
+        "first_mismatch": null,
+        "mismatch_fields": [],
+        "reasons": []
+      },
+      "sealed": {
+        "arm": "y12",
+        "attempt_dir_digest": "2f433eb28a701c88b54bfa0a0af5a842a0e6162ab704ccd6372da80ca7bb6d18",
+        "attempt_id": "md7a-1e30142fe29c790bde39b4c92376cb6e",
+        "controller_id": "md7c-2f433eb28a701c88b54bfa0a0af5a842",
+        "epoch": 1,
+        "evidence_digest": "cf737a9be0f401f463b920e2a64fdda86cdebed82a94eb66fee07a9be437ee2a",
+        "order_balance": {
+          "AB": 5,
+          "BA": 5
+        },
+        "pair_order_digest": "31d841089904e3735cbb800f3b918590537a8cdb1b1235d11839a053043d7e49",
+        "profile_digest": "23439f5c927e5398b1d0ea45b8f2fffcd3777d5384e470cc66ed478040dfad59",
+        "recipe_digest": "0fdc4c9f7062c3aa3e389d2c53c54122071c0648879e581e14c7e6b34a93b5e5",
+        "results_digest": "c8482f36bf9551722eb3b05265033659a065a06af31b1d4d5111b1e3403aa000"
+      }
+    },
+    "m11_arm_swap": {
+      "joined": {
+        "compared": {
+          "arm": {
+            "receipt": "c13",
+            "sealed": "y12"
+          },
+          "attempt_id": {
+            "receipt": "md7a-1e30142fe29c790bde39b4c92376cb6e",
+            "sealed": "md7a-1e30142fe29c790bde39b4c92376cb6e"
+          },
+          "controller_id": {
+            "receipt": "md7c-2f433eb28a701c88b54bfa0a0af5a842",
+            "sealed": "md7c-2f433eb28a701c88b54bfa0a0af5a842"
+          },
+          "epoch": {
+            "receipt": 1,
+            "sealed": 1
+          },
+          "pair_order": {
+            "bound_by_identity": true,
+            "missing_receipt_field": "pair_order/pair_order_digest",
+            "note": "observer schema carries only the 32-hex evidence-bound IDs; pair order is hashed inside evidence_digest + attempt_dir_digest",
+            "pair_order_digest": "31d841089904e3735cbb800f3b918590537a8cdb1b1235d11839a053043d7e49",
+            "receipt_field_present": false,
+            "sealed_order_balance": {
+              "AB": 5,
+              "BA": 5
+            },
+            "sealed_pair_order": [
+              {
+                "order": "AB",
+                "pair": 0
+              },
+              {
+                "order": "BA",
+                "pair": 1
+              },
+              {
+                "order": "AB",
+                "pair": 2
+              },
+              {
+                "order": "BA",
+                "pair": 3
+              },
+              {
+                "order": "AB",
+                "pair": 4
+              },
+              {
+                "order": "BA",
+                "pair": 5
+              },
+              {
+                "order": "AB",
+                "pair": 6
+              },
+              {
+                "order": "BA",
+                "pair": 7
+              },
+              {
+                "order": "AB",
+                "pair": 8
+              },
+              {
+                "order": "BA",
+                "pair": 9
+              }
+            ]
+          },
+          "pairs": null,
+          "pins": {
+            "matched": true,
+            "missing_sealed_pin_field": "vendor",
+            "sealed_core": {
+              "events": "98144eaef0ad50ebc344cadb815d2447e078c10e89709aa81e5d62c6a692f03d",
+              "manifest": "2f07c1410d6db603d6e3354d0fad0a1a25e02b93c3fbf2229ae8e9cebd29689f",
+              "rules": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8",
+              "y12": "50422c5448f029e3f25bc9b2fed4052a5daf6935cd968c91401e0501092a824e"
+            }
+          },
+          "profile": {
+            "bound_by_identity": true,
+            "missing_receipt_field": "profile/profile_digest",
+            "note": "profile is hashed inside evidence_digest + attempt_dir_digest",
+            "profile_digest": "23439f5c927e5398b1d0ea45b8f2fffcd3777d5384e470cc66ed478040dfad59",
+            "receipt_field_present": false,
+            "recipe_digest": "0fdc4c9f7062c3aa3e389d2c53c54122071c0648879e581e14c7e6b34a93b5e5",
+            "sealed_profile": {
+              "base_period_ns": 18000000
+            }
+          },
+          "receipt": {
+            "artifact_digest": "2106ff7694b13b81b5d67671eb84e019489be9ef3106f2424f81fb19bee6ea25",
+            "evidence_digest": "c69067b2597bb1046c223d8f66d87a5d62e40dcc7f84b9a1e7988013fc569990",
+            "ledger_close_seq": 1,
+            "ledger_open_seq": 0,
+            "observer_close_digest": null
+          }
+        },
+        "detail": "receipt arm 'c13' != sealed 'y12'",
+        "eligible": false,
+        "first_mismatch": "arm",
+        "mismatch_fields": [
+          "arm",
+          "d239"
+        ],
+        "reasons": [
+          "joined_identity: arm: receipt arm 'c13' != sealed 'y12'",
+          "joined_identity: d239: local: arm is not the expected arm"
+        ]
+      },
+      "legacy_eligible": true,
+      "md4_replay_other_arm": {
+        "detail": "recipe_binding: the sealed arm 'y12' is not the requested arm 'c13'",
+        "gates": [
+          "recipe_binding"
+        ],
+        "rejected": true
+      }
+    },
+    "recovery": {
+      "e2_first": {
+        "detail": "evidence.json is missing",
+        "field": "sealed_evidence"
+      },
+      "e3_first": {
+        "detail": "expected 1 terminal close, got 0 close/1 terminal",
+        "field": "ledger.close"
+      },
+      "e3_replay": {
+        "detail": "chain: a closed attempt holds an interruption marker",
+        "gates": [
+          "chain"
+        ],
+        "rejected": true
+      },
+      "e4_joined": {
+        "compared": {
+          "arm": {
+            "receipt": "y12",
+            "sealed": "y12"
+          },
+          "attempt_id": {
+            "receipt": "md7a-6b2752cd867b0ddf59b93f47a962ecf4",
+            "sealed": "md7a-6b2752cd867b0ddf59b93f47a962ecf4"
+          },
+          "controller_id": {
+            "receipt": "md7c-0b0b91ac6de9a35d5c176685445ba2dd",
+            "sealed": "md7c-0b0b91ac6de9a35d5c176685445ba2dd"
+          },
+          "epoch": {
+            "receipt": 2,
+            "sealed": 2
+          },
+          "pair_order": {
+            "bound_by_identity": true,
+            "missing_receipt_field": "pair_order/pair_order_digest",
+            "note": "observer schema carries only the 32-hex evidence-bound IDs; pair order is hashed inside evidence_digest + attempt_dir_digest",
+            "pair_order_digest": "31d841089904e3735cbb800f3b918590537a8cdb1b1235d11839a053043d7e49",
+            "receipt_field_present": false,
+            "sealed_order_balance": {
+              "AB": 5,
+              "BA": 5
+            },
+            "sealed_pair_order": [
+              {
+                "order": "AB",
+                "pair": 0
+              },
+              {
+                "order": "BA",
+                "pair": 1
+              },
+              {
+                "order": "AB",
+                "pair": 2
+              },
+              {
+                "order": "BA",
+                "pair": 3
+              },
+              {
+                "order": "AB",
+                "pair": 4
+              },
+              {
+                "order": "BA",
+                "pair": 5
+              },
+              {
+                "order": "AB",
+                "pair": 6
+              },
+              {
+                "order": "BA",
+                "pair": 7
+              },
+              {
+                "order": "AB",
+                "pair": 8
+              },
+              {
+                "order": "BA",
+                "pair": 9
+              }
+            ]
+          },
+          "pairs": null,
+          "pins": {
+            "matched": true,
+            "missing_sealed_pin_field": "vendor",
+            "sealed_core": {
+              "events": "98144eaef0ad50ebc344cadb815d2447e078c10e89709aa81e5d62c6a692f03d",
+              "manifest": "2f07c1410d6db603d6e3354d0fad0a1a25e02b93c3fbf2229ae8e9cebd29689f",
+              "rules": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8",
+              "y12": "50422c5448f029e3f25bc9b2fed4052a5daf6935cd968c91401e0501092a824e"
+            }
+          },
+          "profile": {
+            "bound_by_identity": true,
+            "missing_receipt_field": "profile/profile_digest",
+            "note": "profile is hashed inside evidence_digest + attempt_dir_digest",
+            "profile_digest": "23439f5c927e5398b1d0ea45b8f2fffcd3777d5384e470cc66ed478040dfad59",
+            "receipt_field_present": false,
+            "recipe_digest": "0fdc4c9f7062c3aa3e389d2c53c54122071c0648879e581e14c7e6b34a93b5e5",
+            "sealed_profile": {
+              "base_period_ns": 18000000
+            }
+          },
+          "receipt": {
+            "artifact_digest": "a85ad8934356ffbcb7a5a91b46b7b3a576f8206a3e8578a38413bcef2f9a212f",
+            "evidence_digest": "8b87f61c04c4868ebb29dea529630d287f83531590c8ee923c6575ac4557c6cc",
+            "ledger_close_seq": 5,
+            "ledger_open_seq": 4,
+            "observer_close_digest": "77d346e35153ca5148813ae65dd7ca33a08ca6827dfd354c80a4b1f31869a233"
+          }
+        },
+        "detail": null,
+        "eligible": true,
+        "first_mismatch": null,
+        "mismatch_fields": [],
+        "reasons": []
+      },
+      "stale_epoch": {
+        "compared": {
+          "arm": {
+            "receipt": "y12",
+            "sealed": "y12"
+          },
+          "attempt_id": {
+            "receipt": "md7a-6b2752cd867b0ddf59b93f47a962ecf4",
+            "sealed": "md7a-6b2752cd867b0ddf59b93f47a962ecf4"
+          },
+          "controller_id": {
+            "receipt": "md7c-0b0b91ac6de9a35d5c176685445ba2dd",
+            "sealed": "md7c-0b0b91ac6de9a35d5c176685445ba2dd"
+          },
+          "epoch": {
+            "receipt": 1,
+            "sealed": 2
+          },
+          "pair_order": {
+            "bound_by_identity": true,
+            "missing_receipt_field": "pair_order/pair_order_digest",
+            "note": "observer schema carries only the 32-hex evidence-bound IDs; pair order is hashed inside evidence_digest + attempt_dir_digest",
+            "pair_order_digest": "31d841089904e3735cbb800f3b918590537a8cdb1b1235d11839a053043d7e49",
+            "receipt_field_present": false,
+            "sealed_order_balance": {
+              "AB": 5,
+              "BA": 5
+            },
+            "sealed_pair_order": [
+              {
+                "order": "AB",
+                "pair": 0
+              },
+              {
+                "order": "BA",
+                "pair": 1
+              },
+              {
+                "order": "AB",
+                "pair": 2
+              },
+              {
+                "order": "BA",
+                "pair": 3
+              },
+              {
+                "order": "AB",
+                "pair": 4
+              },
+              {
+                "order": "BA",
+                "pair": 5
+              },
+              {
+                "order": "AB",
+                "pair": 6
+              },
+              {
+                "order": "BA",
+                "pair": 7
+              },
+              {
+                "order": "AB",
+                "pair": 8
+              },
+              {
+                "order": "BA",
+                "pair": 9
+              }
+            ]
+          },
+          "pairs": null,
+          "pins": {
+            "matched": true,
+            "missing_sealed_pin_field": "vendor",
+            "sealed_core": {
+              "events": "98144eaef0ad50ebc344cadb815d2447e078c10e89709aa81e5d62c6a692f03d",
+              "manifest": "2f07c1410d6db603d6e3354d0fad0a1a25e02b93c3fbf2229ae8e9cebd29689f",
+              "rules": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8",
+              "y12": "50422c5448f029e3f25bc9b2fed4052a5daf6935cd968c91401e0501092a824e"
+            }
+          },
+          "profile": {
+            "bound_by_identity": true,
+            "missing_receipt_field": "profile/profile_digest",
+            "note": "profile is hashed inside evidence_digest + attempt_dir_digest",
+            "profile_digest": "23439f5c927e5398b1d0ea45b8f2fffcd3777d5384e470cc66ed478040dfad59",
+            "receipt_field_present": false,
+            "recipe_digest": "0fdc4c9f7062c3aa3e389d2c53c54122071c0648879e581e14c7e6b34a93b5e5",
+            "sealed_profile": {
+              "base_period_ns": 18000000
+            }
+          },
+          "receipt": {
+            "artifact_digest": "1ef2744bc3186284f08c218254fd883405b8716f1f1b3dd969f968160dd34310",
+            "evidence_digest": "453eaf9585356f792d77dd84897d521881c564e86eee7fc2ac6d77775e8a4738",
+            "ledger_close_seq": 1,
+            "ledger_open_seq": 0,
+            "observer_close_digest": null
+          }
+        },
+        "detail": "receipt epoch 1 != sealed 2",
+        "eligible": false,
+        "first_mismatch": "epoch",
+        "mismatch_fields": [
+          "epoch",
+          "d239"
+        ],
+        "reasons": [
+          "joined_identity: epoch: receipt epoch 1 != sealed 2",
+          "joined_identity: d239: local: epoch is not the expected epoch"
+        ]
+      },
+      "stale_previous_cut": {
+        "detail": "ledger open previous_cut differs from receipt evidence",
+        "field": "ledger.open.previous_cut"
+      }
+    },
+    "replayed_close": {
+      "duplicate_ledger": {
+        "detail": "observer ledger record 2 has a non-consecutive sequence",
+        "field": "ledger"
+      },
+      "identity_reuse_open": {
+        "detail": "controller identity was reused at record 2; attempt identity was reused at record 2",
+        "refused": true
+      },
+      "reformatted_receipt": {
+        "detail": "close artifact_digest '39f42b91b6727c4026f31eba548e328f3f52ceadcda8715e1e6faaf05165e552' != recomputed receipt dir digest '951ee7ea5b6e1632a263c2dd2c49861bf9fdb2c8f826b2fab2fab71fd77d8d2a'",
+        "field": "receipt.artifact_digest"
+      }
+    },
+    "same_arm_diff_attempt": {
+      "a_against_b": {
+        "compared": {
+          "arm": {
+            "receipt": "y12",
+            "sealed": "y12"
+          },
+          "attempt_id": {
+            "receipt": "md7a-1e30142fe29c790bde39b4c92376cb6e",
+            "sealed": "md7a-f9ca4d0425b5a522af933e3a26e6968d"
+          },
+          "controller_id": {
+            "receipt": "md7c-2f433eb28a701c88b54bfa0a0af5a842",
+            "sealed": "md7c-cbe541946fa422a21f175fa16dea507f"
+          },
+          "epoch": {
+            "receipt": 1,
+            "sealed": 1
+          },
+          "pair_order": {
+            "bound_by_identity": false,
+            "missing_receipt_field": "pair_order/pair_order_digest",
+            "note": "observer schema carries only the 32-hex evidence-bound IDs; pair order is hashed inside evidence_digest + attempt_dir_digest",
+            "pair_order_digest": "31d841089904e3735cbb800f3b918590537a8cdb1b1235d11839a053043d7e49",
+            "receipt_field_present": false,
+            "sealed_order_balance": {
+              "AB": 5,
+              "BA": 5
+            },
+            "sealed_pair_order": [
+              {
+                "order": "AB",
+                "pair": 0
+              },
+              {
+                "order": "BA",
+                "pair": 1
+              },
+              {
+                "order": "AB",
+                "pair": 2
+              },
+              {
+                "order": "BA",
+                "pair": 3
+              },
+              {
+                "order": "AB",
+                "pair": 4
+              },
+              {
+                "order": "BA",
+                "pair": 5
+              },
+              {
+                "order": "AB",
+                "pair": 6
+              },
+              {
+                "order": "BA",
+                "pair": 7
+              },
+              {
+                "order": "AB",
+                "pair": 8
+              },
+              {
+                "order": "BA",
+                "pair": 9
+              }
+            ]
+          },
+          "pairs": null,
+          "pins": {
+            "matched": true,
+            "missing_sealed_pin_field": "vendor",
+            "sealed_core": {
+              "events": "98144eaef0ad50ebc344cadb815d2447e078c10e89709aa81e5d62c6a692f03d",
+              "manifest": "2f07c1410d6db603d6e3354d0fad0a1a25e02b93c3fbf2229ae8e9cebd29689f",
+              "rules": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8",
+              "y12": "50422c5448f029e3f25bc9b2fed4052a5daf6935cd968c91401e0501092a824e"
+            }
+          },
+          "profile": {
+            "bound_by_identity": false,
+            "missing_receipt_field": "profile/profile_digest",
+            "note": "profile is hashed inside evidence_digest + attempt_dir_digest",
+            "profile_digest": "23439f5c927e5398b1d0ea45b8f2fffcd3777d5384e470cc66ed478040dfad59",
+            "receipt_field_present": false,
+            "recipe_digest": "0fdc4c9f7062c3aa3e389d2c53c54122071c0648879e581e14c7e6b34a93b5e5",
+            "sealed_profile": {
+              "base_period_ns": 18000000
+            }
+          },
+          "receipt": {
+            "artifact_digest": "39f42b91b6727c4026f31eba548e328f3f52ceadcda8715e1e6faaf05165e552",
+            "evidence_digest": "d1178a73b7abc2eebbfda055efde68f0b5e91a0368b14de7e810f4c22aac8e3c",
+            "ledger_close_seq": 1,
+            "ledger_open_seq": 0,
+            "observer_close_digest": null
+          }
+        },
+        "detail": "receipt controller_id 'md7c-2f433eb28a701c88b54bfa0a0af5a842' != sealed 'md7c-cbe541946fa422a21f175fa16dea507f'",
+        "eligible": false,
+        "first_mismatch": "controller_id",
+        "mismatch_fields": [
+          "controller_id",
+          "attempt_id",
+          "d239"
+        ],
+        "reasons": [
+          "joined_identity: controller_id: receipt controller_id 'md7c-2f433eb28a701c88b54bfa0a0af5a842' != sealed 'md7c-cbe541946fa422a21f175fa16dea507f'",
+          "joined_identity: attempt_id: receipt attempt_id 'md7a-1e30142fe29c790bde39b4c92376cb6e' != sealed 'md7a-f9ca4d0425b5a522af933e3a26e6968d'",
+          "joined_identity: d239: local: controller identity is not the expected identity"
+        ]
+      },
+      "b_against_a": {
+        "compared": {
+          "arm": {
+            "receipt": "y12",
+            "sealed": "y12"
+          },
+          "attempt_id": {
+            "receipt": "md7a-f9ca4d0425b5a522af933e3a26e6968d",
+            "sealed": "md7a-1e30142fe29c790bde39b4c92376cb6e"
+          },
+          "controller_id": {
+            "receipt": "md7c-cbe541946fa422a21f175fa16dea507f",
+            "sealed": "md7c-2f433eb28a701c88b54bfa0a0af5a842"
+          },
+          "epoch": {
+            "receipt": 1,
+            "sealed": 1
+          },
+          "pair_order": {
+            "bound_by_identity": false,
+            "missing_receipt_field": "pair_order/pair_order_digest",
+            "note": "observer schema carries only the 32-hex evidence-bound IDs; pair order is hashed inside evidence_digest + attempt_dir_digest",
+            "pair_order_digest": "31d841089904e3735cbb800f3b918590537a8cdb1b1235d11839a053043d7e49",
+            "receipt_field_present": false,
+            "sealed_order_balance": {
+              "AB": 5,
+              "BA": 5
+            },
+            "sealed_pair_order": [
+              {
+                "order": "AB",
+                "pair": 0
+              },
+              {
+                "order": "BA",
+                "pair": 1
+              },
+              {
+                "order": "AB",
+                "pair": 2
+              },
+              {
+                "order": "BA",
+                "pair": 3
+              },
+              {
+                "order": "AB",
+                "pair": 4
+              },
+              {
+                "order": "BA",
+                "pair": 5
+              },
+              {
+                "order": "AB",
+                "pair": 6
+              },
+              {
+                "order": "BA",
+                "pair": 7
+              },
+              {
+                "order": "AB",
+                "pair": 8
+              },
+              {
+                "order": "BA",
+                "pair": 9
+              }
+            ]
+          },
+          "pairs": null,
+          "pins": {
+            "matched": true,
+            "missing_sealed_pin_field": "vendor",
+            "sealed_core": {
+              "events": "98144eaef0ad50ebc344cadb815d2447e078c10e89709aa81e5d62c6a692f03d",
+              "manifest": "2f07c1410d6db603d6e3354d0fad0a1a25e02b93c3fbf2229ae8e9cebd29689f",
+              "rules": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8",
+              "y12": "50422c5448f029e3f25bc9b2fed4052a5daf6935cd968c91401e0501092a824e"
+            }
+          },
+          "profile": {
+            "bound_by_identity": false,
+            "missing_receipt_field": "profile/profile_digest",
+            "note": "profile is hashed inside evidence_digest + attempt_dir_digest",
+            "profile_digest": "23439f5c927e5398b1d0ea45b8f2fffcd3777d5384e470cc66ed478040dfad59",
+            "receipt_field_present": false,
+            "recipe_digest": "0fdc4c9f7062c3aa3e389d2c53c54122071c0648879e581e14c7e6b34a93b5e5",
+            "sealed_profile": {
+              "base_period_ns": 18000000
+            }
+          },
+          "receipt": {
+            "artifact_digest": "2abc693aa59720fab802e844e02824cf9fa16516f4881af05f2fd24a19758d4c",
+            "evidence_digest": "cb5cd5a707d706d94e046958f0bfb98e2dcf307381ac22791e00301eac1fbfd4",
+            "ledger_close_seq": 1,
+            "ledger_open_seq": 0,
+            "observer_close_digest": null
+          }
+        },
+        "detail": "receipt controller_id 'md7c-cbe541946fa422a21f175fa16dea507f' != sealed 'md7c-2f433eb28a701c88b54bfa0a0af5a842'",
+        "eligible": false,
+        "first_mismatch": "controller_id",
+        "mismatch_fields": [
+          "controller_id",
+          "attempt_id",
+          "d239"
+        ],
+        "reasons": [
+          "joined_identity: controller_id: receipt controller_id 'md7c-cbe541946fa422a21f175fa16dea507f' != sealed 'md7c-2f433eb28a701c88b54bfa0a0af5a842'",
+          "joined_identity: attempt_id: receipt attempt_id 'md7a-f9ca4d0425b5a522af933e3a26e6968d' != sealed 'md7a-1e30142fe29c790bde39b4c92376cb6e'",
+          "joined_identity: d239: local: controller identity is not the expected identity"
+        ]
+      },
+      "ids_a": [
+        "md7c-2f433eb28a701c88b54bfa0a0af5a842",
+        "md7a-1e30142fe29c790bde39b4c92376cb6e"
+      ],
+      "ids_b": [
+        "md7c-cbe541946fa422a21f175fa16dea507f",
+        "md7a-f9ca4d0425b5a522af933e3a26e6968d"
+      ]
+    },
+    "stale_metadata": {
+      "default_profile_valid": true,
+      "stale_pair_order": {
+        "detail": "recipe entry 0 is not pair 0",
+        "field": "pair_order"
+      },
+      "stale_pins": {
+        "detail": "receipt pins are not the exact original pins",
+        "field": "pins"
+      },
+      "stale_profile": {
+        "compared": {
+          "arm": {
+            "receipt": "y12",
+            "sealed": "y12"
+          },
+          "attempt_id": {
+            "receipt": "md7a-1e30142fe29c790bde39b4c92376cb6e",
+            "sealed": "md7a-7abea6db670f2b40ba536cebbfa81bc5"
+          },
+          "controller_id": {
+            "receipt": "md7c-2f433eb28a701c88b54bfa0a0af5a842",
+            "sealed": "md7c-15e59f03a0d968f41f20212b0a1a62a9"
+          },
+          "epoch": {
+            "receipt": 1,
+            "sealed": 1
+          },
+          "pair_order": {
+            "bound_by_identity": false,
+            "missing_receipt_field": "pair_order/pair_order_digest",
+            "note": "observer schema carries only the 32-hex evidence-bound IDs; pair order is hashed inside evidence_digest + attempt_dir_digest",
+            "pair_order_digest": "31d841089904e3735cbb800f3b918590537a8cdb1b1235d11839a053043d7e49",
+            "receipt_field_present": false,
+            "sealed_order_balance": {
+              "AB": 5,
+              "BA": 5
+            },
+            "sealed_pair_order": [
+              {
+                "order": "AB",
+                "pair": 0
+              },
+              {
+                "order": "BA",
+                "pair": 1
+              },
+              {
+                "order": "AB",
+                "pair": 2
+              },
+              {
+                "order": "BA",
+                "pair": 3
+              },
+              {
+                "order": "AB",
+                "pair": 4
+              },
+              {
+                "order": "BA",
+                "pair": 5
+              },
+              {
+                "order": "AB",
+                "pair": 6
+              },
+              {
+                "order": "BA",
+                "pair": 7
+              },
+              {
+                "order": "AB",
+                "pair": 8
+              },
+              {
+                "order": "BA",
+                "pair": 9
+              }
+            ]
+          },
+          "pairs": null,
+          "pins": {
+            "matched": true,
+            "missing_sealed_pin_field": "vendor",
+            "sealed_core": {
+              "events": "98144eaef0ad50ebc344cadb815d2447e078c10e89709aa81e5d62c6a692f03d",
+              "manifest": "2f07c1410d6db603d6e3354d0fad0a1a25e02b93c3fbf2229ae8e9cebd29689f",
+              "rules": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8",
+              "y12": "50422c5448f029e3f25bc9b2fed4052a5daf6935cd968c91401e0501092a824e"
+            }
+          },
+          "profile": {
+            "bound_by_identity": false,
+            "missing_receipt_field": "profile/profile_digest",
+            "note": "profile is hashed inside evidence_digest + attempt_dir_digest",
+            "profile_digest": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+            "receipt_field_present": false,
+            "recipe_digest": "27bbd13616354918a152d2111a4417eb89ce406a80fd0293697d6adffeef01d7",
+            "sealed_profile": {}
+          },
+          "receipt": {
+            "artifact_digest": "39f42b91b6727c4026f31eba548e328f3f52ceadcda8715e1e6faaf05165e552",
+            "evidence_digest": "d1178a73b7abc2eebbfda055efde68f0b5e91a0368b14de7e810f4c22aac8e3c",
+            "ledger_close_seq": 1,
+            "ledger_open_seq": 0,
+            "observer_close_digest": null
+          }
+        },
+        "detail": "receipt controller_id 'md7c-2f433eb28a701c88b54bfa0a0af5a842' != sealed 'md7c-15e59f03a0d968f41f20212b0a1a62a9'",
+        "eligible": false,
+        "first_mismatch": "controller_id",
+        "mismatch_fields": [
+          "controller_id",
+          "attempt_id",
+          "d239"
+        ],
+        "reasons": [
+          "joined_identity: controller_id: receipt controller_id 'md7c-2f433eb28a701c88b54bfa0a0af5a842' != sealed 'md7c-15e59f03a0d968f41f20212b0a1a62a9'",
+          "joined_identity: attempt_id: receipt attempt_id 'md7a-1e30142fe29c790bde39b4c92376cb6e' != sealed 'md7a-7abea6db670f2b40ba536cebbfa81bc5'",
+          "joined_identity: d239: local: controller identity is not the expected identity"
+        ]
+      }
+    },
+    "swapped_roles": {
+      "c13_valid_eligible": true,
+      "md4_replay_other_arm": {
+        "gates": [
+          "recipe_binding"
+        ],
+        "rejected": true
+      },
+      "y12_for_c13": {
+        "compared": {
+          "arm": {
+            "receipt": "y12",
+            "sealed": "c13"
+          },
+          "attempt_id": {
+            "receipt": "md7a-e3e541583b7b68b690c54e65a3218d65",
+            "sealed": "md7a-e3e541583b7b68b690c54e65a3218d65"
+          },
+          "controller_id": {
+            "receipt": "md7c-5cc7eaeda5c7cb9835cd0d10e70cc3a5",
+            "sealed": "md7c-5cc7eaeda5c7cb9835cd0d10e70cc3a5"
+          },
+          "epoch": {
+            "receipt": 1,
+            "sealed": 1
+          },
+          "pair_order": {
+            "bound_by_identity": true,
+            "missing_receipt_field": "pair_order/pair_order_digest",
+            "note": "observer schema carries only the 32-hex evidence-bound IDs; pair order is hashed inside evidence_digest + attempt_dir_digest",
+            "pair_order_digest": "31d841089904e3735cbb800f3b918590537a8cdb1b1235d11839a053043d7e49",
+            "receipt_field_present": false,
+            "sealed_order_balance": {
+              "AB": 5,
+              "BA": 5
+            },
+            "sealed_pair_order": [
+              {
+                "order": "AB",
+                "pair": 0
+              },
+              {
+                "order": "BA",
+                "pair": 1
+              },
+              {
+                "order": "AB",
+                "pair": 2
+              },
+              {
+                "order": "BA",
+                "pair": 3
+              },
+              {
+                "order": "AB",
+                "pair": 4
+              },
+              {
+                "order": "BA",
+                "pair": 5
+              },
+              {
+                "order": "AB",
+                "pair": 6
+              },
+              {
+                "order": "BA",
+                "pair": 7
+              },
+              {
+                "order": "AB",
+                "pair": 8
+              },
+              {
+                "order": "BA",
+                "pair": 9
+              }
+            ]
+          },
+          "pairs": null,
+          "pins": {
+            "matched": true,
+            "missing_sealed_pin_field": "vendor",
+            "sealed_core": {
+              "events": "98144eaef0ad50ebc344cadb815d2447e078c10e89709aa81e5d62c6a692f03d",
+              "manifest": "2f07c1410d6db603d6e3354d0fad0a1a25e02b93c3fbf2229ae8e9cebd29689f",
+              "rules": "5c4093aebbce40a34b8f163a3ce103a574804092d14f91d15b44ed430fa316c8",
+              "y12": "50422c5448f029e3f25bc9b2fed4052a5daf6935cd968c91401e0501092a824e"
+            }
+          },
+          "profile": {
+            "bound_by_identity": true,
+            "missing_receipt_field": "profile/profile_digest",
+            "note": "profile is hashed inside evidence_digest + attempt_dir_digest",
+            "profile_digest": "23439f5c927e5398b1d0ea45b8f2fffcd3777d5384e470cc66ed478040dfad59",
+            "receipt_field_present": false,
+            "recipe_digest": "0fdc4c9f7062c3aa3e389d2c53c54122071c0648879e581e14c7e6b34a93b5e5",
+            "sealed_profile": {
+              "base_period_ns": 18000000
+            }
+          },
+          "receipt": {
+            "artifact_digest": "74984afe7978f6d281350202a5dc1b8166b211686ffe6e0fdc2066593b398848",
+            "evidence_digest": "ac68172440bc44b0f07c6d65196c8a5fc21db229ef80fd95e8b30b0560624078",
+            "ledger_close_seq": 1,
+            "ledger_open_seq": 0,
+            "observer_close_digest": null
+          }
+        },
+        "detail": "receipt arm 'y12' != sealed 'c13'",
+        "eligible": false,
+        "first_mismatch": "arm",
+        "mismatch_fields": [
+          "arm",
+          "d239"
+        ],
+        "reasons": [
+          "joined_identity: arm: receipt arm 'y12' != sealed 'c13'",
+          "joined_identity: d239: local: arm is not the expected arm"
+        ]
+      }
+    }
+  },
+  "total": 42,
+  "wall_s": 54.564
+}

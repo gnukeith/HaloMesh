@@ -1,0 +1,153 @@
+{
+  "q": "/tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1",
+  "v": "/tmp/hm-delivery-study.CoKUaGGX/review/reference-v8/kernels",
+  "named_v_sources": [
+    "V/runtime/src/forward.cpp",
+    "V/runtime/src/spec.cpp",
+    "V/runtime/src/collectives.cpp"
+  ],
+  "supporting_v_sources": [
+    "V/runtime/src/runtime_internal.hpp",
+    "V/runtime/src/math.cpp",
+    "V/runtime/src/loader.cpp"
+  ],
+  "manifests_verified": [
+    "/tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/d241/manifest.sha256",
+    "/tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/d263/manifest.sha256",
+    "/tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/d263/supplement.sha256",
+    "/tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/d266/manifest.sha256",
+    "/tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/d272/manifest.sha256",
+    "/tmp/hm-delivery-study.CoKUaGGX/review/cycle/compare-v1/md6/manifest.sha256"
+  ],
+  "v_pins_match": true,
+  "anchors": [
+    {
+      "file": "V/runtime/src/runtime_internal.hpp",
+      "line": 37,
+      "label": "vocab",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/runtime_internal.hpp",
+      "line": 133,
+      "label": "row_stride",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/runtime_internal.hpp",
+      "line": 889,
+      "label": "greedy_class",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/runtime_internal.hpp",
+      "line": 1471,
+      "label": "slab_rows",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/math.cpp",
+      "line": 19,
+      "label": "split_def",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/math.cpp",
+      "line": 63,
+      "label": "bf16_widen",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/loader.cpp",
+      "line": 491,
+      "label": "head_split",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/loader.cpp",
+      "line": 1741,
+      "label": "head_rows",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/forward.cpp",
+      "line": 556,
+      "label": "sample_greedy",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/forward.cpp",
+      "line": 557,
+      "label": "pre_argmax_sample",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/forward.cpp",
+      "line": 565,
+      "label": "pre_draw_gumbel",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/forward.cpp",
+      "line": 571,
+      "label": "pre_draw_gather",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/forward.cpp",
+      "line": 574,
+      "label": "pre_draw_sample",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/forward.cpp",
+      "line": 2309,
+      "label": "fused_argmax",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/forward.cpp",
+      "line": 2318,
+      "label": "pre_argmax_prepare",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/forward.cpp",
+      "line": 2910,
+      "label": "active_mask",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/forward.cpp",
+      "line": 2917,
+      "label": "mask_upload",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/collectives.cpp",
+      "line": 806,
+      "label": "gather_split",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/collectives.cpp",
+      "line": 866,
+      "label": "pick_split",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/collectives.cpp",
+      "line": 867,
+      "label": "pick_offsets",
+      "matched": true
+    },
+    {
+      "file": "V/runtime/src/collectives.cpp",
+      "line": 918,
+      "label": "valid_links_split",
+      "matched": true
+    }
+  ],
+  "input_count": 56,
+  "inputs_sha256_sha": "02307c6891bb61620841d9e85c742a049ad34bbdac52013407ae359884b9a831"
+}

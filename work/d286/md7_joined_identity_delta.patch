@@ -1,0 +1,354 @@
+--- a/md7_compare.py
++++ b/md7_compare.py
+@@ -142,6 +142,274 @@
+     return controller, attempt, dir_digest, ev_digest
+ 
+ 
++def canonical_sha(obj):
++    return sha(G.canonical(obj))
++
++
++def pair_schedule(recipe):
++    """Frozen schedule order: pair 0 AB, pair 1 BA, alternating."""
++    return [{"pair": rec.get("pair"),
++             "order": ("AB" if type(rec.get("pair")) is int and rec["pair"] % 2 == 0
++                       else "BA")}
++            for rec in recipe if type(rec) is dict]
++
++
++def sealed_identity(attempt_dir):
++    """Authoritative md4 attempt identity read from sealed bytes only.
++
++    Never takes a caller metadata copy: arm/epoch/pair order/profile/digests all come
++    from evidence.json + the attempt directory bytes, exactly as md4 sealed them.
++    """
++    attempt_dir = Path(attempt_dir)
++    ev_path = attempt_dir / "evidence.json"
++    try:
++        if not ev_path.is_file():
++            raise FileNotFoundError("evidence.json is missing")
++        raw = ev_path.read_bytes()
++        ev = G.strict_loads(raw, "replay")
++        if type(ev) is not dict:
++            raise ValueError("evidence is not an object")
++        controller, att_id, dir_digest, ev_digest = attempt_identity(attempt_dir)
++    except Exception as exc:
++        return {"ok": False, "problems": [["sealed_evidence", str(exc)[:200]]],
++                "attempt_dir": str(attempt_dir)}
++    problems = []
++    recipe = ev.get("recipe")
++    pairs = ev.get("pairs")
++    profile = ev.get("candidate_profile")
++    if type(recipe) is not list or len(recipe) != pairs:
++        problems.append(["pair_order",
++                         "sealed recipe does not hold one entry per planned pair"])
++        recipe = []
++    else:
++        for idx, rec in enumerate(recipe):
++            if type(rec) is not dict or rec.get("pair") != idx:
++                problems.append(["pair_order",
++                                 "recipe entry %d is not pair %d" % (idx, idx)])
++                continue
++            if not G.strict_equal(rec.get("candidate_profile"), profile):
++                problems.append(["profile",
++                                 "pair %d candidate_profile differs from sealed profile"
++                                 % idx])
++            if rec.get("interruption_ns") != ev.get("interruption_ns"):
++                problems.append(["pair_order",
++                                 "pair %d interruption differs from sealed" % idx])
++            if rec.get("negative") is not False:
++                problems.append(["pair_order", "pair %d is not a candidate pair" % idx])
++    pair_order = pair_schedule(recipe)
++    balance = {"AB": sum(1 for r in pair_order if r["order"] == "AB"),
++               "BA": sum(1 for r in pair_order if r["order"] == "BA")}
++    want_controller = "md7c-" + dir_digest[:IDENTITY_HEX]
++    want_attempt = "md7a-" + sha((ev_digest + "|" + dir_digest).encode())[:IDENTITY_HEX]
++    if controller != want_controller or att_id != want_attempt:
++        problems.append(["identity", "derived identity is not the sealed digest token"])
++    out = {
++        "ok": not problems,
++        "problems": problems,
++        "attempt_dir": str(attempt_dir),
++        "arm": ev.get("arm"),
++        "epoch": ev.get("epoch"),
++        "pairs": pairs,
++        "pair_order": pair_order,
++        "order_balance": balance,
++        "pair_order_digest": canonical_sha(pair_order),
++        "profile": profile,
++        "profile_digest": canonical_sha(profile),
++        "recipe_digest": canonical_sha(recipe),
++        "interruption_ns": ev.get("interruption_ns"),
++        "work_target": ev.get("work_target"),
++        "results_digest": ev.get("results_digest"),
++        "run_id": ev.get("run_id"),
++        "controller_id": controller,
++        "attempt_id": att_id,
++        "attempt_dir_digest": dir_digest,
++        "evidence_digest": ev_digest,
++        "pins_core": {
++            "manifest": ev.get("manifest_file_sha256"),
++            "rules": ev.get("rules_file_sha256"),
++            "events": ev.get("a114_events_pin"),
++            "y12": ev.get("a114_manifest_pin"),
++        },
++        "previous_cut_md4": ev.get("previous_cut"),
++        "external_expect": ev.get("external_expect"),
++    }
++    out["sealed_identity_digest"] = canonical_sha({
++        k: out[k] for k in ("arm", "epoch", "pairs", "controller_id", "attempt_id",
++                            "attempt_dir_digest", "evidence_digest",
++                            "pair_order_digest", "profile_digest", "recipe_digest",
++                            "results_digest", "work_target", "interruption_ns")})
++    return out
++
++
++def joined_identity(sealed, receipt_dir, ledger):
++    """Compare sealed md4 identity with the independently read receipt ledger.
++
++    ``ledger`` is a Path or an object with ``.path``. No metadata argument is trusted:
++    the receipt evidence, journal and ledger open/close records are read back and
++    compared field-by-field to ``sealed``. D239 evaluate_attempt is then called with
++    expectations taken from sealed evidence, not from the receipt claim.
++    """
++    lpath = Path(getattr(ledger, "path", ledger))
++    receipt_dir = Path(receipt_dir)
++    out = {
++        "schema": "d286-joined-identity/1",
++        "ok": False,
++        "first_mismatch": None,
++        "mismatch_fields": [],
++        "mismatches": [],
++        "sealed": {k: sealed.get(k) for k in (
++            "arm", "epoch", "controller_id", "attempt_id", "attempt_dir_digest",
++            "evidence_digest", "pairs", "order_balance", "pair_order_digest",
++            "profile_digest", "recipe_digest", "results_digest", "work_target",
++            "interruption_ns", "sealed_identity_digest")},
++        "receipt": {},
++        "compared": {},
++    }
++
++    def bad(field, detail, **extra):
++        item = {"field": field, "detail": str(detail)[:300], **extra}
++        out["mismatches"].append(item)
++        if field not in out["mismatch_fields"]:
++            out["mismatch_fields"].append(field)
++        if out["first_mismatch"] is None:
++            out["first_mismatch"] = item
++
++    if not sealed.get("ok"):
++        for field, detail in (sealed.get("problems") or
++                              [["sealed_evidence", "sealed identity is invalid"]]):
++            bad(field, detail)
++        return out
++
++    evidence, ev_bytes, local_errors = A.read_local_evidence(receipt_dir)
++    if local_errors:
++        for msg in local_errors[:4]:
++            bad("receipt_evidence", msg)
++        return out
++    meta = {key: evidence.get(key) for key in A.METADATA_KEYS}
++    out["receipt"] = dict(meta)
++
++    # sealed vs receipt claim: exact same controller, attempt, arm and epoch
++    for field in ("controller_id", "attempt_id", "arm", "epoch"):
++        if not A.strict_equal(meta.get(field), sealed.get(field)):
++            bad(field, "receipt %s %r != sealed %r"
++                % (field, meta.get(field), sealed.get(field)),
++                receipt_value=meta.get(field), sealed_value=sealed.get(field))
++
++    pins = meta.get("pins")
++    if not A.strict_equal(pins, A.ORIGINAL_PINS):
++        bad("pins", "receipt pins are not the exact original pins")
++    else:
++        for key in ("manifest", "rules", "events", "y12"):
++            want = sealed["pins_core"].get(key)
++            if want is not None and not A.strict_equal(pins.get(key), want):
++                bad("pins." + key, "receipt pin %s != sealed %s" % (key, want))
++
++    if lpath.is_symlink() or not lpath.is_file():
++        bad("ledger", "observer ledger is missing or not a regular file")
++        return out
++    raw = lpath.read_bytes()
++    ledger_pins = pins if type(pins) is dict else A.ORIGINAL_PINS
++    records, digests, ledger_errors = A.parse_ledger_bytes(raw, A.OBSERVER_ID,
++                                                           ledger_pins)
++    if ledger_errors:
++        for msg in ledger_errors[:4]:
++            bad("ledger", msg)
++        return out
++
++    matching = [r for r in records
++                if r["controller_id"] == meta.get("controller_id")
++                and r["attempt_id"] == meta.get("attempt_id")]
++    opens = [r for r in matching if r["kind"] == "open"]
++    closes = [r for r in matching if r["kind"] == "close"]
++    terminals = [r for r in matching if r["kind"] in ("interrupt", "close")]
++    if len(opens) != 1:
++        bad("ledger.open", "expected 1 open record, got %d" % len(opens))
++    if len(closes) != 1 or len(terminals) != 1:
++        bad("ledger.close",
++            "expected 1 terminal close, got %d close/%d terminal"
++            % (len(closes), len(terminals)))
++    for label, recs in (("open", opens), ("close", closes)):
++        if not recs:
++            continue
++        rec = recs[0]
++        for field in ("controller_id", "attempt_id", "arm", "epoch", "pins",
++                      "prerequisites", "previous_cut"):
++            if not A.strict_equal(rec.get(field), meta.get(field)):
++                bad("ledger.%s.%s" % (label, field),
++                    "ledger %s %s differs from receipt evidence" % (label, field))
++
++    for msg in A.local_attempt_problems(receipt_dir, meta, ledger_pins)[:4]:
++        bad("receipt_journal", msg)
++    artifact_digest = A.digest_dir(receipt_dir).hex()
++    evidence_digest = A.sha256_bytes(ev_bytes)
++    if closes:
++        if closes[0].get("artifact_digest") != artifact_digest:
++            bad("receipt.artifact_digest",
++                "close artifact_digest %r != recomputed receipt dir digest %r"
++                % (closes[0].get("artifact_digest"), artifact_digest))
++        if closes[0].get("evidence_digest") != evidence_digest:
++            bad("receipt.evidence_digest",
++                "close evidence_digest %r != recomputed receipt evidence digest %r"
++                % (closes[0].get("evidence_digest"), evidence_digest))
++
++    d239 = A.evaluate_attempt(receipt_dir, lpath,
++                              expect_arm=sealed.get("arm"),
++                              expect_epoch=sealed.get("epoch"),
++                              expect_controller_id=sealed.get("controller_id"),
++                              expect_attempt_id=sealed.get("attempt_id"))
++    if not d239.get("eligible"):
++        for msg in d239.get("reasons", [])[:4]:
++            bad("d239", msg)
++
++    ids_bound = not any(f in ("controller_id", "attempt_id")
++                        for f in out["mismatch_fields"]) and sealed.get("ok")
++    out["compared"] = {
++        "controller_id": {"sealed": sealed.get("controller_id"),
++                          "receipt": meta.get("controller_id")},
++        "attempt_id": {"sealed": sealed.get("attempt_id"),
++                       "receipt": meta.get("attempt_id")},
++        "arm": {"sealed": sealed.get("arm"), "receipt": meta.get("arm")},
++        "epoch": {"sealed": sealed.get("epoch"), "receipt": meta.get("epoch")},
++        "pins": {"matched": A.strict_equal(pins, A.ORIGINAL_PINS),
++                 "sealed_core": sealed.get("pins_core"),
++                 "missing_sealed_pin_field": "vendor"},
++        "pair_order": {
++            "sealed_pair_order": sealed.get("pair_order"),
++            "sealed_order_balance": sealed.get("order_balance"),
++            "pair_order_digest": sealed.get("pair_order_digest"),
++            "bound_by_identity": bool(ids_bound),
++            "receipt_field_present": False,
++            "missing_receipt_field": "pair_order/pair_order_digest",
++            "note": "observer schema carries only the 32-hex evidence-bound IDs; "
++                    "pair order is hashed inside evidence_digest + attempt_dir_digest"},
++        "profile": {
++            "sealed_profile": sealed.get("profile"),
++            "profile_digest": sealed.get("profile_digest"),
++            "recipe_digest": sealed.get("recipe_digest"),
++            "bound_by_identity": bool(ids_bound),
++            "receipt_field_present": False,
++            "missing_receipt_field": "profile/profile_digest",
++            "note": "profile is hashed inside evidence_digest + attempt_dir_digest",
++        },
++        "receipt": {
++            "artifact_digest": artifact_digest,
++            "evidence_digest": evidence_digest,
++            "observer_close_digest": d239.get("close_digest"),
++            "ledger_open_seq": opens[0]["seq"] if opens else None,
++            "ledger_close_seq": closes[0]["seq"] if closes else None,
++        },
++        "d239": {
++            "eligible": bool(d239.get("eligible")),
++            "reasons": list(d239.get("reasons", [])),
++            "close_digest": d239.get("close_digest"),
++            "artifact_digest": d239.get("artifact_digest"),
++        },
++    }
++    out["ok"] = not out["mismatches"]
++    out["d239"] = d239
++    return out
++
++
+ def cohort_pair(scenario, repeat, mutator=None):
+     base = FX.build_arm("baseline", scenario, repeat=repeat)
+     cand = FX.build_arm("candidate", scenario, repeat=repeat)
+@@ -262,12 +530,35 @@
+     return digest
+ 
+ 
+-def evaluate_receipt(case, receipt_dir, ledger, metadata):
++def evaluate_receipt(case, receipt_dir, ledger, metadata, sealed=None):
+     t0 = time.perf_counter()
+-    res = A.evaluate_attempt(receipt_dir, ledger.path,
+-                             expect_arm=metadata["arm"], expect_epoch=metadata["epoch"],
+-                             expect_controller_id=metadata["controller_id"],
+-                             expect_attempt_id=metadata["attempt_id"])
++    if sealed is not None:
++        joined = joined_identity(sealed, receipt_dir, ledger)
++        if joined["ok"]:
++            res = dict(joined["d239"])
++            res["joined_identity"] = joined
++        else:
++            fm = joined.get("first_mismatch") or {"field": "joined_identity",
++                                                  "detail": "sealed identity missing"}
++            fields = set(joined.get("mismatch_fields", []))
++            d239_reasons = list((joined.get("d239") or {}).get("reasons", []))
++            if fields <= {"d239", "ledger.close"} and d239_reasons:
++                # preserve the exact legacy D239 denial text when only the close is absent
++                res = {"eligible": False, "reasons": d239_reasons[:4],
++                       "joined_identity": joined, "first_mismatch": fm.get("field")}
++            else:
++                reasons = ["joined_identity: %s: %s"
++                           % (fm.get("field"), fm.get("detail"))]
++                for item in joined.get("mismatches", [])[1:3]:
++                    reasons.append("joined_identity: %s: %s"
++                                   % (item.get("field"), item.get("detail")))
++                res = {"eligible": False, "reasons": reasons,
++                       "joined_identity": joined, "first_mismatch": fm.get("field")}
++    else:
++        res = A.evaluate_attempt(receipt_dir, ledger.path,
++                                 expect_arm=metadata["arm"], expect_epoch=metadata["epoch"],
++                                 expect_controller_id=metadata["controller_id"],
++                                 expect_attempt_id=metadata["attempt_id"])
+     case.observer_s += time.perf_counter() - t0
+     return res
+ 
+@@ -423,10 +714,13 @@
+                  % len(cohort))
+ 
+     # ---- D: exactly one external observer close receipt ---------------------
+-    controller_id, att_id, dir_digest, ev_digest = attempt_identity(attempt_dir)
++    sealed = sealed_identity(attempt_dir)
++    controller_id, att_id = sealed["controller_id"], sealed["attempt_id"]
+     if identity_override is not None:
+         controller_id, att_id = identity_override
+-    metadata = F.make_metadata(controller_id, att_id, arm=ARM, epoch=epoch,
++    metadata = F.make_metadata(controller_id, att_id,
++                               arm=sealed.get("arm", ARM),
++                               epoch=sealed.get("epoch", epoch),
+                                prerequisites=list(prerequisites),
+                                previous_cut=observer_cut)
+     receipt_dir = root / "receipt"
+@@ -436,7 +730,7 @@
+     except (F.ObserverRefused, ValueError) as exc:
+         case.deny("observer_receipt", "observer refused: %s" % exc)
+         return None
+-    res = evaluate_receipt(case, receipt_dir, ledger, metadata)
++    res = evaluate_receipt(case, receipt_dir, ledger, metadata, sealed=sealed)
+     if not res.get("eligible"):
+         case.deny("observer_receipt", "; ".join(res.get("reasons", [])[:3]))
+         return None
+@@ -465,8 +759,8 @@
+         "per_stream_floor_min": worst,
+         "cohort": {"scenario": cohort_scenario, "repeat_base": cohort_repeat,
+                    "pairs_verified": len(cohort), "ranks": [0, 1, 2]},
+-        "md4_attempt_dir_digest": dir_digest,
+-        "md4_evidence_digest": ev_digest,
++        "md4_attempt_dir_digest": sealed["attempt_dir_digest"],
++        "md4_evidence_digest": sealed["evidence_digest"],
+         "observer_close_digest": res.get("close_digest"),
+         "observer_receipt_artifact_digest": res.get("artifact_digest"),
+         "claims": {"status": "synthetic_only", "authorized": False,

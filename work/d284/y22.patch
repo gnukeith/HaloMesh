@@ -1,0 +1,166 @@
+--- a/runtime/src/dspine2.cpp
++++ b/runtime/src/dspine2.cpp
+@@ -624,6 +624,29 @@
+ }
+ 
+ // Return the first row that needs generic filtering, or rows if all were merged.
++static inline bool dspine2_merge_entry_exceptional(uint32_t id, uint32_t raw) {
++    const uint32_t exp = raw & 0x7f800000u;
++    const uint32_t mant = raw & 0x007fffffu;
++    return ((id >> 31) | uint32_t(exp == 0x7f800000u) | uint32_t(exp == 0u && mant != 0u)) != 0u;
++}
++
++static inline bool dspine2_merge_row_ends_exceptional(const uint32_t *rank_ids,
++                                                      const float *rank_vals, uint32_t rows,
++                                                      uint32_t k_per_rank, uint32_t r) {
++    const size_t stride = size_t(rows) * k_per_rank;
++    const uint32_t *ids = rank_ids + size_t(r) * k_per_rank;
++    const float *vals = rank_vals + size_t(r) * k_per_rank;
++    uint32_t raw = 0;
++    std::memcpy(&raw, &vals[0], sizeof(raw));
++    if (dspine2_merge_entry_exceptional(ids[0], raw)) return true;
++    const uint32_t *ids_last =
++        rank_ids + 2u * stride + size_t(r) * k_per_rank + (k_per_rank - 1u);
++    const float *vals_last =
++        rank_vals + 2u * stride + size_t(r) * k_per_rank + (k_per_rank - 1u);
++    std::memcpy(&raw, &vals_last[0], sizeof(raw));
++    return dspine2_merge_entry_exceptional(ids_last[0], raw);
++}
++
+ static uint32_t dspine2_merge_topk_unordered_fast(const uint32_t *rank_ids, const float *rank_vals,
+                                                   uint32_t rows, uint32_t k_per_rank, uint32_t k_out,
+                                                   uint32_t *out_ids, float *out_vals, uint32_t start,
+@@ -663,27 +686,36 @@
+     static constexpr uint32_t kNarrowFloor = 256u; // below this, nth_element is cheap enough
+ 
+     uint32_t hist[2048];
++    constexpr uint32_t kChunk = 32u;
+     for (uint32_t r0 = start - start % block; r0 < rows; r0 += block) {
+         const uint32_t r_begin = std::max(r0, start);
+         const uint32_t r_stop = r0 + std::min<uint32_t>(depth, rows - r0);
+         for (uint32_t r = r_begin; r < r_stop; ++r) {
+-        uint32_t exceptional = 0u;
+-        for (unsigned rank = 0; rank < 3u; ++rank) {
++        // Reject first/last exceptional entries before touching the chunked key loop.
++        if (dspine2_merge_row_ends_exceptional(rank_ids, rank_vals, rows, k_per_rank, r))
++            return r;
++        bool exceptional = false;
++        for (unsigned rank = 0; rank < 3u && !exceptional; ++rank) {
+             const uint32_t *ids = rank_ids + size_t(rank) * stride + size_t(r) * k_per_rank;
+             const float *vals = rank_vals + size_t(rank) * stride + size_t(r) * k_per_rank;
+             const size_t base = size_t(rank) * k_per_rank;
+-            for (uint32_t i = 0; i < k_per_rank; ++i) {
+-                uint32_t raw = 0;
+-                std::memcpy(&raw, &vals[i], sizeof(raw));
+-                const uint32_t id = ids[i];
+-                const uint32_t exp = raw & 0x7f800000u;
+-                const uint32_t mant = raw & 0x007fffffu;
+-                exceptional |= (id >> 31) | uint32_t(exp == 0x7f800000u) |
+-                               uint32_t(exp == 0u && mant != 0u);
+-                const uint32_t nz = (raw == 0x80000000u) ? 1u : 0u;
+-                const uint32_t desc =
+-                    (raw ^ (0x7fffffffu & (0u - ((raw >> 31) ^ 1u)))) ^ (0u - nz);
+-                K[base + i] = (uint64_t(desc) << 32) | (uint64_t(id) << 1) | nz;
++            for (uint32_t i0 = 0; i0 < k_per_rank && !exceptional; i0 += kChunk) {
++                const uint32_t iend = std::min(i0 + kChunk, k_per_rank);
++                uint32_t exc = 0u;
++                for (uint32_t i = i0; i < iend; ++i) {
++                    uint32_t raw = 0;
++                    std::memcpy(&raw, &vals[i], sizeof(raw));
++                    const uint32_t id = ids[i];
++                    const uint32_t exp = raw & 0x7f800000u;
++                    const uint32_t mant = raw & 0x007fffffu;
++                    exc |= (id >> 31) | uint32_t(exp == 0x7f800000u) |
++                           uint32_t(exp == 0u && mant != 0u);
++                    const uint32_t nz = (raw == 0x80000000u) ? 1u : 0u;
++                    const uint32_t desc =
++                        (raw ^ (0x7fffffffu & (0u - ((raw >> 31) ^ 1u)))) ^ (0u - nz);
++                    K[base + i] = (uint64_t(desc) << 32) | (uint64_t(id) << 1) | nz;
++                }
++                if (exc) exceptional = true;
+             }
+         }
+         // Preserve the compiler's isfinite exception behavior and sentinel short circuit.
+@@ -783,20 +815,19 @@
+     const uint32_t block = uint32_t(kDspine2Block);
+     const uint32_t depth = max_depth < block ? max_depth : block;
+     if (depth == 0u) return;
+-    auto next_row = [&](uint32_t r) -> uint32_t {
+-        if (r >= rows) return rows;
+-        const uint32_t r0 = r - r % block;
+-        const uint32_t stop = r0 + std::min<uint32_t>(depth, rows - r0);
+-        if (r < stop) return r;
+-        const uint32_t nr = r0 + block;
+-        return nr < rows ? nr : rows;
+-    };
+-    auto merge_run = [&](uint32_t start) {
+-        if (ordered || k_out <= 64u || start == rows) return start;
+-        return dspine2_merge_topk_unordered_fast(rank_ids, rank_vals, rows, k_per_rank, k_out,
+-                                                  out_ids, out_vals, start, max_depth);
+-    };
+-    const uint32_t first = merge_run(0);
++    uint32_t zero_progress_attempts = 0u;
++    bool fast_disabled = false;
++    uint32_t first = 0u;
++    if (!ordered && k_out > 64u && rows != 0u && k_per_rank != 0u &&
++        !dspine2_merge_row_ends_exceptional(rank_ids, rank_vals, rows, k_per_rank, 0u)) {
++        first = dspine2_merge_topk_unordered_fast(rank_ids, rank_vals, rows, k_per_rank, k_out,
++                                                   out_ids, out_vals, 0u, max_depth);
++        if (first == 0u) {
++            if (++zero_progress_attempts >= 8u) fast_disabled = true;
++        } else {
++            zero_progress_attempts = 0u;
++        }
++    }
+     if (first == rows) return;
+     const size_t stride = size_t(rows) * k_per_rank;
+     auto pack_key = [](float val, uint32_t id) -> uint64_t {
+@@ -863,7 +894,7 @@
+     if (bnd_buf.capacity() < max_in) bnd_buf.reserve(std::max<size_t>(max_in, 3u * kDspine2Pass1TopK));
+ 
+     size_t hist[2048]; // Generic callers can supply more than UINT32_MAX keys across ranks.
+-    for (uint32_t r = first; r < rows; r = merge_run(next_row(r + 1))) {
++    for (uint32_t r = first; r < rows;) {
+         tls_wipe.note();
+         keys.clear();
+         bool high_id = false;
+@@ -919,9 +950,7 @@
+                 out_ids[size_t(r) * k_out + i] = UINT32_MAX;
+                 out_vals[size_t(r) * k_out + i] = -INFINITY;
+             }
+-            continue;
+-        }
+-
++        } else {
+         const size_t n_valid = keys.size();
+         const size_t keep = std::min<size_t>(k_out, n_valid);
+         keep_buf.clear();
+@@ -1026,6 +1055,28 @@
+             out_ids[size_t(r) * k_out + i] = UINT32_MAX;
+             out_vals[size_t(r) * k_out + i] = -INFINITY;
+         }
++        }
++        uint32_t nr = r + 1u;
++        if (nr < rows) {
++            const uint32_t r0 = nr - nr % block;
++            const uint32_t stop = r0 + std::min<uint32_t>(depth, rows - r0);
++            if (nr >= stop) {
++                nr = r0 + block;
++                if (nr >= rows) nr = rows;
++            }
++        }
++        if (nr < rows && !ordered && k_out > 64u && !fast_disabled && k_per_rank != 0u &&
++            !dspine2_merge_row_ends_exceptional(rank_ids, rank_vals, rows, k_per_rank, nr)) {
++            const uint32_t next = dspine2_merge_topk_unordered_fast(
++                rank_ids, rank_vals, rows, k_per_rank, k_out, out_ids, out_vals, nr, max_depth);
++            if (next == nr) {
++                if (++zero_progress_attempts >= 8u) fast_disabled = true;
++            } else {
++                zero_progress_attempts = 0u;
++            }
++            nr = next;
++        }
++        r = nr;
+     }
+ }
+ 

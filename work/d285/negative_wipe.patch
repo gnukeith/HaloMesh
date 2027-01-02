@@ -1,0 +1,11 @@
+--- a/work/d285/cand_dspine2.cpp
++++ b/work/d285/cand_dspine2.cpp
+@@ -794,7 +794,7 @@
+     struct WipeGuard {
+         uint64_t *keys;
+         size_t bytes;
+-        ~WipeGuard() { explicit_bzero(keys, bytes); }
++        ~WipeGuard() { (void)keys; (void)bytes; }
+     } wipe{keys, sizeof(keys)};
+ 
+     auto pack_key = [](uint32_t raw, uint32_t id) -> uint64_t {
